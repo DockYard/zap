@@ -869,9 +869,22 @@ cross-scheduler budget explicitly re-derived from the loaded numbers.
   reply set is exactly {quick, slow}, with the slow marker DERIVED from the
   CPU-bound computation so a safepoint-corrupted loop fails the same assertion
   — matching the `473f815` kernel-suite hardening class; verified ≥10×
-  consecutive gate-ON suite runs under ~4× CPU load. Remaining 5.8 scope: the
-  seeded `ZAP_SCHED_SEED` suite sweep to confirm the whole gate-ON suite is now
-  seed-clean and de-scope the Phase-5 exit-gate carve-out.)
+  consecutive gate-ON suite runs under ~4× CPU load.)
+  **DONE — sweep run + boundary adjudicated (2026-07-23).** The seeded
+  `ZAP_SCHED_SEED` sweep (seeds 1/7/42/1337/99991, full gate-ON concurrency
+  suite): the previously-carved-out `SafepointTest` ordering assertions are
+  seed-clean (the P7-R1 fix held), and with the NETWORK-I/O suites excluded
+  the remainder is seed-clean at every seed (208 tests / 0 assertion
+  failures). The residual seeded failures are exclusively socket/TLS tests
+  whose subjects BLOCK IN REAL OS I/O (kill-responsiveness of accept/connect/
+  send/recv_from parked off-core, acceptor-pool serving, TLS loopback):
+  real kernel socket readiness and blocking-pool threads sit outside the
+  virtual-clock deterministic simulator's model, so these cannot — even in
+  principle — run under seeded determinism. The Phase-5 exit-gate carve-out
+  therefore narrows to its final form: seeded determinism covers kernel-level
+  scheduling + every compute/message-passing suite; network-I/O suites are
+  verified under the production scheduler only (where they are green,
+  including under ~4× load).
 
 Exit gate: supervision-tree Zest suite (restart intensity, rest_for_one ordering, brutal_kill
 timing) under seeded determinism; R8 selective-receive benchmark (10⁶-deep mailbox, O(1)
