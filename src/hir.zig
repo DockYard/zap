@@ -9515,13 +9515,18 @@ pub const HirBuilder = struct {
     fn resolveStructRefVariantOwnerTypeId(self: *HirBuilder, parts: []const ast.StringId) !?types_mod.TypeId {
         if (parts.len < 2) return null;
 
-        const simple_name = parts[parts.len - 2];
-        if (self.type_store.name_to_type.get(simple_name)) |tid| return tid;
-
+        // The FULL dotted owner wins: `Telemetry.Reading.Sample` names the
+        // namespaced union `Telemetry.Reading`, never a bare top-level
+        // `Reading` that happens to coexist (the last-part name-seam bug
+        // class — a simple-name-first order silently rebinds every 3-part
+        // construction the moment any file declares the bare leaf name).
         if (parts.len >= 3) {
             const full_name_id = try self.internDottedNameParts(parts[0 .. parts.len - 1]);
             if (self.type_store.name_to_type.get(full_name_id)) |tid| return tid;
         }
+
+        const simple_name = parts[parts.len - 2];
+        if (self.type_store.name_to_type.get(simple_name)) |tid| return tid;
 
         return null;
     }
