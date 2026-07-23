@@ -4233,6 +4233,8 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_exit_reason(process: *anyopaque, reason_kind: u8, reason_term: u64) callconv(.c) noreturn;
     extern fn zap_proc_await_signal(process: *anyopaque) callconv(.c) u64;
     extern fn zap_proc_next_event_kind(process: *anyopaque) callconv(.c) u64;
+    extern fn zap_proc_install_dead_letter_sink(process: *anyopaque, reason_atoms_pointer: [*]const u32, reason_atoms_len: usize) callconv(.c) u64;
+    extern fn zap_proc_release_dead_letter_sink(process: *anyopaque) callconv(.c) i32;
     extern fn zap_proc_await_signal_timeout(process: *anyopaque, timeout_nanoseconds: u64) callconv(.c) i32;
     extern fn zap_proc_last_signal_from(process: *anyopaque) callconv(.c) u64;
     extern fn zap_proc_last_signal_ref(process: *anyopaque) callconv(.c) u64;
@@ -6723,6 +6725,37 @@ pub const ProcessRuntime = struct {
     /// monitor DOWN — leaving it queued for the matching consume surface
     /// (`receive` for `0`, `await_signal` for `1`/`2`). The stream-order
     /// dispatcher for loops handling user messages and signals together.
+    /// Install the CALLING process as the dead-letter sink (plan item
+    /// 5.3): every subsequently dead-lettered user send forwards a
+    /// `%Process.DeadLetter{target, reason}` metadata message to it. The
+    /// six reason atoms arrive from Zap (`Process.dead_letter_sink`) in
+    /// kernel `DeadLetterReason` enum order + the trailing teardown-race
+    /// slot. Returns true when this process REPLACED no prior sink.
+    pub fn install_dead_letter_sink(
+        remote_node: u32,
+        slot_out_of_range: u32,
+        generation_mismatch: u32,
+        slot_not_occupied: u32,
+        model_mismatch: u32,
+        teardown_race: u32,
+    ) bool {
+        requireConcurrencyRuntimeGate();
+        const reason_atoms = [6]u32{ remote_node, slot_out_of_range, generation_mismatch, slot_not_occupied, model_mismatch, teardown_race };
+        return ZapConcurrencyKernel.zap_proc_install_dead_letter_sink(
+            requireCurrentProcessHandle(),
+            &reason_atoms,
+            reason_atoms.len,
+        ) == 0;
+    }
+
+    /// Release the dead-letter sink if the calling process holds it —
+    /// the `unregister` symmetry. Returns whether a registration was
+    /// released.
+    pub fn release_dead_letter_sink() bool {
+        requireConcurrencyRuntimeGate();
+        return ZapConcurrencyKernel.zap_proc_release_dead_letter_sink(requireCurrentProcessHandle()) == 1;
+    }
+
     pub fn next_event_kind() i64 {
         requireConcurrencyRuntimeGate();
         return @intCast(ZapConcurrencyKernel.zap_proc_next_event_kind(requireCurrentProcessHandle()));

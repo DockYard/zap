@@ -862,7 +862,7 @@ fn readSlotConsistent(slot: *Slot) ConsistentSlotRead {
 /// `dead_letter_count` counter is maintained unconditionally by the
 /// table BEFORE the hook runs, so replacing the hook never breaks
 /// observability). The message system replaces this in P1-J3+.
-fn defaultDeadLetterHook(context: ?*anyopaque, stale_pid: Pid, reason: DeadLetterReason) void {
+pub fn defaultDeadLetterHook(context: ?*anyopaque, stale_pid: Pid, reason: DeadLetterReason) void {
     _ = context;
     log.debug("dead-letter: pid 0x{x} (slot={d} generation={d} model={t} node={d}) reason={t}", .{
         stale_pid.toBits(),

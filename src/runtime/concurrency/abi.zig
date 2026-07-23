@@ -696,6 +696,20 @@ fn spawnTrampoline(context: *concurrency.ProcessContext, argument: ?*anyopaque) 
 /// table and envelope pool without changing this ABI.
 const RuntimeState = struct {
     pid_table: concurrency.PidTable,
+    /// The dead-letter SINK (plan item 5.3's keep-alive sink): the raw pid
+    /// bits of a process that asked (via `zap_proc_install_dead_letter_sink`)
+    /// to be notified of send-path dead-letters. `0` = no sink installed.
+    /// On a dead-lettered user send, a 12-byte metadata message
+    /// `{target: u64 LE, reason_atom: u32 LE}` — matching the P2-J5 walker's
+    /// serialization of a Zap `%Process.DeadLetter{target :: u64, reason ::
+    /// Atom}` — is forwarded to the sink; a sink that has itself died is
+    /// skipped silently (the guard against recursive dead-lettering).
+    dead_letter_sink_bits: std.atomic.Value(u64),
+    /// Reason atoms for the sink message, registered FROM Zap (never
+    /// hardcoded here — the `register_reason_atoms` precedent), indexed by
+    /// `pid_table.DeadLetterReason` enum order, plus one trailing slot for
+    /// the lookup-passed-but-teardown-raced case.
+    dead_letter_reason_atoms: [6]u32,
     envelope_pool: concurrency.EnvelopePool,
     /// The scheduler backend over the shared pid table + envelope pool: the
     /// production M:N pool by default, or — when `ZAP_SCHED_SEED` is set — the
@@ -965,6 +979,8 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
 
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
+    runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
+    runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
         return ZapProcStatus.out_of_memory;
     runtime_state.envelope_pool = concurrency.EnvelopePool.init(backing_allocator, .{});
@@ -1083,6 +1099,8 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
+    runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
+    runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
         return ZapProcStatus.out_of_memory;
     runtime_state.envelope_pool = concurrency.EnvelopePool.init(backing_allocator, .{});
@@ -1138,6 +1156,8 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
+    runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
+    runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
         return ZapProcStatus.out_of_memory;
     runtime_state.envelope_pool = concurrency.EnvelopePool.init(backing_allocator, .{});
@@ -1474,6 +1494,83 @@ export fn zap_proc_self(process: *anyopaque) callconv(.c) u64 {
 /// `dead_lettered` (target dead/stale — message dropped, Erlang
 /// semantics), or `out_of_memory`. See the module doc's payload seam:
 /// the byte-copy transport is replaced by the P2-J5 deep-copy walker.
+/// The precise `DeadLetterReason` of the CURRENT thread's most recent
+/// pid-table lookup failure, recorded by `recordingDeadLetterHook` and
+/// consumed by the send wrappers' sink forwarding: `sendEnvelope`
+/// collapses every failure to `.dead_lettered`, but the hook fires
+/// synchronously inside the same call stack, so a thread-local carries
+/// the reason across the collapse. Null when the dead-letter came from
+/// the lookup-passed-but-teardown-raced window (no hook fires there).
+threadlocal var last_dead_letter_reason: ?pid_table.DeadLetterReason = null;
+
+/// The kernel's dead-letter hook once a sink is (or may be) installed:
+/// preserves the default debug log and records the reason for the
+/// send-path sink forwarding.
+fn recordingDeadLetterHook(context: ?*anyopaque, stale_pid: pid_table.Pid, reason: pid_table.DeadLetterReason) void {
+    last_dead_letter_reason = reason;
+    pid_table.defaultDeadLetterHook(context, stale_pid, reason);
+}
+
+/// Forward one dead-lettered user send to the installed sink (plan item
+/// 5.3): a 12-byte `{target: u64 LE, reason_atom: u32 LE}` message —
+/// byte-identical to the P2-J5 walker's serialization of a Zap
+/// `%Process.DeadLetter{target :: u64, reason :: Atom}` value, which is
+/// how the sink's typed `receive Process.DeadLetter` decodes it. Silently
+/// skipped when no sink is installed, when the failed send was itself
+/// addressed to the sink, or when the sink has died (`context.send`'s own
+/// dead-letter — never recursive: the sink lookup failing fires only the
+/// logging hook, and no second forward is attempted).
+fn forwardDeadLetterToSink(context: *concurrency.ProcessContext, target_bits: u64) void {
+    const sink_bits = runtime_state.dead_letter_sink_bits.load(.acquire);
+    if (sink_bits == 0 or sink_bits == target_bits) return;
+    const reason_index: usize = if (last_dead_letter_reason) |reason| @intFromEnum(reason) else 5;
+    const reason_atom = runtime_state.dead_letter_reason_atoms[reason_index];
+
+    const payload_len = @sizeOf(u64) + @sizeOf(u32);
+    const block = runtime_state.ledger.allocate(payload_len) catch return;
+    const body = block.bodyPointer();
+    std.mem.writeInt(u64, body[0..8], target_bits, .little);
+    std.mem.writeInt(u32, body[8..12], reason_atom, .little);
+    const outcome = context.send(concurrency.Pid.fromBits(sink_bits), .{
+        .payload_pointer = body,
+        .payload_byte_length = payload_len,
+        .payload_origin_page = null,
+    }) catch {
+        runtime_state.ledger.free(block);
+        return;
+    };
+    if (outcome == .dead_lettered) runtime_state.ledger.free(block);
+}
+
+/// Install the CALLING process as the dead-letter sink (plan item 5.3),
+/// binding the reason atoms — registered FROM Zap in
+/// `pid_table.DeadLetterReason` enum order plus the trailing
+/// teardown-race slot. Also swaps the pid table's hook to the
+/// reason-recording variant. Returns the previous sink's bits (0 = none).
+export fn zap_proc_install_dead_letter_sink(
+    process: *anyopaque,
+    reason_atoms_pointer: [*]const u32,
+    reason_atoms_len: usize,
+) callconv(.c) u64 {
+    const context = contextFromHandle(process);
+    if (reason_atoms_len != 6) return 0;
+    for (runtime_state.dead_letter_reason_atoms[0..], reason_atoms_pointer[0..6]) |*slot, atom| {
+        slot.* = atom;
+    }
+    runtime_state.pid_table.dead_letter_hook = recordingDeadLetterHook;
+    return runtime_state.dead_letter_sink_bits.swap(context.record.pcb.pid.toBits(), .acq_rel);
+}
+
+/// Release the dead-letter sink IF the calling process holds it (the
+/// `Process.unregister` symmetry): a compare-and-swap from the caller's
+/// bits to 0. Returns 1 when a registration was released, 0 otherwise.
+export fn zap_proc_release_dead_letter_sink(process: *anyopaque) callconv(.c) i32 {
+    const context = contextFromHandle(process);
+    const own_bits = context.record.pcb.pid.toBits();
+    const swapped = runtime_state.dead_letter_sink_bits.cmpxchgStrong(own_bits, 0, .acq_rel, .acquire);
+    return if (swapped == null) 1 else 0;
+}
+
 export fn zap_proc_send(
     process: *anyopaque,
     target_pid_bits: u64,
@@ -1482,6 +1579,7 @@ export fn zap_proc_send(
 ) callconv(.c) i32 {
     const context = contextFromHandle(process);
     const target = concurrency.Pid.fromBits(target_pid_bits);
+    last_dead_letter_reason = null;
 
     var fragment = mailbox_module.Fragment{};
     var payload_block: ?*LedgerBlock = null;
@@ -1506,6 +1604,7 @@ export fn zap_proc_send(
         .dead_lettered => blk: {
             // Nothing was enqueued; the payload block has no consumer.
             if (payload_block) |block| runtime_state.ledger.free(block);
+            forwardDeadLetterToSink(context, target_pid_bits);
             break :blk ZapProcStatus.dead_lettered;
         },
     };

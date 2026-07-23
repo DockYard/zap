@@ -926,6 +926,34 @@ pub struct Process {
   }
 
   @doc = """
+    Installs the CALLING process as the runtime's DEAD-LETTER SINK (plan
+    item 5.3): from now on every dead-lettered user send — a send to a
+    dead, stale, or torn-down pid — forwards a
+    `%Process.DeadLetter{target, reason}` metadata message to this
+    process, interleaved with its ordinary mail (see `Process.DeadLetter`
+    for the loop and the reason vocabulary). One sink at a time: a later
+    install replaces the current one; returns `true` when no prior sink
+    was replaced. The registration is NOT auto-released at exit — a dead
+    sink is skipped silently — so a supervised sink should re-install on
+    restart.
+    """
+
+  pub fn dead_letter_sink() -> Bool {
+    :zig.ProcessRuntime.install_dead_letter_sink(:remote_node, :slot_out_of_range, :generation_mismatch, :slot_not_occupied, :model_mismatch, :teardown_race)
+  }
+
+  @doc = """
+    Releases the dead-letter sink if the calling process holds it — the
+    `Process.unregister` symmetry (idempotent: releasing a sink this
+    process does not hold is a `false`-returning no-op). Returns whether
+    a registration was removed.
+    """
+
+  pub fn release_dead_letter_sink() -> Bool {
+    :zig.ProcessRuntime.release_dead_letter_sink()
+  }
+
+  @doc = """
     Blocking, NON-CONSUMING peek of the next mailbox event's kind — the
     stream-order dispatcher for loops that handle user messages and
     signals together (plan item 5.5; see `Process.Event` for the
