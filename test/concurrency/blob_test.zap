@@ -103,10 +103,10 @@ pub struct Concurrency.BlobTest {
       base = Blob.live_count()
       child = Process.spawn(&Concurrency.BlobTest.blob_reader_entry/0)
       _monitor_ref = Process.monitor(child)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
 
       blob = Blob.new("shared, not copied")
-      _sent = Process.send((Pid.of(child) :: Pid(Blob)), blob)
+      _sent = Process.send((Pid.of(child.raw) :: Pid(Blob)), blob)
 
       # The child reports what IT observed of the received blob.
       child_identity = Process.receive_raw(u64)
@@ -146,10 +146,10 @@ pub struct Concurrency.BlobTest {
       base = Blob.live_count()
       child = Process.spawn(&Concurrency.BlobTest.blob_reader_entry/0, Memory.Arena)
       _monitor_ref = Process.monitor(child)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
 
       blob = Blob.new("cross-model bytes")
-      _sent = Process.send((Pid.of(child) :: Pid(Blob)), blob)
+      _sent = Process.send((Pid.of(child.raw) :: Pid(Blob)), blob)
 
       child_identity = Process.receive_raw(u64)
       child_size = Process.receive_raw(i64)
@@ -172,10 +172,10 @@ pub struct Concurrency.BlobTest {
       base = Blob.live_count()
       child = Process.spawn(&Concurrency.BlobTest.move_reader_entry/0)
       _monitor_ref = Process.monitor(child)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
 
       blob = Blob.new("moved away")
-      _sent = Process.send_move((Pid.of(child) :: Pid(Blob)), blob)
+      _sent = Process.send_move((Pid.of(child.raw) :: Pid(Blob)), blob)
 
       # The child (now the SOLE holder — our reference was relinquished by
       # the move) reports the count it observed, then dies; its teardown
@@ -193,7 +193,7 @@ pub struct Concurrency.BlobTest {
       _down = Process.await_signal()   # the victim is fully dead
 
       blob = Blob.new("undeliverable")
-      sent = Process.send((Pid.of(victim) :: Pid(Blob)), blob)
+      sent = Process.send((Pid.of(victim.raw) :: Pid(Blob)), blob)
       assert(sent == false)            # Erlang dead-letter semantics — not an error
 
       # The flight reference was undone: we are the sole holder, and
@@ -209,7 +209,7 @@ pub struct Concurrency.BlobTest {
       base = Blob.live_count()
       producer = Process.spawn(&Concurrency.BlobTest.blob_producer_entry/0)
       _monitor_ref = Process.monitor(producer)
-      _channel = Process.send(Process.pid(u64, producer), Process.self())
+      _channel = Process.send(producer, Process.self())
 
       blob = receive Blob {
         b -> b
@@ -360,8 +360,8 @@ pub struct Concurrency.BlobTest {
       storm_size = 200
       consumer = Process.spawn(&Concurrency.BlobTest.storm_consumer_entry/0)
       _monitor_ref = Process.monitor(consumer)
-      _channel = Process.send(Process.pid(u64, consumer), Process.self())
-      _count = Process.send(Process.pid(i64, consumer), storm_size)
+      _channel = Process.send(consumer, Process.self())
+      _count = Process.send((Pid.of(consumer.raw) :: Pid(i64)), storm_size)
 
       _sent = Concurrency.BlobTest.send_storm(consumer, storm_size)
 
@@ -389,10 +389,10 @@ pub struct Concurrency.BlobTest {
     blob = receive Blob {
       b -> b
     }
-    _identity_sent = Process.send(Process.pid(u64, parent), Blob.identity(blob))
-    _size_sent = Process.send(Process.pid(i64, parent), Blob.size(blob))
-    _byte_sent = Process.send(Process.pid(i64, parent), Blob.at(blob, 0))
-    _count_sent = Process.send(Process.pid(i64, parent), Blob.ref_count(blob))
+    _identity_sent = Process.send((Pid.of(parent) :: Pid(u64)), Blob.identity(blob))
+    _size_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.size(blob))
+    _byte_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.at(blob, 0))
+    _count_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.ref_count(blob))
     nil
   }
 
@@ -407,7 +407,7 @@ pub struct Concurrency.BlobTest {
     blob = receive Blob {
       b -> b
     }
-    _count_sent = Process.send(Process.pid(i64, parent), Blob.ref_count(blob))
+    _count_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.ref_count(blob))
     nil
   }
 
@@ -456,7 +456,7 @@ pub struct Concurrency.BlobTest {
     sentinel = Blob.new("x sentinel")
     successes = Concurrency.BlobTest.read_registry_loop(reads, sentinel, 0)
     _sentinel_released = Blob.release(sentinel)
-    _reported = Process.send(Process.pid(i64, parent), successes)
+    _reported = Process.send((Pid.of(parent) :: Pid(i64)), successes)
     nil
   }
 
@@ -526,8 +526,8 @@ pub struct Concurrency.BlobTest {
 
   pub fn spawn_registry_readers(count :: i64, reads :: i64) -> Bool {
     reader = Process.spawn(&Concurrency.BlobTest.registry_reader_entry/0)
-    _channel = Process.send(Process.pid(u64, reader), Process.self())
-    _budget = Process.send(Process.pid(i64, reader), reads)
+    _channel = Process.send(reader, Process.self())
+    _budget = Process.send((Pid.of(reader.raw) :: Pid(i64)), reads)
     Concurrency.BlobTest.spawn_registry_readers(count - 1, reads)
   }
 
@@ -568,13 +568,13 @@ pub struct Concurrency.BlobTest {
     holder.
     """
 
-  pub fn send_storm(_target :: u64, 0 :: i64) -> Bool {
+  pub fn send_storm(_target :: Pid, 0 :: i64) -> Bool {
     true
   }
 
-  pub fn send_storm(target :: u64, remaining :: i64) -> Bool {
+  pub fn send_storm(target :: Pid, remaining :: i64) -> Bool {
     blob = Blob.new("storm payload bytes")
-    _sent = Process.send((Pid.of(target) :: Pid(Blob)), blob)
+    _sent = Process.send((Pid.of(target.raw) :: Pid(Blob)), blob)
     _released = Blob.release(blob)
     Concurrency.BlobTest.send_storm(target, remaining - 1)
   }
@@ -588,7 +588,7 @@ pub struct Concurrency.BlobTest {
     parent = Process.receive_raw(u64)
     expected = Process.receive_raw(i64)
     total = Concurrency.BlobTest.consume_storm(expected, 0)
-    _reported = Process.send(Process.pid(i64, parent), total)
+    _reported = Process.send((Pid.of(parent) :: Pid(i64)), total)
     nil
   }
 

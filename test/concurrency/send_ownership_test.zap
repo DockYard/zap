@@ -15,7 +15,7 @@ pub struct Concurrency.SendOwnershipTest {
     test("a freshly-constructed owned List sends and round-trips") {
       # `[1, 2, 3]` is a fresh, owned value. The copy-send reads it to
       # serialize; the sender's own end-of-scope release frees it.
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       _sent = Process.send(self_pid, [1, 2, 3])
       received = receive [i64] {
         got -> got
@@ -28,7 +28,7 @@ pub struct Concurrency.SendOwnershipTest {
       # The verifier accepts this because the send does not consume its
       # argument; the runtime confirms the original survives the send.
       original = [10, 20, 30, 40]
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       _sent = Process.send(self_pid, original)
       _received = receive [i64] {
         got -> got
@@ -41,7 +41,7 @@ pub struct Concurrency.SendOwnershipTest {
 
     test("the same value sent twice is read independently by the receiver") {
       original = [7, 8]
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       _first = Process.send(self_pid, original)
       _second = Process.send(self_pid, original)
       first_copy = receive [i64] {
@@ -80,7 +80,7 @@ pub struct Concurrency.SendOwnershipTest {
   # the send. This is the send-boundary shape P2-J7's Phase-2 analysis
   # concludes is sound under copy semantics.
   pub fn forward_and_measure(values :: [i64]) -> i64 {
-    self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+    self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
     _sent = Process.send(self_pid, values)
     _drained = receive [i64] {
       got -> got

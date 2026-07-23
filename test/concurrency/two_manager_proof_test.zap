@@ -29,8 +29,8 @@ pub struct Concurrency.TwoManagerProofTest {
       # proof that two models coexist.
       model_shift = (54 :: u64)
       model_mask = (3 :: u64)
-      arc_model = Integer.band(Integer.bsr(arc_child_bits, model_shift), model_mask)
-      arena_model = Integer.band(Integer.bsr(arena_child_bits, model_shift), model_mask)
+      arc_model = Integer.band(Integer.bsr(arc_child_bits.raw, model_shift), model_mask)
+      arena_model = Integer.band(Integer.bsr(arena_child_bits.raw, model_shift), model_mask)
       assert(arc_model == (0 :: u64))
       assert(arena_model == (1 :: u64))
       assert(arc_model != arena_model)
@@ -51,13 +51,13 @@ pub struct Concurrency.TwoManagerProofTest {
       # Arena process routed through ARC's allocate, or ARC retain/release emitted
       # on Arena cells), this workload would corrupt or panic rather than return
       # the checksum.
-      arc_pid = Process.pid(u64, arc_child_bits)
-      _arc_ready = Process.send(arc_pid, Process.self())
+      arc_pid = (Pid.of(arc_child_bits.raw) :: Pid(u64))
+      _arc_ready = Process.send(arc_pid, Process.self().raw)
       arc_checksum = Process.receive_raw(i64)
       assert(arc_checksum == 1000)
 
-      arena_pid = Process.pid(u64, arena_child_bits)
-      _arena_ready = Process.send(arena_pid, Process.self())
+      arena_pid = (Pid.of(arena_child_bits.raw) :: Pid(u64))
+      _arena_ready = Process.send(arena_pid, Process.self().raw)
       arena_checksum = Process.receive_raw(i64)
       assert(arena_checksum == 1000)
 

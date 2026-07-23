@@ -58,9 +58,9 @@
   """
 
 pub struct Task(result_type) {
-  pid :: u64
-  ref :: u64
-  owner :: u64
+  pid :: Pid
+  ref :: Process.Ref
+  owner :: Pid
 
   @doc = """
     Spawns `entry` (a named or capture-less zero-parameter function
@@ -100,11 +100,11 @@ pub struct Task(result_type) {
     `{pid, ref}`.
     """
 
-  pub fn async_start(entry :: fn() -> result_type, spawned :: {u64, u64}) -> Task(result_type) {
+  pub fn async_start(entry :: fn() -> result_type, spawned :: {Pid, Process.Ref}) -> Task(result_type) {
     {worker, ref} = spawned
-    _mark_bound = :zig.ProcessRuntime.receive_mark_bind(ref)
+    _mark_bound = :zig.ProcessRuntime.receive_mark_bind(ref.raw)
     handshake = %Task.Handshake{owner: Process.self(), ref: ref}
-    _handshake_sent = Process.send((Pid.of(worker) :: Pid(Task.Handshake)), handshake)
+    _handshake_sent = Process.send((Pid.of(worker.raw) :: Pid(Task.Handshake)), handshake)
     %Task(result_type){pid: worker, ref: ref, owner: Process.self()}
   }
 
@@ -119,7 +119,7 @@ pub struct Task(result_type) {
   pub fn serve(entry :: fn() -> result_type) -> Nil {
     handshake = receive Task.Handshake { h -> h }
     result = entry()
-    _reply_sent = :zig.ProcessRuntime.send_correlated(handshake.owner, handshake.ref, result)
+    _reply_sent = :zig.ProcessRuntime.send_correlated(handshake.owner.raw, handshake.ref.raw, result)
     nil
   }
 
@@ -145,18 +145,18 @@ pub struct Task(result_type) {
     """
 
   pub fn await(task :: Task(result_type), timeout_milliseconds :: i64) -> result_type {
-    case task.owner == Process.self() {
+    case task.owner.raw == Process.self().raw {
       false -> Process.exit_with(:not_owner)
       true ->
         {
-          outcome = :zig.ProcessRuntime.await_correlated(task.ref, timeout_milliseconds)
+          outcome = :zig.ProcessRuntime.await_correlated(task.ref.raw, timeout_milliseconds)
           case outcome {
             0 ->
               {
                 value = (:zig.ProcessRuntime.take_correlated_message() :: result_type)
                 # Elixir demonitor(ref, [:flush]): the worker exits right
                 # after replying, and its :normal DOWN must never linger.
-                _flushed = :zig.ProcessRuntime.demonitor_flush(task.ref)
+                _flushed = :zig.ProcessRuntime.demonitor_flush(task.ref.raw)
                 value
               }
             1 ->
@@ -169,7 +169,7 @@ pub struct Task(result_type) {
               }
             _ ->
               {
-                _flushed = :zig.ProcessRuntime.demonitor_flush(task.ref)
+                _flushed = :zig.ProcessRuntime.demonitor_flush(task.ref.raw)
                 Process.exit_with(:timeout)
               }
           }

@@ -1,7 +1,7 @@
 @doc = """
   `Process.DeadLetter` — the metadata message a DEAD-LETTER SINK receives
-  for every dead-lettered user send (concurrency plan item 5.3): the raw
-  pid bits the failed send was addressed to, and the precise reason —
+  for every dead-lettered user send (concurrency plan item 5.3): the handle
+  the failed send was addressed to, and the precise reason —
   `:generation_mismatch` (the common stale/dead-pid case),
   `:slot_not_occupied`, `:slot_out_of_range`, `:model_mismatch`,
   `:remote_node`, or `:teardown_race` (the target died between the
@@ -22,6 +22,6 @@
   """
 
 pub struct Process.DeadLetter {
-  target :: u64
+  target :: Pid
   reason :: Atom
 }

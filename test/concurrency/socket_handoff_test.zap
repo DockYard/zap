@@ -69,7 +69,7 @@ pub struct Concurrency.SocketHandoffTest {
     _monitor_ref = Process.monitor(child)
     # Hand the ACCEPTED server socket to the child. `server` is CONSUMED here —
     # a use after this move is a compile error (the S3 exactly-one-owner tooth).
-    _moved = Process.send_move((Pid.of(child) :: Pid(Socket)), server)
+    _moved = Process.send_move((Pid.of(child.raw) :: Pid(Socket)), server)
 
     # Drive the echo through OUR end (`client`): the child now owns `server`,
     # reads these bytes off it, and writes them straight back.

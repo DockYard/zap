@@ -17,7 +17,7 @@ pub struct Concurrency.OrcMoveTest {
       # (~16 KB cell → the page-backed large path), DETACHES it through ORC's
       # relocate slot, and the ARC parent ADOPTS it — exhaustive lookups prove
       # the cell crossed intact with no rebuild.
-      producer = Process.pid(u64, Process.spawn(&Concurrency.OrcMoveTest.orc_map_producer/0, Memory.ORC))
+      producer = Process.spawn(&Concurrency.OrcMoveTest.orc_map_producer/0, Memory.ORC)
       _channel = Process.send(producer, Process.self())
       received = receive %{i64 => i64} {
         got -> got
@@ -30,7 +30,7 @@ pub struct Concurrency.OrcMoveTest {
       # The reverse direction: ARC detach, ORC adopt (the block joins the ORC
       # child's SlabHeap large list, so the child's release reclaims it on its
       # own heap). The child verifies all 400 entries and reports the verdict.
-      child = Process.pid(u64, Process.spawn(&Concurrency.OrcMoveTest.orc_map_verifier/0, Memory.ORC))
+      child = Process.spawn(&Concurrency.OrcMoveTest.orc_map_verifier/0, Memory.ORC)
       _channel = Process.send(child, Process.self())
       big = Concurrency.OrcMoveTest.build_map(%{}, 400)
       _sent = Process.send_move((Pid.of(child.raw) :: Pid(%{i64 => i64})), big)
@@ -44,13 +44,13 @@ pub struct Concurrency.OrcMoveTest {
       # Both heaps are ORC SlabHeaps: ORC detach + ORC adopt. The receiver is
       # spawned first and acknowledges readiness BEFORE the producer exists,
       # so its typed receives can never interleave with the moved payload.
-      receiver = Process.pid(u64, Process.spawn(&Concurrency.OrcMoveTest.orc_list_receiver/0, Memory.ORC))
+      receiver = Process.spawn(&Concurrency.OrcMoveTest.orc_list_receiver/0, Memory.ORC)
       _channel = Process.send(receiver, Process.self())
       ready = receive Bool {
         ok -> ok
       }
       assert(ready)
-      producer = Process.pid(u64, Process.spawn(&Concurrency.OrcMoveTest.orc_list_producer/0, Memory.ORC))
+      producer = Process.spawn(&Concurrency.OrcMoveTest.orc_list_producer/0, Memory.ORC)
       _target = Process.send(producer, receiver.raw)
       total = receive i64 {
         n -> n

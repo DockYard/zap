@@ -769,9 +769,26 @@ pub fn exprToCtValue(
             return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "<<>>" }, meta, args, &owner);
         },
         .function_ref => |v| {
-            const name: CtValue = .{ .atom = interner.get(v.function) };
-            const arity: CtValue = .{ .int = @intCast(v.arity) };
-            const args = try makeListWithTemporaryChildren(alloc, store, &.{ name, arity });
+            // `{:&, meta, [name, arity]}` for a local capture, with the
+            // qualifying struct name appended as a parts list —
+            // `{:&, meta, [name, arity, [:Part1, :Part2]]}` — when the
+            // capture is qualified (`&Mod.Sub.fn/arity`). Without the
+            // third element the round-trip erased the qualifier, so a
+            // qualified capture passed through any macro decoded as a
+            // LOCAL reference.
+            var arg_vals = TemporaryCtValueList.init(alloc, store);
+            defer arg_vals.deinit();
+            try arg_vals.append(.{ .atom = interner.get(v.function) });
+            try arg_vals.append(.{ .int = @intCast(v.arity) });
+            if (v.struct_name) |struct_name| {
+                var part_vals = TemporaryCtValueList.init(alloc, store);
+                defer part_vals.deinit();
+                for (struct_name.parts) |part| {
+                    try part_vals.append(CtValue{ .atom = interner.get(part) });
+                }
+                try arg_vals.append(try part_vals.toCtList());
+            }
+            const args = try arg_vals.toCtList();
             var owner = TemporaryCtValueOwner.init(alloc, store);
             defer owner.deinit();
             try owner.adopt(args);
@@ -3371,13 +3388,34 @@ fn ctValueToExprBudgeted(
 
     // Function reference: {:&, meta, [name, arity]}
     if (std.mem.eql(u8, form_name, "&")) {
-        if (arg_elems.len == 2 and arg_elems[0] == .atom and arg_elems[1] == .int) {
+        if ((arg_elems.len == 2 or arg_elems.len == 3) and arg_elems[0] == .atom and arg_elems[1] == .int) {
             const function_name = try interner.intern(arg_elems[0].atom);
             const arity = try checkedCtInt(u32, arg_elems[1].int);
+            // Optional third element: the qualifying struct name as a
+            // list of part atoms (see the encoder) — restores the
+            // qualifier a `&Mod.Sub.fn/arity` capture carries.
+            var struct_name: ?ast.StructName = null;
+            if (arg_elems.len == 3 and arg_elems[2] == .list and arg_elems[2].list.elems.len > 0) {
+                const part_elems = arg_elems[2].list.elems;
+                const part_slice = try alloc.alloc(ast.StringId, part_elems.len);
+                var all_atoms = true;
+                for (part_elems, 0..) |part, part_index| {
+                    if (part != .atom) {
+                        all_atoms = false;
+                        break;
+                    }
+                    part_slice[part_index] = try interner.intern(part.atom);
+                }
+                if (all_atoms) {
+                    struct_name = .{ .parts = part_slice, .span = node_meta.span };
+                } else {
+                    alloc.free(part_slice);
+                }
+            }
             const expr = try alloc.create(ast.Expr);
             expr.* = .{ .function_ref = .{
                 .meta = node_meta,
-                .struct_name = null,
+                .struct_name = struct_name,
                 .function = function_name,
                 .arity = arity,
             } };
@@ -6471,6 +6509,67 @@ test "ctValueToExpr rejects negative function-ref arity" {
     const value = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &tuple_elems } };
 
     try std.testing.expectError(error.InvalidCtValueInteger, ctValueToExpr(alloc, &interner, value));
+}
+
+test "function_ref round-trip preserves the qualifying struct name" {
+    // A qualified capture (`&Mod.Sub.fn/0`) must decode back with its
+    // struct name intact — the spawn macro's `@receives` reflection
+    // resolves the target struct from these parts, and a dropped
+    // qualifier silently rebinds the capture as a LOCAL reference.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const parts = [_]ast.StringId{
+        try interner.intern("Concurrency"),
+        try interner.intern("TypedSpawnHelper"),
+    };
+    const orig = try alloc.create(ast.Expr);
+    orig.* = .{ .function_ref = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0, .line = 1, .col = 1, .source_id = null } },
+        .struct_name = .{ .parts = &parts, .span = .{ .start = 0, .end = 0, .line = 1, .col = 1, .source_id = null } },
+        .function = try interner.intern("doubler_entry"),
+        .arity = 0,
+    } };
+
+    const ct = try exprToCtValue(alloc, &interner, &store, orig);
+    const back = try ctValueToExpr(alloc, &interner, ct);
+
+    try std.testing.expect(back.* == .function_ref);
+    try std.testing.expectEqualStrings("doubler_entry", interner.get(back.function_ref.function));
+    try std.testing.expectEqual(@as(u32, 0), back.function_ref.arity);
+    const back_name = back.function_ref.struct_name orelse return error.TestExpectedStructName;
+    try std.testing.expectEqual(@as(usize, 2), back_name.parts.len);
+    try std.testing.expectEqualStrings("Concurrency", interner.get(back_name.parts[0]));
+    try std.testing.expectEqualStrings("TypedSpawnHelper", interner.get(back_name.parts[1]));
+}
+
+test "function_ref round-trip keeps a local capture unqualified" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const orig = try alloc.create(ast.Expr);
+    orig.* = .{ .function_ref = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0, .line = 1, .col = 1, .source_id = null } },
+        .struct_name = null,
+        .function = try interner.intern("local_entry"),
+        .arity = 2,
+    } };
+
+    const ct = try exprToCtValue(alloc, &interner, &store, orig);
+    const back = try ctValueToExpr(alloc, &interner, ct);
+
+    try std.testing.expect(back.* == .function_ref);
+    try std.testing.expect(back.function_ref.struct_name == null);
+    try std.testing.expectEqualStrings("local_entry", interner.get(back.function_ref.function));
+    try std.testing.expectEqual(@as(u32, 2), back.function_ref.arity);
 }
 
 test "ctValueToExpr rejects negative span metadata integers" {

@@ -26,11 +26,11 @@ pub struct Concurrency.ArenaServerTest {
   describe("proven flat server loop — the bounded-heap headline") {
     test("a flat Memory.Arena server's heap stays EXACTLY bounded across 10_000 messages") {
       server = Process.spawn(&Concurrency.ArenaServerTest.flat_server_entry/0, Memory.Arena)
-      _channel = Process.send(Process.pid(u64, server), Process.self())
+      _channel = Process.send(server, Process.self())
 
       # Warm up past the first-iteration watermark capture, then sample.
       _warm = Concurrency.ArenaServerTest.send_work(server, 100)
-      _ask1 = Process.send(Process.pid(i64, server), 0)
+      _ask1 = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
       baseline = receive u64 {
         bytes -> bytes
       }
@@ -40,12 +40,12 @@ pub struct Concurrency.ArenaServerTest {
       # grows the bulk set by megabytes (BULK_OR_NEVER frees only at
       # death); with it, every iteration reclaims to the watermark.
       _storm = Concurrency.ArenaServerTest.send_work(server, 10000)
-      _ask2 = Process.send(Process.pid(i64, server), 0)
+      _ask2 = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
       after_storm = receive u64 {
         bytes -> bytes
       }
 
-      _stop = Process.send(Process.pid(i64, server), -1)
+      _stop = Process.send((Pid.of(server.raw) :: Pid(i64)), -1)
 
       # The arena reserved SOMETHING (the accounting is live)…
       assert(baseline > 0)
@@ -59,7 +59,7 @@ pub struct Concurrency.ArenaServerTest {
   describe("rejected accumulating loop — the soundness gate holds") {
     test("state retained across iterations survives 1_000 messages (no unsound reset)") {
       server = Process.spawn(&Concurrency.ArenaServerTest.acc_server_entry/0, Memory.Arena)
-      _channel = Process.send(Process.pid(u64, server), Process.self())
+      _channel = Process.send(server, Process.self())
 
       # 1,000 retained values. The accumulating loop's receive site is
       # conservatively REJECTED by the proof (its accumulator is a
@@ -67,11 +67,11 @@ pub struct Concurrency.ArenaServerTest {
       # a wrong reset here would free the live accumulator out from under
       # the loop (use-after-free), and the checksum below would be garbage.
       _fill = Concurrency.ArenaServerTest.send_work(server, 1000)
-      _ask = Process.send(Process.pid(i64, server), 0)
+      _ask = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
       report = receive i64 {
         checksum -> checksum
       }
-      _stop = Process.send(Process.pid(i64, server), -1)
+      _stop = Process.send((Pid.of(server.raw) :: Pid(i64)), -1)
 
       # length(1000) * 10_000_000 + sum(1..1000) = 10_000_000_000 + 500_500.
       assert(report == 10000500500)
@@ -81,12 +81,12 @@ pub struct Concurrency.ArenaServerTest {
   describe("the proof is per receive site, not per process") {
     test("one process: an unproven accumulating phase, then a proven flat phase with a bounded heap") {
       server = Process.spawn(&Concurrency.ArenaServerTest.mixed_entry/0, Memory.Arena)
-      _channel = Process.send(Process.pid(u64, server), Process.self())
+      _channel = Process.send(server, Process.self())
 
       # Phase 1 (accumulating helper loop — unproven receive): 200 values
       # collected across iterations, reported intact.
       _fill = Concurrency.ArenaServerTest.send_work(server, 200)
-      _seal = Process.send(Process.pid(i64, server), 0)
+      _seal = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
       collected_checksum = receive i64 {
         checksum -> checksum
       }
@@ -96,16 +96,16 @@ pub struct Concurrency.ArenaServerTest {
       # Phase 2 (flat loop in the SAME process — proven receive): heap
       # bytes hold exactly steady across 2,000 allocating messages.
       _warm = Concurrency.ArenaServerTest.send_work(server, 100)
-      _ask1 = Process.send(Process.pid(i64, server), 0)
+      _ask1 = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
       flat_baseline = receive u64 {
         bytes -> bytes
       }
       _storm = Concurrency.ArenaServerTest.send_work(server, 2000)
-      _ask2 = Process.send(Process.pid(i64, server), 0)
+      _ask2 = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
       flat_after = receive u64 {
         bytes -> bytes
       }
-      _stop = Process.send(Process.pid(i64, server), -1)
+      _stop = Process.send((Pid.of(server.raw) :: Pid(i64)), -1)
       assert(flat_baseline > 0)
       assert(flat_after == flat_baseline)
     }
@@ -141,7 +141,7 @@ pub struct Concurrency.ArenaServerTest {
           # read without work would report 0 and prove nothing about the
           # STAT accounting being alive).
           _work = Concurrency.ArenaServerTest.build_and_sum(1, 50)
-          _reported = Process.send(Process.pid(u64, parent), Process.heap_bytes())
+          _reported = Process.send((Pid.of(parent) :: Pid(u64)), Process.heap_bytes())
           Concurrency.ArenaServerTest.flat_loop(parent)
         }
       work ->
@@ -174,7 +174,7 @@ pub struct Concurrency.ArenaServerTest {
       0 ->
         {
           checksum = List.length(acc) * 10000000 + Concurrency.ArenaServerTest.sum_list(acc, List.length(acc), 0)
-          _reported = Process.send(Process.pid(i64, parent), checksum)
+          _reported = Process.send((Pid.of(parent) :: Pid(i64)), checksum)
           Concurrency.ArenaServerTest.acc_loop(parent, acc)
         }
       work -> Concurrency.ArenaServerTest.acc_loop(parent, List.push(acc, work))
@@ -192,7 +192,7 @@ pub struct Concurrency.ArenaServerTest {
     # (correctly, conservatively) disqualify the shared flat loop for every
     # caller, since the proof is per function, not per activation.
     checksum = Concurrency.ArenaServerTest.collect_phase([])
-    _reported = Process.send(Process.pid(i64, parent), checksum)
+    _reported = Process.send((Pid.of(parent) :: Pid(i64)), checksum)
     # Phase 2: the PROVEN flat loop, in the same process.
     Concurrency.ArenaServerTest.flat_loop(parent)
   }
@@ -214,16 +214,16 @@ pub struct Concurrency.ArenaServerTest {
   # -- shared helpers -----------------------------------------------------------
 
   # Send `count` work messages (1..count) to `server`.
-  pub fn send_work(server :: u64, count :: i64) -> Bool {
+  pub fn send_work(server :: Pid, count :: i64) -> Bool {
     Concurrency.ArenaServerTest.send_work_from(server, 1, count)
   }
 
-  fn send_work_from(server :: u64, next :: i64, remaining :: i64) -> Bool {
+  fn send_work_from(server :: Pid, next :: i64, remaining :: i64) -> Bool {
     case remaining == 0 {
       true -> true
       false ->
         {
-          _sent = Process.send(Process.pid(i64, server), next)
+          _sent = Process.send((Pid.of(server.raw) :: Pid(i64)), next)
           Concurrency.ArenaServerTest.send_work_from(server, next + 1, remaining - 1)
         }
     }

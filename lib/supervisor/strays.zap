@@ -8,7 +8,7 @@
   child death is handled as if its exit had arrived at the loop (restart
   policy, intensity charge), and a collected non-child signal (the
   supervisor's own parent terminating it) is honored as a shutdown order.
-  Two index-aligned lists: `froms` holds each signal's sender pid bits,
+  Two index-aligned lists: `froms` holds each signal's sender handle,
   `reasons` its reason atom. Practically bounded by the supervisor's
   link/monitor fan-in (its children plus the parent's one shutdown signal);
   an adversarial `exit_signal` spammed at the supervisor during a sweep
@@ -18,6 +18,6 @@
   """
 
 pub struct Supervisor.Strays {
-  froms :: List(u64)
+  froms :: List(Pid)
   reasons :: List(Atom)
 }

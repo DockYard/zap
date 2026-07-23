@@ -6783,7 +6783,7 @@ test "ZIR concurrency: Process.send rejects a message whose type mismatches the 
     try expectGatedCompileFailsWithDiagnostic(
         \\pub struct TestProg {
         \\  pub fn main() -> u8 {
-        \\    echo = Process.pid(i64, Process.self())
+        \\    echo = (Pid.of(Process.self().raw) :: Pid(i64))
         \\    _sent = Process.send(echo, "hi")
         \\    0
         \\  }
@@ -6830,7 +6830,7 @@ test "ZIR concurrency: Process.send_move consumes its message — a use after th
         \\pub struct TestProg {
         \\  pub fn main() -> u8 {
         \\    values = List.new_filled(3, 0 :: i64)
-        \\    echo = (Pid.of(Process.self()) :: Pid(List(i64)))
+        \\    echo = (Pid.of(Process.self().raw) :: Pid(List(i64)))
         \\    _sent = Process.send_move(echo, values)
         \\    _reuse = values
         \\    0
@@ -6852,7 +6852,7 @@ test "ZIR concurrency: Process.send_move of a Map consumes it too — use-after-
         \\pub struct TestProg {
         \\  pub fn main() -> u8 {
         \\    table = %{1 => 10, 2 => 20}
-        \\    echo = (Pid.of(Process.self()) :: Pid(%{i64 => i64}))
+        \\    echo = (Pid.of(Process.self().raw) :: Pid(%{i64 => i64}))
         \\    _sent = Process.send_move(echo, table)
         \\    _reuse = table
         \\    0
@@ -6880,7 +6880,7 @@ test "ZIR concurrency: a live Socket is MOVE-ONLY — a plain copy-Process.send 
         \\  pub fn main() -> u8 {
         \\    case Socket.listen(Socket.Address.loopback(0), 1) {
         \\      Result.Ok(listener) -> {
-        \\        echo = (Pid.of(Process.self()) :: Pid(Socket.Listener))
+        \\        echo = (Pid.of(Process.self().raw) :: Pid(Socket.Listener))
         \\        _sent = Process.send(echo, listener)
         \\        _closed = Socket.Listener.close(listener)
         \\        0
@@ -6906,7 +6906,7 @@ test "ZIR concurrency: a Socket move-sends cleanly — Process.send_move of a so
         \\  pub fn main() -> u8 {
         \\    case Socket.listen(Socket.Address.loopback(0), 1) {
         \\      Result.Ok(listener) -> {
-        \\        echo = (Pid.of(Process.self()) :: Pid(Socket.Listener))
+        \\        echo = (Pid.of(Process.self().raw) :: Pid(Socket.Listener))
         \\        _sent = Process.send_move(echo, listener)
         \\        0
         \\      }
@@ -6935,7 +6935,7 @@ test "ZIR concurrency: Process.send_move consumes a Socket — a use after the h
         \\  pub fn main() -> u8 {
         \\    case Socket.listen(Socket.Address.loopback(0), 1) {
         \\      Result.Ok(listener) -> {
-        \\        echo = (Pid.of(Process.self()) :: Pid(Socket.Listener))
+        \\        echo = (Pid.of(Process.self().raw) :: Pid(Socket.Listener))
         \\        _sent = Process.send_move(echo, listener)
         \\        _reuse = Socket.Listener.close(listener)
         \\        0
@@ -7012,8 +7012,8 @@ test "ZIR concurrency: Socket.fold recv-arena back-edge gate is UAF-safe across 
         \\
         \\  fn shape_after_listen(shape :: Atom, listener :: Socket.Listener) -> Atom {
         \\    port = Socket.Listener.local_port(listener)
-        \\    feeder_bits = Process.spawn(&TestProg.feeder_entry/0)
-        \\    _s = Process.send(Process.pid(i64, feeder_bits), port)
+        \\    feeder = Process.spawn(&TestProg.feeder_entry/0)
+        \\    _s = Process.send((Pid.of(feeder.raw) :: Pid(i64)), port)
         \\    case Socket.accept(listener) {
         \\      Result.Ok(server) -> TestProg.shape_fold(shape, listener, server)
         \\      Result.Error(_e) -> :accept_failed
@@ -7184,7 +7184,7 @@ test "ZIR concurrency: Process.pid rejects an unsendable message-type token" {
     try expectGatedCompileFailsWithDiagnostic(
         \\pub struct TestProg {
         \\  pub fn main() -> u8 {
-        \\    _p = Process.pid(String, Process.self())
+        \\    _p = Process.pid(String, Process.self().raw)
         \\    0
         \\  }
         \\}
@@ -7324,7 +7324,7 @@ test "ZIR concurrency: Process.send rejects a value outside the typed Pid(M) uni
         \\    Pong
         \\  }
         \\  pub fn main() -> u8 {
-        \\    server = (Pid.of(Process.self()) :: Pid(Signal))
+        \\    server = (Pid.of(Process.self().raw) :: Pid(Signal))
         \\    _sent = Process.send(server, "hi")
         \\    0
         \\  }

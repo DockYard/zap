@@ -27,7 +27,7 @@ pub struct Concurrency.TaskTest {
       _value = Task.await(task)
       # If the worker's :normal DOWN lingered, this steady-state receive
       # would hit it first and dead-letter the process.
-      _self_sent = Process.send(Process.pid(i64, Process.self()), 99)
+      _self_sent = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 99)
       got = receive i64 { n -> n }
       assert(got == 99)
     }
@@ -53,7 +53,7 @@ pub struct Concurrency.TaskTest {
       # reply cannot sit at OUR mailbox head when we await the signal.
       assert(Task.await(task) == 7)
       {helper, _helper_ref} = Process.spawn_monitor(&Concurrency.TaskTest.non_owner_await_entry/0)
-      _task_sent = Process.send((Pid.of(helper) :: Pid(Task(i64))), task)
+      _task_sent = Process.send((Pid.of(helper.raw) :: Pid(Task(i64))), task)
       reason = Process.await_signal()
       assert(reason == :not_owner)
     }

@@ -42,9 +42,9 @@ pub struct Concurrency.StringBlobTest {
       base = Blob.live_count()
       child = Process.spawn(&Concurrency.StringBlobTest.echo_length_entry/0)
       _monitor_ref = Process.monitor(child)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
 
-      _sent = Process.send((Pid.of(child) :: Pid(String)), "small payload")
+      _sent = Process.send((Pid.of(child.raw) :: Pid(String)), "small payload")
       assert(Blob.live_count() == base)
 
       echoed_length = Process.receive_raw(i64)
@@ -72,10 +72,10 @@ pub struct Concurrency.StringBlobTest {
       base = Blob.live_count()
       child = Process.spawn(&Concurrency.StringBlobTest.reader_entry/0)
       _monitor_ref = Process.monitor(child)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
 
       payload = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(child) :: Pid(String)), payload)
+      _sent = Process.send((Pid.of(child.raw) :: Pid(String)), payload)
 
       child_length = Process.receive_raw(i64)
       child_identity = Process.receive_raw(u64)
@@ -103,12 +103,12 @@ pub struct Concurrency.StringBlobTest {
       forwarder = Process.spawn(&Concurrency.StringBlobTest.forwarder_entry/0)
       _forwarder_monitor = Process.monitor(forwarder)
 
-      _reply_channel = Process.send(Process.pid(u64, forwarder), Process.self())
-      _target_channel = Process.send(Process.pid(u64, forwarder), final_reader)
-      _check_channel = Process.send(Process.pid(u64, final_reader), Process.self())
+      _reply_channel = Process.send(forwarder, Process.self())
+      _target_channel = Process.send((Pid.of(forwarder.raw) :: Pid(u64)), final_reader.raw)
+      _check_channel = Process.send(final_reader, Process.self())
 
       payload = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(forwarder) :: Pid(String)), payload)
+      _sent = Process.send((Pid.of(forwarder.raw) :: Pid(String)), payload)
 
       # The forwarder reports the identity it held; the final reader
       # reports whether ITS received string has that same identity and
@@ -140,12 +140,12 @@ pub struct Concurrency.StringBlobTest {
       forwarder = Process.spawn(&Concurrency.StringBlobTest.forwarder_entry/0, Memory.Arena)
       _forwarder_monitor = Process.monitor(forwarder)
 
-      _reply_channel = Process.send(Process.pid(u64, forwarder), Process.self())
-      _target_channel = Process.send(Process.pid(u64, forwarder), final_reader)
-      _check_channel = Process.send(Process.pid(u64, final_reader), Process.self())
+      _reply_channel = Process.send(forwarder, Process.self())
+      _target_channel = Process.send((Pid.of(forwarder.raw) :: Pid(u64)), final_reader.raw)
+      _check_channel = Process.send(final_reader, Process.self())
 
       payload = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(forwarder) :: Pid(String)), payload)
+      _sent = Process.send((Pid.of(forwarder.raw) :: Pid(String)), payload)
 
       forwarder_identity = Process.receive_raw(u64)
       identity_matched = Process.receive_raw(i64)
@@ -169,9 +169,9 @@ pub struct Concurrency.StringBlobTest {
       _consumer_monitor = Process.monitor(consumer)
       producer = Process.spawn(&Concurrency.StringBlobTest.producer_entry/0)
 
-      _consumer_channel = Process.send(Process.pid(u64, consumer), Process.self())
-      _producer_pid = Process.send(Process.pid(u64, consumer), producer)
-      _target_channel = Process.send(Process.pid(u64, producer), consumer)
+      _consumer_channel = Process.send(consumer, Process.self())
+      _producer_pid = Process.send((Pid.of(consumer.raw) :: Pid(u64)), producer.raw)
+      _target_channel = Process.send((Pid.of(producer.raw) :: Pid(u64)), consumer.raw)
 
       # The consumer waits for the producer's DOWN before it reads the
       # queued string, so the bytes it verifies provably outlive their
@@ -189,10 +189,10 @@ pub struct Concurrency.StringBlobTest {
       base = Blob.live_count()
       slicer = Process.spawn(&Concurrency.StringBlobTest.slicer_entry/0)
       _slicer_monitor = Process.monitor(slicer)
-      _channel = Process.send(Process.pid(u64, slicer), Process.self())
+      _channel = Process.send(slicer, Process.self())
 
       huge = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(slicer) :: Pid(String)), huge)
+      _sent = Process.send((Pid.of(slicer.raw) :: Pid(String)), huge)
 
       # The slicer sends back a 16-byte slice (below the threshold → a
       # plain byte-copy, no blob adoption on our side) plus the live count
@@ -219,12 +219,12 @@ pub struct Concurrency.StringBlobTest {
       slicer = Process.spawn(&Concurrency.StringBlobTest.large_slice_forwarder_entry/0)
       _slicer_monitor = Process.monitor(slicer)
 
-      _reply_channel = Process.send(Process.pid(u64, slicer), Process.self())
-      _target_channel = Process.send(Process.pid(u64, slicer), final_reader)
-      _check_channel = Process.send(Process.pid(u64, final_reader), Process.self())
+      _reply_channel = Process.send(slicer, Process.self())
+      _target_channel = Process.send((Pid.of(slicer.raw) :: Pid(u64)), final_reader.raw)
+      _check_channel = Process.send(final_reader, Process.self())
 
       huge = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(slicer) :: Pid(String)), huge)
+      _sent = Process.send((Pid.of(slicer.raw) :: Pid(String)), huge)
 
       # The slicer forwards a LARGE sub-slice (still above the threshold,
       # but not the whole view): the boundary copies it out into a fresh
@@ -241,7 +241,7 @@ pub struct Concurrency.StringBlobTest {
       assert(reader_live == base + 2)
       assert(reader_length == 65536)
 
-      _ack = Process.send(Process.pid(i64, slicer), 1)
+      _ack = Process.send((Pid.of(slicer.raw) :: Pid(i64)), 1)
       _down_one = Process.await_signal()
       _down_two = Process.await_signal()
       assert(Blob.live_count() == base)
@@ -253,10 +253,10 @@ pub struct Concurrency.StringBlobTest {
       base = Blob.live_count()
       appender = Process.spawn(&Concurrency.StringBlobTest.appender_entry/0)
       _appender_monitor = Process.monitor(appender)
-      _channel = Process.send(Process.pid(u64, appender), Process.self())
+      _channel = Process.send(appender, Process.self())
 
       payload = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(appender) :: Pid(String)), payload)
+      _sent = Process.send((Pid.of(appender.raw) :: Pid(String)), payload)
 
       appended_in_place = Process.receive_raw(i64)
       appended_length = Process.receive_raw(i64)
@@ -280,12 +280,12 @@ pub struct Concurrency.StringBlobTest {
       sharer = Process.spawn(&Concurrency.StringBlobTest.share_then_append_entry/0)
       _sharer_monitor = Process.monitor(sharer)
 
-      _reply_channel = Process.send(Process.pid(u64, sharer), Process.self())
-      _target_channel = Process.send(Process.pid(u64, sharer), frozen_reader)
-      _check_channel = Process.send(Process.pid(u64, frozen_reader), Process.self())
+      _reply_channel = Process.send(sharer, Process.self())
+      _target_channel = Process.send((Pid.of(sharer.raw) :: Pid(u64)), frozen_reader.raw)
+      _check_channel = Process.send(frozen_reader, Process.self())
 
       payload = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(sharer) :: Pid(String)), payload)
+      _sent = Process.send((Pid.of(sharer.raw) :: Pid(String)), payload)
 
       # The sharer forwarded its string, THEN appended: the append must
       # have copied (identity changed) because the blob was shared.
@@ -309,10 +309,10 @@ pub struct Concurrency.StringBlobTest {
       base = Blob.live_count()
       grower = Process.spawn(&Concurrency.StringBlobTest.growth_loop_entry/0)
       _grower_monitor = Process.monitor(grower)
-      _channel = Process.send(Process.pid(u64, grower), Process.self())
+      _channel = Process.send(grower, Process.self())
 
       payload = Concurrency.StringBlobTest.large_payload()
-      _sent = Process.send((Pid.of(grower) :: Pid(String)), payload)
+      _sent = Process.send((Pid.of(grower.raw) :: Pid(String)), payload)
 
       in_place_count = Process.receive_raw(i64)
       promoted_count = Process.receive_raw(i64)
@@ -337,8 +337,8 @@ pub struct Concurrency.StringBlobTest {
       base = Blob.live_count()
       consumer = Process.spawn(&Concurrency.StringBlobTest.storm_consumer_entry/0)
       _consumer_monitor = Process.monitor(consumer)
-      _channel = Process.send(Process.pid(u64, consumer), Process.self())
-      _count = Process.send(Process.pid(i64, consumer), 50)
+      _channel = Process.send(consumer, Process.self())
+      _count = Process.send((Pid.of(consumer.raw) :: Pid(i64)), 50)
 
       _sent = Concurrency.StringBlobTest.send_storm(consumer, 50)
 
@@ -385,7 +385,7 @@ pub struct Concurrency.StringBlobTest {
     message = receive String {
       s -> s
     }
-    _reported = Process.send(Process.pid(i64, parent), String.length(message))
+    _reported = Process.send((Pid.of(parent) :: Pid(i64)), String.length(message))
     nil
   }
 
@@ -402,9 +402,9 @@ pub struct Concurrency.StringBlobTest {
     message = receive String {
       s -> s
     }
-    _length_sent = Process.send(Process.pid(i64, parent), String.length(message))
-    _identity_sent = Process.send(Process.pid(u64, parent), String.identity(message))
-    _live_sent = Process.send(Process.pid(i64, parent), Blob.live_count())
+    _length_sent = Process.send((Pid.of(parent) :: Pid(i64)), String.length(message))
+    _identity_sent = Process.send((Pid.of(parent) :: Pid(u64)), String.identity(message))
+    _live_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.live_count())
     nil
   }
 
@@ -422,9 +422,9 @@ pub struct Concurrency.StringBlobTest {
     message = receive String {
       s -> s
     }
-    _identity_reported = Process.send(Process.pid(u64, parent), String.identity(message))
+    _identity_reported = Process.send((Pid.of(parent) :: Pid(u64)), String.identity(message))
     _forwarded = Process.send((Pid.of(target) :: Pid(String)), message)
-    _identity_sent = Process.send(Process.pid(u64, target), String.identity(message))
+    _identity_sent = Process.send((Pid.of(target) :: Pid(u64)), String.identity(message))
     nil
   }
 
@@ -443,9 +443,9 @@ pub struct Concurrency.StringBlobTest {
     }
     upstream_identity = Process.receive_raw(u64)
     matched = Concurrency.StringBlobTest.flag(String.identity(message) == upstream_identity)
-    _match_sent = Process.send(Process.pid(i64, parent), matched)
-    _live_sent = Process.send(Process.pid(i64, parent), Blob.live_count())
-    _length_sent = Process.send(Process.pid(i64, parent), String.length(message))
+    _match_sent = Process.send((Pid.of(parent) :: Pid(i64)), matched)
+    _live_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.live_count())
+    _length_sent = Process.send((Pid.of(parent) :: Pid(i64)), String.length(message))
     nil
   }
 
@@ -474,7 +474,7 @@ pub struct Concurrency.StringBlobTest {
   pub fn survivor_consumer_entry() -> Nil {
     parent = Process.receive_raw(u64)
     producer = Process.receive_raw(u64)
-    _monitor_ref = Process.monitor(producer)
+    _monitor_ref = Process.monitor(Process.handle(producer))
     _producer_down = Process.await_signal()
     message = receive String {
       s -> s
@@ -483,7 +483,7 @@ pub struct Concurrency.StringBlobTest {
     first_ok = String.byte_at(message, 0) == "a"
     last_ok = String.byte_at(message, 131071) == "h"
     survived = Concurrency.StringBlobTest.flag(length_ok and first_ok and last_ok)
-    _reported = Process.send(Process.pid(i64, parent), survived)
+    _reported = Process.send((Pid.of(parent) :: Pid(i64)), survived)
     nil
   }
 
@@ -502,7 +502,7 @@ pub struct Concurrency.StringBlobTest {
     }
     small_slice = String.slice(message, 0, 16)
     _sent = Process.send((Pid.of(parent) :: Pid(String)), small_slice)
-    _live_sent = Process.send(Process.pid(i64, parent), Blob.live_count())
+    _live_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.live_count())
     nil
   }
 
@@ -521,10 +521,10 @@ pub struct Concurrency.StringBlobTest {
     message = receive String {
       s -> s
     }
-    _identity_reported = Process.send(Process.pid(u64, parent), String.identity(message))
+    _identity_reported = Process.send((Pid.of(parent) :: Pid(u64)), String.identity(message))
     large_slice = String.slice(message, 0, 65536)
     _forwarded = Process.send((Pid.of(target) :: Pid(String)), large_slice)
-    _identity_sent = Process.send(Process.pid(u64, target), String.identity(message))
+    _identity_sent = Process.send((Pid.of(target) :: Pid(u64)), String.identity(message))
     # Hold the parent blob until the runner acks (the reader's base+2
     # observation needs both blobs provably live), then die.
     _ack = Process.receive_raw(i64)
@@ -550,10 +550,10 @@ pub struct Concurrency.StringBlobTest {
     in_place = Concurrency.StringBlobTest.flag(String.identity(appended) == identity_before)
     tail = String.slice(appended, String.length(appended) - 5, String.length(appended))
     tail_ok = Concurrency.StringBlobTest.flag(tail == "-tail")
-    _in_place_sent = Process.send(Process.pid(i64, parent), in_place)
-    _length_sent = Process.send(Process.pid(i64, parent), String.length(appended))
-    _tail_sent = Process.send(Process.pid(i64, parent), tail_ok)
-    _live_sent = Process.send(Process.pid(i64, parent), Blob.live_count())
+    _in_place_sent = Process.send((Pid.of(parent) :: Pid(i64)), in_place)
+    _length_sent = Process.send((Pid.of(parent) :: Pid(i64)), String.length(appended))
+    _tail_sent = Process.send((Pid.of(parent) :: Pid(i64)), tail_ok)
+    _live_sent = Process.send((Pid.of(parent) :: Pid(i64)), Blob.live_count())
     nil
   }
 
@@ -577,9 +577,9 @@ pub struct Concurrency.StringBlobTest {
     identity_before = String.identity(message)
     appended = message <> "-mine"
     copied = Concurrency.StringBlobTest.flag(String.identity(appended) != identity_before)
-    _copied_sent = Process.send(Process.pid(i64, parent), copied)
-    _length_sent = Process.send(Process.pid(i64, parent), String.length(appended))
-    _go_sent = Process.send(Process.pid(i64, target), 1)
+    _copied_sent = Process.send((Pid.of(parent) :: Pid(i64)), copied)
+    _length_sent = Process.send((Pid.of(parent) :: Pid(i64)), String.length(appended))
+    _go_sent = Process.send((Pid.of(target) :: Pid(i64)), 1)
     nil
   }
 
@@ -600,8 +600,8 @@ pub struct Concurrency.StringBlobTest {
     frozen_length = String.length(message)
     edges_intact = String.byte_at(message, 0) == "a" and String.byte_at(message, 131071) == "h"
     bytes_ok = Concurrency.StringBlobTest.flag(edges_intact)
-    _length_sent = Process.send(Process.pid(i64, parent), frozen_length)
-    _bytes_sent = Process.send(Process.pid(i64, parent), bytes_ok)
+    _length_sent = Process.send((Pid.of(parent) :: Pid(i64)), frozen_length)
+    _bytes_sent = Process.send((Pid.of(parent) :: Pid(i64)), bytes_ok)
     nil
   }
 
@@ -631,11 +631,11 @@ pub struct Concurrency.StringBlobTest {
     """
 
   pub fn append_loop(parent :: u64, acc :: String, _chunk :: String, 0 :: i64, in_place :: i64, promoted :: i64) -> Bool {
-    _in_place_sent = Process.send(Process.pid(i64, parent), in_place)
-    _promoted_sent = Process.send(Process.pid(i64, parent), promoted)
-    _length_sent = Process.send(Process.pid(i64, parent), String.length(acc))
+    _in_place_sent = Process.send((Pid.of(parent) :: Pid(i64)), in_place)
+    _promoted_sent = Process.send((Pid.of(parent) :: Pid(i64)), promoted)
+    _length_sent = Process.send((Pid.of(parent) :: Pid(i64)), String.length(acc))
     tail_ok = Concurrency.StringBlobTest.flag(String.byte_at(acc, String.length(acc) - 1) == "k")
-    _tail_sent = Process.send(Process.pid(i64, parent), tail_ok)
+    _tail_sent = Process.send((Pid.of(parent) :: Pid(i64)), tail_ok)
     true
   }
 
@@ -654,13 +654,13 @@ pub struct Concurrency.StringBlobTest {
     holder is the consumer, or the consumer's teardown).
     """
 
-  pub fn send_storm(_target :: u64, 0 :: i64) -> Bool {
+  pub fn send_storm(_target :: Pid, 0 :: i64) -> Bool {
     true
   }
 
-  pub fn send_storm(target :: u64, remaining :: i64) -> Bool {
+  pub fn send_storm(target :: Pid, remaining :: i64) -> Bool {
     payload = Concurrency.StringBlobTest.large_payload()
-    _sent = Process.send((Pid.of(target) :: Pid(String)), payload)
+    _sent = Process.send((Pid.of(target.raw) :: Pid(String)), payload)
     Concurrency.StringBlobTest.send_storm(target, remaining - 1)
   }
 
@@ -674,7 +674,7 @@ pub struct Concurrency.StringBlobTest {
     parent = Process.receive_raw(u64)
     expected = Process.receive_raw(i64)
     total = Concurrency.StringBlobTest.consume_storm(expected, 0)
-    _reported = Process.send(Process.pid(i64, parent), total)
+    _reported = Process.send((Pid.of(parent) :: Pid(i64)), total)
     nil
   }
 

@@ -5,6 +5,6 @@
   """
 
 pub struct Supervisor.Sweep {
-  live_pids :: List(u64)
+  live_pids :: List(Pid)
   strays :: Supervisor.Strays
 }

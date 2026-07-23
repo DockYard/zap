@@ -25,9 +25,9 @@ pub struct Concurrency.SupervisorTest {
       _r = receive Atom { :ofo_a -> :ok }
       a1 = Process.whereis(:ofo_a)
       b1 = Process.whereis(:ofo_b)
-      assert(a1 != a0)
-      assert(a1 != 0)
-      assert(b1 == b0)
+      assert(a1.raw != a0.raw)
+      assert(a1.raw != 0)
+      assert(b1.raw == b0.raw)
       Concurrency.SupervisorTest.cleanup(sup)
     }
 
@@ -45,11 +45,11 @@ pub struct Concurrency.SupervisorTest {
       a1 = Process.whereis(:rfo_a)
       b1 = Process.whereis(:rfo_b)
       c1 = Process.whereis(:rfo_c)
-      assert(a1 == a0)
-      assert(b1 != b0)
-      assert(c1 != c0)
-      assert(b1 != 0)
-      assert(c1 != 0)
+      assert(a1.raw == a0.raw)
+      assert(b1.raw != b0.raw)
+      assert(c1.raw != c0.raw)
+      assert(b1.raw != 0)
+      assert(c1.raw != 0)
       Concurrency.SupervisorTest.cleanup(sup)
     }
 
@@ -68,12 +68,12 @@ pub struct Concurrency.SupervisorTest {
       a1 = Process.whereis(:ofa_a)
       b1 = Process.whereis(:ofa_b)
       c1 = Process.whereis(:ofa_c)
-      assert(a1 != a0)
-      assert(b1 != b0)
-      assert(c1 != c0)
-      assert(a1 != 0)
-      assert(b1 != 0)
-      assert(c1 != 0)
+      assert(a1.raw != a0.raw)
+      assert(b1.raw != b0.raw)
+      assert(c1.raw != c0.raw)
+      assert(a1.raw != 0)
+      assert(b1.raw != 0)
+      assert(c1.raw != 0)
       Concurrency.SupervisorTest.cleanup(sup)
     }
 
@@ -90,10 +90,10 @@ pub struct Concurrency.SupervisorTest {
       j0 = Process.whereis(:sofo_0)
       j1 = Process.whereis(:sofo_1)
       j2 = Process.whereis(:sofo_2)
-      assert(j1 != i1)
-      assert(j1 != 0)
-      assert(j0 == i0)
-      assert(j2 == i2)
+      assert(j1.raw != i1.raw)
+      assert(j1.raw != 0)
+      assert(j0.raw == i0.raw)
+      assert(j2.raw == i2.raw)
       Concurrency.SupervisorTest.cleanup(sup)
     }
   }
@@ -106,12 +106,12 @@ pub struct Concurrency.SupervisorTest {
       _k1 = Process.exit_signal(p0, :boom)
       _r1 = receive Atom { :perm -> :ok }
       p1 = Process.whereis(:perm)
-      _k2 = Process.send(Process.pid(Atom, p1), :go)
+      _k2 = Process.send((Pid.of(p1.raw) :: Pid(Atom)), :go)
       _r2 = receive Atom { :perm -> :ok }
       p2 = Process.whereis(:perm)
-      assert(p1 != p0)
-      assert(p2 != p1)
-      assert(p2 != 0)
+      assert(p1.raw != p0.raw)
+      assert(p2.raw != p1.raw)
+      assert(p2.raw != 0)
       Concurrency.SupervisorTest.cleanup(sup)
     }
 
@@ -122,7 +122,7 @@ pub struct Concurrency.SupervisorTest {
       _k = Process.exit_signal(t0, :boom)
       not_restarted = receive Atom { :temp -> false after 200 -> true }
       assert(not_restarted)
-      assert(Process.whereis(:temp) == 0)
+      assert(Pid.none?(Process.whereis(:temp)))
       Concurrency.SupervisorTest.cleanup(sup)
     }
 
@@ -135,12 +135,12 @@ pub struct Concurrency.SupervisorTest {
       _kill = Process.exit_signal(abnormal0, :boom)
       _r = receive Atom { :trans -> :ok }
       abnormal1 = Process.whereis(:trans)
-      assert(abnormal1 != abnormal0)
-      assert(abnormal1 != 0)
-      _go = Process.send(Process.pid(Atom, normal0), :go)
+      assert(abnormal1.raw != abnormal0.raw)
+      assert(abnormal1.raw != 0)
+      _go = Process.send((Pid.of(normal0.raw) :: Pid(Atom)), :go)
       normal_not_restarted = receive Atom { :transn -> false after 200 -> true }
       assert(normal_not_restarted)
-      assert(Process.whereis(:transn) == 0)
+      assert(Pid.none?(Process.whereis(:transn)))
       Concurrency.SupervisorTest.cleanup(sup)
     }
   }
@@ -153,7 +153,7 @@ pub struct Concurrency.SupervisorTest {
       _k1 = Process.exit_signal(c0, :boom)
       _r = Concurrency.SupervisorTest.recv()
       c1 = Process.whereis(:ic)
-      assert(c1 != c0)
+      assert(c1.raw != c0.raw)
       _k2 = Process.exit_signal(c1, :boom)
       # Intensity 1 tolerates one restart; the second crash within the period
       # trips the breaker: no third start arrives and the supervisor terminates.
@@ -240,8 +240,8 @@ pub struct Concurrency.SupervisorTest {
       _kill = Process.exit_signal(w0, :boom)
       _r = Concurrency.SupervisorTest.recv()
       w1 = Process.whereis(:smw)
-      assert(w1 != w0)
-      assert(w1 != 0)
+      assert(w1.raw != w0.raw)
+      assert(w1.raw != 0)
       Concurrency.SupervisorTest.cleanup(sup)
     }
   }
@@ -254,7 +254,7 @@ pub struct Concurrency.SupervisorTest {
       # A STRANGER — not the recorded parent, not a child — signals the
       # supervisor. OTP ignores unknown-pid EXITs; the tree must survive.
       stranger = Process.spawn(&Concurrency.SupervisorTest.stranger_entry/0)
-      _target = Process.send(Process.pid(u64, stranger), Process.whereis(:stray_sup))
+      _target = Process.send((Pid.of(stranger.raw) :: Pid(u64)), Process.whereis(:stray_sup).raw)
       _done = receive Atom { :stranger_done -> :stranger_done }
       # Prove the supervisor is still supervising: its child restarts.
       _kill = Process.exit_signal(w0, :boom)
@@ -381,9 +381,9 @@ pub struct Concurrency.SupervisorTest {
       _n1 = Concurrency.SupervisorTest.recv()
       _n2 = Concurrency.SupervisorTest.recv()
       _n3 = Concurrency.SupervisorTest.recv()
-      assert(Process.whereis(:child_sup) != 0)
-      assert(Process.whereis(:nest_w1) != 0)
-      assert(Process.whereis(:nest_w2) != 0)
+      assert(Pid.none?(Process.whereis(:child_sup)) == false)
+      assert(Pid.none?(Process.whereis(:nest_w1)) == false)
+      assert(Pid.none?(Process.whereis(:nest_w2)) == false)
       _term = Process.exit_signal(sup, :shutdown)
       assert(Concurrency.SupervisorTest.wait_gone(:nest_w1, 100))
       assert(Concurrency.SupervisorTest.wait_gone(:nest_w2, 100))
@@ -417,7 +417,7 @@ pub struct Concurrency.SupervisorTest {
   # -- the child starter: start every child by id, notifying the observer AFTER
   # -- the readiness handshake so a notification is a safe-to-kill signal --
 
-  pub fn dispatch(child_id :: Atom) -> u64 {
+  pub fn dispatch(child_id :: Atom) -> Pid {
     child = case child_id {
       :ofo_a -> Process.spawn_link(&Concurrency.SupervisorTest.ofo_a_entry/0)
       :ofo_b -> Process.spawn_link(&Concurrency.SupervisorTest.ofo_b_entry/0)
@@ -457,7 +457,7 @@ pub struct Concurrency.SupervisorTest {
       # supervisor's bits.
       _ -> Supervisor.start_link(&Concurrency.SupervisorTest.child_sup_entry/0)
     }
-    _give = Process.send(Process.pid(u64, child), Process.self())
+    _give = Process.send(child, Process.self())
     _ready = Concurrency.SupervisorTest.await_ready()
     _notify = Process.send(:sup_observer, child_id)
     child
@@ -549,14 +549,14 @@ pub struct Concurrency.SupervisorTest {
     }
   }
 
-  fn first_live(live_pids :: List(u64), index :: i64) -> u64 {
+  fn first_live(live_pids :: List(Pid), index :: i64) -> Pid {
     case index < List.length(live_pids) {
       true ->
-        case List.at(live_pids, index) == 0 {
+        case List.at(live_pids, index).raw == (0 :: u64) {
           true -> Concurrency.SupervisorTest.first_live(live_pids, index + 1)
           false -> List.at(live_pids, index)
         }
-      false -> (0 :: u64)
+      false -> %Pid{raw: (0 :: u64)}
     }
   }
 
@@ -694,7 +694,7 @@ pub struct Concurrency.SupervisorTest {
   # notifies the observer so the test can proceed deterministically.
   pub fn stranger_entry() -> Nil {
     sup_bits = Process.receive_raw(u64)
-    _signaled = Process.exit_signal(sup_bits, :stranger_boom)
+    _signaled = Process.exit_signal((Pid.of(sup_bits) :: Pid), :stranger_boom)
     _notified = Process.send(:sup_observer, :stranger_done)
     nil
   }
@@ -811,7 +811,7 @@ pub struct Concurrency.SupervisorTest {
   # Start a supervisor process UNLINKED (so the test observes the tree from
   # outside it), first ensuring the test is registered as `:sup_observer` so the
   # dispatcher's notifications reach it.
-  fn start(entry :: fn() -> Nil) -> u64 {
+  fn start(entry :: fn() -> Nil) -> Pid {
     assert(Process.register(:sup_observer))
     Supervisor.start(entry)
   }
@@ -826,9 +826,9 @@ pub struct Concurrency.SupervisorTest {
   # between checks so the supervisor can run. Consumes and ignores observer
   # notifications while polling (start notifications are asserted by pid
   # freshness here, not by arrival order — stray-driven restarts may batch).
-  fn wait_fresh(name :: Atom, old_pid :: u64, tries :: i64) -> Bool {
+  fn wait_fresh(name :: Atom, old_pid :: Pid, tries :: i64) -> Bool {
     current = Process.whereis(name)
-    case current != 0 and current != old_pid {
+    case current.raw != 0 and current.raw != old_pid.raw {
       true -> true
       false ->
         case tries <= 0 {
@@ -846,7 +846,7 @@ pub struct Concurrency.SupervisorTest {
   # scheduler via `receive … after`) between checks so the supervisor can run its
   # teardown — a thread-blocking sleep would starve it.
   fn wait_gone(name :: Atom, tries :: i64) -> Bool {
-    case Process.whereis(name) == 0 {
+    case Pid.none?(Process.whereis(name)) {
       true -> true
       false ->
         case tries <= 0 {
@@ -872,7 +872,7 @@ pub struct Concurrency.SupervisorTest {
 
   # End-of-test cleanup: kill the supervisor (cascading to its non-trapping
   # children over their links), yield so the teardown runs, then drain stragglers.
-  fn cleanup(sup :: u64) -> Nil {
+  fn cleanup(sup :: Pid) -> Nil {
     _kill = Process.kill(sup)
     _park = receive Atom { _ -> :message after 20 -> :timeout }
     _drained = Concurrency.SupervisorTest.drain()

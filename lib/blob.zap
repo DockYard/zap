@@ -109,7 +109,7 @@
       Blob.size(config)                  # => 26
       Blob.at(config, 0)                 # => 115 ('s')
 
-      child = (Pid.of(Process.spawn(&Worker.run/0)) :: Pid(Blob))
+      child = (Pid.of(Process.spawn(&Worker.run/0).raw) :: Pid(Blob))
       Process.send(child, config)        # zero-copy share
       Blob.release(config)               # our reference; the child's survives
 

@@ -896,6 +896,9 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
             if (std.mem.eql(u8, form_name, "struct_functions")) {
                 return structFunctionsIntrinsic(env, arg_elems);
             }
+            if (std.mem.eql(u8, form_name, "function_get_attribute")) {
+                return functionGetAttributeIntrinsic(env, arg_elems);
+            }
             if (std.mem.eql(u8, form_name, "struct_macros")) {
                 return structMacrosIntrinsic(env, arg_elems);
             }
@@ -4400,6 +4403,83 @@ fn structFunctionsIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!CtV
 
     const id = try env.store.alloc(env.alloc, .list, null);
     return CtValue{ .list = .{ .alloc_id = id, .elems = result_list.items } };
+}
+
+/// `function_get_attribute(capture, attribute_name)` — general
+/// function-attribute reflection. Given a function capture
+/// (`&fn/arity` local, or `&Mod.Sub.fn/arity` qualified) and an
+/// attribute name, returns the named attribute attached to that
+/// function family in the scope graph. A type-only attribute
+/// (`@name(TypeExpr)`) returns its type encoded as a compile-time AST
+/// value — the `typeExprToCtValue` shape, directly spliceable into
+/// `make_call`-built type positions. A valued attribute returns its
+/// value expression's AST encoding. Returns `nil` when the capture is
+/// not a function reference, the function is unknown, or the attribute
+/// is absent — callers branch on presence, so absence is data, not an
+/// error.
+fn functionGetAttributeIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!CtValue {
+    if (args.len != 2) return .nil;
+    if (!hasReflectionCapability(env)) {
+        return failMissingReflectionCapability(env, "function_get_attribute");
+    }
+    const ctx = env.struct_ctx orelse return .nil;
+
+    const capture = try eval(env, args[0]);
+    if (capture != .tuple or capture.tuple.elems.len != 3) return .nil;
+    const capture_form = capture.tuple.elems[0];
+    if (capture_form != .atom or !std.mem.eql(u8, capture_form.atom, "&")) return .nil;
+    const capture_args = capture.tuple.elems[2];
+    if (capture_args != .list) return .nil;
+    const capture_elems = capture_args.list.elems;
+    if (capture_elems.len < 2 or capture_elems[0] != .atom or capture_elems[1] != .int) return .nil;
+    const function_name = capture_elems[0].atom;
+    if (capture_elems[1].int < 0 or capture_elems[1].int > std.math.maxInt(u32)) return .nil;
+    const function_arity: u32 = @intCast(capture_elems[1].int);
+
+    const attribute_value = try eval(env, args[1]);
+    const attribute_name = extractAtomName(attribute_value) orelse return .nil;
+
+    // A qualified capture carries its struct name as a third parts
+    // list (see `exprToCtValue`); an unqualified capture resolves in
+    // the struct currently being expanded.
+    const struct_scope_id = blk: {
+        if (capture_elems.len >= 3 and capture_elems[2] == .list and capture_elems[2].list.elems.len > 0) {
+            const part_elems = capture_elems[2].list.elems;
+            const segments = try env.alloc.alloc([]const u8, part_elems.len);
+            defer env.alloc.free(segments);
+            for (part_elems, 0..) |part, part_index| {
+                if (part != .atom) return .nil;
+                segments[part_index] = part.atom;
+            }
+            break :blk findStructScopeBySegments(ctx.graph, ctx.interner, segments) orelse return .nil;
+        }
+        break :blk ctx.current_struct_scope orelse return .nil;
+    };
+
+    const struct_scope = ctx.graph.getScope(struct_scope_id);
+    var family_iter = struct_scope.function_families.iterator();
+    while (family_iter.next()) |entry| {
+        const family = &ctx.graph.families.items[entry.value_ptr.*];
+        if (family.arity != function_arity) continue;
+        if (!std.mem.eql(u8, ctx.interner.get(family.name), function_name)) continue;
+        // Scan newest-first so a re-declared attribute reads
+        // last-write-wins, matching struct-attribute semantics.
+        var attribute_index = family.attributes.items.len;
+        while (attribute_index > 0) {
+            attribute_index -= 1;
+            const attribute = &family.attributes.items[attribute_index];
+            if (!std.mem.eql(u8, ctx.interner.get(attribute.name), attribute_name)) continue;
+            if (attribute.type_expr) |type_expr| {
+                return ast_data.typeExprToCtValue(env.alloc, ctx.interner, env.store, type_expr) catch return MacroEvalError.OutOfMemory;
+            }
+            if (attribute.value) |value_expr| {
+                return ast_data.exprToCtValue(env.alloc, ctx.interner, env.store, value_expr) catch return MacroEvalError.OutOfMemory;
+            }
+            return .nil;
+        }
+        return .nil;
+    }
+    return .nil;
 }
 
 /// Enumerate every public protocol declared in any of the source paths

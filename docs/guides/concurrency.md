@@ -82,18 +82,17 @@ always; the capability gate constrains only gate-on binaries.
 the child's raw pid bits (a `u64`). The child starts with an empty
 mailbox; you hand it everything it needs — including a reply channel —
 by sending messages. The idiomatic handshake: the child's first
-message is the parent's own pid bits.
+message is the parent's own handle.
 
 ```zap
 # First process: spawn a child, hand it a reply channel, exchange messages.
 pub struct Greeter {
-  # The child entry: receives the parent's raw pid bits (its reply
-  # channel), then a number, and replies with the number doubled.
+  # The child entry: receives the parent's handle (its reply channel),
+  # then a number, and replies with the number doubled.
   pub fn doubler() -> Nil {
-    parent_bits = receive u64 {
-      bits -> bits
+    parent = receive Pid {
+      p -> (p :: Pid(i64))
     }
-    parent = Process.pid(i64, parent_bits)
     value = receive i64 {
       n -> n
     }
@@ -103,14 +102,9 @@ pub struct Greeter {
 }
 
 fn main(_args :: [String]) -> u8 {
-  # Note the bind-then-wrap shape: `Process.spawn` is bound to a local BEFORE
-  # `Process.pid(...)` wraps it. In script-mode `main` specifically, nesting the
-  # spawn call directly inside `Process.pid(...)`'s macro argument fails to
-  # resolve the function capture (a known limitation, plan item 7.3a) — keep
-  # the two steps separate; do not "simplify" them into one expression.
-  child_bits = Process.spawn(&Greeter.doubler/0)
-  _channel = Process.send(Process.pid(u64, child_bits), Process.self())
-  _work = Process.send(Process.pid(i64, child_bits), 21)
+  child = Process.spawn(&Greeter.doubler/0)     # -> Pid (the untyped handle)
+  _channel = Process.send(child, Process.self())
+  _work = Process.send((Pid.of(child.raw) :: Pid(i64)), 21)
   answer = receive i64 {
     n -> n
   }
@@ -167,7 +161,7 @@ When a payload is large and you are done with it, skip the copy:
 ```zap
 payload = [1, 2, 3, 4, 5]
 # Consumes `payload`: using it after this line is a compile error.
-_sent = Process.send_move((Pid.of(child) :: Pid([i64])), payload)
+_sent = Process.send_move((Pid.of(child.raw) :: Pid([i64])), payload)
 ```
 
 `Process.send_move` transfers ownership. When the value is uniquely
@@ -183,16 +177,17 @@ analogue of Gleam's typed `Subject`. `Process.send` only accepts a
 `Pid(M)` paired with a message of type `M`, so sending a value the
 receiver cannot decode is a compile error at the send site.
 
-Raw pid bits (`u64`) carry no message type — they are how pids travel
-inside messages. Re-type them on arrival:
+`Process.spawn`, `self`, and `whereis` return the BARE handle `Pid` —
+an address with no send contract (its phantom parameter defaults to
+the `Pid.Any` marker). Any sendable message goes through a bare
+handle; stamp a typed view when you want checked sends:
 
-- `Process.pid(i64, bits)` — scalar token forms (`i64`, `u64`, `f64`,
-  `Bool`, `Atom`)
-- `(Pid.of(bits) :: Pid(M))` — the general form, for any sendable
-  message type including unions
+- `(Pid.of(handle.raw) :: Pid(M))` — a typed view of a handle, or of
+  raw bits from a message
+- `Pid.erase(typed)` — back to the bare address
 
-Both are unchecked assertions about what the target expects; the
-compiler checks every send *against the handle*, not the handle
+Every stamp is an unchecked assertion about what the target expects;
+the compiler checks every send *against the handle*, not the handle
 against the process.
 
 The standard shape for a process with a real protocol is a
@@ -210,10 +205,9 @@ pub union Signal {
 
 pub struct Player {
   pub fn responder() -> Nil {
-    parent_bits = receive u64 {
-      bits -> bits
+    parent = receive Pid {
+      p -> (p :: Pid(Signal))
     }
-    parent = (Pid.of(parent_bits) :: Pid(Signal))
     message = receive Signal {
       :Ping -> Signal.Pong
       :Pong -> Signal.Ping
@@ -225,10 +219,10 @@ pub struct Player {
 }
 
 fn main(_args :: [String]) -> u8 {
-  responder_bits = Process.spawn(&Player.responder/0)
-  _channel = Process.send(Process.pid(u64, responder_bits), Process.self())
-  responder = (Pid.of(responder_bits) :: Pid(Signal))
-  _pinged = Process.send(responder, Signal.Ping)
+  responder = Process.spawn(&Player.responder/0)
+  _channel = Process.send(responder, Process.self())
+  typed = (Pid.of(responder.raw) :: Pid(Signal))
+  _pinged = Process.send(typed, Signal.Ping)
   reply = receive Signal {
     :Pong -> "pong"
     _ -> "unexpected"
@@ -290,6 +284,20 @@ token-less `receive`'s arms use **qualified variant patterns**
 patterns with no annotation at all. A token-less receive that neither
 an annotation nor its patterns can resolve is a compile error naming
 all three options.
+
+`@receives(M)` also types the SPAWN: `Process.spawn(&Mod.responder/0)`
+reads the entry's annotation at compile time and returns a typed
+`Pid(M)` directly — sends to the child type-check with no ascription
+at either site:
+
+```zap
+responder = Process.spawn(&Signals.responder/0)   # -> Pid(Signal)
+_pinged = Process.send(responder, Signal.Ping)    # checked against Signal
+```
+
+A capture without `@receives` (or a runtime fn value) still spawns as
+the bare untyped `Pid`; mixing a typed handle into an untyped send
+takes an explicit `Pid.erase(typed)`.
 
 ### Signals in stream order: `Process.Event`
 
@@ -361,7 +369,7 @@ pub struct Report {
 }
 
 fn main(_args :: [String]) -> u8 {
-  server = (Pid.of(Process.spawn(&Adder.server/0)) :: Pid(Call(i64)))
+  server = (Pid.of(Process.spawn(&Adder.server/0).raw) :: Pid(Call(i64)))
   answer = (Process.call(server, 41) :: i64)
   IO.puts("call reply: #{answer}")
   IO.puts("task reply: #{Report.render_async()}")
@@ -438,9 +446,10 @@ pub struct Counter {
 
   # Poll until the name is registered (spawn is asynchronous). The
   # `after 1` arm yields this process while it waits.
-  pub fn wait_for(name :: Atom) -> u64 {
-    case Process.whereis(name) {
-      0 ->
+  pub fn wait_for(name :: Atom) -> Pid {
+    resolved = Process.whereis(name)
+    case Pid.none?(resolved) {
+      true ->
         {
           _waited = receive i64 {
             n -> n
@@ -449,7 +458,7 @@ pub struct Counter {
           }
           Counter.wait_for(name)
         }
-      bits -> bits
+      false -> resolved
     }
   }
 }
@@ -457,8 +466,8 @@ pub struct Counter {
 fn main(_args :: [String]) -> u8 {
   _spawned = Process.spawn(&Counter.server/0)
 
-  server_bits = Counter.wait_for(:counter)
-  server = (Pid.of(server_bits) :: Pid(Call(i64)))
+  server_handle = Counter.wait_for(:counter)
+  server = (Pid.of(server_handle.raw) :: Pid(Call(i64)))
 
   first = (Process.call(server, 5) :: i64)
   second = (Process.call(server, 7) :: i64)
@@ -606,7 +615,7 @@ pub struct App.Workers {
 }
 
 pub struct App.Sup {
-  pub fn start() -> u64 {
+  pub fn start() -> Pid {
     Supervisor.start(&App.Sup.run/0)
   }
 
@@ -628,7 +637,7 @@ pub struct App.Sup {
     }
   }
 
-  pub fn dispatch(child_id :: Atom) -> u64 {
+  pub fn dispatch(child_id :: Atom) -> Pid {
     case child_id {
       :db -> Process.spawn_link(&App.Workers.db_entry/0)
       :cache -> Process.spawn_link(&App.Workers.cache_entry/0)
@@ -637,9 +646,10 @@ pub struct App.Sup {
   }
 
   # Poll until `name` resolves (registration is asynchronous).
-  pub fn wait_for(name :: Atom) -> u64 {
-    case Process.whereis(name) {
-      0 ->
+  pub fn wait_for(name :: Atom) -> Pid {
+    resolved = Process.whereis(name)
+    case Pid.none?(resolved) {
+      true ->
         {
           _waited = receive i64 {
             n -> n
@@ -648,14 +658,14 @@ pub struct App.Sup {
           }
           App.Sup.wait_for(name)
         }
-      bits -> bits
+      false -> resolved
     }
   }
 
   # Poll until `name` resolves to a pid DIFFERENT from `old` (the restart).
-  pub fn wait_for_restart(name :: Atom, old :: u64) -> u64 {
+  pub fn wait_for_restart(name :: Atom, old :: Pid) -> Pid {
     current = App.Sup.wait_for(name)
-    case current == old {
+    case current.raw == old.raw {
       false -> current
       true ->
         {
@@ -778,16 +788,16 @@ accumulates; the heap holds exactly steady:
 # A bounded Memory.Arena server: per-message garbage is reclaimed at
 # every receive back-edge, so the heap holds steady across a storm.
 pub struct Metrics {
-  pub fn start() -> u64 {
+  pub fn start() -> Pid {
     Process.spawn(&Metrics.server_entry/0, Memory.Arena)
   }
 
   pub fn server_entry() -> Nil {
-    parent = Process.receive_raw(u64)
+    parent = receive Pid { p -> (p :: Pid(u64)) }
     Metrics.serve(parent)
   }
 
-  pub fn serve(parent :: u64) -> Nil {
+  pub fn serve(parent :: Pid(u64)) -> Nil {
     n = receive i64 {
       value -> value
     }
@@ -798,7 +808,7 @@ pub struct Metrics {
           # Do one iteration of work first so the report observes live
           # accounting, then report our reserved heap bytes.
           _work = Metrics.build_and_sum(1, 50)
-          _sent = Process.send(Process.pid(u64, parent), Process.heap_bytes())
+          _sent = Process.send(parent, Process.heap_bytes())
           Metrics.serve(parent)
         }
       seed ->
@@ -830,12 +840,12 @@ pub struct Metrics {
     }
   }
 
-  pub fn send_work(server :: u64, next :: i64, remaining :: i64) -> Bool {
+  pub fn send_work(server :: Pid, next :: i64, remaining :: i64) -> Bool {
     case remaining == 0 {
       true -> true
       false ->
         {
-          _sent = Process.send(Process.pid(i64, server), next)
+          _sent = Process.send((Pid.of(server.raw) :: Pid(i64)), next)
           Metrics.send_work(server, next + 1, remaining - 1)
         }
     }
@@ -844,21 +854,21 @@ pub struct Metrics {
 
 fn main(_args :: [String]) -> u8 {
   server = Metrics.start()
-  _channel = Process.send(Process.pid(u64, server), Process.self())
+  _channel = Process.send((Pid.of(server.raw) :: Pid(u64)), Process.self())
 
   _warmup = Metrics.send_work(server, 1, 100)
-  _ask1 = Process.send(Process.pid(i64, server), 0)
+  _ask1 = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
   baseline = receive u64 {
     bytes -> bytes
   }
 
   _storm = Metrics.send_work(server, 1, 10000)
-  _ask2 = Process.send(Process.pid(i64, server), 0)
+  _ask2 = Process.send((Pid.of(server.raw) :: Pid(i64)), 0)
   after_storm = receive u64 {
     bytes -> bytes
   }
 
-  _stop = Process.send(Process.pid(i64, server), -1)
+  _stop = Process.send((Pid.of(server.raw) :: Pid(i64)), -1)
   IO.puts("baseline heap bytes: #{baseline}")
   IO.puts("heap bounded after 10k messages: #{after_storm == baseline}")
   0
@@ -895,7 +905,7 @@ its earlier call chains ran:
 
 ```zap
 pub fn handler() -> Nil {
-  parent = Process.pid(i64, Process.receive_raw(u64))
+  parent = receive Pid { p -> (p :: Pid(i64)) }
   _woke = Process.hibernate()
   event = receive i64 {
     n -> n
@@ -920,7 +930,7 @@ No writes exist, so no data race can.
 # Blob: the shared immutable tier + the global registry.
 pub struct Config.Reader {
   pub fn worker() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = receive Pid { p -> (p :: Pid(i64)) }
     received = receive Blob {
       b -> b
     }
@@ -930,7 +940,7 @@ pub struct Config.Reader {
   }
 
   pub fn global_reader() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = receive Pid { p -> (p :: Pid(i64)) }
     fallback = Blob.new("unset")
     config = Blob.get_global(:app_config, fallback)
     _sent = Process.send(parent, Blob.size(config))
@@ -943,7 +953,7 @@ fn main(_args :: [String]) -> u8 {
 
   # Share by pointer: the handle is one word, the payload is never copied.
   child = Process.spawn(&Config.Reader.worker/0)
-  _channel = Process.send(Process.pid(u64, child), Process.self())
+  _channel = Process.send(child, Process.self())
   _shared = Process.send((Pid.of(child) :: Pid(Blob)), config)
   child_size = receive i64 {
     n -> n
@@ -953,7 +963,7 @@ fn main(_args :: [String]) -> u8 {
   # The persistent-term analogue: put once, fetch from any process.
   _stored = Blob.put_global(:app_config, config)
   reader = Process.spawn(&Config.Reader.global_reader/0)
-  _channel2 = Process.send(Process.pid(u64, reader), Process.self())
+  _channel2 = Process.send(reader, Process.self())
   global_size = receive i64 {
     n -> n
   }

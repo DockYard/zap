@@ -16,10 +16,10 @@ pub struct Concurrency.DeadLetterSinkTest {
       {dead_bits, _ref} = Process.spawn_monitor(&Concurrency.DeadLetterSinkTest.immediate_exit_entry/0)
       # Consume the DOWN so the target is PROVABLY dead before the send.
       _down = Process.await_signal()
-      sent = Process.send(Process.pid(i64, dead_bits), 42)
+      sent = Process.send((Pid.of(dead_bits.raw) :: Pid(i64)), 42)
       assert(sent == false)
       letter = receive Process.DeadLetter { l -> l }
-      assert(letter.target == dead_bits)
+      assert(letter.target.raw == dead_bits.raw)
       assert(letter.reason == :generation_mismatch)
       assert(Process.release_dead_letter_sink())
     }
@@ -28,14 +28,14 @@ pub struct Concurrency.DeadLetterSinkTest {
       _installed = Process.dead_letter_sink()
       {dead_bits, _ref} = Process.spawn_monitor(&Concurrency.DeadLetterSinkTest.immediate_exit_entry/0)
       _down = Process.await_signal()
-      _first = Process.send(Process.pid(i64, Process.self()), 1)
-      _dead = Process.send(Process.pid(i64, dead_bits), 99)
-      _second = Process.send(Process.pid(i64, Process.self()), 2)
+      _first = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 1)
+      _dead = Process.send((Pid.of(dead_bits.raw) :: Pid(i64)), 99)
+      _second = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 2)
 
       first = receive i64 { n -> n }
       assert(first == 1)
       letter = receive Process.DeadLetter { l -> l }
-      assert(letter.target == dead_bits)
+      assert(letter.target.raw == dead_bits.raw)
       second = receive i64 { n -> n }
       assert(second == 2)
       assert(Process.release_dead_letter_sink())
@@ -47,7 +47,7 @@ pub struct Concurrency.DeadLetterSinkTest {
       _released = Process.release_dead_letter_sink()
       {dead_bits, _ref} = Process.spawn_monitor(&Concurrency.DeadLetterSinkTest.immediate_exit_entry/0)
       _down = Process.await_signal()
-      sent = Process.send(Process.pid(i64, dead_bits), 7)
+      sent = Process.send((Pid.of(dead_bits.raw) :: Pid(i64)), 7)
       assert(sent == false)
       observed = receive Process.DeadLetter { _ -> :letter after 0 -> :silent }
       assert(observed == :silent)

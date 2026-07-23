@@ -12,7 +12,7 @@ pub struct Concurrency.SignalTest {
   describe("links and trap_exit") {
     test("trap_exit converts a linked abnormal exit into an EXIT message with the reason") {
       target = Process.spawn(&Concurrency.SignalTest.blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _trap = Process.trap_exit(true)
@@ -24,18 +24,18 @@ pub struct Concurrency.SignalTest {
       reason = Process.await_signal()
       assert(reason == :boom)
       assert(Process.last_signal_kind() == 1)     # 1 = exit
-      assert(Process.last_signal_from() == target)
+      assert(Process.last_signal_from().raw == target.raw)
     }
 
     test("a non-trapping linked process DIES with the propagated reason (cascade)") {
       victim = Process.spawn(&Concurrency.SignalTest.blocker_entry/0)
-      _victim_self = Process.send(Process.pid(u64, victim), Process.self())
+      _victim_self = Process.send(victim, Process.self())
       _victim_ready = receive Atom { :ready -> :ready }
 
       # A worker that links the victim (non-trapping) and then blocks.
       worker = Process.spawn(&Concurrency.SignalTest.linker_entry/0)
-      _worker_self = Process.send(Process.pid(u64, worker), Process.self())
-      _worker_victim = Process.send(Process.pid(u64, worker), victim)
+      _worker_self = Process.send(worker, Process.self())
+      _worker_victim = Process.send((Pid.of(worker.raw) :: Pid(u64)), victim.raw)
       _worker_ready = receive Atom { :ready -> :ready }
 
       # We monitor the worker so we observe its death.
@@ -47,33 +47,33 @@ pub struct Concurrency.SignalTest {
       reason = Process.await_signal()
       assert(reason == :boom)
       assert(Process.last_signal_kind() == 2)     # 2 = down
-      assert(Process.last_signal_from() == worker)
+      assert(Process.last_signal_from().raw == worker.raw)
     }
 
     test("a NORMAL exit does not kill a non-trapping linked process") {
       # The worker links a victim that will exit NORMALLY; the worker must
       # survive (normal exits do not propagate a kill).
       victim = Process.spawn(&Concurrency.SignalTest.normal_exit_after_go_entry/0)
-      _victim_self = Process.send(Process.pid(u64, victim), Process.self())
+      _victim_self = Process.send(victim, Process.self())
       _victim_ready = receive Atom { :ready -> :ready }
 
       worker = Process.spawn(&Concurrency.SignalTest.ping_linker_entry/0)
-      _worker_self = Process.send(Process.pid(u64, worker), Process.self())
-      _worker_victim = Process.send(Process.pid(u64, worker), victim)
+      _worker_self = Process.send(worker, Process.self())
+      _worker_victim = Process.send((Pid.of(worker.raw) :: Pid(u64)), victim.raw)
       _worker_ready = receive Atom { :ready -> :ready }
 
       # Let the victim exit normally.
-      _go = Process.send(Process.pid(Atom, victim), :go)
+      _go = Process.send((Pid.of(victim.raw) :: Pid(Atom)), :go)
       # The worker is still alive: it answers a ping (a dead worker would
       # dead-letter the ping and never reply).
-      _ping = Process.send(Process.pid(Atom, worker), :ping)
+      _ping = Process.send((Pid.of(worker.raw) :: Pid(Atom)), :ping)
       pong = receive Atom { :pong -> :pong }
       assert(pong == :pong)
     }
 
     test("link is idempotent — a linked abnormal exit delivers exactly one EXIT") {
       target = Process.spawn(&Concurrency.SignalTest.blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _trap = Process.trap_exit(true)
@@ -97,7 +97,7 @@ pub struct Concurrency.SignalTest {
 
     test("unlink stops link propagation (the monitor DOWN still fires)") {
       target = Process.spawn(&Concurrency.SignalTest.blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _trap = Process.trap_exit(true)
@@ -118,47 +118,47 @@ pub struct Concurrency.SignalTest {
   describe("monitors") {
     test("monitor delivers a DOWN with the exit reason") {
       target = Process.spawn(&Concurrency.SignalTest.normal_exit_after_go_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _ref = Process.monitor(target)
-      _go = Process.send(Process.pid(Atom, target), :go)   # target exits normally
+      _go = Process.send((Pid.of(target.raw) :: Pid(Atom)), :go)   # target exits normally
 
       reason = Process.await_signal()
       assert(reason == :normal)
       assert(Process.last_signal_kind() == 2)              # down
-      assert(Process.last_signal_from() == target)
+      assert(Process.last_signal_from().raw == target.raw)
     }
 
     test("monitors are stackable — two monitors deliver two distinct DOWNs") {
       target = Process.spawn(&Concurrency.SignalTest.normal_exit_after_go_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       ref_one = Process.monitor(target)
       ref_two = Process.monitor(target)
-      assert(ref_one != ref_two)                           # unique refs
-      _go = Process.send(Process.pid(Atom, target), :go)
+      assert(ref_one.raw != ref_two.raw)                           # unique refs
+      _go = Process.send((Pid.of(target.raw) :: Pid(Atom)), :go)
 
       _first_reason = Process.await_signal()
       got_one = Process.last_signal_ref()
       _second_reason = Process.await_signal()
       got_two = Process.last_signal_ref()
       # Two independent DOWNs arrived, one per ref (order unspecified).
-      assert(got_one != got_two)
-      matched = (got_one == ref_one and got_two == ref_two) or (got_one == ref_two and got_two == ref_one)
+      assert(got_one.raw != got_two.raw)
+      matched = (got_one.raw == ref_one.raw and got_two.raw == ref_two.raw) or (got_one.raw == ref_two.raw and got_two.raw == ref_one.raw)
       assert(matched)
     }
 
     test("monitoring an already-dead process fires noproc immediately") {
       target = Process.spawn(&Concurrency.SignalTest.normal_exit_after_go_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       # First monitor while alive: let it exit, then observe the DOWN — after
       # which the target is DEFINITIVELY dead (the DOWN fired at its teardown).
       _ref_live = Process.monitor(target)
-      _go = Process.send(Process.pid(Atom, target), :go)
+      _go = Process.send((Pid.of(target.raw) :: Pid(Atom)), :go)
       alive_reason = Process.await_signal()
       assert(alive_reason == :normal)
 
@@ -171,24 +171,24 @@ pub struct Concurrency.SignalTest {
 
     test("demonitor drops a monitor so no DOWN arrives (a live monitor still fires)") {
       target = Process.spawn(&Concurrency.SignalTest.normal_exit_after_go_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       dropped_ref = Process.monitor(target)
       kept_ref = Process.monitor(target)
       _demonitored = Process.demonitor(dropped_ref)
-      _go = Process.send(Process.pid(Atom, target), :go)
+      _go = Process.send((Pid.of(target.raw) :: Pid(Atom)), :go)
 
       # Only the kept monitor fires; its ref is the one we get.
       _reason = Process.await_signal()
-      assert(Process.last_signal_ref() == kept_ref)
+      assert(Process.last_signal_ref().raw == kept_ref.raw)
     }
   }
 
   describe("kill and reason rules") {
     test("kill is untrappable — a trapping process still dies, reason killed") {
       target = Process.spawn(&Concurrency.SignalTest.trap_blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _ref = Process.monitor(target)
@@ -197,7 +197,7 @@ pub struct Concurrency.SignalTest {
       reason = Process.await_signal()
       assert(reason == :killed)
       assert(Process.last_signal_kind() == 2)   # down, target died despite trapping
-      assert(Process.last_signal_from() == target)
+      assert(Process.last_signal_from().raw == target.raw)
     }
 
     test("exit_signal with reason kill routes to the untrappable kill — a trapping target dies killed") {
@@ -205,7 +205,7 @@ pub struct Concurrency.SignalTest {
       # UNTRAPPABLE kill, not a trappable `:kill` message — the trapping
       # target dies with reason `:killed` (P5-R1 S3).
       target = Process.spawn(&Concurrency.SignalTest.trap_blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _ref = Process.monitor(target)
@@ -214,7 +214,7 @@ pub struct Concurrency.SignalTest {
       reason = Process.await_signal()
       assert(reason == :killed)
       assert(Process.last_signal_kind() == 2)   # down — the target died despite trapping
-      assert(Process.last_signal_from() == target)
+      assert(Process.last_signal_from().raw == target.raw)
     }
 
     test("a kill cascades to a trapping linked peer as a trappable EXIT killed message") {
@@ -222,7 +222,7 @@ pub struct Concurrency.SignalTest {
       # LINKED peers receive the ordinary trappable `:killed` — a trapping
       # peer observes `{'EXIT', target, :killed}` and survives (P5-R1 N3).
       target = Process.spawn(&Concurrency.SignalTest.blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _trap = Process.trap_exit(true)
@@ -232,7 +232,7 @@ pub struct Concurrency.SignalTest {
       reason = Process.await_signal()
       assert(reason == :killed)
       assert(Process.last_signal_kind() == 1)   # exit — the killed cascade is trappable
-      assert(Process.last_signal_from() == target)
+      assert(Process.last_signal_from().raw == target.raw)
       _untrap = Process.trap_exit(false)
     }
 
@@ -244,29 +244,29 @@ pub struct Concurrency.SignalTest {
       # the abnormal `exit_with(:fell_through)` and the DOWN reason would
       # betray it.
       target = Process.spawn(&Concurrency.SignalTest.self_normal_exit_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _ref = Process.monitor(target)
-      _go = Process.send(Process.pid(Atom, target), :go)
+      _go = Process.send((Pid.of(target.raw) :: Pid(Atom)), :go)
 
       reason = Process.await_signal()
       assert(reason == :normal)
       assert(Process.last_signal_kind() == 2)
-      assert(Process.last_signal_from() == target)
+      assert(Process.last_signal_from().raw == target.raw)
     }
 
     test("exit_with self-terminates abnormally, delivering the reason to a monitor") {
       target = Process.spawn(&Concurrency.SignalTest.self_exit_after_go_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, target), Process.self())
+      _self_to_child = Process.send(target, Process.self())
       _ready = receive Atom { :ready -> :ready }
 
       _ref = Process.monitor(target)
-      _go = Process.send(Process.pid(Atom, target), :go)   # target calls exit_with(:mycrash)
+      _go = Process.send((Pid.of(target.raw) :: Pid(Atom)), :go)   # target calls exit_with(:mycrash)
 
       reason = Process.await_signal()
       assert(reason == :mycrash)
-      assert(Process.last_signal_from() == target)
+      assert(Process.last_signal_from().raw == target.raw)
     }
   }
 
@@ -280,14 +280,14 @@ pub struct Concurrency.SignalTest {
       # is pushed synchronously into our own mailbox.
       _trap = Process.trap_exit(true)
       _exit = Process.exit_signal(Process.self(), :skip_boom)
-      _hello = Process.send(Process.pid(Atom, Process.self()), :hello)
+      _hello = Process.send((Pid.of(Process.self().raw) :: Pid(Atom)), :hello)
       got = receive Atom { :hello -> :hello }
       assert(got == :hello)
       # The skipped EXIT stayed queued, in order, for the signal surface.
       reason = Process.await_signal()
       assert(reason == :skip_boom)
       assert(Process.last_signal_kind() == 1)
-      assert(Process.last_signal_from() == Process.self())
+      assert(Process.last_signal_from().raw == Process.self().raw)
       _untrap = Process.trap_exit(false)
     }
 
@@ -296,7 +296,7 @@ pub struct Concurrency.SignalTest {
       # user message must skip it (left queued for the typed receive) and
       # consume the next SIGNAL — never abort on the user-message head.
       _trap = Process.trap_exit(true)
-      _first = Process.send(Process.pid(Atom, Process.self()), :first_message)
+      _first = Process.send((Pid.of(Process.self().raw) :: Pid(Atom)), :first_message)
       _exit = Process.exit_signal(Process.self(), :sig_after)
       reason = Process.await_signal()
       assert(reason == :sig_after)
@@ -327,7 +327,7 @@ pub struct Concurrency.SignalTest {
       _trap = Process.trap_exit(true)
       sender = Process.spawn(&Concurrency.SignalTest.fifo_sender_entry/0)
       _linked = Process.link(sender)
-      _self_to_child = Process.send(Process.pid(u64, sender), Process.self())
+      _self_to_child = Process.send(sender, Process.self())
 
       first = receive i64 { n -> n }
       second = receive i64 { n -> n }
@@ -335,7 +335,7 @@ pub struct Concurrency.SignalTest {
       assert(first == 100)
       assert(second == 200)
       assert(exit_reason == :normal)
-      assert(Process.last_signal_from() == sender)
+      assert(Process.last_signal_from().raw == sender.raw)
     }
   }
 
@@ -365,7 +365,7 @@ pub struct Concurrency.SignalTest {
   pub fn linker_entry() -> Nil {
     parent = Process.pid(Atom, Process.receive_raw(u64))
     victim = Process.receive_raw(u64)
-    _linked = Process.link(victim)
+    _linked = Process.link(Process.handle(victim))
     _ready = Process.send(parent, :ready)
     _block = receive Atom { :never -> :never }
     nil
@@ -376,7 +376,7 @@ pub struct Concurrency.SignalTest {
   pub fn ping_linker_entry() -> Nil {
     parent = Process.pid(Atom, Process.receive_raw(u64))
     victim = Process.receive_raw(u64)
-    _linked = Process.link(victim)
+    _linked = Process.link(Process.handle(victim))
     _ready = Process.send(parent, :ready)
     reply_to = receive Atom { :ping -> parent }
     _pong = Process.send(reply_to, :pong)
@@ -415,8 +415,8 @@ pub struct Concurrency.SignalTest {
   # of this (linked) sender merges after its two messages for a trapping parent.
   pub fn fifo_sender_entry() -> Nil {
     parent = Process.receive_raw(u64)
-    _first = Process.send(Process.pid(i64, parent), 100)
-    _second = Process.send(Process.pid(i64, parent), 200)
+    _first = Process.send((Pid.of(parent) :: Pid(i64)), 100)
+    _second = Process.send((Pid.of(parent) :: Pid(i64)), 200)
     nil
   }
 }

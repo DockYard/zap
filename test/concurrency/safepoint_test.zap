@@ -35,8 +35,8 @@ pub struct Concurrency.SafepointTest {
     }
 
     test("a pure CPU-bound process cannot starve a co-runnable process, computation intact") {
-      slow = Process.pid(u64, Process.spawn(&Concurrency.SafepointTest.slow_pure_reply_entry/0))
-      quick = Process.pid(u64, Process.spawn(&Concurrency.SafepointTest.quick_reply_entry/0))
+      slow = Process.spawn(&Concurrency.SafepointTest.slow_pure_reply_entry/0)
+      quick = Process.spawn(&Concurrency.SafepointTest.quick_reply_entry/0)
       _slow_channel = Process.send(slow, Process.self())
       _quick_channel = Process.send(quick, Process.self())
       first = Process.receive_raw(i64)
@@ -93,8 +93,8 @@ pub struct Concurrency.SafepointTest {
       # iterations (>> the 4000-reduction budget) through the K-amortized
       # back-edge tick, its round trip stays element-exact (marker 1 only
       # on an exact reversal), and the co-runnable process still replies.
-      slow = Process.pid(u64, Process.spawn(&Concurrency.SafepointTest.slow_reverse_reply_entry/0))
-      quick = Process.pid(u64, Process.spawn(&Concurrency.SafepointTest.quick_reply_entry/0))
+      slow = Process.spawn(&Concurrency.SafepointTest.slow_reverse_reply_entry/0)
+      quick = Process.spawn(&Concurrency.SafepointTest.quick_reply_entry/0)
       _slow_channel = Process.send(slow, Process.self())
       _quick_channel = Process.send(quick, Process.self())
       first = Process.receive_raw(i64)
@@ -115,8 +115,8 @@ pub struct Concurrency.SafepointTest {
     }
 
     test("an allocating CPU-bound process cannot starve a co-runnable process, list intact") {
-      slow = Process.pid(u64, Process.spawn(&Concurrency.SafepointTest.slow_alloc_reply_entry/0))
-      quick = Process.pid(u64, Process.spawn(&Concurrency.SafepointTest.quick_reply_entry/0))
+      slow = Process.spawn(&Concurrency.SafepointTest.slow_alloc_reply_entry/0)
+      quick = Process.spawn(&Concurrency.SafepointTest.quick_reply_entry/0)
       _slow_channel = Process.send(slow, Process.self())
       _quick_channel = Process.send(quick, Process.self())
       first = Process.receive_raw(i64)

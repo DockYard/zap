@@ -59,7 +59,7 @@ pub struct Concurrency.SocketServerTest {
     }
   }
 
-  pub fn sup_dispatch(child_id :: Atom) -> u64 {
+  pub fn sup_dispatch(child_id :: Atom) -> Pid {
     case child_id {
       :acceptor -> Process.spawn_link(&Concurrency.SocketServerTest.acceptor_entry/0)
       _ -> Process.spawn_link(&Concurrency.SocketServerTest.acceptor_entry/0)
@@ -144,7 +144,7 @@ pub struct Concurrency.SocketServerTest {
               Result.Ok(conn) ->
                 {
                   handler = Process.spawn_link(&Concurrency.SocketServerTest.handler_entry/0)
-                  _moved = Process.send_move((Pid.of(handler) :: Pid(Socket)), conn)
+                  _moved = Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), conn)
                   Concurrency.SocketServerTest.acceptor_loop(Socket.Server.admitted(reaped, handler), listener)
                 }
               # `:etimedout` on a quiet poll (the common case) — just loop, re-reaping
@@ -220,7 +220,7 @@ pub struct Concurrency.SocketServerTest {
   }
 
   fn normal_client_run(port :: i64) -> Atom {
-    payload = "echo-" <> Integer.to_string(Process.self())
+    payload = "echo-" <> Integer.to_string(Process.self().raw)
     case Socket.connect(Socket.Address.loopback(port), 5000) {
       Result.Error(_e) ->
         {
@@ -305,7 +305,7 @@ pub struct Concurrency.SocketServerTest {
   }
 
   fn finisher_client_run(port :: i64) -> Atom {
-    payload = "fin-" <> Integer.to_string(Process.self())
+    payload = "fin-" <> Integer.to_string(Process.self().raw)
     case Socket.connect(Socket.Address.loopback(port), 5000) {
       Result.Error(_e) ->
         {
@@ -353,7 +353,7 @@ pub struct Concurrency.SocketServerTest {
   }
 
   fn straggler_client_run(port :: i64) -> Atom {
-    payload = "str-" <> Integer.to_string(Process.self())
+    payload = "str-" <> Integer.to_string(Process.self().raw)
     case Socket.connect(Socket.Address.loopback(port), 5000) {
       Result.Error(_e) ->
         {
@@ -390,7 +390,7 @@ pub struct Concurrency.SocketServerTest {
   }
 
   fn held_client_run(port :: i64) -> Atom {
-    payload = "held-" <> Integer.to_string(Process.self())
+    payload = "held-" <> Integer.to_string(Process.self().raw)
     case Socket.connect(Socket.Address.loopback(port), 5000) {
       Result.Error(_e) ->
         {
@@ -431,7 +431,7 @@ pub struct Concurrency.SocketServerTest {
   }
 
   fn extra_client_run(port :: i64) -> Atom {
-    payload = "extra-" <> Integer.to_string(Process.self())
+    payload = "extra-" <> Integer.to_string(Process.self().raw)
     case Socket.connect(Socket.Address.loopback(port), 5000) {
       Result.Error(_e) ->
         {
@@ -558,7 +558,7 @@ pub struct Concurrency.SocketServerTest {
       false ->
         {
           client = Process.spawn(&Concurrency.SocketServerTest.normal_client_entry/0)
-          _sent = Process.send((Pid.of(client) :: Pid(i64)), port)
+          _sent = Process.send((Pid.of(client.raw) :: Pid(i64)), port)
           Concurrency.SocketServerTest.spawn_normals(remaining - 1, port)
         }
     }
@@ -566,13 +566,13 @@ pub struct Concurrency.SocketServerTest {
 
   # Spawn `count` HELD clients, hand each the port, and return their pids so the
   # test can RELEASE them one at a time to free `max_connections` slots.
-  fn spawn_held(remaining :: i64, port :: i64, collected :: List(u64)) -> List(u64) {
+  fn spawn_held(remaining :: i64, port :: i64, collected :: List(Pid)) -> List(Pid) {
     case remaining <= 0 {
       true -> collected
       false ->
         {
           held = Process.spawn(&Concurrency.SocketServerTest.held_client_entry/0)
-          _sent = Process.send((Pid.of(held) :: Pid(i64)), port)
+          _sent = Process.send((Pid.of(held.raw) :: Pid(i64)), port)
           Concurrency.SocketServerTest.spawn_held(remaining - 1, port, List.push(collected, held))
         }
     }
@@ -580,11 +580,11 @@ pub struct Concurrency.SocketServerTest {
 
   # Release the held clients `pids[index, total)` (each frees its slot with a
   # graceful half-close).
-  fn release_rest(pids :: List(u64), index :: i64, total :: i64) -> Nil {
+  fn release_rest(pids :: List(Pid), index :: i64, total :: i64) -> Nil {
     case index < total {
       true ->
         {
-          _r = Process.send((Pid.of(List.at(pids, index)) :: Pid(i64)), (1 :: i64))
+          _r = Process.send((Pid.of(List.at(pids, index).raw) :: Pid(i64)), (1 :: i64))
           Concurrency.SocketServerTest.release_rest(pids, index + 1, total)
         }
       false -> nil
@@ -756,9 +756,9 @@ pub struct Concurrency.SocketServerTest {
       # be force-killed at the grace deadline). Both connect, echo once, report
       # ready, then hold.
       finisher = Process.spawn(&Concurrency.SocketServerTest.finisher_client_entry/0)
-      _fp = Process.send((Pid.of(finisher) :: Pid(i64)), port)
+      _fp = Process.send((Pid.of(finisher.raw) :: Pid(i64)), port)
       straggler = Process.spawn(&Concurrency.SocketServerTest.straggler_client_entry/0)
-      _sp = Process.send((Pid.of(straggler) :: Pid(i64)), port)
+      _sp = Process.send((Pid.of(straggler.raw) :: Pid(i64)), port)
       ready = Concurrency.SocketServerTest.collect_verdicts(2, 0)
       assert(ready == 2)
       # Steady state: listener + 2 handlers + 2 clients.
@@ -769,7 +769,7 @@ pub struct Concurrency.SocketServerTest {
       _shutdown = Process.exit_signal(acceptor, :shutdown)
       # Release the finisher: its during-drain second echo must STILL succeed,
       # proving the draining acceptor keeps serving live connections.
-      _go = Process.send((Pid.of(finisher) :: Pid(i64)), (1 :: i64))
+      _go = Process.send((Pid.of(finisher.raw) :: Pid(i64)), (1 :: i64))
       finisher_done = Concurrency.SocketServerTest.collect_verdicts(1, 0)
       assert(finisher_done == 1)
 
@@ -811,7 +811,7 @@ pub struct Concurrency.SocketServerTest {
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
       # Fill the cap: `cap` HELD connections, each echoes once then holds open.
-      held = Concurrency.SocketServerTest.spawn_held(cap, port, (List.new_empty(cap) :: List(u64)))
+      held = Concurrency.SocketServerTest.spawn_held(cap, port, (List.new_empty(cap) :: List(Pid)))
       ready = Concurrency.SocketServerTest.collect_verdicts(cap, 0)
       assert(ready == cap)
       # Steady state AT capacity: listener + cap handlers + cap held clients.
@@ -821,7 +821,7 @@ pub struct Concurrency.SocketServerTest {
       # handshake, but the acceptor STOPS ACCEPTING at the cap, so nobody serves
       # it — its first recv must TIME OUT (queued, not served).
       extra = Process.spawn(&Concurrency.SocketServerTest.extra_client_entry/0)
-      _ep = Process.send((Pid.of(extra) :: Pid(i64)), port)
+      _ep = Process.send((Pid.of(extra.raw) :: Pid(i64)), port)
       unserved = Concurrency.SocketServerTest.collect_verdicts(1, 0)
       assert(unserved == 1)
       # Served concurrency is EXACTLY the cap: listener + cap handlers + cap held
@@ -832,7 +832,7 @@ pub struct Concurrency.SocketServerTest {
 
       # Free ONE slot: release a held connection. The freed slot lets the acceptor
       # accept the queued extra and echo its buffered payload.
-      _released = Process.send((Pid.of(List.at(held, 0)) :: Pid(i64)), (1 :: i64))
+      _released = Process.send((Pid.of(List.at(held, 0).raw) :: Pid(i64)), (1 :: i64))
       # Two verdicts (order-free): the released held's clean teardown + the extra
       # finally served.
       slot_freed = Concurrency.SocketServerTest.collect_verdicts(2, 0)
@@ -908,7 +908,7 @@ pub struct Concurrency.SocketServerTest {
       port = receive i64 {
         p -> p
       }
-      _tellsup = Process.send((Pid.of(sup) :: Pid(i64)), port)
+      _tellsup = Process.send((Pid.of(sup.raw) :: Pid(i64)), port)
       # Every one of the N reuse_port listeners is now binding the SAME port; wait
       # until all are up (N live listeners above baseline). This proves the
       # multi-bind pool actually stands up end to end.
@@ -944,13 +944,13 @@ pub struct Concurrency.SocketServerTest {
       port = receive i64 {
         p -> p
       }
-      _tellsup = Process.send((Pid.of(sup) :: Pid(i64)), port)
+      _tellsup = Process.send((Pid.of(sup.raw) :: Pid(i64)), port)
       assert(Concurrency.SocketServerTest.await_live_count(base + pool_size, Process.monotonic_millis() + 5000))
 
       # One in-flight FINISHER lands on SOME acceptor: it echoes once, reports
       # ready, then parks for a `go` the test sends AFTER the drain begins.
       finisher = Process.spawn(&Concurrency.SocketServerTest.finisher_client_entry/0)
-      _fp = Process.send((Pid.of(finisher) :: Pid(i64)), port)
+      _fp = Process.send((Pid.of(finisher.raw) :: Pid(i64)), port)
       ready = Concurrency.SocketServerTest.collect_verdicts(1, 0)
       assert(ready == 1)
       # Steady state: N listeners + 1 handler + 1 finisher client.
@@ -962,7 +962,7 @@ pub struct Concurrency.SocketServerTest {
       _shutdown = Process.exit_signal(sup, :shutdown)
       # Release the finisher: its during-drain second echo must STILL succeed —
       # whichever draining acceptor holds it lets the live connection finish.
-      _go = Process.send((Pid.of(finisher) :: Pid(i64)), (1 :: i64))
+      _go = Process.send((Pid.of(finisher.raw) :: Pid(i64)), (1 :: i64))
       finisher_done = Concurrency.SocketServerTest.collect_verdicts(1, 0)
       assert(finisher_done == 1)
 
@@ -990,7 +990,7 @@ pub struct Concurrency.SocketServerTest {
   # Spawn the single poison client and hand it the port.
   fn spawn_poison(port :: i64) -> Nil {
     poison = Process.spawn(&Concurrency.SocketServerTest.poison_client_entry/0)
-    _sent = Process.send((Pid.of(poison) :: Pid(i64)), port)
+    _sent = Process.send((Pid.of(poison.raw) :: Pid(i64)), port)
     nil
   }
 
@@ -1018,7 +1018,7 @@ pub struct Concurrency.SocketServerTest {
       p -> p
     }
     # Pool size 3: the first acceptor plus 2 more bound to the same port.
-    acceptors = Concurrency.SocketServerTest.spawn_pool_rest(2, port, List.push((List.new_empty(4) :: List(u64)), first))
+    acceptors = Concurrency.SocketServerTest.spawn_pool_rest(2, port, List.push((List.new_empty(4) :: List(Pid)), first))
     Concurrency.SocketServerTest.pool_sup_loop(acceptors)
   }
 
@@ -1058,13 +1058,13 @@ pub struct Concurrency.SocketServerTest {
   # Spawn `remaining` REST acceptors, hand each the shared `port`, and return the
   # full acceptor pid list (starting from `collected`, which already holds the
   # first acceptor) so the supervisor can drain/reap them.
-  fn spawn_pool_rest(remaining :: i64, port :: i64, collected :: List(u64)) -> List(u64) {
+  fn spawn_pool_rest(remaining :: i64, port :: i64, collected :: List(Pid)) -> List(Pid) {
     case remaining <= 0 {
       true -> collected
       false ->
         {
           acceptor = Process.spawn_link(&Concurrency.SocketServerTest.pool_rest_acceptor_entry/0)
-          _sent = Process.send((Pid.of(acceptor) :: Pid(i64)), port)
+          _sent = Process.send((Pid.of(acceptor.raw) :: Pid(i64)), port)
           Concurrency.SocketServerTest.spawn_pool_rest(remaining - 1, port, List.push(collected, acceptor))
         }
     }
@@ -1073,7 +1073,7 @@ pub struct Concurrency.SocketServerTest {
   # The supervisor loop: block for one signal, then either reap a dead acceptor
   # (keep serving on the survivors) or, on a shutdown order from a NON-acceptor
   # (the test/parent), drive a pool-wide drain and exit.
-  fn pool_sup_loop(acceptors :: List(u64)) -> Nil {
+  fn pool_sup_loop(acceptors :: List(Pid)) -> Nil {
     _got = Process.await_signal()
     from = Process.last_signal_from()
     case Concurrency.SocketServerTest.pool_contains(acceptors, from, 0, List.length(acceptors)) {
@@ -1082,7 +1082,7 @@ pub struct Concurrency.SocketServerTest {
       # acceptor is gone the pool is gone, so exit.
       true ->
         {
-          remaining = Concurrency.SocketServerTest.pool_without(acceptors, from, 0, List.length(acceptors), (List.new_empty(4) :: List(u64)))
+          remaining = Concurrency.SocketServerTest.pool_without(acceptors, from, 0, List.length(acceptors), (List.new_empty(4) :: List(Pid)))
           case List.empty?(remaining) {
             true -> Process.exit_with(:normal)
             false -> Concurrency.SocketServerTest.pool_sup_loop(remaining)
@@ -1101,7 +1101,7 @@ pub struct Concurrency.SocketServerTest {
 
   # Send an `:shutdown` exit to every acceptor in `acceptors[index, total)` — each
   # (trapping) acceptor treats it as a drain order and closes its own listener.
-  fn pool_drain_all(acceptors :: List(u64), index :: i64, total :: i64) -> Bool {
+  fn pool_drain_all(acceptors :: List(Pid), index :: i64, total :: i64) -> Bool {
     case index < total {
       true ->
         {
@@ -1116,23 +1116,23 @@ pub struct Concurrency.SocketServerTest {
   # acceptor delivers its exit as it finishes draining), removing each as it
   # arrives; a stray signal from a non-acceptor leaves the set unchanged and is
   # re-awaited. Terminates once every acceptor has exited.
-  fn pool_wait_all(remaining :: List(u64)) -> Bool {
+  fn pool_wait_all(remaining :: List(Pid)) -> Bool {
     case List.empty?(remaining) {
       true -> true
       false ->
         {
           _r = Process.await_signal()
           from = Process.last_signal_from()
-          Concurrency.SocketServerTest.pool_wait_all(Concurrency.SocketServerTest.pool_without(remaining, from, 0, List.length(remaining), (List.new_empty(4) :: List(u64))))
+          Concurrency.SocketServerTest.pool_wait_all(Concurrency.SocketServerTest.pool_without(remaining, from, 0, List.length(remaining), (List.new_empty(4) :: List(Pid))))
         }
     }
   }
 
   # Whether `target` raw pid bits appear in `pids[index, total)`.
-  fn pool_contains(pids :: List(u64), target :: u64, index :: i64, total :: i64) -> Bool {
+  fn pool_contains(pids :: List(Pid), target :: Pid, index :: i64, total :: i64) -> Bool {
     case index < total {
       true ->
-        case List.at(pids, index) == target {
+        case List.at(pids, index).raw == target.raw {
           true -> true
           false -> Concurrency.SocketServerTest.pool_contains(pids, target, index + 1, total)
         }
@@ -1142,12 +1142,12 @@ pub struct Concurrency.SocketServerTest {
 
   # Copy `pids[index, total)` into `collected`, skipping every occurrence of
   # `target` — the acceptor set with one entry removed.
-  fn pool_without(pids :: List(u64), target :: u64, index :: i64, total :: i64, collected :: List(u64)) -> List(u64) {
+  fn pool_without(pids :: List(Pid), target :: Pid, index :: i64, total :: i64, collected :: List(Pid)) -> List(Pid) {
     case index < total {
       true ->
         {
           pid = List.at(pids, index)
-          next_collected = case pid == target {
+          next_collected = case pid.raw == target.raw {
             true -> collected
             false -> List.push(collected, pid)
           }

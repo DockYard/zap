@@ -106,7 +106,7 @@ pub struct HttpServer {
                   # handler (`conn` is consumed here); the handler adopts it
                   # with `receive Socket` and owns its whole lifetime.
                   handler = Process.spawn_link(&HttpServer.handler_entry/0)
-                  _moved = Process.send_move((Pid.of(handler) :: Pid(Socket)), conn)
+                  _moved = Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), conn)
                   HttpServer.accept_loop(Socket.Server.admitted(reaped, handler), listener)
                 }
               # `:etimedout` is the quiet-poll heartbeat — loop and re-reap.
@@ -201,7 +201,7 @@ pub struct HttpServer {
   # The hello page names the HANDLER process serving this exact connection —
   # hit `/` twice and the pid changes: two connections, two processes.
   fn hello_page() -> String {
-    pid_text = Integer.to_string(Process.self())
+    pid_text = Integer.to_string(Process.self().raw)
     page_open = "<!doctype html><html><head><title>Zap HTTP</title></head><body>"
     page_open <> HttpServer.page_body(pid_text) <> "</body></html>\n"
   }

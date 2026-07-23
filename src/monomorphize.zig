@@ -4941,11 +4941,18 @@ fn forwardingCallGroup(allocator: Allocator, program: *const hir.Program, intern
 fn resolveNamedCallGroup(allocator: Allocator, program: *const hir.Program, interner: *ast.StringInterner, nc: hir.NamedCall) ?u32 {
     const struct_name = nc.struct_name orelse return null;
     for (program.structs) |mod| {
-        // `joinedWith` always allocates (single-segment names dup), so the
-        // dotted form is freeable uniformly.
+        // `joinedWith` always allocates (single-segment names dup), so both
+        // forms are freeable uniformly. A `NamedCall.struct_name` produced by
+        // the HIR builder carries the SANITIZED module name for dotted
+        // structs (`structNameToString` joins with `_` —
+        // `Concurrency_ArenaServerTest`), while other producers carry the
+        // dotted surface form; accept both, mirroring
+        // `structNameMatchesCallQualifier`.
         const dotted = mod.name.joinedWith(allocator, interner, ".") catch return null;
         defer allocator.free(dotted);
-        if (!std.mem.eql(u8, dotted, struct_name)) continue;
+        const sanitized = mod.name.joinedWith(allocator, interner, "_") catch return null;
+        defer allocator.free(sanitized);
+        if (!std.mem.eql(u8, dotted, struct_name) and !std.mem.eql(u8, sanitized, struct_name)) continue;
         for (mod.functions) |group| {
             if (std.mem.eql(u8, interner.get(group.name), nc.name)) return group.id;
         }
@@ -7297,6 +7304,43 @@ test "collectAndSpecializeSpawnManagers rewires a managed spawn to spawn_process
     const arg1 = call_expr.kind.call.args[1].expr;
     try std.testing.expect(arg1.kind == .int_lit);
     try std.testing.expectEqual(@as(i64, 1), arg1.kind.int_lit);
+}
+
+test "resolveNamedCallGroup accepts the HIR builder's sanitized dotted-struct module name" {
+    // The HIR builder's `structNameToString` joins a dotted struct name with
+    // `_` when it stamps `NamedCall.struct_name` — an eta-wrapped QUALIFIED
+    // spawn entry (`&Concurrency.ArenaServerTest.entry/0`) forwards through
+    // exactly such a named call. Resolution must accept that sanitized form
+    // alongside the dotted surface form; matching only the dotted join made
+    // every qualified managed-spawn entry unresolvable.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+
+    const entry_group = try spawnTestGroup(allocator, &interner, 7, "worker_entry", try emptyBlock(allocator));
+    const groups = try allocator.alloc(hir.FunctionGroup, 1);
+    groups[0] = entry_group;
+    const parts = try allocator.alloc(ast.StringId, 2);
+    parts[0] = try interner.intern("Concurrency");
+    parts[1] = try interner.intern("ArenaServerTest");
+    const structs = try allocator.alloc(hir.Struct, 1);
+    structs[0] = .{
+        .name = .{ .parts = parts, .span = zero_span },
+        .scope_id = 0,
+        .functions = groups,
+        .types = &.{},
+    };
+    const program = hir.Program{ .structs = structs, .top_functions = &.{} };
+
+    const sanitized = hir.NamedCall{ .struct_name = "Concurrency_ArenaServerTest", .name = "worker_entry" };
+    try std.testing.expectEqual(@as(?u32, 7), resolveNamedCallGroup(allocator, &program, &interner, sanitized));
+
+    const dotted = hir.NamedCall{ .struct_name = "Concurrency.ArenaServerTest", .name = "worker_entry" };
+    try std.testing.expectEqual(@as(?u32, 7), resolveNamedCallGroup(allocator, &program, &interner, dotted));
+
+    const wrong = hir.NamedCall{ .struct_name = "Concurrency_OtherTest", .name = "worker_entry" };
+    try std.testing.expectEqual(@as(?u32, null), resolveNamedCallGroup(allocator, &program, &interner, wrong));
 }
 
 test "collectAndSpecializeSpawnManagers: no managed spawns is a byte-for-byte no-op" {

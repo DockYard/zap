@@ -52,7 +52,7 @@ pub struct Socket.ServerOptions {
 @available_on(:network)
 
 pub struct Socket.ServerState {
-  live_pids :: List(u64)
+  live_pids :: List(Pid)
   draining :: Bool
   options :: Socket.ServerOptions
 }
@@ -262,7 +262,7 @@ pub struct Socket.Server {
 
   pub fn init(options :: Socket.ServerOptions) -> Socket.ServerState {
     _trapped = Process.trap_exit(true)
-    %Socket.ServerState{live_pids: (List.new_empty(8) :: List(u64)), draining: false, options: options}
+    %Socket.ServerState{live_pids: (List.new_empty(8) :: List(Pid)), draining: false, options: options}
   }
 
   @doc = """
@@ -274,7 +274,7 @@ pub struct Socket.Server {
 
   @available_on(:network)
 
-  pub fn admitted(state :: Socket.ServerState, pid :: u64) -> Socket.ServerState {
+  pub fn admitted(state :: Socket.ServerState, pid :: Pid) -> Socket.ServerState {
     %Socket.ServerState{live_pids: List.push(state.live_pids, pid), draining: state.draining, options: state.options}
   }
 
@@ -484,7 +484,7 @@ pub struct Socket.Server {
     victims = state.live_pids
     _killed = Socket.Server.kill_all(victims, 0, List.length(victims))
     _reaped = Socket.Server.reap_all(victims)
-    %Socket.ServerState{live_pids: (List.new_empty(8) :: List(u64)), draining: state.draining, options: state.options}
+    %Socket.ServerState{live_pids: (List.new_empty(8) :: List(Pid)), draining: state.draining, options: state.options}
   }
 
   @doc = """
@@ -492,7 +492,7 @@ pub struct Socket.Server {
     Internal to `force_close_stragglers`.
     """
 
-  fn kill_all(pids :: List(u64), index :: i64, total :: i64) -> Bool {
+  fn kill_all(pids :: List(Pid), index :: i64, total :: i64) -> Bool {
     case index < total {
       true ->
         {
@@ -511,14 +511,14 @@ pub struct Socket.Server {
     is empty. Internal to `force_close_stragglers`.
     """
 
-  fn reap_all(remaining :: List(u64)) -> Bool {
+  fn reap_all(remaining :: List(Pid)) -> Bool {
     case List.empty?(remaining) {
       true -> true
       false ->
         {
           _r = Process.await_signal()
           from = Process.last_signal_from()
-          Socket.Server.reap_all(Socket.Server.list_without(remaining, from, 0, List.length(remaining), (List.new_empty(List.length(remaining)) :: List(u64))))
+          Socket.Server.reap_all(Socket.Server.list_without(remaining, from, 0, List.length(remaining), (List.new_empty(List.length(remaining)) :: List(Pid))))
         }
     }
   }
@@ -528,8 +528,8 @@ pub struct Socket.Server {
     `reap_signals`.
     """
 
-  fn retire(state :: Socket.ServerState, pid :: u64) -> Socket.ServerState {
-    %Socket.ServerState{live_pids: Socket.Server.list_without(state.live_pids, pid, 0, List.length(state.live_pids), (List.new_empty(List.length(state.live_pids)) :: List(u64))), draining: state.draining, options: state.options}
+  fn retire(state :: Socket.ServerState, pid :: Pid) -> Socket.ServerState {
+    %Socket.ServerState{live_pids: Socket.Server.list_without(state.live_pids, pid, 0, List.length(state.live_pids), (List.new_empty(List.length(state.live_pids)) :: List(Pid))), draining: state.draining, options: state.options}
   }
 
   @doc = """
@@ -544,10 +544,10 @@ pub struct Socket.Server {
     Whether `target` raw pid bits appear in `pids[index, total)`. Internal.
     """
 
-  fn contains_pid(pids :: List(u64), target :: u64, index :: i64, total :: i64) -> Bool {
+  fn contains_pid(pids :: List(Pid), target :: Pid, index :: i64, total :: i64) -> Bool {
     case index < total {
       true ->
-        case List.at(pids, index) == target {
+        case List.at(pids, index).raw == target.raw {
           true -> true
           false -> Socket.Server.contains_pid(pids, target, index + 1, total)
         }
@@ -560,12 +560,12 @@ pub struct Socket.Server {
     `target` — the live set with one handler removed. Internal.
     """
 
-  fn list_without(pids :: List(u64), target :: u64, index :: i64, total :: i64, collected :: List(u64)) -> List(u64) {
+  fn list_without(pids :: List(Pid), target :: Pid, index :: i64, total :: i64, collected :: List(Pid)) -> List(Pid) {
     case index < total {
       true ->
         {
           pid = List.at(pids, index)
-          next_collected = case pid == target {
+          next_collected = case pid.raw == target.raw {
             true -> collected
             false -> List.push(collected, pid)
           }

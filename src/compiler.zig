@@ -7094,7 +7094,19 @@ fn compileStructsToPreFinalIr(
     var mono_next = group_id_offset;
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
-    combined_hir = try pipeline.runMonomorphize(&combined_hir, shared_store, &mono_next);
+    // A monomorphize failure propagates out of this driver immediately —
+    // it never reaches the batch diagnostic render below — and callers
+    // classify `HirFailed` as "diagnostic already on screen". Under
+    // `defer_render` that assumption only holds if we render HERE;
+    // without this the build exits 1 with the diagnostics silently
+    // stranded in the engine.
+    combined_hir = pipeline.runMonomorphize(&combined_hir, shared_store, &mono_next) catch |err| {
+        if (err != error.OutOfMemory and ctx.diag_engine.hasErrors()) {
+            pipeline.clearProgress();
+            emitContextDiagnostics(ctx, alloc) catch return error.OutOfMemory;
+        }
+        return err;
+    };
     if (profilingEnabled()) {
         std.debug.print("\n[stage Phase3-Monomorphize] ms={d}\n", .{phase_timer.lapMs()});
     } else {

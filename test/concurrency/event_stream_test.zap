@@ -19,7 +19,7 @@ pub struct Concurrency.EventStreamTest {
   describe("stream-ordered user-message + signal dispatch (plan 5.5)") {
     test("a user message queued BEFORE a trapped exit is dispatched first") {
       _trapped = Process.trap_exit(true)
-      _message_sent = Process.send(Process.pid(i64, Process.self()), 41)
+      _message_sent = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 41)
       _signaled = Process.exit_signal(Process.self(), :stream_boom)
 
       first_kind = Process.next_event_kind()
@@ -31,14 +31,14 @@ pub struct Concurrency.EventStreamTest {
       assert(second_kind == 1)
       exit = Process.take_exit_signal()
       assert(exit.reason == :stream_boom)
-      assert(exit.from == Process.self())
+      assert(exit.from.raw == Process.self().raw)
       _untrapped = Process.trap_exit(false)
     }
 
     test("a trapped exit queued BEFORE a user message is dispatched first") {
       _trapped = Process.trap_exit(true)
       _signaled = Process.exit_signal(Process.self(), :stream_first)
-      _message_sent = Process.send(Process.pid(i64, Process.self()), 7)
+      _message_sent = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 7)
 
       first_kind = Process.next_event_kind()
       assert(first_kind == 1)
@@ -57,16 +57,16 @@ pub struct Concurrency.EventStreamTest {
       kind = Process.next_event_kind()
       assert(kind == 2)
       down = Process.take_down_signal()
-      assert(down.ref == ref)
-      assert(down.pid == child)
+      assert(down.ref.raw == ref.raw)
+      assert(down.pid.raw == child.raw)
       assert(down.reason == :normal)
     }
 
     test("the canonical Process.Event loop dispatches a mixed stream in order") {
       _trapped = Process.trap_exit(true)
-      _message_sent = Process.send(Process.pid(i64, Process.self()), 10)
+      _message_sent = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 10)
       _signaled = Process.exit_signal(Process.self(), :mixed_exit)
-      _second_message = Process.send(Process.pid(i64, Process.self()), 20)
+      _second_message = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 20)
 
       first = Concurrency.EventStreamTest.next_event()
       first_description = case first {

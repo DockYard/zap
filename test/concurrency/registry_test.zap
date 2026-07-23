@@ -14,12 +14,12 @@ pub struct Concurrency.RegistryTest {
   describe("register / whereis / unregister") {
     test("a registered process is found by whereis under its name") {
       server = Process.spawn(&Concurrency.RegistryTest.registering_blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, server), Process.self())
-      _name_to_child = Process.send(Process.pid(Atom, server), :find_me_server)
+      _self_to_child = Process.send(server, Process.self())
+      _name_to_child = Process.send((Pid.of(server.raw) :: Pid(Atom)), :find_me_server)
       _ready = receive Atom { :ready -> :ready }
 
       # The child registered :find_me_server before acking, so it resolves to it.
-      assert(Process.whereis(:find_me_server) == server)
+      assert(Process.whereis(:find_me_server).raw == server.raw)
 
       # Clean up: kill it so its name is released (avoids cross-test leakage).
       _ref = Process.monitor(server)
@@ -28,19 +28,19 @@ pub struct Concurrency.RegistryTest {
     }
 
     test("whereis of an unregistered name is 0") {
-      assert(Process.whereis(:never_registered_name) == 0)
+      assert(Pid.none?(Process.whereis(:never_registered_name)))
     }
 
     test("registering a name held by a live process fails") {
       server = Process.spawn(&Concurrency.RegistryTest.registering_blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, server), Process.self())
-      _name_to_child = Process.send(Process.pid(Atom, server), :taken_name)
+      _self_to_child = Process.send(server, Process.self())
+      _name_to_child = Process.send((Pid.of(server.raw) :: Pid(Atom)), :taken_name)
       _ready = receive Atom { :ready -> :ready }
 
       # :taken_name is held by the live child, so our own registration is refused.
       assert(Process.register(:taken_name) == false)
       # The child's registration is intact.
-      assert(Process.whereis(:taken_name) == server)
+      assert(Process.whereis(:taken_name).raw == server.raw)
 
       _ref = Process.monitor(server)
       _killed = Process.kill(server)
@@ -49,19 +49,19 @@ pub struct Concurrency.RegistryTest {
 
     test("unregister frees a name the calling process holds") {
       _reg = Process.register(:root_owned_name)
-      assert(Process.whereis(:root_owned_name) == Process.self())
+      assert(Process.whereis(:root_owned_name).raw == Process.self().raw)
       _unreg = Process.unregister(:root_owned_name)
-      assert(Process.whereis(:root_owned_name) == 0)
+      assert(Pid.none?(Process.whereis(:root_owned_name)))
     }
   }
 
   describe("register-then-crash") {
     test("a crashed registered process auto-unregisters its name") {
       server = Process.spawn(&Concurrency.RegistryTest.registering_blocker_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, server), Process.self())
-      _name_to_child = Process.send(Process.pid(Atom, server), :crash_and_free)
+      _self_to_child = Process.send(server, Process.self())
+      _name_to_child = Process.send((Pid.of(server.raw) :: Pid(Atom)), :crash_and_free)
       _ready = receive Atom { :ready -> :ready }
-      assert(Process.whereis(:crash_and_free) == server)   # registered while alive
+      assert(Process.whereis(:crash_and_free).raw == server.raw)   # registered while alive
 
       # Crash it and wait for its teardown to complete (the DOWN fires AFTER the
       # name is released — teardown releases the name before propagating signals).
@@ -71,14 +71,14 @@ pub struct Concurrency.RegistryTest {
       assert(Process.last_signal_kind() == 2)              # DOWN — the child is gone
 
       # The register-then-crash race is resolved: the name is free again.
-      assert(Process.whereis(:crash_and_free) == 0)
+      assert(Pid.none?(Process.whereis(:crash_and_free)))
       # And it is genuinely re-registrable (the entry was physically released, not
       # merely liveness-masked) — a fresh server claims the same name.
       successor = Process.spawn(&Concurrency.RegistryTest.registering_blocker_entry/0)
-      _self_to_successor = Process.send(Process.pid(u64, successor), Process.self())
-      _name_to_successor = Process.send(Process.pid(Atom, successor), :crash_and_free)
+      _self_to_successor = Process.send(successor, Process.self())
+      _name_to_successor = Process.send((Pid.of(successor.raw) :: Pid(Atom)), :crash_and_free)
       _successor_ready = receive Atom { :ready -> :ready }
-      assert(Process.whereis(:crash_and_free) == successor)
+      assert(Process.whereis(:crash_and_free).raw == successor.raw)
 
       _successor_ref = Process.monitor(successor)
       _kill_successor = Process.kill(successor)
@@ -97,7 +97,7 @@ pub struct Concurrency.RegistryTest {
       reason = Process.await_signal()
       assert(reason == :immediate_boom)                    # the real reason, not :noproc
       assert(Process.last_signal_kind() == 1)              # EXIT (trapped)
-      assert(Process.last_signal_from() == child)
+      assert(Process.last_signal_from().raw == child.raw)
     }
 
     test("spawn_monitor returns a working {pid, ref} that fires DOWN with the real reason") {
@@ -109,16 +109,16 @@ pub struct Concurrency.RegistryTest {
       reason = Process.await_signal()
       assert(reason == :normal)                            # the real reason, not :noproc
       assert(Process.last_signal_kind() == 2)              # DOWN
-      assert(Process.last_signal_ref() == ref)             # the ref spawn_monitor returned
-      assert(Process.last_signal_from() == child)
+      assert(Process.last_signal_ref().raw == ref.raw)             # the ref spawn_monitor returned
+      assert(Process.last_signal_from().raw == child.raw)
     }
   }
 
   describe("send-by-name") {
     test("send-by-name reaches a live registered process") {
       server = Process.spawn(&Concurrency.RegistryTest.echo_by_name_entry/0)
-      _self_to_child = Process.send(Process.pid(u64, server), Process.self())
-      _name_to_child = Process.send(Process.pid(Atom, server), :echo_by_name)
+      _self_to_child = Process.send(server, Process.self())
+      _name_to_child = Process.send((Pid.of(server.raw) :: Pid(Atom)), :echo_by_name)
       _ready = receive Atom { :ready -> :ready }
 
       # Send by NAME (not pid): resolves :echo_by_name then delivers.
@@ -140,24 +140,24 @@ pub struct Concurrency.RegistryTest {
       # Three children register three distinct names on (up to) three cores —
       # cross-core registrations the root's whereis (also cross-core) must see.
       first = Process.spawn(&Concurrency.RegistryTest.registering_blocker_entry/0)
-      _first_self = Process.send(Process.pid(u64, first), Process.self())
-      _first_name = Process.send(Process.pid(Atom, first), :core_race_one)
+      _first_self = Process.send(first, Process.self())
+      _first_name = Process.send((Pid.of(first.raw) :: Pid(Atom)), :core_race_one)
       _first_ready = receive Atom { :ready -> :ready }
 
       second = Process.spawn(&Concurrency.RegistryTest.registering_blocker_entry/0)
-      _second_self = Process.send(Process.pid(u64, second), Process.self())
-      _second_name = Process.send(Process.pid(Atom, second), :core_race_two)
+      _second_self = Process.send(second, Process.self())
+      _second_name = Process.send((Pid.of(second.raw) :: Pid(Atom)), :core_race_two)
       _second_ready = receive Atom { :ready -> :ready }
 
       third = Process.spawn(&Concurrency.RegistryTest.registering_blocker_entry/0)
-      _third_self = Process.send(Process.pid(u64, third), Process.self())
-      _third_name = Process.send(Process.pid(Atom, third), :core_race_three)
+      _third_self = Process.send(third, Process.self())
+      _third_name = Process.send((Pid.of(third.raw) :: Pid(Atom)), :core_race_three)
       _third_ready = receive Atom { :ready -> :ready }
 
       # All three cross-core registrations are visible to the root's lookups.
-      assert(Process.whereis(:core_race_one) == first)
-      assert(Process.whereis(:core_race_two) == second)
-      assert(Process.whereis(:core_race_three) == third)
+      assert(Process.whereis(:core_race_one).raw == first.raw)
+      assert(Process.whereis(:core_race_two).raw == second.raw)
+      assert(Process.whereis(:core_race_three).raw == third.raw)
 
       # Tear all three down (their teardowns run on their own cores, releasing
       # their names cross-core), and monitor so we know when each has completed.
@@ -172,9 +172,9 @@ pub struct Concurrency.RegistryTest {
       _down_c = Process.await_signal()
 
       # Every name is freed by its owner's cross-core teardown.
-      assert(Process.whereis(:core_race_one) == 0)
-      assert(Process.whereis(:core_race_two) == 0)
-      assert(Process.whereis(:core_race_three) == 0)
+      assert(Pid.none?(Process.whereis(:core_race_one)))
+      assert(Pid.none?(Process.whereis(:core_race_two)))
+      assert(Pid.none?(Process.whereis(:core_race_three)))
     }
   }
 

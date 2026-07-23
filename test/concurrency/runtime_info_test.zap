@@ -15,7 +15,7 @@ pub struct Concurrency.RuntimeInfoTest {
     test("capture names the calling process with its live state") {
       count = RuntimeInfo.capture_processes()
       assert(count >= 1)
-      self_index = Concurrency.RuntimeInfoTest.find_pid_index(Process.self(), 0, count)
+      self_index = Concurrency.RuntimeInfoTest.find_pid_index(Process.self().raw, 0, count)
       assert(self_index < count)
       # The observer is on a CPU taking the snapshot: running.
       state = RuntimeInfo.process_state(self_index)
@@ -23,10 +23,10 @@ pub struct Concurrency.RuntimeInfoTest {
     }
 
     test("mailbox depth counts queued undelivered messages (self-send)") {
-      _first = Process.send(Process.pid(i64, Process.self()), 7)
-      _second = Process.send(Process.pid(i64, Process.self()), 8)
+      _first = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 7)
+      _second = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), 8)
       count = RuntimeInfo.capture_processes()
-      self_index = Concurrency.RuntimeInfoTest.find_pid_index(Process.self(), 0, count)
+      self_index = Concurrency.RuntimeInfoTest.find_pid_index(Process.self().raw, 0, count)
       assert(self_index < count)
       # At least the two just-queued messages (≥, not ==: the suite's
       # root process may carry unrelated queued messages).
@@ -44,14 +44,14 @@ pub struct Concurrency.RuntimeInfoTest {
 
     test("a waiting child is listed with its pid and a quiescent mailbox") {
       child = Process.spawn(&Concurrency.RuntimeInfoTest.parked_echo_entry/0)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
       ready = receive i64 {
         n -> n
       }
       assert(ready == 1)
       count = RuntimeInfo.capture_processes()
       assert(count >= 2)
-      child_index = Concurrency.RuntimeInfoTest.find_pid_index(child, 0, count)
+      child_index = Concurrency.RuntimeInfoTest.find_pid_index(child.raw, 0, count)
       assert(child_index < count)
       # The child acked and parked on its next receive: waiting (or
       # momentarily runnable/running if the snapshot straddles its park —
@@ -61,7 +61,7 @@ pub struct Concurrency.RuntimeInfoTest {
       # Heap bytes read through the manager's STAT capability (u64; the
       # getter is total for any live index).
       _heap = RuntimeInfo.process_heap_bytes(child_index)
-      _stop = Process.send(Process.pid(i64, child), -1)
+      _stop = Process.send((Pid.of(child.raw) :: Pid(i64)), -1)
     }
 
     test("indexed getters are total past the captured count") {

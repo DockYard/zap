@@ -20,31 +20,31 @@ pub struct Concurrency.HibernateTest {
   describe("hibernate wake semantics") {
     test("hibernate parks until a message arrives; the following receive consumes it") {
       child = Process.spawn(&Concurrency.HibernateTest.hibernating_echo_entry/0)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
-      _work = Process.send(Process.pid(i64, child), 41)
+      _channel = Process.send(child, Process.self())
+      _work = Process.send((Pid.of(child.raw) :: Pid(i64)), 41)
       echoed = receive i64 {
         n -> n
       }
       assert(echoed == 42)
-      _stop = Process.send(Process.pid(i64, child), -1)
+      _stop = Process.send((Pid.of(child.raw) :: Pid(i64)), -1)
     }
 
     test("a hibernating server survives many hibernate→receive→reply rounds") {
       child = Process.spawn(&Concurrency.HibernateTest.hibernating_echo_entry/0)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
       total = Concurrency.HibernateTest.round_trip_many(child, 1, 50, 0)
       # sum of (n + 1) for n in 1..50 = sum(2..51) = 1_325.
       assert(total == 1325)
-      _stop = Process.send(Process.pid(i64, child), -1)
+      _stop = Process.send((Pid.of(child.raw) :: Pid(i64)), -1)
     }
 
     test("deep call chains recompute identically after the hibernate wake (stack recommits)") {
       child = Process.spawn(&Concurrency.HibernateTest.deep_stack_entry/0)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
       before = receive i64 {
         n -> n
       }
-      _wake = Process.send(Process.pid(i64, child), 1)
+      _wake = Process.send((Pid.of(child.raw) :: Pid(i64)), 1)
       after_wake = receive i64 {
         n -> n
       }
@@ -56,12 +56,12 @@ pub struct Concurrency.HibernateTest {
 
     test("hibernate returns immediately when a message is already queued") {
       child = Process.spawn(&Concurrency.HibernateTest.pre_queued_entry/0)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
+      _channel = Process.send(child, Process.self())
       # The child replies :ready only AFTER both work messages are queued —
       # its two hibernates then return without ever parking.
-      _first = Process.send(Process.pid(i64, child), 10)
-      _second = Process.send(Process.pid(i64, child), 20)
-      _go = Process.send(Process.pid(i64, child), 0)
+      _first = Process.send((Pid.of(child.raw) :: Pid(i64)), 10)
+      _second = Process.send((Pid.of(child.raw) :: Pid(i64)), 20)
+      _go = Process.send((Pid.of(child.raw) :: Pid(i64)), 0)
       total = receive i64 {
         n -> n
       }
@@ -96,7 +96,7 @@ pub struct Concurrency.HibernateTest {
       true -> nil
       false ->
         {
-          _sent = Process.send(Process.pid(i64, parent), n + 1)
+          _sent = Process.send((Pid.of(parent) :: Pid(i64)), n + 1)
           Concurrency.HibernateTest.hibernate_echo_loop(parent)
         }
     }
@@ -109,13 +109,13 @@ pub struct Concurrency.HibernateTest {
   pub fn deep_stack_entry() -> Nil {
     parent = Process.receive_raw(u64)
     before = Concurrency.HibernateTest.deep_checksum(64, 0)
-    _first = Process.send(Process.pid(i64, parent), before)
+    _first = Process.send((Pid.of(parent) :: Pid(i64)), before)
     _waiting = Process.hibernate()
     _wake = receive i64 {
       value -> value
     }
     after_wake = Concurrency.HibernateTest.deep_checksum(64, 0)
-    _second = Process.send(Process.pid(i64, parent), after_wake)
+    _second = Process.send((Pid.of(parent) :: Pid(i64)), after_wake)
     nil
   }
 
@@ -147,18 +147,18 @@ pub struct Concurrency.HibernateTest {
     _go = receive i64 {
       value -> value
     }
-    _sent = Process.send(Process.pid(i64, parent), first + second)
+    _sent = Process.send((Pid.of(parent) :: Pid(i64)), first + second)
     nil
   }
 
   # -- fleet helpers ------------------------------------------------------------
 
-  pub fn round_trip_many(child :: u64, next :: i64, remaining :: i64, acc :: i64) -> i64 {
+  pub fn round_trip_many(child :: Pid, next :: i64, remaining :: i64, acc :: i64) -> i64 {
     case remaining == 0 {
       true -> acc
       false ->
         {
-          _sent = Process.send(Process.pid(i64, child), next)
+          _sent = Process.send((Pid.of(child.raw) :: Pid(i64)), next)
           echoed = receive i64 {
             n -> n
           }
@@ -175,12 +175,12 @@ pub struct Concurrency.HibernateTest {
       false ->
         {
           child = Process.spawn(&Concurrency.HibernateTest.hibernating_echo_entry/0)
-          _channel = Process.send(Process.pid(u64, child), Process.self())
-          _work = Process.send(Process.pid(i64, child), count)
+          _channel = Process.send(child, Process.self())
+          _work = Process.send((Pid.of(child.raw) :: Pid(i64)), count)
           echoed = receive i64 {
             n -> n
           }
-          _stop = Process.send(Process.pid(i64, child), -1)
+          _stop = Process.send((Pid.of(child.raw) :: Pid(i64)), -1)
           Concurrency.HibernateTest.spawn_fleet(count - 1, acc + echoed)
         }
     }

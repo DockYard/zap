@@ -22,34 +22,38 @@ pub struct Concurrency.ReceivesAnnotationTest {
 
   describe("@receives(M) + token-less receive (plan 2.2a)") {
     test("a token-less receive decodes the annotated scalar type") {
+      # `scalar_entry` declares `@receives(i64)`, so the spawn itself
+      # yields a TYPED `Pid(i64)` (Wave 2): the payload send needs no
+      # ascription, and the untyped handshake goes through an explicit
+      # `Pid.erase`.
       echo = Process.spawn(&Concurrency.ReceivesAnnotationTest.scalar_entry/0)
-      _hello = Process.send(Process.pid(u64, echo), Process.self())
-      _sent = Process.send(Process.pid(i64, echo), 41)
+      _hello = Process.send(Pid.erase(echo), Process.self())
+      _sent = Process.send(echo, 41)
       reply = receive i64 { value -> value }
       assert(reply == 42)
     }
 
     test("a token-less receive decodes the annotated message UNION with exhaustiveness") {
       echo = Process.spawn(&Concurrency.ReceivesAnnotationTest.command_entry/0)
-      _hello = Process.send(Process.pid(u64, echo), Process.self())
-      _sent = Process.send((Pid.of(echo) :: Pid(Command)), Command.Describe("status"))
+      _hello = Process.send(Pid.erase(echo), Process.self())
+      _sent = Process.send(echo, Command.Describe("status"))
       description = receive String { text -> text }
       assert(description == "describe:status")
     }
 
     test("a fully token-less receive INFERS the union from its qualified patterns") {
       echo = Process.spawn(&Concurrency.ReceivesAnnotationTest.inferred_entry/0)
-      _hello = Process.send(Process.pid(u64, echo), Process.self())
-      _sent = Process.send((Pid.of(echo) :: Pid(Command)), Command.Increment(9))
+      _hello = Process.send(echo, Process.self())
+      _sent = Process.send((Pid.of(echo.raw) :: Pid(Command)), Command.Increment(9))
       description = receive String { text -> text }
       assert(description == "increment:9")
     }
 
     test("multiple token-less receives in one annotated function share the type") {
       echo = Process.spawn(&Concurrency.ReceivesAnnotationTest.summing_entry/0)
-      _hello = Process.send(Process.pid(u64, echo), Process.self())
-      _first = Process.send(Process.pid(i64, echo), 30)
-      _second = Process.send(Process.pid(i64, echo), 12)
+      _hello = Process.send(Pid.erase(echo), Process.self())
+      _first = Process.send(echo, 30)
+      _second = Process.send(echo, 12)
       total = receive i64 { value -> value }
       assert(total == 42)
     }

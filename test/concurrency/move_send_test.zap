@@ -15,7 +15,7 @@ pub struct Concurrency.MoveSendTest {
       # re-parents WITHOUT copying (the sender detaches the cell, the receiver
       # adopts it in place, no reconstruct). Same-model receiver (self, ARC).
       data = List.new_filled(1000, 42 :: i64)
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       moves_before = RuntimeInfo.region_move_send_count()
       _sent = Process.send_move(self_pid, data)
       received = receive [i64] {
@@ -35,7 +35,7 @@ pub struct Concurrency.MoveSendTest {
       # NOT relocatable per-cell: send_move falls back to the deep-copy send. The
       # result is identical — the receiver gets the value — only the cost differs.
       small = [1, 2, 3]
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       moves_before = RuntimeInfo.region_move_send_count()
       _sent = Process.send_move(self_pid, small)
       received = receive [i64] {
@@ -52,7 +52,7 @@ pub struct Concurrency.MoveSendTest {
       # After the move the receiver owns the value outright (rc == 1) and can
       # mutate/read it freely; the sender no longer references it (consumed).
       payload = List.new_filled(800, 7 :: i64)
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       _sent = Process.send_move(self_pid, payload)
       owned = receive [i64] {
         got -> got
@@ -73,7 +73,7 @@ pub struct Concurrency.MoveSendTest {
       # verified EXHAUSTIVELY (all 400 keys), the correctness crux: a moved
       # map whose buckets/hashes went stale would fail these probes.
       data = Concurrency.MoveSendTest.build_map(%{}, 400)
-      self_pid = (Pid.of(Process.self()) :: Pid(%{i64 => i64}))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(%{i64 => i64}))
       moves_before = RuntimeInfo.region_move_send_count()
       _sent = Process.send_move(self_pid, data)
       received = receive %{i64 => i64} {
@@ -90,7 +90,7 @@ pub struct Concurrency.MoveSendTest {
       # A 3-entry map is slab-backed (interleaved in a shared slab), so it is
       # NOT relocatable per-cell: send_move falls back to the deep-copy send.
       small = %{1 => 10, 2 => 20, 3 => 30}
-      self_pid = (Pid.of(Process.self()) :: Pid(%{i64 => i64}))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(%{i64 => i64}))
       _sent = Process.send_move(self_pid, small)
       received = receive %{i64 => i64} {
         got -> got
@@ -104,7 +104,7 @@ pub struct Concurrency.MoveSendTest {
       # would strand them in the sender's heap, so the move predicate rejects
       # the shape at compile time and the send deep-copies the whole graph.
       labeled = %{1 => "one", 2 => "two"}
-      self_pid = (Pid.of(Process.self()) :: Pid(%{i64 => String}))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(%{i64 => String}))
       _sent = Process.send_move(self_pid, labeled)
       received = receive %{i64 => String} {
         got -> got
@@ -118,7 +118,7 @@ pub struct Concurrency.MoveSendTest {
       # The receiver owns the moved cell outright (the sender was consumed),
       # so a put takes the rc-1 in-place fast path and the map stays coherent.
       payload = Concurrency.MoveSendTest.build_map(%{}, 300)
-      self_pid = (Pid.of(Process.self()) :: Pid(%{i64 => i64}))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(%{i64 => i64}))
       _sent = Process.send_move(self_pid, payload)
       owned = receive %{i64 => i64} {
         got -> got
@@ -134,7 +134,7 @@ pub struct Concurrency.MoveSendTest {
       # gate declines the move BEFORE detaching and the send degrades to the
       # cross-model deep copy (P3-J4): the Arena child reconstructs the map
       # into its own bulk heap and reports an exhaustive verdict.
-      child = Process.pid(u64, Process.spawn(&Concurrency.MoveSendTest.arena_map_reporter/0, Memory.Arena))
+      child = Process.spawn(&Concurrency.MoveSendTest.arena_map_reporter/0, Memory.Arena)
       _channel = Process.send(child, Process.self())
       big = Concurrency.MoveSendTest.build_map(%{}, 400)
       _sent = Process.send_move((Pid.of(child.raw) :: Pid(%{i64 => i64})), big)

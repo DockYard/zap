@@ -42,9 +42,8 @@ pub struct Concurrency.PerProcessRefcountDispatchTest {
 
   describe("per-process refcount dispatch: each process's refcount ops reach its own manager") {
     test("an ORC worker's allocating higher-order-function refcount workload runs on its OWN ORC context") {
-      orc_bits = Process.spawn(&Concurrency.PerProcessRefcountDispatchTest.orc_hof_worker/0, Memory.ORC)
-      orc_pid = Process.pid(u64, orc_bits)
-      _ready = Process.send(orc_pid, Process.self())
+      orc_worker = Process.spawn(&Concurrency.PerProcessRefcountDispatchTest.orc_hof_worker/0, Memory.ORC)
+      _ready = Process.send(orc_worker, Process.self())
       checksum = Process.receive_raw(i64)
       # base = 40 cells of 3; map doubles each to 6; reduce sums = 40 * 6 = 240.
       assert(checksum == 240)
@@ -52,9 +51,8 @@ pub struct Concurrency.PerProcessRefcountDispatchTest {
     }
 
     test("an Arena worker calling an allocating higher-order function (cold edge) runs correctly") {
-      arena_bits = Process.spawn(&Concurrency.PerProcessRefcountDispatchTest.arena_hof_worker/0, Memory.Arena)
-      arena_pid = Process.pid(u64, arena_bits)
-      _ready = Process.send(arena_pid, Process.self())
+      arena_worker = Process.spawn(&Concurrency.PerProcessRefcountDispatchTest.arena_hof_worker/0, Memory.Arena)
+      _ready = Process.send(arena_worker, Process.self())
       checksum = Process.receive_raw(i64)
       assert(checksum == 240)
       _report = IO.puts("\nPROOF P3-R1a Arena cold-path: Arena worker allocating-HOF checksum=#{checksum} (cold-edge retain/release elided via null-capability no-op)")

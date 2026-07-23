@@ -5,14 +5,14 @@ pub struct Concurrency.ProcessTest {
     test("returns a live nonzero pid that is stable across calls") {
       first_bits = Process.self()
       second_bits = Process.self()
-      assert(first_bits != 0)
-      assert(first_bits == second_bits)
+      assert(first_bits.raw != (0 :: u64))
+      assert(first_bits.raw == second_bits.raw)
     }
   }
 
   describe("Process.spawn") {
     test("runs a named zero-parameter function to completion") {
-      completion_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.completion_entry/0))
+      completion_child = Process.spawn(&Concurrency.ProcessTest.completion_entry/0)
       _delivered = Process.send(completion_child, Process.self())
       completion_value = Process.receive_raw(i64)
       assert(completion_value == 7777)
@@ -20,17 +20,17 @@ pub struct Concurrency.ProcessTest {
 
     test("spawned process observes its own pid as the one spawn returned") {
       child_bits = Process.spawn(&Concurrency.ProcessTest.self_reporting_entry/0)
-      identity_child = Process.pid(u64, child_bits)
-      _delivered = Process.send(identity_child, Process.self())
+      identity_child = (Pid.of(child_bits.raw) :: Pid(u64))
+      _delivered = Process.send(identity_child, Process.self().raw)
       reported_bits = Process.receive_raw(u64)
-      assert(reported_bits == child_bits)
-      assert(reported_bits != Process.self())
+      assert(reported_bits == child_bits.raw)
+      assert(reported_bits != Process.self().raw)
     }
   }
 
   describe("Process.send and Process.receive_raw") {
     test("i64 ping-pong round-trips values between two processes") {
-      echo_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.echo_i64_entry/0))
+      echo_child = Process.spawn(&Concurrency.ProcessTest.echo_i64_entry/0)
       _delivered = Process.send(echo_child, Process.self())
       _sent = Process.send(Process.pid(i64, echo_child.raw), 41)
       echoed = Process.receive_raw(i64)
@@ -38,7 +38,7 @@ pub struct Concurrency.ProcessTest {
     }
 
     test("f64 payloads round-trip") {
-      echo_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.echo_f64_entry/0))
+      echo_child = Process.spawn(&Concurrency.ProcessTest.echo_f64_entry/0)
       _delivered = Process.send(echo_child, Process.self())
       _sent = Process.send(Process.pid(f64, echo_child.raw), 1.5)
       echoed = Process.receive_raw(f64)
@@ -46,7 +46,7 @@ pub struct Concurrency.ProcessTest {
     }
 
     test("Bool payloads round-trip") {
-      echo_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.negate_bool_entry/0))
+      echo_child = Process.spawn(&Concurrency.ProcessTest.negate_bool_entry/0)
       _delivered = Process.send(echo_child, Process.self())
       _sent = Process.send(Process.pid(Bool, echo_child.raw), true)
       echoed = Process.receive_raw(Bool)
@@ -54,7 +54,7 @@ pub struct Concurrency.ProcessTest {
     }
 
     test("Atom payloads round-trip") {
-      echo_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.echo_atom_entry/0))
+      echo_child = Process.spawn(&Concurrency.ProcessTest.echo_atom_entry/0)
       _delivered = Process.send(echo_child, Process.self())
       _sent = Process.send(Process.pid(Atom, echo_child.raw), :ping)
       echoed = Process.receive_raw(Atom)
@@ -62,7 +62,7 @@ pub struct Concurrency.ProcessTest {
     }
 
     test("pairwise message ordering is FIFO") {
-      echo_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.echo_three_i64_entry/0))
+      echo_child = Process.spawn(&Concurrency.ProcessTest.echo_three_i64_entry/0)
       _delivered = Process.send(echo_child, Process.self())
       typed_child = Process.pid(i64, echo_child.raw)
       _first = Process.send(typed_child, 1)
@@ -77,7 +77,7 @@ pub struct Concurrency.ProcessTest {
     }
 
     test("send returns true for a live target") {
-      echo_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.echo_i64_entry/0))
+      echo_child = Process.spawn(&Concurrency.ProcessTest.echo_i64_entry/0)
       delivered = Process.send(echo_child, Process.self())
       assert(delivered == true)
       _sent = Process.send(Process.pid(i64, echo_child.raw), 0)
@@ -93,7 +93,7 @@ pub struct Concurrency.ProcessTest {
 
   describe("Process.exit") {
     test("a child that exits explicitly still delivers messages sent before the exit") {
-      exiting_child = Process.pid(u64, Process.spawn(&Concurrency.ProcessTest.exit_after_reply_entry/0))
+      exiting_child = Process.spawn(&Concurrency.ProcessTest.exit_after_reply_entry/0)
       _delivered = Process.send(exiting_child, Process.self())
       reply = Process.receive_raw(i64)
       assert(reply == 55)
@@ -103,16 +103,16 @@ pub struct Concurrency.ProcessTest {
   describe("typed pid constructors") {
     test("Process.pid tokens produce handles carrying the raw bits unchanged") {
       self_bits = Process.self()
-      typed_i64 = Process.pid(i64, self_bits)
-      typed_u64 = Process.pid(u64, self_bits)
-      typed_f64 = Process.pid(f64, self_bits)
-      typed_bool = Process.pid(Bool, self_bits)
-      typed_atom = Process.pid(Atom, self_bits)
-      assert(typed_i64.raw == self_bits)
-      assert(typed_u64.raw == self_bits)
-      assert(typed_f64.raw == self_bits)
-      assert(typed_bool.raw == self_bits)
-      assert(typed_atom.raw == self_bits)
+      typed_i64 = (Pid.of(self_bits.raw) :: Pid(i64))
+      typed_u64 = (Pid.of(self_bits.raw) :: Pid(u64))
+      typed_f64 = (Pid.of(self_bits.raw) :: Pid(f64))
+      typed_bool = (Pid.of(self_bits.raw) :: Pid(Bool))
+      typed_atom = (Pid.of(self_bits.raw) :: Pid(Atom))
+      assert(typed_i64.raw == self_bits.raw)
+      assert(typed_u64.raw == self_bits.raw)
+      assert(typed_f64.raw == self_bits.raw)
+      assert(typed_bool.raw == self_bits.raw)
+      assert(typed_atom.raw == self_bits.raw)
     }
   }
 
@@ -127,7 +127,7 @@ pub struct Concurrency.ProcessTest {
 
   pub fn self_reporting_entry() -> Nil {
     parent = Process.pid(u64, Process.receive_raw(u64))
-    _sent = Process.send(parent, Process.self())
+    _sent = Process.send(parent, Process.self().raw)
     nil
   }
 

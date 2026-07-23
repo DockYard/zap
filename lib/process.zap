@@ -79,15 +79,15 @@
   ## Examples
 
       pub fn echo_entry() -> Nil {
-        parent = Process.pid(i64, Process.receive_raw(u64))
+        parent = receive Pid { p -> (p :: Pid(i64)) }
         value = Process.receive_raw(i64)
         _sent = Process.send(parent, value)
         nil
       }
 
-      child = Process.pid(u64, Process.spawn(&MyServer.echo_entry/0))
+      child = Process.spawn(&MyServer.echo_entry/0)
       _hello = Process.send(child, Process.self())
-      _ping = Process.send(Process.pid(i64, child.raw), 42)
+      _ping = Process.send((child :: Pid(i64)), 42)
       Process.receive_raw(i64)   # => 42
 
   """
@@ -101,8 +101,8 @@ pub struct Process {
     channel for `i64` messages.
     """
 
-  pub fn self() -> u64 {
-    :zig.ProcessRuntime.self_pid_bits()
+  pub fn self() -> Pid {
+    %Pid{raw: :zig.ProcessRuntime.self_pid_bits()}
   }
 
   @doc = """
@@ -128,11 +128,15 @@ pub struct Process {
 
   @doc = """
     Spawns a new process running `entry` under the manifest memory
-    manager and returns the child's raw pid bits (type them with
-    `Process.pid`). The child starts with an empty mailbox; hand it
-    state — including a reply channel — by sending messages. Aborts
-    the program if the process table is exhausted or the runtime is
-    out of memory.
+    manager and returns the child's `Pid` handle. When `entry` is a
+    function capture whose function declares `@receives(M)`, the
+    returned handle is TYPED — `Pid(M)` — so sends to the child
+    type-check against its declared message type with no ascription at
+    the spawn site; otherwise the handle is the bare untyped `Pid`
+    (re-type a channel view later with `Pid.of`). The child starts
+    with an empty mailbox; hand it state — including a reply channel —
+    by sending messages. Aborts the program if the process table is
+    exhausted or the runtime is out of memory.
 
     Scope: `entry` must be a named (or capture-less) zero-parameter
     function; closures with captured environments are rejected at
@@ -142,8 +146,30 @@ pub struct Process {
     form below (Decision Gate 0, landed in Phase 3 — plan item 3.1).
     """
 
-  pub fn spawn(entry :: fn() -> Nil) -> u64 {
-    :zig.ProcessRuntime.spawn_process(entry)
+  pub macro spawn(entry :: Expr) -> Expr {
+    # Typed spawn: when `entry` is a function capture whose function
+    # declares `@receives(M)`, the spawn expands to a TYPED handle —
+    # `(Pid.of(:zig.ProcessRuntime.spawn_process(entry)) :: Pid(M))` —
+    # so sends to the child type-check against M with no manual
+    # ascription at the spawn site. The message type is read from the
+    # function's own annotation (single source of truth), via the
+    # general `function_get_attribute` reflection primitive.
+    #
+    # Everything else — a capture without `@receives`, or a runtime
+    # fn-typed variable — expands to the untyped bare-`Pid` handle
+    # through the CONCRETE `Process.handle` constructor (the same
+    # call-argument nesting the managed form uses; see `spawn/2`).
+    receives_type = function_get_attribute(entry, :receives)
+    if receives_type != nil {
+      typed_spawn = quote {
+        Pid.of(:zig.ProcessRuntime.spawn_process(unquote(entry)))
+      }
+      make_call("::", [typed_spawn, make_call("Pid", [receives_type])])
+    } else {
+      quote {
+        Process.handle(:zig.ProcessRuntime.spawn_process(unquote(entry)))
+      }
+    }
   }
 
   @doc = """
@@ -173,9 +199,26 @@ pub struct Process {
     """
 
   pub macro spawn(entry :: Expr, manager :: Expr) -> Expr {
+    # Wrap the raw spawn through the CONCRETE `Process.handle` helper —
+    # call-argument nesting around a non-generic callee, the exact shape
+    # the per-spawn manager pass has always resolved (the old
+    # `Process.pid(u64, spawn(...))` expansion); a struct-literal field,
+    # a macro-introduced binding, or a generic wrapper each break the
+    # entry-capture resolution (the plan-7.3a nesting limitation).
     quote {
-      :zig.ProcessRuntime.spawn_process_managed(unquote(entry), unquote(manager))
+      Process.handle(:zig.ProcessRuntime.spawn_process_managed(unquote(entry), unquote(manager)))
     }
+  }
+
+  @doc = """
+    Wraps raw pid bits as the BARE (untyped) `Pid` handle — the concrete
+    bits→handle constructor (`Pid.of` is its generic, typed-view sibling).
+    Used by the managed-spawn expansion and anywhere a `u64` from the wire
+    should become an address without asserting a message type.
+    """
+
+  pub fn handle(raw_bits :: u64) -> Pid {
+    %Pid{raw: raw_bits}
   }
 
   @doc = """
@@ -193,13 +236,13 @@ pub struct Process {
     layer over the raw `Process.link` primitive.
     """
 
-  pub fn spawn_link(entry :: fn() -> Nil) -> u64 {
+  pub fn spawn_link(entry :: fn() -> Nil) -> Pid {
     # Register the kernel reason atoms BEFORE the link exists: a child that
     # exits immediately must deliver its real reason atom (e.g. `:normal`),
     # not the unregistered term, even when this spawn is the program's first
     # signal operation.
     _registered = ensure_reason_atoms_registered()
-    :zig.ProcessRuntime.spawn_link_process(entry)
+    %Pid{raw: :zig.ProcessRuntime.spawn_link_process(entry)}
   }
 
   @doc = """
@@ -217,7 +260,7 @@ pub struct Process {
     named/capture-less zero-parameter function `Process.spawn/1` accepts.
     """
 
-  pub fn spawn_monitor(entry :: fn() -> Nil) -> {u64, u64} {
+  pub fn spawn_monitor(entry :: fn() -> Nil) -> {Pid, Process.Ref} {
     # Register the kernel reason atoms BEFORE the monitor exists: a child
     # that exits immediately must fire a `DOWN` carrying its real reason
     # atom (e.g. `:normal`), not the unregistered term, even when this
@@ -225,7 +268,7 @@ pub struct Process {
     _registered = ensure_reason_atoms_registered()
     pid = :zig.ProcessRuntime.spawn_monitor_process(entry)
     ref = :zig.ProcessRuntime.spawn_monitor_ref()
-    {pid, ref}
+    {%Pid{raw: pid}, %Process.Ref{raw: ref}}
   }
 
   @doc = """
@@ -277,9 +320,10 @@ pub struct Process {
     delivers to the registered process (the common "named server" send); it is
     UNTYPED (a registered name carries no message type), so the caller is
     responsible for sending a value the named process expects.
-    `Process.send(pid :: Pid.Untyped, message)` is the same untyped contract
-    through a first-class untyped ADDRESS value (plan item 2.1's second
-    half) — the registry/dynamic-use handle `Pid.Untyped` documents.
+    `Process.send(pid :: Pid, message)` — a BARE (untyped) handle, what
+    `spawn`/`self`/`whereis` return — is the same untyped contract as a
+    first-class address value (plan item 2.1's second half): any sendable
+    message goes through it, the registry/dynamic-use form.
 
     Both forms return `true` when the message was enqueued on a live mailbox and
     `false` when it was dead-lettered (the target has exited, the pid is stale, or
@@ -301,7 +345,7 @@ pub struct Process {
     }
   }
 
-  pub fn send(pid :: Pid.Untyped, message :: message_type) -> Bool {
+  pub fn send(pid :: Pid, message :: message_type) -> Bool {
     :zig.ProcessRuntime.send_message(pid.raw, message)
   }
 
@@ -365,8 +409,8 @@ pub struct Process {
     `Process.send(name, msg)` send-by-name form for the common case.
     """
 
-  pub fn whereis(name :: Atom) -> u64 {
-    :zig.ProcessRuntime.whereis(name)
+  pub fn whereis(name :: Atom) -> Pid {
+    %Pid{raw: :zig.ProcessRuntime.whereis(name)}
   }
 
   @doc = """
@@ -626,9 +670,9 @@ pub struct Process {
     was established. The raw-bits surface; `spawn_link` (J2) wraps it.
     """
 
-  pub fn link(target_pid :: u64) -> Bool {
+  pub fn link(target :: Pid(message_type)) -> Bool {
     _registered = ensure_reason_atoms_registered()
-    :zig.ProcessRuntime.link_process(target_pid)
+    :zig.ProcessRuntime.link_process(target.raw)
   }
 
   @doc = """
@@ -637,8 +681,8 @@ pub struct Process {
     whether a link existed on the caller's side.
     """
 
-  pub fn unlink(target_pid :: u64) -> Bool {
-    :zig.ProcessRuntime.unlink_process(target_pid)
+  pub fn unlink(target :: Pid(message_type)) -> Bool {
+    :zig.ProcessRuntime.unlink_process(target.raw)
   }
 
   @doc = """
@@ -651,9 +695,9 @@ pub struct Process {
     surface; `spawn_monitor` (J2) wraps it.
     """
 
-  pub fn monitor(target_pid :: u64) -> u64 {
+  pub fn monitor(target :: Pid(message_type)) -> Process.Ref {
     _registered = ensure_reason_atoms_registered()
-    :zig.ProcessRuntime.monitor_process(target_pid)
+    %Process.Ref{raw: :zig.ProcessRuntime.monitor_process(target.raw)}
   }
 
   @doc = """
@@ -662,8 +706,8 @@ pub struct Process {
     already delivered to the mailbox is not removed (plain demonitor).
     """
 
-  pub fn demonitor(ref :: u64) -> Bool {
-    :zig.ProcessRuntime.demonitor_process(ref)
+  pub fn demonitor(ref :: Process.Ref) -> Bool {
+    :zig.ProcessRuntime.demonitor_process(ref.raw)
   }
 
   @doc = """
@@ -707,16 +751,16 @@ pub struct Process {
     signal to a dead process is a silent no-op, not an error).
     """
 
-  pub fn exit_signal(target_pid :: u64, reason :: Atom) -> Bool {
+  pub fn exit_signal(target :: Pid(message_type), reason :: Atom) -> Bool {
     _registered = ensure_reason_atoms_registered()
     case reason {
-      :kill -> :zig.ProcessRuntime.kill_process(target_pid)
+      :kill -> :zig.ProcessRuntime.kill_process(target.raw)
       :normal ->
-        case target_pid == Process.self() and Process.traps_exits() == false {
+        case target.raw == Process.self().raw and Process.traps_exits() == false {
           true -> Process.exit()
-          false -> :zig.ProcessRuntime.send_exit_signal(target_pid, false, :normal)
+          false -> :zig.ProcessRuntime.send_exit_signal(target.raw, false, :normal)
         }
-      _ -> :zig.ProcessRuntime.send_exit_signal(target_pid, true, reason)
+      _ -> :zig.ProcessRuntime.send_exit_signal(target.raw, true, reason)
     }
   }
 
@@ -728,9 +772,9 @@ pub struct Process {
     when the target resolved.
     """
 
-  pub fn kill(target_pid :: u64) -> Bool {
+  pub fn kill(target :: Pid(message_type)) -> Bool {
     _registered = ensure_reason_atoms_registered()
-    :zig.ProcessRuntime.kill_process(target_pid)
+    :zig.ProcessRuntime.kill_process(target.raw)
   }
 
   @doc = """
@@ -773,8 +817,8 @@ pub struct Process {
     `{'DOWN', …}`).
     """
 
-  pub fn last_signal_from() -> u64 {
-    :zig.ProcessRuntime.last_signal_from()
+  pub fn last_signal_from() -> Pid {
+    %Pid{raw: :zig.ProcessRuntime.last_signal_from()}
   }
 
   @doc = """
@@ -782,8 +826,8 @@ pub struct Process {
     for a `{'DOWN', …}`; zero for an `{'EXIT', …}`).
     """
 
-  pub fn last_signal_ref() -> u64 {
-    :zig.ProcessRuntime.last_signal_ref()
+  pub fn last_signal_ref() -> Process.Ref {
+    %Process.Ref{raw: :zig.ProcessRuntime.last_signal_ref()}
   }
 
   @doc = """
@@ -868,20 +912,20 @@ pub struct Process {
     # Mark BEFORE the ref exists so even the immediately-fired :noproc
     # DOWN of a dead server lands after the mark (O(1) to find).
     _mark_prepared = :zig.ProcessRuntime.receive_mark_prepare()
-    ref = Process.monitor(server.raw)
-    _mark_bound = :zig.ProcessRuntime.receive_mark_bind(ref)
+    ref = Process.monitor(server)
+    _mark_bound = :zig.ProcessRuntime.receive_mark_bind(ref.raw)
     envelope = %Call(request_type){request: request, reply_ref: ref, reply_to: Process.self()}
     # A dead server dead-letters the send; the monitor's :noproc DOWN
     # (not the send) is what reports it — Erlang semantics.
     _request_sent = Process.send(server, envelope)
-    outcome = :zig.ProcessRuntime.await_correlated(ref, timeout_milliseconds)
+    outcome = :zig.ProcessRuntime.await_correlated(ref.raw, timeout_milliseconds)
     case outcome {
       0 ->
         {
           value = (:zig.ProcessRuntime.take_correlated_message() :: reply_type)
           # demonitor + flush: a server that dies right after replying
           # must not leave a late DOWN in our mailbox.
-          _flushed = :zig.ProcessRuntime.demonitor_flush(ref)
+          _flushed = :zig.ProcessRuntime.demonitor_flush(ref.raw)
           value
         }
       1 ->
@@ -894,7 +938,7 @@ pub struct Process {
         }
       _ ->
         {
-          _flushed = :zig.ProcessRuntime.demonitor_flush(ref)
+          _flushed = :zig.ProcessRuntime.demonitor_flush(ref.raw)
           Process.exit_with(:timeout)
         }
     }
@@ -922,7 +966,7 @@ pub struct Process {
     """
 
   pub fn reply(call_envelope :: Call(request_type), value :: reply_type) -> Bool {
-    :zig.ProcessRuntime.send_correlated(call_envelope.reply_to, call_envelope.reply_ref, value)
+    :zig.ProcessRuntime.send_correlated(call_envelope.reply_to.raw, call_envelope.reply_ref.raw, value)
   }
 
   @doc = """
@@ -1022,6 +1066,6 @@ pub struct Process {
 
 pub struct Call(request_type) {
   request :: request_type
-  reply_ref :: u64
-  reply_to :: u64
+  reply_ref :: Process.Ref
+  reply_to :: Pid
 }

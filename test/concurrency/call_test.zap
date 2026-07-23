@@ -12,7 +12,7 @@ pub struct Concurrency.CallTest {
 
     test("round-trips a rich String request and reply") {
       server_bits = Process.spawn(&Concurrency.CallTest.echo_string_server_entry/0)
-      server = (Pid.of(server_bits) :: Pid(Call(String)))
+      server = (Pid.of(server_bits.raw) :: Pid(Call(String)))
       greeting = (Process.call(server, "hello") :: String)
       assert(greeting == "pong: hello")
     }
@@ -21,7 +21,7 @@ pub struct Concurrency.CallTest {
   describe("Process.call by registered name (GenServer.call(name, request) parity)") {
     test("calls a REGISTERED server by name and gets the typed reply") {
       server_bits = Process.spawn(&Concurrency.CallTest.named_adder_entry/0)
-      _hello = Process.send((Pid.of(server_bits) :: Pid(u64)), Process.self())
+      _hello = Process.send(server_bits, Process.self())
       _registered_ack = receive u64 { bits -> bits }
       answer = (Process.call(:call_test_named_adder, 41) :: i64)
       assert(answer == 42)
@@ -86,8 +86,8 @@ pub struct Concurrency.CallTest {
 
   pub fn start_adder(calls_to_serve :: i64) -> Pid(Call(i64)) {
     server_bits = Process.spawn(&Concurrency.CallTest.adder_server_entry/0)
-    _count_sent = Process.send(Process.pid(i64, server_bits), calls_to_serve)
-    (Pid.of(server_bits) :: Pid(Call(i64)))
+    _count_sent = Process.send((Pid.of(server_bits.raw) :: Pid(i64)), calls_to_serve)
+    (Pid.of(server_bits.raw) :: Pid(Call(i64)))
   }
 
   pub fn adder_server_entry() -> Nil {
@@ -113,7 +113,7 @@ pub struct Concurrency.CallTest {
     # registration. The name auto-releases at exit.
     parent = Process.pid(u64, Process.receive_raw(u64))
     _registered = Process.register(:call_test_named_adder)
-    _acked = Process.send(parent, Process.self())
+    _acked = Process.send(parent, Process.self().raw)
     call = receive Call(i64) { c -> c }
     _replied = Process.reply(call, call.request + 1)
     nil
@@ -155,21 +155,21 @@ pub struct Concurrency.CallTest {
     {dead_bits, _dead_ref} = Process.spawn_monitor(&Concurrency.CallTest.immediate_exit_entry/0)
     # Consume the DOWN so the server is PROVABLY dead before the call.
     _down = Process.await_signal()
-    server = (Pid.of(dead_bits) :: Pid(Call(i64)))
+    server = (Pid.of(dead_bits.raw) :: Pid(Call(i64)))
     _never = (Process.call(server, 1, 60000) :: i64)
     nil
   }
 
   pub fn calls_crashing_server_entry() -> Nil {
     server_bits = Process.spawn(&Concurrency.CallTest.crashing_server_entry/0)
-    server = (Pid.of(server_bits) :: Pid(Call(i64)))
+    server = (Pid.of(server_bits.raw) :: Pid(Call(i64)))
     _never = (Process.call(server, 1, 60000) :: i64)
     nil
   }
 
   pub fn calls_silent_server_entry() -> Nil {
     server_bits = Process.spawn(&Concurrency.CallTest.silent_server_entry/0)
-    server = (Pid.of(server_bits) :: Pid(Call(i64)))
+    server = (Pid.of(server_bits.raw) :: Pid(Call(i64)))
     _never = (Process.call(server, 1, 30) :: i64)
     nil
   }
@@ -181,7 +181,7 @@ pub struct Concurrency.CallTest {
       true -> true
       false ->
         {
-          _sent = Process.send(Process.pid(i64, Process.self()), index)
+          _sent = Process.send((Pid.of(Process.self().raw) :: Pid(i64)), index)
           Concurrency.CallTest.flood_self(index + 1, count)
         }
     }

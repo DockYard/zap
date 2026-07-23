@@ -17,7 +17,7 @@ pub struct Concurrency.MessageUnionTest {
 
   describe("union message self round-trip") {
     test("an exhaustive receive over a self-sent union value dispatches by variant") {
-      self_pid = (Pid.of(Process.self()) :: Pid(PingPong))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(PingPong))
       _sent = Process.send(self_pid, PingPong.Ping)
       result = receive PingPong {
         :Ping -> 1
@@ -29,7 +29,7 @@ pub struct Concurrency.MessageUnionTest {
     }
 
     test("the other variant reaches its own arm") {
-      self_pid = (Pid.of(Process.self()) :: Pid(PingPong))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(PingPong))
       _sent = Process.send(self_pid, PingPong.Pong)
       result = receive PingPong {
         :Ping -> 1
@@ -43,7 +43,7 @@ pub struct Concurrency.MessageUnionTest {
 
   describe("union receive — catch-all opt-out") {
     test("a catch-all arm satisfies exhaustiveness and absorbs the unlisted variant") {
-      self_pid = (Pid.of(Process.self()) :: Pid(PingPong))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(PingPong))
       _sent = Process.send(self_pid, PingPong.Pong)
       result = receive PingPong {
         :Ping -> 10
@@ -55,7 +55,7 @@ pub struct Concurrency.MessageUnionTest {
     }
 
     test("the explicitly-handled variant still takes its own arm under a catch-all") {
-      self_pid = (Pid.of(Process.self()) :: Pid(PingPong))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(PingPong))
       _sent = Process.send(self_pid, PingPong.Ping)
       result = receive PingPong {
         :Ping -> 10
@@ -71,10 +71,10 @@ pub struct Concurrency.MessageUnionTest {
     test("a Ping round-trips as a Pong through a responder process") {
       responder_bits = Process.spawn(&Concurrency.MessageUnionTest.pong_responder/0)
       # hand the responder our reply channel as raw bits (u64 transport)
-      reply_channel = Process.pid(u64, responder_bits)
-      _delivered = Process.send(reply_channel, Process.self())
+      reply_channel = (Pid.of(responder_bits.raw) :: Pid(u64))
+      _delivered = Process.send(reply_channel, Process.self().raw)
       # send it a typed union message
-      signal_channel = (Pid.of(responder_bits) :: Pid(PingPong))
+      signal_channel = (Pid.of(responder_bits.raw) :: Pid(PingPong))
       _pinged = Process.send(signal_channel, PingPong.Ping)
       reply = receive PingPong {
         :Ping -> "ping"

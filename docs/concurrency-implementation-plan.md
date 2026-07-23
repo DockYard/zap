@@ -337,6 +337,24 @@ V11 by advancing the compile past the earlier abort. Out of concurrency scope; l
     (irrefutable payload subpattern = coverage). The untyped-pid half of 2.1 landed
     as `Pid.Untyped` (`4498ad5`): first-class untyped address, `of`/`erase`, an
     untyped `Process.send` clause.
+  - **2.1 handle model — DONE (2026-07-23, Waves 0–2).** `Pid.Untyped` is GONE:
+    bare `Pid` IS the untyped handle, via default type parameters
+    (`pub struct Pid(message_type = Pid.Any)` — Wave 0; a bare `Pid` reference
+    is concretely `Pid(Pid.Any)`). Every process API traffics in handles, not
+    bits: `spawn`/`spawn_link`/`self`/`whereis` return `Pid`,
+    `spawn_monitor` returns `{Pid, Process.Ref}`, monitor refs are
+    `Process.Ref`, signal payloads carry `Pid`/`Process.Ref` fields, and the
+    scalar-shaped-struct send fast path keeps a sent `Pid` an 8-byte wire
+    scalar (`receive u64`-compatible). Re-typing idioms: `Pid.of(bits)` /
+    `(Pid.of(handle.raw) :: Pid(M))`, `Pid.erase/1`, `Pid.none?/1`,
+    `Process.handle(bits)` (Wave 1). **Typed spawn (Wave 2):**
+    `Process.spawn(&Mod.entry/0)` reflects the entry's `@receives(M)`
+    through the general `function_get_attribute` macro-eval intrinsic and
+    expands to a typed `(… :: Pid(M))` handle — no ascription at spawn or
+    send sites; captures without `@receives` (and runtime fn values) still
+    spawn as bare `Pid`. Enabled by the qualified-capture `&` CtValue
+    round-trip fix (struct-name parts preserved). Suite:
+    `test/concurrency/typed_spawn_test.zap` (+ cross-struct helper).
 - **2.3** `receive`/`after` lowering onto `Io.Select` (mailbox arm, timer-wheel arm,
   exit-signal arm); `after 0` = poll; suspension at arbitrary call depth (stackful fibers).
 - **2.4** Deep-copy send: sender copies into detachable fragment (closures: share code pointer,

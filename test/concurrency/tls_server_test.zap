@@ -67,7 +67,7 @@ pub struct Concurrency.TlsServerTest {
           Result.Ok(conn) ->
             {
               handler = Process.spawn_link(&Concurrency.TlsServerTest.handler_entry/0)
-              _moved = Process.send_move((Pid.of(handler) :: Pid(Socket)), conn)
+              _moved = Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), conn)
               Concurrency.TlsServerTest.acceptor_loop(Socket.Server.admitted(reaped, handler), listener)
             }
           # `:etimedout` on a quiet poll (the common case), or a handshake failure
@@ -126,7 +126,7 @@ pub struct Concurrency.TlsServerTest {
   }
 
   fn client_run(port :: i64) -> Atom {
-    payload = "tls-echo-" <> Integer.to_string(Process.self())
+    payload = "tls-echo-" <> Integer.to_string(Process.self().raw)
     case Tls.connect_host_insecure("localhost", port, 5000) {
       Result.Error(_e) ->
         {
@@ -213,7 +213,7 @@ pub struct Concurrency.TlsServerTest {
       false ->
         {
           client = Process.spawn(&Concurrency.TlsServerTest.client_entry/0)
-          _sent = Process.send((Pid.of(client) :: Pid(i64)), port)
+          _sent = Process.send((Pid.of(client.raw) :: Pid(i64)), port)
           Concurrency.TlsServerTest.spawn_clients(remaining - 1, port)
         }
     }
@@ -294,7 +294,7 @@ pub struct Concurrency.TlsServerTest {
       assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
       client = Process.spawn(&Concurrency.TlsServerTest.multi_client_entry/0)
-      _sent = Process.send((Pid.of(client) :: Pid(i64)), port)
+      _sent = Process.send((Pid.of(client.raw) :: Pid(i64)), port)
       total = Concurrency.TlsServerTest.collect_verdicts(1, 0)
       assert(total == 1)
 

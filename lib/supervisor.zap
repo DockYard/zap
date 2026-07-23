@@ -42,7 +42,7 @@
   `Supervisor.installed`.
 
       pub struct MyApp.Sup {
-        pub fn start() -> u64 {
+        pub fn start() -> Pid {
           Supervisor.start_link(&MyApp.Sup.run/0)
         }
 
@@ -64,7 +64,7 @@
           }
         }
 
-        pub fn dispatch(child_id :: Atom) -> u64 {
+        pub fn dispatch(child_id :: Atom) -> Pid {
           case child_id {
             :db    -> Process.spawn_link(&MyApp.db_entry/0)
             :cache -> Process.spawn_link(&MyApp.cache_entry/0)
@@ -214,18 +214,18 @@ pub struct Supervisor {
     Returns the supervisor's raw pid bits. `entry` is a named, capture-less
     zero-parameter function, exactly as `Process.spawn_link` requires.
 
-    Sends the PARENT HANDSHAKE (the caller's pid bits, a `u64`) as the
+    Sends the PARENT HANDSHAKE (the caller's `Pid`) as the
     supervisor's first message — `Supervisor.init` consumes it to record who
     may order the tree down (plan item 5.9). A supervisor entry must therefore
     be started through `start_link`/`start`, never a bare `Process.spawn_link`.
     """
 
-  pub fn start_link(entry :: fn() -> Nil) -> u64 {
-    supervisor_bits = Process.spawn_link(entry)
-    # The parent handshake: `Supervisor.init` records these bits as the ONE
+  pub fn start_link(entry :: fn() -> Nil) -> Pid {
+    supervisor = Process.spawn_link(entry)
+    # The parent handshake: `Supervisor.init` records this handle as the ONE
     # non-child whose exit signal is a shutdown order (plan item 5.9).
-    _parent_sent = Process.send(Process.pid(u64, supervisor_bits), Process.self())
-    supervisor_bits
+    _parent_sent = Process.send(supervisor, Process.self())
+    supervisor
   }
 
   @doc = """
@@ -235,12 +235,12 @@ pub struct Supervisor {
     raw pid bits.
     """
 
-  pub fn start(entry :: fn() -> Nil) -> u64 {
-    supervisor_bits = Process.spawn(entry)
+  pub fn start(entry :: fn() -> Nil) -> Pid {
+    supervisor = Process.spawn(entry)
     # Same parent handshake as `start_link`: even an UNLINKED starter is the
     # recorded parent, so its explicit shutdown order is honored.
-    _parent_sent = Process.send(Process.pid(u64, supervisor_bits), Process.self())
-    supervisor_bits
+    _parent_sent = Process.send(supervisor, Process.self())
+    supervisor
   }
 
   @doc = """
@@ -259,10 +259,10 @@ pub struct Supervisor {
     # first message in a freshly started supervisor's mailbox. Recording it
     # is what lets the signal classifier tell the parent's shutdown order
     # from an unknown pid's ignorable stray (plan item 5.9).
-    parent = Process.receive_raw(u64)
+    parent = receive Pid { p -> p }
     _trapped = Process.trap_exit(true)
     child_count = List.length(children)
-    initial_pids = (List.new_filled(child_count, (0 :: u64)) :: List(u64))
+    initial_pids = (List.new_filled(child_count, %Pid{raw: (0 :: u64)}) :: List(Pid))
     initial_history = (List.new_empty(4) :: List(i64))
     initial_pending = Supervisor.child_ids(children, 0, child_count, (List.new_empty(child_count) :: List(Atom)))
     %Supervisor.State{specs: children, live_pids: initial_pids, restart_history: initial_history, pending_starts: initial_pending, options: options, parent: parent, dynamic: false}
@@ -284,9 +284,9 @@ pub struct Supervisor {
     """
 
   pub fn init_dynamic(template :: Supervisor.ChildSpec, options :: Supervisor.Options) -> Supervisor.State {
-    parent = Process.receive_raw(u64)
+    parent = receive Pid { p -> p }
     _trapped = Process.trap_exit(true)
-    %Supervisor.State{specs: [template], live_pids: (List.new_empty(4) :: List(u64)), restart_history: (List.new_empty(4) :: List(i64)), pending_starts: (List.new_empty(4) :: List(Atom)), options: options, parent: parent, dynamic: true}
+    %Supervisor.State{specs: [template], live_pids: (List.new_empty(4) :: List(Pid)), restart_history: (List.new_empty(4) :: List(i64)), pending_starts: (List.new_empty(4) :: List(Atom)), options: options, parent: parent, dynamic: true}
   }
 
   @doc = """
@@ -314,7 +314,7 @@ pub struct Supervisor {
     unknown `pid` is a no-op `:continue`.
     """
 
-  pub fn terminate_instance(state :: Supervisor.State, pid :: u64) -> Supervisor.Step {
+  pub fn terminate_instance(state :: Supervisor.State, pid :: Pid) -> Supervisor.Step {
     slot = Supervisor.index_of_pid(state.live_pids, pid, 0, List.length(state.live_pids))
     case slot < 0 {
       true -> %Supervisor.Step{action: :continue, child_id: :none, reason: :normal, state: state}
@@ -323,7 +323,7 @@ pub struct Supervisor {
           snapshot = state.live_pids
           template = List.head(state.specs)
           swept_strays = Supervisor.terminate_child(template, pid, Supervisor.strays_empty())
-          cleared = Supervisor.with_live_pids(state, List.set(state.live_pids, slot, (0 :: u64)))
+          cleared = Supervisor.with_live_pids(state, List.set(state.live_pids, slot, %Pid{raw: (0 :: u64)}))
           Supervisor.resolve_strays(cleared, snapshot, swept_strays, 0)
         }
     }
@@ -402,11 +402,11 @@ pub struct Supervisor {
     exit-from-unknown-pid rule — the loop simply re-enters `step`). Internal.
     """
 
-  fn route_signal(state :: Supervisor.State, reason :: Atom, from :: u64) -> Supervisor.Step {
+  fn route_signal(state :: Supervisor.State, reason :: Atom, from :: Pid) -> Supervisor.Step {
     crashed_index = Supervisor.index_of_pid(state.live_pids, from, 0, List.length(state.live_pids))
     case crashed_index < 0 {
       true ->
-        case from == state.parent {
+        case from.raw == state.parent.raw {
           true ->
             {
               # The recorded PARENT terminating its tree: tear the
@@ -456,10 +456,10 @@ pub struct Supervisor {
     The LIVE (nonzero) slot count. Internal to `live_count`.
     """
 
-  fn count_live(live_pids :: List(u64), index :: i64, counted :: i64) -> i64 {
+  fn count_live(live_pids :: List(Pid), index :: i64, counted :: i64) -> i64 {
     case index < List.length(live_pids) {
       true ->
-        case List.at(live_pids, index) == 0 {
+        case List.at(live_pids, index).raw == (0 :: u64) {
           true -> Supervisor.count_live(live_pids, index + 1, counted)
           false -> Supervisor.count_live(live_pids, index + 1, counted + 1)
         }
@@ -472,7 +472,7 @@ pub struct Supervisor {
     call it right after your `dispatch(child_id)` when `step` returned `:start`.
     """
 
-  pub fn installed(state :: Supervisor.State, child_id :: Atom, pid :: u64) -> Supervisor.State {
+  pub fn installed(state :: Supervisor.State, child_id :: Atom, pid :: Pid) -> Supervisor.State {
     case state.dynamic {
       false ->
         {
@@ -482,7 +482,7 @@ pub struct Supervisor {
       true ->
         {
           # Pid-keyed pool: fill the first OPEN (zero) slot, else grow.
-          open_slot = Supervisor.index_of_pid(state.live_pids, (0 :: u64), 0, List.length(state.live_pids))
+          open_slot = Supervisor.index_of_pid(state.live_pids, %Pid{raw: (0 :: u64)}, 0, List.length(state.live_pids))
           case open_slot < 0 {
             true -> Supervisor.with_live_pids(state, List.push(state.live_pids, pid))
             false -> Supervisor.with_live_pids(state, List.set(state.live_pids, open_slot, pid))
@@ -515,7 +515,7 @@ pub struct Supervisor {
     strays into state (`resolve_strays`). Internal.
     """
 
-  fn settle(outcome :: Supervisor.DeathOutcome, snapshot :: List(u64)) -> Supervisor.Step {
+  fn settle(outcome :: Supervisor.DeathOutcome, snapshot :: List(Pid)) -> Supervisor.Step {
     case outcome.stopped {
       true -> %Supervisor.Step{action: :stop, child_id: :none, reason: outcome.stop_reason, state: outcome.state}
       false -> Supervisor.resolve_strays(outcome.state, snapshot, outcome.strays, 0)
@@ -546,7 +546,7 @@ pub struct Supervisor {
     loop's next `step`/`step_timeout` emits the queued restarts. Internal.
     """
 
-  fn resolve_strays(state :: Supervisor.State, snapshot :: List(u64), strays :: Supervisor.Strays, index :: i64) -> Supervisor.Step {
+  fn resolve_strays(state :: Supervisor.State, snapshot :: List(Pid), strays :: Supervisor.Strays, index :: i64) -> Supervisor.Step {
     case index < List.length(strays.froms) {
       false ->
         # Every stray resolved: hand control BACK to the driving loop with a
@@ -571,7 +571,7 @@ pub struct Supervisor {
               case Supervisor.index_of_pid(snapshot, stray_from, 0, List.length(snapshot)) >= 0 {
                 true -> Supervisor.resolve_strays(state, snapshot, strays, index + 1)
                 false ->
-                  case stray_from == state.parent {
+                  case stray_from.raw == state.parent.raw {
                     true ->
                       {
                         remaining = Supervisor.strays_after(strays, index + 1)
@@ -606,7 +606,7 @@ pub struct Supervisor {
           # `:temporary` (never restarted) or a `:transient` child that exited
           # cleanly: drop it from the live set with no sibling effect and no
           # intensity charge — no restart happened.
-          dropped = Supervisor.with_live_pids(state, List.set(state.live_pids, crashed_index, (0 :: u64)))
+          dropped = Supervisor.with_live_pids(state, List.set(state.live_pids, crashed_index, %Pid{raw: (0 :: u64)}))
           %Supervisor.DeathOutcome{stopped: false, stop_reason: :normal, state: dropped, strays: strays}
         }
       true ->
@@ -620,7 +620,7 @@ pub struct Supervisor {
                 # child is already dead, so drop it before terminating the
                 # SURVIVORS right→left (already-collected deaths skipped), then
                 # tell the loop to give up and exit `:shutdown`.
-                survivors = List.set(state.live_pids, crashed_index, (0 :: u64))
+                survivors = List.set(state.live_pids, crashed_index, %Pid{raw: (0 :: u64)})
                 _swept = Supervisor.terminate_all(Supervisor.slot_specs(state), survivors, List.length(survivors) - 1, strays)
                 %Supervisor.DeathOutcome{stopped: true, stop_reason: :shutdown, state: Supervisor.with_live_pids(state, survivors), strays: strays}
               }
@@ -664,7 +664,7 @@ pub struct Supervisor {
 
   fn plan_scope(state :: Supervisor.State, low_index :: i64, high_index :: i64, crashed_index :: i64, strays :: Supervisor.Strays) -> Supervisor.DeathOutcome {
     slots = Supervisor.slot_specs(state)
-    after_crash = List.set(state.live_pids, crashed_index, (0 :: u64))
+    after_crash = List.set(state.live_pids, crashed_index, %Pid{raw: (0 :: u64)})
     sweep = Supervisor.terminate_scope(slots, after_crash, high_index, low_index, strays)
     restart_ids = Supervisor.scope_restart_ids(slots, low_index, high_index, (List.new_empty(high_index - low_index + 1) :: List(Atom)))
     # A dynamic pool's queue is COUNT-preserving (every id is the template's,
@@ -765,23 +765,23 @@ pub struct Supervisor {
     death is resolved by the caller). Internal.
     """
 
-  fn terminate_scope(specs :: List(Supervisor.ChildSpec), live_pids :: List(u64), index :: i64, low_index :: i64, strays :: Supervisor.Strays) -> Supervisor.Sweep {
+  fn terminate_scope(specs :: List(Supervisor.ChildSpec), live_pids :: List(Pid), index :: i64, low_index :: i64, strays :: Supervisor.Strays) -> Supervisor.Sweep {
     case index >= low_index {
       true ->
         {
           pid = List.at(live_pids, index)
-          case pid == 0 {
+          case pid.raw == (0 :: u64) {
             true -> Supervisor.terminate_scope(specs, live_pids, index - 1, low_index, strays)
             false ->
               case Supervisor.strays_contain(strays, pid) {
                 true ->
                   # Died on its own mid-sweep; its exit is already collected.
                   # Zero the slot without a reap — the stray fold accounts it.
-                  Supervisor.terminate_scope(specs, List.set(live_pids, index, (0 :: u64)), index - 1, low_index, strays)
+                  Supervisor.terminate_scope(specs, List.set(live_pids, index, %Pid{raw: (0 :: u64)}), index - 1, low_index, strays)
                 false ->
                   {
                     swept = Supervisor.terminate_child(List.at(specs, index), pid, strays)
-                    Supervisor.terminate_scope(specs, List.set(live_pids, index, (0 :: u64)), index - 1, low_index, swept)
+                    Supervisor.terminate_scope(specs, List.set(live_pids, index, %Pid{raw: (0 :: u64)}), index - 1, low_index, swept)
                   }
               }
           }
@@ -799,12 +799,12 @@ pub struct Supervisor {
     dead or terminated at that point. Internal.
     """
 
-  fn terminate_all(specs :: List(Supervisor.ChildSpec), live_pids :: List(u64), index :: i64, strays :: Supervisor.Strays) -> Supervisor.Strays {
+  fn terminate_all(specs :: List(Supervisor.ChildSpec), live_pids :: List(Pid), index :: i64, strays :: Supervisor.Strays) -> Supervisor.Strays {
     case index >= 0 {
       true ->
         {
           pid = List.at(live_pids, index)
-          swept = case pid == 0 {
+          swept = case pid.raw == (0 :: u64) {
             true -> strays
             false ->
               case Supervisor.strays_contain(strays, pid) {
@@ -830,7 +830,7 @@ pub struct Supervisor {
     returned strays (never discarded). Internal.
     """
 
-  fn terminate_child(spec :: Supervisor.ChildSpec, pid :: u64, strays :: Supervisor.Strays) -> Supervisor.Strays {
+  fn terminate_child(spec :: Supervisor.ChildSpec, pid :: Pid, strays :: Supervisor.Strays) -> Supervisor.Strays {
     case spec.shutdown_kind {
       :brutal_kill ->
         {
@@ -878,10 +878,10 @@ pub struct Supervisor {
     therefore bounded by the child's teardown delivery.
     """
 
-  fn reap_exit(pid :: u64, strays :: Supervisor.Strays) -> Supervisor.Strays {
+  fn reap_exit(pid :: Pid, strays :: Supervisor.Strays) -> Supervisor.Strays {
     reason = Process.await_signal()
     from = Process.last_signal_from()
-    case from == pid {
+    case from.raw == pid.raw {
       true -> strays
       false -> Supervisor.reap_exit(pid, Supervisor.strays_push(strays, from, reason))
     }
@@ -903,7 +903,7 @@ pub struct Supervisor {
     grace period and must be killed.
     """
 
-  fn wait_exit(pid :: u64, deadline_ms :: i64, strays :: Supervisor.Strays) -> Supervisor.Reap {
+  fn wait_exit(pid :: Pid, deadline_ms :: i64, strays :: Supervisor.Strays) -> Supervisor.Reap {
     remaining = deadline_ms - Process.monotonic_millis()
     case remaining <= 0 {
       true -> %Supervisor.Reap{exited: false, strays: strays}
@@ -914,7 +914,7 @@ pub struct Supervisor {
             {
               from = Process.last_signal_from()
               reason = Process.last_signal_reason()
-              case from == pid {
+              case from.raw == pid.raw {
                 true -> %Supervisor.Reap{exited: true, strays: strays}
                 false -> Supervisor.wait_exit(pid, deadline_ms, Supervisor.strays_push(strays, from, reason))
               }
@@ -928,14 +928,14 @@ pub struct Supervisor {
     """
 
   fn strays_empty() -> Supervisor.Strays {
-    %Supervisor.Strays{froms: (List.new_empty(4) :: List(u64)), reasons: (List.new_empty(4) :: List(Atom))}
+    %Supervisor.Strays{froms: (List.new_empty(4) :: List(Pid)), reasons: (List.new_empty(4) :: List(Atom))}
   }
 
   @doc = """
     Append one collected signal to the strays. Internal.
     """
 
-  fn strays_push(strays :: Supervisor.Strays, from :: u64, reason :: Atom) -> Supervisor.Strays {
+  fn strays_push(strays :: Supervisor.Strays, from :: Pid, reason :: Atom) -> Supervisor.Strays {
     %Supervisor.Strays{froms: List.push(strays.froms, from), reasons: List.push(strays.reasons, reason)}
   }
 
@@ -943,7 +943,7 @@ pub struct Supervisor {
     Whether a signal from `pid` was already collected. Internal.
     """
 
-  fn strays_contain(strays :: Supervisor.Strays, pid :: u64) -> Bool {
+  fn strays_contain(strays :: Supervisor.Strays, pid :: Pid) -> Bool {
     Supervisor.index_of_pid(strays.froms, pid, 0, List.length(strays.froms)) >= 0
   }
 
@@ -1018,10 +1018,10 @@ pub struct Supervisor {
     tell a child's exit signal from the supervisor's own parent's. Internal.
     """
 
-  fn index_of_pid(live_pids :: List(u64), target :: u64, index :: i64, total :: i64) -> i64 {
+  fn index_of_pid(live_pids :: List(Pid), target :: Pid, index :: i64, total :: i64) -> i64 {
     case index < total {
       true ->
-        case List.at(live_pids, index) == target {
+        case List.at(live_pids, index).raw == target.raw {
           true -> index
           false -> Supervisor.index_of_pid(live_pids, target, index + 1, total)
         }
@@ -1056,7 +1056,7 @@ pub struct Supervisor {
     Return `state` with new `live_pids`. Internal.
     """
 
-  fn with_live_pids(state :: Supervisor.State, live_pids :: List(u64)) -> Supervisor.State {
+  fn with_live_pids(state :: Supervisor.State, live_pids :: List(Pid)) -> Supervisor.State {
     %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: state.pending_starts, options: state.options, parent: state.parent, dynamic: state.dynamic}
   }
 
@@ -1072,7 +1072,7 @@ pub struct Supervisor {
     Return `state` with new `live_pids` and `pending_starts`. Internal.
     """
 
-  fn with_live_and_pending(state :: Supervisor.State, live_pids :: List(u64), pending :: List(Atom)) -> Supervisor.State {
+  fn with_live_and_pending(state :: Supervisor.State, live_pids :: List(Pid), pending :: List(Atom)) -> Supervisor.State {
     %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options, parent: state.parent, dynamic: state.dynamic}
   }
 }

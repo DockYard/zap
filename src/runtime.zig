@@ -4821,6 +4821,51 @@ fn socketMoveOnlyCopySendError(comptime MessageType: type) noreturn {
 /// `Process.send_move` — never a copy). The send/receive entry points assert
 /// THIS predicate; everything inside the walker recursion asserts plain
 /// `isWalkerSendable` (which rejects both handle shapes).
+/// A struct whose every field is a walker SCALAR (recursively including
+/// nested all-scalar structs) — the shape of `Pid`, `Process.Ref`, and
+/// small envelope headers. Serialized as its field bytes in declaration
+/// order (the walker's struct arm applied to scalar fields), which the
+/// send fast path can produce on the stack with no heap buffer.
+fn isScalarShapedStruct(comptime T: type) bool {
+    if (walkerStructType(T)) |StructType| {
+        inline for (@typeInfo(StructType).@"struct".fields) |field| {
+            if (!isWalkerScalar(field.type) and !isScalarShapedStruct(field.type)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// The serialized byte size of a scalar-shaped struct: the sum of its
+/// scalar fields' sizes in declaration order (NO padding — matching the
+/// walker's field-wise format exactly).
+fn scalarShapedByteSize(comptime T: type) usize {
+    var total: usize = 0;
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        if (comptime isWalkerScalar(field.type)) {
+            total += @sizeOf(field.type);
+        } else {
+            total += scalarShapedByteSize(field.type);
+        }
+    }
+    return total;
+}
+
+/// Write a scalar-shaped struct's walker bytes (field-wise, declaration
+/// order) into `buffer` at `cursor`.
+fn writeScalarShapedBytes(comptime T: type, value: T, buffer: []u8, cursor: *usize) void {
+    inline for (@typeInfo(T).@"struct".fields) |field| {
+        if (comptime isWalkerScalar(field.type)) {
+            var scratch: field.type = @field(value, field.name);
+            const bytes = std.mem.asBytes(&scratch);
+            @memcpy(buffer[cursor.* .. cursor.* + bytes.len], bytes);
+            cursor.* += bytes.len;
+        } else {
+            writeScalarShapedBytes(field.type, @field(value, field.name), buffer, cursor);
+        }
+    }
+}
+
 fn isTopLevelSendable(comptime T: type) bool {
     return isBlobHandleStruct(T) or isSocketHandleStruct(T) or isWalkerSendable(T);
 }
@@ -6158,7 +6203,25 @@ pub const ProcessRuntime = struct {
         // Scalar fast-path (incl. atoms as `u32`): a bare bit-copy — the
         // bytes are IDENTICAL to what the walker's scalar arm would emit, so
         // this needs no heap serialization buffer for the hot scalar-send
-        // path while staying wire-compatible with the rich decode.
+        // path while staying wire-compatible with the rich decode. A struct
+        // whose fields are ALL scalars (`Pid{raw: u64}`, `Process.Ref`,
+        // `Call`'s envelope header shapes) is scalar-shaped too: the
+        // walker serializes it as its field bytes in declaration order,
+        // which for an extern-layout-free packed run of scalars is exactly
+        // the struct's own bytes ONLY when field order and sizes leave no
+        // padding — so the fast path takes the conservative field-wise
+        // copy through a stack buffer instead of assuming layout.
+        if (comptime isScalarShapedStruct(MessageType)) {
+            var flat_buffer: [scalarShapedByteSize(MessageType)]u8 = undefined;
+            var flat_cursor: usize = 0;
+            writeScalarShapedBytes(MessageType, message, &flat_buffer, &flat_cursor);
+            return interpretSendStatus(ZapConcurrencyKernel.zap_proc_send(
+                requireCurrentProcessHandle(),
+                target_pid_bits,
+                &flat_buffer,
+                flat_buffer.len,
+            ));
+        }
         if (comptime isWalkerScalar(MessageType)) {
             var message_storage: MessageType = message;
             const payload_bytes = std.mem.asBytes(&message_storage);

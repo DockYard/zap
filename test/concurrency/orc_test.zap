@@ -35,8 +35,8 @@ pub struct Concurrency.OrcTest {
       # where Arena decodes to a DIFFERENT model, 1).
       model_shift = (54 :: u64)
       model_mask = (3 :: u64)
-      arc_model = Integer.band(Integer.bsr(arc_child_bits, model_shift), model_mask)
-      orc_model = Integer.band(Integer.bsr(orc_child_bits, model_shift), model_mask)
+      arc_model = Integer.band(Integer.bsr(arc_child_bits.raw, model_shift), model_mask)
+      orc_model = Integer.band(Integer.bsr(orc_child_bits.raw, model_shift), model_mask)
       assert(arc_model == (0 :: u64))
       assert(orc_model == (0 :: u64))
       assert(arc_model == orc_model)
@@ -48,13 +48,11 @@ pub struct Concurrency.OrcTest {
       # acyclic data promptly, exactly like ARC, and buffers only cycle-root
       # candidates). A wrong per-process dispatch or a broken ORC alloc path
       # would corrupt or panic rather than return the checksum.
-      arc_pid = Process.pid(u64, arc_child_bits)
-      _arc_ready = Process.send(arc_pid, Process.self())
+      _arc_ready = Process.send(arc_child_bits, Process.self())
       arc_checksum = Process.receive_raw(i64)
       assert(arc_checksum == 1000)
 
-      orc_pid = Process.pid(u64, orc_child_bits)
-      _orc_ready = Process.send(orc_pid, Process.self())
+      _orc_ready = Process.send(orc_child_bits, Process.self())
       orc_checksum = Process.receive_raw(i64)
       assert(orc_checksum == 1000)
 

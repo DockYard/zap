@@ -15,7 +15,7 @@ pub struct Concurrency.RichMessageTest {
   describe("rich message deep-copy send/receive") {
     test("a List(i64) round-trips by value through the mailbox") {
       original = [10, 20, 30]
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       _sent = Process.send(self_pid, original)
       received = receive [i64] {
         got -> got
@@ -28,7 +28,7 @@ pub struct Concurrency.RichMessageTest {
 
     test("a nested List(List(i64)) round-trips every level") {
       original = [[7, 8], [9]]
-      self_pid = (Pid.of(Process.self()) :: Pid([[i64]]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([[i64]]))
       _sent = Process.send(self_pid, original)
       received = receive [[i64]] {
         got -> got
@@ -45,7 +45,7 @@ pub struct Concurrency.RichMessageTest {
 
     test("a Map round-trips its entries") {
       original = %{alpha: 1, beta: 2}
-      self_pid = (Pid.of(Process.self()) :: Pid(%{Atom => i64}))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(%{Atom => i64}))
       _sent = Process.send(self_pid, original)
       received = receive %{Atom => i64} {
         got -> got
@@ -59,7 +59,7 @@ pub struct Concurrency.RichMessageTest {
       # literal) — the shape the String send-by-value soundness fix protects.
       name = "world"
       original = "hello #{name}"
-      self_pid = (Pid.of(Process.self()) :: Pid(String))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(String))
       _sent = Process.send(self_pid, original)
       received = receive String {
         got -> got
@@ -69,7 +69,7 @@ pub struct Concurrency.RichMessageTest {
 
     test("the sender keeps its original after send — send borrows, never moves") {
       original = [1, 2, 3]
-      self_pid = (Pid.of(Process.self()) :: Pid([i64]))
+      self_pid = (Pid.of(Process.self().raw) :: Pid([i64]))
       _sent = Process.send(self_pid, original)
       received = receive [i64] {
         got -> got
@@ -91,7 +91,7 @@ pub struct Concurrency.RichMessageTest {
         numbers: [11, 22],
         lookup: %{seven: 70}
       }
-      self_pid = (Pid.of(Process.self()) :: Pid(Payload))
+      self_pid = (Pid.of(Process.self().raw) :: Pid(Payload))
       _sent = Process.send(self_pid, original)
       received = receive Payload {
         got -> got
@@ -111,7 +111,7 @@ pub struct Concurrency.RichMessageTest {
       # in the CHILD's own heap — no cell is shared across the process
       # boundary. The child confirms it received every element by reporting the
       # copy's length back over a scalar reply channel.
-      child = Process.pid(u64, Process.spawn(&Concurrency.RichMessageTest.list_length_reporter/0))
+      child = Process.spawn(&Concurrency.RichMessageTest.list_length_reporter/0)
       _channel = Process.send(child, Process.self())
       _payload = Process.send((Pid.of(child.raw) :: Pid([i64])), [100, 200, 300, 400])
       reported_length = receive i64 {
