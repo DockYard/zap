@@ -246,6 +246,35 @@ pub struct Concurrency.SupervisorTest {
     }
   }
 
+  describe("parent-vs-unknown signal classification (plan 5.9, OTP fidelity)") {
+    test("an exit signal from an UNKNOWN pid (neither parent nor child) is IGNORED") {
+      sup = Concurrency.SupervisorTest.start(&Concurrency.SupervisorTest.stray_sup/0)
+      _s1 = Concurrency.SupervisorTest.recv()
+      w0 = Process.whereis(:stray_w)
+      # A STRANGER — not the recorded parent, not a child — signals the
+      # supervisor. OTP ignores unknown-pid EXITs; the tree must survive.
+      stranger = Process.spawn(&Concurrency.SupervisorTest.stranger_entry/0)
+      _target = Process.send(Process.pid(u64, stranger), Process.whereis(:stray_sup))
+      _done = receive Atom { :stranger_done -> :stranger_done }
+      # Prove the supervisor is still supervising: its child restarts.
+      _kill = Process.exit_signal(w0, :boom)
+      assert(Concurrency.SupervisorTest.wait_fresh(:stray_w, w0, 200))
+      Concurrency.SupervisorTest.cleanup(sup)
+    }
+
+    test("the recorded PARENT's exit signal still tears the tree down") {
+      sup = Concurrency.SupervisorTest.start(&Concurrency.SupervisorTest.stray_sup/0)
+      _s1 = Concurrency.SupervisorTest.recv()
+      # The test process started the tree (Supervisor.start), so it IS the
+      # recorded parent: its shutdown order must be honored, exactly as
+      # before the 5.9 classification refinement.
+      _order = Process.exit_signal(sup, :shutdown)
+      assert(Concurrency.SupervisorTest.wait_gone(:stray_sup, 200))
+      assert(Concurrency.SupervisorTest.wait_gone(:stray_w, 200))
+      Concurrency.SupervisorTest.cleanup(sup)
+    }
+  }
+
   describe("child order") {
     test("children start left-to-right and terminate right-to-left") {
       sup = Concurrency.SupervisorTest.start(&Concurrency.SupervisorTest.order_sup/0)
@@ -372,9 +401,14 @@ pub struct Concurrency.SupervisorTest {
       :rsa_b -> Process.spawn_link(&Concurrency.SupervisorTest.rsa_b_entry/0)
       :rsa_c -> Process.spawn_link(&Concurrency.SupervisorTest.rsa_c_entry/0)
       :smw -> Process.spawn_link(&Concurrency.SupervisorTest.smw_entry/0)
+      :stray_w -> Process.spawn_link(&Concurrency.SupervisorTest.stray_w_entry/0)
       :nest_w1 -> Process.spawn_link(&Concurrency.SupervisorTest.nest_w1_entry/0)
       :nest_w2 -> Process.spawn_link(&Concurrency.SupervisorTest.nest_w2_entry/0)
-      _ -> Process.spawn_link(&Concurrency.SupervisorTest.child_sup_entry/0)
+      # A SUPERVISOR child must be started through Supervisor.start_link so
+      # the parent handshake reaches its init (plan item 5.9); the extra
+      # `_give` u64 below then feeds its readiness receive — both carry this
+      # supervisor's bits.
+      _ -> Supervisor.start_link(&Concurrency.SupervisorTest.child_sup_entry/0)
     }
     _give = Process.send(Process.pid(u64, child), Process.self())
     _ready = Concurrency.SupervisorTest.await_ready()
@@ -410,6 +444,12 @@ pub struct Concurrency.SupervisorTest {
     _reg = Process.register(:rfo_sup)
     children = [Supervisor.worker(:rfo_a), Supervisor.worker(:rfo_b), Supervisor.worker(:rfo_c)]
     Concurrency.SupervisorTest.run(children, Supervisor.options(:rest_for_one, 9, 5000))
+  }
+
+  pub fn stray_sup() -> Nil {
+    _reg = Process.register(:stray_sup)
+    children = [Supervisor.worker(:stray_w)]
+    Concurrency.SupervisorTest.run(children, Supervisor.options(:one_for_one, 9, 5000))
   }
 
   pub fn ofa_sup() -> Nil {
@@ -517,6 +557,17 @@ pub struct Concurrency.SupervisorTest {
   }
 
   # -- child process entries ------------------------------------------------
+
+  pub fn stray_w_entry() -> Nil { Concurrency.SupervisorTest.worker_body(:stray_w) }
+
+  # The 5.9 stranger: signals the supervisor whose bits it is handed, then
+  # notifies the observer so the test can proceed deterministically.
+  pub fn stranger_entry() -> Nil {
+    sup_bits = Process.receive_raw(u64)
+    _signaled = Process.exit_signal(sup_bits, :stranger_boom)
+    _notified = Process.send(:sup_observer, :stranger_done)
+    nil
+  }
 
   pub fn ofo_a_entry() -> Nil { Concurrency.SupervisorTest.worker_body(:ofo_a) }
   pub fn ofo_b_entry() -> Nil { Concurrency.SupervisorTest.worker_body(:ofo_b) }

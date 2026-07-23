@@ -213,10 +213,19 @@ pub struct Supervisor {
     tree, and how a parent supervisor's `dispatch` starts a supervisor child.
     Returns the supervisor's raw pid bits. `entry` is a named, capture-less
     zero-parameter function, exactly as `Process.spawn_link` requires.
+
+    Sends the PARENT HANDSHAKE (the caller's pid bits, a `u64`) as the
+    supervisor's first message — `Supervisor.init` consumes it to record who
+    may order the tree down (plan item 5.9). A supervisor entry must therefore
+    be started through `start_link`/`start`, never a bare `Process.spawn_link`.
     """
 
   pub fn start_link(entry :: fn() -> Nil) -> u64 {
-    Process.spawn_link(entry)
+    supervisor_bits = Process.spawn_link(entry)
+    # The parent handshake: `Supervisor.init` records these bits as the ONE
+    # non-child whose exit signal is a shutdown order (plan item 5.9).
+    _parent_sent = Process.send(Process.pid(u64, supervisor_bits), Process.self())
+    supervisor_bits
   }
 
   @doc = """
@@ -227,24 +236,36 @@ pub struct Supervisor {
     """
 
   pub fn start(entry :: fn() -> Nil) -> u64 {
-    Process.spawn(entry)
+    supervisor_bits = Process.spawn(entry)
+    # Same parent handshake as `start_link`: even an UNLINKED starter is the
+    # recorded parent, so its explicit shutdown order is honored.
+    _parent_sent = Process.send(Process.pid(u64, supervisor_bits), Process.self())
+    supervisor_bits
   }
 
   @doc = """
-    Begin supervising `children` under `options`: trap exits (so child deaths
-    arrive as signals rather than cascading) and return the initial `State` with
-    every child queued to be started, left→right. Call it at the top of your
+    Begin supervising `children` under `options`: consume the parent
+    handshake sent by `Supervisor.start`/`start_link` (recording the ONE
+    process whose exit signal is a shutdown order — plan item 5.9), trap
+    exits (so child deaths arrive as signals rather than cascading), and
+    return the initial `State` with every child queued to be started,
+    left→right. Call it at the top of your
     supervisor entry, then drive `Supervisor.step` in your loop — the first
     `step` calls hand you each child to start in order.
     """
 
   pub fn init(children :: List(Supervisor.ChildSpec), options :: Supervisor.Options) -> Supervisor.State {
+    # The parent handshake sent by `Supervisor.start`/`start_link` — the
+    # first message in a freshly started supervisor's mailbox. Recording it
+    # is what lets the signal classifier tell the parent's shutdown order
+    # from an unknown pid's ignorable stray (plan item 5.9).
+    parent = Process.receive_raw(u64)
     _trapped = Process.trap_exit(true)
     child_count = List.length(children)
     initial_pids = (List.new_filled(child_count, (0 :: u64)) :: List(u64))
     initial_history = (List.new_empty(4) :: List(i64))
     initial_pending = Supervisor.child_ids(children, 0, child_count, (List.new_empty(child_count) :: List(Atom)))
-    %Supervisor.State{specs: children, live_pids: initial_pids, restart_history: initial_history, pending_starts: initial_pending, options: options}
+    %Supervisor.State{specs: children, live_pids: initial_pids, restart_history: initial_history, pending_starts: initial_pending, options: options, parent: parent}
   }
 
   @doc = """
@@ -256,9 +277,10 @@ pub struct Supervisor {
     intensity window (terminating the whole subtree and exiting `:shutdown` if
     exceeded — this call then never returns), and returns either a `:start` (the
     first child of the resulting restart plan) or a `:continue` (nothing to
-    start). A signal from a NON-child sender (the supervisor's own parent
-    terminating it) tears the subtree down right→left and exits — again never
-    returning.
+    start). A signal from the recorded PARENT (the `Supervisor.start`/
+    `start_link` caller) tears the subtree down right→left and exits — never
+    returning; a signal from any other unknown pid is IGNORED, OTP's
+    exit-from-unknown-pid rule (plan item 5.9).
     """
 
   pub fn step(state :: Supervisor.State) -> Supervisor.Step {
@@ -276,14 +298,23 @@ pub struct Supervisor {
           crashed_index = Supervisor.index_of_pid(state.live_pids, from, 0, List.length(state.live_pids))
           case crashed_index < 0 {
             true ->
-              {
-                # A signal from a NON-child (the supervisor's own parent/linker
-                # terminating it): tear the subtree down right→left and tell the
-                # loop to exit with the received reason. Strays collected during
-                # the teardown steer its own reaps (an already-dead child is
-                # never re-reaped) and are then moot — everything is stopping.
-                _swept = Supervisor.terminate_all(state.specs, state.live_pids, List.length(state.specs) - 1, Supervisor.strays_empty())
-                %Supervisor.Step{action: :stop, child_id: :none, reason: reason, state: state}
+              case from == state.parent {
+                true ->
+                  {
+                    # The recorded PARENT terminating its tree: tear the
+                    # subtree down right→left and tell the loop to exit with
+                    # the received reason. Strays collected during the
+                    # teardown steer its own reaps (an already-dead child is
+                    # never re-reaped) and are then moot — everything is
+                    # stopping.
+                    _swept = Supervisor.terminate_all(state.specs, state.live_pids, List.length(state.specs) - 1, Supervisor.strays_empty())
+                    %Supervisor.Step{action: :stop, child_id: :none, reason: reason, state: state}
+                  }
+                false ->
+                  # An UNKNOWN pid — neither a child slot nor the parent:
+                  # ignore it and await the next signal, OTP's
+                  # exit-from-unknown-pid rule (plan item 5.9).
+                  Supervisor.step(state)
               }
             false -> Supervisor.handle_child_death(state, crashed_index, reason)
           }
@@ -346,9 +377,11 @@ pub struct Supervisor {
       terminated (or skip-zeroed) it and its restart, if due, is already
       queued: ignore, exactly OTP's exit-from-unknown-pid rule and with no
       double intensity charge.
-    - `from` was never a child — the supervisor's own parent terminated it
+    - `from` is the recorded PARENT — it terminated the supervisor
       mid-sweep: honor the order (terminate everything still live, skipping
-      already-collected deaths) and stop with the stray's reason.
+      already-collected deaths) and stop with the stray's reason. Any other
+      unknown pid's stray is IGNORED (OTP's exit-from-unknown-pid rule,
+      plan item 5.9).
 
     Once every stray is resolved, re-enter `step` to emit the queued
     restarts. Internal.
@@ -373,10 +406,17 @@ pub struct Supervisor {
               case Supervisor.index_of_pid(snapshot, stray_from, 0, List.length(snapshot)) >= 0 {
                 true -> Supervisor.resolve_strays(state, snapshot, strays, index + 1)
                 false ->
-                  {
-                    remaining = Supervisor.strays_after(strays, index + 1)
-                    _swept = Supervisor.terminate_all(state.specs, state.live_pids, List.length(state.specs) - 1, remaining)
-                    %Supervisor.Step{action: :stop, child_id: :none, reason: stray_reason, state: state}
+                  case stray_from == state.parent {
+                    true ->
+                      {
+                        remaining = Supervisor.strays_after(strays, index + 1)
+                        _swept = Supervisor.terminate_all(state.specs, state.live_pids, List.length(state.specs) - 1, remaining)
+                        %Supervisor.Step{action: :stop, child_id: :none, reason: stray_reason, state: state}
+                      }
+                    false ->
+                      # An unknown pid's stray — neither this turn's child
+                      # nor the parent: ignore it (plan item 5.9).
+                      Supervisor.resolve_strays(state, snapshot, strays, index + 1)
                   }
               }
           }
@@ -837,7 +877,7 @@ pub struct Supervisor {
     """
 
   fn with_pending(state :: Supervisor.State, pending :: List(Atom)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options}
+    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options, parent: state.parent}
   }
 
   @doc = """
@@ -845,7 +885,7 @@ pub struct Supervisor {
     """
 
   fn with_live_pids(state :: Supervisor.State, live_pids :: List(u64)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: state.pending_starts, options: state.options}
+    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: state.pending_starts, options: state.options, parent: state.parent}
   }
 
   @doc = """
@@ -853,7 +893,7 @@ pub struct Supervisor {
     """
 
   fn with_history(state :: Supervisor.State, restart_history :: List(i64)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: restart_history, pending_starts: state.pending_starts, options: state.options}
+    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: restart_history, pending_starts: state.pending_starts, options: state.options, parent: state.parent}
   }
 
   @doc = """
@@ -861,6 +901,6 @@ pub struct Supervisor {
     """
 
   fn with_live_and_pending(state :: Supervisor.State, live_pids :: List(u64), pending :: List(Atom)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options}
+    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options, parent: state.parent}
   }
 }
