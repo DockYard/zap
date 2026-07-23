@@ -9,7 +9,12 @@
   ONE non-child whose exit signal is honored as a shutdown order; signals from
   any other unknown pid are ignored, OTP's exit-from-unknown-pid rule (plan
   item 5.9). Construct it with `Supervisor.init` and evolve it only through
-  `Supervisor.step` / `Supervisor.installed`.
+  `Supervisor.step` / `Supervisor.installed`. `dynamic` marks a
+  `Supervisor.init_dynamic` supervisor (plan item 5.6): `specs` then holds the
+  ONE template every instance shares, `live_pids` is the pid-keyed instance
+  pool (slots are recycled, so a zero is an open slot, and the pool may be
+  longer than `specs`), and instances are added/removed at runtime with
+  `Supervisor.start_instance` / `Supervisor.terminate_instance`.
   """
 
 pub struct Supervisor.State {
@@ -19,4 +24,5 @@ pub struct Supervisor.State {
   pending_starts :: List(Atom)
   options :: Supervisor.Options
   parent :: u64
+  dynamic :: Bool
 }

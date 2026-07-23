@@ -265,7 +265,77 @@ pub struct Supervisor {
     initial_pids = (List.new_filled(child_count, (0 :: u64)) :: List(u64))
     initial_history = (List.new_empty(4) :: List(i64))
     initial_pending = Supervisor.child_ids(children, 0, child_count, (List.new_empty(child_count) :: List(Atom)))
-    %Supervisor.State{specs: children, live_pids: initial_pids, restart_history: initial_history, pending_starts: initial_pending, options: options, parent: parent}
+    %Supervisor.State{specs: children, live_pids: initial_pids, restart_history: initial_history, pending_starts: initial_pending, options: options, parent: parent, dynamic: false}
+  }
+
+  @doc = """
+    Begin a DYNAMIC `simple_one_for_one` supervisor (plan item 5.6): ONE
+    `template` spec, ZERO initial instances, pid-keyed accounting. Instances
+    are added at runtime with `Supervisor.start_instance` (each queues one
+    `:start` turn carrying the template's `child_id` — your `dispatch` starts
+    one instance per call) and removed with `Supervisor.terminate_instance`
+    (the template's shutdown protocol, no restart). A crashed instance
+    restarts alone under the template's restart type, exactly a one-for-one
+    scope over the pool. Consumes the same `Supervisor.start`/`start_link`
+    parent handshake as `init`, and traps exits identically. Drive it with
+    `Supervisor.step` — or `Supervisor.step_timeout` when your loop also
+    services its own request mailbox (the OTP `start_child`/`terminate_child`
+    surface arrives as ordinary messages your loop handles between turns).
+    """
+
+  pub fn init_dynamic(template :: Supervisor.ChildSpec, options :: Supervisor.Options) -> Supervisor.State {
+    parent = Process.receive_raw(u64)
+    _trapped = Process.trap_exit(true)
+    %Supervisor.State{specs: [template], live_pids: (List.new_empty(4) :: List(u64)), restart_history: (List.new_empty(4) :: List(i64)), pending_starts: (List.new_empty(4) :: List(Atom)), options: options, parent: parent, dynamic: true}
+  }
+
+  @doc = """
+    Queue ONE more dynamic instance (plan item 5.6): the next `step` /
+    `step_timeout` returns a `:start` turn carrying the template's
+    `child_id`; your loop dispatches it and feeds the pid back through
+    `Supervisor.installed`, which fills the first open slot (or grows the
+    pool). Only meaningful on a `Supervisor.init_dynamic` supervisor.
+    """
+
+  pub fn start_instance(state :: Supervisor.State) -> Supervisor.State {
+    template = List.head(state.specs)
+    Supervisor.with_pending(state, List.push(state.pending_starts, template.child_id))
+  }
+
+  @doc = """
+    Terminate the dynamic instance running as `pid` (plan item 5.6): the
+    template's shutdown protocol runs (`:brutal_kill` / `:timeout` /
+    `:infinity`), the instance's exit is consumed INSIDE the sweep — so the
+    death never reaches the step await and NO restart happens, OTP's
+    `terminate_child` — and its slot opens for reuse. Signals collected while
+    sweeping are resolved exactly as a step's strays (a sibling's death
+    restarts it; the parent's order stops the tree), so the returned
+    `Supervisor.Step` must be routed through your loop's action dispatch. An
+    unknown `pid` is a no-op `:continue`.
+    """
+
+  pub fn terminate_instance(state :: Supervisor.State, pid :: u64) -> Supervisor.Step {
+    slot = Supervisor.index_of_pid(state.live_pids, pid, 0, List.length(state.live_pids))
+    case slot < 0 {
+      true -> %Supervisor.Step{action: :continue, child_id: :none, reason: :normal, state: state}
+      false ->
+        {
+          snapshot = state.live_pids
+          template = List.head(state.specs)
+          swept_strays = Supervisor.terminate_child(template, pid, Supervisor.strays_empty())
+          cleared = Supervisor.with_live_pids(state, List.set(state.live_pids, slot, (0 :: u64)))
+          Supervisor.resolve_strays(cleared, snapshot, swept_strays, 0)
+        }
+    }
+  }
+
+  @doc = """
+    The number of LIVE instances/children (nonzero slots) — the pool size a
+    dynamic owner reports or bounds against.
+    """
+
+  pub fn live_count(state :: Supervisor.State) -> i64 {
+    Supervisor.count_live(state.live_pids, 0, 0)
   }
 
   @doc = """
@@ -294,31 +364,106 @@ pub struct Supervisor {
       true ->
         {
           reason = Process.await_signal()
-          from = Process.last_signal_from()
-          crashed_index = Supervisor.index_of_pid(state.live_pids, from, 0, List.length(state.live_pids))
-          case crashed_index < 0 {
-            true ->
-              case from == state.parent {
-                true ->
-                  {
-                    # The recorded PARENT terminating its tree: tear the
-                    # subtree down right→left and tell the loop to exit with
-                    # the received reason. Strays collected during the
-                    # teardown steer its own reaps (an already-dead child is
-                    # never re-reaped) and are then moot — everything is
-                    # stopping.
-                    _swept = Supervisor.terminate_all(state.specs, state.live_pids, List.length(state.specs) - 1, Supervisor.strays_empty())
-                    %Supervisor.Step{action: :stop, child_id: :none, reason: reason, state: state}
-                  }
-                false ->
-                  # An UNKNOWN pid — neither a child slot nor the parent:
-                  # ignore it and await the next signal, OTP's
-                  # exit-from-unknown-pid rule (plan item 5.9).
-                  Supervisor.step(state)
-              }
-            false -> Supervisor.handle_child_death(state, crashed_index, reason)
-          }
+          Supervisor.route_signal(state, reason, Process.last_signal_from())
         }
+    }
+  }
+
+  @doc = """
+    Like `step`, but the signal wait gives up after `timeout_ms` and returns
+    an `:idle` turn — the loop shape for an owner that ALSO services its own
+    request mailbox (a dynamic supervisor's `start_instance` /
+    `terminate_instance` requests, plan item 5.6): step, and on `:idle` poll
+    your mailbox (`receive … after 0`), then loop. Pending starts are handed
+    out before any waiting, exactly as `step`.
+    """
+
+  pub fn step_timeout(state :: Supervisor.State, timeout_ms :: i64) -> Supervisor.Step {
+    case List.empty?(state.pending_starts) {
+      false ->
+        {
+          next_id = List.head(state.pending_starts)
+          remaining = List.tail(state.pending_starts)
+          %Supervisor.Step{action: :start, child_id: next_id, reason: :normal, state: Supervisor.with_pending(state, remaining)}
+        }
+      true ->
+        case :zig.ProcessRuntime.await_signal_timeout(timeout_ms) {
+          false -> %Supervisor.Step{action: :idle, child_id: :none, reason: :normal, state: state}
+          true -> Supervisor.route_signal(state, Process.last_signal_reason(), Process.last_signal_from())
+        }
+    }
+  }
+
+  @doc = """
+    Classify and act on one consumed signal — the shared core of `step` and
+    `step_timeout` (plan items 5.9 + 5.6): a child slot's death runs the
+    restart machinery; the recorded parent's signal tears the tree down and
+    stops; an unknown pid's signal is ignored with a `:continue` turn (OTP's
+    exit-from-unknown-pid rule — the loop simply re-enters `step`). Internal.
+    """
+
+  fn route_signal(state :: Supervisor.State, reason :: Atom, from :: u64) -> Supervisor.Step {
+    crashed_index = Supervisor.index_of_pid(state.live_pids, from, 0, List.length(state.live_pids))
+    case crashed_index < 0 {
+      true ->
+        case from == state.parent {
+          true ->
+            {
+              # The recorded PARENT terminating its tree: tear the
+              # subtree down right→left and tell the loop to exit with
+              # the received reason. Strays collected during the
+              # teardown steer its own reaps (an already-dead child is
+              # never re-reaped) and are then moot — everything is
+              # stopping.
+              _swept = Supervisor.terminate_all(Supervisor.slot_specs(state), state.live_pids, List.length(state.live_pids) - 1, Supervisor.strays_empty())
+              %Supervisor.Step{action: :stop, child_id: :none, reason: reason, state: state}
+            }
+          false ->
+            # An UNKNOWN pid — neither a child slot nor the parent: ignore
+            # it, OTP's exit-from-unknown-pid rule (plan item 5.9).
+            %Supervisor.Step{action: :continue, child_id: :none, reason: :normal, state: state}
+        }
+      false -> Supervisor.handle_child_death(state, crashed_index, reason)
+    }
+  }
+
+  @doc = """
+    The per-SLOT spec list: a static supervisor's slots are index-aligned
+    with `specs`; a DYNAMIC one has one template for every pool slot, so the
+    template is replicated to the pool length (slots and specs then agree for
+    every index-walking sweep/plan helper). Internal.
+    """
+
+  fn slot_specs(state :: Supervisor.State) -> List(Supervisor.ChildSpec) {
+    case state.dynamic {
+      false -> state.specs
+      true -> Supervisor.replicated_template(List.head(state.specs), List.length(state.live_pids), (List.new_empty(4) :: List(Supervisor.ChildSpec)))
+    }
+  }
+
+  @doc = """
+    `count` copies of `template` — the dynamic slot-spec list. Internal.
+    """
+
+  fn replicated_template(template :: Supervisor.ChildSpec, count :: i64, collected :: List(Supervisor.ChildSpec)) -> List(Supervisor.ChildSpec) {
+    case count <= 0 {
+      true -> collected
+      false -> Supervisor.replicated_template(template, count - 1, List.push(collected, template))
+    }
+  }
+
+  @doc = """
+    The LIVE (nonzero) slot count. Internal to `live_count`.
+    """
+
+  fn count_live(live_pids :: List(u64), index :: i64, counted :: i64) -> i64 {
+    case index < List.length(live_pids) {
+      true ->
+        case List.at(live_pids, index) == 0 {
+          true -> Supervisor.count_live(live_pids, index + 1, counted)
+          false -> Supervisor.count_live(live_pids, index + 1, counted + 1)
+        }
+      false -> counted
     }
   }
 
@@ -328,8 +473,22 @@ pub struct Supervisor {
     """
 
   pub fn installed(state :: Supervisor.State, child_id :: Atom, pid :: u64) -> Supervisor.State {
-    index = Supervisor.index_of_child_id(state.specs, child_id, 0, List.length(state.specs))
-    Supervisor.with_live_pids(state, List.set(state.live_pids, index, pid))
+    case state.dynamic {
+      false ->
+        {
+          index = Supervisor.index_of_child_id(state.specs, child_id, 0, List.length(state.specs))
+          Supervisor.with_live_pids(state, List.set(state.live_pids, index, pid))
+        }
+      true ->
+        {
+          # Pid-keyed pool: fill the first OPEN (zero) slot, else grow.
+          open_slot = Supervisor.index_of_pid(state.live_pids, (0 :: u64), 0, List.length(state.live_pids))
+          case open_slot < 0 {
+            true -> Supervisor.with_live_pids(state, List.push(state.live_pids, pid))
+            false -> Supervisor.with_live_pids(state, List.set(state.live_pids, open_slot, pid))
+          }
+        }
+    }
   }
 
   @doc = """
@@ -383,13 +542,19 @@ pub struct Supervisor {
       unknown pid's stray is IGNORED (OTP's exit-from-unknown-pid rule,
       plan item 5.9).
 
-    Once every stray is resolved, re-enter `step` to emit the queued
-    restarts. Internal.
+    Once every stray is resolved, return a `:continue` turn — the driving
+    loop's next `step`/`step_timeout` emits the queued restarts. Internal.
     """
 
   fn resolve_strays(state :: Supervisor.State, snapshot :: List(u64), strays :: Supervisor.Strays, index :: i64) -> Supervisor.Step {
     case index < List.length(strays.froms) {
-      false -> Supervisor.step(state)
+      false ->
+        # Every stray resolved: hand control BACK to the driving loop with a
+        # `:continue` turn (whose next `step`/`step_timeout` emits any queued
+        # restarts). Re-entering the blocking `step` here would strand a
+        # `step_timeout` owner — a dynamic supervisor's request mailbox
+        # would never be serviced again (plan item 5.6).
+        %Supervisor.Step{action: :continue, child_id: :none, reason: :normal, state: state}
       true ->
         {
           stray_from = List.at(strays.froms, index)
@@ -410,7 +575,7 @@ pub struct Supervisor {
                     true ->
                       {
                         remaining = Supervisor.strays_after(strays, index + 1)
-                        _swept = Supervisor.terminate_all(state.specs, state.live_pids, List.length(state.specs) - 1, remaining)
+                        _swept = Supervisor.terminate_all(Supervisor.slot_specs(state), state.live_pids, List.length(state.live_pids) - 1, remaining)
                         %Supervisor.Step{action: :stop, child_id: :none, reason: stray_reason, state: state}
                       }
                     false ->
@@ -434,7 +599,7 @@ pub struct Supervisor {
     """
 
   fn apply_child_death(state :: Supervisor.State, crashed_index :: i64, reason :: Atom, strays :: Supervisor.Strays) -> Supervisor.DeathOutcome {
-    spec = List.at(state.specs, crashed_index)
+    spec = List.at(Supervisor.slot_specs(state), crashed_index)
     case Supervisor.triggers_restart?(spec.restart, reason) {
       false ->
         {
@@ -456,7 +621,7 @@ pub struct Supervisor {
                 # SURVIVORS right→left (already-collected deaths skipped), then
                 # tell the loop to give up and exit `:shutdown`.
                 survivors = List.set(state.live_pids, crashed_index, (0 :: u64))
-                _swept = Supervisor.terminate_all(state.specs, survivors, List.length(state.specs) - 1, strays)
+                _swept = Supervisor.terminate_all(Supervisor.slot_specs(state), survivors, List.length(survivors) - 1, strays)
                 %Supervisor.DeathOutcome{stopped: true, stop_reason: :shutdown, state: Supervisor.with_live_pids(state, survivors), strays: strays}
               }
             false -> Supervisor.plan_restart(state, updated_history, crashed_index, strays)
@@ -476,7 +641,7 @@ pub struct Supervisor {
     """
 
   fn plan_restart(state :: Supervisor.State, updated_history :: List(i64), crashed_index :: i64, strays :: Supervisor.Strays) -> Supervisor.DeathOutcome {
-    last_index = List.length(state.specs) - 1
+    last_index = List.length(Supervisor.slot_specs(state)) - 1
     planned = case state.options.strategy {
       :one_for_one -> Supervisor.plan_scope(state, crashed_index, crashed_index, crashed_index, strays)
       :simple_one_for_one -> Supervisor.plan_scope(state, crashed_index, crashed_index, crashed_index, strays)
@@ -498,10 +663,17 @@ pub struct Supervisor {
     """
 
   fn plan_scope(state :: Supervisor.State, low_index :: i64, high_index :: i64, crashed_index :: i64, strays :: Supervisor.Strays) -> Supervisor.DeathOutcome {
+    slots = Supervisor.slot_specs(state)
     after_crash = List.set(state.live_pids, crashed_index, (0 :: u64))
-    sweep = Supervisor.terminate_scope(state.specs, after_crash, high_index, low_index, strays)
-    restart_ids = Supervisor.scope_restart_ids(state.specs, low_index, high_index, (List.new_empty(high_index - low_index + 1) :: List(Atom)))
-    merged = Supervisor.merge_pending(state.specs, state.pending_starts, restart_ids)
+    sweep = Supervisor.terminate_scope(slots, after_crash, high_index, low_index, strays)
+    restart_ids = Supervisor.scope_restart_ids(slots, low_index, high_index, (List.new_empty(high_index - low_index + 1) :: List(Atom)))
+    # A dynamic pool's queue is COUNT-preserving (every id is the template's,
+    # so the spec-order dedup would collapse concurrent restarts to one);
+    # static queues keep the deduplicating spec-order merge.
+    merged = case state.dynamic {
+      true -> List.concat(state.pending_starts, restart_ids)
+      false -> Supervisor.merge_pending(slots, state.pending_starts, restart_ids)
+    }
     %Supervisor.DeathOutcome{stopped: false, stop_reason: :normal, state: Supervisor.with_live_and_pending(state, sweep.live_pids, merged), strays: sweep.strays}
   }
 
@@ -877,7 +1049,7 @@ pub struct Supervisor {
     """
 
   fn with_pending(state :: Supervisor.State, pending :: List(Atom)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options, parent: state.parent}
+    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options, parent: state.parent, dynamic: state.dynamic}
   }
 
   @doc = """
@@ -885,7 +1057,7 @@ pub struct Supervisor {
     """
 
   fn with_live_pids(state :: Supervisor.State, live_pids :: List(u64)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: state.pending_starts, options: state.options, parent: state.parent}
+    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: state.pending_starts, options: state.options, parent: state.parent, dynamic: state.dynamic}
   }
 
   @doc = """
@@ -893,7 +1065,7 @@ pub struct Supervisor {
     """
 
   fn with_history(state :: Supervisor.State, restart_history :: List(i64)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: restart_history, pending_starts: state.pending_starts, options: state.options, parent: state.parent}
+    %Supervisor.State{specs: state.specs, live_pids: state.live_pids, restart_history: restart_history, pending_starts: state.pending_starts, options: state.options, parent: state.parent, dynamic: state.dynamic}
   }
 
   @doc = """
@@ -901,6 +1073,6 @@ pub struct Supervisor {
     """
 
   fn with_live_and_pending(state :: Supervisor.State, live_pids :: List(u64), pending :: List(Atom)) -> Supervisor.State {
-    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options, parent: state.parent}
+    %Supervisor.State{specs: state.specs, live_pids: live_pids, restart_history: state.restart_history, pending_starts: pending, options: state.options, parent: state.parent, dynamic: state.dynamic}
   }
 }

@@ -275,6 +275,53 @@ pub struct Concurrency.SupervisorTest {
     }
   }
 
+  describe("dynamic simple_one_for_one (plan 5.6)") {
+    test("instances start on demand and the pool grows") {
+      sup = Concurrency.SupervisorTest.start(&Concurrency.SupervisorTest.dyn_sup/0)
+      _ready = receive Atom { :dyn_ready -> :dyn_ready }
+      _add1 = Process.send(:dyn_sup, :add)
+      _add2 = Process.send(:dyn_sup, :add)
+      _s1 = receive Atom { :dyn_started -> :dyn_started }
+      _s2 = receive Atom { :dyn_started -> :dyn_started }
+      _ask = Process.send(:dyn_sup, :size)
+      size = receive Atom { s -> s }
+      assert(size == :size_2)
+      Concurrency.SupervisorTest.cleanup(sup)
+    }
+
+    test("a crashed instance restarts under the template's one-for-one scope") {
+      sup = Concurrency.SupervisorTest.start(&Concurrency.SupervisorTest.dyn_sup/0)
+      _ready = receive Atom { :dyn_ready -> :dyn_ready }
+      _add1 = Process.send(:dyn_sup, :add)
+      _add2 = Process.send(:dyn_sup, :add)
+      _s1 = receive Atom { :dyn_started -> :dyn_started }
+      _s2 = receive Atom { :dyn_started -> :dyn_started }
+      _crash = Process.send(:dyn_sup, :kill_one)
+      _restarted = receive Atom { :dyn_started -> :dyn_started }
+      _ask = Process.send(:dyn_sup, :size)
+      size = receive Atom { s -> s }
+      assert(size == :size_2)
+      Concurrency.SupervisorTest.cleanup(sup)
+    }
+
+    test("terminate_instance removes an instance WITHOUT a restart") {
+      sup = Concurrency.SupervisorTest.start(&Concurrency.SupervisorTest.dyn_sup/0)
+      _ready = receive Atom { :dyn_ready -> :dyn_ready }
+      _add1 = Process.send(:dyn_sup, :add)
+      _add2 = Process.send(:dyn_sup, :add)
+      _s1 = receive Atom { :dyn_started -> :dyn_started }
+      _s2 = receive Atom { :dyn_started -> :dyn_started }
+      _drop = Process.send(:dyn_sup, :drop_one)
+      _stopped = receive Atom { :dyn_stopped -> :dyn_stopped }
+      _ask = Process.send(:dyn_sup, :size)
+      size = receive Atom { s -> s }
+      # A graceful terminate consumes the exit inside the sweep — the
+      # permanent template must NOT trigger a restart.
+      assert(size == :size_1)
+      Concurrency.SupervisorTest.cleanup(sup)
+    }
+  }
+
   describe("child order") {
     test("children start left-to-right and terminate right-to-left") {
       sup = Concurrency.SupervisorTest.start(&Concurrency.SupervisorTest.order_sup/0)
@@ -444,6 +491,89 @@ pub struct Concurrency.SupervisorTest {
     _reg = Process.register(:rfo_sup)
     children = [Supervisor.worker(:rfo_a), Supervisor.worker(:rfo_b), Supervisor.worker(:rfo_c)]
     Concurrency.SupervisorTest.run(children, Supervisor.options(:rest_for_one, 9, 5000))
+  }
+
+  # -- the DYNAMIC (plan 5.6) supervisor: one template, runtime instance
+  # -- management. The owner loop interleaves supervision (step_timeout)
+  # -- with servicing its own request mailbox on :idle turns.
+
+  pub fn dyn_sup() -> Nil {
+    _reg = Process.register(:dyn_sup)
+    state = Supervisor.init_dynamic(Supervisor.worker(:dyn_instance), Supervisor.options(:one_for_one, 9, 5000))
+    # Readiness: only after this lands can the test send-by-name without
+    # racing the registration (an unregistered-name send dead-letters).
+    _ready = Process.send(:sup_observer, :dyn_ready)
+    Concurrency.SupervisorTest.dyn_loop(state)
+  }
+
+  fn dyn_loop(state :: Supervisor.State) -> Nil {
+    current = Supervisor.step_timeout(state, 10)
+    Concurrency.SupervisorTest.dyn_route(current)
+  }
+
+  fn dyn_route(current :: Supervisor.Step) -> Nil {
+    case current.action {
+      :start ->
+        {
+          pid = Process.spawn_link(&Concurrency.SupervisorTest.dyn_instance_entry/0)
+          _notify = Process.send(:sup_observer, :dyn_started)
+          Concurrency.SupervisorTest.dyn_loop(Supervisor.installed(current.state, current.child_id, pid))
+        }
+      :stop -> Process.exit_with(current.reason)
+      :idle -> Concurrency.SupervisorTest.dyn_service(current.state)
+      _ -> Concurrency.SupervisorTest.dyn_loop(current.state)
+    }
+  }
+
+  fn dyn_service(state :: Supervisor.State) -> Nil {
+    request = receive Atom { r -> r after 0 -> :no_request }
+    case request {
+      :add -> Concurrency.SupervisorTest.dyn_loop(Supervisor.start_instance(state))
+      :kill_one ->
+        {
+          _signaled = Process.exit_signal(Concurrency.SupervisorTest.first_live(state.live_pids, 0), :boom)
+          Concurrency.SupervisorTest.dyn_loop(state)
+        }
+      :drop_one ->
+        {
+          dropped = Supervisor.terminate_instance(state, Concurrency.SupervisorTest.first_live(state.live_pids, 0))
+          _notify = Process.send(:sup_observer, :dyn_stopped)
+          Concurrency.SupervisorTest.dyn_route(dropped)
+        }
+      :size ->
+        {
+          _notify = Process.send(:sup_observer, Concurrency.SupervisorTest.size_atom(Supervisor.live_count(state)))
+          Concurrency.SupervisorTest.dyn_loop(state)
+        }
+      _ -> Concurrency.SupervisorTest.dyn_loop(state)
+    }
+  }
+
+  fn first_live(live_pids :: List(u64), index :: i64) -> u64 {
+    case index < List.length(live_pids) {
+      true ->
+        case List.at(live_pids, index) == 0 {
+          true -> Concurrency.SupervisorTest.first_live(live_pids, index + 1)
+          false -> List.at(live_pids, index)
+        }
+      false -> (0 :: u64)
+    }
+  }
+
+  fn size_atom(count :: i64) -> Atom {
+    case count {
+      0 -> :size_0
+      1 -> :size_1
+      2 -> :size_2
+      3 -> :size_3
+      _ -> :size_many
+    }
+  }
+
+  # A dynamic instance: unnamed (instances are pid-keyed), parks forever.
+  pub fn dyn_instance_entry() -> Nil {
+    _block = receive Atom { :never -> :never }
+    nil
   }
 
   pub fn stray_sup() -> Nil {

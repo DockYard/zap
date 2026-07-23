@@ -6860,10 +6860,45 @@ pub const IrBuilder = struct {
                 if (try self.usableContextType(return_type) != null) fallback = return_type;
             }
         }
+        if (expr.kind == .case) {
+            // A monomorphization-rewritten call inside an arm carries its
+            // concrete instantiated type on the CALL node, but the enclosing
+            // case kept the PRE-rewrite unification — which may still hold a
+            // bare type variable (an un-ascribed generic call like
+            // `List.concat(...)` as an arm result). Ownership classification
+            // seeds from this tracked type, so a stale-abstract case type
+            // would mis-seed the case-result local `.trivial` (ARC verifier
+            // V11). Recover the concrete type from the arm results.
+            if ((try self.usableContextType(fallback)) == null) {
+                if (try self.caseArmJoinedType(expr.kind.case)) |joined| fallback = joined;
+            }
+        }
         if (self.current_expected_type) |context| {
             if (try self.shouldPreferContextType(fallback, context)) return context;
         }
         return fallback;
+    }
+
+    /// The first USABLE (concrete, non-abstract) HIR type among a case's
+    /// arm-result expressions — every arm produces the same runtime type
+    /// (the checker unified them), so the first concrete arm speaks for
+    /// the whole case. Consulted by `effectiveTrackedHirType` only when
+    /// the case expression's own recorded type is still abstract. Internal.
+    fn caseArmJoinedType(self: *IrBuilder, case_data: hir_mod.CaseData) TypeWalkError!?types_mod.TypeId {
+        for (case_data.arms) |arm| {
+            const tail = blockTailExpr(arm.body) orelse continue;
+            const tail_type = try self.effectiveTrackedHirType(tail);
+            if ((try self.usableContextType(tail_type)) != null) return tail_type;
+        }
+        return null;
+    }
+
+    fn blockTailExpr(block: *const hir_mod.Block) ?*const hir_mod.Expr {
+        if (block.stmts.len == 0) return null;
+        return switch (block.stmts[block.stmts.len - 1]) {
+            .expr => |tail_expr| tail_expr,
+            else => null,
+        };
     }
 
     fn listElementTypeFromTailLocal(self: *const IrBuilder, tail: LocalId) ?ZigType {
