@@ -849,7 +849,8 @@ pub const Parser = struct {
         // function signatures. Each entry must be a bare identifier — no
         // nested type expressions, no constraints. Mirrors the impl-header
         // grammar at `parseImplDecl` via the shared `parseTypeParamHeader`.
-        const type_params = try self.parseTypeParamHeader("struct");
+        const type_param_header = try self.parseStructTypeParamHeader();
+        const type_params = type_param_header.names;
 
         // Parse optional extends
         var parent: ?ast.StringId = null;
@@ -1073,6 +1074,7 @@ pub const Parser = struct {
             .name = name,
             .parent = parent,
             .type_params = type_params,
+            .type_param_defaults = type_param_header.defaults,
             .items = try items.toOwnedSlice(self.allocator),
             .fields = try fields.toOwnedSlice(self.allocator),
             .is_private = is_private,
@@ -1122,6 +1124,65 @@ pub const Parser = struct {
         }
         _ = try self.expect(.right_paren);
         return try type_params.toOwnedSlice(self.allocator);
+    }
+
+    const StructTypeParamHeader = struct {
+        names: []const ast.StringId,
+        defaults: []const ?*const ast.TypeExpr,
+    };
+
+    /// The STRUCT variant of `parseTypeParamHeader`: each parameter may
+    /// carry a DEFAULT type expression — `pub struct Pid(message_type =
+    /// Pid.Any)` — making the bare struct name a concrete type (the
+    /// resolvers substitute the defaults). `defaults` is index-aligned
+    /// with `names`, empty when no parameter declares one.
+    fn parseStructTypeParamHeader(self: *Parser) !StructTypeParamHeader {
+        if (!self.check(.left_paren)) return .{ .names = &.{}, .defaults = &.{} };
+        _ = self.advance();
+        var type_params: std.ArrayList(ast.StringId) = .empty;
+        var defaults: std.ArrayList(?*const ast.TypeExpr) = .empty;
+        var any_default = false;
+        while (!self.check(.right_paren) and !self.check(.eof)) {
+            if (!self.check(.identifier) and !self.check(.type_identifier)) {
+                try self.addRichError(
+                    "I was expecting a type-parameter name (like `T`) inside the parens",
+                    self.currentSpan(),
+                    null,
+                    "type parameters look like: `pub struct Box(T) { ... }`, optionally with a default: `pub struct Pid(message_type = Pid.Any) { ... }`",
+                );
+                return error.ParseError;
+            }
+            const saved = self.saveLexerState();
+            _ = self.advance();
+            if (self.check(.left_paren)) {
+                self.restoreLexerState(saved);
+                try self.addRichError(
+                    "type-parameter names in a struct header must be bare identifiers",
+                    self.currentSpan(),
+                    "nested type expressions like `List(T)` are not allowed here",
+                    "type parameters look like: `pub struct Foo(T) { ... }` — use the parameter inside the body, not in the header",
+                );
+                return error.ParseError;
+            }
+            self.restoreLexerState(saved);
+            const tok = self.advance();
+            try type_params.append(self.allocator, try self.internToken(tok));
+            if (self.check(.equal)) {
+                _ = self.advance();
+                const default_type = try self.parseTypeExpr();
+                try defaults.append(self.allocator, default_type);
+                any_default = true;
+            } else {
+                try defaults.append(self.allocator, null);
+            }
+            if (!self.match(.comma)) break;
+            self.skipNewlines();
+        }
+        _ = try self.expect(.right_paren);
+        return .{
+            .names = try type_params.toOwnedSlice(self.allocator),
+            .defaults = if (any_default) try defaults.toOwnedSlice(self.allocator) else &.{},
+        };
     }
 
     fn isFieldDecl(self: *Parser) bool {

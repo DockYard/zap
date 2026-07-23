@@ -7725,9 +7725,15 @@ pub const IrBuilder = struct {
         if (args.len < call_arity) return null;
         if (clause.params.len < call_arity) return null;
 
+        // ONE substitution map for the whole clause: a generic clause's
+        // type variables must bind consistently ACROSS its parameters
+        // (`(Box(t), t)` rejects `(Box(Tag), String)`), or a concrete
+        // sibling clause can never win the overload (Wave 0).
+        var subs = types_mod.SubstitutionMap.init(self.allocator);
+        defer subs.deinit();
         var total: u32 = 0;
         for (args[0..call_arity], clause.params[0..call_arity]) |arg, param| {
-            const cost = (try ts.callMatchCost(self.typeOnlyArgType(arg), param.type_id)) orelse return null;
+            const cost = (try ts.callMatchCostWithSubs(self.typeOnlyArgType(arg), param.type_id, &subs)) orelse return null;
             total +|= cost;
         }
         return total;
@@ -8102,10 +8108,30 @@ pub const IrBuilder = struct {
     fn buildFunctionGroup(self: *IrBuilder, group: *const hir_mod.FunctionGroup) !void {
         if (group.clauses.len == 0) return;
 
-        // Skip generic (unmonomorphized) functions — they contain type variables
-        // that can't be lowered to concrete IR types. Only the monomorphized copies
-        // (produced by the monomorphization pass) should be compiled.
+        // Skip generic (unmonomorphized) clauses — they contain type variables
+        // that can't be lowered to concrete IR types. Only the monomorphized
+        // copies (produced by the monomorphization pass) should be compiled.
+        // Granularity is PER CLAUSE for type-only overload groups: a
+        // specialization clone of a mixed group substitutes only its selected
+        // clause, so unselected generic siblings stay abstract while the
+        // selected clause is fully concrete — skipping the whole group on the
+        // FIRST clause's genericity dangles every call_direct into the clone
+        // (the Wave-0 defaulted-overload shape). Non-overload (pattern
+        // dispatch) groups share one signature across clauses, so the
+        // first-clause group check remains exact for them.
         if (self.type_store) |ts| {
+            if (self.isTypeOnlyOverloadGroup(group)) {
+                var any_concrete = false;
+                for (group.clauses) |*clause| {
+                    if (!(try isGenericHirClause(ts, clause))) any_concrete = true;
+                }
+                if (!any_concrete) return;
+                for (group.clauses, 0..) |*clause, clause_index| {
+                    if (try isGenericHirClause(ts, clause)) continue;
+                    try self.buildTypedClauseEntrypoint(group, clause, @intCast(clause_index));
+                }
+                return;
+            }
             if (try isGenericHirGroup(ts, group)) return;
         }
 
@@ -20448,8 +20474,18 @@ fn isGenericHirGroup(store: *const types_mod.TypeStore, group: *const hir_mod.Fu
     // They merge clauses from different impl blocks for type-based dispatch.
     if (group.scope_id == 0 and group.clauses.len > 1) return false;
 
-    const first_clause = &group.clauses[0];
-    for (first_clause.params) |param| {
+    return isGenericHirClause(store, &group.clauses[0]);
+}
+
+/// Whether ONE clause's signature still carries unresolved type variables.
+/// The per-clause granularity matters for MIXED overload groups (a generic
+/// clause alongside a concrete-by-default sibling, the Wave-0 shape): a
+/// specialization clone substitutes only the SELECTED clause's variables,
+/// so its unselected generic siblings stay abstract — the group must build
+/// its concrete clauses rather than being skipped wholesale on the first
+/// clause's genericity.
+fn isGenericHirClause(store: *const types_mod.TypeStore, clause: *const hir_mod.Clause) TypeWalkError!bool {
+    for (clause.params) |param| {
         // UNKNOWN (any) parameters are NOT generic — they compile to anytype in Zig
         if (param.type_id == types_mod.TypeStore.UNKNOWN) continue;
         if (try containsUnresolvedTypeVarForSpecialization(store, param.type_id)) {
@@ -20461,7 +20497,7 @@ fn isGenericHirGroup(store: *const types_mod.TypeStore, group: *const hir_mod.Fu
             return true;
         }
     }
-    const ret = first_clause.return_type;
+    const ret = clause.return_type;
     if (ret != types_mod.TypeStore.UNKNOWN and try containsUnresolvedTypeVarForSpecialization(store, ret)) return true;
     return false;
 }

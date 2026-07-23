@@ -12741,6 +12741,25 @@ fn remapStructDecl(alloc: std.mem.Allocator, mod: *ast.StructDecl, remap: []cons
         }
         mod.type_params = mutable_params;
     }
+    // Default type-parameter expressions (`pub struct Pid(message_type =
+    // Pid.Any)`) are ordinary type expressions carrying unit-local
+    // StringIds — remap them like every field annotation, or the global
+    // resolvers read the local id against the global interner and the
+    // default silently names an unrelated type.
+    if (mod.type_param_defaults.len > 0) {
+        const mutable_defaults = try alloc.alloc(?*const ast.TypeExpr, mod.type_param_defaults.len);
+        for (mod.type_param_defaults, 0..) |maybe_default, i| {
+            if (maybe_default) |default_type| {
+                const mutable_te = try alloc.create(ast.TypeExpr);
+                mutable_te.* = default_type.*;
+                try remapTypeExpr(alloc, mutable_te, remap);
+                mutable_defaults[i] = mutable_te;
+            } else {
+                mutable_defaults[i] = null;
+            }
+        }
+        mod.type_param_defaults = mutable_defaults;
+    }
     if (mod.items.len > 0) {
         const mutable_items = try alloc.alloc(ast.StructItem, mod.items.len);
         @memcpy(mutable_items, mod.items);

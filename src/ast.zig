@@ -412,6 +412,14 @@ pub const StructDecl = struct {
     /// signatures, and field-default expressions. Empty when the struct is
     /// concrete (the common case). Mirrors `ImplDecl.type_params`.
     type_params: []const StringId = &.{},
+    /// Optional DEFAULT type expression per type parameter, index-aligned
+    /// with `type_params` when non-empty (empty = no defaults declared).
+    /// `pub struct Pid(message_type = Pid.Any)` makes the BARE name `Pid`
+    /// a concrete type — the resolvers substitute the defaults and build
+    /// the `.applied` instantiation, exactly as if the user had written
+    /// `Pid(Pid.Any)`. A bare reference requires EVERY parameter to carry
+    /// a default.
+    type_param_defaults: []const ?*const TypeExpr = &.{},
     items: []const StructItem = &.{},
     fields: []const StructFieldDecl = &.{},
     is_private: bool = false,

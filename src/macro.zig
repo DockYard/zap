@@ -465,6 +465,7 @@ pub const MacroEngine = struct {
                 // the parallel fix in `desugarStruct` — both passes are
                 // structural rewriters, not metadata strippers.
                 .type_params = mod.type_params,
+                .type_param_defaults = mod.type_param_defaults,
                 .items = try new_items.toOwnedSlice(self.allocator),
                 .fields = mod.fields,
                 .is_private = mod.is_private,

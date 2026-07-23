@@ -4134,10 +4134,17 @@ pub const HirBuilder = struct {
     }
 
     fn callInfoMatchCost(self: *const HirBuilder, call_info: ResolvedFunctionCall, args: []const CallArg) types_mod.TypeGraphError!?u32 {
+        // ONE substitution map across the clause: its type variables must
+        // bind consistently over ALL parameters — `(Box(t), t)` rejects
+        // `(Box(Tag), String)` — or a concrete sibling clause can never
+        // win the overload (the Wave-0 default-type-param shape). Mirrors
+        // `typeOnlyClauseMatchCost` / `signatureCallMatchCost`.
+        var subs = types_mod.SubstitutionMap.init(self.allocator);
+        defer subs.deinit();
         var total: u32 = 0;
         const count = @min(call_info.param_types.len, args.len);
         for (args[0..count], call_info.param_types[0..count]) |arg, expected| {
-            const cost = (try self.type_store.callMatchCost(arg.expr.type_id, expected)) orelse return null;
+            const cost = (try self.type_store.callMatchCostWithSubs(arg.expr.type_id, expected, &subs)) orelse return null;
             total +|= cost;
         }
         return total;
@@ -7377,6 +7384,19 @@ pub const HirBuilder = struct {
                 // monomorphization of struct/union types.
                 if (se.type_args.len > 0 and declaration_type_id != types_mod.TypeStore.UNKNOWN) {
                     literal_type_id = try self.buildAppliedStructLiteralType(declaration_type_id, se.type_args);
+                } else if (declaration_type_id != types_mod.TypeStore.UNKNOWN and
+                    self.bareLiteralDefaultApplied(se.struct_name, declaration_type_id) != null)
+                {
+                    // A bare literal of a fully-defaulted parametric struct
+                    // (`%Pid{raw: bits}`) adopts the defaults instantiation
+                    // unless the surrounding context supplies a more
+                    // specific `.applied` (checked FIRST, so `(%Pid{…} ::
+                    // Pid(M))` still wins through the expected-type path).
+                    if (self.inferAppliedFromExpectedType(declaration_type_id)) |inferred| {
+                        literal_type_id = inferred;
+                    } else {
+                        literal_type_id = self.bareLiteralDefaultApplied(se.struct_name, declaration_type_id).?;
+                    }
                 } else if (declaration_type_id != types_mod.TypeStore.UNKNOWN) {
                     // Context-driven inference (Phase 1.1.5.c): if the
                     // current context provides an expected `.applied`
@@ -8668,6 +8688,68 @@ pub const HirBuilder = struct {
         return self.resolveTypeExprBudgeted(body, budget);
     }
 
+    /// Resolve a BARE reference to a parametric struct whose every type
+    /// parameter declares a DEFAULT (`pub struct Pid(message_type =
+    /// Pid.Any)`) to the `.applied` instantiation built from those
+    /// defaults. Returns null when the declaration is non-parametric,
+    /// lacks complete defaults, or cannot be found — the caller then
+    /// keeps the bare-declaration TypeId (today's behavior).
+    /// The defaults instantiation for a BARE struct literal (`%Pid{…}`),
+    /// or null when the declaration has no complete defaults. Wraps
+    /// `defaultedAppliedForBareName` with the literal's `StructName` →
+    /// interned-name resolution and a fresh budget; resolution errors
+    /// degrade to null (the literal then keeps the declaration TypeId,
+    /// today's behavior).
+    fn bareLiteralDefaultApplied(self: *const HirBuilder, struct_name: ast.StructName, declaration_type_id: TypeId) ?TypeId {
+        const name_id = blk: {
+            if (struct_name.parts.len == 1) break :blk struct_name.parts[0];
+            const dotted = struct_name.joinedWith(self.allocator, self.interner, ".") catch return null;
+            defer self.allocator.free(dotted);
+            break :blk (@constCast(self.interner).intern(dotted) catch return null);
+        };
+        var budget = TypeExprResolutionBudget{};
+        return (self.defaultedAppliedForBareName(name_id, declaration_type_id, &budget) catch return null);
+    }
+
+    fn defaultedAppliedForBareName(
+        self: *const HirBuilder,
+        name: ast.StringId,
+        base_type_id: TypeId,
+        budget: *TypeExprResolutionBudget,
+    ) HirTypeExprResolveError!?TypeId {
+        const decl = self.structDeclForTypeName(name) orelse return null;
+        if (decl.type_params.len == 0) return null;
+        if (decl.type_param_defaults.len != decl.type_params.len) return null;
+        for (decl.type_param_defaults) |maybe_default| {
+            if (maybe_default == null) return null;
+        }
+        const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
+        const resolved_args = try self.allocator.alloc(types_mod.TypeId, decl.type_params.len);
+        for (decl.type_param_defaults, 0..) |maybe_default, index| {
+            resolved_args[index] = try self.resolveTypeExprBudgeted(maybe_default.?, budget);
+        }
+        return try store_ptr.addType(.{ .applied = .{
+            .base = base_type_id,
+            .args = resolved_args,
+        } });
+    }
+
+    /// The `ast.StructDecl` registered under `name` (single-segment or the
+    /// final interned dotted spelling), or null. Internal to
+    /// `defaultedAppliedForBareName`.
+    fn structDeclForTypeName(self: *const HirBuilder, name: ast.StringId) ?*const ast.StructDecl {
+        for (self.graph.structs.items) |entry| {
+            if (entry.name.parts.len == 1) {
+                if (entry.name.parts[0] == name) return entry.decl;
+                continue;
+            }
+            const dotted = entry.name.joinedWith(self.allocator, self.interner, ".") catch continue;
+            defer self.allocator.free(dotted);
+            if (std.mem.eql(u8, dotted, self.interner.get(name))) return entry.decl;
+        }
+        return null;
+    }
+
     fn resolveTypeExpr(self: *const HirBuilder, type_expr: *const ast.TypeExpr) HirTypeExprResolveError!TypeId {
         var budget = TypeExprResolutionBudget{};
         return self.resolveTypeExprBudgeted(type_expr, &budget);
@@ -8751,6 +8833,15 @@ pub const HirBuilder = struct {
                                     .base = ts_id,
                                     .args = resolved_args,
                                 } });
+                            }
+                        }
+                        // A BARE reference to a parametric struct whose
+                        // every parameter declares a DEFAULT is a concrete
+                        // type: substitute the defaults and build the
+                        // `.applied` instantiation (`Pid` = `Pid(Pid.Any)`).
+                        if (n.args.len == 0) {
+                            if (try self.defaultedAppliedForBareName(n.name, ts_id, budget)) |applied_id| {
+                                return applied_id;
                             }
                         }
                         return ts_id;

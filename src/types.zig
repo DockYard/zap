@@ -1184,6 +1184,19 @@ pub const TypeStore = struct {
     /// Exact compatibility is 0; widening fallback is 1 + bit delta; null
     /// means the argument cannot satisfy the parameter.
     pub fn callMatchCost(self: *const TypeStore, actual: TypeId, expected: TypeId) TypeGraphError!?u32 {
+        var subs = SubstitutionMap.init(self.allocator);
+        defer subs.deinit();
+        return self.callMatchCostWithSubs(actual, expected, &subs);
+    }
+
+    /// `callMatchCost` with a CALLER-OWNED substitution map, so one
+    /// clause's parameters unify under a SHARED binding set: a generic
+    /// clause `(Box(t), t)` must bind `t` consistently across both
+    /// arguments — per-argument throwaway maps accept `(Box(Tag),
+    /// String)` by binding `t` two different ways, mis-selecting the
+    /// generic clause over a concrete sibling (the default-type-param
+    /// overload shape, Wave 0).
+    pub fn callMatchCostWithSubs(self: *const TypeStore, actual: TypeId, expected: TypeId, subs: *SubstitutionMap) TypeGraphError!?u32 {
         if (expected == UNKNOWN or actual == UNKNOWN or actual == ERROR) return 0;
         if (self.typeEquals(actual, expected)) return 0;
         // FCC unified model: a `fn(A) -> R` value and a `Callable({A}, R)`
@@ -1191,9 +1204,7 @@ pub const TypeStore = struct {
         // argument when the function/`Callable` shapes are equivalent.
         if (self.functionCallableEquiv(actual, expected)) return 0;
         if ((try self.containsTypeVars(expected)) or (try self.containsTypeVars(actual))) {
-            var subs = SubstitutionMap.init(self.allocator);
-            defer subs.deinit();
-            if (try self.unify(expected, actual, &subs)) return 0;
+            if (try self.unify(expected, actual, subs)) return 0;
             return null;
         }
         if (self.wideningCost(actual, expected)) |cost| return cost + 1;
@@ -4307,10 +4318,16 @@ pub const TypeChecker = struct {
     }
 
     fn signatureCallMatchCost(self: *const TypeChecker, signature: FunctionSignature, arg_types: []const TypeId) TypeGraphError!?u32 {
+        // ONE substitution map across the signature — the checker-side
+        // mirror of `typeOnlyClauseMatchCost`'s joint unification (a
+        // generic clause's type variables bind consistently across its
+        // parameters, or a concrete sibling clause can never win).
+        var subs = SubstitutionMap.init(self.allocator);
+        defer subs.deinit();
         var total: u32 = 0;
         const count = @min(signature.params.len, arg_types.len);
         for (arg_types[0..count], signature.params[0..count]) |arg_type, expected| {
-            const cost = (try self.callMatchCost(arg_type, expected)) orelse return null;
+            const cost = (try self.store.callMatchCostWithSubs(arg_type, expected, &subs)) orelse return null;
             total +|= cost;
         }
         return total;
@@ -11524,6 +11541,38 @@ pub const TypeChecker = struct {
     // Type expression resolution
     // ============================================================
 
+    /// TypeChecker mirror of the HIR resolver's default substitution: a
+    /// bare parametric-struct reference whose declaration carries a
+    /// default for EVERY parameter resolves to the `.applied` built from
+    /// those defaults; null keeps the bare-declaration TypeId.
+    fn defaultedAppliedForBareName(self: *TypeChecker, name: ast.StringId, base_type_id: TypeId) anyerror!?TypeId {
+        const decl = blk: {
+            for (self.graph.structs.items) |entry| {
+                if (entry.name.parts.len == 1) {
+                    if (entry.name.parts[0] == name) break :blk entry.decl;
+                    continue;
+                }
+                const dotted = entry.name.joinedWith(self.allocator, self.interner, ".") catch continue;
+                defer self.allocator.free(dotted);
+                if (std.mem.eql(u8, dotted, self.interner.get(name))) break :blk entry.decl;
+            }
+            break :blk null;
+        } orelse return null;
+        if (decl.type_params.len == 0) return null;
+        if (decl.type_param_defaults.len != decl.type_params.len) return null;
+        for (decl.type_param_defaults) |maybe_default| {
+            if (maybe_default == null) return null;
+        }
+        const resolved_args = try self.allocator.alloc(TypeId, decl.type_params.len);
+        for (decl.type_param_defaults, 0..) |maybe_default, index| {
+            resolved_args[index] = try self.resolveTypeExpr(maybe_default.?);
+        }
+        return try self.store.addType(.{ .applied = .{
+            .base = base_type_id,
+            .args = resolved_args,
+        } });
+    }
+
     fn resolveTypeExpr(self: *TypeChecker, type_expr: *const ast.TypeExpr) anyerror!TypeId {
         return switch (type_expr.*) {
             .name => |tn| {
@@ -11599,6 +11648,15 @@ pub const TypeChecker = struct {
                 // form so monomorphisation can pick the specialisation
                 // later.
                 if (self.store.name_to_type.get(tn.name)) |tid| {
+                    // A BARE reference to a parametric struct with COMPLETE
+                    // parameter defaults is a concrete type — substitute the
+                    // defaults (`Pid` = `Pid(Pid.Any)`), mirroring the HIR
+                    // resolver (the three-paths invariant).
+                    if (tn.args.len == 0) {
+                        if (try self.defaultedAppliedForBareName(tn.name, tid)) |applied_id| {
+                            return applied_id;
+                        }
+                    }
                     if (tn.args.len > 0) {
                         const formal_arity = self.parametricTypeArity(tid);
                         if (formal_arity == 0) {

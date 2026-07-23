@@ -936,6 +936,7 @@ pub const Desugarer = struct {
             // fixtures in script mode (the harness path that runs
             // `desugarProgram`).
             .type_params = mod.type_params,
+            .type_param_defaults = mod.type_param_defaults,
             .items = try new_items.toOwnedSlice(self.allocator),
             .fields = mod.fields,
             .is_private = mod.is_private,
