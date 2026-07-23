@@ -16,12 +16,12 @@
   Because pids are plain one-word scalars, a pid may itself travel
   inside a message: send the `raw` bits (a `u64`) and let the
   receiver re-type them. That re-typing — `Process.pid(m, bits)` —
-  is the Phase 2 untyped escape hatch: raw bits carry no message
-  type, and stamping one on is an assertion the compiler cannot
-  check yet. A first-class untyped `Pid` variant (usable behind a
-  `catch_all`-required receive) is deliberately deferred to the
-  registry/dynamic-use work (plan item 2.1's untyped-pid half,
-  P2-J4) rather than approximated here.
+  is the untyped escape hatch: raw bits carry no message type, and
+  stamping one on is an assertion the compiler cannot check. For
+  registry/dynamic use, the first-class UNTYPED address is
+  `Pid.Untyped` (plan item 2.1's second half): it sends any sendable
+  message type through one handle, with mistyped arrivals guarded by
+  the receiver's typed dispatch and its dead-letter catch-all.
 
   ## Examples
 

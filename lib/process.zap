@@ -277,6 +277,9 @@ pub struct Process {
     delivers to the registered process (the common "named server" send); it is
     UNTYPED (a registered name carries no message type), so the caller is
     responsible for sending a value the named process expects.
+    `Process.send(pid :: Pid.Untyped, message)` is the same untyped contract
+    through a first-class untyped ADDRESS value (plan item 2.1's second
+    half) — the registry/dynamic-use handle `Pid.Untyped` documents.
 
     Both forms return `true` when the message was enqueued on a live mailbox and
     `false` when it was dead-lettered (the target has exited, the pid is stale, or
@@ -296,6 +299,10 @@ pub struct Process {
       0 -> false
       resolved -> Process.send((Pid.of(resolved) :: Pid(message_type)), message)
     }
+  }
+
+  pub fn send(pid :: Pid.Untyped, message :: message_type) -> Bool {
+    :zig.ProcessRuntime.send_message(pid.raw, message)
   }
 
   @doc = """

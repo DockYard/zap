@@ -76,6 +76,28 @@ pub struct Concurrency.PayloadUnionTest {
     }
   }
 
+  describe("the untyped pid (registry/dynamic use, plan 2.1's second half)") {
+    test("an untyped pid sends ANY sendable message type through one handle") {
+      echo = Process.spawn(&Concurrency.PayloadUnionTest.reading_echo_entry/0)
+      _hello = Process.send(Process.pid(u64, echo), Process.self())
+      untyped = Pid.Untyped.of(echo)
+      _sent = Process.send(untyped, Reading.Sample("dynamic"))
+      description = receive String { text -> text }
+      assert(description == "sample:dynamic")
+    }
+
+    test("erasing a typed handle keeps the same underlying address") {
+      echo = Process.spawn(&Concurrency.PayloadUnionTest.reading_echo_entry/0)
+      _hello = Process.send(Process.pid(u64, echo), Process.self())
+      typed = (Pid.of(echo) :: Pid(Reading))
+      untyped = Pid.Untyped.erase(typed)
+      assert(untyped.raw == typed.raw)
+      _sent = Process.send(untyped, Reading.Gap(7))
+      description = receive String { text -> text }
+      assert(description == "gap:7")
+    }
+  }
+
   describe("parametric union instantiations as messages") {
     test("Result(i64, String) round-trips both variants") {
       echo = Process.spawn(&Concurrency.PayloadUnionTest.result_echo_entry/0)
