@@ -2994,6 +2994,12 @@ pub const HirBuilder = struct {
     current_binary_bindings: std.ArrayList(BinaryBinding),
     current_map_bindings: std.ArrayList(MapBinding),
     current_case_bindings: std.ArrayList(CaseBinding),
+    /// The scrutinee type of the `case` whose arm patterns are being
+    /// compiled — set only while a case's arms build. Lets the `.tuple`
+    /// pattern arm reroute tagged-tuple patterns (`{:continue, n}`) into
+    /// `tagged_variant_match` when the scrutinee is a structural
+    /// tagged-tuple UNION (the Server verdict lowering).
+    current_case_scrutinee_type: ?types_mod.TypeId = null,
     current_assignment_bindings: std.ArrayList(AssignmentBinding),
     /// Parent function's assignment bindings — used for closure capture detection.
     /// When a closure references a variable from the parent function's bindings,
@@ -5668,6 +5674,29 @@ pub const HirBuilder = struct {
                 },
             }),
             .tuple => |t| {
+                // A tuple pattern with an atom-literal head over a
+                // TAGGED-TUPLE-UNION scrutinee dispatches as a variant
+                // match: variant = the tag, payload = this whole tuple
+                // pattern applied to the extracted member tuple. The
+                // scrutinee-type latch is cleared while compiling the
+                // payload so the inner compile takes the plain tuple path.
+                if (self.current_case_scrutinee_type) |scrutinee_type| {
+                    if (t.elements.len > 0 and t.elements[0].* == .literal and t.elements[0].literal == .atom) {
+                        if (self.taggedUnionMemberForTag(scrutinee_type, t.elements[0].literal.atom.value, t.elements.len) != null) {
+                            const union_def_name = try self.taggedTupleUnionHirName(scrutinee_type);
+                            self.current_case_scrutinee_type = null;
+                            defer self.current_case_scrutinee_type = scrutinee_type;
+                            const payload = try self.compilePatternBudgeted(pattern, budget);
+                            return try self.create(MatchPattern, .{
+                                .tagged_variant_match = .{
+                                    .receiver_name = union_def_name,
+                                    .variant_name = t.elements[0].literal.atom.value,
+                                    .payload = payload,
+                                },
+                            });
+                        }
+                    }
+                }
                 var elems: std.ArrayList(*const MatchPattern) = .empty;
                 errdefer elems.deinit(self.allocator);
                 for (t.elements) |elem| {
@@ -5946,6 +5975,13 @@ pub const HirBuilder = struct {
                             // return type's element type, so it lowers as
                             // `List(output)` instead of the `List(i64)` default.
                             _ = try self.patchEmptyContainerTypesExpr(hir_expr, expected_tail_type);
+                            // A tagged-tuple literal (`{:continue, s}`) in the
+                            // tail of a TAGGED-TUPLE-UNION-returning function
+                            // wraps into the union's variant (discriminated by
+                            // its tag), recursing through if/case/block arms so
+                            // each arm's tuple wraps individually — the Server
+                            // verdict lowering (docs/server-design.md #10).
+                            _ = try self.wrapTaggedTupleUnionTail(hir_expr, expected_tail_type);
                         }
                     }
                     try hir_stmts.append(self.allocator, .{ .expr = hir_expr });
@@ -6984,6 +7020,9 @@ pub const HirBuilder = struct {
                 if (try self.tryFoldTargetCase(ce)) |folded| return folded;
 
                 const scrutinee = try self.buildExpr(ce.scrutinee);
+                const saved_case_scrutinee_type = self.current_case_scrutinee_type;
+                self.current_case_scrutinee_type = scrutinee.type_id;
+                defer self.current_case_scrutinee_type = saved_case_scrutinee_type;
                 var arms: std.ArrayList(CaseArm) = .empty;
 
                 for (ce.clauses) |clause| {
@@ -10459,6 +10498,107 @@ pub const HirBuilder = struct {
     /// already satisfies its expected slot (`nonAdoptingElementSatisfies`), so
     /// a genuinely-mismatched sibling keeps its own type and is still caught by
     /// the type checker rather than smuggled through by the restamp.
+    /// Tagged-tuple-union tail wrap: when the expected type is a union whose
+    /// members are TAGGED tuple types (`{:continue, s} | {:close, Atom, s}`),
+    /// a tuple literal in tail position whose head is an atom literal selects
+    /// the member with the matching tag + arity and is rewritten IN PLACE into
+    /// a `union_init` of the expected union (variant = the tag, payload = the
+    /// original tuple). Recurses through case/if/block tails so every arm's
+    /// literal wraps. Returns true when a wrap happened anywhere.
+    fn wrapTaggedTupleUnionTail(self: *HirBuilder, expr: *const Expr, expected_type: types_mod.TypeId) anyerror!bool {
+        if (expected_type == types_mod.TypeStore.UNKNOWN) return false;
+        if (expected_type >= self.type_store.types.items.len) return false;
+        const expected_kind = self.type_store.getType(expected_type);
+        if (expected_kind != .union_type) return false;
+        // Only unions whose EVERY member is a tagged tuple participate —
+        // mixed unions keep their existing (optional / erased) lowering.
+        for (expected_kind.union_type.members) |member_id| {
+            const member = self.type_store.getType(member_id);
+            if (member != .tuple or member.tuple.tag == null) return false;
+        }
+        const mut: *Expr = @constCast(expr);
+        switch (expr.kind) {
+            .tuple_init => |elements| {
+                if (elements.len == 0) return false;
+                if (elements[0].kind != .atom_lit) return false;
+                const tag = elements[0].kind.atom_lit;
+                const member_id = self.taggedUnionMemberForTag(expected_type, tag, elements.len) orelse return false;
+                const payload = try self.create(Expr, expr.*);
+                const payload_mut: *Expr = @constCast(payload);
+                payload_mut.type_id = member_id;
+                mut.kind = .{ .union_init = .{
+                    .union_type_id = expected_type,
+                    .variant_name = tag,
+                    .value = payload,
+                } };
+                mut.type_id = expected_type;
+                return true;
+            },
+            .case => |case_data| {
+                var wrapped = false;
+                for (case_data.arms) |arm| {
+                    if (try self.wrapTaggedTupleUnionBlockTail(arm.body, expected_type)) wrapped = true;
+                }
+                if (wrapped) mut.type_id = expected_type;
+                return wrapped;
+            },
+            .branch => |branch| {
+                var wrapped = false;
+                if (try self.wrapTaggedTupleUnionBlockTail(branch.then_block, expected_type)) wrapped = true;
+                if (branch.else_block) |else_block| {
+                    if (try self.wrapTaggedTupleUnionBlockTail(else_block, expected_type)) wrapped = true;
+                }
+                if (wrapped) mut.type_id = expected_type;
+                return wrapped;
+            },
+            .block => |block| {
+                const block_ptr: *const Block = &block;
+                return try self.wrapTaggedTupleUnionBlockTail(block_ptr, expected_type);
+            },
+            else => return false,
+        }
+    }
+
+    /// Block half of `wrapTaggedTupleUnionTail`: patch the block's tail
+    /// expression and refresh its result type when a wrap happened.
+    fn wrapTaggedTupleUnionBlockTail(self: *HirBuilder, block: *const Block, expected_type: types_mod.TypeId) anyerror!bool {
+        if (block.stmts.len == 0) return false;
+        var tail_index: ?usize = null;
+        for (block.stmts, 0..) |stmt, index| {
+            if (stmt == .expr) tail_index = index;
+        }
+        const index = tail_index orelse return false;
+        const wrapped = try self.wrapTaggedTupleUnionTail(block.stmts[index].expr, expected_type);
+        if (wrapped) {
+            const mut_block: *Block = @constCast(block);
+            mut_block.result_type = expected_type;
+        }
+        return wrapped;
+    }
+
+    /// Interned Zig-def name for a structural tagged-tuple union — must
+    /// agree with `ir.taggedTupleUnionDefName` (name keys on the
+    /// structurally-deduped TypeId).
+    fn taggedTupleUnionHirName(self: *HirBuilder, union_type_id: types_mod.TypeId) !ast.StringId {
+        var name_buf: [64]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "ZapTaggedUnion_{d}", .{union_type_id}) catch unreachable;
+        const interner_mut: *ast.StringInterner = @constCast(self.interner);
+        return try interner_mut.intern(name);
+    }
+
+    /// The member of a tagged-tuple union matching `tag` + `arity`, or null.
+    fn taggedUnionMemberForTag(self: *const HirBuilder, union_type_id: types_mod.TypeId, tag: ast.StringId, arity: usize) ?types_mod.TypeId {
+        const union_kind = self.type_store.getType(union_type_id);
+        if (union_kind != .union_type) return null;
+        for (union_kind.union_type.members) |member_id| {
+            const member = self.type_store.getType(member_id);
+            if (member != .tuple) continue;
+            const member_tag = member.tuple.tag orelse continue;
+            if (member_tag == tag and member.tuple.elements.len == arity) return member_id;
+        }
+        return null;
+    }
+
     fn patchEmptyContainerTypesExpr(self: *const HirBuilder, expr: *const Expr, expected_type: types_mod.TypeId) types_mod.TypeGraphError!bool {
         if (expected_type == types_mod.TypeStore.UNKNOWN) return false;
         if (expected_type >= self.type_store.types.items.len) return false;

@@ -664,7 +664,7 @@ fn renderSpecializationSourceFileBody(
             try buf.appendSlice(allocator, " = union(enum) {\n");
             for (def.variants) |variant| {
                 try buf.appendSlice(allocator, "    ");
-                try buf.appendSlice(allocator, variant.name);
+                try appendZigIdentifier(allocator, buf, variant.name);
                 if (variant.type_name) |tn| {
                     if (std.mem.eql(u8, tn, "void")) {
                         try buf.appendSlice(allocator, ",\n");
@@ -685,7 +685,7 @@ fn renderSpecializationSourceFileBody(
             try buf.appendSlice(allocator, " = enum {\n");
             for (def.variants) |variant_name| {
                 try buf.appendSlice(allocator, "    ");
-                try buf.appendSlice(allocator, variant_name);
+                try appendZigIdentifier(allocator, buf, variant_name);
                 try buf.appendSlice(allocator, ",\n");
             }
             try buf.appendSlice(allocator, "};\n");
@@ -718,6 +718,12 @@ fn appendZigIdentifier(
                 break;
             }
         }
+    }
+    // A Zig KEYWORD is lexically plain but still needs quoting —
+    // tagged-tuple-union variants are named by their Zap tags, and tags
+    // like `:continue` / `:error` collide with Zig's keyword set.
+    if (!needs_quote and std.zig.Token.keywords.get(text) != null) {
+        needs_quote = true;
     }
     if (!needs_quote) {
         try buf.appendSlice(allocator, text);
@@ -6025,7 +6031,26 @@ pub const ZirDriver = struct {
                 ) != 0) return error.EmitFailed;
                 self.current_ret_type = 1;
             },
-            .tagged_union, .ptr, .any, .term => {
+            .tagged_union => |union_name| {
+                // A NAMED tagged union with an emitted union_def (declared
+                // unions and the synthesized tagged-tuple-union defs) gets
+                // its return type declared EXPLICITLY — body inference
+                // resolves to `void` when the value flows out of a switch
+                // join (the same Gap-E failure the `.protocol_box` arm
+                // documents). Unions without a def keep generic inference.
+                if (self.findUnionDef(union_name) != null) {
+                    var union_name_buf: [256]u8 = undefined;
+                    const import_name = structToImportName(union_name, &union_name_buf);
+                    if (zir_builder_set_imported_return_type(self.handle, import_name.ptr, @intCast(import_name.len), import_name.ptr, @intCast(import_name.len)) != 0)
+                        return error.EmitFailed;
+                    self.current_ret_type = 1;
+                } else {
+                    if (zir_builder_set_generic_return_type(self.handle) != 0)
+                        return error.EmitFailed;
+                    self.current_ret_type = 1;
+                }
+            },
+            .ptr, .any, .term => {
                 // These types are structural and created anonymously in the
                 // body. Zig infers the return type from the body construction.
                 // `.term` falls into this bucket because the runtime type

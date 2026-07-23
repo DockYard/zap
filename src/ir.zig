@@ -7630,6 +7630,34 @@ pub const IrBuilder = struct {
                         if (tu.type_params.len > 0) continue; // category 3: skip template
                         try self.appendTaggedUnionTypeDef(&type_defs, self.interner.get(tu.name), tu.variants);
                     },
+                    .union_type => |ut| {
+                        // A structural TAGGED-TUPLE union gets a synthesized
+                        // union_def: one variant per member, named by its
+                        // tag, payload = the member tuple type. Name keys on
+                        // the (structurally deduped) TypeId — matches
+                        // `resolveTypeName` and the ZigType lowering.
+                        const def_name = (try taggedTupleUnionDefName(self.allocator, ts, @intCast(type_index))) orelse continue;
+                        var union_variants: std.ArrayList(UnionVariant) = .empty;
+                        var member_types_ok = true;
+                        for (ut.members) |member_id| {
+                            const member = ts.getType(member_id);
+                            const payload_zig_type = typeIdToZigTypeWithStore(member_id, ts) catch {
+                                member_types_ok = false;
+                                break;
+                            };
+                            try union_variants.append(self.allocator, .{
+                                .name = self.interner.get(member.tuple.tag.?),
+                                .type_name = try zigTypeToImportableStr(self.allocator, payload_zig_type),
+                            });
+                        }
+                        if (!member_types_ok) continue;
+                        try type_defs.append(self.allocator, .{
+                            .name = def_name,
+                            .kind = .{ .union_def = .{
+                                .variants = try union_variants.toOwnedSlice(self.allocator),
+                            } },
+                        });
+                    },
                     .applied => {
                         // Category 2: emit per-instantiation. We
                         // gate on `applied_id_to_spec.get` so partial
@@ -19822,6 +19850,11 @@ pub const IrBuilder = struct {
             switch (typ) {
                 .struct_type => |st| return self.interner.get(st.name),
                 .tagged_union => |tu| return self.interner.get(tu.name),
+                .union_type => {
+                    if (taggedTupleUnionDefName(self.allocator, ts, type_id) catch null) |def_name| {
+                        return def_name;
+                    }
+                },
                 .applied => {
                     // Route an `.applied` instantiation to its
                     // canonical per-instantiation mangled name
@@ -20584,6 +20617,23 @@ fn typeIdToZigType(type_id: types_mod.TypeId) TypeWalkError!ZigType {
     return typeIdToZigTypeWithStore(type_id, null);
 }
 
+/// The synthesized Zig type name for a structural TAGGED-TUPLE union —
+/// a `.union_type` whose every member is a tuple type carrying a literal
+/// atom tag (`{:continue, s} | {:close, Atom, s}`, the Server verdict
+/// shape; docs/server-design.md #10). Returns null for any other union.
+/// The name keys on the union's own TypeId: `typeStructEq` dedups
+/// structurally (tag-aware), so equal unions share one id and one def.
+fn taggedTupleUnionDefName(allocator: std.mem.Allocator, type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) !?[]const u8 {
+    const typ = type_store.getType(type_id);
+    if (typ != .union_type) return null;
+    if (typ.union_type.members.len == 0) return null;
+    for (typ.union_type.members) |member_id| {
+        const member = type_store.getType(member_id);
+        if (member != .tuple or member.tuple.tag == null) return null;
+    }
+    return try std.fmt.allocPrint(allocator, "ZapTaggedUnion_{d}", .{type_id});
+}
+
 fn typeIdToZigTypeWithStore(type_id: types_mod.TypeId, type_store: ?*const types_mod.TypeStore) TypeWalkError!ZigType {
     var budget = TypeWalkBudget{};
     return typeIdToZigTypeWithStoreBudgeted(type_id, type_store, &budget);
@@ -20756,6 +20806,13 @@ fn typeIdToZigTypeWithStoreBudgeted(
                                 inner_ptr.* = inner_zig_owner.?;
                                 inner_zig_owner = null;
                                 return .{ .optional = inner_ptr };
+                            }
+                            // A structural TAGGED-TUPLE union (the Server
+                            // verdict shape) lowers to its synthesized named
+                            // tagged union — the "real tagged sum-type
+                            // lowering" this fallback always promised.
+                            if (try taggedTupleUnionDefName(ts.allocator, ts, type_id)) |def_name| {
+                                return .{ .tagged_union = def_name };
                             }
                             // General union types → anytype
                             return .any;

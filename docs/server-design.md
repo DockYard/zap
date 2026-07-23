@@ -197,6 +197,57 @@ payload, ARC/walker/exhaustiveness all proven):
    with parameter substitution + cycle detection) — the structural dedup in
    (2) makes every instantiation converge on one synthesized union.
 
+**P0 progress log (2026-07-23, session 2):**
+- CONSTRUCTION WORKS end-to-end: mixed-arity tagged-tuple-union values
+  construct through case joins, return, and discard (probe green). Landed:
+  (a) `TupleType.tag`; (b) hir `wrapTaggedTupleUnionTail` — expected-tail
+  patcher rewriting tagged tuple literals into `union_init` of the union
+  (recurses case/branch/block tails; helpers `taggedUnionMemberForTag`,
+  `taggedTupleUnionHirName`); (c) ir `taggedTupleUnionDefName`
+  ("ZapTaggedUnion_<TypeId>", structurally deduped) + synthesized
+  `union_def` TypeDefs in buildProgram's type walk + `resolveTypeName` and
+  ZigType `.tagged_union` mapping for structural unions; (d) zir
+  `appendZigIdentifier` now quotes Zig KEYWORDS (`continue` tags) and is
+  used for union/enum variant renders; (e) zir function-return arm for
+  `.tagged_union` declares the return EXPLICITLY via
+  `set_imported_return_type` when a union_def exists (generic inference
+  resolved to void at switch joins — the documented Gap-E failure).
+- DISPATCH BLOCKED at a precise seam: hir `compilePatternBudgeted`'s
+  `.tuple` arm now reroutes `{:tag, ...}` patterns to
+  `tagged_variant_match` when `current_case_scrutinee_type` (new builder
+  latch, set around case-arm compilation) is a tagged-tuple union — but
+  the scrutinee's hir type is NOT the union: `case step(1)` scrutinees
+  arrive as a fresh 3-tuple `{Atom, typevar, typevar}` (tag=null), i.e.
+  the call's return type reaches hir through a signature path that
+  GENERALIZED/inferred instead of the declared union. RULED OUT by
+  instrumentation: the hir resolver's `.union_type` arm NEVER fires for
+  the call (neither found-in-store nor UNKNOWN printed), and
+  `substituteReturnTypeFromArgs` resolves through that same arm — so the
+  call's return reaches hir through a path that never resolves the return
+  TypeExpr (checker-recorded node/function type, or a shape-derived
+  scrutinee inference: the fresh 3-tuple {Atom, tv, tv} matches the
+  3-arity ARM PATTERN's shape, suggesting scrutinee-from-arms inference).
+  CORRECTION: that scrutinee analysis was CONTAMINATED — the instrumented
+  run's probe was the construction-only variant; the {Atom, tv, tv}
+  tuples were stdlib Stage `{:cont, …}` case patterns, and the silent
+  union arm is likely a TypeExpr→TypeId MEMO hit (checker pre-populated a
+  shared cache, so hir never re-enters the arm). With the full dispatch
+  probe restored, the failing IR shape is: `case_block.pre_instrs` doing
+  UNCONDITIONAL `index_get idx=0/1` + straight `case_break` — the
+  decision degenerated to row-0 success with NO variant switch and NO
+  atom test at all. NEXT (needs a rebuild — wait for any running merged
+  suite first): instrument (a) whether hir's tuple→tagged_variant_match
+  reroute fires for the dispatch case (print in the reroute branch), and
+  (b) what pattern kinds reach ir `lowerCaseExprBody`'s matrix for
+  both_arms; suspects: the reroute's latch never sees the union (memo'd
+  call type still ≠ union), or `compilePatternMatrixForIr` /
+  `compileTaggedVariantSwitch` treats the rerouted rows as irrefutable /
+  unknown and collapses to row-0 success. Fix accordingly; then the reroute + existing switch_variant machinery should
+  carry dispatch (IR consumes tagged_variant_match via
+  `compileTaggedVariantSwitch` → `Decision.switch_variant` →
+  `lowerDecisionTreeForCase` activeTag + `scrutinee.VariantName`
+  extraction; variant-name keyword quoting may be needed there too).
+
 Gotcha log: `parseTypeTerm`'s error hint already advertises `{:ok, i64}`
 types; Stage/Stream deliberately use uniform-arity `{Atom, …}` tuples to
 AVOID this gap — do not regress their shape. `zig build zir-test` is NEVER
