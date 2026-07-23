@@ -6,10 +6,14 @@
 
   Every operation here requires the concurrency runtime, which is
   compiled into a binary only when the build resolves the
-  `runtime_concurrency` gate ON (`runtime_concurrency: true` in the
-  `Zap.Manifest`, or `-Druntime-concurrency=on`). Calling any
-  `Process` function in a gate-off build is a compile error; the gate
-  defaults OFF so non-concurrent binaries pay nothing.
+  `runtime_concurrency` gate ON. The gate is OPT-OUT: when neither the
+  `Zap.Manifest` (`runtime_concurrency:`) nor the CLI
+  (`-Druntime-concurrency=`) sets it, it resolves automatically from
+  the build target — ON wherever the kernel can run (fiber-capable
+  architectures on macOS/Linux), silently OFF on targets that cannot
+  host it (single-threaded wasm, unported OSes). Calling any `Process`
+  function in a gate-off build is a compile error; an explicitly
+  gate-off binary links no kernel object and pays nothing.
 
   In a gated-on binary, user `main` runs as the ROOT PROCESS of the
   runtime: the program's lifetime is the root's lifetime (Erlang halt
@@ -794,11 +798,22 @@ pub struct Process {
   @doc = """
     Synchronous typed request/response against a server process — the
     GenServer-call shape (concurrency plan item 5.3, P5-J4), with the
-    default 5000 ms timeout (Elixir's `GenServer.call/2`).
+    default 5000 ms timeout (Elixir's `GenServer.call/2`). Addressed
+    EITHER by a typed pid handle OR by a registered name (an atom) —
+    the `call/2` family, mirroring `send/2`.
 
     `Process.call(server, request)` monitors the server, sends it a
     `Call(request_type)` envelope carrying the request plus the reply
-    address, and blocks until the correlated reply arrives. The wait is
+    address, and blocks until the correlated reply arrives.
+    `Process.call(name :: Atom, request)` is call-by-NAME (item 5.7,
+    Elixir `GenServer.call(name, request)` parity): it resolves `name`
+    through `Process.whereis` then performs the same monitored call
+    against the registrant. An UNREGISTERED name — or one whose
+    registrant has died (the lookup is generation-validated) — exits
+    the caller with `:noproc` IMMEDIATELY, exactly as calling a dead
+    pid does; the resolution is a point-in-time snapshot, so a server
+    dying between resolve and send still surfaces through the
+    monitor's `:noproc`/real-reason DOWN, never a hang. The wait is
     the INTERNAL correlated receive (research §6.2's ref-trick): it finds
     the reply in O(1) from the receive-mark captured when the monitor
     reference was minted — an arbitrarily deep mailbox backlog is skipped,
@@ -830,9 +845,11 @@ pub struct Process {
   }
 
   @doc = """
-    `Process.call` with an explicit timeout in milliseconds. See
-    `call/2` for the protocol, typing, and the Elixir-aligned failure
-    surface (exit on dead server / `:timeout` on deadline).
+    `Process.call` with an explicit timeout in milliseconds — like
+    `call/2`, addressed by typed pid OR by registered name. See
+    `call/2` for the protocol, typing, name resolution, and the
+    Elixir-aligned failure surface (exit on dead server or
+    unregistered name / `:timeout` on deadline).
     """
 
   pub fn call(server :: Pid(Call(request_type)), request :: request_type, timeout_milliseconds :: i64) -> reply_type {
@@ -868,6 +885,17 @@ pub struct Process {
           _flushed = :zig.ProcessRuntime.demonitor_flush(ref)
           Process.exit_with(:timeout)
         }
+    }
+  }
+
+  pub fn call(name :: Atom, request :: request_type) -> reply_type {
+    Process.call(name, request, 5000)
+  }
+
+  pub fn call(name :: Atom, request :: request_type, timeout_milliseconds :: i64) -> reply_type {
+    case :zig.ProcessRuntime.whereis(name) {
+      0 -> Process.exit_with(:noproc)
+      resolved -> Process.call((Pid.of(resolved) :: Pid(Call(request_type))), request, timeout_milliseconds)
     }
   }
 

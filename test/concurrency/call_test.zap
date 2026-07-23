@@ -18,6 +18,22 @@ pub struct Concurrency.CallTest {
     }
   }
 
+  describe("Process.call by registered name (GenServer.call(name, request) parity)") {
+    test("calls a REGISTERED server by name and gets the typed reply") {
+      server_bits = Process.spawn(&Concurrency.CallTest.named_adder_entry/0)
+      _hello = Process.send((Pid.of(server_bits) :: Pid(u64)), Process.self())
+      _registered_ack = receive u64 { bits -> bits }
+      answer = (Process.call(:call_test_named_adder, 41) :: i64)
+      assert(answer == 42)
+    }
+
+    test("a named call to an UNREGISTERED name exits :noproc immediately") {
+      _observer = Process.spawn_monitor(&Concurrency.CallTest.calls_unregistered_name_entry/0)
+      reason = Process.await_signal()
+      assert(reason == :noproc)
+    }
+  }
+
   describe("Process.call failure surface (Elixir-aligned exits)") {
     test("a call to a dead server exits :noproc immediately (monitor, not timeout)") {
       # The caller uses a 60 s timeout: only the monitor's immediate
@@ -89,6 +105,25 @@ pub struct Concurrency.CallTest {
           Concurrency.CallTest.adder_loop(remaining - 1)
         }
     }
+  }
+
+  pub fn named_adder_entry() -> Nil {
+    # Handshake: register FIRST, then ack — the parent only calls by
+    # name after the ack, so the whereis resolution cannot race the
+    # registration. The name auto-releases at exit.
+    parent = Process.pid(u64, Process.receive_raw(u64))
+    _registered = Process.register(:call_test_named_adder)
+    _acked = Process.send(parent, Process.self())
+    call = receive Call(i64) { c -> c }
+    _replied = Process.reply(call, call.request + 1)
+    nil
+  }
+
+  pub fn calls_unregistered_name_entry() -> Nil {
+    # 60 s timeout: only the immediate :noproc on the unregistered
+    # name can end this test promptly.
+    _never = (Process.call(:call_test_never_registered, 1, 60000) :: i64)
+    nil
   }
 
   pub fn echo_string_server_entry() -> Nil {
