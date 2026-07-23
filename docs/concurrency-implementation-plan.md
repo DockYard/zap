@@ -321,13 +321,22 @@ V11 by advancing the compile past the earlier abort. Out of concurrency scope; l
     of its receives — now item **2.2a** below. Phase 2 requires the type at
     each `receive` instead; neither deferred form changes the sendability/exhaustiveness rules,
     only where M is written.]*
-  - **2.2a (DEFERRED — post-v1 ergonomics; decision recorded P6-R1).** The numbered owner for
-    the two deferred spellings: (a) inference of M from the union of a process's receive
-    patterns, and (b) the `process … receives M` block-annotation form. Explicitly OUT of v1:
-    the per-receive `<M>` token is fully expressive, neither form changes the
-    sendability/exhaustiveness rules (only where M is written), and both are pure
-    front-end sugar over the shipped checker. Picked up post-v1 on user-demand evidence,
-    not on a phase trigger.
+  - **2.2a — DONE (2026-07-23, `5c3af68`).** Both deferred spellings landed as pure
+    front-end sugar over the shipped checker, exactly as scoped: (a) pattern inference —
+    a fully token-less `receive { … }` whose qualified variant patterns agree on one
+    owner union infers it as the message type; (b) the block-annotation form, spelled
+    `@receives(M)` (the attribute grammar superseded the pre-attribute-system
+    `process … receives M` strawman): every token-less receive in the annotated
+    function decodes as M, single-source-of-truth enforced (token inside a
+    `@receives` function, or an unresolvable token-less receive, are actionable
+    compile errors). Sendability/exhaustiveness rules unchanged.
+    Prerequisite landed with it (`c4ee870`): PAYLOAD-BEARING and PARAMETRIC-
+    instantiation unions are now walker-sendable (tagged-union arm in the P2-J5
+    walker: discriminant u32 + active payload; checker mirror substitutes applied
+    payloads), with receive exhaustiveness generalized to payload-bearing variants
+    (irrefutable payload subpattern = coverage). The untyped-pid half of 2.1 landed
+    as `Pid.Untyped` (`4498ad5`): first-class untyped address, `of`/`erase`, an
+    untyped `Process.send` clause.
 - **2.3** `receive`/`after` lowering onto `Io.Select` (mailbox arm, timer-wheel arm,
   exit-signal arm); `after 0` = poll; suspension at arbitrary call depth (stackful fibers).
 - **2.4** Deep-copy send: sender copies into detachable fragment (closures: share code pointer,
@@ -794,38 +803,48 @@ cross-scheduler budget explicitly re-derived from the loaded numbers.
     + 3 supervisor), order-robust across shuffle seeds; kernel tests green both
     modes (+5 mailbox class-scan/probe unit tests).
 - **5.5** Typed signal-decode in `receive` (the S2 deferral, formally owned here).
-  Today a trapping process OBSERVES signals only through the `await_signal` surface;
-  the typed `receive` skips signal envelopes entirely (they stay queued). This item
-  wires the receive lowering to decode a signal envelope — via the existing
-  `zap_proc_envelope_signal_*` accessors — into `{'EXIT', from, reason}` /
-  `{'DOWN', ref, pid, reason}` tuples and match them against the arms, so a receive
-  whose message union includes the exit-tuple type handles signals in stream order
-  with user messages (research §6.7 "a trapping process sees exits as ordinary
-  messages", fully). Depends on the message-union work (item 2.2): the scrutinee
-  must be a union of the message type and the signal-tuple shapes, and
-  exhaustiveness must reason over both. Until then the contract is the S2 safe
-  subset documented on `Process.await_signal`.
-- **5.6** `simple_one_for_one` DYNAMIC child management (the D2 deferral):
-  `start_child`/`terminate_child` at runtime over ONE template spec — today the
-  strategy is implemented as one-for-one restart scope over a STATIC homogeneous
-  child list (each instance pre-declared). Needs a supervisor-state API for
-  appending/removing instances and pid-keyed (not spec-index) accounting.
-- **5.7** Named `Process.call` (the D5 deferral): `Process.call(name :: Atom,
-  request)` resolving through `whereis` with the dead-name `:noproc` exit surface
-  (Elixir `GenServer.call(name, …)` parity). Today `call` requires a typed pid;
-  send-by-name exists but the correlated call surface does not.
+  **DONE (2026-07-23, `89ec75a`)** — realized as the stream-order EVENT surface
+  rather than in-receive tuple decode (same semantic power, no scrutinee-union
+  special case): `Process.next_event_kind()` is a blocking NON-consuming peek of
+  the mailbox head's kind (kernel: `mailbox.peekHeadKind` +
+  `ProcessContext.nextEventKind` + `zap_proc_next_event_kind`), and the matching
+  consume surfaces take exactly the peeked head — `receive` for user messages,
+  `Process.take_exit_signal`/`take_down_signal` decoding into
+  `Process.ExitSignal{from, reason}` / `Process.DownSignal{ref, pid, reason}`.
+  `Process.Event(m)` (Message/Exit/Down — a payload-bearing union over the
+  2.2-enabler) packages the canonical dispatch loop: user messages and signals
+  in ONE loop, in exact arrival order (research §6.7, fully). Peek-then-consume
+  is race-free (single-consumer mailbox). `test/concurrency/event_stream_test.zap`.
+- **5.6** `simple_one_for_one` DYNAMIC child management (the D2 deferral).
+  **DONE (2026-07-23, `da4c3ec`)** — `Supervisor.init_dynamic(template, options)`
+  (one template, zero initial instances, pid-keyed recycled-slot pool),
+  `Supervisor.start_instance` / `terminate_instance` (template shutdown
+  protocol, exit consumed in-sweep — no restart, OTP `terminate_child`),
+  `Supervisor.step_timeout` (bounded signal wait returning an `:idle` turn so
+  the owner loop services its own request mailbox — the OTP
+  `start_child`/`terminate_child` surface arrives as ordinary messages), and
+  `Supervisor.live_count`. `slot_specs` replicates the template to the pool
+  length so every sweep/plan helper is slot-indexed; the dynamic restart queue
+  is count-preserving. Fixed en route: `resolve_strays` now terminates with a
+  `:continue` turn instead of re-entering the BLOCKING `step` (which stranded
+  a `step_timeout` owner), and a pre-existing IR bug — a case expression whose
+  arms end in an un-ascribed generic call kept its pre-monomorphization
+  abstract type, ownership-seeding the case-result local `.trivial` (ARC V11).
+- **5.7** Named `Process.call` (the D5 deferral). **DONE (2026-07-23,
+  `765b069`)** — `Process.call(name :: Atom, request[, timeout])` clauses on the
+  call family: `whereis` resolution, unregistered/dead name exits `:noproc`
+  immediately (generation-validated), mid-call death still surfaces through the
+  monitor's DOWN. Also corrected the stale gate-default doc in `lib/process.zap`.
 - **5.9** Supervisor parent-vs-unknown-pid signal policy (round-2 finding; the
-  round-1 D3 fidelity nuance): today ANY trapped signal from a non-child pid is
-  treated as the parent's shutdown order and tears the tree down; OTP terminates
-  only on the REAL parent's exit and IGNORES unknown-pid EXITs. Corollary: a live
-  child explicitly `exit_signal`-ing its trapping supervisor is misclassified as
-  that child's death. Fix: record the actual parent pid at supervisor start and
-  classify strays three ways (child / parent / unknown-ignore). Behavior is
-  documented in `lib/supervisor.zap`; requires user code signaling the supervisor
-  directly to trigger. Related note folded into 5.5's scope: a supervisor never
-  CONSUMES skipped user messages (they stay queued indefinitely — OTP
-  logs-and-drops unknown messages); the drain/dead-letter behavior should land
-  with 5.5's typed signal-decode so both unknown-message classes get one policy.
+  round-1 D3 fidelity nuance). **DONE (2026-07-23, `9d9ceae`)** — exactly the
+  scoped fix: `Supervisor.start`/`start_link` send a parent-pid handshake that
+  `Supervisor.init`/`init_dynamic` record; both signal surfaces (the step await
+  and mid-sweep stray resolution) classify three ways — child slot (restart
+  machinery), recorded parent (honored shutdown order), unknown pid (IGNORED,
+  OTP's exit-from-unknown-pid rule). A supervisor entry must now be started
+  through `Supervisor.start`/`start_link` (the handshake carrier). Unknown-USER-
+  message drain policy: 5.5's event surface (`next_event_kind`) is the sanctioned
+  way for a supervisor loop to observe and drop unknown user messages.
 - **5.8** Gate-ON Zest suite under `ZAP_SCHED_SEED` (the D8 owner): under the
   seeded deterministic scheduler exactly the two `SafepointTest` preemption-ORDERING
   tests fail (verified 2026-07-09: `ZAP_SCHED_SEED=7` → 121 tests, 2 failures — the

@@ -151,10 +151,16 @@ independent copy it solely owns. Sender and receiver never share a
 mutable cell; the sender keeps its original (send borrows, never
 moves).
 
+Tagged unions travel too — payload-free unions (the message-union
+workhorse, below), payload-bearing unions (`Socket.Recv`-shaped
+protocols whose variants carry a `String`, a struct, a `List`), and
+instantiations like `Result(i64, String)` or `Option(i64)`: the union
+travels as its discriminant plus the active variant's deep-copied
+payload.
+
 Still unsendable — a **compile error**, never a silent truncation:
-closures / `Callable` existentials, payload-bearing or parametric
-unions, and values holding external resource handles. (Payload-*free*
-unions are sendable — they are the message-union workhorse, below.)
+closures / `Callable` existentials and values holding external
+resource handles.
 
 When a payload is large and you are done with it, skip the copy:
 
@@ -190,7 +196,9 @@ compiler checks every send *against the handle*, not the handle
 against the process.
 
 The standard shape for a process with a real protocol is a
-**payload-free message union**:
+**message union** (payload-free here; payload-bearing variants work
+the same way — an arm covers its variant when its payload subpattern
+is irrefutable, `Chunk(bytes) ->`):
 
 ```zap
 # Typed pids + a message union: exhaustive receive, catch-all, after.
@@ -257,6 +265,56 @@ union makes the compiler point at every `receive` that must now handle
 it.** See [Message versioning](#message-versioning-evolving-message-types)
 for what this means for rolling deploys and dynamic senders.
 
+### Declaring the message type once: `@receives(M)`
+
+A process entry with one message type can declare it ONCE and drop
+the token from every `receive` in its body:
+
+```zap
+@receives(Signal)
+
+pub fn responder() -> Nil {
+  message = receive {
+    :Ping -> Signal.Pong
+    :Pong -> Signal.Ping
+    :Stop -> Signal.Stop
+  }
+  ...
+}
+```
+
+The annotation is the single source of truth — re-declaring a token
+inside a `@receives` function is a compile error. And when a
+token-less `receive`'s arms use **qualified variant patterns**
+(`Command.Increment(n) -> …`), the union is **inferred** from the
+patterns with no annotation at all. A token-less receive that neither
+an annotation nor its patterns can resolve is a compile error naming
+all three options.
+
+### Signals in stream order: `Process.Event`
+
+A trapping process can handle user messages and signals in **one
+loop, in exact arrival order** — Erlang's "a trapping process sees
+exits as ordinary messages":
+
+```zap
+event = case Process.next_event_kind() {
+  0 -> Process.Event.Message(receive MyMsg { m -> m })
+  1 -> Process.Event.Exit(Process.take_exit_signal())
+  _ -> Process.Event.Down(Process.take_down_signal())
+}
+case event {
+  Process.Event.Message(m) -> handle(m)
+  Process.Event.Exit(exit) -> reap(exit.from, exit.reason)
+  Process.Event.Down(down) -> forget(down.ref)
+}
+```
+
+`Process.next_event_kind()` blocks until the mailbox holds anything,
+then reports the OLDEST envelope's kind **without consuming it**; the
+matching consume surface takes exactly that envelope. Exit events
+require `Process.trap_exit(true)`.
+
 ### What happens to an unexpected message
 
 If a message arrives that matches **no arm** of the `receive` that
@@ -273,8 +331,11 @@ anything.
 ### `Process.call` — the typed synchronous call
 
 For the GenServer-call shape, `Process.call` sends a typed request and
-blocks for the correlated reply. A server receives a `Call(RequestType)`
-envelope as an ordinary message and answers with `Process.reply`:
+blocks for the correlated reply — addressed by typed pid or by
+registered name (`Process.call(:my_server, request)`, which exits
+`:noproc` immediately when the name is unregistered or its registrant
+died). A server receives a `Call(RequestType)` envelope as an ordinary
+message and answers with `Process.reply`:
 
 ```zap
 # Request/response: a Process.call server plus Task.async/await.
@@ -555,7 +616,7 @@ pub struct App.Sup {
     App.Sup.loop(state)
   }
 
-  pub fn loop(state :: SupervisorState) -> Nil {
+  pub fn loop(state :: Supervisor.State) -> Nil {
     current = Supervisor.step(state)
     case current.action {
       :start ->
@@ -654,6 +715,28 @@ The policy surface, exactly OTP's — the `Supervisor` doc in
 - **Trees**: a supervisor is an ordinary process, so a child can be
   another supervisor (`Supervisor.supervisor(:sub)`); teardown recurses
   depth-first, right-to-left.
+
+### Dynamic pools: `simple_one_for_one`
+
+For a homogeneous worker pool managed at runtime, start with
+`Supervisor.init_dynamic(template, options)` — ONE template spec, zero
+initial instances — and drive it with `Supervisor.step_timeout(state,
+ms)`, whose `:idle` turn lets your loop service its own request
+mailbox between supervision turns:
+
+- `Supervisor.start_instance(state)` queues one more instance (your
+  `dispatch` starts it; `installed` fills the first open slot).
+- `Supervisor.terminate_instance(state, pid)` runs the template's
+  shutdown protocol and removes the instance **without a restart**
+  (OTP `terminate_child`).
+- `Supervisor.live_count(state)` reports the pool size.
+
+A crashed instance restarts alone under the template's restart type.
+Note: every supervisor — static or dynamic — must be started through
+`Supervisor.start`/`start_link`, which send the parent handshake that
+`init`/`init_dynamic` record; a signal from the recorded parent tears
+the tree down, while a signal from any other unknown pid is ignored
+(OTP's exit-from-unknown-pid rule).
 
 ## Per-spawn memory managers
 
