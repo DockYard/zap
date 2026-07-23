@@ -1454,6 +1454,48 @@ pub const ProcessContext = struct {
         }
     }
 
+    /// Blocking NON-CONSUMING peek of the next mailbox event's kind — the
+    /// stream-order dispatcher behind the typed signal-decode surface
+    /// (plan item 5.5): parks until the mailbox holds ANY envelope, then
+    /// reports the OLDEST envelope's kind without consuming it. `0` = a
+    /// user message (the following `receive` takes exactly it), `1` = a
+    /// trapped exit signal, `2` = a monitor DOWN (the following
+    /// `await_signal` takes exactly it) — so user messages and signals
+    /// can be handled in ONE stream-ordered loop ("a trapping process
+    /// sees exits as ordinary messages", research §6.7). The park uses
+    /// the correlated-wake protocol (the mailbox may be spuriously woken;
+    /// the loop re-probes). A kill while parked never returns.
+    pub fn nextEventKind(context: *ProcessContext) u8 {
+        const record = context.record;
+        const mailbox = &record.pcb.mailbox;
+        var resume_after: ?*mailbox_module.Envelope = null;
+        while (true) {
+            if (record.pending_kill.load(.acquire)) {
+                record.yield_reason = .reenqueue;
+                context.execution.yield();
+                continue;
+            }
+            switch (mailbox.peekHeadKind(resume_after)) {
+                .found => |kind| return @intFromEnum(kind),
+                .publish_pending => |last_examined| {
+                    resume_after = last_examined;
+                    record.yield_reason = .reenqueue;
+                    context.execution.yield();
+                },
+                .exhausted => |last_examined| {
+                    if (!mailbox.armCorrelatedWake(last_examined)) {
+                        resume_after = last_examined;
+                        continue;
+                    }
+                    record.yield_reason = .waiting_for_message;
+                    context.execution.yield();
+                    mailbox.disarmCorrelatedWake();
+                    resume_after = last_examined;
+                },
+            }
+        }
+    }
+
     /// Hibernate (plan item 6.4, P6-J4 — BEAM's `erlang:hibernate` analogue
     /// for an explicit-continuation language): park (non-consuming) until a
     /// USER message is queued, signaling the scheduler to SHRINK this

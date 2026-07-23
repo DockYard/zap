@@ -747,6 +747,43 @@ pub const Mailbox = struct {
     /// Scans from `resume_after` when non-null (every envelope at-or-
     /// before it was already examined and unmatched), else from the head.
     /// Never consults the receive-mark (class scans are ref-less).
+    /// Outcome of `peekHeadKind`: the OLDEST queued envelope's signal kind
+    /// (found — nothing is consumed), or the probe boundary for the
+    /// caller's park/retry protocol (same contract as `scanForMatch`'s
+    /// `exhausted`/`publish_pending`).
+    pub const HeadKindProbe = union(enum) {
+        found: signal_module.SignalKind,
+        exhausted: *Envelope,
+        publish_pending: *Envelope,
+    };
+
+    /// NON-CONSUMING probe of the OLDEST queued envelope's kind — the
+    /// stream-order event peek behind `zap_proc_next_event_kind` (plan item
+    /// 5.5): a `.none` kind means the head is an ordinary user message (the
+    /// next `receive` takes it), `.exit`/`.down` mean the head is a signal
+    /// (the next `await_signal` takes it). Single-consumer: only the owning
+    /// process calls this, so the head cannot be consumed concurrently.
+    pub fn peekHeadKind(mailbox: *Mailbox, resume_after: ?*Envelope) HeadKindProbe {
+        const stub_envelope = &mailbox.stub;
+        const anchor: ?*Envelope = resume_after orelse
+            (if (mailbox.consumer_head == stub_envelope) stub_envelope else null);
+
+        var head: *Envelope = undefined;
+        if (anchor) |anchored| {
+            head = anchored.next.load(.acquire) orelse {
+                if (mailbox.producer_tail.load(.acquire) == anchored) {
+                    return .{ .exhausted = anchored };
+                }
+                const linked = spinForNextLink(anchored) orelse
+                    return .{ .publish_pending = anchored };
+                return .{ .found = linked.fragment.signal_kind };
+            };
+        } else {
+            head = mailbox.consumer_head;
+        }
+        return .{ .found = head.fragment.signal_kind };
+    }
+
     pub fn scanForMatch(
         mailbox: *Mailbox,
         ref: u64,

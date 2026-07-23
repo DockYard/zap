@@ -4569,6 +4569,16 @@ export fn zap_proc_exit_reason(process: *anyopaque, reason_kind: u8, reason_term
 /// queued, in order, for the steady-state receive (P5-R1) — caches its fields,
 /// frees it, and returns the reason term. `zap_proc_last_signal_*` read the
 /// other fields.
+/// NON-CONSUMING blocking peek of the next mailbox event's kind (plan item
+/// 5.5): parks until any envelope is queued, then returns the OLDEST
+/// envelope's kind — `0` user message, `1` trapped exit, `2` monitor DOWN —
+/// leaving it queued for the matching consume surface (`receive` /
+/// `await_signal`). The stream-order dispatcher for loops that handle user
+/// messages and signals together.
+export fn zap_proc_next_event_kind(process: *anyopaque) callconv(.c) u64 {
+    return contextFromHandle(process).nextEventKind();
+}
+
 export fn zap_proc_await_signal(process: *anyopaque) callconv(.c) u64 {
     return contextFromHandle(process).awaitSignal();
 }

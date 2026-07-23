@@ -4232,6 +4232,7 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_trap_exit(process: *anyopaque) callconv(.c) bool;
     extern fn zap_proc_exit_reason(process: *anyopaque, reason_kind: u8, reason_term: u64) callconv(.c) noreturn;
     extern fn zap_proc_await_signal(process: *anyopaque) callconv(.c) u64;
+    extern fn zap_proc_next_event_kind(process: *anyopaque) callconv(.c) u64;
     extern fn zap_proc_await_signal_timeout(process: *anyopaque, timeout_nanoseconds: u64) callconv(.c) i32;
     extern fn zap_proc_last_signal_from(process: *anyopaque) callconv(.c) u64;
     extern fn zap_proc_last_signal_ref(process: *anyopaque) callconv(.c) u64;
@@ -6716,6 +6717,17 @@ pub const ProcessRuntime = struct {
     /// oldest exit/`DOWN` — user messages are skipped and stay queued, in order,
     /// for the typed receive (P5-R1) — cache its fields, and return the reason as
     /// its binary-global `u32` atom id. `last_signal_*` read the other fields.
+    /// NON-CONSUMING blocking peek of the next mailbox event's kind (plan
+    /// item 5.5): parks until any envelope is queued, then returns the
+    /// OLDEST envelope's kind — `0` user message, `1` trapped exit, `2`
+    /// monitor DOWN — leaving it queued for the matching consume surface
+    /// (`receive` for `0`, `await_signal` for `1`/`2`). The stream-order
+    /// dispatcher for loops handling user messages and signals together.
+    pub fn next_event_kind() i64 {
+        requireConcurrencyRuntimeGate();
+        return @intCast(ZapConcurrencyKernel.zap_proc_next_event_kind(requireCurrentProcessHandle()));
+    }
+
     pub fn await_signal() u32 {
         requireConcurrencyRuntimeGate();
         return @truncate(ZapConcurrencyKernel.zap_proc_await_signal(requireCurrentProcessHandle()));

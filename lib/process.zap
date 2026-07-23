@@ -926,6 +926,50 @@ pub struct Process {
   }
 
   @doc = """
+    Blocking, NON-CONSUMING peek of the next mailbox event's kind — the
+    stream-order dispatcher for loops that handle user messages and
+    signals together (plan item 5.5; see `Process.Event` for the
+    canonical loop). Parks until the mailbox holds ANY envelope, then
+    reports the OLDEST envelope's kind WITHOUT consuming it: `0` = a
+    user message (the following `receive` takes exactly it), `1` = a
+    trapped exit signal, `2` = a monitor DOWN (the following
+    `Process.take_exit_signal` / `take_down_signal` takes exactly it).
+    Race-free by construction: the mailbox is single-consumer, so the
+    head cannot change between the peek and the consume.
+    """
+
+  pub fn next_event_kind() -> i64 {
+    :zig.ProcessRuntime.next_event_kind()
+  }
+
+  @doc = """
+    Consume the trapped EXIT signal at the mailbox head as a decoded
+    `Process.ExitSignal` — the typed-signal half of the
+    `Process.next_event_kind` dispatch loop (plan item 5.5). Call it
+    only after `next_event_kind()` returned `1`; the underlying
+    `await_signal` then consumes exactly the peeked head (signals are
+    consumed oldest-first, and the head IS the oldest signal).
+    """
+
+  pub fn take_exit_signal() -> Process.ExitSignal {
+    reason = Process.await_signal()
+    %Process.ExitSignal{from: Process.last_signal_from(), reason: reason}
+  }
+
+  @doc = """
+    Consume the monitor DOWN at the mailbox head as a decoded
+    `Process.DownSignal` — the typed-signal half of the
+    `Process.next_event_kind` dispatch loop (plan item 5.5). Call it
+    only after `next_event_kind()` returned `2`; the underlying
+    `await_signal` then consumes exactly the peeked head.
+    """
+
+  pub fn take_down_signal() -> Process.DownSignal {
+    reason = Process.await_signal()
+    %Process.DownSignal{ref: Process.last_signal_ref(), pid: Process.last_signal_from(), reason: reason}
+  }
+
+  @doc = """
     Cumulative count of mailbox envelopes examined by this process's
     internal correlated receives (`Process.call`/`Task.await`) — the
     observability counter for the O(1)-from-mark skip (research §6.2
