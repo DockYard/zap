@@ -725,7 +725,10 @@ pub fn exprToCtValue(
 
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
-            try arg_vals.append(try typeExprToCtValue(alloc, interner, store, v.message_type));
+            try arg_vals.append(if (v.message_type) |message_type|
+                try typeExprToCtValue(alloc, interner, store, message_type)
+            else
+                CtValue.nil);
             try arg_vals.append(clauses_list);
             try arg_vals.append(after_val);
             const args = try arg_vals.toCtList();
@@ -1801,7 +1804,7 @@ fn deinitDecodedExpr(alloc: Allocator, expr: *const ast.Expr) void {
             deinitDecodedMeta(alloc, cond_expr.meta);
         },
         .receive_expr => |receive_expr| {
-            deinitDecodedTypeExpr(alloc, receive_expr.message_type);
+            if (receive_expr.message_type) |message_type| deinitDecodedTypeExpr(alloc, message_type);
             deinitDecodedCaseClauseSlice(alloc, receive_expr.clauses);
             if (receive_expr.after) |after| {
                 deinitDecodedExpr(alloc, after.duration);
@@ -3141,8 +3144,13 @@ fn ctValueToExprBudgeted(
     // list [duration, body].
     if (std.mem.eql(u8, form_name, "receive")) {
         if (arg_elems.len == 3) {
-            const message_type = try ctValueToTypeExprBudgeted(alloc, interner, arg_elems[0], budget);
-            errdefer deinitDecodedTypeExpr(alloc, message_type);
+            // A nil first element is the token-less `receive { … }` form
+            // (plan item 2.2a) — the type comes from `@receives(M)`.
+            const message_type: ?*const ast.TypeExpr = if (arg_elems[0] == .nil)
+                null
+            else
+                try ctValueToTypeExprBudgeted(alloc, interner, arg_elems[0], budget);
+            errdefer if (message_type) |decoded_message_type| deinitDecodedTypeExpr(alloc, decoded_message_type);
 
             var clauses = DecodedCaseClauseList.init(alloc);
             defer clauses.deinit();

@@ -13608,10 +13608,12 @@ fn remapExpr(alloc: std.mem.Allocator, expr: *ast.Expr, remap: []const ast.Strin
             }
         },
         .receive_expr => |*re| {
-            const mutable_message_type = try alloc.create(ast.TypeExpr);
-            mutable_message_type.* = re.message_type.*;
-            try remapTypeExpr(alloc, mutable_message_type, remap);
-            re.message_type = mutable_message_type;
+            if (re.message_type) |original_message_type| {
+                const mutable_message_type = try alloc.create(ast.TypeExpr);
+                mutable_message_type.* = original_message_type.*;
+                try remapTypeExpr(alloc, mutable_message_type, remap);
+                re.message_type = mutable_message_type;
+            }
             if (re.clauses.len > 0) {
                 const mutable_clauses = try alloc.alloc(ast.CaseClause, re.clauses.len);
                 for (re.clauses, 0..) |c, i| {

@@ -8185,6 +8185,12 @@ pub const TypeChecker = struct {
             // (This validation is done later when we see the function declaration)
         } else if (attr.type_expr == null and attr.value != null) {
             // Value-only attribute (e.g., a heredoc `@doc`) — valid
+        } else if (std.mem.eql(u8, self.interner.get(attr.name), "receives")) {
+            // `@receives(M)` (plan item 2.2a) — a type-only attribute by
+            // design: the type IS the payload (the function's message
+            // type), consumed by the macro engine's token-less-`receive`
+            // resolution. Sendability of M is enforced at each desugared
+            // receive by `checkReceiveMessageUnion`.
         } else {
             // Type without value — should not happen
             const attr_name = self.interner.get(attr.name);

@@ -2387,6 +2387,24 @@ pub const Parser = struct {
             });
         }
 
+        // `@receives(M)` — the per-process message-type annotation (plan
+        // item 2.2a): the ONE type every token-less `receive { … }` in the
+        // following function decodes. The argument is a TYPE expression
+        // (parametric instantiations included), stored in the attribute's
+        // `type_expr` slot — the same name-scoped parse-shape precedent as
+        // `@code Zxxxx`.
+        if (std.mem.eql(u8, self.interner.get(name), "receives") and self.check(.left_paren)) {
+            _ = self.advance();
+            const receives_type = try self.parseTypeExpr();
+            _ = try self.expect(.right_paren);
+            return self.create(ast.AttributeDecl, .{
+                .meta = .{ .span = ast.SourceSpan.merge(start, self.previousSpan()) },
+                .name = name,
+                .type_expr = receives_type,
+                .value = null,
+            });
+        }
+
         // Call-form attribute: `@name(arg, …)`. The ergonomic surface for
         // capability gating, `@available_on(:processes)` /
         // `@available_on(:processes, :signals)` (the plan's spelling). The
@@ -4428,8 +4446,11 @@ pub const Parser = struct {
         const start = self.currentSpan();
         _ = try self.expect(.keyword_receive);
 
-        // The scalar decode token (`i64`/`u64`/`f64`/`Bool`/`Atom`).
-        const message_type = blk: {
+        // The decode token — any message type. OPTIONAL (plan item 2.2a):
+        // `receive { … }` with no token adopts the enclosing function's
+        // `@receives(M)` annotation during macro desugar.
+        const message_type: ?*const ast.TypeExpr = blk: {
+            if (self.check(.left_brace)) break :blk null;
             const saved = self.disable_trailing_block;
             self.disable_trailing_block = true;
             defer self.disable_trailing_block = saved;

@@ -1119,8 +1119,12 @@ pub const CondClause = struct {
 /// token with P2-J4 (plan item 2.2).
 pub const ReceiveExpr = struct {
     meta: NodeMeta,
-    /// The scalar message type to decode the mailbox head as.
-    message_type: *const TypeExpr,
+    /// The message type to decode the mailbox head as. Null for the
+    /// token-less form `receive { … }`, whose type is supplied by the
+    /// enclosing function's `@receives(M)` annotation (plan item 2.2a):
+    /// the macro desugar substitutes the annotation and errors when a
+    /// token-less receive appears outside a `@receives` function.
+    message_type: ?*const TypeExpr,
     /// The message-pattern arms (reusing `CaseClause`, so patterns,
     /// guards, and bindings parse identically to `case`).
     clauses: []const CaseClause,

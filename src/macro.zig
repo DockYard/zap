@@ -136,6 +136,11 @@ pub const MacroEngine = struct {
     /// binding (stdlib-core--01).
     or_lhs_counter: u32 = 0,
 
+    /// The enclosing function's `@receives(M)` message type while its body
+    /// is being expanded — the source of truth for token-less `receive`
+    /// forms (plan item 2.2a). Null outside a `@receives` function.
+    current_receives_type: ?*const ast.TypeExpr = null,
+
     pub const Error = struct {
         message: []const u8,
         span: ast.SourceSpan,
@@ -328,9 +333,22 @@ pub const MacroEngine = struct {
         self.current_struct_scope = mod_scope;
         defer self.current_struct_scope = null;
 
+        // The `@receives(M)` annotation pending for the NEXT function item
+        // (plan item 2.2a) — consumed by the function's body expansion so
+        // its token-less `receive { … }` forms decode as M.
+        var pending_receives_type: ?*const ast.TypeExpr = null;
         for (mod.items) |item| {
             switch (item) {
+                .attribute => |attr| {
+                    if (attr.type_expr != null and std.mem.eql(u8, self.interner.get(attr.name), "receives")) {
+                        pending_receives_type = attr.type_expr;
+                    }
+                    try new_items.append(self.allocator, item);
+                },
                 .function => |func| {
+                    self.current_receives_type = pending_receives_type;
+                    pending_receives_type = null;
+                    defer self.current_receives_type = null;
                     // Try Kernel.fn macro first (Phase 5)
                     if (try self.tryExpandDeclarationMacro("fn", item)) |expanded_item| {
                         try new_items.append(self.allocator, expanded_item);
@@ -343,6 +361,9 @@ pub const MacroEngine = struct {
                     }
                 },
                 .priv_function => |func| {
+                    self.current_receives_type = pending_receives_type;
+                    pending_receives_type = null;
+                    defer self.current_receives_type = null;
                     if (try self.tryExpandDeclarationMacro("fn", item)) |expanded_item| {
                         try new_items.append(self.allocator, expanded_item);
                         changed = true;
@@ -4947,12 +4968,46 @@ pub const MacroEngine = struct {
         // already exhaustive.
         const built = try self.buildReceiveClauses(re.clauses, meta);
 
+        // Resolve the decode type: the explicit token, or the enclosing
+        // function's `@receives(M)` annotation for the token-less form.
+        // Both at once is a single-source-of-truth violation; neither is
+        // an unresolvable receive (plan item 2.2a).
+        const resolved_message_type: *const ast.TypeExpr = blk: {
+            if (re.message_type) |explicit_token| {
+                if (self.current_receives_type != null) {
+                    try self.errors.append(self.allocator, .{
+                        .message = "`receive` inside a `@receives(M)` function must not re-declare its message type — drop the token (`receive { … }`) so the annotation stays the single source of truth",
+                        .span = meta.span,
+                    });
+                    return error.MacroExpansionFailed;
+                }
+                break :blk explicit_token;
+            }
+            if (self.current_receives_type) |annotated| break :blk annotated;
+            // Inference from receive PATTERNS (plan item 2.2a's second
+            // spelling): when every qualified variant pattern names the
+            // same owner union (`Command.Increment(n) -> …` → `Command`;
+            // `Socket.Recv.Chunk(b)` → `Socket.Recv`), that union IS the
+            // message type. Scalar receives (bare literal/bind patterns)
+            // carry no inferable name, and a PARAMETRIC union's bare
+            // template is not a runtime message type — both still need
+            // the token or a `@receives(M)` annotation (the sendability
+            // check rejects an inferred bare template with its own
+            // actionable diagnostic).
+            if (try self.inferReceiveUnionFromPatterns(re.clauses, meta)) |inferred| break :blk inferred;
+            try self.errors.append(self.allocator, .{
+                .message = "token-less `receive { … }` needs its message type: annotate the function with `@receives(M)`, name the type on the receive (`receive M { … }`), or use qualified variant patterns (`M.Variant(…) -> …`) it can be inferred from",
+                .span = meta.span,
+            });
+            return error.MacroExpansionFailed;
+        };
+
         // Scrutinee: a blocking pop+decode of the mailbox head. The
         // `receive_lowering` marker rides the dispatch `case` so the type
         // checker applies the message-union rules (P2-J4): message-type
         // sendability + closed-union exhaustiveness over the USER arms,
         // with the synthesized dead-letter catch-all excluded.
-        const decode_call = try self.buildReceiveDecodeCall(re.message_type, meta);
+        const decode_call = try self.buildReceiveDecodeCall(resolved_message_type, meta);
         const dispatch = try self.create(ast.Expr, .{
             .case_expr = .{
                 .meta = meta,
@@ -5026,6 +5081,46 @@ pub const MacroEngine = struct {
             .clauses = try out.toOwnedSlice(self.allocator),
             .synthesized_catch_all_count = if (arms_are_exhaustive) 0 else 1,
         };
+    }
+
+    /// Infer a token-less `receive`'s message type from its arm patterns
+    /// (plan item 2.2a): every `.tagged_union_variant` pattern's qualifier
+    /// minus its final segment (the variant) names the owner union; when
+    /// at least one arm is qualified and ALL qualified arms agree on one
+    /// owner, that owner is the message type. Dotted owners
+    /// (`Socket.Recv.Chunk` → `Socket.Recv`) intern as one dotted name —
+    /// the same spelling an explicit token parses to. Returns null when
+    /// nothing is inferable (no qualified arm) or the arms disagree.
+    fn inferReceiveUnionFromPatterns(
+        self: *MacroEngine,
+        clauses: []const ast.CaseClause,
+        meta: ast.NodeMeta,
+    ) anyerror!?*const ast.TypeExpr {
+        var owner_name: ?[]const u8 = null;
+        for (clauses) |clause| {
+            if (clause.pattern.* != .tagged_union_variant) continue;
+            const parts = clause.pattern.tagged_union_variant.qualifier.parts;
+            if (parts.len < 2) continue;
+            var joined: std.ArrayListUnmanaged(u8) = .empty;
+            for (parts[0 .. parts.len - 1], 0..) |part, index| {
+                if (index > 0) try joined.appendSlice(self.allocator, ".");
+                try joined.appendSlice(self.allocator, self.interner.get(part));
+            }
+            const this_owner = try joined.toOwnedSlice(self.allocator);
+            if (owner_name) |seen| {
+                if (!std.mem.eql(u8, seen, this_owner)) return null;
+            } else {
+                owner_name = this_owner;
+            }
+        }
+        const resolved_owner = owner_name orelse return null;
+        return try self.create(ast.TypeExpr, .{
+            .name = .{
+                .meta = meta,
+                .name = try self.interner.intern(resolved_owner),
+                .args = &.{},
+            },
+        });
     }
 
     /// The synthesized `_ -> :zig.ProcessRuntime.dead_letter_unexpected()`
@@ -5420,7 +5515,9 @@ fn stampExpansionExprFrame(
                 try stack.append(allocator, .{ .expr = after.duration });
             }
             try pushCaseClausesReverse(allocator, stack, v.clauses);
-            try stack.append(allocator, .{ .type_expr = v.message_type });
+            if (v.message_type) |message_type| {
+                try stack.append(allocator, .{ .type_expr = message_type });
+            }
         },
         .for_expr => |*v| {
             stampMetaIfUnset(&v.meta, info);
