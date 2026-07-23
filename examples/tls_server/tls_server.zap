@@ -64,7 +64,7 @@ pub struct TlsServer {
   }
 
   pub fn main(_args :: [String]) -> u8 {
-    config = %TlsServerConfig{cert_pem: TlsServer.cert_pem(), key_pem: TlsServer.key_pem(), alpn: ["http/1.1"]}
+    config = %Tls.ServerConfig{cert_pem: TlsServer.cert_pem(), key_pem: TlsServer.key_pem(), alpn: ["http/1.1"]}
     case Tls.listen(Socket.Address.loopback(44330), config, 16) {
       Result.Error(_e) ->
         {

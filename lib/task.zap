@@ -93,7 +93,7 @@ pub struct Task(result_type) {
   @doc = """
     Completes an `async` spawn: binds the receive-mark to the freshly
     minted monitor `ref`, hands the worker its reply address (the
-    `TaskHandshake`), and builds the typed handle. INTERNAL — the
+    `Task.Handshake`), and builds the typed handle. INTERNAL — the
     expansion target of the `Task.async` macro; `entry` is the spawned
     function reference, present to type the task (`result_type` is its
     return type), and `spawned` is `Process.spawn_monitor`'s
@@ -103,13 +103,13 @@ pub struct Task(result_type) {
   pub fn async_start(entry :: fn() -> result_type, spawned :: {u64, u64}) -> Task(result_type) {
     {worker, ref} = spawned
     _mark_bound = :zig.ProcessRuntime.receive_mark_bind(ref)
-    handshake = %TaskHandshake{owner: Process.self(), ref: ref}
-    _handshake_sent = Process.send((Pid.of(worker) :: Pid(TaskHandshake)), handshake)
+    handshake = %Task.Handshake{owner: Process.self(), ref: ref}
+    _handshake_sent = Process.send((Pid.of(worker) :: Pid(Task.Handshake)), handshake)
     %Task(result_type){pid: worker, ref: ref, owner: Process.self()}
   }
 
   @doc = """
-    The worker body of a task: receives the owner's `TaskHandshake`
+    The worker body of a task: receives the owner's `Task.Handshake`
     (the reply address and correlation ref), runs `entry`, and sends
     the result back correlated with the ref. INTERNAL — spliced into
     the spawned worker by the `Task.async` macro; it is the reason a
@@ -117,7 +117,7 @@ pub struct Task(result_type) {
     """
 
   pub fn serve(entry :: fn() -> result_type) -> Nil {
-    handshake = receive TaskHandshake { h -> h }
+    handshake = receive Task.Handshake { h -> h }
     result = entry()
     _reply_sent = :zig.ProcessRuntime.send_correlated(handshake.owner, handshake.ref, result)
     nil
@@ -178,14 +178,3 @@ pub struct Task(result_type) {
   }
 }
 
-@doc = """
-  The `Task.async` handshake message: the owner's pid and the monitor/
-  correlation reference, sent to a freshly spawned worker so it knows
-  where — and under which correlation ref — to send its result.
-  INTERNAL to the Task machinery.
-  """
-
-pub struct TaskHandshake {
-  owner :: u64
-  ref :: u64
-}

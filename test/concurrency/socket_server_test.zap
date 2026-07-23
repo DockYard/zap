@@ -50,7 +50,7 @@ pub struct Concurrency.SocketServerTest {
     Concurrency.SocketServerTest.sup_loop(state)
   }
 
-  pub fn sup_loop(state :: SupervisorState) -> Nil {
+  pub fn sup_loop(state :: Supervisor.State) -> Nil {
     current = Supervisor.step(state)
     case current.action {
       :start -> Concurrency.SocketServerTest.sup_loop(Supervisor.installed(current.state, current.child_id, Concurrency.SocketServerTest.sup_dispatch(current.child_id)))

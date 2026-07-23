@@ -34,7 +34,7 @@ pub struct Concurrency.TlsServerTest {
   # ---- the acceptor (owns the TLS listener, traps exits) -------------------
 
   pub fn acceptor_entry() -> Nil {
-    config = %TlsServerConfig{cert_pem: Concurrency.TlsServerTest.cert_pem(), key_pem: Concurrency.TlsServerTest.key_pem(), alpn: ["http/1.1"]}
+    config = %Tls.ServerConfig{cert_pem: Concurrency.TlsServerTest.cert_pem(), key_pem: Concurrency.TlsServerTest.key_pem(), alpn: ["http/1.1"]}
     case Tls.listen(Socket.Address.loopback(0), config, 128) {
       Result.Error(_e) -> nil
       Result.Ok(listener) ->

@@ -321,12 +321,12 @@ pub struct Concurrency.SupervisorTest {
   # -- calling the LOCAL dispatch for each child to (re)start (no function value
   # -- threaded through the library) and feeding the pid back with installed --
 
-  fn run(children :: List(SupervisorChildSpec), options :: SupervisorOptions) -> Nil {
+  fn run(children :: List(Supervisor.ChildSpec), options :: Supervisor.Options) -> Nil {
     state = Supervisor.init(children, options)
     Concurrency.SupervisorTest.sup_loop(state)
   }
 
-  fn sup_loop(state :: SupervisorState) -> Nil {
+  fn sup_loop(state :: Supervisor.State) -> Nil {
     current = Supervisor.step(state)
     case current.action {
       :start ->

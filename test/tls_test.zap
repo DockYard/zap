@@ -35,7 +35,7 @@ pub struct TlsTest {
     }
   }
 
-  describe("Tls.listen validates its TlsServerConfig at bind time (gate-OFF, no network)") {
+  describe("Tls.listen validates its Tls.ServerConfig at bind time (gate-OFF, no network)") {
     test("a valid ECDSA cert+key binds a TLS listener; closing it frees the config, leak-exact") {
       base = Socket.live_count()
       assert(TlsTest.listen_valid_binds_and_closes())
@@ -44,13 +44,13 @@ pub struct TlsTest {
 
     test("a malformed certificate PEM fails Tls.listen with :tls_config_invalid, no listener, leak-exact") {
       base = Socket.live_count()
-      assert(TlsTest.listen_reason(%TlsServerConfig{cert_pem: "not a cert", key_pem: TlsTest.key_pem(), alpn: ([] :: List(String))}) == :tls_config_invalid)
+      assert(TlsTest.listen_reason(%Tls.ServerConfig{cert_pem: "not a cert", key_pem: TlsTest.key_pem(), alpn: ([] :: List(String))}) == :tls_config_invalid)
       assert(Socket.live_count() == base)
     }
 
     test("a private key that does not match the leaf certificate fails with :tls_config_invalid, leak-exact") {
       base = Socket.live_count()
-      assert(TlsTest.listen_reason(%TlsServerConfig{cert_pem: TlsTest.cert_pem(), key_pem: TlsTest.other_key_pem(), alpn: ([] :: List(String))}) == :tls_config_invalid)
+      assert(TlsTest.listen_reason(%Tls.ServerConfig{cert_pem: TlsTest.cert_pem(), key_pem: TlsTest.other_key_pem(), alpn: ([] :: List(String))}) == :tls_config_invalid)
       assert(Socket.live_count() == base)
     }
   }
@@ -212,7 +212,7 @@ pub struct TlsTest {
   # lifecycle end to end WITHOUT a handshake (a handshake needs a concurrent
   # client, exercised by the gate-ON `test_concurrency/tls_server_test.zap`).
   fn listen_valid_binds_and_closes() -> Bool {
-    config = %TlsServerConfig{cert_pem: TlsTest.cert_pem(), key_pem: TlsTest.key_pem(), alpn: ["http/1.1"]}
+    config = %Tls.ServerConfig{cert_pem: TlsTest.cert_pem(), key_pem: TlsTest.key_pem(), alpn: ["http/1.1"]}
     case Tls.listen(Socket.Address.loopback(0), config, 16) {
       Result.Error(_e) -> false
       Result.Ok(listener) ->
@@ -225,7 +225,7 @@ pub struct TlsTest {
 
   # The reason atom Tls.listen fails with for a given (bad) config — or
   # :unexpected_ok if it wrongly bound a listener.
-  fn listen_reason(config :: TlsServerConfig) -> Atom {
+  fn listen_reason(config :: Tls.ServerConfig) -> Atom {
     case Tls.listen(Socket.Address.loopback(0), config, 16) {
       Result.Ok(listener) ->
         {
