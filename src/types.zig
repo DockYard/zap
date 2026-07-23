@@ -109,6 +109,15 @@ pub const Type = union(enum) {
 
     pub const TupleType = struct {
         elements: []const TypeId,
+        /// The literal atom tag when this is a TAGGED tuple type —
+        /// `{:continue, i64}` resolves to elements `[ATOM, I64]` with
+        /// `tag = "continue"`. Null for ordinary (untagged) tuple types.
+        /// A null tag compares compatible with any tag (the untagged
+        /// type is the erasure); two non-null tags must match. Tags are
+        /// what discriminate same-arity members of a tagged-tuple UNION
+        /// (`{:reply, r, s}` vs `{:abort, Atom, s}` when r = Atom) —
+        /// see docs/server-design.md §10.
+        tag: ?ast.StringId = null,
     };
 
     pub const ListType = struct {
@@ -502,6 +511,12 @@ pub const TypeStore = struct {
         return id;
     }
 
+    fn tupleTagsEqualStrict(a: ?ast.StringId, b: ?ast.StringId) bool {
+        if (a == null and b == null) return true;
+        if (a == null or b == null) return false;
+        return a.? == b.?;
+    }
+
     fn typeStructEq(a: Type, b: Type) bool {
         const at = std.meta.activeTag(a);
         const bt = std.meta.activeTag(b);
@@ -512,7 +527,7 @@ pub const TypeStore = struct {
             .bool_type, .string_type, .atom_type, .nil_type, .never, .unknown, .error_type, .term_type => true,
             .type_var => false,
             .list => |l| l.element == b.list.element,
-            .tuple => |t| std.mem.eql(TypeId, t.elements, b.tuple.elements),
+            .tuple => |t| std.mem.eql(TypeId, t.elements, b.tuple.elements) and tupleTagsEqualStrict(t.tag, b.tuple.tag),
             .function => |f| f.return_type == b.function.return_type and std.mem.eql(TypeId, f.params, b.function.params) and ownershipSlicesEqual(f.param_ownerships, b.function.param_ownerships) and f.return_ownership == b.function.return_ownership and f.raises == b.function.raises and f.effect_var == b.function.effect_var and std.mem.eql(TypeId, f.raises_row, b.function.raises_row),
             .map => |m| m.key == b.map.key and m.value == b.map.value,
             .struct_type => |s| s.name == b.struct_type.name,
@@ -896,9 +911,12 @@ pub const TypeStore = struct {
         // IDs differ across separate resolution passes.
         if (ta == .type_var and tb == .type_var) return true;
 
-        // Structural tuple comparison
+        // Structural tuple comparison. A null tag is the erasure and is
+        // compatible with any tag; two literal tags must match — this is
+        // what keeps same-arity members of a tagged-tuple union distinct.
         if (ta == .tuple and tb == .tuple) {
             if (ta.tuple.elements.len != tb.tuple.elements.len) return false;
+            if (ta.tuple.tag != null and tb.tuple.tag != null and ta.tuple.tag.? != tb.tuple.tag.?) return false;
             for (ta.tuple.elements, tb.tuple.elements) |ea, eb| {
                 if (!self.typeEquals(ea, eb)) return false;
             }
@@ -11830,8 +11848,16 @@ pub const TypeChecker = struct {
                 for (tt.elements) |elem| {
                     try elem_types.append(self.allocator, try self.resolveTypeExpr(elem));
                 }
+                // `{:tag, ...}` — an atom-literal head makes this a TAGGED
+                // tuple type; the tag discriminates union members (the
+                // erased element type stays ATOM). Three-paths invariant:
+                // mirrored in HirBuilder.resolveTypeExprBudgeted.
+                const tag: ?ast.StringId = if (tt.elements.len > 0 and tt.elements[0].* == .literal and tt.elements[0].literal.value == .atom)
+                    tt.elements[0].literal.value.atom
+                else
+                    null;
                 return try self.store.addType(.{
-                    .tuple = .{ .elements = try elem_types.toOwnedSlice(self.allocator) },
+                    .tuple = .{ .elements = try elem_types.toOwnedSlice(self.allocator), .tag = tag },
                 });
             },
             .list => |lt| {

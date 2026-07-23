@@ -8923,8 +8923,14 @@ pub const HirBuilder = struct {
                     try elem_types.append(self.allocator, try self.resolveTypeExprBudgeted(elem, budget));
                 }
                 const elements = try elem_types.toOwnedSlice(self.allocator);
+                // `{:tag, ...}` — tagged tuple type; mirrors the
+                // TypeChecker resolver (three-paths invariant).
+                const tag: ?ast.StringId = if (tt.elements.len > 0 and tt.elements[0].* == .literal and tt.elements[0].literal.value == .atom)
+                    tt.elements[0].literal.value.atom
+                else
+                    null;
                 const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                return try store_ptr.addType(.{ .tuple = .{ .elements = elements } });
+                return try store_ptr.addType(.{ .tuple = .{ .elements = elements, .tag = tag } });
             },
             .function => |ft| {
                 var param_types: std.ArrayList(TypeId) = .empty;
