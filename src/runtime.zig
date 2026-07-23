@@ -4844,9 +4844,23 @@ fn walkerStructType(comptime T: type) ?type {
     return T;
 }
 
+/// If `T` is a runtime TAGGED UNION — the shape a Zap payload-bearing
+/// `union` value takes after monomorphization (`union(enum)`, e.g.
+/// `Socket_Recv.Socket_Recv` or a `Result_i64_String` instantiation) —
+/// return `T`, else null. Untagged (`extern`/bare) unions have no
+/// discriminant to serialize and are never a Zap surface value, so they
+/// stay unsendable.
+fn walkerUnionType(comptime T: type) ?type {
+    const info = @typeInfo(T);
+    if (info != .@"union") return null;
+    if (info.@"union".tag_type == null) return null;
+    return T;
+}
+
 /// Whether `T` is copyable by the deep-copy walker (keep in exact agreement
 /// with the arms of `measureValue`/`writeValue`/`deserializeValue`). A struct
-/// is sendable iff every field is; a map iff both key and value types are.
+/// is sendable iff every field is; a map iff both key and value types are; a
+/// tagged union iff every variant payload is (a void/unit variant always is).
 fn isWalkerSendable(comptime T: type) bool {
     if (isWalkerScalar(T) or T == []const u8) return true;
     if (walkerListCell(T)) |Cell| return isWalkerSendable(Cell.Element);
@@ -4854,6 +4868,12 @@ fn isWalkerSendable(comptime T: type) bool {
     if (walkerStructType(T)) |StructType| {
         inline for (@typeInfo(StructType).@"struct".fields) |field| {
             if (!isWalkerSendable(field.type)) return false;
+        }
+        return true;
+    }
+    if (walkerUnionType(T)) |UnionType| {
+        inline for (@typeInfo(UnionType).@"union".fields) |field| {
+            if (field.type != void and !isWalkerSendable(field.type)) return false;
         }
         return true;
     }
@@ -4873,6 +4893,14 @@ fn releaseWalkerValue(comptime T: type, value: T) void {
     if (comptime walkerStructType(T)) |StructType| {
         inline for (@typeInfo(StructType).@"struct".fields) |field| {
             releaseWalkerValue(field.type, @field(value, field.name));
+        }
+        return;
+    }
+    if (comptime walkerUnionType(T) != null) {
+        switch (value) {
+            inline else => |payload| {
+                if (@TypeOf(payload) != void) releaseWalkerValue(@TypeOf(payload), payload);
+            },
         }
         return;
     }
@@ -4942,6 +4970,20 @@ fn measureValue(comptime T: type, value: T, depth: u32) usize {
         }
         return total;
     }
+    if (comptime walkerUnionType(T) != null) {
+        // A tagged union is its discriminant ordinal (`u32`) followed by the
+        // ACTIVE variant's payload bytes (nothing for a void/unit variant).
+        // The ordinal is stable because sender and receiver share the exact
+        // monomorphized type from the same binary — the wire format is
+        // process-local, not a distribution format.
+        var total: usize = @sizeOf(u32);
+        switch (value) {
+            inline else => |payload| {
+                if (@TypeOf(payload) != void) total += measureValue(@TypeOf(payload), payload, depth + 1);
+            },
+        }
+        return total;
+    }
     @compileError("message walker: unsendable type `" ++ @typeName(T) ++ "`");
 }
 
@@ -4996,6 +5038,18 @@ fn writeValue(comptime T: type, value: T, buffer: []u8, cursor: *usize, depth: u
     if (comptime walkerStructType(T)) |StructType| {
         inline for (@typeInfo(StructType).@"struct".fields) |field| {
             writeValue(field.type, @field(value, field.name), buffer, cursor, depth + 1);
+        }
+        return;
+    }
+    if (comptime walkerUnionType(T) != null) {
+        // Discriminant ordinal first, then the active payload (see
+        // `measureValue`'s union arm for the format contract).
+        const ordinal: u32 = @intFromEnum(std.meta.activeTag(value));
+        writeValue(u32, ordinal, buffer, cursor, depth + 1);
+        switch (value) {
+            inline else => |payload| {
+                if (@TypeOf(payload) != void) writeValue(@TypeOf(payload), payload, buffer, cursor, depth + 1);
+            },
         }
         return;
     }
@@ -5171,6 +5225,25 @@ fn deserializeValue(comptime T: type, reader: *MessageBlobReader, model: Reclama
             map = grown;
         }
         return map;
+    }
+    if (comptime walkerUnionType(T)) |UnionType| {
+        const union_info = @typeInfo(UnionType).@"union";
+        const Tag = union_info.tag_type.?;
+        const ordinal = try reader.readScalar(u32);
+        inline for (@typeInfo(Tag).@"enum".fields) |tag_field| {
+            if (ordinal == @as(u32, @intCast(tag_field.value))) {
+                const Payload = @FieldType(UnionType, tag_field.name);
+                if (Payload == void) {
+                    return @unionInit(UnionType, tag_field.name, {});
+                }
+                const payload = try deserializeValue(Payload, reader, model);
+                return @unionInit(UnionType, tag_field.name, payload);
+            }
+        }
+        // An ordinal outside the tag set: a corrupt blob (sender and
+        // receiver share the exact monomorphized type, so a well-formed
+        // message can never carry one).
+        return error.CorruptMessage;
     }
     if (comptime walkerStructType(T)) |StructType| {
         const fields = @typeInfo(StructType).@"struct".fields;

@@ -5905,16 +5905,6 @@ pub const TypeChecker = struct {
         };
     }
 
-    /// Whether every variant of `tagged_union_type` is payload-free (a unit
-    /// variant, `type_id == null`). Only payload-free unions are Phase-2
-    /// sendable — a payload-bearing variant needs the P2-J5 deep-copy walker.
-    fn taggedUnionIsPayloadFree(tagged_union_type: Type.TaggedUnionType) bool {
-        for (tagged_union_type.variants) |variant| {
-            if (variant.type_id != null) return false;
-        }
-        return true;
-    }
-
     /// Whether `struct_type` is the `Zap.Blob` handle shape — exactly one
     /// `u64` field named `zap_blob_handle` (the RESERVED field name of
     /// `lib/blob.zap`) — the type-checker mirror of `runtime.zig`'s
@@ -6033,36 +6023,72 @@ pub const TypeChecker = struct {
             // mirror needs no twin arm: after monomorphization the
             // instantiation IS a plain by-value Zig struct, which
             // `runtime.zig`'s `isWalkerSendable` already admits field-by-field.
-            // Applied UNIONS deliberately stay unsendable (payload-bearing
-            // variants need per-variant walker glue — the `.tagged_union` arm
-            // below rejects the parametric case for the same reason).
+            // Applied UNIONS (`Result(i64, String)`, `Option(i64)`) are
+            // sendable iff every SUBSTITUTED variant payload is: after
+            // monomorphization the instantiation is a plain `union(enum)`
+            // the runtime walker's tagged-union arm copies variant-by-variant.
             .applied => |applied_type| {
                 const base_type = self.store.getType(applied_type.base);
-                if (base_type != .struct_type) return false;
-                const declaration_struct = base_type.struct_type;
+                const type_params: []const TypeId = switch (base_type) {
+                    .struct_type => |declaration| declaration.type_params,
+                    .tagged_union => |declaration| declaration.type_params,
+                    else => return false,
+                };
                 var substitution = SubstitutionMap.init(self.allocator);
                 defer substitution.deinit();
-                const pair_count = @min(declaration_struct.type_params.len, applied_type.args.len);
+                const pair_count = @min(type_params.len, applied_type.args.len);
                 for (
-                    declaration_struct.type_params[0..pair_count],
+                    type_params[0..pair_count],
                     applied_type.args[0..pair_count],
                 ) |formal_id, argument_id| {
                     const formal_type = self.store.getType(formal_id);
                     if (formal_type != .type_var) continue;
                     try substitution.bind(formal_type.type_var, argument_id);
                 }
-                for (declaration_struct.fields) |field| {
-                    const substituted_field_type = try substitution.applyToType(self.store, field.type_id);
+                switch (base_type) {
+                    .struct_type => |declaration| {
+                        for (declaration.fields) |field| {
+                            const substituted_field_type = try substitution.applyToType(self.store, field.type_id);
+                            if (!try self.typeIsWalkerSendableBudgeted(
+                                substituted_field_type,
+                                try budget.childDepth(depth),
+                                budget,
+                            )) return false;
+                        }
+                        return true;
+                    },
+                    .tagged_union => |declaration| {
+                        for (declaration.variants) |variant| {
+                            const payload_id = variant.type_id orelse continue;
+                            const substituted_payload_type = try substitution.applyToType(self.store, payload_id);
+                            if (!try self.typeIsWalkerSendableBudgeted(
+                                substituted_payload_type,
+                                try budget.childDepth(depth),
+                                budget,
+                            )) return false;
+                        }
+                        return true;
+                    },
+                    else => return false,
+                }
+            },
+            // A CONCRETE tagged union is sendable iff every variant payload
+            // is (a unit variant always is) — the P2-J5 walker's tagged-union
+            // arm serializes the discriminant plus the active payload. A
+            // still-PARAMETRIC union declaration (bare `Option`) is not a
+            // runtime value type; its instantiations arrive as `.applied`.
+            .tagged_union => |tagged_union_type| {
+                if (tagged_union_type.type_params.len != 0) return false;
+                for (tagged_union_type.variants) |variant| {
+                    const payload_id = variant.type_id orelse continue;
                     if (!try self.typeIsWalkerSendableBudgeted(
-                        substituted_field_type,
+                        payload_id,
                         try budget.childDepth(depth),
                         budget,
                     )) return false;
                 }
                 return true;
             },
-            .tagged_union => |tagged_union_type| tagged_union_type.type_params.len == 0 and
-                taggedUnionIsPayloadFree(tagged_union_type),
             else => false,
         };
     }
@@ -6095,7 +6121,18 @@ pub const TypeChecker = struct {
             .literal => |literal| literal == .atom and literal.atom.value == variant_name,
             .tagged_union_variant => |variant_pattern| blk: {
                 const parts = variant_pattern.qualifier.parts;
-                break :blk parts.len != 0 and parts[parts.len - 1] == variant_name;
+                if (parts.len == 0 or parts[parts.len - 1] != variant_name) break :blk false;
+                // A payload-bearing arm COVERS its variant only when the
+                // payload subpattern is irrefutable (a bind or wildcard) —
+                // `Chunk(bytes)` covers `Chunk`; `Chunk("exact")` matches one
+                // value and leaves the variant open (add a catch-all or an
+                // irrefutable-payload arm). A payload-free spelling has no
+                // subpattern to refute.
+                const payload = variant_pattern.payload orelse break :blk true;
+                break :blk switch (payload.*) {
+                    .wildcard, .bind => true,
+                    else => false,
+                };
             },
             else => false,
         };
@@ -6127,7 +6164,24 @@ pub const TypeChecker = struct {
         // Open scalar transports carry no compile-time coverage obligation.
         if (isReceivableScalarType(scrutinee_type)) return;
 
-        const message_type = self.store.getType(scrutinee_type);
+        var message_type = self.store.getType(scrutinee_type);
+        var resolved_from_applied = false;
+        // An APPLIED union message (`Result(i64, String)`) enforces variant
+        // coverage against its BASE declaration — variant NAMES are
+        // substitution-independent, and sendability of the substituted
+        // payloads is checked by `typeIsWalkerSendable` below before any
+        // coverage requirement can matter.
+        if (message_type == .applied) {
+            const applied_base = self.store.getType(message_type.applied.base);
+            if (applied_base == .tagged_union) {
+                if (!self.typeIsWalkerSendable(scrutinee_type)) {
+                    try self.addReceiveMessageTypeError(ce.meta.span, scrutinee_type);
+                    return;
+                }
+                message_type = applied_base;
+                resolved_from_applied = true;
+            }
+        }
         if (message_type != .tagged_union) {
             // A MOVE-ONLY socket handle (`Socket`/`SocketListener`) is admitted
             // as a TOP-LEVEL receive scrutinee (S3 cross-process handoff): it
@@ -6152,10 +6206,11 @@ pub const TypeChecker = struct {
 
         const tagged_union_type = message_type.tagged_union;
 
-        // Parametric or payload-bearing unions are not Phase-2 sendable
-        // (their payloads need the P2-J5 deep-copy walker); only a concrete
-        // payload-free union is a closed Phase-2 message union.
-        if (tagged_union_type.type_params.len != 0 or !taggedUnionIsPayloadFree(tagged_union_type)) {
+        // A CONCRETE union message must have walker-sendable payloads (a
+        // payload-free union trivially does); a bare parametric declaration
+        // is not a runtime message type (its instantiations arrive as
+        // `.applied`, handled above).
+        if (!resolved_from_applied and !self.typeIsWalkerSendable(scrutinee_type)) {
             try self.addReceiveMessageTypeError(ce.meta.span, scrutinee_type);
             return;
         }
@@ -6205,8 +6260,9 @@ pub const TypeChecker = struct {
             span,
             "not a sendable message type",
             "receive over a sendable scalar (i64, u64, f64, Bool, Atom), String, a List/Map of sendable " ++
-                "elements, a by-value struct of those, or a payload-free union; closures, payload-bearing " ++
-                "or parametric unions, and values holding external resource handles are not sendable",
+                "elements, a by-value struct of those, or a union whose variant payloads are sendable " ++
+                "(including instantiations like Result(i64, String)); closures and values holding " ++
+                "external resource handles are not sendable",
         );
     }
 

@@ -25,17 +25,22 @@
 
   Scalars (`i64`, `u64`, `f64`, `Bool`, `Atom` — atoms as their
   binary-global table ids) travel as fixed-size payloads. Rich values
-  — `String`, `List`/`Map` of sendable elements, and by-value structs
-  of those — travel by DEEP COPY: the sender serializes the value graph
-  into a neutral blob (reading its own data only, never mutating a
-  refcount), and the receiver reconstructs a fresh, INDEPENDENT copy it
-  solely owns (plan item 2.4, the P2-J5 walker). So the sender and
-  receiver never share a mutable cell, and dropping either side's value
-  leaves the other intact. Still UNSENDABLE (a compile error, never a
-  silent truncation): closures / `Callable` existentials (the captured
-  environment is opaque — Phase 3's per-closure serialize glue),
-  payload-bearing or parametric unions, and values holding external
-  resource handles. Raw pid bits are a `u64`, so a reply channel is
+  — `String`, `List`/`Map` of sendable elements, by-value structs of
+  those, and TAGGED UNIONS whose variant payloads are sendable
+  (`Socket.Recv`-shaped message unions, and instantiations like
+  `Result(i64, String)` or `Option(i64)`) — travel by DEEP COPY: the
+  sender serializes the value graph into a neutral blob (reading its
+  own data only, never mutating a refcount; a union is its
+  discriminant plus the active payload), and the receiver reconstructs
+  a fresh, INDEPENDENT copy it solely owns (plan item 2.4, the P2-J5
+  walker). So the sender and receiver never share a mutable cell, and
+  dropping either side's value leaves the other intact. A `receive`
+  over a closed union enforces variant EXHAUSTIVENESS at compile time
+  (an arm per variant with an irrefutable payload subpattern, or a
+  user catch-all). Still UNSENDABLE (a compile error, never a silent
+  truncation): closures / `Callable` existentials (the captured
+  environment is opaque — Phase 3's per-closure serialize glue) and
+  values holding external resource handles. Raw pid bits are a `u64`, so a reply channel is
   handed to a child by sending `Process.self()` and re-typing it with
   `Process.pid`/`Pid.of` on the other side.
 

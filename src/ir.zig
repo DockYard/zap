@@ -6764,6 +6764,43 @@ pub const IrBuilder = struct {
         return self.trueOptionalPayloadTypeId(local_type_id);
     }
 
+    /// The (substituted) payload HIR TypeId of `variant_name` on the union
+    /// the scrutinee local carries — resolved from `local_hir_types`: a
+    /// concrete `.tagged_union` reads the variant directly; an `.applied`
+    /// instantiation reads the pre-substituted payload from its
+    /// `AppliedSpecialization`. Returns null for unit variants and
+    /// untracked/non-union scrutinees. Internal to
+    /// `buildUnionSwitchFromVariantNode`.
+    fn unionVariantPayloadHirType(
+        self: *const IrBuilder,
+        scrutinee_local: LocalId,
+        variant_name: ast.StringId,
+    ) ?types_mod.TypeId {
+        const store = self.type_store orelse return null;
+        const scrutinee_type_id = self.local_hir_types.get(scrutinee_local) orelse return null;
+        switch (store.getType(scrutinee_type_id)) {
+            .tagged_union => |tagged_union_type| {
+                for (tagged_union_type.variants) |variant| {
+                    if (variant.name == variant_name) return variant.type_id;
+                }
+                return null;
+            },
+            .applied => |applied_type| {
+                const base_type = store.getType(applied_type.base);
+                if (base_type != .tagged_union) return null;
+                const spec_index = self.applied_id_to_spec.get(scrutinee_type_id) orelse return null;
+                const spec = self.applied_specializations.items[spec_index];
+                for (base_type.tagged_union.variants, 0..) |variant, variant_index| {
+                    if (variant.name != variant_name) continue;
+                    if (variant_index >= spec.variant_payload_type_ids.len) return null;
+                    return spec.variant_payload_type_ids[variant_index];
+                }
+                return null;
+            },
+            else => return null,
+        }
+    }
+
     fn decisionScrutineeId(expr: *const hir_mod.Expr) ?u32 {
         return switch (expr.kind) {
             .param_get => |index| index,
@@ -12563,6 +12600,21 @@ pub const IrBuilder = struct {
                 const payload_local = self.next_local;
                 self.next_local += 1;
                 try scrutinee_map.put(case.payload_scrutinee_id, payload_local);
+                // Populate the payload local's HIR type so ownership
+                // classification and type-driven lowering see the variant's
+                // payload (the `optional_dispatch` precedent). Without it
+                // the payload local — and every binding local aliased from
+                // it via `emitLocalGet` — has no recorded type, is
+                // ownership-seeded `.trivial`, and an ARC-managed FIELD
+                // extracted from the payload trips ARC verifier V11 (and
+                // would leak its retain).
+                if (self.unionVariantPayloadHirType(scrutinee_local, case.variant_name)) |payload_type_id| {
+                    try self.local_hir_types.put(payload_local, payload_type_id);
+                    const payload_zig_type = try typeIdToZigTypeWithStore(payload_type_id, self.type_store);
+                    if (payload_zig_type != .any and payload_zig_type != .void) {
+                        try self.known_local_types.put(payload_local, payload_zig_type);
+                    }
+                }
                 // Whole-payload bind: empty field_name signals the ZIR
                 // backend to map this local directly to the switch's
                 // payload capture (no struct-field projection).
@@ -12593,10 +12645,32 @@ pub const IrBuilder = struct {
         // when it is a real catch-all body. A bare `.failure` default (a
         // non-exhaustive match with no `_` arm) is dropped: the variants
         // are exhaustive over the tagged union, so Sema needs no else prong.
+        //
+        // A catch-all default is ALSO dropped when the cases already cover
+        // every variant of the scrutinee's union — Sema rejects an
+        // unreachable else prong on an exhaustive switch. The shape arises
+        // from a `receive` whose user arms cover the whole message union:
+        // the desugar's synthesized dead-letter catch-all guards the
+        // scalar/atom transports (whose value domain is open), but a DECODED
+        // union value always carries a valid variant (an out-of-range tag is
+        // a CorruptMessage at decode), so the else is genuinely dead here.
+        const cases_cover_union = blk: {
+            const store = self.type_store orelse break :blk false;
+            const scrutinee_type_id = self.local_hir_types.get(scrutinee_local) orelse break :blk false;
+            const variant_count: usize = switch (store.getType(scrutinee_type_id)) {
+                .tagged_union => |tagged_union_type| tagged_union_type.variants.len,
+                .applied => |applied_type| switch (store.getType(applied_type.base)) {
+                    .tagged_union => |base_union| base_union.variants.len,
+                    else => break :blk false,
+                },
+                else => break :blk false,
+            };
+            break :blk union_cases.items.len == variant_count;
+        };
         var else_instrs: []const Instruction = &.{};
         var else_result: ?LocalId = null;
         var has_else = false;
-        if (sw.default.* != .failure) {
+        if (sw.default.* != .failure and !cases_cover_union) {
             var frame = self.pushInstructionBuffer();
             errdefer frame.discardAndRestore();
             switch (context) {

@@ -7547,11 +7547,25 @@ pub const HirBuilder = struct {
                 });
             },
             .type_annotated => |ta| {
-                // expr :: Type — lower the inner expression with the annotated type
-                const inner = try self.buildExpr(ta.expr);
+                // expr :: Type — lower the inner expression with the annotated
+                // type as its EXPECTED context. Pushing the annotation onto
+                // `expected_type_stack` before building the inner expression
+                // is what ascription means: an under-determined literal inside
+                // — `(Result.Ok(41) :: Result(i64, String))`, whose `Ok` arm
+                // alone cannot bind the union's error parameter — adopts the
+                // annotated `.applied` instantiation via
+                // `inferAppliedFromExpectedType`, so its `union_init` carries
+                // the nominal instantiation instead of degrading to an
+                // anonymous construction.
                 const annotated_type = try self.resolveTypeExpr(ta.type_expr);
                 const store_ptr: *types_mod.TypeStore = @constCast(self.type_store);
-                if (!(try store_ptr.containsTypeVars(annotated_type))) {
+                const annotation_is_concrete = !(try store_ptr.containsTypeVars(annotated_type));
+                if (annotation_is_concrete) {
+                    try self.expected_type_stack.append(self.allocator, annotated_type);
+                }
+                const inner = try self.buildExpr(ta.expr);
+                if (annotation_is_concrete) {
+                    _ = self.expected_type_stack.pop();
                     _ = try self.adoptNumericLiteralType(@constCast(inner), annotated_type);
                 }
                 return try self.create(Expr, .{
