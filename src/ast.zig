@@ -1600,6 +1600,11 @@ pub const TypeLiteralExpr = struct {
     pub const LiteralValue = union(enum) {
         int: i64,
         string: StringId,
+        /// An atom literal in TYPE position (`:continue` in
+        /// `{:continue, state}`) — the tag slot of a tagged-tuple type.
+        /// Distinct from `.string` so the resolvers type it as `Atom`,
+        /// not `String`.
+        atom: StringId,
         bool_val: bool,
         nil,
     };

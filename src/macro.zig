@@ -4775,6 +4775,7 @@ pub const MacroEngine = struct {
                     .bool_val => "Bool",
                     .int => "integer",
                     .string => "String",
+                    .atom => "Atom",
                 };
             },
             else => return "<complex type>",

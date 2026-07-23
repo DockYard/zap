@@ -5382,6 +5382,7 @@ fn appendReflectionTypeLiteral(
     switch (value) {
         .int => |int_value| try buf.fmt("{d}", .{int_value}),
         .string => |string_id| try appendReflectionStringLiteral(buf, interner.get(string_id)),
+        .atom => |atom_id| try buf.fmt(":{s}", .{interner.get(atom_id)}),
         .bool_val => |bool_value| try buf.str(if (bool_value) "true" else "false"),
         .nil => try buf.str("nil"),
     }

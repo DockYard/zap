@@ -6166,7 +6166,7 @@ pub const Parser = struct {
         return self.create(ast.TypeExpr, .{
             .literal = .{
                 .meta = .{ .span = ast.SourceSpan.from(tok.loc) },
-                .value = .{ .string = try self.interner.intern(value) },
+                .value = .{ .atom = try self.interner.intern(value) },
             },
         });
     }

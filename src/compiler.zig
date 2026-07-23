@@ -14113,6 +14113,7 @@ fn remapTypeExpr(alloc: std.mem.Allocator, te: *ast.TypeExpr, remap: []const ast
         .literal => |*tle| {
             switch (tle.value) {
                 .string => |s| tle.value = .{ .string = remap[s] },
+                .atom => |s| tle.value = .{ .atom = remap[s] },
                 .int, .bool_val, .nil => {},
             }
         },

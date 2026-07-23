@@ -11884,6 +11884,7 @@ pub const TypeChecker = struct {
                 return switch (lt.value) {
                     .int => TypeStore.I64,
                     .string => TypeStore.STRING,
+                    .atom => TypeStore.ATOM,
                     .bool_val => TypeStore.BOOL,
                     .nil => TypeStore.NIL,
                 };

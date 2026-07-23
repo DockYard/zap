@@ -4506,6 +4506,7 @@ pub fn typeExprToCtValue(
         .literal => |l| switch (l.value) {
             .int => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .int = v }, try emptyList(alloc, store), .nil),
             .string => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .string = interner.get(v) }, try emptyList(alloc, store), .nil),
+            .atom => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = interner.get(v) }, try emptyList(alloc, store), .nil),
             .bool_val => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .bool_val = v }, try emptyList(alloc, store), .nil),
             .nil => makeTuple3WithTemporaryChildren(alloc, store, .nil, try emptyList(alloc, store), .nil),
         },

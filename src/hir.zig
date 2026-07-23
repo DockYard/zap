@@ -8886,6 +8886,7 @@ pub const HirBuilder = struct {
                 return switch (lt.value) {
                     .int => types_mod.TypeStore.I64,
                     .string => types_mod.TypeStore.STRING,
+                    .atom => types_mod.TypeStore.ATOM,
                     .bool_val => types_mod.TypeStore.BOOL,
                     .nil => types_mod.TypeStore.NIL,
                 };
