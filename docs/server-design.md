@@ -1,6 +1,8 @@
 # `Server` — Zap's stateful-server abstraction (design + implementation plan)
 
-Status: APPROVED design; implementation in progress under the phase plan in §9.
+Status: APPROVED design; IMPLEMENTED — all phases of the §9 plan are done
+(v1 `use Server` scope; the `<Mod>.Mail` envelope synthesis remains the one
+deferred item, §10). User guide: `docs/guides/server.md`.
 Naming decisions in this document are FINAL (user-ratified 2026-07-23):
 `Server`, HTTP/RPC vocabulary, tuple verdicts, `:abort`.
 
@@ -142,21 +144,30 @@ held responders with `:aborted`.
 - No closures anywhere (the reason the callback shape was chosen over
   Akka's behavior-as-value).
 
-## 9. Implementation phases (TDD; commit per phase)
+## 9. Implementation phases (TDD; commit per phase) — ALL DONE
 
-- **P0 — tuple-union verdicts (IN PROGRESS, findings below)**: make
-  `{:continue, s} | {:close, Atom, s}`-style types work end-to-end.
-- **P1 — core without macros**: verdict aliases, `Server.Signal`,
-  `Responder`, `Pending`, serve loop as plain functions; hand-written entry
-  in Zest suites.
-- **P2 — client surface**: `request` (3 clauses)/`notify`/`response`/
-  `respond`/`stop` + by-name overloads; failure-semantics suites.
-- **P3 — timers**: `remind_in`/`forget` (pure Zap first: helper process
-  over `receive … after`).
-- **P4 — `use Server` layer (DONE, v1 scope — findings in §10)**:
+- **P0 — tuple-union verdicts (DONE: dc09814, d984629, 49aa4d8)**: make
+  `{:continue, s} | {:close, Atom, s}`-style types work end-to-end —
+  atom-literal tag types, `TupleType.tag` discrimination, structural
+  tagged-tuple-union construction and dispatch (findings in §10).
+- **P1 — core without macros (DONE: 52eafd0, 354e592)**: verdict aliases,
+  `Server.Signal`, `Responder`, `Pending`, serve loop as plain functions;
+  hand-written entry in Zest suites (`test/server/core_test.zap`).
+- **P2 — client surface (DONE: 33f764a)**: `request` (sync/timeout/
+  `:async`)/`notify`/`response`/`respond`/`stop` + by-name overloads;
+  failure-semantics suites (`test/server/failure_test.zap`).
+- **P3 — timers (DONE: 42c75d1)**: `remind_in`/`forget` (pure Zap: sleeper
+  process over `receive … after`; `test/server/reminder_test.zap`).
+- **P4 — `use Server` layer (DONE: 9edd965, v1 scope — findings in §10)**:
   callback-signature reflection, entry/boot/loop/close generation, start
   functions, defaults. Envelope (`<Mod>.Mail`) synthesis deferred (§10).
-- **P5 — supervision + polish**: child-spec helper, guide chapter, docs.
+- **P5 — supervision + polish (DONE)**: supervised-server acceptance
+  (`test/server/supervised_test.zap` — a `use Server` child crashed via an
+  `{:abort, …}` verdict and RESTARTED by a one_for_one supervisor; the
+  supervisor's `dispatch` mirrors the generated `start_link` body:
+  `spawn_link(&Mod.zap_server_entry/0)` + config handshake — NO new lib
+  API was needed, so no child-spec helper was added) + the guide chapter
+  (`docs/guides/server.md`).
 
 ## 10. P0 findings (2026-07-23) — status and remaining work
 
@@ -537,6 +548,32 @@ Zig):**
   `test/**/*_test/*.zap` fixture-directory glob (`<name>_test/`
   directories hold the fixtures of `<name>_test.zap`; Zest.Runner
   ignores them — no generated Zest cases).
+
+**P5 findings (2026-07-24) — supervision + polish COMPLETE (harness
+32/0).**
+
+- Supervised servers need NO new API surface: a supervisor's `dispatch`
+  starts a `use Server` child exactly as the generated `start_link` does —
+  `Process.spawn_link(&Mod.zap_server_entry/0)` + the config handshake
+  (the wire discipline holds because the config send strictly precedes
+  anyone else learning the pid, same as the starter).
+  `test/server/supervised_test.zap` (+ fixture
+  `test/server/supervised_test/counter.zap`) proves the loop: crash via a
+  poison request whose verdict is `{:abort, :boom, total}` → the linked
+  one_for_one supervisor observes `:boom` → restart → a FRESH pid serves a
+  fresh round-trip against freshly-booted state (7, not pre-crash 5+7).
+  Test-design note: the abort verdict exits the REQUESTING process with
+  the abort reason (mid-death semantics), so the crash is induced through
+  a sacrificial `spawn_monitor`'d client — the test process must never be
+  the poison requester.
+- `Server.stop` gained its first coverage (use_test "stopping"): `stop/2`
+  with `:shutdown` on a non-trapping generated server, observed via
+  `start_monitor`. Documented honestly: `stop/1` sends `:normal`, which a
+  NON-trapping server IGNORES (Erlang `exit/2` semantics) — v1 generated
+  loops (no trap) stop via `stop/2` or a `{:closing, …}` verdict.
+- Guide chapter shipped: `docs/guides/server.md` (concurrency.md's
+  voice/format; every code block lifted verbatim from the `test/server/`
+  suites and mechanically verified against them).
 
 Gotcha log: `parseTypeTerm`'s error hint already advertises `{:ok, i64}`
 types; Stage/Stream deliberately use uniform-arity `{Atom, …}` tuples to

@@ -64,4 +64,13 @@ pub struct Server.UseTest {
       assert(refusal == :config_rejected)
     }
   }
+
+  describe("stopping") {
+    test("Server.stop with a reason stops a non-trapping server") {
+      {counter, _watch} = Server.UseTest.Counter.start_monitor(0)
+      _ordered = Server.stop(counter, :shutdown)
+      down_reason = Process.await_signal()
+      assert(down_reason == :shutdown)
+    }
+  }
 }
