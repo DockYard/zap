@@ -73,15 +73,26 @@ pub struct Server {
     Synchronous failure surface (Process.call's, unchanged): the caller
     exits on a dead server (`:noproc`), on mid-request server death
     (the server's reason), or on `:timeout` — never hangs, never leaks
-    a late reply.
+    a late reply. Every synchronous form also addresses the server by
+    REGISTERED NAME (`Server.request(:my_server, req)`) — an
+    unregistered name exits `:noproc` immediately, monitor-backed, not
+    by timeout.
     """
 
   pub fn request(server :: Pid(Call(request_type)), request_value :: request_type) -> reply_type {
     Process.call(server, request_value)
   }
 
+  pub fn request(server_name :: Atom, request_value :: request_type) -> reply_type {
+    Process.call(server_name, request_value)
+  }
+
   pub fn request(server :: Pid(Call(request_type)), request_value :: request_type, timeout_milliseconds :: i64) -> reply_type {
     Process.call(server, request_value, timeout_milliseconds)
+  }
+
+  pub fn request(server_name :: Atom, request_value :: request_type, timeout_milliseconds :: i64) -> reply_type {
+    Process.call(server_name, request_value, timeout_milliseconds)
   }
 
   pub fn request(server :: Pid(Call(request_type)), request_value :: request_type, :async) -> Server.Pending(reply_type) {
@@ -140,6 +151,10 @@ pub struct Server {
 
   pub fn notify(server :: Pid, message :: message_type) -> Bool {
     Process.send(server, message)
+  }
+
+  pub fn notify(server_name :: Atom, message :: message_type) -> Bool {
+    Process.send(server_name, message)
   }
 
   @doc = """
