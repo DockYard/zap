@@ -1,16 +1,17 @@
 @doc = """
   The `Socket.Server` instance protocol — the ONE typed wire into the
-  `Socket.Server.Manager` pool server, and therefore into the instance
-  handle `Socket.Server.start_link` returns. Every operation is a
-  `Server.request` carrying one of these commands, and every command is
-  answered with the post-command `Socket.Server.Report` snapshot, so the
-  manager's mailbox carries exactly one deterministic message shape —
+  instance process (`Socket.Server` is a `use Server` struct; the
+  instance handle `Socket.Server.start_link` returns is its typed
+  pid). Every operation is a `Server.request` carrying one of these
+  commands, and every command is answered with the post-command
+  `Socket.Server.Report` snapshot, so the instance process's mailbox
+  carries exactly one deterministic message shape —
   `Call(Socket.Server.Command)` — end to end (the untagged-wire
   discipline: one receive phase, one message type).
 
   Acceptor-side commands (sent by the instance's own acceptor
-  processes; the manager identifies the sender through the request's
-  responder):
+  processes; the instance process identifies the sender through the
+  request's responder):
 
   - `Bound` — the first acceptor reports its listener's OS-assigned
     port; consumers read it back from `Socket.Server.Report.port`
@@ -27,10 +28,10 @@
     single-sourced on the signal path.
   - `Drained` — the sending acceptor finished its drain (listener
     closed, handlers finished or force-closed). The LAST acceptor's
-    `Drained` closes the manager: a `{:closing, …}` verdict delivers
-    the final snapshot, then the manager returns `:normal` (a clean
-    exit that never kills a linked caller — the exit
-    `Socket.Server.drain`/`stop` block on).
+    `Drained` closes the instance process: a `{:closing, …}` verdict
+    delivers the final snapshot, then the instance process returns
+    `:normal` (a clean exit that never kills a linked caller — the
+    exit `Socket.Server.drain`/`stop` block on).
 
   Consumer-side commands (sent through the instance handle):
 

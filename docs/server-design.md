@@ -667,7 +667,8 @@ values) into the classic OTP split built ON the `Server` abstraction:
   `init`/`admitted`/`wait_for_slot`/`reap_signals`/`Probe` stats, the
   full-grace straggler drain, and the empty-pool fast drain.
 
-**Socket.Server as a true instance (2026-07-24) — the
+**(historical, superseded by the manager-dissolution block below)
+Socket.Server as a true instance (2026-07-24) — the
 ThousandIsland/Ranch consumer shape; harness 46/0 twice (all socket
 suites re-expressed through the instance API + the manager-protocol
 suite), http_server example compiled AND live-served (/, /crash,
@@ -781,6 +782,72 @@ consumer surface is `probe`/`port`/`drain`/`stop` (thin wrappers over
   = `Socket.Server.start_link`, restart on instance crash) is not yet
   in the suites; the old suites' Supervisor wrapper only pinned
   handler-crash isolation, which the instance tests cover without it.
+
+**Socket.Server.Manager dissolved into Socket.Server (2026-07-24) —
+`Socket.Server` IS the server: `use Server` on the facade struct
+itself, the separate manager struct deleted; harness green, http_server
+example compiled AND live-served, Gate 1 exit 0.**
+
+The two blocks above stood the instance up with its pool state behind a
+SEPARATE `use Server` struct (`Socket.Server.Manager`). That split is
+gone: `Socket.Server` now carries `use Server` directly — its own
+`init/1`/`respond/3` hold the `Socket.Server.Pool` state and serve the
+`Socket.Server.Command` protocol, and the handle `start_link` returns
+is `Socket.Server`'s OWN typed `Pid(Call(Socket.Server.Command))`. The
+acceptor machinery stays as internal functions in the same struct (a
+struct is a namespace; the acceptor entries still run as separate
+worker processes spawned by the instance).
+
+- **Starter-coexistence seam (the merge's one open question) — proven
+  COEXISTENT; no codegen change needed.** `use Server` generates
+  `start_link/1(config)`, `start/1`, `start_monitor/1` into the host;
+  `Socket.Server` keeps its public MACROS `start_link/2(handler,
+  options)` and `start/2`. An isolated probe (a `use Server` host
+  declaring same-name macros/2, a local `stop/1` beside the imported
+  `Server.stop/1`, and an in-struct call into the spliced starter)
+  pinned the language behavior: a macro and a generated fn under one
+  name form a single family dispatched by ARITY; both declarations'
+  `@doc`s coexist (docs attach per name+arity, not per name); and a
+  host function body resolves a `__before_compile__`-spliced member
+  (`launch_linked` calls `Socket.Server.start_link(options)`
+  in-struct). The P4 fallback considered for this seam — reflection-
+  driven skip-starter-generation-if-declared in `lib/server.zap`'s
+  `__before_compile__` — was therefore NOT needed: the generated
+  arity-1 starters are exactly what `launch_linked`/`launch_unlinked`
+  spawn the instance process through (they replaced
+  `Socket.Server.Manager.start_link`/`start`).
+- **The merge itself.** `init/1` + `respond/3` and the pool arithmetic
+  behind them (`report_of`, `capacity_reached`, `contains_handler`,
+  `without_handler`, `owned_count`, `kill_owned`) moved onto
+  `Socket.Server`; `lib/socket/server/manager.zap` DELETED. The
+  acceptor handshake targets the instance pid — semantics identical
+  (same three untagged phases into a fresh mailbox, same link-hub
+  topology, the hub now being the instance process itself). Config
+  handshake unchanged: the generated boot receives the ONE
+  `Socket.ServerOptions` value (the drain grace rides in
+  `shutdown_timeout_ms` — no second config type ever existed).
+  Manager's `normalized_pool_size` — duplicated only because the old
+  split made `Socket.Server.acceptor_count` unreachable without a
+  file cycle — is DEDUPED: `init` and the spawn path now share
+  `acceptor_count`.
+- **File graph verified acyclic under the new shape.**
+  `socket/server.zap` → `command`/`report`/`pool`/`handler`/
+  `server_options` (→ `transport` → `tls`); none of those files
+  reference `Socket.Server` back. `Socket.ServerOptions` stays in its
+  own file — one-struct-per-file requires it regardless, and the
+  standing rule holds: a `use Server` host's config type must not
+  live in (or depend on) a file that references the host.
+- **Suite rename:** `test/concurrency/socket_manager_test.zap` →
+  `test/concurrency/socket_server_protocol_test.zap`
+  (`Concurrency.SocketServerProtocolTest`) — the instance-protocol
+  suite, coverage kept 1:1 (admissions/retirements/capacity/sender
+  identity/drained close + the fast empty drain), now starting the
+  instance process through the generated `start_link/1` directly —
+  which ALSO pins the macro/2-vs-fn/1 arity dispatch from a consumer
+  file.
+- Naming/identity: nothing called Manager survives in code, tests,
+  examples, or guides; the two Socket.Server blocks above are
+  historical records of the superseded shape.
 
 ## 11. Open questions (settle during P0/P4)
 

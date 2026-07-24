@@ -5,10 +5,11 @@ pub struct Concurrency.SocketServerTest {
   # What this suite pins, end to end:
   #
   #   * `Socket.Server.start_link(&handler/0, options)` starts the WHOLE
-  #     server: the pool manager (the returned handle), the acceptor
-  #     process(es) owning the listener(s), and the per-connection handler
-  #     spawning — no consumer-written accept loop anywhere;
-  #   * the handle is the manager's typed pid: `Server.request(server,
+  #     server: the instance process (the returned handle — Socket.Server's
+  #     own `use Server` process), the acceptor process(es) owning the
+  #     listener(s), and the per-connection handler spawning — no
+  #     consumer-written accept loop anywhere;
+  #   * the handle is the instance process's typed pid: `Server.request(server,
   #     Socket.Server.Command.Probe)` (and the `Socket.Server.probe` wrapper)
   #     snapshot live/draining/at_capacity/port from any process;
   #   * N clients connect CONCURRENTLY, each round-tripping a DISTINCT payload
@@ -29,8 +30,9 @@ pub struct Concurrency.SocketServerTest {
   #     choreography with a ZERO grace — in-flight handlers are force-closed
   #     without waiting anything out;
   #   * `max_connections` is a POOL-WIDE exact budget served by the one
-  #     manager: at the cap the instance STOPS ACCEPTING (a new connection is
-  #     queued in the kernel backlog, not served), and a freed slot IS served;
+  #     instance process: at the cap the instance STOPS ACCEPTING (a new
+  #     connection is queued in the kernel backlog, not served), and a freed
+  #     slot IS served;
   #   * `pool_size: N` runs a SO_REUSEPORT acceptor pool: N listeners on ONE
   #     port, every connection served (TOTALS asserted, never distribution —
   #     Darwin does not balance), and a pool drain closes EVERY listener while
@@ -38,8 +40,8 @@ pub struct Concurrency.SocketServerTest {
   #   * everything is leak-exact: `Socket.live_count` returns to baseline —
   #     every fd (listeners + all connections) reclaimed EXACTLY ONCE.
   #
-  # The manager protocol itself (commands, sender identity, the drained
-  # close) is pinned socket-free in `socket_manager_test.zap`; the kernel
+  # The instance protocol itself (commands, sender identity, the drained
+  # close) is pinned socket-free in `socket_server_protocol_test.zap`; the kernel
   # bounded-accept fd discipline lives in
   # `src/runtime/concurrency/socket_io.zig` and `.../abi.zig`.
 
@@ -580,7 +582,7 @@ pub struct Concurrency.SocketServerTest {
       # Every one of the 8 concurrent connections echoed its distinct payload.
       assert(total == client_count)
 
-      # The handle IS the pool manager: the raw Server.request consumer form
+      # The handle IS the instance process: the raw Server.request consumer form
       # and the probe wrapper both snapshot the instance.
       report = (Server.request(server, Socket.Server.Command.Probe) :: Socket.Server.Report)
       assert(report.draining == false)

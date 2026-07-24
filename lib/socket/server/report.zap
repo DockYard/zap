@@ -14,8 +14,8 @@
     or `Stop` command, or an exit signal reaped from a non-handler);
   - `at_capacity` — whether `live` has reached the `max_connections`
     admission cap; always `false` when the cap is `0`/non-positive
-    (unbounded). The cap is POOL-WIDE and served by this one manager,
-    so it is an exact shared budget across every acceptor;
+    (unbounded). The cap is POOL-WIDE and served by the one instance
+    process, so it is an exact shared budget across every acceptor;
   - `grace_ms` — the drain grace currently in force: the configured
     `shutdown_timeout_ms` (which `Drain` keeps) or `0` (a `Stop`);
   - `port` — the first acceptor's bound listener port (`0` until the

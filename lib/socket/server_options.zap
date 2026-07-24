@@ -30,8 +30,8 @@
     unbounded). At the cap every acceptor STOPS ACCEPTING, resuming
     only when a handler exit frees a slot — the Ranch-style
     load-shedding, so a burst is absorbed by the kernel backlog rather
-    than accepted-then-reset. The cap is served by the instance's one
-    pool manager, so it is an exact shared budget across the whole
+    than accepted-then-reset. The cap is served by the one instance
+    process, so it is an exact shared budget across the whole
     acceptor pool (an acceptor that has already accepted a connection
     in the same poll turn a sibling fills the last slot can transiently
     overshoot by at most `pool_size - 1`).
@@ -40,10 +40,13 @@
     before force-closing the stragglers (`Socket.Server.stop` uses a
     zero grace instead).
 
-  It lives in its own file (not beside `Socket.Server`) so the
-  `Socket.Server.Manager` server can carry it without a
-  `Socket.Server ↔ Socket.Server.Manager` struct cycle — the same
-  neutral-home pattern `Socket.RecvDecoder` uses.
+  It lives in its own file per one-struct-per-file, and the file
+  graph stays acyclic by rule: `Socket.Server` (a `use Server` struct
+  whose `init/1` config is this type) references this file, so this
+  file must never reference `Socket.Server` back — a `use Server`
+  host's config type must not live in, or depend on, a file that
+  references the host (the `Socket.RecvDecoder` neutral-home
+  pattern).
 
   ## Examples
 
