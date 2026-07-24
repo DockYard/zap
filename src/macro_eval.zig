@@ -899,6 +899,36 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
             if (std.mem.eql(u8, form_name, "function_get_attribute")) {
                 return functionGetAttributeIntrinsic(env, arg_elems);
             }
+            if (std.mem.eql(u8, form_name, "function_clause_param_types")) {
+                return functionClauseParamTypesIntrinsic(env, arg_elems);
+            }
+
+            // macro_error(message) — the author-facing comptime failure
+            // primitive: abort the current macro expansion with
+            // `message` as a hard diagnostic at the macro call site.
+            // Library macros use it to reject unsupported shapes (a
+            // missing callback, disagreeing clause signatures) with an
+            // actionable message instead of letting malformed generated
+            // code surface as a downstream resolution error.
+            if (std.mem.eql(u8, form_name, "macro_error")) {
+                if (arg_elems.len != 1) {
+                    return failWithHardDiagnostic(
+                        env,
+                        "`macro_error` takes exactly one message argument",
+                        .{},
+                    );
+                }
+                const message_raw = try eval(env, arg_elems[0]);
+                const message_ct = unwrapAstLiteral(message_raw);
+                if (message_ct != .string) {
+                    return failWithHardDiagnostic(
+                        env,
+                        "`macro_error` requires a String message",
+                        .{},
+                    );
+                }
+                return failWithHardDiagnostic(env, "{s}", .{message_ct.string});
+            }
             if (std.mem.eql(u8, form_name, "struct_macros")) {
                 return structMacrosIntrinsic(env, arg_elems);
             }
@@ -4217,7 +4247,7 @@ fn internAtomIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!CtValue 
 /// match `ConstValue.atom` semantics). `{ .int 42, meta, nil }` →
 /// `.int 42`. Tuples and lists pass through unchanged because their
 /// elements may contain mixed shapes.
-fn debugPrintCtValue(val: CtValue, max_depth: u32) void {
+pub fn debugPrintCtValue(val: CtValue, max_depth: u32) void {
     if (max_depth == 0) {
         std.debug.print("…", .{});
         return;
@@ -4425,19 +4455,59 @@ fn functionGetAttributeIntrinsic(env: *Env, args: []const CtValue) MacroEvalErro
     const ctx = env.struct_ctx orelse return .nil;
 
     const capture = try eval(env, args[0]);
-    if (capture != .tuple or capture.tuple.elems.len != 3) return .nil;
-    const capture_form = capture.tuple.elems[0];
-    if (capture_form != .atom or !std.mem.eql(u8, capture_form.atom, "&")) return .nil;
-    const capture_args = capture.tuple.elems[2];
-    if (capture_args != .list) return .nil;
-    const capture_elems = capture_args.list.elems;
-    if (capture_elems.len < 2 or capture_elems[0] != .atom or capture_elems[1] != .int) return .nil;
-    const function_name = capture_elems[0].atom;
-    if (capture_elems[1].int < 0 or capture_elems[1].int > std.math.maxInt(u32)) return .nil;
-    const function_arity: u32 = @intCast(capture_elems[1].int);
+    const family = (try resolveCaptureFunctionFamily(env, ctx, capture)) orelse return .nil;
 
     const attribute_value = try eval(env, args[1]);
     const attribute_name = extractAtomName(attribute_value) orelse return .nil;
+
+    // Scan newest-first so a re-declared attribute reads
+    // last-write-wins, matching struct-attribute semantics.
+    var attribute_index = family.attributes.items.len;
+    while (attribute_index > 0) {
+        attribute_index -= 1;
+        const attribute = &family.attributes.items[attribute_index];
+        if (!std.mem.eql(u8, ctx.interner.get(attribute.name), attribute_name)) continue;
+        if (attribute.type_expr) |type_expr| {
+            return ast_data.typeExprToCtValue(env.alloc, ctx.interner, env.store, type_expr) catch return MacroEvalError.OutOfMemory;
+        }
+        if (attribute.value) |value_expr| {
+            return ast_data.exprToCtValue(env.alloc, ctx.interner, env.store, value_expr) catch return MacroEvalError.OutOfMemory;
+        }
+        return .nil;
+    }
+    return .nil;
+}
+
+/// Resolve an evaluated capture CtValue (`&fn/arity` local, or
+/// `&Mod.Sub.fn/arity` qualified — the `{:&, meta, [name, arity,
+/// parts?]}` encoding) to its function family in the scope graph. A
+/// qualified capture resolves through its parts list; an unqualified
+/// capture resolves in the struct currently being expanded. Returns
+/// null when the value is not a capture or nothing matches — callers
+/// treat absence as data, exactly like `function_get_attribute`.
+fn resolveCaptureFunctionFamily(
+    env: *Env,
+    ctx: StructContext,
+    capture: CtValue,
+) MacroEvalError!?*const scope.FunctionFamily {
+    if (capture != .tuple or capture.tuple.elems.len != 3) return null;
+    const capture_form = capture.tuple.elems[0];
+    if (capture_form != .atom or !std.mem.eql(u8, capture_form.atom, "&")) return null;
+    const capture_args = capture.tuple.elems[2];
+    if (capture_args != .list) return null;
+    const capture_elems = capture_args.list.elems;
+    // Unwrap literal wrappers: a PARSED capture encodes bare
+    // `.atom`/`.int` slots, while a macro-BUILT capture
+    // (`make_call("&", [intern_atom(...), 1, parts])`) carries its
+    // evaluated literal arity still in the `{1, [], nil}` wrapper.
+    // Both shapes are legitimate capture values.
+    if (capture_elems.len < 2) return null;
+    const name_slot = unwrapAstLiteral(capture_elems[0]);
+    const arity_slot = unwrapAstLiteral(capture_elems[1]);
+    if (name_slot != .atom or arity_slot != .int) return null;
+    const function_name = name_slot.atom;
+    if (arity_slot.int < 0 or arity_slot.int > std.math.maxInt(u32)) return null;
+    const function_arity: u32 = @intCast(arity_slot.int);
 
     // A qualified capture carries its struct name as a third parts
     // list (see `exprToCtValue`); an unqualified capture resolves in
@@ -4448,12 +4518,12 @@ fn functionGetAttributeIntrinsic(env: *Env, args: []const CtValue) MacroEvalErro
             const segments = try env.alloc.alloc([]const u8, part_elems.len);
             defer env.alloc.free(segments);
             for (part_elems, 0..) |part, part_index| {
-                if (part != .atom) return .nil;
+                if (part != .atom) return null;
                 segments[part_index] = part.atom;
             }
-            break :blk findStructScopeBySegments(ctx.graph, ctx.interner, segments) orelse return .nil;
+            break :blk findStructScopeBySegments(ctx.graph, ctx.interner, segments) orelse return null;
         }
-        break :blk ctx.current_struct_scope orelse return .nil;
+        break :blk ctx.current_struct_scope orelse return null;
     };
 
     const struct_scope = ctx.graph.getScope(struct_scope_id);
@@ -4462,24 +4532,53 @@ fn functionGetAttributeIntrinsic(env: *Env, args: []const CtValue) MacroEvalErro
         const family = &ctx.graph.families.items[entry.value_ptr.*];
         if (family.arity != function_arity) continue;
         if (!std.mem.eql(u8, ctx.interner.get(family.name), function_name)) continue;
-        // Scan newest-first so a re-declared attribute reads
-        // last-write-wins, matching struct-attribute semantics.
-        var attribute_index = family.attributes.items.len;
-        while (attribute_index > 0) {
-            attribute_index -= 1;
-            const attribute = &family.attributes.items[attribute_index];
-            if (!std.mem.eql(u8, ctx.interner.get(attribute.name), attribute_name)) continue;
-            if (attribute.type_expr) |type_expr| {
-                return ast_data.typeExprToCtValue(env.alloc, ctx.interner, env.store, type_expr) catch return MacroEvalError.OutOfMemory;
-            }
-            if (attribute.value) |value_expr| {
-                return ast_data.exprToCtValue(env.alloc, ctx.interner, env.store, value_expr) catch return MacroEvalError.OutOfMemory;
-            }
-            return .nil;
-        }
-        return .nil;
+        return family;
     }
-    return .nil;
+    return null;
+}
+
+/// `function_clause_param_types(capture, param_index)` — general
+/// clause-signature reflection, the parameter-side companion of
+/// `function_get_attribute`. Given a function capture and a zero-based
+/// parameter position, returns a compile-time LIST with one entry per
+/// clause of the named function family (declaration order): the
+/// clause's declared parameter TYPE encoded as AST data (the
+/// `typeExprToCtValue` shape — directly spliceable into type
+/// positions), or nil for a clause whose parameter carries no type
+/// annotation (a literal-pattern parameter). Returns nil when the
+/// capture is not a function reference or the function is unknown —
+/// absence is data, not an error. Callers that need clause agreement
+/// (e.g. `use Server`'s single-request-type rule) compare the entries
+/// themselves.
+fn functionClauseParamTypesIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!CtValue {
+    if (args.len != 2) return .nil;
+    if (!hasReflectionCapability(env)) {
+        return failMissingReflectionCapability(env, "function_clause_param_types");
+    }
+    const ctx = env.struct_ctx orelse return .nil;
+
+    const capture = try eval(env, args[0]);
+    const family = (try resolveCaptureFunctionFamily(env, ctx, capture)) orelse return .nil;
+
+    const index_value = try eval(env, args[1]);
+    const index_unwrapped = unwrapAstLiteral(index_value);
+    if (index_unwrapped != .int or index_unwrapped.int < 0) return .nil;
+    const param_index: usize = @intCast(index_unwrapped.int);
+
+    var result_list: std.ArrayListUnmanaged(CtValue) = .empty;
+    errdefer deinitReflectionResultList(env.alloc, &result_list);
+    for (family.clauses.items) |clause_ref| {
+        const clause = &clause_ref.decl.clauses[clause_ref.clause_index];
+        const entry: CtValue = blk: {
+            if (param_index >= clause.params.len) break :blk .nil;
+            const annotation = clause.params[param_index].type_annotation orelse break :blk .nil;
+            break :blk ast_data.typeExprToCtValue(env.alloc, ctx.interner, env.store, annotation) catch return MacroEvalError.OutOfMemory;
+        };
+        try appendOwnedReflectionResultValue(env.alloc, &result_list, entry);
+    }
+
+    const id = try env.store.alloc(env.alloc, .list, null);
+    return CtValue{ .list = .{ .alloc_id = id, .elems = result_list.items } };
 }
 
 /// Enumerate every public protocol declared in any of the source paths
@@ -5356,6 +5455,12 @@ fn appendReflectionTypeExpr(
             try appendReflectionTypeExpr(buf, paren.inner, interner, graph);
             try buf.char(')');
         },
+        // A type-position `unquote(expr)` splice awaiting quote
+        // substitution — only ever reflected when a macro body itself
+        // is being rendered (e.g. macro signature docs); the source
+        // slice above normally covers it, so this is the sourceless
+        // fallback spelling.
+        .unquote_expr => try buf.str("unquote(...)"),
     }
 }
 

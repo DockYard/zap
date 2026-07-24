@@ -7,7 +7,11 @@ pub struct Zap.Builder {
           version: "0.1.0",
           kind: :bin,
           root: &TestRunner.main/1,
-          paths: ["test/**/*_test.zap"],
+          # `<name>_test/` directories hold the fixtures of
+          # `<name>_test.zap` — compiled with the suite, never
+          # discovered as test structs (Zest.Runner only runs structs
+          # bearing generated Zest cases).
+          paths: ["test/**/*_test.zap", "test/**/*_test/*.zap"],
           deps: [%Zap.Dep{name: "zap_stdlib", path: "lib"}],
           optimize: :debug,
           runtime_concurrency: true,

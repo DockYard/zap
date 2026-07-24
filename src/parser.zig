@@ -5908,6 +5908,15 @@ pub const Parser = struct {
     }
 
     fn parseTypeTerm(self: *Parser) !*const ast.TypeExpr {
+        // `unquote(expr)` in type position — the type-level analogue of
+        // the `pub fn unquote(name)(...)` dynamic-name form (see
+        // `ast.TypeUnquoteExpr`). Contextual, exactly like the
+        // expression-position form: only the shape `unquote (` triggers
+        // it, so a type named `unquote` without a call never existed to
+        // collide with.
+        if (self.current.isUnquoteIdent(self.source) and self.peekNext() == .left_paren) {
+            return self.parseUnquoteType();
+        }
         switch (self.peek()) {
             .keyword_fn => return self.parseFunctionType(),
             .left_paren => return self.parseParenType(),
@@ -5931,6 +5940,22 @@ pub const Parser = struct {
                 return error.ParseError;
             },
         }
+    }
+
+    /// Parse `unquote(expr)` in TYPE position into the
+    /// `TypeExpr.unquote_expr` splice node. The inner expression is the
+    /// ordinary `Expr.unquote_expr` the expression grammar produces, so
+    /// the ast_data codec encodes both positions identically and the
+    /// macro engine's quote substitution needs no type-specific path.
+    fn parseUnquoteType(self: *Parser) !*const ast.TypeExpr {
+        const start = self.currentSpan();
+        const expr = try self.parseUnquoteExpr();
+        return self.create(ast.TypeExpr, .{
+            .unquote_expr = .{
+                .meta = .{ .span = ast.SourceSpan.merge(start, self.previousSpan()) },
+                .expr = expr,
+            },
+        });
     }
 
     /// Parse a function TYPE: `fn(param-types) -> return-type`.

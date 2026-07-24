@@ -14124,6 +14124,15 @@ fn remapTypeExpr(alloc: std.mem.Allocator, te: *ast.TypeExpr, remap: []const ast
             tpe.inner = mutable;
         },
         .never => {},
+        // A type-position `unquote(expr)` (macro-erased before
+        // resolution): the inner EXPRESSION carries interned ids, so it
+        // remaps through the ordinary expression remapper.
+        .unquote_expr => |*tue| {
+            const mutable = try alloc.create(ast.Expr);
+            mutable.* = tue.expr.*;
+            try remapExpr(alloc, mutable, remap);
+            tue.expr = mutable;
+        },
     }
 }
 

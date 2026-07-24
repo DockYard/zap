@@ -153,8 +153,9 @@ held responders with `:aborted`.
   `respond`/`stop` + by-name overloads; failure-semantics suites.
 - **P3 — timers**: `remind_in`/`forget` (pure Zap first: helper process
   over `receive … after`).
-- **P4 — `use Server` layer**: envelope synthesis from callback clauses,
-  entry generation, start functions, defaults.
+- **P4 — `use Server` layer (DONE, v1 scope — findings in §10)**:
+  callback-signature reflection, entry/boot/loop/close generation, start
+  functions, defaults. Envelope (`<Mod>.Mail`) synthesis deferred (§10).
 - **P5 — supervision + polish**: child-spec helper, guide chapter, docs.
 
 ## 10. P0 findings (2026-07-23) — status and remaining work
@@ -421,6 +422,121 @@ twice):**
   `compileTaggedVariantSwitch` → `Decision.switch_variant` →
   `lowerDecisionTreeForCase` activeTag + `scrutinee.VariantName`
   extraction; variant-name keyword quoting may be needed there too).
+
+**P4 findings (2026-07-24) — `use Server` SHIPPED at v1 scope
+(test/server/use_test.zap + test/server/use_test/ fixtures; harness
+30/0).**
+
+What `use Server` generates (single-request-type v1): `__using__`
+registers the `Server` before-compile hook; `__before_compile__` reads
+the using struct's callbacks via reflection — presence from
+`struct_functions(env)`, types from the NEW general intrinsic
+`function_clause_param_types(capture, param_index)` (R = respond/3
+param 0, responder type = param 1, state S = param 2, config C = init/1
+param 0) — and splices, for a struct `Mod`:
+
+- `@receives(Call(R))` + `pub fn zap_server_entry() -> Nil` (the spawn
+  target; delegates to boot).
+- `@receives(C)` + `pub fn zap_server_boot() -> Nil` — token-less
+  `receive { … }` decodes the config handshake as C through the
+  annotation (the generated `@receives` is LOAD-BEARING, proving
+  macro-generated attributes attach), then `case Mod.init(config)`:
+  `{:up, s}` → loop; `{:warming, step, s}` → `zap_server_warm` (only
+  when `warm/2` is declared — see defaults below); `{:down, reason}` →
+  `Process.exit_with(reason)`.
+- `pub fn zap_server_warm(step :: Atom, state :: S) -> Nil` (only when
+  `warm/2` exists): enacts the `Server.Next` verdict BEFORE any mail;
+  `{:idle, s}` currently = `{:continue, s}` (hibernation deferred).
+- `@receives(Call(R))` + `pub fn zap_server_loop(state :: S) -> Nil`:
+  token-less receive of the `Call(R)` envelope,
+  `(Server.responder_for(envelope) :: Server.Responder(REPLY))`, `case
+  Mod.respond(envelope.request, responder, state)` enacting all four
+  `Server.Response` verdicts, tail-recursing (TCO holds).
+- `pub fn zap_server_close(reason :: Atom, state :: S) -> Nil`: runs
+  `shutdown/2` when declared, then `:normal` RETURNS (clean exit —
+  `Process.exit_with` is abnormal-by-design and would kill a linked,
+  non-trapping caller; cost one debugging round) while any other
+  reason `Process.exit_with(reason)`s.
+- `start_link/1`, `start/1`, `start_monitor/1`: spawn the entry
+  (`Process.spawn_link` / `Process.spawn` / `Process.spawn_monitor`
+  with a macro-built qualified capture), send `config` as the
+  handshake (Supervisor.start_link precedent), and return
+  `(Pid.of(raw) :: Pid(Call(R)))` (+ the monitor ref). Wire stays
+  untagged: the config phase strictly precedes anyone else knowing the
+  pid; the loop phase carries only `Call(R)`.
+
+Generated names are `zap_server_*` (the Zest `zest_*` precedent):
+dunder names (`__server_entry__`) are UNCALLABLE by language policy
+("cannot call underscore-prefixed function").
+
+**v1 scope decisions (honest limits, all enforced LOUDLY via the new
+`macro_error` primitive rather than silently):**
+1. SINGLE request type: all `respond/3` clauses must agree on R
+   (macro_error otherwise). Full `<Mod>.Mail` envelope synthesis
+   (multi-request ask-arms + tell-arms + reminder arm) is deferred —
+   it needs per-clause envelope variants and a tagged wire.
+2. `perform/2` and `signal/2` are REJECTED at expansion when declared
+   (macro_error): serving them needs the Mail union / a trapping loop.
+   `Server.notify` remains available against hand-wired consumers.
+3. `respond/3` and `init/1` are REQUIRED (pub); missing ⇒ macro_error.
+4. No `warm/2` + a `{:warming, …}` verdict: since `Server.Boot` always
+   contains the warming member, the generated case must cover it, so
+   the no-warm arm exits loudly with `:missing_warm_callback` at
+   runtime (a compile-visible error is impossible without verdict-flow
+   analysis; a silent stub would mask the missing callback).
+5. Typed `Process.spawn(&Mod.zap_server_entry/0)` by USER code returns
+   an UNTYPED Pid this compile: hook-generated families enter the
+   scope graph only after expansion (runReCollectFunctions), so
+   call-site `function_get_attribute` reflection cannot see the
+   generated `@receives` during the same fixed-point run. The
+   generated starters are the supported (typed) entry points; the
+   annotation is still generated and load-bearing for the token-less
+   receives.
+6. Ack-less start: `start_link` returns after the handshake send (the
+   §3 "ack'd" refinement — parent blocking until init completes — is
+   P5 material alongside supervision).
+
+**Compiler primitives added for P4 (all general, no Zap names in
+Zig):**
+- `function_clause_param_types(capture, param_index)` intrinsic
+  (macro_eval.zig, reflect_source-gated; capability_inference entry):
+  per-clause declared param types as spliceable type AST; the
+  capture-resolution logic is shared with `function_get_attribute`
+  (`resolveCaptureFunctionFamily`).
+- `macro_error(message)` intrinsic: author-facing comptime failure
+  with an actionable message at the macro call site.
+- Type-position `unquote(expr)` (parser.zig `parseUnquoteType`,
+  `ast.TypeExpr.unquote_expr`, codec + resolver arms): quoted
+  declarations can splice COMPUTED types into any type position —
+  param annotations, return types, ascriptions, `Pid(Call(unquote(r)))`
+  nestings. Encodes as the SAME `{:unquote, …}` node as expression
+  unquotes, so quote substitution is shape-generic; both resolvers
+  reject an escaped instance; the type decoder rejects an
+  unsubstituted node (`InvalidCtValueShape`).
+- Attribute `type_expr` codec round-trip (ast_data.zig): `{:@, [],
+  [name, value|nil, type]}` third slot on encode + BOTH decoders —
+  `@receives(M)`-class attributes previously LOST their type through
+  any quote/decl round-trip.
+- Macro-built node tolerance in decoders: capture arity slots may be
+  evaluated-literal wrappers (`{0, [], nil}`), attr/capture name atoms
+  may carry the `:` literal prefix (`intern_atom`), and empty slots
+  arrive as the WRAPPED nil literal (`isNilCtSlot`). Unit tests for
+  all of the above live in ast_data.zig.
+
+**Defects found en route (root causes):**
+- `@receives(...)` written INSIDE a `quote` block parses as an
+  `__intrinsic__` EXPRESSION (the `@target(...)` statement form), not
+  an attribute — generated attributes must be make_call-built
+  (`Server.receives_attribute/1`) and spliced adjacent to their fn.
+- `Process.exit_with` always self-terminates ABNORMALLY (runtime.zig
+  `exit_with_reason` passes reason_kind=1): a generated close path
+  exiting `exit_with(:normal)` killed linked callers; `:normal` must
+  terminate by RETURNING.
+- Test-fixture placement: multi-struct test files violate
+  one-struct-per-file; the suite manifests gained the
+  `test/**/*_test/*.zap` fixture-directory glob (`<name>_test/`
+  directories hold the fixtures of `<name>_test.zap`; Zest.Runner
+  ignores them — no generated Zest cases).
 
 Gotcha log: `parseTypeTerm`'s error hint already advertises `{:ok, i64}`
 types; Stage/Stream deliberately use uniform-arity `{Atom, …}` tuples to

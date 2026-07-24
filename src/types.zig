@@ -11981,6 +11981,20 @@ pub const TypeChecker = struct {
                     .nil => TypeStore.NIL,
                 };
             },
+            // A type-position `unquote(expr)` is macro-erased: quote
+            // substitution replaces it with the spliced type before any
+            // resolution runs. Reaching the resolver means `unquote` was
+            // written outside a `quote { … }` body (or a macro never
+            // bound the spliced variable) — reject it with the real fix.
+            .unquote_expr => |ue| {
+                try self.addHardError(
+                    try std.fmt.allocPrint(self.allocator, "`unquote(...)` in a type annotation is only valid inside a macro's `quote {{ … }}` body, where the macro substitutes the spliced type", .{}),
+                    ue.meta.span,
+                    "type-position unquote escaped macro expansion",
+                    "move this annotation into a `quote { … }` body, or replace the splice with a concrete type",
+                );
+                return TypeStore.UNKNOWN;
+            },
             .paren => |pt| self.resolveTypeExpr(pt.inner),
             .map => |mt| {
                 // `%{K -> V, ...}` map type literal. We use the first

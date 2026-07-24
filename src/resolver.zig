@@ -166,8 +166,11 @@ pub const Resolver = struct {
             .paren => |pt| {
                 try self.resolveTypeExpr(pt.inner);
             },
-            // Variable, literal, never, struct_type — no resolution needed
-            .variable, .literal, .never, .struct_type => {},
+            // Variable, literal, never, struct_type — no resolution needed.
+            // A type-position `unquote(expr)` is macro-erased before the
+            // resolver runs; the type checkers reject any instance that
+            // escapes, so there is nothing to resolve here either.
+            .variable, .literal, .never, .struct_type, .unquote_expr => {},
         }
     }
 

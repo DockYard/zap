@@ -910,6 +910,19 @@ fn attributeDeclToCtValue(
     if (attr.value) |val| {
         try arg_vals.append(try exprToCtValue(alloc, interner, store, val));
     }
+    // Type-carrying attributes (`@receives(M)`, `@name :: T = value`)
+    // append the type as a THIRD slot — `{:@, [], [name, value|nil,
+    // type]}` — so the attribute round-trips through quote/decl codecs
+    // with its `type_expr` intact. A type-only attribute keeps an
+    // explicit nil value slot so the type slot's position is stable;
+    // legacy 1/2-element encodes (marker and value attributes) are
+    // unchanged.
+    if (attr.type_expr) |type_expr| {
+        if (attr.value == null) {
+            try arg_vals.append(.nil);
+        }
+        try arg_vals.append(try typeExprToCtValue(alloc, interner, store, type_expr));
+    }
     const args = try arg_vals.toCtList();
     return makeTuple3WithEmptyMetaAndArgs(alloc, store, .{ .atom = "@" }, args);
 }
@@ -2038,6 +2051,11 @@ fn deinitDecodedTypeExpr(alloc: Allocator, type_expr: *const ast.TypeExpr) void 
             deinitDecodedTypeExpr(alloc, paren.inner);
             deinitDecodedMeta(alloc, paren.meta);
         },
+        // Never DECODED: the type decoder rejects an escaped
+        // `{:unquote, …}` node (`InvalidCtValueShape`), so a decoded
+        // tree cannot contain this variant. Only its own meta would
+        // need release if that invariant ever changed.
+        .unquote_expr => |unquote| deinitDecodedMeta(alloc, unquote.meta),
     }
     alloc.destroy(mutable);
 }
@@ -3395,9 +3413,25 @@ fn ctValueToExprBudgeted(
 
     // Function reference: {:&, meta, [name, arity]}
     if (std.mem.eql(u8, form_name, "&")) {
-        if ((arg_elems.len == 2 or arg_elems.len == 3) and arg_elems[0] == .atom and arg_elems[1] == .int) {
-            const function_name = try interner.intern(arg_elems[0].atom);
-            const arity = try checkedCtInt(u32, arg_elems[1].int);
+        // The arity slot is a bare `.int` in parsed captures, but a
+        // macro-BUILT capture (`make_call("&", [intern_atom(name),
+        // 0, parts])`) carries its evaluated literal still in the
+        // `{0, [], nil}` wrapper — both are legitimate encodes.
+        const arity_slot: ?i64 = if (arg_elems.len >= 2) blk: {
+            if (arg_elems[1] == .int) break :blk arg_elems[1].int;
+            if (arg_elems[1] == .tuple and arg_elems[1].tuple.elems.len == 3 and
+                arg_elems[1].tuple.elems[0] == .int and arg_elems[1].tuple.elems[2] == .nil)
+            {
+                break :blk arg_elems[1].tuple.elems[0].int;
+            }
+            break :blk null;
+        } else null;
+        if ((arg_elems.len == 2 or arg_elems.len == 3) and arg_elems[0] == .atom and arity_slot != null) {
+            // Strip the AST atom-literal `:` prefix a macro-built name
+            // (`intern_atom(...)`) carries — parsed captures store the
+            // bare name.
+            const function_name = try interner.intern(ctFieldName(arg_elems[0]) orelse arg_elems[0].atom);
+            const arity = try checkedCtInt(u32, arity_slot.?);
             // Optional third element: the qualifying struct name as a
             // list of part atoms (see the encoder) — restores the
             // qualifier a `&Mod.Sub.fn/arity` capture carries.
@@ -3745,19 +3779,27 @@ fn ctValueToStmtBudgeted(
         }
         if (form == .atom and std.mem.eql(u8, form.atom, "@")) {
             if (args_val == .list and args_val.list.elems.len >= 1 and args_val.list.elems[0] == .atom) {
-                const attr_value: ?*const ast.Expr = if (args_val.list.elems.len >= 2)
+                const attr_value: ?*const ast.Expr = if (args_val.list.elems.len >= 2 and !isNilCtSlot(args_val.list.elems[1]))
                     try ctValueToExprBudgeted(alloc, interner, args_val.list.elems[1], budget)
                 else
                     null;
                 errdefer if (attr_value) |value_expr| deinitDecodedExpr(alloc, value_expr);
+                // Third slot: the attribute's `type_expr` (see
+                // `attributeDeclToCtValue`) — `@receives(M)`-class
+                // attributes carry their payload TYPE here.
+                const attr_type: ?*const ast.TypeExpr = if (args_val.list.elems.len >= 3 and !isNilCtSlot(args_val.list.elems[2]))
+                    try ctValueToTypeExprBudgeted(alloc, interner, args_val.list.elems[2], budget)
+                else
+                    null;
+                errdefer if (attr_type) |type_expr| deinitDecodedTypeExpr(alloc, type_expr);
                 const node_meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
                 errdefer deinitDecodedMeta(alloc, node_meta);
-                const attr_name = try interner.intern(args_val.list.elems[0].atom);
+                const attr_name = try interner.intern(ctFieldName(args_val.list.elems[0]) orelse args_val.list.elems[0].atom);
                 const decl = try alloc.create(ast.AttributeDecl);
                 decl.* = .{
                     .meta = node_meta,
                     .name = attr_name,
-                    .type_expr = null,
+                    .type_expr = attr_type,
                     .value = attr_value,
                 };
                 return .{ .attribute = decl };
@@ -3774,6 +3816,17 @@ fn ctFieldName(value: CtValue) ?[]const u8 {
         .string => |name| name,
         else => null,
     };
+}
+
+/// True when an encoded slot means "nothing here": either the bare
+/// `.nil` a hand-assembled encode stores, or the WRAPPED nil literal
+/// (`{nil, [], nil}`) a macro-evaluated `nil` argument arrives as
+/// (e.g. through `make_call`). Decoders that treat a slot as optional
+/// must accept both spellings.
+fn isNilCtSlot(value: CtValue) bool {
+    if (value == .nil) return true;
+    return value == .tuple and value.tuple.elems.len == 3 and
+        value.tuple.elems[0] == .nil and value.tuple.elems[2] == .nil;
 }
 
 /// Convert a CtValue to a statement list (for do/else blocks).
@@ -4526,6 +4579,12 @@ pub fn typeExprToCtValue(
             .bool_val => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .bool_val = v }, try emptyList(alloc, store), .nil),
             .nil => makeTuple3WithTemporaryChildren(alloc, store, .nil, try emptyList(alloc, store), .nil),
         },
+        // A type-position `unquote(expr)` encodes as the SAME
+        // `{:unquote, meta, [inner]}` node an expression-position
+        // unquote produces, so the macro engine's shape-generic quote
+        // substitution replaces it with the evaluated type encoding —
+        // no type-specific substitution path exists or is needed.
+        .unquote_expr => |v| exprToCtValue(alloc, interner, store, v.expr),
     };
 }
 
@@ -4563,6 +4622,17 @@ fn ctValueToTypeExprBudgeted(
         const args = value.tuple.elems[2];
 
         if (form == .atom) {
+            // An UNSUBSTITUTED `unquote(...)` reaching type decode means
+            // the splice escaped its quote context (a macro forgot to
+            // bind the variable, or `unquote` was written outside
+            // `quote`). Without this guard the generic named-type arm
+            // below would silently decode it as a type literally named
+            // `unquote` — reject it instead so the macro engine surfaces
+            // a malformed-expansion diagnostic at the offending macro.
+            if (std.mem.eql(u8, form.atom, "unquote")) {
+                return CtValueDecodeError.InvalidCtValueShape;
+            }
+
             if (std.mem.eql(u8, form.atom, "list") and args == .list and args.list.elems.len == 1) {
                 const elem = try ctValueToTypeExprBudgeted(alloc, interner, args.list.elems[0], budget);
                 errdefer deinitDecodedTypeExpr(alloc, elem);
@@ -5300,19 +5370,33 @@ fn ctValueToStructItemBudgeted(
         }
     }
 
-    // Attribute: {:@, meta, [:name]} or {:@, meta, [:name, value]}
+    // Attribute: {:@, meta, [:name]}, {:@, meta, [:name, value]}, or the
+    // type-carrying {:@, meta, [:name, value|nil, type]} (see
+    // `attributeDeclToCtValue`) — the third slot restores `type_expr`
+    // so generated `@receives(M)`-class attributes survive the codec.
+    // The name atom may carry the AST atom-literal `:` prefix when the
+    // node was macro-built (`make_call("@", [intern_atom(...), …])`),
+    // and a macro-built empty value slot arrives as the WRAPPED nil
+    // literal — both are stripped/skipped so the decoded attribute
+    // matches its source-declared shape.
     if (std.mem.eql(u8, form_name, "@")) {
         if (args == .list and args.list.elems.len >= 1 and args.list.elems[0] == .atom) {
-            const attr_value: ?*const ast.Expr = if (args.list.elems.len >= 2)
+            const attr_value: ?*const ast.Expr = if (args.list.elems.len >= 2 and !isNilCtSlot(args.list.elems[1]))
                 try ctValueToExprBudgeted(alloc, interner, args.list.elems[1], budget)
             else
                 null;
             errdefer if (attr_value) |value_expr| deinitDecodedExpr(alloc, value_expr);
-            const attr_name = try interner.intern(args.list.elems[0].atom);
+            const attr_type: ?*const ast.TypeExpr = if (args.list.elems.len >= 3 and !isNilCtSlot(args.list.elems[2]))
+                try ctValueToTypeExprBudgeted(alloc, interner, args.list.elems[2], budget)
+            else
+                null;
+            errdefer if (attr_type) |type_expr| deinitDecodedTypeExpr(alloc, type_expr);
+            const attr_name = try interner.intern(ctFieldName(args.list.elems[0]) orelse args.list.elems[0].atom);
             const decl = try alloc.create(ast.AttributeDecl);
             decl.* = .{
                 .meta = .{ .span = .{ .start = 0, .end = 0 } },
                 .name = attr_name,
+                .type_expr = attr_type,
                 .value = attr_value,
             };
             return .{ .attribute = decl };
@@ -6587,6 +6671,148 @@ test "function_ref round-trip keeps a local capture unqualified" {
     try std.testing.expect(back.function_ref.struct_name == null);
     try std.testing.expectEqualStrings("local_entry", interner.get(back.function_ref.function));
     try std.testing.expectEqual(@as(u32, 2), back.function_ref.arity);
+}
+
+test "function_ref decode accepts a macro-built capture" {
+    // `make_call("&", [intern_atom(name), 0, parts])` produces a
+    // capture whose name atom keeps the AST `:` literal prefix and
+    // whose arity is still in the evaluated-literal wrapper
+    // (`{0, [], nil}`). The decoder must accept that spelling —
+    // `use Server`'s generated starters spawn through such captures.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+
+    const empty_meta_elems = [_]CtValue{};
+    const empty_meta = CtValue{ .list = .{ .alloc_id = 0, .elems = &empty_meta_elems } };
+    const wrapped_arity_elems = [_]CtValue{ .{ .int = 0 }, empty_meta, .nil };
+    const wrapped_arity = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &wrapped_arity_elems } };
+    const part_elems = [_]CtValue{ .{ .atom = "Server" }, .{ .atom = "UseTest" } };
+    const parts = CtValue{ .list = .{ .alloc_id = 0, .elems = &part_elems } };
+    const arg_elems = [_]CtValue{ .{ .atom = ":zap_server_entry" }, wrapped_arity, parts };
+    const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &arg_elems } };
+    const tuple_elems = [_]CtValue{ .{ .atom = "&" }, empty_meta, args };
+    const value = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &tuple_elems } };
+
+    const back = try ctValueToExpr(alloc, &interner, value);
+    try std.testing.expect(back.* == .function_ref);
+    try std.testing.expectEqualStrings("zap_server_entry", interner.get(back.function_ref.function));
+    try std.testing.expectEqual(@as(u32, 0), back.function_ref.arity);
+    const back_name = back.function_ref.struct_name orelse return error.TestExpectedStructName;
+    try std.testing.expectEqual(@as(usize, 2), back_name.parts.len);
+}
+
+test "attribute type_expr round-trips through the stmt codec" {
+    // `@receives(M)` is a TYPE-carrying attribute; the codec stores the
+    // type as the third `{:@, [], [name, value|nil, type]}` slot so a
+    // quote round-trip (Zest-style generated declarations) preserves
+    // `type_expr`. Before this slot existed the encoder silently
+    // dropped the type and a generated `@receives` decoded as a bare
+    // marker.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const receives_type = try alloc.create(ast.TypeExpr);
+    receives_type.* = .{ .name = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .name = try interner.intern("i64"),
+        .args = &.{},
+    } };
+    const attr = try alloc.create(ast.AttributeDecl);
+    attr.* = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .name = try interner.intern("receives"),
+        .type_expr = receives_type,
+        .value = null,
+    };
+
+    const ct = try stmtToCtValue(alloc, &interner, &store, .{ .attribute = attr });
+    const item = (try ctValueToStructItem(alloc, &interner, ct)) orelse return error.TestExpectedItem;
+    try std.testing.expect(item == .attribute);
+    try std.testing.expectEqualStrings("receives", interner.get(item.attribute.name));
+    try std.testing.expect(item.attribute.value == null);
+    const back_type = item.attribute.type_expr orelse return error.TestExpectedTypeExpr;
+    try std.testing.expect(back_type.* == .name);
+    try std.testing.expectEqualStrings("i64", interner.get(back_type.name.name));
+}
+
+test "macro-built @receives attribute decodes with its type slot" {
+    // The `use Server` hook builds the annotation as
+    // `make_call("@", [intern_atom("receives"), nil, type])`: the name
+    // keeps the `:` literal prefix and the empty value slot arrives as
+    // the WRAPPED nil literal. Both must decode to a value-less
+    // type-carrying attribute.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+
+    const empty_meta_elems = [_]CtValue{};
+    const empty_meta = CtValue{ .list = .{ .alloc_id = 0, .elems = &empty_meta_elems } };
+    const wrapped_nil_elems = [_]CtValue{ .nil, empty_meta, .nil };
+    const wrapped_nil = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &wrapped_nil_elems } };
+    const call_args_elems = [_]CtValue{.{ .atom = "i64" }};
+    const call_args = CtValue{ .list = .{ .alloc_id = 0, .elems = &call_args_elems } };
+    const call_type_elems = [_]CtValue{ .{ .atom = "Call" }, empty_meta, call_args };
+    const call_type = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_type_elems } };
+    const arg_elems = [_]CtValue{ .{ .atom = ":receives" }, wrapped_nil, call_type };
+    const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &arg_elems } };
+    const tuple_elems = [_]CtValue{ .{ .atom = "@" }, empty_meta, args };
+    const value = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &tuple_elems } };
+
+    const item = (try ctValueToStructItem(alloc, &interner, value)) orelse return error.TestExpectedItem;
+    try std.testing.expect(item == .attribute);
+    try std.testing.expectEqualStrings("receives", interner.get(item.attribute.name));
+    try std.testing.expect(item.attribute.value == null);
+    const back_type = item.attribute.type_expr orelse return error.TestExpectedTypeExpr;
+    try std.testing.expect(back_type.* == .name);
+    try std.testing.expectEqualStrings("Call", interner.get(back_type.name.name));
+    try std.testing.expectEqual(@as(usize, 1), back_type.name.args.len);
+}
+
+test "type-position unquote encodes as the shared unquote node and rejects escaping decode" {
+    // `unquote(t)` in a type annotation must encode as the SAME
+    // `{:unquote, [], [inner]}` node an expression-position unquote
+    // produces (so quote substitution needs no type-specific path),
+    // and an UNSUBSTITUTED node reaching the type decoder must be
+    // rejected — not silently decoded as a type literally named
+    // `unquote`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const inner_var = try alloc.create(ast.Expr);
+    inner_var.* = .{ .var_ref = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .name = try interner.intern("state_type"),
+    } };
+    const inner_unquote = try alloc.create(ast.Expr);
+    inner_unquote.* = .{ .unquote_expr = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .expr = inner_var,
+    } };
+    const type_unquote = try alloc.create(ast.TypeExpr);
+    type_unquote.* = .{ .unquote_expr = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .expr = inner_unquote,
+    } };
+
+    const ct = try typeExprToCtValue(alloc, &interner, &store, type_unquote);
+    try std.testing.expect(ct == .tuple);
+    try std.testing.expect(ct.tuple.elems[0] == .atom);
+    try std.testing.expectEqualStrings("unquote", ct.tuple.elems[0].atom);
+
+    try std.testing.expectError(error.InvalidCtValueShape, ctValueToTypeExpr(alloc, &interner, ct));
 }
 
 test "ctValueToExpr rejects negative span metadata integers" {

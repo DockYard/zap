@@ -1518,6 +1518,7 @@ pub const TypeExpr = union(enum) {
     literal: TypeLiteralExpr,
     never: TypeNeverExpr,
     paren: TypeParenExpr,
+    unquote_expr: TypeUnquoteExpr,
 
     pub fn getMeta(self: *const TypeExpr) NodeMeta {
         return switch (self.*) {
@@ -1532,6 +1533,7 @@ pub const TypeExpr = union(enum) {
             .literal => |v| v.meta,
             .never => |v| v.meta,
             .paren => |v| v.meta,
+            .unquote_expr => |v| v.meta,
         };
     }
 };
@@ -1619,6 +1621,22 @@ pub const TypeParenExpr = struct {
     inner: *const TypeExpr,
 };
 
+/// `unquote(expr)` in TYPE position — the type-level analogue of the
+/// `pub fn unquote(name)(...)` dynamic-name form: inside a
+/// `quote { … }` body, a macro splices a COMPUTED type (an AST-encoded
+/// TypeExpr, e.g. from clause-signature reflection) into any position
+/// the type grammar reaches — parameter annotations, return types,
+/// ascriptions, `receive` tokens, `@receives(...)` payloads. The
+/// wrapped expression is the parsed `Expr.unquote_expr` node; the
+/// macro engine's quote substitution replaces the whole node with the
+/// evaluated type encoding, so a resolved program never contains this
+/// variant. The type resolvers reject any instance that escapes a
+/// quote context.
+pub const TypeUnquoteExpr = struct {
+    meta: NodeMeta,
+    expr: *const Expr,
+};
+
 // ============================================================
 // AST exhaustiveness tripwires
 // ============================================================
@@ -1655,7 +1673,12 @@ pub const TypeParenExpr = struct {
 // stampExpansionOnExpr, plus the StringId-free `remapExpr` no-op arm.
 const expected_expr_variants: usize = 42;
 const expected_pattern_variants: usize = 12;
-const expected_type_expr_variants: usize = 11;
+// 12 includes the type-position `unquote(expr)` splice
+// (`TypeUnquoteExpr`) — macro-erased before resolution; its visitors
+// are the exhaustive TypeExpr switches (both resolvers reject an
+// escaped instance) plus the ast_data codec (encodes to the same
+// `{:unquote, …}` node expression unquotes use).
+const expected_type_expr_variants: usize = 12;
 const expected_top_item_variants: usize = 16;
 
 test "ast.Expr variant count is locked" {

@@ -976,6 +976,11 @@ pub const MacroEngine = struct {
             return;
         }
 
+        if (std.c.getenv("ZAP_DEBUG_MACRO_ITEMS") != null) {
+            std.debug.print("[ZAP_DBG] non-declaration macro item: ", .{});
+            macro_eval_mod.debugPrintCtValue(value, 6);
+            std.debug.print("\n", .{});
+        }
         try self.reportNonDeclarationMacroOutput(output_source, span);
         unreachable;
     }
@@ -1978,6 +1983,11 @@ pub const MacroEngine = struct {
         span: ast.SourceSpan,
     ) !?ast.StructItem {
         return ast_data.ctValueToStructItem(self.allocator, self.interner, value) catch |err| {
+            if (std.c.getenv("ZAP_DEBUG_MACRO_ITEMS") != null) {
+                std.debug.print("[ZAP_DBG] malformed macro item ({s}): ", .{@errorName(err)});
+                macro_eval_mod.debugPrintCtValue(value, 8);
+                std.debug.print("\n", .{});
+            }
             try self.reportMalformedMacroCtValue("struct item", span, err);
             unreachable;
         };
@@ -5744,6 +5754,10 @@ fn stampExpansionTypeExprFrame(
         },
         .literal => |*v| stampMetaIfUnset(&v.meta, info),
         .never => |*v| stampMetaIfUnset(&v.meta, info),
+        .unquote_expr => |*v| {
+            stampMetaIfUnset(&v.meta, info);
+            try stack.append(allocator, .{ .expr = v.expr });
+        },
         .paren => |*v| {
             stampMetaIfUnset(&v.meta, info);
             try stack.append(allocator, .{ .type_expr = v.inner });
