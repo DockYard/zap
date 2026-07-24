@@ -446,8 +446,25 @@ pub const Collector = struct {
                         .value = attr.value,
                     });
                 },
-                .type_decl => |td| _ = try self.collectType(td, mod_scope),
-                .opaque_decl => |od| _ = try self.collectOpaque(od, mod_scope),
+                .type_decl => |td| {
+                    // A `type` alias CONSUMES the attributes queued before it
+                    // (its @doc), attaching them to the TYPE entry — without
+                    // this they stayed pending and mis-attached to the next
+                    // FUNCTION as a duplicate @doc (surfaced by the Server
+                    // verdict aliases, docs/server-design.md).
+                    const type_id = try self.collectType(td, mod_scope);
+                    for (pending_attrs.items) |pending_attr| {
+                        try self.graph.types.items[type_id].attributes.append(self.allocator, pending_attr);
+                    }
+                    pending_attrs = .empty;
+                },
+                .opaque_decl => |od| {
+                    const type_id = try self.collectOpaque(od, mod_scope);
+                    for (pending_attrs.items) |pending_attr| {
+                        try self.graph.types.items[type_id].attributes.append(self.allocator, pending_attr);
+                    }
+                    pending_attrs = .empty;
+                },
                 .struct_decl => |sd| try self.collectNestedStruct(sd, mod_scope),
                 .union_decl => |ed| _ = try self.collectUnion(ed, mod_scope),
                 .alias_decl => |ad| try self.collectAlias(ad, mod_scope),
