@@ -196,4 +196,49 @@ pub struct Server {
   pub fn stop(server :: Pid(message_type), reason :: Atom) -> Bool {
     Process.exit_signal(server, reason)
   }
+
+  @doc = """
+    Arms a named timer: after `delay_milliseconds` the CALLING process
+    receives `name` (an `Atom`) as an ordinary message. Returns the
+    `Server.Reminder` handle; cancel with `Server.forget`. Reminders
+    are one-shot — re-arm from the handler for periodic behavior. The
+    timer is a dedicated sleeper process parked on the scheduler's
+    timer wheel (no polling).
+    """
+
+  pub fn remind_in(delay_milliseconds :: i64, name :: Atom) -> Server.Reminder {
+    sleeper = Process.spawn(&Server.reminder_entry/0)
+    _owner_sent = Process.send(sleeper, Process.self().raw)
+    _delay_sent = Process.send((Pid.of(sleeper.raw) :: Pid(i64)), delay_milliseconds)
+    _name_sent = Process.send((Pid.of(sleeper.raw) :: Pid(Atom)), name)
+    %Server.Reminder{pid: sleeper}
+  }
+
+  @doc = """
+    Cancels a reminder — best-effort: a fire already in flight may
+    still deliver (Erlang `cancel_timer` semantics, no flush). Safe on
+    an already-fired reminder (the dead sleeper is a no-op kill).
+    """
+
+  pub fn forget(reminder :: Server.Reminder) -> Bool {
+    Process.kill(reminder.pid)
+  }
+
+  @doc = """
+    The reminder sleeper: handshakes its owner, delay, and name, parks
+    on the timer wheel for the delay, then delivers the name and exits.
+    """
+
+  pub fn reminder_entry() -> Nil {
+    owner_bits = Process.receive_raw(u64)
+    delay_milliseconds = receive i64 { d -> d }
+    name = receive Atom { n -> n }
+    _elapsed = receive i64 {
+      _never_sent -> 0
+    after
+      delay_milliseconds -> 0
+    }
+    _delivered = Process.send((Pid.of(owner_bits) :: Pid(Atom)), name)
+    nil
+  }
 }
