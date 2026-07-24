@@ -6797,6 +6797,20 @@ pub const IrBuilder = struct {
                 }
                 return null;
             },
+            // A SYNTHESIZED structural tagged-tuple union (the Server
+            // verdict shape): the variant named by a member's tag pays out
+            // the member tuple itself, so extraction locals seed ownership
+            // from the tuple's element types instead of `.trivial` — the
+            // same V11 class the declared-union arm above fixed.
+            .union_type => |union_type| {
+                for (union_type.members) |member_id| {
+                    const member = store.getType(member_id);
+                    if (member != .tuple) continue;
+                    const member_tag = member.tuple.tag orelse continue;
+                    if (member_tag == variant_name) return member_id;
+                }
+                return null;
+            },
             else => return null,
         }
     }
@@ -7711,12 +7725,28 @@ pub const IrBuilder = struct {
 
     fn isTypeOnlyOverloadGroup(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) bool {
         if (group.clauses.len < 2) return false;
-        for (group.clauses) |clause| {
+        for (group.clauses, 0..) |clause, clause_index| {
             if (clause.refinement != null) return false;
-            for (clause.params) |param| {
+            for (clause.params, 0..) |param, param_index| {
                 if (param.pattern) |pattern| {
                     switch (pattern.*) {
                         .bind, .wildcard => {},
+                        // An atom-literal parameter (`Server.request`'s
+                        // `:async`) stays compatible with typed-clause
+                        // dispatch when the position is discriminated by TYPE
+                        // alone — the clauses then disagree on param (and
+                        // usually return) types, which the shared-signature
+                        // runtime dispatcher cannot represent: its untyped
+                        // pattern matrix treats the sibling's typed param as
+                        // a catch-all wildcard that first-match-shadows the
+                        // literal clause, and its single signature takes the
+                        // first clause's return type. The literal itself is
+                        // enforced inside the clause's own entrypoint
+                        // (`buildTypedClauseEntrypoint`'s literal guard).
+                        .literal => |literal| {
+                            if (literal != .atom) return false;
+                            if (!self.atomLiteralParamIsTypeDiscriminated(group, clause_index, param_index, param.type_id)) return false;
+                        },
                         else => return false,
                     }
                 }
@@ -7730,6 +7760,36 @@ pub const IrBuilder = struct {
             }
         }
         return false;
+    }
+
+    /// A clause parameter carrying an atom-literal pattern is TYPE-
+    /// discriminated when the parameter itself is Atom-typed and every
+    /// sibling clause's parameter at the same position has a type that can
+    /// never hold an atom (a concrete scalar). Static clause routing (the
+    /// typechecker's cost-based selection, mirrored by
+    /// `selectTypeOnlyNamedClause`) then always sends atom arguments to this
+    /// clause and non-atom arguments elsewhere, so no cross-clause runtime
+    /// dispatch is needed at the position. A sibling typed Atom, as a type
+    /// variable, or as any other atom-capable type keeps the group on the
+    /// shared-signature pattern dispatcher.
+    fn atomLiteralParamIsTypeDiscriminated(
+        self: *const IrBuilder,
+        group: *const hir_mod.FunctionGroup,
+        literal_clause_index: usize,
+        param_index: usize,
+        literal_param_type: types_mod.TypeId,
+    ) bool {
+        const ts = self.type_store orelse return false;
+        if (ts.getType(literal_param_type) != .atom_type) return false;
+        for (group.clauses, 0..) |clause, clause_index| {
+            if (clause_index == literal_clause_index) continue;
+            if (param_index >= clause.params.len) continue;
+            switch (ts.getType(clause.params[param_index].type_id)) {
+                .int, .float, .bool_type, .string_type => {},
+                else => return false,
+            }
+        }
+        return true;
     }
 
     fn typeOnlyArgType(self: *const IrBuilder, arg: hir_mod.CallArg) hir_mod.TypeId {
@@ -7933,7 +7993,57 @@ pub const IrBuilder = struct {
         const single_clause = [_]hir_mod.Clause{clause.*};
         self.next_local = try self.computeMaxBindingLocalForClauses(single_clause[0..], clause.debug_span);
         try self.emitCanonicalParamLocals(params.items, null);
-        try self.emitClauseBindingsAndBody(clause);
+
+        // Atom-literal params (`:async`): static routing selected this clause
+        // by TYPE, but the literal itself is a runtime refinement — an atom
+        // argument other than the literal must clause-error, never silently
+        // take the body. Conditions are pure param reads, so they are hoisted
+        // above the guards; each literal nests the body one guard deeper with
+        // a `match_fail` fallthrough.
+        var literal_conditions: std.ArrayList(LocalId) = .empty;
+        defer literal_conditions.deinit(self.allocator);
+        for (clause.params, 0..) |param, param_index| {
+            const pattern = param.pattern orelse continue;
+            if (pattern.* != .literal or pattern.literal != .atom) continue;
+            const scrutinee_local = self.current_param_locals.get(@intCast(param_index)) orelse continue;
+            const condition_local = self.next_local;
+            self.next_local += 1;
+            try self.current_instrs.append(self.allocator, .{
+                .match_atom = .{
+                    .dest = condition_local,
+                    .scrutinee = scrutinee_local,
+                    .atom_name = self.interner.get(pattern.literal.atom),
+                },
+            });
+            try literal_conditions.append(self.allocator, condition_local);
+        }
+        if (literal_conditions.items.len == 0) {
+            try self.emitClauseBindingsAndBody(clause);
+        } else {
+            var body_frame = self.pushInstructionBuffer();
+            errdefer body_frame.discardAndRestore();
+            try self.emitClauseBindingsAndBody(clause);
+            var guarded_body = try body_frame.takeOwnedSliceAndRestore();
+            var condition_level = literal_conditions.items.len;
+            while (condition_level > 1) {
+                condition_level -= 1;
+                var wrap_frame = self.pushInstructionBuffer();
+                errdefer wrap_frame.discardAndRestore();
+                try self.current_instrs.append(self.allocator, .{
+                    .guard_block = .{ .condition = literal_conditions.items[condition_level], .body = guarded_body },
+                });
+                try self.current_instrs.append(self.allocator, .{
+                    .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
+                });
+                guarded_body = try wrap_frame.takeOwnedSliceAndRestore();
+            }
+            try self.current_instrs.append(self.allocator, .{
+                .guard_block = .{ .condition = literal_conditions.items[0], .body = guarded_body },
+            });
+            try self.current_instrs.append(self.allocator, .{
+                .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
+            });
+        }
         try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
         var entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
         errdefer if (entry_instrs_owner) |entry_instrs| self.allocator.free(entry_instrs);
@@ -21329,6 +21439,87 @@ test "IR build simple function" {
     try std.testing.expect(ir_program.functions.len > 0);
     try std.testing.expect(ir_program.functions[0].body.len > 0);
     try std.testing.expect(ir_program.functions[0].body[0].instructions.len > 0);
+}
+
+test "type-discriminated atom-literal clause group lowers to per-clause entrypoints with a literal guard" {
+    // `Server.request/3`'s shape: one clause discriminated by a scalar param
+    // TYPE (i64), a sibling by an atom LITERAL (`:async`). The shared-signature
+    // runtime dispatcher cannot represent this group — its untyped pattern
+    // matrix first-match-shadows the literal clause behind the typed clause's
+    // wildcard row, and its single signature takes the first clause's return
+    // type. The group must classify as a typed-clause overload: one entrypoint
+    // per clause, the literal enforced by a match_atom guard inside its own
+    // entrypoint.
+    const source =
+        \\pub struct Test {
+        \\  pub fn pick(mode :: i64) -> i64 {
+        \\    mode
+        \\  }
+        \\  pub fn pick(:async) -> Bool {
+        \\    true
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var type_store = try types_mod.TypeStore.init(alloc, parser.interner);
+    defer type_store.deinit();
+
+    var hir_builder = hir_mod.HirBuilder.init(alloc, parser.interner, &collector.graph, &type_store);
+    defer hir_builder.deinit();
+    const hir_program = try hir_builder.buildProgram(&program);
+
+    var ir_builder = IrBuilder.init(alloc, parser.interner);
+    ir_builder.type_store = &type_store;
+    defer ir_builder.deinit();
+    const ir_program = try ir_builder.buildProgram(&hir_program);
+
+    var typed_clause_entry: ?Function = null;
+    var literal_clause_entry: ?Function = null;
+    var shared_dispatcher_seen = false;
+    for (ir_program.functions) |function| {
+        if (std.mem.eql(u8, function.local_name, "pick__1__clause_0")) typed_clause_entry = function;
+        if (std.mem.eql(u8, function.local_name, "pick__1__clause_1")) literal_clause_entry = function;
+        if (std.mem.eql(u8, function.local_name, "pick__1")) shared_dispatcher_seen = true;
+    }
+    try std.testing.expect(typed_clause_entry != null);
+    try std.testing.expect(literal_clause_entry != null);
+    try std.testing.expect(!shared_dispatcher_seen);
+    try std.testing.expectEqual(@as(?u32, 0), typed_clause_entry.?.source_clause_index);
+    try std.testing.expectEqual(@as(?u32, 1), literal_clause_entry.?.source_clause_index);
+
+    // The literal clause's entrypoint gates its body on the atom: a
+    // match_atom condition, the body inside a guard_block, and a
+    // clause-error fallthrough for any other atom.
+    var saw_match_atom = false;
+    var saw_guard_block = false;
+    var saw_match_fail = false;
+    for (literal_clause_entry.?.body) |block| {
+        for (block.instructions) |instruction| {
+            switch (instruction) {
+                .match_atom => |match_instr| {
+                    if (std.mem.eql(u8, match_instr.atom_name, "async")) saw_match_atom = true;
+                },
+                .guard_block => saw_guard_block = true,
+                .match_fail => saw_match_fail = true,
+                else => {},
+            }
+        }
+    }
+    try std.testing.expect(saw_match_atom);
+    try std.testing.expect(saw_guard_block);
+    try std.testing.expect(saw_match_fail);
 }
 
 test "IR records pattern matrix budget diagnostics with source span" {

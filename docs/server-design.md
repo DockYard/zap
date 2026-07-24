@@ -197,6 +197,159 @@ payload, ARC/walker/exhaustiveness all proven):
    with parameter substitution + cycle detection) — the structural dedup in
    (2) makes every instantiation converge on one synthesized union.
 
+**MERGED-GATE REGRESSION (session 3, RESOLVED session 3b): NOT atom-id skew —
+cross-test-case pollution of the shared root-process mailbox.**
+Root cause (proven by env-gated kernel trace + per-seed determinism): the
+seeded shuffle made pass/fail 100% DETERMINISTIC PER SEED (never a timing
+race). Atom interning unifies by name correctly end-to-end (trace showed the
+helper exiting with the RIGHT term). The failing parent's `await_signal`
+consumed a STALE monitor `DOWN` (reason `:normal`) that Server.CoreTest's
+"closing" case fodder (`spawn_monitor(&noop_entry/0)`, never awaited) left
+queued in the ONE root process all Zest cases share — `:not_owner` was then
+NEWLY interned by the assert (hence the "skewed" ids; the debug print
+"fixing" it was seed luck; the ast_data `:`-prefix codec change was
+unrelated). Two variants, both fixed at the Zest per-case boundary
+(`lib/zest/case.zap` → `:zig.Zest.isolate_case()`):
+(1) stale mail already queued at case start → `zap_proc_mailbox_flush`
+(consumer-side drain, freed via the ordinary `zap_proc_envelope_free`,
+leak-exact immediately, resets the receive-mark);
+(2) straggler processes from a finished case delivering MID-case (fodder
+DOWN landing at the next case's first park — deterministic!) →
+`zap_proc_reap_other_processes` (sever root links, untrappable-kill every
+other live process, yield until sole survivor, THEN flush discards the
+wave's own DOWNs). Kernel unit test: abi.zig "per-case isolation …".
+Iso harness: 51/51 green across all previously-failing seeds + randoms.
+
+**(historical, superseded) MERGED-GATE REGRESSION (session 3, OPEN): task_test non-owner failure = ATOM-ID SKEW heisenbug.**
+Merged 1775/1: Concurrency.TaskTest 'await by a non-owner exits with
+:not_owner' got reason=10 vs :not_owner=250 (iso repro: 11 vs 15).
+Systematically ruled out: Task wire round-trip clean (fields survive);
+helper-side inputs correct (owner.raw/self().raw/exit_with all verified by
+probe); await/2 clone IR CORRECT (u64 compare clause_8 — new cost model
+picks the RIGHT width; old clause_3/i64 was a tie-win coincidence; branch
+shape correct). HEISENBUG: adding one `IO.puts("...#{Atom.to_string(reason)}")`
+to the test makes it PASS and prints not_owner — i.e. the exit-reason
+atom id and the test's `:not_owner` literal id UNIFY once an extra
+string/atom exists. Hypothesis: compile-time const_atom ids vs the
+runtime reason-atom registration table skew by N; the codec `:`-prefix
+change (atom-literal PATTERNS now encode as ':name') plausibly altered
+interner registration ORDER/content, exposing a latent id-unification
+fragility in the exit-reason path (reasons should unify BY NAME across
+the kernel boundary — check zap_register_reason_atom / last_signal_reason
+mapping in src/runtime/concurrency + where const_atom ids are assigned
+vs registered). NEXT PROBE (doesn't perturb the failing unit): keep
+task_owner_test byte-identical, add the Atom.to_string print in a NEW
+separate test file — if it still fixes the failure, the skew is global
+registration-order; then diff the atom-table construction with/without.
+Repro harness: .zig-cache/iso-server test/concurrency/task_owner_test.zap
+(currently has the print — REMOVE it to restore the failure).
+
+**P1 RESOLVED (2026-07-23, session 3): three stacked compiler defects fixed
+(delegated agent; all verified — harness 10/0 clean-cache, Gate 1 exit 0
+twice):**
+1. Type-discriminated atom-literal clause groups (`request/3`'s `:async`)
+   fell to the pattern-dispatch path where the UNTYPED matrix made the
+   `timeout :: i64` clause an all-wildcard row — first-match resolved BOTH
+   decision leaves to clause 0 (shared i64 signature vs Pending_i64 call
+   sites = the observed Sema error). Fix: isTypeOnlyOverloadGroup admits
+   atom-literal patterns when the position is type-discriminated
+   (atomLiteralParamIsTypeDiscriminated; tight scalar whitelist), and
+   buildTypedClauseEntrypoint enforces the literal at runtime via hoisted
+   match_atom + guard_block/match_fail. Regression test added in ir.zig.
+   (fn "1243" was the Process.call group id — clause entrypoints emit as
+   __clause_N fns via findFunctionBySourceClause; nothing dangles.)
+2. Overload-cost tie mis-selection: type-var unification cost 0 tied with
+   exact concrete matches; first-declared generic clause won. In
+   Server.notify's body, `Process.send(Pid(t), t)` beat the erased
+   `(Pid, t)` clause → t := Pid.Any → 'expected Pid_Any, found i64'. Fix:
+   unification match now costs 1 (exact 0 < generic 1 < widening ≥18) in
+   callMatchCostWithSubs. GLOBAL behavior change: exact-beats-generic on
+   ties — merged suite is the gate.
+3. Verdict payload empty-container slots: wrapTaggedTupleUnionTail now
+   threads member tuple slot types into payload elements via the existing
+   patchEmptyContainerTypesExpr, so `[]` in `{:reply, v, s, []}` lowers as
+   List(Server.Responder(i64)) not List(i64).
+   Plus: buildClause stamps literal-pattern params with their implicit
+   type (literalPatternType made pub — checker/hir agreement).
+   Deliberately not fixed (agent-flagged): pattern matrix still wildcards
+   typed params (fine for same-type groups); broader empty-`[]` composite
+   defects elsewhere; Pid_of__Pid_Pid_Any shape worth an eyeball later.
+
+**P1 progress log (2026-07-23, session 3 — LIVE INVESTIGATION STATE):**
+- FIXED + validated this session: (a) ARC V11 on verdict-union payload
+  extraction — `unionVariantPayloadHirType` gained a `.union_type` arm
+  (tagged member tuple = the variant payload); (b) same-named aliases in
+  different structs collided (bare `Next` in a test resolved to
+  `Server.Next` — first-name-match wins) — both `findTypeAliasEntry`s now
+  prefer the CURRENT struct scope before the global scan.
+- P1 test updated to idiomatic ascriptions: `(Server.request(c, -1) :: i64)`
+  and `(Server.request(c, 7, :async) :: Server.Pending(i64))` — an
+  UNASCRIBED return-only-generic call leaves the clone unresolvable
+  (pre-existing gap, deserves a diagnostic; matches Process.call corpus
+  idiom).
+- CURRENT WALL: `expected type 'Server_Pending_i64', found 'i64'` in
+  Server_CoreTest. Facts: mono clone `Server_CoreTest__Server_request__i64_i64__3`
+  (fn id 1179) is a match_atom dispatch wrapper whose BOTH arms (the
+  `:async` guard AND the timeout fallthrough) forward all 3 params to the
+  SAME fn id 1243 — wrong: the timeout clause forwards to Process.call/3
+  (returns i64), the :async clause is a multi-statement body returning
+  Pending(i64); both-arms-same-target means the mono clone's clause
+  bodies were unified/mis-substituted. fn ids 1241/1242/1243/1245 do NOT
+  appear in ZAP_DUMP_IR_FN sweeps (neighborhood 1240=Server__Pid_of,
+  1244=Process_monitor__Call_i64) yet 1243 resolves at ZIR (current error
+  is type mismatch, not a dangle) — suggesting they're built via
+  buildTypedClauseEntrypoint (type-only per-clause path, which may not
+  hit the pre-drop-verify dump) — i.e. request/3 may be classified
+  TYPE-ONLY (isTypeOnlyOverloadGroup at ir.zig:7726 sees the `:async`
+  param as type Atom + pattern null/bind?) AND ALSO built as a pattern
+  wrapper — two overlapping lowerings; the wrapper picked clause-entry
+  ids by (type-key) without clause discrimination. NEXT: (1) check what
+  hir Clause.params holds for the `:async` literal param (pattern kind at
+  ir level) and whether isTypeOnlyOverloadGroup returns true for
+  request/3's mono clone; (2) find where the wrapper's per-arm forward
+  target ids are chosen (likely monomorphize rewriting clause bodies to
+  call typed-clause entrypoints, keyed WITHOUT clause_index) and add the
+  clause discriminator; (3) probable same fix covers Process.call/3
+  (its 2 clauses differ by param TYPE so per-clause keying works there —
+  request/3's clauses share i64_i64 key, hence the collapse).
+  CONFIRMED since: TypedParam.pattern for `:async` is a `.literal`
+  MatchPattern → isTypeOnlyOverloadGroup correctly returns FALSE (its
+  else=>false arm) → request/3 lowers as a PATTERN group (hence the
+  match_atom wrapper). Therefore the defect is in MONOMORPHIZE's clone
+  construction for pattern groups: the i64_i64 clone (triggered from the
+  `:async` call site) carries a single-call body in BOTH clause slots —
+  one clause's rewritten body was substituted into every slot. fn 1243
+  never appears in ir-builder dumps (likely an id monomorphize assigned
+  to a nested/lifted body clone that was never built, with the Sema
+  type-mismatch firing before any dangle could). Start in
+  monomorphize.zig's group-clone construction (where a specialization
+  clones a MULTI-CLAUSE pattern group): verify each clause's body is
+  cloned from ITS OWN clause, and that nested per-body helper ids are
+  registered per clause.
+- Wrapped-up task refs: task #81 (V11) is DONE pending commit; #82 tracks
+  the gated double-commit.
+
+**P1 progress log (2026-07-23, session 2):**
+- Landed uncommitted: lib/server.zap (Boot/Next/Response tuple aliases as
+  in-struct `type` decls; request sync/timeout/:async clauses; response/1,2
+  mirroring Process.call/3's outcome tail; notify; respond;
+  responder_for; stop/1,2) + lib/server/{responder,pending,signal}.zap;
+  qualified cross-struct alias lookup in BOTH findTypeAliasEntry
+  (types.zig+hir.zig: dotted split at last dot, scope-matched entry);
+  collector fix: `.type_decl`/`.opaque_decl` arms now CONSUME pending
+  attributes onto the TYPE entry (alias @docs previously leaked onto the
+  next function as "duplicate @doc"). NOTE: @doc family attribution is by
+  NAME (not name+arity) — one doc per function name, all arities share.
+- P1 acceptance test drafted at iso-server test/server/core_test.zap
+  (hand-wired counter loop: sync request, :async+response, deferred
+  202 via held responders + Server.respond, closing, notify). BLOCKED on
+  an ARC verifier V11: `Server_CoreTest__loop__2` local %5 (the
+  `responder = (Server.responder_for(envelope) :: Server.Responder(i64))`
+  ascribed-generic-call local, used twice → copy_value) classified
+  .trivial — same V11 class as the campaign's case-abstract/union-payload
+  fixes (precedent: ir.zig effectiveTrackedHirType recovery). Fix the
+  classification source for ascribed generic-call locals, NOT the test.
+
 **P0 progress log (2026-07-23, session 2):**
 - CONSTRUCTION WORKS end-to-end: mixed-arity tagged-tuple-union values
   construct through case joins, return, and discard (probe green). Landed:
@@ -227,7 +380,28 @@ payload, ARC/walker/exhaustiveness all proven):
   TypeExpr (checker-recorded node/function type, or a shape-derived
   scrutinee inference: the fresh 3-tuple {Atom, tv, tv} matches the
   3-arity ARM PATTERN's shape, suggesting scrutinee-from-arms inference).
-  CORRECTION: that scrutinee analysis was CONTAMINATED — the instrumented
+  RESOLVED (session 2, later): dispatch WORKS end-to-end — 5/7 probe
+  green (both arms, mid-Atom payload bind, parametric alias). TWO final
+  defects fixed: (1) the AST pattern codec was LOSSY — `patternToCtValue`
+  encoded atom-literal patterns and binds identically (bare atom), and
+  the decoder's lowercase heuristic turned `{:continue, n}` arm patterns
+  into a bind named `continue` after any macro round-trip (Zest test
+  bodies!); fixed with the `:`-prefix convention exactly like atom
+  EXPRS (`prefixedAtomLiteralName`), keeping the legacy case heuristic
+  for old encodes. (2) The rerouted variant payload re-checked its own
+  tag (`match_atom` on payload slot 0) and failed at runtime; the
+  correct lowering wildcards the payload pattern's tag slot — the
+  variant dispatch already proves it (declared-union payloads never
+  re-check their discriminant either).
+  REMAINING for P1: QUALIFIED alias references (`Server.Next(state)`
+  from a DIFFERENT struct) don't resolve ("cannot find type named
+  `Verdict.AliasProbeTest.Next`") — bare in-struct alias refs work; the
+  Server stdlib aliases need cross-struct qualified lookup in the alias
+  resolution (types.zig findTypeAliasEntry + hir mirror). Also: the
+  exhaustive-union else-prong drop (fixed for declared unions) needs the
+  same coverage check for synthesized ZapTaggedUnion defs when a
+  catch-all `_` arm coexists with full tag coverage.
+  Historical note (superseded): that scrutinee analysis was CONTAMINATED — the instrumented
   run's probe was the construction-only variant; the {Atom, tv, tv}
   tuples were stdlib Stage `{:cont, …}` case patterns, and the silent
   union arm is likely a TypeExpr→TypeId MEMO hit (checker pre-populated a

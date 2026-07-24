@@ -5305,7 +5305,15 @@ pub const HirBuilder = struct {
                     sig.param_types[param_idx]
                 else
                     types_mod.TypeStore.UNKNOWN;
-            } else types_mod.TypeStore.UNKNOWN;
+            } else if (param.pattern.* == .literal)
+                // Literal patterns carry their type implicitly (`def foo(0)`,
+                // `(.., :async)`) — the exact mapping the type checker applies
+                // to clause signatures. HIR param types must agree with the
+                // checker's: the typed-clause overload classification
+                // (`ir.isTypeOnlyOverloadGroup`) discriminates clauses on them.
+                types_mod.TypeChecker.literalPatternType(param.pattern.literal)
+            else
+                types_mod.TypeStore.UNKNOWN;
 
             // #201 — for a closure-typed parameter the type checker may
             // have made the declared type effect-polymorphic (a fresh
@@ -5684,9 +5692,24 @@ pub const HirBuilder = struct {
                     if (t.elements.len > 0 and t.elements[0].* == .literal and t.elements[0].literal == .atom) {
                         if (self.taggedUnionMemberForTag(scrutinee_type, t.elements[0].literal.atom.value, t.elements.len) != null) {
                             const union_def_name = try self.taggedTupleUnionHirName(scrutinee_type);
+                            // Payload = this tuple pattern with the tag slot
+                            // WILDCARDED: the variant dispatch already proves
+                            // the tag (declared-union payload patterns never
+                            // re-check their discriminant either).
+                            const payload_elements = try self.allocator.alloc(*const ast.Pattern, t.elements.len);
+                            const head_wildcard = try self.create(ast.Pattern, .{
+                                .wildcard = .{ .meta = t.elements[0].getMeta() },
+                            });
+                            payload_elements[0] = head_wildcard;
+                            for (t.elements[1..], 1..) |element, element_index| {
+                                payload_elements[element_index] = element;
+                            }
+                            const payload_tuple = try self.create(ast.Pattern, .{
+                                .tuple = .{ .meta = t.meta, .elements = payload_elements },
+                            });
                             self.current_case_scrutinee_type = null;
                             defer self.current_case_scrutinee_type = scrutinee_type;
-                            const payload = try self.compilePatternBudgeted(pattern, budget);
+                            const payload = try self.compilePatternBudgeted(payload_tuple, budget);
                             return try self.create(MatchPattern, .{
                                 .tagged_variant_match = .{
                                     .receiver_name = union_def_name,
@@ -8662,9 +8685,58 @@ pub const HirBuilder = struct {
     /// types resolve via `name_to_type` earlier in the `.name` arm, so only
     /// aliases reach this lookup.
     fn findTypeAliasEntry(self: *const HirBuilder, name: ast.StringId) ?scope_mod.TypeId {
+        // Same-scope aliases FIRST — mirrors TypeChecker.findTypeAliasEntry
+        // (two structs may declare same-named aliases; bare refs resolve
+        // in their own struct before any global name match).
+        if (self.current_struct_scope) |current_scope| {
+            for (self.graph.types.items, 0..) |type_entry, idx| {
+                if (type_entry.name != name) continue;
+                if (type_entry.scope_id != current_scope) continue;
+                if (type_entry.kind == .type_alias) return @intCast(idx);
+            }
+        }
         for (self.graph.types.items, 0..) |type_entry, idx| {
             if (type_entry.name != name) continue;
             if (type_entry.kind == .type_alias) return @intCast(idx);
+        }
+        // QUALIFIED reference (`Server.Next`): split at the LAST dot,
+        // resolve the prefix to a struct, and find the alias declared in
+        // THAT struct's scope. Bare same-scope references resolve above;
+        // this is what lets user structs name stdlib verdict aliases
+        // (`-> Server.Next(state)`, docs/server-design.md).
+        const name_text = self.interner.get(name);
+        const last_dot = std.mem.lastIndexOfScalar(u8, name_text, '.') orelse return null;
+        if (last_dot == 0 or last_dot + 1 >= name_text.len) return null;
+        const struct_prefix = name_text[0..last_dot];
+        const alias_base = name_text[last_dot + 1 ..];
+        const alias_base_id = self.interner.lookupExisting(alias_base) orelse return null;
+        for (self.graph.structs.items) |struct_entry| {
+            var prefix_index: usize = 0;
+            var matches = true;
+            for (struct_entry.name.parts, 0..) |part, part_index| {
+                const part_text = self.interner.get(part);
+                if (prefix_index + part_text.len > struct_prefix.len or
+                    !std.mem.eql(u8, struct_prefix[prefix_index .. prefix_index + part_text.len], part_text))
+                {
+                    matches = false;
+                    break;
+                }
+                prefix_index += part_text.len;
+                if (part_index + 1 < struct_entry.name.parts.len) {
+                    if (prefix_index >= struct_prefix.len or struct_prefix[prefix_index] != '.') {
+                        matches = false;
+                        break;
+                    }
+                    prefix_index += 1;
+                }
+            }
+            if (!matches or prefix_index != struct_prefix.len) continue;
+            for (self.graph.types.items, 0..) |type_entry, idx| {
+                if (type_entry.name != alias_base_id) continue;
+                if (type_entry.scope_id != struct_entry.scope_id) continue;
+                if (type_entry.kind == .type_alias) return @intCast(idx);
+            }
+            return null;
         }
         return null;
     }
@@ -10526,6 +10598,13 @@ pub const HirBuilder = struct {
                 const payload = try self.create(Expr, expr.*);
                 const payload_mut: *Expr = @constCast(payload);
                 payload_mut.type_id = member_id;
+                // Thread the member tuple's slot types into the payload's
+                // elements: an empty container literal in a verdict slot
+                // (`{:reply, v, t, []}` against `{:reply, i64, i64,
+                // List(Responder)}`) must adopt the declared element type —
+                // otherwise it lowers at the IR default (`List(i64)`) and
+                // Sema rejects the union payload.
+                _ = try self.patchEmptyContainerTypesExpr(payload, member_id);
                 mut.kind = .{ .union_init = .{
                     .union_type_id = expected_type,
                     .variant_name = tag,

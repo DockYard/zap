@@ -115,6 +115,15 @@ pub struct Zest.Case {
 
     quote {
       :zig.Zest.begin_named_test(unquote(test_display_name))
+      # Per-case isolation: every case of a run executes sequentially in
+      # the ONE root process, so a finished case's leftovers would leak
+      # into this one — mail it left queued (a monitor DOWN nobody
+      # awaited) would be consumed by THIS case's receive/await_signal,
+      # and a process it left alive could deliver a straggler signal
+      # mid-case. The seeded shuffle demands order-independent cases:
+      # reap leftover processes, then start with a clean mailbox. No-op
+      # on non-concurrent targets.
+      _stale_mail_discarded = :zig.Zest.isolate_case()
       try {
         unquote(make_call(".", [env, generated_function_name]))()
       } rescue {

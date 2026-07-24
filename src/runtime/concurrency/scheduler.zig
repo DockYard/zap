@@ -1733,6 +1733,101 @@ pub const ProcessContext = struct {
         return context.scheduler.signalDemonitorFlush(context, ref);
     }
 
+    /// One consumer-side pop of the mailbox-flush discipline (the loop body
+    /// behind `zap_proc_mailbox_flush`, the per-test-case isolation
+    /// primitive): returns the oldest queued envelope — user message and
+    /// signal envelope alike — or null when the flush is COMPLETE, at which
+    /// point the receive-mark has been reset (every envelope a mark could
+    /// reference is gone, so a mark captured earlier must not survive
+    /// pointing at freed mail). The CALLER frees each returned envelope
+    /// through the ordinary receiver free (`zap_proc_envelope_free` — the
+    /// abi layer owns the payload ledger, which this kernel layer cannot
+    /// reach), making a live-process flush leak-exact IMMEDIATELY — unlike
+    /// the teardown drain, whose deferred copied-payload reclamation is
+    /// only sound because its process is dying and runtime-ledger teardown
+    /// follows.
+    ///
+    /// Owner-only (like every mailbox pop), callable only from the
+    /// process's own quantum. A producer mid-publish at the boundary
+    /// (`.transient_gap`) ends the flush: that envelope is new mail beyond
+    /// the flush boundary and stays queued for the next receive.
+    pub fn flushMailboxPop(context: *ProcessContext) ?*mailbox_module.Envelope {
+        const mailbox = &context.record.pcb.mailbox;
+        switch (mailbox.pop()) {
+            .envelope => |envelope| return envelope,
+            .empty, .transient_gap => {
+                mailbox.resetReceiveMark();
+                return null;
+            },
+        }
+    }
+
+    /// The inter-case isolation barrier (behind
+    /// `zap_proc_reap_other_processes`): sever every link the calling
+    /// process holds, send the untrappable kill to EVERY other live
+    /// process, and yield until the caller is the sole registered process —
+    /// at which point every victim's teardown, including the monitor
+    /// `DOWN`s it pushed into the caller's mailbox, has fully completed.
+    /// Returns the number of kill signals delivered (advisory: a victim
+    /// still alive when a later round re-walks the table is re-killed and
+    /// re-counted; a victim already mid-teardown dead-letters instead).
+    ///
+    /// Links are severed FIRST so the kill wave cannot cascade into the
+    /// (possibly non-trapping) caller: a victim dying `killed` propagates
+    /// to ITS links, and without the sever that set could include the
+    /// caller. The table is re-walked every round, so a victim that spawns
+    /// children mid-wave cannot escape — the newborns are killed on the
+    /// next round (a doomed parent stops spawning at its next safepoint,
+    /// so the rounds converge).
+    ///
+    /// Zest's per-case boundary runs this BEFORE the mailbox flush: first
+    /// nothing else may live (no straggler from a finished case can
+    /// deliver mid-case), then the mail the wave itself produced (the
+    /// reaped victims' `DOWN`s, trapped exits) is discarded with the rest
+    /// of the stale mail. Cases are order-shuffled by seed and therefore
+    /// REQUIRED to be order-independent; any process a finished case left
+    /// alive is garbage by that contract, exactly like its unconsumed
+    /// mail.
+    pub fn reapOtherProcesses(context: *ProcessContext) u64 {
+        const scheduler = context.scheduler;
+        const self_bits = context.record.pcb.pid.toBits();
+
+        // Sever all links (both sides, mirroring `signalUnlink`).
+        if (scheduler.signalRuntimePtr()) |sr| {
+            var link_node = context.record.pcb.signal_state.takeLinks();
+            while (link_node) |node| {
+                link_node = node.next;
+                const peer_pid = Pid.fromBits(node.pid_bits);
+                if (scheduler.pid_table.lookupSilent(peer_pid)) |peer_pcb| {
+                    const peer_record: *ProcessRecord = @fieldParentPtr("pcb", peer_pcb);
+                    if (peer_record.beginSend()) {
+                        defer peer_record.endSend();
+                        if (scheduler.pid_table.isAlive(peer_pid)) {
+                            _ = peer_pcb.signal_state.unlinkPeer(&sr.node_pool, self_bits);
+                        }
+                    }
+                }
+                sr.node_pool.free(node);
+            }
+        }
+
+        var kills_delivered: u64 = 0;
+        while (scheduler.pid_table.statistics().live_process_count > 1) {
+            var iterator = scheduler.pid_table.iterateLiveProcesses();
+            while (iterator.next()) |live| {
+                if (live.pid.toBits() == self_bits) continue;
+                if (context.killUntrappable(live.pid) == .delivered) {
+                    kills_delivered += 1;
+                }
+            }
+            if (scheduler.pid_table.statistics().live_process_count <= 1) break;
+            // Give the victims' cores (and this core's own run queue) the
+            // quanta their teardowns need.
+            context.yieldNow();
+        }
+        return kills_delivered;
+    }
+
     /// Cumulative correlated-scan visit count for THIS process's mailbox —
     /// the R8 O(1)-from-mark telemetry (`mailbox.zig`).
     pub fn correlatedScanVisits(context: *const ProcessContext) u64 {

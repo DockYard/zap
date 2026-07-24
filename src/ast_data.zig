@@ -950,7 +950,14 @@ pub fn patternToCtValue(
             .int => |lit| makeTuple3WithTemporaryChildren(alloc, store, .{ .int = lit.value }, try metaToList(alloc, store, lit.meta, null), .nil),
             .float => |lit| makeTuple3WithTemporaryChildren(alloc, store, .{ .float = lit.value }, try metaToList(alloc, store, lit.meta, null), .nil),
             .string => |lit| makeTuple3WithTemporaryChildren(alloc, store, .{ .string = interner.get(lit.value) }, try metaToList(alloc, store, lit.meta, null), .nil),
-            .atom => |lit| makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = interner.get(lit.value) }, try metaToList(alloc, store, lit.meta, null), .nil),
+            .atom => |lit| blk: {
+                // Prefix with ":" exactly like atom-literal EXPRS — the bare
+                // encoding collided with bind patterns, and the decoder's
+                // lowercase heuristic turned `{:continue, n}` arm patterns
+                // into a bind named `continue` after any macro round-trip.
+                const prefixed = try prefixedAtomLiteralName(alloc, interner, interner.get(lit.value));
+                break :blk makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = prefixed }, try metaToList(alloc, store, lit.meta, null), .nil);
+            },
             .bool_lit => |lit| makeTuple3WithTemporaryChildren(alloc, store, .{ .bool_val = lit.value }, try metaToList(alloc, store, lit.meta, null), .nil),
             .nil => |lit| makeTuple3WithTemporaryChildren(alloc, store, .nil, try metaToList(alloc, store, lit.meta, null), .nil),
         },
@@ -3916,7 +3923,16 @@ fn ctValueToPatternBudgeted(
                     return pat;
                 },
                 .atom => |name| {
-                    // Variable binding or atom pattern
+                    // A ":"-prefixed name is an atom LITERAL pattern (the
+                    // lossless encoding, mirroring atom-literal exprs).
+                    if (name.len > 0 and name[0] == ':') {
+                        const atom_id = try interner.intern(name[1..]);
+                        const pat = try alloc.create(ast.Pattern);
+                        pat.* = .{ .literal = .{ .atom = .{ .meta = meta, .value = atom_id } } };
+                        return pat;
+                    }
+                    // Variable binding or atom pattern (legacy bare encoding:
+                    // decide by case — lowercase/underscore reads as a bind).
                     if (name.len > 0 and (name[0] == '_' or std.ascii.isLower(name[0]))) {
                         const name_id = try interner.intern(name);
                         const pat = try alloc.create(ast.Pattern);

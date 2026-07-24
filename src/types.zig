@@ -1199,8 +1199,10 @@ pub const TypeStore = struct {
     }
 
     /// Score a call argument against an expected parameter type.
-    /// Exact compatibility is 0; widening fallback is 1 + bit delta; null
-    /// means the argument cannot satisfy the parameter.
+    /// Exact compatibility is 0; a type-var-unification match is 1 (less
+    /// specific than exact — see callMatchCostWithSubs); widening fallback
+    /// is 1 + bit delta; null means the argument cannot satisfy the
+    /// parameter.
     pub fn callMatchCost(self: *const TypeStore, actual: TypeId, expected: TypeId) TypeGraphError!?u32 {
         var subs = SubstitutionMap.init(self.allocator);
         defer subs.deinit();
@@ -1222,7 +1224,16 @@ pub const TypeStore = struct {
         // argument when the function/`Callable` shapes are equivalent.
         if (self.functionCallableEquiv(actual, expected)) return 0;
         if ((try self.containsTypeVars(expected)) or (try self.containsTypeVars(actual))) {
-            if (try self.unify(expected, actual, subs)) return 0;
+            // A match through type-variable unification is LESS SPECIFIC than
+            // an exact concrete match, so it must not tie with one at 0 — a
+            // tie falls to the first-declared clause, mis-selecting a generic
+            // clause over an exact concrete sibling. The canonical shape is
+            // `Process.send`'s `(Pid(t), t)` declared before the erased
+            // `(Pid, t)`: an erased-pid call unifies `t := Pid.Any` through
+            // the FIRST argument and stamps the message parameter with the
+            // `Pid.Any` marker type. Cost 1 keeps the specificity order
+            // exact (0) < generic (1) < widening (>= 18).
+            if (try self.unify(expected, actual, subs)) return 1;
             return null;
         }
         if (self.wideningCost(actual, expected)) |cost| return cost + 1;
@@ -6970,9 +6981,59 @@ pub const TypeChecker = struct {
     /// `name_to_type` earlier in the `.name` arm; only aliases need body
     /// substitution here.
     fn findTypeAliasEntry(self: *const TypeChecker, name: ast.StringId) ?scope_mod.TypeId {
+        // Same-scope aliases FIRST: two structs may declare same-named
+        // aliases (`Server.Next` vs a test's local `Next`), and a bare
+        // reference must resolve in its own struct before any global
+        // name match (surfaced by the Server verdict aliases).
+        if (self.currentStructScope()) |current_scope| {
+            for (self.graph.types.items, 0..) |type_entry, idx| {
+                if (type_entry.name != name) continue;
+                if (type_entry.scope_id != current_scope) continue;
+                if (type_entry.kind == .type_alias) return @intCast(idx);
+            }
+        }
         for (self.graph.types.items, 0..) |type_entry, idx| {
             if (type_entry.name != name) continue;
             if (type_entry.kind == .type_alias) return @intCast(idx);
+        }
+        // QUALIFIED reference (`Server.Next`): split at the LAST dot,
+        // resolve the prefix to a struct, and find the alias declared in
+        // THAT struct's scope. Bare same-scope references resolve above;
+        // this is what lets user structs name stdlib verdict aliases
+        // (`-> Server.Next(state)`, docs/server-design.md).
+        const name_text = self.interner.get(name);
+        const last_dot = std.mem.lastIndexOfScalar(u8, name_text, '.') orelse return null;
+        if (last_dot == 0 or last_dot + 1 >= name_text.len) return null;
+        const struct_prefix = name_text[0..last_dot];
+        const alias_base = name_text[last_dot + 1 ..];
+        const alias_base_id = self.interner.lookupExisting(alias_base) orelse return null;
+        for (self.graph.structs.items) |struct_entry| {
+            var prefix_index: usize = 0;
+            var matches = true;
+            for (struct_entry.name.parts, 0..) |part, part_index| {
+                const part_text = self.interner.get(part);
+                if (prefix_index + part_text.len > struct_prefix.len or
+                    !std.mem.eql(u8, struct_prefix[prefix_index .. prefix_index + part_text.len], part_text))
+                {
+                    matches = false;
+                    break;
+                }
+                prefix_index += part_text.len;
+                if (part_index + 1 < struct_entry.name.parts.len) {
+                    if (prefix_index >= struct_prefix.len or struct_prefix[prefix_index] != '.') {
+                        matches = false;
+                        break;
+                    }
+                    prefix_index += 1;
+                }
+            }
+            if (!matches or prefix_index != struct_prefix.len) continue;
+            for (self.graph.types.items, 0..) |type_entry, idx| {
+                if (type_entry.name != alias_base_id) continue;
+                if (type_entry.scope_id != struct_entry.scope_id) continue;
+                if (type_entry.kind == .type_alias) return @intCast(idx);
+            }
+            return null;
         }
         return null;
     }
@@ -8309,7 +8370,12 @@ pub const TypeChecker = struct {
         };
     }
 
-    fn literalPatternType(literal: ast.LiteralPattern) TypeId {
+    /// The implicit type a literal clause parameter carries (`def foo(0)`,
+    /// `(.., :async)`). Public because the HIR builder mirrors this exact
+    /// mapping when stamping clause param types — the typed-clause overload
+    /// classification (`ir.isTypeOnlyOverloadGroup`) keys on HIR param types
+    /// agreeing with the checker's clause signatures.
+    pub fn literalPatternType(literal: ast.LiteralPattern) TypeId {
         return switch (literal) {
             .int => TypeStore.I64,
             .float => TypeStore.F64,
@@ -18772,7 +18838,9 @@ test "generic tuple call matching requires structural arity and repeated lane co
     } });
 
     try std.testing.expectEqual(@as(?u32, null), try store.callMatchCost(four_i32_actual, two_lane_expected));
-    try std.testing.expectEqual(@as(?u32, 0), try store.callMatchCost(four_i32_actual, four_lane_expected));
+    // Cost 1, not 0: a type-var-unification match is less specific than an
+    // exact concrete match (see callMatchCostWithSubs).
+    try std.testing.expectEqual(@as(?u32, 1), try store.callMatchCost(four_i32_actual, four_lane_expected));
     try std.testing.expectEqual(@as(?u32, null), try store.callMatchCost(mixed_four_lane_actual, four_lane_expected));
 }
 

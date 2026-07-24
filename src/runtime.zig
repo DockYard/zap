@@ -4232,6 +4232,8 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_trap_exit(process: *anyopaque) callconv(.c) bool;
     extern fn zap_proc_exit_reason(process: *anyopaque, reason_kind: u8, reason_term: u64) callconv(.c) noreturn;
     extern fn zap_proc_await_signal(process: *anyopaque) callconv(.c) u64;
+    extern fn zap_proc_mailbox_flush(process: *anyopaque) callconv(.c) u64;
+    extern fn zap_proc_reap_other_processes(process: *anyopaque) callconv(.c) u64;
     extern fn zap_proc_next_event_kind(process: *anyopaque) callconv(.c) u64;
     extern fn zap_proc_install_dead_letter_sink(process: *anyopaque, reason_atoms_pointer: [*]const u32, reason_atoms_len: usize) callconv(.c) u64;
     extern fn zap_proc_release_dead_letter_sink(process: *anyopaque) callconv(.c) i32;
@@ -20291,6 +20293,33 @@ pub const Zest = struct {
             const secs: u32 = @intCast(@divTrunc(timeout_ms + 999, 1000));
             RuntimeOs.alarmSeconds(secs);
         }
+    }
+
+    /// Per-test-case process isolation (`lib/zest/case.zap` calls this right
+    /// after `begin_named_test`). Two steps, in order:
+    ///
+    ///  1. BARRIER (`zap_proc_reap_other_processes`): kill every process a
+    ///     finished case left alive and wait for their teardowns to
+    ///     complete — otherwise such a straggler can deliver a signal
+    ///     MID-case (e.g. a monitor-fodder child's `DOWN` landing at this
+    ///     case's first park) that a later `await_signal` consumes in
+    ///     place of the signal the case is actually waiting for.
+    ///  2. FLUSH (`zap_proc_mailbox_flush`): discard every envelope queued
+    ///     in the root/test process's mailbox — stale mail from finished
+    ///     cases plus the `DOWN`s the barrier's own kill wave produced.
+    ///
+    /// The seeded shuffle requires cases to be order-independent; a shared
+    /// root process otherwise leaks mailbox and process state across that
+    /// boundary. Returns the number of envelopes discarded; a no-op `0`
+    /// when the concurrency runtime is compiled out or no process quantum
+    /// is running (bare host-test binaries).
+    pub fn isolate_case() i64 {
+        if (comptime runtime_concurrency_active) {
+            const process = ZapConcurrencyKernel.zap_proc_current() orelse return 0;
+            _ = ZapConcurrencyKernel.zap_proc_reap_other_processes(process);
+            return @intCast(ZapConcurrencyKernel.zap_proc_mailbox_flush(process));
+        }
+        return 0;
     }
 
     pub fn check_timeout() bool {

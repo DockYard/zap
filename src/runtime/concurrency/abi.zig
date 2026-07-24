@@ -4707,6 +4707,44 @@ export fn zap_proc_await_signal_timeout(
     return ZapProcSignalWaitOutcome.timed_out;
 }
 
+/// Discard every envelope currently queued in the calling process's mailbox —
+/// user messages and signal envelopes alike — and reset the receive-mark.
+/// Each envelope is freed through the ordinary receiver free
+/// (`zap_proc_envelope_free`), so the flush is leak-exact IMMEDIATELY:
+/// copied user payloads and signal payloads return their ledger blocks now,
+/// an unadopted moved graph is reclaimed now. Returns the number discarded.
+///
+/// The per-test-case isolation primitive: Zest runs every case of a run
+/// sequentially in the ONE root process, so a finished case's
+/// legitimately-unconsumed mail (e.g. a monitor `DOWN` nobody awaited) must
+/// never be consumed by a later case's `receive`/`await_signal` — the seeded
+/// shuffle's order-independence contract demands each case start with clean
+/// mailbox state.
+export fn zap_proc_mailbox_flush(process: *anyopaque) callconv(.c) u64 {
+    const context = contextFromHandle(process);
+    var discarded: u64 = 0;
+    while (context.flushMailboxPop()) |envelope| {
+        zap_proc_envelope_free(@ptrCast(envelope));
+        discarded += 1;
+    }
+    return discarded;
+}
+
+/// The inter-case isolation BARRIER: sever the calling process's links, send
+/// the untrappable kill to every other live process, and yield until the
+/// caller is the sole registered process — every victim's teardown (and its
+/// `DOWN`/exit deliveries into the caller's mailbox) fully completed. Pair
+/// with a following `zap_proc_mailbox_flush` to discard the wave's own mail.
+/// Returns the number of kill signals delivered (advisory). See
+/// `ProcessContext.reapOtherProcesses` for the full contract; Zest's
+/// per-case boundary is the caller — a finished shuffled case's leftover
+/// processes are garbage by the order-independence contract, and one of them
+/// delivering a straggler signal mid-case is exactly the pollution the
+/// barrier exists to prevent.
+export fn zap_proc_reap_other_processes(process: *anyopaque) callconv(.c) u64 {
+    return contextFromHandle(process).reapOtherProcesses();
+}
+
 /// The `from` pid bits of the most recently `zap_proc_await_signal`-consumed
 /// signal (the exiting process for an exit, the monitored process for a `DOWN`).
 export fn zap_proc_last_signal_from(process: *anyopaque) callconv(.c) u64 {
@@ -6178,6 +6216,142 @@ test "abi: init → spawn → send → receive → exit round-trip through the C
     // and no teardown is classified as a kill.
     try testing.expectEqual(@as(u64, 2), stats.normal_exit_total);
     try testing.expectEqual(@as(u64, 0), stats.kill_total);
+    const envelope_stats = runtime_state.envelope_pool.statistics();
+    try testing.expectEqual(@as(u32, 0), envelope_stats.live_page_count);
+    try testing.expectEqual(@as(u32, 0), envelope_stats.abandoned_page_count);
+}
+
+/// Observations of the mailbox-flush test's in-process flow, threaded as the
+/// opaque process argument.
+const MailboxFlushProbe = struct {
+    /// The flusher's pid bits — the parked leftover's reply address for its
+    /// started-handshake (it must RUN before the reap: a process killed while
+    /// still QUEUED never runs its spawn trampoline, so its `SpawnClosure`
+    /// ledger block is swept only at deinit — the documented kill-while-queued
+    /// discipline — which would fail this test's leak-exactness probes).
+    flusher_bits: u64 = 0,
+    /// The kind of the oldest queued (unconsumed) envelope before the flush —
+    /// must be 2 (`DOWN`): the stale signal a finished Zest case leaves behind.
+    first_event_kind: u64 = 0,
+    /// Envelope count the flush discarded (the stale `DOWN` + one user message).
+    discarded: u64 = 0,
+    /// A second flush right after must be an exact no-op.
+    discarded_after: u64 = 0,
+    /// Reason of a FRESH `DOWN` consumed after the flush — the flushed mailbox
+    /// must keep delivering (registered `normal` term expected).
+    post_flush_reason: u64 = 0,
+    /// Kill signals the reap barrier delivered (the parked-forever leftover).
+    reaped: u64 = 0,
+    /// Envelopes the post-reap flush discarded (the reaped victim's `DOWN`,
+    /// guaranteed queued BEFORE the barrier returns).
+    discarded_after_reap: u64 = 0,
+    /// Ledger observability at each step (leak bisection).
+    ledger_after_queueing: usize = 0,
+    ledger_after_flush: usize = 0,
+    ledger_after_await: usize = 0,
+    ledger_after_reap_flush: usize = 0,
+    finished: bool = false,
+};
+
+fn mailboxFlushFodderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    _ = argument;
+    // Exits immediately — its normal-exit `DOWN` is the stale signal.
+}
+
+fn mailboxFlushParkedEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *MailboxFlushProbe = @ptrCast(@alignCast(argument.?));
+    // Started-handshake: prove this process RAN (its spawn trampoline freed
+    // the `SpawnClosure` ledger block) before the flusher reaps it.
+    const started: []const u8 = "parked-started";
+    std.debug.assert(zap_proc_send(process, probe.flusher_bits, started.ptr, started.len) == ZapProcStatus.ok);
+    // Park forever on a receive that never completes — the leftover-process
+    // straggler shape the reap barrier exists for. Only the barrier's kill
+    // ends it (the parked receive never returns).
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    unreachable; // nothing is ever sent — only the kill ends the park
+}
+
+fn mailboxFlushFlusherEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *MailboxFlushProbe = @ptrCast(@alignCast(argument.?));
+    const self_bits = zap_proc_self(process);
+    probe.flusher_bits = self_bits;
+    // Queue a SIGNAL envelope: monitor a fodder child that dies at once; its
+    // `DOWN` lands in this mailbox and is deliberately never consumed — the
+    // exact stale-mail shape of the Server.CoreTest "monitor fodder" case.
+    var fodder_ref: u64 = 0;
+    _ = zap_proc_spawn_monitor(mailboxFlushFodderEntry, null, &fodder_ref);
+    // Park until the `DOWN` is QUEUED, without consuming it.
+    probe.first_event_kind = zap_proc_next_event_kind(process);
+    // Queue a USER envelope behind it (a ledger-backed copied payload).
+    const stale_mail: []const u8 = "stale-user-mail";
+    std.debug.assert(zap_proc_send(process, self_bits, stale_mail.ptr, stale_mail.len) == ZapProcStatus.ok);
+    probe.ledger_after_queueing = payloadLedgerLiveBlockCount();
+
+    probe.discarded = zap_proc_mailbox_flush(process);
+    probe.discarded_after = zap_proc_mailbox_flush(process);
+    probe.ledger_after_flush = payloadLedgerLiveBlockCount();
+
+    // The flushed mailbox still delivers: a fresh monitor `DOWN` arrives and
+    // is consumed normally.
+    var second_ref: u64 = 0;
+    _ = zap_proc_spawn_monitor(mailboxFlushFodderEntry, null, &second_ref);
+    probe.post_flush_reason = zap_proc_await_signal(process);
+    probe.ledger_after_await = payloadLedgerLiveBlockCount();
+
+    // The BARRIER: a parked-forever leftover (the straggler shape) is
+    // reaped, its teardown completes before the barrier returns, and the
+    // following flush discards its started-handshake message plus its
+    // `DOWN`. The handshake (`next_event_kind` park until its message is
+    // queued) guarantees the leftover RAN before the kill — a
+    // killed-while-queued process never runs its spawn trampoline and its
+    // `SpawnClosure` ledger block would (by documented design) survive
+    // until deinit, which is not what this test measures.
+    var parked_ref: u64 = 0;
+    _ = zap_proc_spawn_monitor(mailboxFlushParkedEntry, probe, &parked_ref);
+    _ = zap_proc_next_event_kind(process);
+    probe.reaped = zap_proc_reap_other_processes(process);
+    probe.discarded_after_reap = zap_proc_mailbox_flush(process);
+    probe.ledger_after_reap_flush = payloadLedgerLiveBlockCount();
+    probe.finished = true;
+}
+
+test "abi: per-case isolation — mailbox flush discards queued signal + user mail leak-exactly, reap barrier ends a parked leftover" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = MailboxFlushProbe{};
+    const flusher_bits = zap_proc_spawn(mailboxFlushFlusherEntry, &probe);
+    try testing.expect(flusher_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    // The stale envelope was a queued-but-unconsumed monitor DOWN (kind 2).
+    try testing.expectEqual(@as(u64, 2), probe.first_event_kind);
+    // Exactly the stale DOWN + the stale user message were discarded, and
+    // exactly their two payload ledger blocks were live before the flush.
+    try testing.expectEqual(@as(usize, 2), probe.ledger_after_queueing);
+    try testing.expectEqual(@as(u64, 2), probe.discarded);
+    try testing.expectEqual(@as(u64, 0), probe.discarded_after);
+    // Post-flush signal delivery: the fresh DOWN carried the registered
+    // `normal` reason term.
+    try testing.expectEqual(@as(u64, 0xA1), probe.post_flush_reason);
+    // The reap barrier killed exactly the parked leftover, its teardown
+    // completed before the barrier returned, and the following flush
+    // discarded exactly its started-handshake message + its DOWN.
+    try testing.expectEqual(@as(u64, 1), probe.reaped);
+    try testing.expectEqual(@as(u64, 2), probe.discarded_after_reap);
+    // Leak-exact NOW at every step, not deferred to ledger teardown: every
+    // flushed payload (signal payloads + copied user payloads) returned its
+    // ledger block, and every envelope page retired.
+    try testing.expectEqual(@as(usize, 0), probe.ledger_after_flush);
+    try testing.expectEqual(@as(usize, 0), probe.ledger_after_await);
+    try testing.expectEqual(@as(usize, 0), probe.ledger_after_reap_flush);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
     const envelope_stats = runtime_state.envelope_pool.statistics();
     try testing.expectEqual(@as(u32, 0), envelope_stats.live_page_count);
     try testing.expectEqual(@as(u32, 0), envelope_stats.abandoned_page_count);

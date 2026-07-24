@@ -621,6 +621,15 @@ pub const Mailbox = struct {
         mailbox.receive_mark_ref = ref;
     }
 
+    /// Consumer side — clear the receive-mark and its ref binding. The
+    /// mailbox-flush discipline (`ProcessContext.flushMailboxPop`): a flush
+    /// frees every queued envelope, so a mark captured earlier must not
+    /// survive pointing at freed mail.
+    pub fn resetReceiveMark(mailbox: *Mailbox) void {
+        mailbox.receive_mark = .none;
+        mailbox.receive_mark_ref = 0;
+    }
+
     /// Whether `envelope` is correlated with `ref` under `match_kind`:
     /// a user reply stamped `correlation_ref == ref`, or the monitor
     /// `DOWN` whose signal payload carries `ref` — or, for the `_any`
