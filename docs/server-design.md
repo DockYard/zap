@@ -580,7 +580,8 @@ types; Stage/Stream deliberately use uniform-arity `{Atom, …}` tuples to
 AVOID this gap — do not regress their shape. `zig build zir-test` is NEVER
 run by the assistant (user runs it).
 
-**Socket.Server on Server (2026-07-24) — the first production consumer
+**(historical, superseded by the "true instance" block below)
+Socket.Server on Server (2026-07-24) — the first production consumer
 of `use Server`; harness 45/0 twice (all socket suites + the new
 manager suite), http_server example compiled AND live-served.**
 
@@ -665,6 +666,121 @@ values) into the classic OTP split built ON the `Server` abstraction:
   admissions/retirements/capacity/draining classification through
   `init`/`admitted`/`wait_for_slot`/`reap_signals`/`Probe` stats, the
   full-grace straggler drain, and the empty-pool fast drain.
+
+**Socket.Server as a true instance (2026-07-24) — the
+ThousandIsland/Ranch consumer shape; harness 46/0 twice (all socket
+suites re-expressed through the instance API + the manager-protocol
+suite), http_server example compiled AND live-served (/, /crash,
+fresh-pid /), Gate 1 exit 0.**
+
+The previous rearchitecture (61a4b65) moved pool STATE behind a
+`use Server` manager but left consumers writing their own accept loop
+against `Socket.Server`'s policy functions. That inversion is gone:
+`Socket.Server.start_link(&handler/0, options)` starts an INSTANCE that
+owns its listener(s), acceptor process(es), and handler spawning; the
+consumer surface is `probe`/`port`/`drain`/`stop` (thin wrappers over
+`Server.request`/monitor) against the returned handle.
+
+- **The handler-entry seam is the `Task.async` macro route.**
+  `start_link`/`start` are MACROS taking the per-connection handler as
+  a comptime capture; the expansion bakes it into a capture-less
+  closure — `fn() -> Nil { Socket.Server.acceptor_main(unquote(handler)) }`
+  — passed as a plain `fn() -> Nil` VALUE through `launch_linked` into
+  each spawned acceptor, which threads it through its loop params and
+  `Process.spawn_link(handler)`s it per accepted connection. No
+  closure ever crosses a process; the accepted socket still reaches
+  the handler by `send_move` + `receive Socket` adoption (the handoff
+  mechanism unchanged). Two expansion gotchas (re-)proven: a macro
+  CANNOT `@available_on`-gate itself (gate the expansion targets), and
+  a quote-introduced BINDING is not referenceable by later statements
+  of an expression-position expansion — single-evaluation of the
+  options expr therefore lives inside the concrete `launch_linked`/
+  `launch_unlinked` targets, not in a quote-bound local.
+- **Handle identity + link topology.** The handle IS the pool
+  manager's `Pid(Call(Socket.Server.Command))`; the manager is the
+  LINK HUB: `start_link` links it to the caller, and every acceptor
+  (spawned unlinked by `launch`) traps exits, handshakes
+  (manager-bits u64, then `Socket.ServerOptions`, then index i64 —
+  three untagged phases into a fresh mailbox), and links ITSELF to the
+  manager. Cascades: handler crash → reaped, isolated; acceptor crash
+  → manager dies → caller notified by link, siblings die `:noproc` on
+  their next request; manager crash → every acceptor's next request
+  exits `:noproc`; owner crash → instance collapses. Bind failure
+  kills the instance and the linked caller — a refused start is LOUD.
+- **Drain/stop semantics.** ONE shared pool per instance (not one per
+  acceptor): `Drain` marks draining with the configured grace, `Stop`
+  with grace 0; every acceptor observes the flag within one accept
+  poll via its per-turn `Probe`, closes its listener, waits out
+  `Report.sender_live` (its OWN handlers — the manager attributes
+  handlers to acceptors via `Server.Responder.reply_to`, the reified
+  caller identity, so no pid list ever crosses the wire), has the
+  manager `ForceClose` only ITS stragglers, reaps the victims, and
+  retires with `Drained`. The LAST `Drained` draws the `{:closing,…}`
+  verdict; the manager returns `:normal`. `drain(server)`/`stop(server)`
+  BLOCK on that exit via an internal monitor + correlated receive
+  (`receive_mark_prepare`/`bind` + `await_correlated` — the caller's
+  signal queue is never touched). Acceptors terminate the drain arm by
+  RETURNING (never `exit_with(:normal)` — abnormal-by-design, it would
+  kill the linked manager mid-close). `Server.stop(server)` (`:normal`
+  signal) is a no-op on the non-trapping manager — documented; the
+  instance stops are `Socket.Server.drain`/`stop`.
+- **Pool + capacity became BETTER under the shared manager.** ONE
+  manager serves the whole `pool_size` acceptor pool, so
+  `max_connections` is now an EXACT pool-wide budget (the "shared
+  counter process" refinement the old per-acceptor split deferred) —
+  `per_acceptor_cap` is DELETED (transient overshoot ≤ pool_size-1 in
+  the accept-vs-admit race window is documented). Port coordination
+  is protocol-internal: acceptor 0 binds (reuse_port when pool > 1)
+  and reports `Bound(port)`; siblings with an ephemeral configured
+  port poll `Probe` until it lands (each poll a parked request — no
+  signal-queue naps in the caller path, which could swallow a
+  trapping supervisor's signals); consumers read it via
+  `Socket.Server.port` (bounded request-poll). TLS rides an options
+  transport union (`Socket.Server.Transport.Tcp | Tls(Tls.ServerConfig)`,
+  a UNION-CONSTRUCTION field DEFAULT — works) dispatching the
+  bind/accept pair to `Tls.listen`/`Tls.accept`; TLS + pool > 1 exits
+  `:tls_pool_unsupported` (the tls_listen ABI carries no reuse_port).
+- **API delta.** Deleted: `Socket.ServerState` (the handle is the
+  typed manager pid), `init`, `admitted`, `reap_signals`, `draining?`,
+  `live_count`, `at_capacity?`, `wait_for_slot` (pub forms — all now
+  non-pub acceptor internals), `drain(state)` → `drain(server)`
+  (blocking, terminal), `wait_for_handlers`/`force_close_stragglers`/
+  `reap_victims` (internal), `options/3`, `default_options`,
+  `per_acceptor_cap`. Added: `start_link`/`start` macros,
+  `probe`, `port`, `stop`, `launch_linked`/`launch_unlinked`/
+  `acceptor_main` (pub expansion targets, doc-marked INTERNAL — the
+  `Task.async_start` precedent). `Socket.ServerOptions` rebuilt
+  around struct-field DEFAULTS (`%Socket.ServerOptions{address: …}`
+  is a complete literal): address (required), transport, pool_size,
+  backlog, accept_poll_ms, max_connections, shutdown_timeout_ms.
+  New types: `Socket.Server.Transport`, `Socket.Server.Handler`
+  (owner+pid pair in the pool); `Report` gained `sender_live`,
+  `grace_ms`, `port`; `Command` is now Bound/Admit/Reaped/Probe/
+  Drain/Stop/ForceClose/Drained. `Socket.Address.with_port` added
+  (sibling rebind at the discovered port).
+- **COMPILER DEFECT found + fixed (general gap, monomorphize.zig):**
+  a generic call whose argument is a DIRECT struct-field access
+  (`Process.kill(tracked.pid)` where `tracked = List.at(handlers, i)`)
+  bound NO type arguments: the field read was stamped UNKNOWN at HIR
+  time (its object's type was still a type var until List.at was
+  specialized), and `resolveCallArgumentType`/`effectiveExprType` had
+  local/param/call recoveries but NO `.field_get` recovery — the call
+  site stayed unrewritten, the un-instantiated generic was dropped,
+  and the dangling `call_named` misrouted through the ZIR builtin
+  fallback as `zap_runtime.Process.kill` (Sema: "zap_runtime has no
+  member named 'Process'", reported at the MODULE, 1:1 — a misleading
+  location that cost the bisection). Fix: `effectiveExprType` gained a
+  `.field_get` arm resolving the object's effective type and reading
+  the field's declared type off the store (`structFieldDeclaredType`,
+  handling both plain and `applied` struct types with parameter
+  substitution), and `resolveCallArgumentType` routes non-concrete
+  field_get args through it. Hoisting the field read to a local was
+  the diagnostic workaround — NOT kept; the stdlib uses the direct
+  field access.
+- Follow-up noted: a supervised-INSTANCE acceptance (supervisor child
+  = `Socket.Server.start_link`, restart on instance crash) is not yet
+  in the suites; the old suites' Supervisor wrapper only pinned
+  handler-crash isolation, which the instance tests cover without it.
 
 ## 11. Open questions (settle during P0/P4)
 

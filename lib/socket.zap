@@ -180,9 +180,10 @@ pub struct Socket {
     is `accept`ed by the ONE process that owns it, not shared. The
     acceptor/handler server pattern is therefore ONE process looping `accept` and
     handing each accepted `Socket` to a fresh handler by `Process.send_move`
-    (`controlling_process` — owner-executed handoff); `lib/socket/server.zap`
-    (`Socket.Server`) is the policy scaffold, and `Socket.Listener.close` (or the
-    owner's death) is what stops it.
+    (`controlling_process` — owner-executed handoff); `Socket.Server`
+    (`lib/socket/server.zap`) packages that whole pattern as a start-once
+    INSTANCE that owns its listener(s) and acceptor process(es), stopped by
+    `Socket.Server.drain`/`stop`.
 
     ## Examples
 

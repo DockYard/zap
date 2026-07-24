@@ -1,9 +1,10 @@
 @doc = """
-  The `Socket.Server.Manager` server state — the authoritative pool
-  bookkeeping that used to be threaded through the acceptor's loop as
-  plain data: the live handler pids, the draining flag, and the fixed
-  `Socket.ServerOptions`. It lives ONLY inside the manager process now;
-  acceptors (and anyone else holding a `Socket.ServerState` handle)
+  The `Socket.Server.Manager` server state — the authoritative
+  bookkeeping of one `Socket.Server` instance: the live handlers (each
+  tagged with the acceptor that owns it), the draining flag and the
+  grace in force, the first acceptor's bound port, how many acceptors
+  are still draining, and the instance's fixed `Socket.ServerOptions`.
+  It lives ONLY inside the manager process; acceptors and consumers
   observe and evolve it exclusively through `Socket.Server.Command`
   requests and their `Socket.Server.Report` replies.
   """
@@ -11,7 +12,10 @@
 @available_on(:network)
 
 pub struct Socket.Server.Pool {
-  live_pids :: List(Pid)
+  handlers :: List(Socket.Server.Handler)
   draining :: Bool
+  grace_ms :: i64
+  port :: i64
+  acceptors_live :: i64
   options :: Socket.ServerOptions
 }

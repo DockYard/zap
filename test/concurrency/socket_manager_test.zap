@@ -1,134 +1,129 @@
 pub struct Concurrency.SocketManagerTest {
   use Zest.Case
 
-  # The Socket.Server pool-manager protocol — the Server-based rearchitecture.
-  # `Socket.Server.init` starts a `Socket.Server.Manager` (a `use Server`
-  # struct) holding the authoritative pool state, and every policy function
-  # (`admitted`, `reap_signals`, `draining?`, `at_capacity?`, `live_count`,
-  # `wait_for_slot`, `drain`) is a typed `Server.request` carrying a
-  # `Socket.Server.Command` and collecting a `Socket.Server.Report` snapshot.
+  # The Socket.Server pool-manager protocol — the ONE wire behind the
+  # instance handle `Socket.Server.start_link` returns. This suite pins the
+  # protocol itself, NO sockets involved: the pool tracks handler PIDS, not
+  # fds, so plain parked processes stand in for connection handlers, and the
+  # TEST PROCESS plays the acceptor (every command that carries sender
+  # identity — Admit, ForceClose, Drained — is issued by us, so the manager
+  # attributes the handlers to us through the request's responder).
   #
-  # This suite pins the manager protocol itself — NO sockets involved: the
-  # pool tracks handler PIDS, not fds, so plain parked processes stand in for
-  # connection handlers. The acceptor role is played by the test process
-  # (it traps exits via `Socket.Server.init`, exactly as a real acceptor
-  # does), so every signal-classification path — handler retirement vs a
-  # non-handler shutdown order — is driven end to end through the manager.
+  # What this pins: admissions and retirements evolve the live set; the
+  # capacity verdict is a pool-wide exact budget; a Reaped from a non-handler
+  # is a shutdown order; Drain keeps the configured grace while Stop zeroes
+  # it; ForceClose kills the SENDER's handlers without emptying the pool
+  # (retirement stays single-sourced on the signal path); and the last
+  # acceptor's Drained draws the {:closing, …} verdict — the manager replies
+  # the final snapshot and exits `:normal`, harming no linked process.
 
-  describe("Socket.Server pool manager (Server-based)") {
-    test("admissions, retirements, capacity, and the drain order evolve the pool through the manager protocol") {
-      grace = 600
-      state = Socket.Server.init(Socket.Server.options(50, 2, grace))
+  describe("Socket.Server pool manager protocol (the instance's one wire)") {
+    test("admissions, retirements, capacity, sender identity, and the drained close evolve the pool through commands") {
+      _trapped = Process.trap_exit(true)
+      manager = Socket.Server.Manager.start_link(%Socket.ServerOptions{address: Socket.Address.loopback(0), max_connections: 2, shutdown_timeout_ms: 600})
 
-      # Fresh pool: empty, serving, under cap.
-      assert(Socket.Server.live_count(state) == 0)
-      assert(Socket.Server.draining?(state) == false)
-      assert(Socket.Server.at_capacity?(state) == false)
+      # Fresh pool: empty, serving, under cap, no port, configured grace armed.
+      fresh = (Server.request(manager, Socket.Server.Command.Probe) :: Socket.Server.Report)
+      assert(fresh.live == 0)
+      assert(fresh.sender_live == 0)
+      assert(fresh.draining == false)
+      assert(fresh.at_capacity == false)
+      assert(fresh.port == 0)
+      assert(fresh.grace_ms == 600)
 
-      # Admit two parked handlers — the pool reaches its cap of 2.
+      # Bound: the first acceptor's OS-assigned port surfaces in the snapshot.
+      bound = (Server.request(manager, Socket.Server.Command.Bound(4242)) :: Socket.Server.Report)
+      assert(bound.port == 4242)
+
+      # Admit two parked handlers as OUR OWN — live and sender_live track
+      # together (one acceptor), and the cap of 2 is reached exactly.
       first_handler = Process.spawn_link(&Concurrency.SocketManagerTest.parked_handler_entry/0)
       second_handler = Process.spawn_link(&Concurrency.SocketManagerTest.parked_handler_entry/0)
-      admitted_once = Socket.Server.admitted(state, first_handler)
-      assert(Socket.Server.live_count(admitted_once) == 1)
-      assert(Socket.Server.at_capacity?(admitted_once) == false)
-      admitted_twice = Socket.Server.admitted(admitted_once, second_handler)
-      assert(Socket.Server.live_count(admitted_twice) == 2)
-      assert(Socket.Server.at_capacity?(admitted_twice) == true)
+      admitted_once = (Server.request(manager, Socket.Server.Command.Admit(first_handler)) :: Socket.Server.Report)
+      assert(admitted_once.live == 1)
+      assert(admitted_once.sender_live == 1)
+      assert(admitted_once.at_capacity == false)
+      admitted_twice = (Server.request(manager, Socket.Server.Command.Admit(second_handler)) :: Socket.Server.Report)
+      assert(admitted_twice.live == 2)
+      assert(admitted_twice.sender_live == 2)
+      assert(admitted_twice.at_capacity == true)
 
-      # Release the first handler: its EXIT arrives as a trapped signal and is
-      # reaped into a RETIREMENT (`wait_for_slot` consumes it) — the slot
-      # frees, and a handler exit never marks the pool draining.
+      # Release the first handler: its EXIT arrives as a trapped signal, and
+      # reaping it RETIRES the handler — freeing the slot, never draining.
       _released = Process.send((Pid.of(first_handler.raw) :: Pid(i64)), (1 :: i64))
-      assert(Concurrency.SocketManagerTest.await_live(admitted_twice, 1, Process.monotonic_millis() + 5000))
-      assert(Socket.Server.at_capacity?(admitted_twice) == false)
-      assert(Socket.Server.draining?(admitted_twice) == false)
+      _handler_exit = Process.await_signal()
+      retired = (Server.request(manager, Socket.Server.Command.Reaped(Process.last_signal_from())) :: Socket.Server.Report)
+      assert(retired.live == 1)
+      assert(retired.sender_live == 1)
+      assert(retired.at_capacity == false)
+      assert(retired.draining == false)
 
-      # A shutdown order — an exit signal from a NON-handler — marks the pool
-      # draining once `reap_signals` classifies it.
-      orderer = Process.spawn(&Concurrency.SocketManagerTest.shutdown_orderer_entry/0)
-      _target = Process.send((Pid.of(orderer.raw) :: Pid(u64)), Process.self().raw)
-      assert(Concurrency.SocketManagerTest.await_draining(admitted_twice, Process.monotonic_millis() + 5000))
+      # A Reaped from a NON-handler (any untracked pid) is a shutdown order:
+      # the pool marks draining, keeping the configured grace in force.
+      stranger = Process.spawn(&Concurrency.SocketManagerTest.parked_handler_entry/0)
+      ordered = (Server.request(manager, Socket.Server.Command.Reaped(stranger)) :: Socket.Server.Report)
+      assert(ordered.draining == true)
+      assert(ordered.grace_ms == 600)
+      _stranger_released = Process.send((Pid.of(stranger.raw) :: Pid(i64)), (1 :: i64))
 
-      # Drain: the surviving handler never finishes, so the full grace elapses
-      # and the straggler is force-killed; the drain tail closes the manager,
-      # so the returned state is TERMINAL.
-      started = Process.monotonic_millis()
-      _drained = Socket.Server.drain(admitted_twice)
-      elapsed = Process.monotonic_millis() - started
-      assert(elapsed >= grace)
-      assert(elapsed < grace + 3000)
+      # Stop zeroes the grace — the immediate force-close posture.
+      stopped = (Server.request(manager, Socket.Server.Command.Stop) :: Socket.Server.Report)
+      assert(stopped.draining == true)
+      assert(stopped.grace_ms == 0)
+
+      # ForceClose kills OUR still-live handler (untrappable) but does NOT
+      # empty the pool: the victim's EXIT comes back through Reaped, keeping
+      # retirement single-sourced on the signal path.
+      force = (Server.request(manager, Socket.Server.Command.ForceClose) :: Socket.Server.Report)
+      assert(force.live == 1)
+      _victim_exit = Process.await_signal()
+      emptied = (Server.request(manager, Socket.Server.Command.Reaped(Process.last_signal_from())) :: Socket.Server.Report)
+      assert(emptied.live == 0)
+      assert(emptied.sender_live == 0)
+
+      # The last acceptor's Drained (pool_size defaulted to 1) closes the
+      # manager: the closing reply is the final snapshot, and the manager
+      # exits `:normal` — observed as both the monitor DOWN and the trapped
+      # link EXIT, neither harming this linked, trapping test process.
+      _watch = Process.monitor(manager)
+      final = (Server.request(manager, Socket.Server.Command.Drained) :: Socket.Server.Report)
+      assert(final.live == 0)
+      first_signal = Process.await_signal()
+      second_signal = Process.await_signal()
+      assert(first_signal == :normal)
+      assert(second_signal == :normal)
 
       _untrapped = Process.trap_exit(false)
     }
 
-    test("drain on an empty pool returns without waiting out the grace") {
-      state = Socket.Server.init(Socket.Server.options(50, 0, 2000))
-      assert(Socket.Server.live_count(state) == 0)
-      assert(Socket.Server.at_capacity?(state) == false)
+    test("a Drain order keeps the configured grace, and an empty instance closes without waiting it out") {
+      _trapped = Process.trap_exit(true)
+      manager = Socket.Server.Manager.start_link(%Socket.ServerOptions{address: Socket.Address.loopback(0), shutdown_timeout_ms: 2000})
+
       started = Process.monotonic_millis()
-      _drained = Socket.Server.drain(state)
+      ordered = (Server.request(manager, Socket.Server.Command.Drain) :: Socket.Server.Report)
+      assert(ordered.draining == true)
+      assert(ordered.grace_ms == 2000)
+
+      # The grace is ACCEPTOR policy (how long in-flight handlers may run) —
+      # the manager itself closes as soon as its acceptors have retired.
+      final = (Server.request(manager, Socket.Server.Command.Drained) :: Socket.Server.Report)
+      assert(final.live == 0)
       elapsed = Process.monotonic_millis() - started
       assert(elapsed < 1500)
+
+      close_signal = Process.await_signal()
+      assert(close_signal == :normal)
       _untrapped = Process.trap_exit(false)
     }
   }
 
   # A parked handler: occupies its pool slot until released with any i64
-  # (clean retirement) or force-killed by the drain straggler step.
+  # (clean retirement) or force-killed by the ForceClose straggler step.
   pub fn parked_handler_entry() -> Nil {
     _released = receive i64 {
       release -> release
     }
     nil
-  }
-
-  # The "supervisor terminating the acceptor" stand-in: delivers a :shutdown
-  # exit signal to the pid whose raw bits it is handed. Spawned UNLINKED so
-  # its own exit never reaches the test process's signal queue.
-  pub fn shutdown_orderer_entry() -> Nil {
-    target_bits = Process.receive_raw(u64)
-    _ordered = Process.exit_signal((Pid.of(target_bits) :: Pid(i64)), :shutdown)
-    nil
-  }
-
-  # Park in `wait_for_slot` turns until the live count settles to `target`
-  # (retirement signals arrive asynchronously; `wait_for_slot` consumes and
-  # reports exactly the signals a capacity-parked acceptor would).
-  fn await_live(state :: Socket.ServerState, target :: i64, deadline_ms :: i64) -> Bool {
-    case Socket.Server.live_count(state) == target {
-      true -> true
-      false ->
-        case Process.monotonic_millis() >= deadline_ms {
-          true -> false
-          false ->
-            {
-              _waited = Socket.Server.wait_for_slot(state)
-              Concurrency.SocketManagerTest.await_live(state, target, deadline_ms)
-            }
-        }
-    }
-  }
-
-  # Probe `reap_signals` until the shutdown order has been classified into
-  # the draining flag (bounded; naps on the mailbox, never the signal queue,
-  # so no retirement signal is swallowed outside the policy functions).
-  fn await_draining(state :: Socket.ServerState, deadline_ms :: i64) -> Bool {
-    _reaped = Socket.Server.reap_signals(state)
-    case Socket.Server.draining?(state) {
-      true -> true
-      false ->
-        case Process.monotonic_millis() >= deadline_ms {
-          true -> false
-          false ->
-            {
-              _napped = receive i64 {
-                never_sent -> never_sent
-              after
-                5 -> (0 :: i64)
-              }
-              Concurrency.SocketManagerTest.await_draining(state, deadline_ms)
-            }
-        }
-    }
   }
 }

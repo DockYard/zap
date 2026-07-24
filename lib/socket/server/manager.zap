@@ -1,29 +1,39 @@
 @doc = """
-  The pool MANAGER — the `Server`-based half of the acceptor/handler
-  topology. `Socket.Server` is built ON TOP of the generic `Server`
-  abstraction through this struct: one manager process per acceptor
-  holds the authoritative pool state (`Socket.Server.Pool`) and serves
-  the typed `Socket.Server.Command` protocol via `use Server` (v1
-  codegen — a single request type, every reply the
-  `Socket.Server.Report` snapshot), while the ACCEPTOR process stays
-  free to BLOCK where only it can: in `Socket.accept` (it owns the
-  listener fd) and in its signal waits (handlers are `spawn_link`ed to
-  IT, so their EXITs — and the supervisor's shutdown order — are
-  delivered to its signal queue). The acceptor-side policy functions in
-  `Socket.Server` are exactly the translations from those observations
-  into requests against this server.
+  The pool MANAGER — the `Server`-based heart of a `Socket.Server`
+  instance, and the process behind the handle `Socket.Server.start_link`
+  returns. One manager per instance holds the authoritative pool state
+  (`Socket.Server.Pool`) and serves the typed `Socket.Server.Command`
+  protocol via `use Server` (v1 codegen — a single request type, every
+  reply the `Socket.Server.Report` snapshot), while the instance's
+  ACCEPTOR processes stay free to BLOCK where only they can: in
+  `Socket.accept`/`Tls.accept` (each owns its listener fd) and in their
+  signal waits (handlers are `spawn_link`ed to their acceptor, so
+  handler EXITs are delivered there). The acceptors translate every
+  observation — an accepted connection, a reaped signal, a drain
+  deadline — into a request against this server; consumers drive the
+  SAME protocol through `Server.request`/`Socket.Server.probe`/`drain`/
+  `stop`.
 
-  Start it through the generated `start_link(options)` — that is what
-  `Socket.Server.init` does, right after trapping exits, so a manager
-  crash arrives at the acceptor as a reapable signal and the very next
-  request exits `:noproc` (loud, supervisor-restartable — never a hang).
-  Stop it with the `Close` command (the tail of `Socket.Server.drain`);
-  the `{:closing, …}` verdict replies the final snapshot and then
-  RETURNS, so the manager's `:normal` exit never tears down the linked
-  acceptor. The manager owns no sockets and no links of its own beyond
-  the start_link to its acceptor: every fd stays with the acceptor
-  (listener) and the handlers (connections), so the manager is pure
-  bookkeeping — killing it can never leak a connection.
+  Requests are told apart by ORIGIN through the request's responder
+  (`Server.Responder.reply_to` — the reified caller address): `Admit`
+  tracks the handler under the sending acceptor, `ForceClose` kills only
+  the sender's stragglers, and `Drained` retires the sending acceptor —
+  so per-acceptor drain choreography needs no pid lists on the wire.
+
+  Lifetime: `Socket.Server.start_link` starts the manager linked to the
+  CALLER (the instance owner), and every acceptor links ITSELF to the
+  manager — the manager is the link hub, so an acceptor crash kills the
+  manager and propagates to the owner (loud, supervisor-restartable),
+  and a manager crash reaches every trapping acceptor, whose very next
+  request exits `:noproc` and tears the acceptor (and its linked
+  handlers) down with it. The GRACEFUL path never travels a kill: the
+  last acceptor's `Drained` request draws the `{:closing, …}` verdict,
+  the manager replies the final snapshot and RETURNS — a `:normal` exit
+  that never harms the linked owner, and exactly the `DOWN`
+  `Socket.Server.drain`/`stop` block on. The manager owns no sockets:
+  every fd stays with the acceptors (listeners) and the handlers
+  (connections), so the manager is pure bookkeeping — killing it can
+  never leak a connection.
   """
 
 @available_on(:network)
@@ -33,73 +43,108 @@ pub struct Socket.Server.Manager {
 
   @doc = """
     Comes up immediately with an empty pool: no live handlers, not
-    draining, carrying the acceptor's fixed `Socket.ServerOptions` (the
-    `max_connections` cap is read from them on every snapshot).
+    draining, the configured grace armed, no bound port yet, and the
+    full acceptor pool outstanding (`pool_size`, non-positive treated
+    as one — the same normalization `Socket.Server` applies when it
+    spawns the acceptors; duplicated here because the manager cannot
+    reference `Socket.Server` without a file-level dependency cycle).
     """
 
   @available_on(:network)
 
   pub fn init(options :: Socket.ServerOptions) -> Server.Boot(Socket.Server.Pool) {
-    {:up, %Socket.Server.Pool{live_pids: (List.new_empty(8) :: List(Pid)), draining: false, options: options}}
+    {:up, %Socket.Server.Pool{handlers: (List.new_empty(8) :: List(Socket.Server.Handler)), draining: false, grace_ms: options.shutdown_timeout_ms, port: 0, acceptors_live: Socket.Server.Manager.normalized_pool_size(options.pool_size), options: options}}
   }
 
   @doc = """
     Serves one `Socket.Server.Command` and replies the post-command
-    `Socket.Server.Report` snapshot:
+    `Socket.Server.Report` snapshot (the sender identified through
+    `responder.reply_to`):
 
-    - `Admit(pid)` — push the handler onto the live set;
+    - `Bound(port)` — record the first acceptor's OS-assigned port;
+    - `Admit(pid)` — track the handler under the sending acceptor;
     - `Reaped(pid)` — a live handler retires (dropped from the live
       set); any other origin is a shutdown order and sets `draining`;
     - `Probe` — reply the snapshot unchanged;
-    - `ForceClose` — `Process.kill` every still-live handler and reply;
+    - `Drain` — mark draining with the grace already in force (the
+      configured `shutdown_timeout_ms`);
+    - `Stop` — mark draining with a ZERO grace (immediate force-close);
+    - `ForceClose` — `Process.kill` the SENDER's still-live handlers;
       the live set is NOT emptied here — each victim's EXIT is reaped
-      by the acceptor and arrives back as `Reaped(victim)`, keeping
+      by its acceptor and arrives back as `Reaped(victim)`, keeping
       retirement single-sourced on the signal path;
-    - `Close` — `{:closing, …}`: reply the final snapshot, then stop
-      with reason `:normal`.
+    - `Drained` — the sending acceptor finished draining; the LAST
+      `Drained` draws `{:closing, …}`: reply the final snapshot, then
+      stop with reason `:normal`.
     """
 
   @available_on(:network)
 
-  pub fn respond(command :: Socket.Server.Command, _responder :: Server.Responder(Socket.Server.Report), pool :: Socket.Server.Pool) -> Server.Response(Socket.Server.Report, Socket.Server.Pool) {
+  pub fn respond(command :: Socket.Server.Command, responder :: Server.Responder(Socket.Server.Report), pool :: Socket.Server.Pool) -> Server.Response(Socket.Server.Report, Socket.Server.Pool) {
     case command {
+      Socket.Server.Command.Bound(bound_port) ->
+        {
+          bound_pool = %Socket.Server.Pool{handlers: pool.handlers, draining: pool.draining, grace_ms: pool.grace_ms, port: bound_port, acceptors_live: pool.acceptors_live, options: pool.options}
+          {:reply, Socket.Server.Manager.report_of(bound_pool, responder.reply_to), bound_pool}
+        }
       Socket.Server.Command.Admit(handler_pid) ->
         {
-          admitted_pool = %Socket.Server.Pool{live_pids: List.push(pool.live_pids, handler_pid), draining: pool.draining, options: pool.options}
-          {:reply, Socket.Server.Manager.report_of(admitted_pool), admitted_pool}
+          admitted_pool = %Socket.Server.Pool{handlers: List.push(pool.handlers, %Socket.Server.Handler{owner: responder.reply_to, pid: handler_pid}), draining: pool.draining, grace_ms: pool.grace_ms, port: pool.port, acceptors_live: pool.acceptors_live, options: pool.options}
+          {:reply, Socket.Server.Manager.report_of(admitted_pool, responder.reply_to), admitted_pool}
         }
       Socket.Server.Command.Reaped(source_pid) ->
         {
-          reaped_pool = case Socket.Server.Manager.contains_pid(pool.live_pids, source_pid, 0, List.length(pool.live_pids)) {
-            true -> %Socket.Server.Pool{live_pids: Socket.Server.Manager.without_pid(pool.live_pids, source_pid, 0, List.length(pool.live_pids), (List.new_empty(List.length(pool.live_pids)) :: List(Pid))), draining: pool.draining, options: pool.options}
-            false -> %Socket.Server.Pool{live_pids: pool.live_pids, draining: true, options: pool.options}
+          reaped_pool = case Socket.Server.Manager.contains_handler(pool.handlers, source_pid, 0, List.length(pool.handlers)) {
+            true -> %Socket.Server.Pool{handlers: Socket.Server.Manager.without_handler(pool.handlers, source_pid, 0, List.length(pool.handlers), (List.new_empty(List.length(pool.handlers)) :: List(Socket.Server.Handler))), draining: pool.draining, grace_ms: pool.grace_ms, port: pool.port, acceptors_live: pool.acceptors_live, options: pool.options}
+            false -> %Socket.Server.Pool{handlers: pool.handlers, draining: true, grace_ms: pool.grace_ms, port: pool.port, acceptors_live: pool.acceptors_live, options: pool.options}
           }
-          {:reply, Socket.Server.Manager.report_of(reaped_pool), reaped_pool}
+          {:reply, Socket.Server.Manager.report_of(reaped_pool, responder.reply_to), reaped_pool}
         }
-      Socket.Server.Command.Probe -> {:reply, Socket.Server.Manager.report_of(pool), pool}
+      Socket.Server.Command.Probe -> {:reply, Socket.Server.Manager.report_of(pool, responder.reply_to), pool}
+      Socket.Server.Command.Drain ->
+        {
+          draining_pool = %Socket.Server.Pool{handlers: pool.handlers, draining: true, grace_ms: pool.grace_ms, port: pool.port, acceptors_live: pool.acceptors_live, options: pool.options}
+          {:reply, Socket.Server.Manager.report_of(draining_pool, responder.reply_to), draining_pool}
+        }
+      Socket.Server.Command.Stop ->
+        {
+          stopping_pool = %Socket.Server.Pool{handlers: pool.handlers, draining: true, grace_ms: 0, port: pool.port, acceptors_live: pool.acceptors_live, options: pool.options}
+          {:reply, Socket.Server.Manager.report_of(stopping_pool, responder.reply_to), stopping_pool}
+        }
       Socket.Server.Command.ForceClose ->
         {
-          _killed = Socket.Server.Manager.kill_all(pool.live_pids, 0, List.length(pool.live_pids))
-          {:reply, Socket.Server.Manager.report_of(pool), pool}
+          _killed = Socket.Server.Manager.kill_owned(pool.handlers, responder.reply_to, 0, List.length(pool.handlers))
+          {:reply, Socket.Server.Manager.report_of(pool, responder.reply_to), pool}
         }
-      Socket.Server.Command.Close -> {:closing, Socket.Server.Manager.report_of(pool), :normal, pool}
+      Socket.Server.Command.Drained ->
+        {
+          remaining_acceptors = pool.acceptors_live - 1
+          retired_pool = %Socket.Server.Pool{handlers: pool.handlers, draining: pool.draining, grace_ms: pool.grace_ms, port: pool.port, acceptors_live: remaining_acceptors, options: pool.options}
+          case remaining_acceptors <= 0 {
+            true -> {:closing, Socket.Server.Manager.report_of(retired_pool, responder.reply_to), :normal, retired_pool}
+            false -> {:reply, Socket.Server.Manager.report_of(retired_pool, responder.reply_to), retired_pool}
+          }
+        }
     }
   }
 
   @doc = """
-    The observable snapshot of a pool: live count, draining flag, and
-    the capacity verdict against the pool's `max_connections`.
+    The observable snapshot of a pool, computed FOR a requester: the
+    pool-wide live count, the requester's own share (`sender_live` —
+    what an acceptor's drain waits on), the draining flag and grace in
+    force, the capacity verdict against the pool-wide `max_connections`,
+    and the bound port.
     """
 
-  fn report_of(pool :: Socket.Server.Pool) -> Socket.Server.Report {
-    live = List.length(pool.live_pids)
-    %Socket.Server.Report{live: live, draining: pool.draining, at_capacity: Socket.Server.Manager.capacity_reached(live, pool.options.max_connections)}
+  fn report_of(pool :: Socket.Server.Pool, sender :: Pid) -> Socket.Server.Report {
+    live = List.length(pool.handlers)
+    %Socket.Server.Report{live: live, sender_live: Socket.Server.Manager.owned_count(pool.handlers, sender, 0, live, 0), draining: pool.draining, at_capacity: Socket.Server.Manager.capacity_reached(live, pool.options.max_connections), grace_ms: pool.grace_ms, port: pool.port}
   }
 
   @doc = """
-    The Job 5 capacity gate arithmetic: a non-positive
-    `max_connections` means UNBOUNDED (never at capacity); otherwise
-    the cap is reached once the live count meets it.
+    The capacity gate arithmetic: a non-positive `max_connections`
+    means UNBOUNDED (never at capacity); otherwise the cap is reached
+    once the pool-wide live count meets it.
     """
 
   fn capacity_reached(live :: i64, max_connections :: i64) -> Bool {
@@ -110,56 +155,95 @@ pub struct Socket.Server.Manager {
   }
 
   @doc = """
-    Whether `target` appears (by raw pid bits) in `pids[index, total)`.
-    Internal to `respond`'s `Reaped` classification.
+    The `pool_size` normalization (non-positive means one acceptor) —
+    the same rule `Socket.Server` applies at spawn time, duplicated
+    here because `Socket.Server.Manager` cannot call into
+    `Socket.Server` without creating the file-level dependency cycle
+    the one-struct-per-file layout exists to prevent.
     """
 
-  fn contains_pid(pids :: List(Pid), target :: Pid, index :: i64, total :: i64) -> Bool {
+  fn normalized_pool_size(pool_size :: i64) -> i64 {
+    case pool_size <= 0 {
+      true -> 1
+      false -> pool_size
+    }
+  }
+
+  @doc = """
+    Whether `target` appears (by raw pid bits) among the tracked
+    handlers in `handlers[index, total)`. Internal to `respond`'s
+    `Reaped` classification.
+    """
+
+  fn contains_handler(handlers :: List(Socket.Server.Handler), target :: Pid, index :: i64, total :: i64) -> Bool {
     case index < total {
       true ->
-        case List.at(pids, index).raw == target.raw {
+        case List.at(handlers, index).pid.raw == target.raw {
           true -> true
-          false -> Socket.Server.Manager.contains_pid(pids, target, index + 1, total)
+          false -> Socket.Server.Manager.contains_handler(handlers, target, index + 1, total)
         }
       false -> false
     }
   }
 
   @doc = """
-    Copy `pids[index, total)` into `collected`, skipping every
-    occurrence of `target` — the live set with one handler retired.
-    Internal to `respond`'s `Reaped` arm.
+    Copy `handlers[index, total)` into `collected`, skipping every
+    entry whose handler is `target` — the live set with one handler
+    retired. Internal to `respond`'s `Reaped` arm.
     """
 
-  fn without_pid(pids :: List(Pid), target :: Pid, index :: i64, total :: i64, collected :: List(Pid)) -> List(Pid) {
+  fn without_handler(handlers :: List(Socket.Server.Handler), target :: Pid, index :: i64, total :: i64, collected :: List(Socket.Server.Handler)) -> List(Socket.Server.Handler) {
     case index < total {
       true ->
         {
-          candidate = List.at(pids, index)
-          next_collected = case candidate.raw == target.raw {
+          candidate = List.at(handlers, index)
+          next_collected = case candidate.pid.raw == target.raw {
             true -> collected
             false -> List.push(collected, candidate)
           }
-          Socket.Server.Manager.without_pid(pids, target, index + 1, total, next_collected)
+          Socket.Server.Manager.without_handler(handlers, target, index + 1, total, next_collected)
         }
       false -> collected
     }
   }
 
   @doc = """
-    Send an untrappable `Process.kill` to every pid in
-    `pids[index, total)`. Killing every victim BEFORE any is reaped is
-    what makes the acceptor's reap loop sound: each killed (and linked)
-    handler delivers exactly one EXIT to the acceptor. Internal to
-    `respond`'s `ForceClose` arm.
+    How many tracked handlers in `handlers[index, total)` are owned by
+    `owner` — the requester's `sender_live` share of the pool.
     """
 
-  fn kill_all(pids :: List(Pid), index :: i64, total :: i64) -> Bool {
+  fn owned_count(handlers :: List(Socket.Server.Handler), owner :: Pid, index :: i64, total :: i64, counted :: i64) -> i64 {
     case index < total {
       true ->
         {
-          _killed = Process.kill(List.at(pids, index))
-          Socket.Server.Manager.kill_all(pids, index + 1, total)
+          next_counted = case List.at(handlers, index).owner.raw == owner.raw {
+            true -> counted + 1
+            false -> counted
+          }
+          Socket.Server.Manager.owned_count(handlers, owner, index + 1, total, next_counted)
+        }
+      false -> counted
+    }
+  }
+
+  @doc = """
+    Send an untrappable `Process.kill` to every handler in
+    `handlers[index, total)` owned by `owner`. Killing every victim
+    BEFORE any is reaped is what makes the acceptor's reap loop sound:
+    each killed (and linked) handler delivers exactly one EXIT to its
+    acceptor. Internal to `respond`'s `ForceClose` arm.
+    """
+
+  fn kill_owned(handlers :: List(Socket.Server.Handler), owner :: Pid, index :: i64, total :: i64) -> Bool {
+    case index < total {
+      true ->
+        {
+          tracked = List.at(handlers, index)
+          _killed = case tracked.owner.raw == owner.raw {
+            true -> Process.kill(tracked.pid)
+            false -> false
+          }
+          Socket.Server.Manager.kill_owned(handlers, owner, index + 1, total)
         }
       false -> true
     }

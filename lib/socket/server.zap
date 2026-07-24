@@ -1,244 +1,577 @@
 @doc = """
-  The acceptor's HANDLE onto its pool manager — what `Socket.Server.init`
-  returns and every policy function takes. It is a handle, not the pool: the
-  authoritative pool state (live handler pids, draining flag) lives in the
-  `Socket.Server.Manager` server process (`Socket.Server.Pool`), and every
-  policy function is a typed `Server.request` against it.
+  `Socket.Server` — a socket-server INSTANCE in the ThousandIsland/Ranch
+  mold, built on the generic `Server` abstraction (`lib/server.zap`).
+  One call starts the whole thing; the instance OWNS its listener(s),
+  its acceptor process(es), and the spawning of per-connection
+  handlers:
 
-  - `manager` — the manager server's pid (type-erased; the policy functions
-    re-ascribe the `Pid(Call(Socket.Server.Command))` handle at each request).
-  - `options` — the fixed `Socket.ServerOptions`, carried locally so the
-    acceptor's loop can read `accept_poll_ms` (and the drain its grace) without
-    a request round-trip.
+      server = Socket.Server.start_link(&MyApp.handle_connection/0, %Socket.ServerOptions{address: Socket.Address.loopback(8080)})
+      report = Socket.Server.probe(server)     # live/draining/at_capacity/port snapshot
+      _report = Socket.Server.drain(server)    # graceful: stop accepting, let handlers finish
+      _report = Socket.Server.stop(server)     # immediate: force-close in-flight handlers
 
-  Construct with `Socket.Server.init`. The handle is freely copyable — every
-  copy observes the SAME pool — and becomes TERMINAL after
-  `Socket.Server.drain` (the drain tail closes the manager; a policy call on a
-  drained handle exits `:noproc`).
-  """
+  The handle is the instance's pool manager — a typed
+  `Pid(Call(Socket.Server.Command))` — so the wrappers above are thin:
+  `probe` IS `(Server.request(server, Socket.Server.Command.Probe) ::
+  Socket.Server.Report)`, and any process holding the handle may drive
+  the protocol directly.
 
-@available_on(:network)
+  ## The connection handler
 
-pub struct Socket.ServerState {
-  manager :: Pid
-  options :: Socket.ServerOptions
-}
+  `start_link` takes the per-connection entry as a FUNCTION CAPTURE
+  (`&Struct.function/0` — the `Task.async`/`Process.spawn` shape): a
+  zero-parameter function the instance `spawn_link`s once per accepted
+  connection. Closures cannot cross processes, so the capture is baked
+  into the generated acceptor entry at COMPILE TIME; the accepted
+  `Socket` then reaches the fresh handler process by MOVE
+  (`Process.send_move` — owner-executed handoff), and the handler
+  ADOPTS it as its first act:
 
-@doc = """
-  `Socket.Server` — the acceptor/handler server pattern, built ON TOP of the
-  generic `Server` abstraction (`lib/server.zap`). The pool bookkeeping that
-  was once threaded through the acceptor's loop as plain data is now held by a
-  dedicated POOL MANAGER — `Socket.Server.Manager`, a `use Server` server whose
-  state is the `Socket.Server.Pool` — and every policy function here is the
-  acceptor-side translation of an observation into a typed
-  `Server.request(manager, Socket.Server.Command...)` returning the
-  `Socket.Server.Report` snapshot.
-
-  The split follows the blocking-accept constraint: only the ACCEPTOR process
-  can block in `Socket.accept` (it owns the listener fd), and only the acceptor
-  receives the pattern's signals (handlers are `spawn_link`ed to it, and the
-  supervisor's shutdown order is addressed to it). So the acceptor keeps the
-  ~20-line loop that `accept`s, `spawn_link`s a handler, and `send_move`s it
-  the connection — while the manager serves the pool protocol: admissions and
-  reaped-signal classifications arrive as requests, and stats (live count,
-  draining flag, capacity verdict) are served back as snapshots.
-
-  ## The acceptor/handler topology
-
-  A supervised ACCEPTOR process OWNS the listener and TRAPS EXITS — it is the
-  connection mini-supervisor. It loops:
-
-      state = Socket.Server.reap_signals(state)          # reap dead handlers / see shutdown
-      case Socket.Server.draining?(state) {
-        true  ->                                          # drain (Job 4): close the listener so
-          {                                               # new connects are refused, then let the
-            _closed  = Socket.Listener.close(listener)     # in-flight handlers finish (grace) and
-            _drained = Socket.Server.drain(state)          # force-kill any stragglers, then exit.
-            Process.exit_with(:normal)
-          }
-        false ->
-          case Socket.Server.at_capacity?(state) {         # capacity (Job 5): at the cap, STOP
-            true  -> loop(Socket.Server.wait_for_slot(state))  # ACCEPTING — park until a slot frees.
-            false ->
-              case Socket.accept(listener, state.options.accept_poll_ms) {
-                Result.Ok(conn) ->
-                  {
-                    handler = Process.spawn_link(&MyServer.handler_entry/0)
-                    _moved  = Process.send_move((Pid.of(handler) :: Pid(Socket)), conn)
-                    loop(Socket.Server.admitted(state, handler))
-                  }
-                Result.Error(_e) -> loop(state)           # :etimedout on a quiet poll — just re-loop
-              }
-          }
+      pub fn handle_connection() -> Nil {
+        conn = receive Socket {
+          moved_connection -> moved_connection
+        }
+        serve(conn)
       }
 
-  Write the loop as a SINGLE self-recursive function — every "keep serving" step
-  a tail call to the loop ITSELF, exactly as above. The compiler loopifies a
-  self-tail-call into a CONSTANT-STACK loop, so one acceptor serves an UNBOUNDED
-  number of connections without growing its fiber stack. Do NOT split the turn
-  into two mutually-recursive functions (a `loop` ⇄ `accept_next` pair): a tail
-  call to a DIFFERENT function is not tail-call-optimized (the compiler rewrites
-  only a self-tail-call), so it stays an ordinary `call + ret` that grows one
-  fiber-stack frame per accept — a long-lived acceptor then OVERFLOWS its stack
-  at high connection counts (a latent denial of service).
+  Handlers do NOT trap: a handler crash arrives at its acceptor as an
+  EXIT signal and is reaped into a retirement — one bad connection can
+  never take down the instance, and the crashed connection's fd is
+  reclaimed by the handler's teardown sweep.
 
-  Each accepted `Socket` is handed to a FRESH handler by `Process.send_move`
-  (`controlling_process` — owner-executed handoff); the handler ADOPTS it with a
-  top-level `receive Socket { s -> s }` and serves it. Handlers do NOT trap: a
-  handler crash arrives at the acceptor as an EXIT signal, is reaped by
-  `reap_signals` (a `Reaped` request retiring it from the manager's live set),
-  and NEVER propagates — one bad connection cannot take down the server, and its
-  socket fd is reclaimed by the handler's teardown sweep.
+  ## Instance topology
 
-  ## The manager's lifetime
+  `start_link` starts the pool MANAGER (`Socket.Server.Manager`, a
+  `use Server` struct — the returned handle) linked to the CALLER, then
+  spawns `pool_size` ACCEPTORS, each of which traps exits, links itself
+  to the manager, binds ITS OWN listener, and runs the accept loop:
+  reap dead handlers, honor a drain order, hold at the shared capacity
+  gate, otherwise accept (bounded by `accept_poll_ms`), `spawn_link`
+  the baked handler entry, move it the connection, and record the
+  admission.
 
-  `init` traps exits, then `start_link`s the manager, so the manager lives and
-  dies with its acceptor:
+  The manager is the LINK HUB, so failure and shutdown cascade
+  correctly from the one handle:
 
-  - a MANAGER crash (it is pure bookkeeping — this should never happen) arrives
-    at the trapping acceptor as a reapable signal, and the acceptor's very next
-    request exits `:noproc` — loud, and under a supervisor the whole
-    listener+acceptor+manager unit restarts fresh;
-  - an ACCEPTOR crash kills the linked, non-trapping manager with it (and the
-    linked handlers — the honest S3 blast radius below);
-  - the GRACEFUL path closes the manager explicitly: the tail of `drain` sends
-    `Close`, the manager replies its final snapshot and returns `:normal` — a
-    clean exit that never kills the linked, trapping acceptor. A drained
-    `Socket.ServerState` is therefore TERMINAL: the acceptor's next act is to
-    exit, matching every in-tree loop.
+  - handler crash → trapped by its acceptor, reaped, isolated;
+  - acceptor crash → kills the linked manager → propagates to the
+    owner (and every other acceptor sees the manager die and exits
+    `:noproc` on its next request) — the instance is one failure
+    domain, restarted whole by a supervisor above it;
+  - manager crash → every trapping acceptor's next request exits
+    `:noproc`, tearing the acceptors (and their linked handlers) down
+    loudly;
+  - owner crash → kills the linked manager → the instance collapses
+    with its owner (`start_link` semantics); use `start` to observe an
+    instance from outside its failure domain;
+  - graceful `drain`/`stop` → no kill travels the links: acceptors
+    finish, the LAST one's `Drained` request draws the manager's
+    `{:closing, …}` verdict, and the manager RETURNS — a `:normal`
+    exit the blocking `drain`/`stop` observe via monitor.
 
-  ## Blast radius (honest S3 scope)
+  `Server.stop(server)` (a `:normal` exit signal) is a no-op on the
+  non-trapping manager — stop the instance with `Socket.Server.stop`
+  or `Socket.Server.drain`, which also BLOCK until it is fully down.
 
-  Because handlers are `spawn_link`ed to the ACCEPTOR (not a separate connection
-  supervisor), a HANDLER crash is isolated, but an ACCEPTOR crash kills its
-  linked handlers and every connection fd is reclaimed with it. The Ranch-style
-  separate connection-supervisor (handlers survive an acceptor restart) needs a
-  dynamic-children supervisor variant and is future work; the acceptor here is a
-  `:permanent` child of an ordinary `Supervisor`, so an acceptor crash is
-  restarted by the tree (a fresh listener + acceptor + manager), not silently
-  lost.
+  ## Draining and capacity
 
-  ## Graceful drain and admission capping
+  `drain` gives in-flight handlers `shutdown_timeout_ms` to finish;
+  `stop` is the same choreography with a ZERO grace. Either way each
+  acceptor closes its listener immediately (new connects are refused),
+  waits out the grace for ITS OWN handlers, has the manager force-kill
+  its stragglers (`ForceClose` kills only the requester's handlers, so
+  one acceptor's deadline never cuts a sibling's in-flight connection
+  short), and reaps every victim before retiring — every connection fd
+  is reclaimed exactly once. `max_connections` is a POOL-WIDE cap
+  served by the one manager: at the cap every acceptor parks
+  (kill- and drain-responsive) until a handler exit frees a slot, so a
+  burst is absorbed by the kernel backlog rather than
+  accepted-then-reset.
 
-  Two policies extend the loop:
+  ## Acceptor pools (`pool_size > 1`)
 
-  - **Drain (Job 4)** — when the acceptor observes a shutdown order it CLOSES
-    the listener (new connects get `ECONNREFUSED`), then `Socket.Server.drain`
-    gives the in-flight handlers up to `shutdown_timeout_ms`
-    (`wait_for_handlers`) to finish and force-kills any stragglers
-    (`force_close_stragglers`) so every connection fd is reclaimed, and finally
-    closes the manager — the acceptor then exits.
-  - **Capacity (Job 5)** — with a non-zero `max_connections`, the acceptor
-    checks `Socket.Server.at_capacity?` before accepting; at the cap it parks in
-    `wait_for_slot` (STOP ACCEPTING) until a handler EXIT frees a slot, so served
-    concurrency never exceeds the cap and bursts are absorbed by the kernel
-    backlog rather than accepted-then-reset.
-
-  ## Running a reuse_port acceptor pool (Job 6)
-
-  One acceptor is a single core of accept throughput. To scale accepts across
-  cores WITHOUT a shared listener (which would need listener multi-ownership —
-  deferred), run a POOL of N acceptors, each OWNING ITS OWN listener fd bound to
-  the SAME port via `SO_REUSEPORT` (`Socket.listen(address, backlog,
-  %Socket.Options{reuse_port: true})`). Single-owner Decision B still holds — each
-  acceptor owns its own fd (and its own manager); nothing is shared, and no
-  kernel change is needed.
-
-  - **Port coordination** — the FIRST acceptor binds port `0` (an ephemeral port)
-    with `reuse_port` and reports the OS-assigned port; the REST bind that SAME
-    port with `reuse_port`. A parent/pool-supervisor binds the first, learns the
-    port, and passes it to the rest.
-  - **Each acceptor runs the SAME loop** — the identical bounded-accept +
-    `spawn_link`/`send_move` handler dispatch above, on ITS OWN listener. All the
-    Jobs 2-5 behavior (bounded accept, drain, capacity) is per-acceptor.
-  - **Supervision** — the N acceptors are supervised workers; an acceptor crash
-    reclaims its listener + linked handlers' fds (the drop-list) and the pool
-    KEEPS SERVING on the surviving acceptors' listeners.
-  - **Pool drain** — a pool-wide drain closes EVERY acceptor's listener: signal
-    each acceptor and each runs its OWN Job-4 drain (close its listener, let its
-    in-flight handlers finish, force-kill stragglers).
-  - **max_connections** — a per-acceptor quota (`Socket.Server.per_acceptor_cap`,
-    `max / N`); an exact GLOBAL cap is a future counter-process refinement.
-
-  ### Platform balance caveat
-
-  Linux hash-balances inbound connections across the reuse_port listeners, so the
-  pool load-balances evenly. Darwin/macOS ACCEPTS the multi-bind but does NOT
-  guarantee balanced distribution (it often favors the newest listener).
-  CORRECTNESS — every connection served, drain, crash-safety — holds on BOTH; only
-  BALANCE is Linux-grade. Code and tests must therefore assert TOTALS (every
-  connection served across the pool), never per-acceptor distribution.
+  A pool binds every acceptor's own listener to the SAME port via
+  `SO_REUSEPORT`: the first acceptor binds the configured address
+  (port `0` = ephemeral) and reports the OS-assigned port to the
+  manager (`Socket.Server.port` reads it back); its siblings bind that
+  same port. Linux hash-balances connections across the pool; Darwin
+  accepts the multi-bind but does not guarantee balance — assert
+  TOTALS, never per-acceptor distribution. TLS transports support a
+  single acceptor only (no `reuse_port` on the TLS bind path);
+  `pool_size > 1` with a `Tls` transport fails loudly with
+  `:tls_pool_unsupported`.
   """
 
 @available_on(:network)
 
 pub struct Socket.Server {
   @doc = """
-    A `Socket.ServerOptions` from all three fields.
+    Starts a socket-server instance LINKED to the caller and returns
+    its handle — the pool manager's typed
+    `Pid(Call(Socket.Server.Command))`. `connection_handler` is a
+    zero-parameter function capture (`&Struct.function/0`) spawned once
+    per accepted connection; it adopts its socket with a top-level
+    `receive Socket { s -> s }` (struct doc). `options` carry the bind
+    address, transport, pool size, capacity cap, and timing knobs
+    (`Socket.ServerOptions`).
+
+    The start is ack-less: the listener binds inside the first acceptor
+    after this returns — `Socket.Server.port(server)` blocks until the
+    bind is reported (and exits `:noproc` if binding failed, because a
+    bind failure kills the acceptor, the linked manager, and — being
+    linked — the caller: a refused instance is LOUD, exactly like a
+    refusing `init`). The macro itself carries no `@available_on` gate —
+    a macro has no per-target runtime form; the expansion targets
+    (`Socket.Server.launch`, `Socket.Server.Manager.start_link`) are
+    `:network`-gated, which gates every expansion site automatically.
     """
 
-  @available_on(:network)
-
-  pub fn options(accept_poll_ms :: i64, max_connections :: i64, shutdown_timeout_ms :: i64) -> Socket.ServerOptions {
-    %Socket.ServerOptions{accept_poll_ms: accept_poll_ms, max_connections: max_connections, shutdown_timeout_ms: shutdown_timeout_ms}
+  pub macro start_link(connection_handler :: Expr, options :: Expr) -> Expr {
+    quote {
+      Socket.Server.launch_linked(unquote(options), fn() -> Nil {
+        Socket.Server.acceptor_main(unquote(connection_handler))
+      })
+    }
   }
 
   @doc = """
-    Sensible defaults: a 50 ms accept poll (prompt shutdown, negligible idle
-    wakeup), no connection cap (`0`), and a 5000 ms drain grace period.
+    `start_link` without the link: the instance's manager is started
+    UNLINKED from the caller, for an owner that observes the instance
+    from outside its failure domain (pair with `Process.monitor` on
+    the returned handle). Everything else — topology, handle,
+    `probe`/`drain`/`stop` — is identical. Gated through its expansion
+    targets, exactly as `start_link` is.
     """
 
-  @available_on(:network)
-
-  pub fn default_options() -> Socket.ServerOptions {
-    Socket.Server.options(50, 0, 5000)
+  pub macro start(connection_handler :: Expr, options :: Expr) -> Expr {
+    quote {
+      Socket.Server.launch_unlinked(unquote(options), fn() -> Nil {
+        Socket.Server.acceptor_main(unquote(connection_handler))
+      })
+    }
   }
 
   @doc = """
-    The per-acceptor `max_connections` quota for a `SO_REUSEPORT` acceptor POOL
-    (Job 6) of `pool_size` acceptors sharing a global `total_max` admission
-    budget — the "each acceptor caps at `max / N`" policy. Give each acceptor's
-    `Socket.ServerOptions` this value (as its `max_connections`) so the pool's
-    aggregate served concurrency stays near `total_max` WITHOUT any cross-acceptor
-    coordination.
-
-    - `total_max <= 0` (unbounded) → `0` — each acceptor is unbounded;
-    - `pool_size <= 0` (degenerate) → `total_max` — treat it as a single acceptor;
-    - otherwise `total_max / pool_size` (integer floor), but never below `1` when
-      `total_max > 0`, so no acceptor is dead-capped to zero.
-
-    This is an APPROXIMATE global cap: because each acceptor sheds INDEPENDENTLY,
-    the pool's true ceiling is `per_acceptor_cap * pool_size`, which can exceed
-    `total_max` by up to `pool_size - 1` (floor rounding) — an EXACT global cap
-    needs a shared counter process and is a future refinement (out of Job 6
-    scope). On Linux the kernel hash-balances connections across the pool so the
-    per-acceptor caps bite evenly; on Darwin distribution is not guaranteed
-    balanced (the multi-bind still works and every connection is served — only
-    balance is Linux-grade), so the per-acceptor cap there is a coarse local
-    limit rather than an even split.
-
-    ## Examples
-
-        Socket.Server.per_acceptor_cap(9, 3)    # => 3
-        Socket.Server.per_acceptor_cap(10, 3)   # => 3   (floor)
-        Socket.Server.per_acceptor_cap(2, 4)    # => 1   (never zero when max > 0)
-        Socket.Server.per_acceptor_cap(0, 4)    # => 0   (unbounded)
+    The instance snapshot — live handler count, draining flag, capacity
+    verdict, grace in force, and the bound port — as a synchronous
+    `Probe` request. A thin, documented wrapper:
+    `(Server.request(server, Socket.Server.Command.Probe) ::
+    Socket.Server.Report)` is the same call. Failure surface is
+    `Server.request`'s: a dead instance exits the caller `:noproc`.
     """
 
   @available_on(:network)
 
-  pub fn per_acceptor_cap(total_max :: i64, pool_size :: i64) -> i64 {
-    case total_max <= 0 {
-      true -> 0
+  pub fn probe(server :: Pid(Call(Socket.Server.Command))) -> Socket.Server.Report {
+    Socket.Server.ask(server, Socket.Server.Command.Probe)
+  }
+
+  @doc = """
+    The instance's bound listener port — the OS-assigned port when the
+    options bound port `0`. The first acceptor reports it (`Bound`)
+    right after binding, so this polls `Probe` until the report lands
+    (bounded at 5000 ms, then exits `:timeout`); each poll is a
+    parked request round-trip, never a busy spin. A failed bind kills
+    the instance, so this exits `:noproc` instead of hanging.
+    """
+
+  @available_on(:network)
+
+  pub fn port(server :: Pid(Call(Socket.Server.Command))) -> i64 {
+    Socket.Server.await_port(server, Process.monotonic_millis() + 5000)
+  }
+
+  @doc = """
+    Graceful shutdown: order the instance to DRAIN, then block until it
+    is fully down. Every acceptor closes its listener within one accept
+    poll (new connects refused), in-flight handlers get the configured
+    `shutdown_timeout_ms` to finish, stragglers are force-killed at the
+    deadline, and the manager closes after the last acceptor retires —
+    this returns once that `:normal` exit is observed (via an internal
+    monitor; the caller's signal queue is never touched). Returns the
+    snapshot taken when the drain order was accepted. A drained handle
+    is DEAD: further requests exit `:noproc` (`Socket.Server.stop`
+    after a completed `drain` is the one exception — see there).
+    """
+
+  @available_on(:network)
+
+  pub fn drain(server :: Pid(Call(Socket.Server.Command))) -> Socket.Server.Report {
+    Socket.Server.wind_down(server, Socket.Server.Command.Drain)
+  }
+
+  @doc = """
+    Immediate shutdown: `drain` with a ZERO grace — every acceptor
+    closes its listener within one accept poll and force-closes its
+    in-flight handlers at once (each victim's teardown sweep reclaims
+    its connection fd), then the instance exits and this returns. Same
+    blocking behavior and return as `drain`. Stopping an
+    already-stopped instance exits `:noproc` — reserve the handle's
+    LAST use for one `drain` or one `stop`.
+    """
+
+  @available_on(:network)
+
+  pub fn stop(server :: Pid(Call(Socket.Server.Command))) -> Socket.Server.Report {
+    Socket.Server.wind_down(server, Socket.Server.Command.Stop)
+  }
+
+  # ------------------------------------------------------------------
+  # Instance internals. `launch` and `acceptor_main` are pub ONLY
+  # because they are the expansion targets of the `start_link`/`start`
+  # macros (the `Task.async_start`/`Task.serve` precedent); everything
+  # below them is the acceptor's own machinery.
+  # ------------------------------------------------------------------
+
+  @doc = """
+    Completes a `start_link` expansion: starts the pool manager LINKED
+    to the caller, then stands the acceptor pool up around it.
+    INTERNAL — the macro calls this; `acceptor_entry` is the generated
+    capture-less closure with the user's connection handler baked in.
+    """
+
+  @available_on(:network)
+
+  pub fn launch_linked(options :: Socket.ServerOptions, acceptor_entry :: fn() -> Nil) -> Pid(Call(Socket.Server.Command)) {
+    Socket.Server.launch(options, Socket.Server.Manager.start_link(options), acceptor_entry)
+  }
+
+  @doc = """
+    Completes a `start` expansion: the same instance stand-up as
+    `launch_linked`, with the manager started UNLINKED from the caller.
+    INTERNAL — the macro calls this.
+    """
+
+  @available_on(:network)
+
+  pub fn launch_unlinked(options :: Socket.ServerOptions, acceptor_entry :: fn() -> Nil) -> Pid(Call(Socket.Server.Command)) {
+    Socket.Server.launch(options, Socket.Server.Manager.start(options), acceptor_entry)
+  }
+
+  @doc = """
+    The shared instance stand-up: validate the transport/pool
+    combination, spawn the acceptor pool (each acceptor handshaked with
+    the manager's address, the options, and its index), and return the
+    manager handle.
+    """
+
+  fn launch(options :: Socket.ServerOptions, manager :: Pid(Call(Socket.Server.Command)), acceptor_entry :: fn() -> Nil) -> Pid(Call(Socket.Server.Command)) {
+    _validated = Socket.Server.validate_transport(options)
+    _spawned = Socket.Server.spawn_acceptors(options, manager, acceptor_entry, 0, Socket.Server.acceptor_count(options))
+    manager
+  }
+
+  @doc = """
+    The acceptor process body. INTERNAL — the spawn target the
+    `start_link`/`start` macros generate around the user's baked
+    connection handler. Traps exits FIRST (so handler deaths and the
+    manager's own death arrive as reapable signals), receives its
+    handshake (manager address, options, acceptor index), links itself
+    to the manager (the link hub — struct doc), resolves and binds its
+    listener, reports the bound port when it is the first acceptor,
+    and enters the accept loop. A bind failure exits with the bind
+    error's reason — killing the linked manager and, through it, a
+    linked owner: a refused instance is loud.
+    """
+
+  @available_on(:network)
+
+  pub fn acceptor_main(connection_handler :: fn() -> Nil) -> Nil {
+    _trapped = Process.trap_exit(true)
+    manager_bits = Process.receive_raw(u64)
+    options = receive Socket.ServerOptions {
+      handshake_options -> handshake_options
+    }
+    acceptor_index = receive i64 {
+      handshake_index -> handshake_index
+    }
+    manager = (Pid.of(manager_bits) :: Pid(Call(Socket.Server.Command)))
+    _linked = Process.link(manager)
+    bind_address = Socket.Server.resolve_bind_address(manager, options, acceptor_index, Process.monotonic_millis() + 5000)
+    case Socket.Server.bind_listener(options, bind_address) {
+      Result.Error(bind_error) -> Process.exit_with(bind_error.reason)
+      Result.Ok(listener) ->
+        {
+          _reported = Socket.Server.report_bound(manager, listener, acceptor_index)
+          Socket.Server.acceptor_loop(connection_handler, manager, options, listener)
+        }
+    }
+  }
+
+  @doc = """
+    One accept-loop turn: reap dead handlers / observe a drain order,
+    then either drain (close the listener, let the in-flight handlers
+    finish under the grace in force, force-close stragglers, retire)
+    or accept the next connection (subject to the pool-wide capacity
+    gate) and hand it — by MOVE — to a freshly `spawn_link`ed handler.
+
+    Deliberately a SINGLE self-recursive function: every "keep serving"
+    step is a tail call to `acceptor_loop` ITSELF, which the compiler
+    loopifies into a CONSTANT-STACK loop; splitting the turn across
+    mutually-recursive helpers would defeat the self-recursion TCO and
+    grow one fiber-stack frame per accepted connection — a latent DoS
+    on a long-lived server. The drain arm RETURNS (never
+    `Process.exit_with(:normal)`, which is abnormal-by-design and would
+    kill the linked manager mid-close).
+    """
+
+  fn acceptor_loop(connection_handler :: fn() -> Nil, manager :: Pid(Call(Socket.Server.Command)), options :: Socket.ServerOptions, listener :: Socket.Listener) -> Nil {
+    _reaped = Socket.Server.reap_signals(manager)
+    turn = Socket.Server.ask(manager, Socket.Server.Command.Probe)
+    case turn.draining {
+      true ->
+        {
+          _closed = Socket.Listener.close(listener)
+          _retired = Socket.Server.drain_acceptor(manager, turn.grace_ms)
+          nil
+        }
       false ->
-        case pool_size <= 0 {
-          true -> total_max
+        case turn.at_capacity {
+          true ->
+            {
+              _waited = Socket.Server.wait_for_slot(manager, options.accept_poll_ms)
+              Socket.Server.acceptor_loop(connection_handler, manager, options, listener)
+            }
+          false ->
+            case Socket.Server.accept_next(options, listener) {
+              Result.Ok(conn) ->
+                {
+                  handler = Process.spawn_link(connection_handler)
+                  _moved = Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), conn)
+                  _admitted = Socket.Server.ask(manager, Socket.Server.Command.Admit(handler))
+                  Socket.Server.acceptor_loop(connection_handler, manager, options, listener)
+                }
+              Result.Error(_accept_error) -> Socket.Server.acceptor_loop(connection_handler, manager, options, listener)
+            }
+        }
+    }
+  }
+
+  @doc = """
+    Accept one connection over the instance's transport, bounded by the
+    accept poll: `Socket.accept` for `Tcp`, `Tls.accept` (accept AND
+    complete the TLS 1.3 server handshake) for `Tls`. An `:etimedout`
+    on a quiet poll is the loop's heartbeat; a TLS handshake failure
+    from a hostile client surfaces here as an error the loop simply
+    re-loops past (the failed accept leaks no fd).
+    """
+
+  fn accept_next(options :: Socket.ServerOptions, listener :: Socket.Listener) -> Result(Socket, Socket.Error) {
+    case options.transport {
+      Socket.Server.Transport.Tcp -> Socket.accept(listener, options.accept_poll_ms)
+      Socket.Server.Transport.Tls(_config) -> Tls.accept(listener, options.accept_poll_ms)
+    }
+  }
+
+  @doc = """
+    Non-blocking drain of every pending signal (via the zero-deadline
+    probe that never parks), reporting each to the manager as a
+    `Reaped` request: a live handler's exit retires it; anything else
+    is a shutdown order and marks the pool draining. Recurses until no
+    signal is pending, so a burst of handler deaths is fully reaped in
+    one loop turn.
+    """
+
+  fn reap_signals(manager :: Pid(Call(Socket.Server.Command))) -> Bool {
+    case :zig.ProcessRuntime.await_signal_timeout(0) {
+      false -> true
+      true ->
+        {
+          _report = Socket.Server.ask(manager, Socket.Server.Command.Reaped(Process.last_signal_from()))
+          Socket.Server.reap_signals(manager)
+        }
+    }
+  }
+
+  @doc = """
+    Park (once, up to the accept-poll quantum) while the pool is at its
+    `max_connections` cap — the shed-by-not-accepting step. Blocks on
+    the acceptor's signal queue only, so it stays kill- and
+    drain-responsive while parked; any signal that arrives is reported
+    as a `Reaped` request (a handler exit frees a slot; anything else
+    marks the pool draining). The bounded park also covers the pool
+    case where a SIBLING acceptor's handler frees the slot — this
+    acceptor re-probes within one quantum.
+    """
+
+  fn wait_for_slot(manager :: Pid(Call(Socket.Server.Command)), accept_poll_ms :: i64) -> Bool {
+    case :zig.ProcessRuntime.await_signal_timeout(accept_poll_ms) {
+      false -> true
+      true ->
+        {
+          _report = Socket.Server.ask(manager, Socket.Server.Command.Reaped(Process.last_signal_from()))
+          true
+        }
+    }
+  }
+
+  @doc = """
+    The acceptor's own drain: give ITS live handlers up to `grace_ms`
+    to finish (reaping each exit as it arrives), have the manager
+    force-kill its stragglers at the deadline (`ForceClose` — victims
+    are killed BEFORE any is reaped, so the reap count is sound), reap
+    every victim, and retire with a `Drained` request — whose reply,
+    for the LAST acceptor of the pool, is the manager's closing
+    snapshot.
+    """
+
+  fn drain_acceptor(manager :: Pid(Call(Socket.Server.Command)), grace_ms :: i64) -> Socket.Server.Report {
+    waited = Socket.Server.wait_for_handlers(manager, Process.monotonic_millis() + grace_ms)
+    _emptied = case waited.sender_live <= 0 {
+      true -> true
+      false ->
+        {
+          killed = Socket.Server.ask(manager, Socket.Server.Command.ForceClose)
+          Socket.Server.reap_victims(manager, killed.sender_live)
+        }
+    }
+    Socket.Server.ask(manager, Socket.Server.Command.Drained)
+  }
+
+  @doc = """
+    Wait until `deadline_ms` (an ABSOLUTE monotonic instant) for the
+    calling acceptor's OWN live handlers (`sender_live`) to finish,
+    reaping each exit signal into a `Reaped` request as it arrives.
+    Returns as soon as the acceptor's share of the pool empties or the
+    deadline passes; the remaining time is recomputed each turn, so a
+    burst of finishing handlers can never extend the grace.
+    """
+
+  fn wait_for_handlers(manager :: Pid(Call(Socket.Server.Command)), deadline_ms :: i64) -> Socket.Server.Report {
+    snapshot = Socket.Server.ask(manager, Socket.Server.Command.Probe)
+    case snapshot.sender_live <= 0 {
+      true -> snapshot
+      false ->
+        {
+          remaining = deadline_ms - Process.monotonic_millis()
+          case remaining <= 0 {
+            true -> snapshot
+            false ->
+              case :zig.ProcessRuntime.await_signal_timeout(remaining) {
+                false -> snapshot
+                true ->
+                  {
+                    _report = Socket.Server.ask(manager, Socket.Server.Command.Reaped(Process.last_signal_from()))
+                    Socket.Server.wait_for_handlers(manager, deadline_ms)
+                  }
+              }
+          }
+        }
+    }
+  }
+
+  @doc = """
+    Reap one EXIT signal at a time (blocking — every killed, linked
+    handler is guaranteed to deliver its exit), reporting each to the
+    manager as a `Reaped` request, until the calling acceptor's own
+    live count reaches zero. A stray signal from a non-handler never
+    decrements the count, so it is consumed and the wait continues.
+    Internal to `drain_acceptor`.
+    """
+
+  fn reap_victims(manager :: Pid(Call(Socket.Server.Command)), still_live :: i64) -> Bool {
+    case still_live <= 0 {
+      true -> true
+      false ->
+        {
+          _arrived = Process.await_signal()
+          report = Socket.Server.ask(manager, Socket.Server.Command.Reaped(Process.last_signal_from()))
+          Socket.Server.reap_victims(manager, report.sender_live)
+        }
+    }
+  }
+
+  @doc = """
+    The one seam every request goes through: a synchronous
+    `Server.request` of `command_value` against the instance's pool
+    manager, replied with the post-command `Socket.Server.Report`
+    snapshot. Failure surface is `Server.request`'s: a dead manager
+    exits the requester `:noproc` — loud, immediate,
+    supervisor-restartable.
+    """
+
+  fn ask(server :: Pid(Call(Socket.Server.Command)), command_value :: Socket.Server.Command) -> Socket.Server.Report {
+    (Server.request(server, command_value) :: Socket.Server.Report)
+  }
+
+  @doc = """
+    Refuse the transport/pool combinations the bind path cannot honor:
+    a `Tls` transport with `pool_size > 1` has no `reuse_port` bind, so
+    it exits `:tls_pool_unsupported` LOUDLY at start rather than
+    serving a silently smaller pool.
+    """
+
+  fn validate_transport(options :: Socket.ServerOptions) -> Bool {
+    case options.transport {
+      Socket.Server.Transport.Tcp -> true
+      Socket.Server.Transport.Tls(_config) ->
+        case Socket.Server.acceptor_count(options) > 1 {
+          true -> Process.exit_with(:tls_pool_unsupported)
+          false -> true
+        }
+    }
+  }
+
+  @doc = """
+    The normalized acceptor-pool size: `pool_size`, with non-positive
+    values treated as a single acceptor.
+    """
+
+  fn acceptor_count(options :: Socket.ServerOptions) -> i64 {
+    case options.pool_size <= 0 {
+      true -> 1
+      false -> options.pool_size
+    }
+  }
+
+  @doc = """
+    Spawn the acceptors `index..total` and handshake each with the
+    manager's raw address, the instance options, and its index — three
+    ordered sends into the fresh, otherwise-empty mailbox (the config
+    phase strictly precedes anyone else knowing the pid, so the
+    untagged wire is unambiguous).
+    """
+
+  fn spawn_acceptors(options :: Socket.ServerOptions, manager :: Pid(Call(Socket.Server.Command)), acceptor_entry :: fn() -> Nil, index :: i64, total :: i64) -> Bool {
+    case index < total {
+      false -> true
+      true ->
+        {
+          acceptor = Process.spawn(acceptor_entry)
+          _manager_sent = Process.send((Pid.of(acceptor.raw) :: Pid(u64)), manager.raw)
+          _options_sent = Process.send((Pid.of(acceptor.raw) :: Pid(Socket.ServerOptions)), options)
+          _index_sent = Process.send((Pid.of(acceptor.raw) :: Pid(i64)), index)
+          Socket.Server.spawn_acceptors(options, manager, acceptor_entry, index + 1, total)
+        }
+    }
+  }
+
+  @doc = """
+    The address this acceptor binds. The FIRST acceptor binds the
+    configured address as-is (port `0` = ephemeral). A SIBLING with a
+    fixed configured port binds the same address directly; with an
+    ephemeral configured port it polls the manager until the first
+    acceptor's `Bound` report lands (each poll a parked request
+    round-trip), then binds the same host at the reported port —
+    exiting `:bind_timeout` if no report arrives within the deadline.
+    """
+
+  fn resolve_bind_address(manager :: Pid(Call(Socket.Server.Command)), options :: Socket.ServerOptions, acceptor_index :: i64, deadline_ms :: i64) -> Socket.Address {
+    case acceptor_index == 0 {
+      true -> options.address
+      false ->
+        case options.address.port != 0 {
+          true -> options.address
           false ->
             {
-              quota = total_max / pool_size
-              case quota <= 0 {
-                true -> 1
-                false -> quota
+              reported_port = Socket.Server.ask(manager, Socket.Server.Command.Probe).port
+              case reported_port != 0 {
+                true -> Socket.Address.with_port(options.address, reported_port)
+                false ->
+                  case Process.monotonic_millis() >= deadline_ms {
+                    true -> Process.exit_with(:bind_timeout)
+                    false -> Socket.Server.resolve_bind_address(manager, options, acceptor_index, deadline_ms)
+                  }
               }
             }
         }
@@ -246,280 +579,87 @@ pub struct Socket.Server {
   }
 
   @doc = """
-    Begin an acceptor loop: TRAP EXITS (so a `spawn_link`ed handler's death
-    arrives as a reap-able signal instead of cascading), `start_link` the
-    `Socket.Server.Manager` pool server with `options`, and return the
-    `Socket.ServerState` handle onto it — an empty pool, not draining. Call it
-    at the top of your acceptor entry, right after it binds/adopts the
-    listener, then drive the loop with `Socket.accept`,
-    `Socket.Server.admitted`, and `Socket.Server.reap_signals`.
-
-    Trapping is set BEFORE the manager is linked, so even a manager crash
-    (pure bookkeeping — it should never happen) arrives as a reapable signal
-    rather than tearing the acceptor down mid-accept; the next policy request
-    then exits `:noproc`, which a supervisor restarts as a fresh
-    listener+acceptor+manager unit.
+    Bind this acceptor's listener over the configured transport. A pool
+    (`pool_size > 1`) binds with `reuse_port` so every acceptor's OWN
+    listener shares the one port; a single acceptor binds plainly. The
+    TLS bind parses the certificate material once and stores it on the
+    listener (scrubbed and freed when the listener closes).
     """
 
-  @available_on(:network)
-
-  pub fn init(options :: Socket.ServerOptions) -> Socket.ServerState {
-    _trapped = Process.trap_exit(true)
-    manager = Socket.Server.Manager.start_link(options)
-    %Socket.ServerState{manager: Pid.erase(manager), options: options}
+  fn bind_listener(options :: Socket.ServerOptions, bind_address :: Socket.Address) -> Result(Socket.Listener, Socket.Error) {
+    case options.transport {
+      Socket.Server.Transport.Tcp ->
+        case Socket.Server.acceptor_count(options) > 1 {
+          true -> Socket.listen(bind_address, options.backlog, %Socket.Options{reuse_port: true})
+          false -> Socket.listen(bind_address, options.backlog)
+        }
+      Socket.Server.Transport.Tls(config) -> Tls.listen(bind_address, config, options.backlog)
+    }
   }
 
   @doc = """
-    Record that a handler `pid` was `spawn_link`ed and handed a connection —
-    call it right after `Process.send_move`ing the accepted `Socket` to the
-    handler. An `Admit` request pushes `pid` onto the manager's live set; its
-    EXIT is later reaped by `reap_signals`. Returns the handle unchanged
-    (every copy of the handle observes the same pool).
+    Report the FIRST acceptor's OS-assigned listener port to the
+    manager (`Bound`), where `Socket.Server.port` reads it back;
+    siblings report nothing (they bound the already-known port).
     """
 
-  @available_on(:network)
-
-  pub fn admitted(state :: Socket.ServerState, pid :: Pid) -> Socket.ServerState {
-    _report = Socket.Server.ask_manager(state, Socket.Server.Command.Admit(pid))
-    state
-  }
-
-  @doc = """
-    Non-blocking drain of every pending signal (via `await_signal_timeout(0)` —
-    the zero-deadline probe that never parks), reporting each to the manager as
-    a `Reaped` request, which classifies it:
-
-    - an exit from a LIVE handler — that connection ended (a clean finish or a
-      crash); the manager retires it from the live set. A crashed handler's
-      socket fd is reclaimed by its own teardown sweep, so no cleanup is needed
-      here.
-    - an exit from anything ELSE (the supervisor or parent terminating the
-      acceptor) — a shutdown order; the manager marks the pool draining. The
-      loop reads it via `draining?` and leaves the accept loop.
-
-    Recurses until the probe finds no pending signal, so a burst of handler
-    deaths is fully reaped in one call. Call it once per loop turn (the bounded
-    `accept` poll bounds how long a signal waits to be seen).
-    """
-
-  @available_on(:network)
-
-  pub fn reap_signals(state :: Socket.ServerState) -> Socket.ServerState {
-    case :zig.ProcessRuntime.await_signal_timeout(0) {
-      false -> state
+  fn report_bound(manager :: Pid(Call(Socket.Server.Command)), listener :: Socket.Listener, acceptor_index :: i64) -> Bool {
+    case acceptor_index == 0 {
       true ->
         {
-          _report = Socket.Server.ask_manager(state, Socket.Server.Command.Reaped(Process.last_signal_from()))
-          Socket.Server.reap_signals(state)
+          _report = Socket.Server.ask(manager, Socket.Server.Command.Bound(Socket.Listener.local_port(listener)))
+          true
         }
+      false -> true
     }
   }
 
   @doc = """
-    Whether the pool has observed a shutdown order (a `Reaped` request from a
-    non-handler marked it draining). A `Probe` request; the loop tests this
-    each turn and leaves the accept loop when true.
+    Poll the instance snapshot until the `Bound` report lands (each
+    poll a parked `Probe` round-trip), returning the bound port —
+    or exit `:timeout` at the deadline. Internal to
+    `Socket.Server.port`.
     """
 
-  @available_on(:network)
-
-  pub fn draining?(state :: Socket.ServerState) -> Bool {
-    Socket.Server.ask_manager(state, Socket.Server.Command.Probe).draining
-  }
-
-  @doc = """
-    The number of handlers currently serving a connection (the length of the
-    manager's live set) — the live connection count, and the value the
-    `max_connections` admission cap is compared against. A `Probe` request.
-    """
-
-  @available_on(:network)
-
-  pub fn live_count(state :: Socket.ServerState) -> i64 {
-    Socket.Server.ask_manager(state, Socket.Server.Command.Probe).live
-  }
-
-  @doc = """
-    Whether the acceptor is at its `max_connections` admission cap — the Job 5
-    load-shedding gate, served as part of the manager's snapshot. A
-    `max_connections` of `0` (or any non-positive sentinel) means UNBOUNDED,
-    so this is always `false` and the acceptor never sheds. Otherwise it is
-    `true` once the live handler count (`live_count`) has reached the cap.
-
-    An acceptor that finds itself `at_capacity?` must NOT `accept` — accepting
-    would admit a `(cap + 1)`th connection. Instead it parks in
-    `Socket.Server.wait_for_slot` until a handler EXIT frees a slot. This is the
-    Ranch "stop accepting at the cap" model: the kernel `listen` backlog absorbs
-    inbound bursts and the OS refuses only what overflows the backlog, so a
-    connection is never accepted-then-immediately-reset (no accept/RST churn).
-    """
-
-  @available_on(:network)
-
-  pub fn at_capacity?(state :: Socket.ServerState) -> Bool {
-    Socket.Server.ask_manager(state, Socket.Server.Command.Probe).at_capacity
-  }
-
-  @doc = """
-    Park (once, up to the `accept_poll_ms` poll quantum) waiting for a slot to
-    free when the acceptor is `at_capacity?` — the Job 5 shed-by-not-accepting
-    step. Call it INSTEAD of `Socket.accept` while at capacity; the loop then
-    re-checks `draining?`/`at_capacity?` and only `accept`s once a slot is free.
-
-    It blocks on the acceptor's signal queue (`await_signal_timeout` — zero
-    user messages consumed), so it stays BOTH kill-responsive and
-    drain-responsive while parked at the cap; any signal that arrives is
-    reported to the manager as a `Reaped` request, which classifies it:
-
-    - a handler EXIT — a connection ended, freeing a slot: the manager retires
-      it (the next loop turn is now under the cap and `accept`s the backlogged
-      connection);
-    - anything else (the supervisor or parent terminating the acceptor) — a
-      shutdown order even while parked at capacity: the manager marks the pool
-      draining, so the loop leaves the accept path and drains;
-    - no signal within the poll — return; the loop re-checks and parks again
-      (bounded, so a kill/shutdown is still observed promptly).
-    """
-
-  @available_on(:network)
-
-  pub fn wait_for_slot(state :: Socket.ServerState) -> Socket.ServerState {
-    case :zig.ProcessRuntime.await_signal_timeout(state.options.accept_poll_ms) {
-      false -> state
-      true ->
-        {
-          _report = Socket.Server.ask_manager(state, Socket.Server.Command.Reaped(Process.last_signal_from()))
-          state
-        }
-    }
-  }
-
-  @doc = """
-    Perform the coordinated graceful DRAIN (Job 4), run BY the acceptor once it
-    has observed a shutdown order and CLOSED its listener (so no new connections
-    are accepted). The sequence:
-
-    1. `wait_for_handlers` — give the live handlers up to `shutdown_timeout_ms`
-       (an ABSOLUTE monotonic deadline) to finish on their own, reaping each
-       handler EXIT into a retirement as it arrives;
-    2. `force_close_stragglers` — for every handler STILL live at the deadline,
-       the manager sends an untrappable `Process.kill` (so each victim's
-       teardown sweep closes its connection fd), and the acceptor reaps every
-       victim's EXIT until the pool is empty;
-    3. `Close` — stop the manager: it replies its final snapshot and returns
-       `:normal`, so its exit never tears down the trapping acceptor.
-
-    Returns the (now TERMINAL) handle: the manager is closed, so the acceptor's
-    next act must be to exit — which is exactly what every drain caller does.
-    Because handlers were `spawn_link`ed to the acceptor, this drain (kill +
-    reap) is the graceful path, and an acceptor that itself blows its
-    supervisor's shutdown budget is the backstop — its `:killed` propagates
-    down the links (manager included) and every handler's drop-list still
-    closes its fd.
-    """
-
-  @available_on(:network)
-
-  pub fn drain(state :: Socket.ServerState) -> Socket.ServerState {
-    deadline = Process.monotonic_millis() + state.options.shutdown_timeout_ms
-    waited = Socket.Server.wait_for_handlers(state, deadline)
-    drained = Socket.Server.force_close_stragglers(waited)
-    _final = Socket.Server.ask_manager(drained, Socket.Server.Command.Close)
-    drained
-  }
-
-  @doc = """
-    Wait until `deadline_ms` (an ABSOLUTE `Process.monotonic_millis` instant)
-    for the live handlers to finish, reaping each EXIT signal into a `Reaped`
-    request as it arrives. Returns as soon as the live set empties (every
-    connection finished within the grace) or the deadline passes (whatever
-    handlers remain are the stragglers `force_close_stragglers` will kill).
-    The Job 4 grace step.
-
-    A handler EXIT retires that pid from the manager's live set; any other
-    signal that arrives mid-drain (a second shutdown order) marks the
-    already-draining pool draining again — harmless and idempotent. The
-    remaining time is recomputed each turn against the absolute deadline, so a
-    burst of finishing handlers can never extend the grace.
-    """
-
-  @available_on(:network)
-
-  pub fn wait_for_handlers(state :: Socket.ServerState, deadline_ms :: i64) -> Socket.ServerState {
-    case Socket.Server.live_count(state) <= 0 {
-      true -> state
+  fn await_port(server :: Pid(Call(Socket.Server.Command)), deadline_ms :: i64) -> i64 {
+    reported_port = Socket.Server.ask(server, Socket.Server.Command.Probe).port
+    case reported_port != 0 {
+      true -> reported_port
       false ->
-        {
-          remaining = deadline_ms - Process.monotonic_millis()
-          case remaining <= 0 {
-            true -> state
-            false ->
-              case :zig.ProcessRuntime.await_signal_timeout(remaining) {
-                false -> state
-                true ->
-                  {
-                    _report = Socket.Server.ask_manager(state, Socket.Server.Command.Reaped(Process.last_signal_from()))
-                    Socket.Server.wait_for_handlers(state, deadline_ms)
-                  }
-              }
-          }
+        case Process.monotonic_millis() >= deadline_ms {
+          true -> Process.exit_with(:timeout)
+          false -> Socket.Server.await_port(server, deadline_ms)
         }
     }
   }
 
   @doc = """
-    Force-close every handler still live after the drain grace — the Job 4
-    straggler step. A `ForceClose` request has the manager `Process.kill` ALL
-    remaining handlers FIRST (untrappable), then the acceptor reaps exactly one
-    EXIT per victim — each reap a `Reaped` request retiring the victim — until
-    the pool is empty. Killing every victim before reaping any is what makes
-    the reap sound even when a straggler happens to die on its own in the same
-    instant: each killed (and linked) handler delivers exactly one EXIT, and a
-    stray signal from a non-handler leaves the live count unchanged and is
-    simply re-awaited, never mistaken for a victim. Each victim's teardown
-    sweep closes its connection fd (crash-safe fd lifetime), so no connection
-    leaks. Returns once the manager's live set is empty.
+    The shared body of `drain` and `stop`: install an internal
+    death-watch on the manager (monitor + correlated receive — the
+    caller's signal queue is never touched), issue the shutdown order,
+    then block until the manager's exit is observed — bounded by the
+    grace the order put in force plus a teardown allowance, exiting
+    `:timeout` if the instance somehow fails to come down. Returns the
+    snapshot taken when the order was accepted.
     """
 
-  @available_on(:network)
-
-  pub fn force_close_stragglers(state :: Socket.ServerState) -> Socket.ServerState {
-    killed = Socket.Server.ask_manager(state, Socket.Server.Command.ForceClose)
-    Socket.Server.reap_victims(state, killed.live)
-  }
-
-  @doc = """
-    Reap one EXIT signal at a time (blocking `Process.await_signal` — every
-    killed, linked handler is guaranteed to deliver its exit), reporting each
-    to the manager as a `Reaped` request, until the manager's live count
-    reaches zero. A stray signal from a non-handler never decrements the
-    count, so it is consumed and the wait continues. Internal to
-    `force_close_stragglers`.
-    """
-
-  fn reap_victims(state :: Socket.ServerState, still_live :: i64) -> Socket.ServerState {
-    case still_live <= 0 {
-      true -> state
-      false ->
+  fn wind_down(server :: Pid(Call(Socket.Server.Command)), order :: Socket.Server.Command) -> Socket.Server.Report {
+    _mark_prepared = :zig.ProcessRuntime.receive_mark_prepare()
+    down_ref = Process.monitor(server)
+    _mark_bound = :zig.ProcessRuntime.receive_mark_bind(down_ref.raw)
+    accepted = Socket.Server.ask(server, order)
+    outcome = :zig.ProcessRuntime.await_correlated(down_ref.raw, accepted.grace_ms + 10000)
+    case outcome {
+      1 ->
         {
-          _arrived = Process.await_signal()
-          report = Socket.Server.ask_manager(state, Socket.Server.Command.Reaped(Process.last_signal_from()))
-          Socket.Server.reap_victims(state, report.live)
+          _demonitored = Process.demonitor(down_ref)
+          accepted
+        }
+      _ ->
+        {
+          _flushed = :zig.ProcessRuntime.demonitor_flush(down_ref.raw)
+          Process.exit_with(:timeout)
         }
     }
-  }
-
-  @doc = """
-    The one seam every policy function goes through: a synchronous
-    `Server.request` of `command_value` against the pool manager, replied with
-    the post-command `Socket.Server.Report` snapshot. Re-ascribes the typed
-    `Pid(Call(Socket.Server.Command))` handle from the erased `manager` field.
-    Failure surface is `Server.request`'s: a dead manager exits the acceptor
-    `:noproc` — loud, immediate, supervisor-restartable.
-    """
-
-  fn ask_manager(state :: Socket.ServerState, command_value :: Socket.Server.Command) -> Socket.Server.Report {
-    manager = (Pid.of(state.manager.raw) :: Pid(Call(Socket.Server.Command)))
-    (Server.request(manager, command_value) :: Socket.Server.Report)
   }
 }

@@ -1,165 +1,54 @@
 pub struct Concurrency.SocketServerTest {
   use Zest.Case
 
-  # Phase S3 Jobs 2+3 acceptance proof (gate-ON): the ACCEPTOR/HANDLER server
-  # pattern — bounded accept (Job 2) + the Socket.Server policy module + the
-  # canonical echo server under a real Supervisor (Job 3). What this pins, end
-  # to end:
+  # The Socket.Server INSTANCE — the ThousandIsland/Ranch consumer shape.
+  # What this suite pins, end to end:
   #
-  #   * a supervised, TRAPPING acceptor OWNS a loopback listener and loops
-  #     `Socket.accept(listener, accept_poll_ms)` — the BOUNDED accept (Job 2);
-  #     an infinite accept would never let a trapping acceptor observe a
-  #     cooperative `:shutdown`, so the poll deadline is what makes shutdown and
-  #     handler-reaping responsive;
-  #   * for each accepted connection the acceptor `Process.spawn_link`s a fresh
-  #     handler and `Process.send_move`s it the `Socket` (controlling_process —
-  #     owner-executed handoff, newly legal in S1/S3); the handler ADOPTS it via
-  #     `receive Socket { s -> s }` and echoes on it;
+  #   * `Socket.Server.start_link(&handler/0, options)` starts the WHOLE
+  #     server: the pool manager (the returned handle), the acceptor
+  #     process(es) owning the listener(s), and the per-connection handler
+  #     spawning — no consumer-written accept loop anywhere;
+  #   * the handle is the manager's typed pid: `Server.request(server,
+  #     Socket.Server.Command.Probe)` (and the `Socket.Server.probe` wrapper)
+  #     snapshot live/draining/at_capacity/port from any process;
   #   * N clients connect CONCURRENTLY, each round-tripping a DISTINCT payload
-  #     through its own handler — all N correct;
-  #   * a handler that CRASHES mid-connection (a poison payload) is ISOLATED: the
-  #     acceptor traps the EXIT and reaps it (`Socket.Server.reap_signals`) instead
-  #     of dying, the OTHER concurrent connections keep echoing correctly, the
-  #     crashed connection's socket fd is reclaimed by the handler's teardown
-  #     sweep, the listener still accepts a fresh connection (same port — the
-  #     Supervisor did NOT restart the acceptor), and everything is leak-exact;
-  #   * teardown is graceful: `Socket.Server.reap_signals` sees the Supervisor's
-  #     `:shutdown` (an exit from a non-handler) within one accept poll, the
-  #     acceptor closes the listener and exits, and `Socket.live_count` returns to
-  #     its baseline — every fd (listener + all connections) reclaimed EXACTLY
-  #     ONCE.
+  #     through its own spawned handler — all N correct;
+  #   * a handler that CRASHES mid-connection (a poison payload) is ISOLATED:
+  #     the instance's acceptor traps and reaps the EXIT, the OTHER concurrent
+  #     connections keep echoing, the crashed connection's fd is reclaimed by
+  #     the handler's teardown sweep, and the SAME instance on the SAME port
+  #     serves a fresh connection afterwards;
+  #   * ONE instance serves a HIGH sequential connection count (the acceptor
+  #     loop is constant-stack — self-recursion TCO — so an unbounded
+  #     connection lifetime cannot overflow a fiber stack);
+  #   * `Socket.Server.drain(server)` is the graceful stop: listeners close
+  #     immediately (new connects refused), an in-flight connection still
+  #     FINISHES during the grace, a stalling handler is force-killed AT the
+  #     grace deadline, and the call blocks until the whole instance is down;
+  #   * `Socket.Server.stop(server)` is the immediate stop: the same
+  #     choreography with a ZERO grace — in-flight handlers are force-closed
+  #     without waiting anything out;
+  #   * `max_connections` is a POOL-WIDE exact budget served by the one
+  #     manager: at the cap the instance STOPS ACCEPTING (a new connection is
+  #     queued in the kernel backlog, not served), and a freed slot IS served;
+  #   * `pool_size: N` runs a SO_REUSEPORT acceptor pool: N listeners on ONE
+  #     port, every connection served (TOTALS asserted, never distribution —
+  #     Darwin does not balance), and a pool drain closes EVERY listener while
+  #     an in-flight connection still finishes;
+  #   * everything is leak-exact: `Socket.live_count` returns to baseline —
+  #     every fd (listeners + all connections) reclaimed EXACTLY ONCE.
   #
-  # Blast radius (honest S3 scope): handlers are `spawn_link`ed to the ACCEPTOR,
-  # so a HANDLER crash is isolated but an ACCEPTOR crash would kill its linked
-  # handlers (fds reclaimed) and be restarted by the tree. The Ranch-style
-  # separate connection-supervisor (handlers survive an acceptor restart) needs a
-  # dynamic-children supervisor variant and is future work.
-  #
-  # The kernel-level bounded-accept fd discipline (timeout leaks no fd; a kill
-  # mid-bounded-accept reclaims) lives in `src/runtime/concurrency/socket_io.zig`
-  # and `.../abi.zig`; the pure `Socket.Server` policy is `lib/socket/server.zap`.
-
-  # ---- the supervised acceptor tree ----------------------------------------
-
-  # ServerSup: an ordinary `Supervisor` (one_for_one) whose single `:permanent`
-  # worker is the acceptor. A handler crash never reaches HERE (the acceptor
-  # traps it), so the Supervisor never restarts the server on a bad connection.
-  pub fn server_sup_entry() -> Nil {
-    children = [Supervisor.worker(:acceptor)]
-    state = Supervisor.init(children, Supervisor.default_options())
-    Concurrency.SocketServerTest.sup_loop(state)
-  }
-
-  pub fn sup_loop(state :: Supervisor.State) -> Nil {
-    current = Supervisor.step(state)
-    case current.action {
-      :start -> Concurrency.SocketServerTest.sup_loop(Supervisor.installed(current.state, current.child_id, Concurrency.SocketServerTest.sup_dispatch(current.child_id)))
-      :stop -> Process.exit_with(current.reason)
-      _ -> Concurrency.SocketServerTest.sup_loop(current.state)
-    }
-  }
-
-  pub fn sup_dispatch(child_id :: Atom) -> Pid {
-    case child_id {
-      :acceptor -> Process.spawn_link(&Concurrency.SocketServerTest.acceptor_entry/0)
-      _ -> Process.spawn_link(&Concurrency.SocketServerTest.acceptor_entry/0)
-    }
-  }
-
-  # The acceptor: bind a listener on an ephemeral port, report the port to the
-  # test coordinator by name, TRAP EXITS via `Socket.Server.init`, and run the
-  # accept loop. It OWNS the listener for its whole life. The echo/crash tests
-  # use the default policy (50 ms poll, NO connection cap, 5 s drain grace).
-  pub fn acceptor_entry() -> Nil {
-    Concurrency.SocketServerTest.acceptor_boot(Socket.Server.options(50, 0, 5000))
-  }
-
-  # The DRAIN acceptor (Job 4): the same loop, but a SHORT 1200 ms drain grace so
-  # the graceful-drain test can measure a stalling handler being force-killed at
-  # the deadline without waiting five seconds. No connection cap.
-  pub fn drain_acceptor_entry() -> Nil {
-    Concurrency.SocketServerTest.acceptor_boot(Socket.Server.options(50, 0, 1200))
-  }
-
-  # The CAPACITY acceptor (Job 5): a per-acceptor `max_connections` cap of 2, so
-  # the load-shedding test can prove the acceptor STOPS ACCEPTING at the cap and
-  # resumes when a slot frees. Default 5 s drain grace.
-  pub fn capacity_acceptor_entry() -> Nil {
-    Concurrency.SocketServerTest.acceptor_boot(Socket.Server.options(50, 2, 5000))
-  }
-
-  # Shared acceptor boot: bind an ephemeral loopback listener, report the port to
-  # the coordinator, TRAP EXITS via `Socket.Server.init(options)`, and run the
-  # shared accept loop under the given policy. The ONLY thing that differs
-  # between the echo, drain, and capacity acceptors is their `Socket.ServerOptions`.
-  fn acceptor_boot(options :: Socket.ServerOptions) -> Nil {
-    case Socket.listen(Socket.Address.loopback(0), 128) {
-      Result.Error(_e) -> nil
-      Result.Ok(listener) ->
-        {
-          port = Socket.Listener.local_port(listener)
-          _reported = Process.send(:socket_echo_coordinator, port)
-          state = Socket.Server.init(options)
-          Concurrency.SocketServerTest.acceptor_loop(state, listener)
-        }
-    }
-  }
-
-  # One turn: reap dead handlers / observe shutdown, then either DRAIN (Job 4) or
-  # accept the next connection (subject to the Job 5 capacity gate).
-  #
-  # This is deliberately a SINGLE self-recursive function: every "keep serving"
-  # step is a tail call to `acceptor_loop` ITSELF, so the compiler's
-  # self-recursion TCO loopifies it into a CONSTANT-STACK loop. Splitting it into
-  # two mutually-recursive functions (an `acceptor_loop` ⇄ `acceptor_accept`
-  # pair) would NOT be tail-call-optimized — the compiler only rewrites a tail
-  # call to the SAME function; a tail call to a DIFFERENT function stays an
-  # ordinary `call + ret` and grows one fiber-stack frame per accept, so a
-  # long-lived acceptor would OVERFLOW its 256 KiB stack at high connection
-  # counts (a latent DoS). Keeping the whole turn in one self-recursive function
-  # is what makes the accept loop safe for an unbounded connection lifetime.
-  fn acceptor_loop(state :: Socket.ServerState, listener :: Socket.Listener) -> Nil {
-    reaped = Socket.Server.reap_signals(state)
-    case Socket.Server.draining?(reaped) {
-      true ->
-        {
-          # Graceful drain (Job 4): close the listener IMMEDIATELY so new connects
-          # get ECONNREFUSED, then give the in-flight handlers up to
-          # `shutdown_timeout_ms` to finish (`Socket.Server.drain`) and force-kill
-          # any stragglers so every connection fd is reclaimed before we exit.
-          _closed = Socket.Listener.close(listener)
-          _drained = Socket.Server.drain(reaped)
-          Process.exit_with(:normal)
-        }
-      false ->
-        # Capacity gate (Job 5): at the `max_connections` cap, STOP ACCEPTING —
-        # park (kill/drain-responsive) until a handler EXIT frees a slot, then
-        # re-loop. The kernel backlog absorbs the wait; nothing is accepted-then-reset.
-        case Socket.Server.at_capacity?(reaped) {
-          true -> Concurrency.SocketServerTest.acceptor_loop(Socket.Server.wait_for_slot(reaped), listener)
-          false ->
-            case Socket.accept(listener, reaped.options.accept_poll_ms) {
-              # A connection arrived: hand it to a fresh, `spawn_link`ed handler by
-              # MOVE (controlling_process). `conn` is CONSUMED by `send_move`.
-              Result.Ok(conn) ->
-                {
-                  handler = Process.spawn_link(&Concurrency.SocketServerTest.handler_entry/0)
-                  _moved = Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), conn)
-                  Concurrency.SocketServerTest.acceptor_loop(Socket.Server.admitted(reaped, handler), listener)
-                }
-              # `:etimedout` on a quiet poll (the common case) — just loop, re-reaping
-              # and re-checking for shutdown. Any real accept error is transient here.
-              Result.Error(_e) -> Concurrency.SocketServerTest.acceptor_loop(reaped, listener)
-            }
-        }
-    }
-  }
+  # The manager protocol itself (commands, sender identity, the drained
+  # close) is pinned socket-free in `socket_manager_test.zap`; the kernel
+  # bounded-accept fd discipline lives in
+  # `src/runtime/concurrency/socket_io.zig` and `.../abi.zig`.
 
   # ---- the per-connection handler ------------------------------------------
 
-  # A handler ADOPTS the moved connection (newly-legal `receive Socket`), then
-  # serves it with a bounded-recv echo loop. Handlers do NOT trap — a crash here
-  # is an EXIT delivered to the (trapping) acceptor, never a cascade.
+  # A handler ADOPTS the moved connection (`receive Socket` — the instance
+  # hands each accepted socket to the handler it spawned for it), then serves
+  # it with a bounded-recv echo loop. Handlers do NOT trap — a crash here is
+  # an EXIT delivered to the instance's (trapping) acceptor, never a cascade.
   pub fn handler_entry() -> Nil {
     conn = receive Socket {
       s -> s
@@ -167,13 +56,12 @@ pub struct Concurrency.SocketServerTest {
     Concurrency.SocketServerTest.echo_serve(conn)
   }
 
-  # Bounded-recv echo loop with a first-class idle timeout: echo each chunk until
-  # the peer closes (EOF), goes idle, or errors — then close the connection. A
-  # `"POISON"` payload CRASHES this handler abnormally (`Process.exit_with` — the
-  # concurrency suite's process-crash primitive; an unhandled `raise` aborts the
-  # runtime rather than delivering a trappable per-process EXIT). The crash
-  # leaves the socket unclosed on purpose: its fd is reclaimed by the handler's
-  # teardown sweep (crash-safe fd lifetime), NOT an explicit close.
+  # Bounded-recv echo loop: echo each chunk until the peer closes (EOF), goes
+  # idle, or errors — then close the connection. A `"POISON"` payload CRASHES
+  # this handler abnormally (`Process.exit_with` — the concurrency suite's
+  # process-crash primitive). The crash leaves the socket unclosed on purpose:
+  # its fd is reclaimed by the handler's teardown sweep (crash-safe fd
+  # lifetime), NOT an explicit close.
   fn echo_serve(conn :: Socket) -> Nil {
     case Socket.recv(conn, 0, 5000) {
       Socket.Recv.Chunk(bytes) ->
@@ -287,13 +175,13 @@ pub struct Concurrency.SocketServerTest {
     }
   }
 
-  # ---- drain clients (Job 4) -----------------------------------------------
+  # ---- drain clients ---------------------------------------------------------
 
   # The FINISHER: an in-flight connection that must be allowed to COMPLETE during
   # a drain. It connects, echoes once (proving its handler is live), reports
   # ready, then PARKS for a `go` message the test sends AFTER it triggers the
   # drain — and only THEN does a SECOND echo + graceful half-close. That second
-  # echo succeeding proves the draining acceptor keeps serving live connections
+  # echo succeeding proves the draining instance keeps serving live connections
   # (it does NOT cut them off); the clean close lets its handler exit `:normal`
   # and be REAPED by the drain grace (never force-killed).
   pub fn finisher_client_entry() -> Nil {
@@ -324,7 +212,7 @@ pub struct Concurrency.SocketServerTest {
     _go = receive i64 {
       g -> g
     }
-    # The during-drain second exchange: still served because the acceptor lets
+    # The during-drain second exchange: still served because the instance lets
     # live handlers finish.
     _sent2 = Socket.send(client, payload)
     final = Concurrency.SocketServerTest.echo_verdict(client, payload)
@@ -337,13 +225,13 @@ pub struct Concurrency.SocketServerTest {
     :done
   }
 
-  # The STRAGGLER: a connection whose handler NEVER finishes within the drain
-  # grace. It connects, echoes once (proving its handler is live), reports ready,
-  # then HOLDS — never sends again, never half-closes — so its handler parks in
-  # `recv` past the drain deadline and must be FORCE-KILLED. When the drain kills
-  # the handler, the reset/FIN wakes this parked `recv`; the client then closes,
-  # so its fd is reclaimed too (leak-exact). Reports NO final verdict — its
-  # teardown is observed through `Socket.live_count`.
+  # The STRAGGLER: a connection whose handler NEVER finishes on its own. It
+  # connects, echoes once (proving its handler is live), reports ready, then
+  # HOLDS — never sends again, never half-closes — so its handler parks in
+  # `recv` and must be FORCE-KILLED (at the drain deadline, or immediately by
+  # `stop`). The kill's reset/FIN wakes this parked `recv`; the client then
+  # closes, so its fd is reclaimed too (leak-exact). Reports NO final verdict —
+  # its teardown is observed through `Socket.live_count`.
   pub fn straggler_client_entry() -> Nil {
     port = receive i64 {
       p -> p
@@ -368,14 +256,14 @@ pub struct Concurrency.SocketServerTest {
     _sent = Socket.send(client, payload)
     ready = Concurrency.SocketServerTest.echo_verdict(client, payload)
     _ready_reported = Process.send(:socket_echo_coordinator, ready)
-    # HOLD: park reading until the drain force-kills the handler (which resets or
-    # FINs the connection), then close.
+    # HOLD: park reading until the drain/stop force-kills the handler (which
+    # resets or FINs the connection), then close.
     _drain = Socket.recv(client, 0, 10000)
     _closed = Socket.close(client)
     :done
   }
 
-  # ---- capacity clients (Job 5) --------------------------------------------
+  # ---- capacity clients ------------------------------------------------------
 
   # A HELD client: connect, echo once (proving it was served), report ready, then
   # HOLD the connection open until the test sends a release message — occupying a
@@ -416,8 +304,8 @@ pub struct Concurrency.SocketServerTest {
     :done
   }
 
-  # The EXTRA client: the `(cap + 1)`th connection, offered while the server is at
-  # capacity. The kernel backlog completes its TCP handshake, but the acceptor
+  # The EXTRA client: the `(cap + 1)`th connection, offered while the instance is
+  # at capacity. The kernel backlog completes its TCP handshake, but the instance
   # STOPS ACCEPTING at the cap, so no handler serves it — its first `recv` MUST
   # time out (queued, not served). It reports that (phase A), then RETRIES until a
   # slot frees and its buffered payload is finally echoed (phase B), reporting
@@ -453,7 +341,7 @@ pub struct Concurrency.SocketServerTest {
       Socket.Recv.Failed(_e) -> (0 :: i64)
     }
     _unserved_reported = Process.send(:socket_echo_coordinator, unserved)
-    # Phase B: once a slot frees, the acceptor accepts us and the handler echoes
+    # Phase B: once a slot frees, the instance accepts us and the handler echoes
     # our buffered payload — retry until served (or a generous deadline).
     served = Concurrency.SocketServerTest.extra_retry(client, payload, Process.monotonic_millis() + 5000)
     _served_reported = Process.send(:socket_echo_coordinator, served)
@@ -494,21 +382,14 @@ pub struct Concurrency.SocketServerTest {
     }
   }
 
-  # ---- single-acceptor high-count stress (constant-stack accept loop) -------
-  #
-  # Driving ONE acceptor through a high SEQUENTIAL connection count forces its
-  # accept loop to iterate thousands of times. If that loop is NOT constant-stack
-  # — e.g. the mutually recursive `acceptor_loop` ⇄ `acceptor_accept`, which the
-  # compiler does NOT tail-call-optimize (only SELF-recursion loopifies to a
-  # constant-stack loop; a tail call to a DIFFERENT function stays `call + ret`
-  # and grows a frame) — each accept grows the acceptor's 256 KiB fiber stack one
-  # frame and it eventually OVERFLOWS (guard-page bus_error): a latent DoS a
-  # long-lived server hits at scale. A single self-recursive `acceptor_loop` is
-  # loopified to a constant-stack loop, so every connection is served no matter
-  # how many.
+  # ---- single-instance high-count stress -------------------------------------
 
-  # Sequentially open `remaining` connections to ONE acceptor's `port`, one at a
+  # Sequentially open `remaining` connections to the instance's `port`, one at a
   # time, summing the per-connection echo verdicts (all-served ⇒ sum == count).
+  # Driving ONE instance through a high sequential count forces its internal
+  # accept loop to iterate thousands of times — the constant-stack (self-
+  # recursion TCO) guarantee that keeps a long-lived server from overflowing its
+  # fiber stack.
   fn stress_serial(port :: i64, remaining :: i64, acc :: i64) -> i64 {
     case remaining <= 0 {
       true -> acc
@@ -521,9 +402,9 @@ pub struct Concurrency.SocketServerTest {
   }
 
   # One stress connection: connect, echo a 1-byte payload, then a graceful
-  # half-close so the handler sees EOF, exits cleanly, and is reaped by the
-  # acceptor (the live set stays bounded across the whole run). Returns `1` on a
-  # correct echo, `0` otherwise.
+  # half-close so the handler sees EOF, exits cleanly, and is reaped (the live
+  # set stays bounded across the whole run). Returns `1` on a correct echo,
+  # `0` otherwise.
   fn stress_one(port :: i64) -> i64 {
     case Socket.connect(Socket.Address.loopback(port), 5000) {
       Result.Error(_e) -> (0 :: i64)
@@ -548,7 +429,7 @@ pub struct Concurrency.SocketServerTest {
     }
   }
 
-  # ---- coordinator helpers -------------------------------------------------
+  # ---- coordinator helpers -----------------------------------------------------
 
   # Spawn `count` normal clients and hand each the port. They connect
   # CONCURRENTLY (all spawned before any completes).
@@ -562,6 +443,13 @@ pub struct Concurrency.SocketServerTest {
           Concurrency.SocketServerTest.spawn_normals(remaining - 1, port)
         }
     }
+  }
+
+  # Spawn the single poison client and hand it the port.
+  fn spawn_poison(port :: i64) -> Nil {
+    poison = Process.spawn(&Concurrency.SocketServerTest.poison_client_entry/0)
+    _sent = Process.send((Pid.of(poison.raw) :: Pid(i64)), port)
+    nil
   }
 
   # Spawn `count` HELD clients, hand each the port, and return their pids so the
@@ -635,17 +523,55 @@ pub struct Concurrency.SocketServerTest {
     }
   }
 
+  # Poll the instance snapshot (bounded) until every handler has retired — the
+  # pool-empty synchronizer for the Probe consumer surface. Each poll is a
+  # parked request round-trip, never a busy spin.
+  fn await_pool_empty(server :: Pid(Call(Socket.Server.Command)), deadline_ms :: i64) -> Bool {
+    case Socket.Server.probe(server).live == 0 {
+      true -> true
+      false ->
+        case Process.monotonic_millis() >= deadline_ms {
+          true -> false
+          false -> Concurrency.SocketServerTest.await_pool_empty(server, deadline_ms)
+        }
+    }
+  }
+
+  # Poll the instance snapshot (bounded) until a drain order is in force —
+  # the race-free "the drain has started" synchronizer for the drain tests
+  # (the drain itself runs in a helper process, because it BLOCKS until the
+  # instance is down).
+  fn await_draining(server :: Pid(Call(Socket.Server.Command)), deadline_ms :: i64) -> Bool {
+    case Socket.Server.probe(server).draining {
+      true -> true
+      false ->
+        case Process.monotonic_millis() >= deadline_ms {
+          true -> false
+          false -> Concurrency.SocketServerTest.await_draining(server, deadline_ms)
+        }
+    }
+  }
+
+  # The drain runner: `Socket.Server.drain` BLOCKS until the instance is fully
+  # down, so the drain tests run it on a helper process (handed the handle's
+  # raw bits) and observe its completion as a coordinator verdict.
+  pub fn drainer_entry() -> Nil {
+    server_bits = Process.receive_raw(u64)
+    _report = Socket.Server.drain((Pid.of(server_bits) :: Pid(Call(Socket.Server.Command))))
+    _reported = Process.send(:socket_echo_coordinator, (1 :: i64))
+    nil
+  }
+
   # ---- the exit-gate tests -------------------------------------------------
 
-  describe("Acceptor/handler echo server under a Supervisor (Phase S3)") {
-    test("N clients connect concurrently and each round-trips a distinct payload through its handler; leak-exact") {
+  describe("Socket.Server instance: concurrent echo") {
+    test("start_link owns listener+acceptor+handlers; N concurrent clients each round-trip a distinct payload; probe snapshots; drain blocks until down; leak-exact") {
       assert(Process.register(:socket_echo_coordinator))
       base = Socket.live_count()
-      server_sup = Supervisor.start(&Concurrency.SocketServerTest.server_sup_entry/0)
-      port = receive i64 {
-        p -> p
-      }
-      # The listener is now the one live socket above baseline.
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0)})
+      port = Socket.Server.port(server)
+      assert(port != 0)
+      # The instance's listener is now the one live socket above baseline.
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
       client_count = 8
@@ -654,31 +580,35 @@ pub struct Concurrency.SocketServerTest {
       # Every one of the 8 concurrent connections echoed its distinct payload.
       assert(total == client_count)
 
+      # The handle IS the pool manager: the raw Server.request consumer form
+      # and the probe wrapper both snapshot the instance.
+      report = (Server.request(server, Socket.Server.Command.Probe) :: Socket.Server.Report)
+      assert(report.draining == false)
+      assert(report.port == port)
+      assert(Concurrency.SocketServerTest.await_pool_empty(server, Process.monotonic_millis() + 5000))
+
       # All connection fds reclaimed; only the listener remains.
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
-      # Graceful teardown: the acceptor sees the Supervisor's `:shutdown` within
-      # one accept poll, closes the listener, and exits.
-      _mon = Process.monitor(server_sup)
-      _shutdown = Process.exit_signal(server_sup, :shutdown)
-      _down = Process.await_signal()
+      # Graceful teardown: drain BLOCKS until the whole instance is down.
+      drained = Socket.Server.drain(server)
+      assert(drained.draining == true)
       assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
       _unreg = Process.unregister(:socket_echo_coordinator)
     }
 
-    test("a handler crash is ISOLATED: other connections keep echoing, the listener still accepts, no server restart; leak-exact") {
+    test("a handler crash is ISOLATED: other connections keep echoing, the SAME instance serves a fresh connection on the SAME port; leak-exact") {
       assert(Process.register(:socket_echo_coordinator))
       base = Socket.live_count()
-      server_sup = Supervisor.start(&Concurrency.SocketServerTest.server_sup_entry/0)
-      port = receive i64 {
-        p -> p
-      }
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0)})
+      port = Socket.Server.port(server)
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
-      # 1 poison connection + 7 normal ones, all connecting CONCURRENTLY. If the
-      # crash propagated to the acceptor, its linked handlers would die and those
-      # clients would fail — so all-8-succeed IS the isolation proof.
+      # 1 poison connection + 7 normal ones, all connecting CONCURRENTLY. The
+      # test process is LINKED to the instance (start_link), so if the crash
+      # escaped the acceptor's trap it would kill this test — all-8-succeed IS
+      # the isolation proof.
       _poison = Concurrency.SocketServerTest.spawn_poison(port)
       normal_count = 7
       _spawned = Concurrency.SocketServerTest.spawn_normals(normal_count, port)
@@ -687,8 +617,8 @@ pub struct Concurrency.SocketServerTest {
       assert(total == normal_count + 1)
 
       # After the crash, a FRESH connection to the ORIGINAL port must be served —
-      # proving the acceptor survived AND the Supervisor did NOT restart it (a
-      # restart would rebind to a different ephemeral port, refusing this connect).
+      # proving the instance survived (no restart: a restart would rebind a
+      # different ephemeral port, refusing this connect).
       _fresh = Concurrency.SocketServerTest.spawn_normals(1, port)
       fresh_total = Concurrency.SocketServerTest.collect_verdicts(1, 0)
       assert(fresh_total == 1)
@@ -697,32 +627,25 @@ pub struct Concurrency.SocketServerTest {
       # teardown sweep, the rest via explicit close); only the listener remains.
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
-      _mon = Process.monitor(server_sup)
-      _shutdown = Process.exit_signal(server_sup, :shutdown)
-      _down = Process.await_signal()
+      _drained = Socket.Server.drain(server)
       assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
       _unreg = Process.unregister(:socket_echo_coordinator)
     }
   }
 
-  describe("Single-acceptor high connection count (constant-stack accept loop, Phase S3)") {
-    test("one acceptor serves a HIGH sequential connection count without overflowing its fiber stack (self-recursive accept loop is constant-stack); leak-exact") {
+  describe("Socket.Server instance: high connection count (constant-stack accept loop)") {
+    test("one instance serves a HIGH sequential connection count (the internal accept loop is constant-stack); leak-exact") {
       assert(Process.register(:socket_echo_coordinator))
       base = Socket.live_count()
-      acceptor = Process.spawn(&Concurrency.SocketServerTest.acceptor_entry/0)
-      _mon = Process.monitor(acceptor)
-      port = receive i64 {
-        p -> p
-      }
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0)})
+      port = Socket.Server.port(server)
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
-      # Drive the ONE acceptor through a high sequential connection count. PRE-fix
-      # the acceptor loop was mutually recursive (`acceptor_loop` ⇄
-      # `acceptor_accept`) — NOT tail-call-optimized, so it grew the 256 KiB fiber
-      # stack one frame per accept and OVERFLOWED here (a latent DoS at scale).
-      # POST-fix the loop is a single self-recursive function → constant stack, so
-      # every connection is served regardless of count.
+      # Drive the ONE instance through a high sequential connection count. The
+      # instance's internal accept loop is a single self-recursive function the
+      # compiler loopifies to CONSTANT STACK — a non-TCO loop would grow one
+      # fiber-stack frame per accept and overflow here (a latent DoS at scale).
       connection_count = 1500
       served = Concurrency.SocketServerTest.stress_serial(port, connection_count, 0)
       assert(served == connection_count)
@@ -730,26 +653,20 @@ pub struct Concurrency.SocketServerTest {
       # Every connection fd reclaimed; only the listener remains.
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
-      # Graceful shutdown: the acceptor drains its (empty) live set and exits;
-      # every fd (the listener) reclaimed EXACTLY once.
-      _shutdown = Process.exit_signal(acceptor, :shutdown)
-      _down = Process.await_signal()
+      _drained = Socket.Server.drain(server)
       assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
       _unreg = Process.unregister(:socket_echo_coordinator)
     }
   }
 
-  describe("Graceful drain (Phase S3, Job 4)") {
-    test("a drain closes the listener (new connects refused), lets an in-flight connection finish, and force-kills a stalling handler after the grace; leak-exact") {
+  describe("Socket.Server instance: graceful drain and immediate stop") {
+    test("drain closes the listener (new connects refused), lets an in-flight connection finish, and force-kills a stalling handler at the grace deadline; leak-exact") {
       assert(Process.register(:socket_echo_coordinator))
       base = Socket.live_count()
       grace = 1200
-      acceptor = Process.spawn(&Concurrency.SocketServerTest.drain_acceptor_entry/0)
-      _mon = Process.monitor(acceptor)
-      port = receive i64 {
-        p -> p
-      }
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), shutdown_timeout_ms: 1200})
+      port = Socket.Server.port(server)
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
       # One FINISHER (must complete DURING the drain) + one STRAGGLER (parks; must
@@ -764,24 +681,28 @@ pub struct Concurrency.SocketServerTest {
       # Steady state: listener + 2 handlers + 2 clients.
       assert(Concurrency.SocketServerTest.await_live_count(base + 5, Process.monotonic_millis() + 5000))
 
-      # Trigger the drain (a `:shutdown` from this NON-child process) and time it.
+      # Trigger the drain on a helper process (drain BLOCKS until the instance
+      # is down) and time it from the order.
       started = Process.monotonic_millis()
-      _shutdown = Process.exit_signal(acceptor, :shutdown)
-      # Release the finisher: its during-drain second echo must STILL succeed,
-      # proving the draining acceptor keeps serving live connections.
+      drainer = Process.spawn(&Concurrency.SocketServerTest.drainer_entry/0)
+      _db = Process.send((Pid.of(drainer.raw) :: Pid(u64)), server.raw)
+      # Wait until the drain order is IN FORCE, then release the finisher: its
+      # during-drain second echo must STILL succeed, proving the draining
+      # instance keeps serving live connections.
+      assert(Concurrency.SocketServerTest.await_draining(server, Process.monotonic_millis() + 5000))
       _go = Process.send((Pid.of(finisher.raw) :: Pid(i64)), (1 :: i64))
-      finisher_done = Concurrency.SocketServerTest.collect_verdicts(1, 0)
-      assert(finisher_done == 1)
+      # Two order-free verdicts: the finisher's during-drain echo + the
+      # drainer's completion (which lands only once the instance is DOWN).
+      drain_outcomes = Concurrency.SocketServerTest.collect_verdicts(2, 0)
+      assert(drain_outcomes == 2)
 
-      # The straggler's handler never finishes → force-killed at the grace. Wait
-      # for the acceptor to finish draining and exit, then confirm every fd
-      # (listener + both handlers + both clients) is reclaimed EXACTLY ONCE.
-      _down = Process.await_signal()
-      assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
+      # The straggler's handler never finished → force-killed at the grace.
       elapsed = Process.monotonic_millis() - started
-      # The straggler is killed no earlier than the grace after the drain began.
       assert(elapsed >= grace)
       assert(elapsed < grace + 3000)
+
+      # Every fd (listener + both handlers + both clients) reclaimed EXACTLY ONCE.
+      assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
 
       # The listener was closed on drain: a fresh connect to the port is REFUSED.
@@ -796,29 +717,60 @@ pub struct Concurrency.SocketServerTest {
       assert(refused == 1)
       _unreg = Process.unregister(:socket_echo_coordinator)
     }
+
+    test("stop force-closes an in-flight connection immediately (zero grace, nowhere near the configured drain grace); leak-exact") {
+      assert(Process.register(:socket_echo_coordinator))
+      base = Socket.live_count()
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), shutdown_timeout_ms: 5000})
+      port = Socket.Server.port(server)
+      assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
+
+      # An in-flight connection whose handler never finishes on its own.
+      straggler = Process.spawn(&Concurrency.SocketServerTest.straggler_client_entry/0)
+      _sp = Process.send((Pid.of(straggler.raw) :: Pid(i64)), port)
+      ready = Concurrency.SocketServerTest.collect_verdicts(1, 0)
+      assert(ready == 1)
+      assert(Concurrency.SocketServerTest.await_live_count(base + 3, Process.monotonic_millis() + 5000))
+
+      # stop = drain with ZERO grace: it must come down without waiting out
+      # the 5000 ms configured grace.
+      started = Process.monotonic_millis()
+      stopped = Socket.Server.stop(server)
+      elapsed = Process.monotonic_millis() - started
+      assert(stopped.draining == true)
+      assert(stopped.grace_ms == 0)
+      assert(elapsed < 2500)
+
+      # The killed handler's fd was reclaimed by its teardown sweep; the woken
+      # straggler client closes its own end.
+      assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
+      assert(Socket.live_count() == base)
+      _unreg = Process.unregister(:socket_echo_coordinator)
+    }
   }
 
-  describe("max_connections load-shedding (Phase S3, Job 5)") {
-    test("at capacity the acceptor STOPS ACCEPTING (a new connection is queued-not-served), a freed slot IS served, and served concurrency never exceeds the cap; leak-exact") {
+  describe("Socket.Server instance: pool-wide max_connections load-shedding") {
+    test("at capacity the instance STOPS ACCEPTING (a new connection is queued-not-served), a freed slot IS served, and served concurrency never exceeds the cap; leak-exact") {
       assert(Process.register(:socket_echo_coordinator))
       base = Socket.live_count()
       cap = 2
-      acceptor = Process.spawn(&Concurrency.SocketServerTest.capacity_acceptor_entry/0)
-      _mon = Process.monitor(acceptor)
-      port = receive i64 {
-        p -> p
-      }
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), max_connections: 2})
+      port = Socket.Server.port(server)
       assert(Concurrency.SocketServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
       # Fill the cap: `cap` HELD connections, each echoes once then holds open.
       held = Concurrency.SocketServerTest.spawn_held(cap, port, (List.new_empty(cap) :: List(Pid)))
       ready = Concurrency.SocketServerTest.collect_verdicts(cap, 0)
       assert(ready == cap)
-      # Steady state AT capacity: listener + cap handlers + cap held clients.
+      # Steady state AT capacity: listener + cap handlers + cap held clients —
+      # and the instance snapshot says so.
       assert(Concurrency.SocketServerTest.await_live_count(base + 1 + 2 * cap, Process.monotonic_millis() + 5000))
+      at_cap = Socket.Server.probe(server)
+      assert(at_cap.live == cap)
+      assert(at_cap.at_capacity == true)
 
       # An EXTRA connection while at capacity: the kernel backlog completes its
-      # handshake, but the acceptor STOPS ACCEPTING at the cap, so nobody serves
+      # handshake, but the instance STOPS ACCEPTING at the cap, so nobody serves
       # it — its first recv must TIME OUT (queued, not served).
       extra = Process.spawn(&Concurrency.SocketServerTest.extra_client_entry/0)
       _ep = Process.send((Pid.of(extra.raw) :: Pid(i64)), port)
@@ -830,8 +782,8 @@ pub struct Concurrency.SocketServerTest {
       # break this equality.
       assert(Socket.live_count() == base + 2 + 2 * cap)
 
-      # Free ONE slot: release a held connection. The freed slot lets the acceptor
-      # accept the queued extra and echo its buffered payload.
+      # Free ONE slot: release a held connection. The freed slot lets the
+      # instance accept the queued extra and echo its buffered payload.
       _released = Process.send((Pid.of(List.at(held, 0).raw) :: Pid(i64)), (1 :: i64))
       # Two verdicts (order-free): the released held's clean teardown + the extra
       # finally served.
@@ -839,21 +791,20 @@ pub struct Concurrency.SocketServerTest {
       assert(slot_freed == 2)
 
       # Teardown: release the remaining held connections, collect their finals,
-      # then shut the acceptor down and confirm leak-exactness.
+      # then drain the instance and confirm leak-exactness.
       _rest = Concurrency.SocketServerTest.release_rest(held, 1, List.length(held))
       rest_finals = Concurrency.SocketServerTest.collect_verdicts(cap - 1, 0)
       assert(rest_finals == cap - 1)
 
-      _shutdown = Process.exit_signal(acceptor, :shutdown)
-      _down = Process.await_signal()
+      _drained = Socket.Server.drain(server)
       assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
       _unreg = Process.unregister(:socket_echo_coordinator)
     }
   }
 
-  describe("SO_REUSEPORT acceptor pool (Phase S3, Job 6)") {
-    test("two reuse_port listeners bind the SAME port (multi-bind probe) and per_acceptor_cap splits the max/N quota") {
+  describe("Socket.Server instance: SO_REUSEPORT acceptor pool") {
+    test("two reuse_port listeners bind the SAME port (multi-bind probe)") {
       base = Socket.live_count()
       # Multi-bind probe: a FIRST reuse_port listener on an ephemeral port, then a
       # SECOND reuse_port listener on that SAME port — both bind simultaneously
@@ -887,31 +838,17 @@ pub struct Concurrency.SocketServerTest {
       }
       assert(probe == 1)
       assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
-
-      # `per_acceptor_cap` is the Job 6 per-acceptor `max_connections` quota
-      # (`max / N`) each pooled acceptor is given so the pool's aggregate served
-      # concurrency stays near a global budget WITHOUT cross-acceptor coordination.
-      assert(Socket.Server.per_acceptor_cap(9, 3) == 3)
-      assert(Socket.Server.per_acceptor_cap(10, 3) == 3)
-      assert(Socket.Server.per_acceptor_cap(2, 4) == 1)
-      assert(Socket.Server.per_acceptor_cap(0, 4) == 0)
-      assert(Socket.Server.per_acceptor_cap(7, 0) == 7)
     }
 
-    test("N reuse_port acceptors on ONE port each own a listener; M clients spread across the pool are ALL served (totals); leak-exact") {
+    test("pool_size N starts N reuse_port acceptors on ONE port inside one start_link; M clients are ALL served (totals); leak-exact") {
       assert(Process.register(:socket_echo_coordinator))
       base = Socket.live_count()
       pool_size = 3
-      sup = Process.spawn(&Concurrency.SocketServerTest.pool_sup_entry/0)
-      # The first acceptor bound an ephemeral port with reuse_port and reported it;
-      # hand that port back to the supervisor so it binds the REST of the pool to it.
-      port = receive i64 {
-        p -> p
-      }
-      _tellsup = Process.send((Pid.of(sup.raw) :: Pid(i64)), port)
-      # Every one of the N reuse_port listeners is now binding the SAME port; wait
-      # until all are up (N live listeners above baseline). This proves the
-      # multi-bind pool actually stands up end to end.
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), pool_size: 3})
+      port = Socket.Server.port(server)
+      # Every one of the N reuse_port listeners binds the SAME port; wait until
+      # all are up (N live listeners above baseline). This proves ONE start_link
+      # stands the whole multi-bind pool up.
       assert(Concurrency.SocketServerTest.await_live_count(base + pool_size, Process.monotonic_millis() + 5000))
 
       # M clients all connect to the ONE shared port and each round-trips a DISTINCT
@@ -926,11 +863,8 @@ pub struct Concurrency.SocketServerTest {
       # All connection fds reclaimed; only the N listeners remain.
       assert(Concurrency.SocketServerTest.await_live_count(base + pool_size, Process.monotonic_millis() + 5000))
 
-      # Pool drain: shut the pool supervisor down; it drives EVERY acceptor's own
-      # Job-4 drain (each closes its own listener), then exits.
-      _mon = Process.monitor(sup)
-      _shutdown = Process.exit_signal(sup, :shutdown)
-      _down = Process.await_signal()
+      # One drain call winds down the WHOLE pool (every acceptor's listener).
+      _drained = Socket.Server.drain(server)
       assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
       _unreg = Process.unregister(:socket_echo_coordinator)
@@ -940,11 +874,8 @@ pub struct Concurrency.SocketServerTest {
       assert(Process.register(:socket_echo_coordinator))
       base = Socket.live_count()
       pool_size = 3
-      sup = Process.spawn(&Concurrency.SocketServerTest.pool_sup_entry/0)
-      port = receive i64 {
-        p -> p
-      }
-      _tellsup = Process.send((Pid.of(sup.raw) :: Pid(i64)), port)
+      server = Socket.Server.start_link(&Concurrency.SocketServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), pool_size: 3, shutdown_timeout_ms: 2000})
+      port = Socket.Server.port(server)
       assert(Concurrency.SocketServerTest.await_live_count(base + pool_size, Process.monotonic_millis() + 5000))
 
       # One in-flight FINISHER lands on SOME acceptor: it echoes once, reports
@@ -956,19 +887,18 @@ pub struct Concurrency.SocketServerTest {
       # Steady state: N listeners + 1 handler + 1 finisher client.
       assert(Concurrency.SocketServerTest.await_live_count(base + pool_size + 2, Process.monotonic_millis() + 5000))
 
-      # Trigger the pool-wide drain: the supervisor signals every acceptor to run
-      # its own Job-4 drain (each closes its OWN listener), then waits for them all.
-      _mon = Process.monitor(sup)
-      _shutdown = Process.exit_signal(sup, :shutdown)
-      # Release the finisher: its during-drain second echo must STILL succeed —
-      # whichever draining acceptor holds it lets the live connection finish.
+      # Trigger the pool-wide drain on a helper process; every acceptor closes
+      # its OWN listener while whichever one holds the finisher lets it finish.
+      drainer = Process.spawn(&Concurrency.SocketServerTest.drainer_entry/0)
+      _db = Process.send((Pid.of(drainer.raw) :: Pid(u64)), server.raw)
+      assert(Concurrency.SocketServerTest.await_draining(server, Process.monotonic_millis() + 5000))
       _go = Process.send((Pid.of(finisher.raw) :: Pid(i64)), (1 :: i64))
-      finisher_done = Concurrency.SocketServerTest.collect_verdicts(1, 0)
-      assert(finisher_done == 1)
+      # Two order-free verdicts: the finisher's during-drain echo + the
+      # drainer's completion (the whole pool down).
+      drain_outcomes = Concurrency.SocketServerTest.collect_verdicts(2, 0)
+      assert(drain_outcomes == 2)
 
-      # Wait for the whole pool to drain and the supervisor to exit, then confirm
-      # every fd (all N listeners + the handler + the client) is reclaimed.
-      _down = Process.await_signal()
+      # Every fd (all N listeners + the handler + the client) reclaimed.
       assert(Concurrency.SocketServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
 
@@ -984,176 +914,6 @@ pub struct Concurrency.SocketServerTest {
       }
       assert(refused == 1)
       _unreg = Process.unregister(:socket_echo_coordinator)
-    }
-  }
-
-  # Spawn the single poison client and hand it the port.
-  fn spawn_poison(port :: i64) -> Nil {
-    poison = Process.spawn(&Concurrency.SocketServerTest.poison_client_entry/0)
-    _sent = Process.send((Pid.of(poison.raw) :: Pid(i64)), port)
-    nil
-  }
-
-  # ---- reuse_port acceptor pool (Job 6) ------------------------------------
-  #
-  # The pool is N acceptor processes, each OWNING ITS OWN listener fd bound to the
-  # SAME port via `SO_REUSEPORT` (single-owner Decision B — no shared listener, no
-  # kernel change). Port coordination: the FIRST acceptor binds port 0 (ephemeral)
-  # and reports the OS-assigned port; the REST bind that SAME port. Each acceptor
-  # then runs the EXACT same `acceptor_loop` (bounded accept + spawn_link/send_move
-  # handlers + drain) from Jobs 2-5 on its own listener. A pool-wide drain signals
-  # every acceptor, and each drains its OWN listener per Job 4.
-
-  # The pool SUPERVISOR: spawn_links the N acceptors, traps their exits (an
-  # acceptor crash is reaped and the pool keeps serving on the survivors' listeners
-  # — the crashed acceptor's listener + linked handlers are reclaimed by the
-  # drop-list), and coordinates the pool-wide drain. It owns NO listener itself.
-  pub fn pool_sup_entry() -> Nil {
-    _trapped = Process.trap_exit(true)
-    # Boot the FIRST acceptor: it binds port 0 with reuse_port and reports the
-    # assigned port to the test coordinator, which hands it back to us so we can
-    # bind the rest of the pool to the SAME port.
-    first = Process.spawn_link(&Concurrency.SocketServerTest.pool_first_acceptor_entry/0)
-    port = receive i64 {
-      p -> p
-    }
-    # Pool size 3: the first acceptor plus 2 more bound to the same port.
-    acceptors = Concurrency.SocketServerTest.spawn_pool_rest(2, port, List.push((List.new_empty(4) :: List(Pid)), first))
-    Concurrency.SocketServerTest.pool_sup_loop(acceptors)
-  }
-
-  # The FIRST pool acceptor: bind an ephemeral port WITH reuse_port, report the
-  # assigned port to the coordinator, then run the shared accept loop on its own
-  # listener (2 s drain grace).
-  pub fn pool_first_acceptor_entry() -> Nil {
-    case Socket.listen(Socket.Address.loopback(0), 128, %Socket.Options{reuse_port: true}) {
-      Result.Error(_e) -> nil
-      Result.Ok(listener) ->
-        {
-          port = Socket.Listener.local_port(listener)
-          _reported = Process.send(:socket_echo_coordinator, port)
-          state = Socket.Server.init(Socket.Server.options(50, 0, 2000))
-          Concurrency.SocketServerTest.acceptor_loop(state, listener)
-        }
-    }
-  }
-
-  # A REST pool acceptor: receive the shared port, bind it WITH reuse_port
-  # (co-existing with the other acceptors' listeners), then run the shared accept
-  # loop on its own listener.
-  pub fn pool_rest_acceptor_entry() -> Nil {
-    port = receive i64 {
-      p -> p
-    }
-    case Socket.listen(Socket.Address.loopback(port), 128, %Socket.Options{reuse_port: true}) {
-      Result.Error(_e) -> nil
-      Result.Ok(listener) ->
-        {
-          state = Socket.Server.init(Socket.Server.options(50, 0, 2000))
-          Concurrency.SocketServerTest.acceptor_loop(state, listener)
-        }
-    }
-  }
-
-  # Spawn `remaining` REST acceptors, hand each the shared `port`, and return the
-  # full acceptor pid list (starting from `collected`, which already holds the
-  # first acceptor) so the supervisor can drain/reap them.
-  fn spawn_pool_rest(remaining :: i64, port :: i64, collected :: List(Pid)) -> List(Pid) {
-    case remaining <= 0 {
-      true -> collected
-      false ->
-        {
-          acceptor = Process.spawn_link(&Concurrency.SocketServerTest.pool_rest_acceptor_entry/0)
-          _sent = Process.send((Pid.of(acceptor.raw) :: Pid(i64)), port)
-          Concurrency.SocketServerTest.spawn_pool_rest(remaining - 1, port, List.push(collected, acceptor))
-        }
-    }
-  }
-
-  # The supervisor loop: block for one signal, then either reap a dead acceptor
-  # (keep serving on the survivors) or, on a shutdown order from a NON-acceptor
-  # (the test/parent), drive a pool-wide drain and exit.
-  fn pool_sup_loop(acceptors :: List(Pid)) -> Nil {
-    _got = Process.await_signal()
-    from = Process.last_signal_from()
-    case Concurrency.SocketServerTest.pool_contains(acceptors, from, 0, List.length(acceptors)) {
-      # An acceptor exited (a crash reclaims its listener + linked handlers via the
-      # drop-list). Drop it; the pool keeps serving on the survivors. When the last
-      # acceptor is gone the pool is gone, so exit.
-      true ->
-        {
-          remaining = Concurrency.SocketServerTest.pool_without(acceptors, from, 0, List.length(acceptors), (List.new_empty(4) :: List(Pid)))
-          case List.empty?(remaining) {
-            true -> Process.exit_with(:normal)
-            false -> Concurrency.SocketServerTest.pool_sup_loop(remaining)
-          }
-        }
-      # A shutdown order from a NON-acceptor: signal every acceptor to run its own
-      # Job-4 drain, wait for them all to finish, then exit.
-      false ->
-        {
-          _drained = Concurrency.SocketServerTest.pool_drain_all(acceptors, 0, List.length(acceptors))
-          _waited = Concurrency.SocketServerTest.pool_wait_all(acceptors)
-          Process.exit_with(:normal)
-        }
-    }
-  }
-
-  # Send an `:shutdown` exit to every acceptor in `acceptors[index, total)` — each
-  # (trapping) acceptor treats it as a drain order and closes its own listener.
-  fn pool_drain_all(acceptors :: List(Pid), index :: i64, total :: i64) -> Bool {
-    case index < total {
-      true ->
-        {
-          _s = Process.exit_signal(List.at(acceptors, index), :shutdown)
-          Concurrency.SocketServerTest.pool_drain_all(acceptors, index + 1, total)
-        }
-      false -> true
-    }
-  }
-
-  # Reap exactly one exit per still-live acceptor in `remaining` (each linked
-  # acceptor delivers its exit as it finishes draining), removing each as it
-  # arrives; a stray signal from a non-acceptor leaves the set unchanged and is
-  # re-awaited. Terminates once every acceptor has exited.
-  fn pool_wait_all(remaining :: List(Pid)) -> Bool {
-    case List.empty?(remaining) {
-      true -> true
-      false ->
-        {
-          _r = Process.await_signal()
-          from = Process.last_signal_from()
-          Concurrency.SocketServerTest.pool_wait_all(Concurrency.SocketServerTest.pool_without(remaining, from, 0, List.length(remaining), (List.new_empty(4) :: List(Pid))))
-        }
-    }
-  }
-
-  # Whether `target` raw pid bits appear in `pids[index, total)`.
-  fn pool_contains(pids :: List(Pid), target :: Pid, index :: i64, total :: i64) -> Bool {
-    case index < total {
-      true ->
-        case List.at(pids, index).raw == target.raw {
-          true -> true
-          false -> Concurrency.SocketServerTest.pool_contains(pids, target, index + 1, total)
-        }
-      false -> false
-    }
-  }
-
-  # Copy `pids[index, total)` into `collected`, skipping every occurrence of
-  # `target` — the acceptor set with one entry removed.
-  fn pool_without(pids :: List(Pid), target :: Pid, index :: i64, total :: i64, collected :: List(Pid)) -> List(Pid) {
-    case index < total {
-      true ->
-        {
-          pid = List.at(pids, index)
-          next_collected = case pid.raw == target.raw {
-            true -> collected
-            false -> List.push(collected, pid)
-          }
-          Concurrency.SocketServerTest.pool_without(pids, target, index + 1, total, next_collected)
-        }
-      false -> collected
     }
   }
 }

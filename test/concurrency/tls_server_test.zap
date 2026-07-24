@@ -1,81 +1,35 @@
 pub struct Concurrency.TlsServerTest {
   use Zest.Case
 
-  # Phase S5d acceptance proof (gate-ON): the HERMETIC Zap TLS client <-> Zap TLS
-  # server loopback — a real TLS 1.3 handshake, application data both ways, and a
-  # clean close, all in ONE process with no network. What this pins, end to end:
+  # The HERMETIC Zap TLS client <-> Zap TLS server loopback, through the
+  # Socket.Server INSTANCE surface: a real TLS 1.3 handshake, application data
+  # both ways, and a clean close, with no network. What this pins, end to end:
   #
-  #   * a TRAPPING acceptor OWNS a `Tls.listen` listener (the fixture ECDSA cert +
-  #     key parsed once at bind) and loops `Tls.accept(listener, poll_ms)` — each
-  #     accept ACCEPTS a plaintext connection AND completes its TLS 1.3 SERVER
-  #     handshake off-core, yielding a TLS `Socket`;
-  #   * for each accepted TLS `Socket` the acceptor `Process.spawn_link`s a fresh
-  #     handler and `Process.send_move`s it the TLS `Socket` — the SESSION TRAVELS
-  #     WITH THE HANDLE across the cross-process move (the required send_move
-  #     proof) — and the handler recv/sends over it, the record layer transparently
-  #     decrypting/encrypting for the new owner (`SocketStream.rearm` re-installs
-  #     the handler's kill flag);
-  #   * N clients connect CONCURRENTLY with the proven S4 `Tls.connect_host_insecure`
-  #     (self-signed fixture), each round-tripping a DISTINCT payload through its
-  #     own handler over TLS — all N correct (the handshakes interleave across the
-  #     blocking pool, client on one thread, server on another);
-  #   * a single connection round-trips MULTIPLE messages, proving the moved TLS
-  #     session keeps decrypting/encrypting record after record;
-  #   * teardown is graceful and leak-exact: the acceptor sees `:shutdown`, closes
-  #     the listener (which scrubs + frees the stored private key), drains, and
-  #     `Socket.live_count` returns to baseline — every fd (listener + all TLS
-  #     connections) reclaimed EXACTLY once.
+  #   * `Socket.Server.start_link(&handler/0, options)` with a
+  #     `Socket.Server.Transport.Tls(config)` transport owns the WHOLE TLS
+  #     server: the instance binds the `Tls.listen` listener (the fixture
+  #     ECDSA cert + key parsed once at bind) and every internal accept
+  #     completes the TLS 1.3 SERVER handshake (`Tls.accept`) before handoff;
+  #   * for each accepted TLS `Socket` the instance `spawn_link`s the baked
+  #     handler entry and `send_move`s it the TLS `Socket` — the SESSION
+  #     TRAVELS WITH THE HANDLE across the cross-process move — and the
+  #     handler recv/sends over it, the record layer transparently
+  #     decrypting/encrypting for the new owner;
+  #   * N clients connect CONCURRENTLY with the proven S4
+  #     `Tls.connect_host_insecure` (self-signed fixture), each round-tripping
+  #     a DISTINCT payload through its own handler over TLS — all N correct;
+  #   * a single connection round-trips MULTIPLE messages, proving the moved
+  #     TLS session keeps decrypting/encrypting record after record;
+  #   * teardown is graceful and leak-exact: `Socket.Server.drain(server)`
+  #     closes the listener (which scrubs + frees the stored private key),
+  #     blocks until the instance is down, and `Socket.live_count` returns to
+  #     baseline — every fd (listener + all TLS connections) reclaimed EXACTLY
+  #     once.
   #
-  # The single-cert config-parse + bad-cert/bad-key `:tls_config_invalid` bad-path
-  # is pinned hermetically gate-OFF in `test/tls_test.zap`; the config parser + the
-  # `TlsSession` client/server union + the pinned Reason ABI live in
-  # `src/runtime/concurrency/socket_io.zig`'s Zig test suite.
-
-  # ---- the acceptor (owns the TLS listener, traps exits) -------------------
-
-  pub fn acceptor_entry() -> Nil {
-    config = %Tls.ServerConfig{cert_pem: Concurrency.TlsServerTest.cert_pem(), key_pem: Concurrency.TlsServerTest.key_pem(), alpn: ["http/1.1"]}
-    case Tls.listen(Socket.Address.loopback(0), config, 128) {
-      Result.Error(_e) -> nil
-      Result.Ok(listener) ->
-        {
-          port = Socket.Listener.local_port(listener)
-          _reported = Process.send(:tls_echo_coordinator, port)
-          state = Socket.Server.init(Socket.Server.options(50, 0, 5000))
-          Concurrency.TlsServerTest.acceptor_loop(state, listener)
-        }
-    }
-  }
-
-  # One turn: reap dead handlers / observe shutdown, then either DRAIN or accept +
-  # handshake the next connection. A SINGLE self-recursive function so the
-  # compiler loopifies it into a constant-stack loop (an unbounded connection
-  # lifetime never overflows the fiber stack).
-  fn acceptor_loop(state :: Socket.ServerState, listener :: Socket.Listener) -> Nil {
-    reaped = Socket.Server.reap_signals(state)
-    case Socket.Server.draining?(reaped) {
-      true ->
-        {
-          _closed = Socket.Listener.close(listener)
-          _drained = Socket.Server.drain(reaped)
-          Process.exit_with(:normal)
-        }
-      false ->
-        case Tls.accept(listener, reaped.options.accept_poll_ms) {
-          # A TLS connection arrived AND completed its handshake: hand the TLS
-          # `Socket` to a fresh handler by MOVE (the session travels with it).
-          Result.Ok(conn) ->
-            {
-              handler = Process.spawn_link(&Concurrency.TlsServerTest.handler_entry/0)
-              _moved = Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), conn)
-              Concurrency.TlsServerTest.acceptor_loop(Socket.Server.admitted(reaped, handler), listener)
-            }
-          # `:etimedout` on a quiet poll (the common case), or a handshake failure
-          # from a hostile/aborted client — just loop, re-reaping.
-          Result.Error(_e) -> Concurrency.TlsServerTest.acceptor_loop(reaped, listener)
-        }
-    }
-  }
+  # The single-cert config-parse + bad-cert/bad-key `:tls_config_invalid`
+  # bad-path is pinned hermetically gate-OFF in `test/tls_test.zap`; the config
+  # parser + the `TlsSession` client/server union + the pinned Reason ABI live
+  # in `src/runtime/concurrency/socket_io.zig`'s Zig test suite.
 
   # ---- the per-connection handler (adopts a MOVED TLS Socket) ---------------
 
@@ -113,6 +67,15 @@ pub struct Concurrency.TlsServerTest {
           nil
         }
     }
+  }
+
+  # ---- the instance under test ----------------------------------------------
+
+  # One TLS Socket.Server instance over the self-signed fixture: loopback
+  # ephemeral port, TLS transport, defaults otherwise.
+  fn start_tls_server() -> Pid(Call(Socket.Server.Command)) {
+    config = %Tls.ServerConfig{cert_pem: Concurrency.TlsServerTest.cert_pem(), key_pem: Concurrency.TlsServerTest.key_pem(), alpn: ["http/1.1"]}
+    Socket.Server.start_link(&Concurrency.TlsServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), transport: Socket.Server.Transport.Tls(config)})
   }
 
   # ---- clients (separate processes, connect CONCURRENTLY over TLS) ----------
@@ -253,15 +216,12 @@ pub struct Concurrency.TlsServerTest {
 
   # ---- the exit-gate tests -------------------------------------------------
 
-  describe("Hermetic Zap TLS client <-> Zap TLS server loopback (Phase S5d)") {
+  describe("Hermetic Zap TLS client <-> Zap TLS Socket.Server instance") {
     test("N clients each complete a TLS 1.3 handshake and round-trip a distinct payload through a send_move'd handler; leak-exact") {
       assert(Process.register(:tls_echo_coordinator))
       base = Socket.live_count()
-      acceptor = Process.spawn(&Concurrency.TlsServerTest.acceptor_entry/0)
-      _mon = Process.monitor(acceptor)
-      port = receive i64 {
-        p -> p
-      }
+      server = Concurrency.TlsServerTest.start_tls_server()
+      port = Socket.Server.port(server)
       # The TLS listener is now the one live socket above baseline.
       assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
@@ -274,10 +234,9 @@ pub struct Concurrency.TlsServerTest {
       # All TLS connection fds reclaimed; only the listener remains.
       assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
-      # Graceful teardown: the acceptor sees `:shutdown`, closes the listener
-      # (scrubbing + freeing the stored private key), drains, and exits.
-      _shutdown = Process.exit_signal(acceptor, :shutdown)
-      _down = Process.await_signal()
+      # Graceful teardown: drain closes the listener (scrubbing + freeing the
+      # stored private key) and blocks until the instance is down.
+      _drained = Socket.Server.drain(server)
       assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
       _unreg = Process.unregister(:tls_echo_coordinator)
@@ -286,11 +245,8 @@ pub struct Concurrency.TlsServerTest {
     test("one TLS connection round-trips MULTIPLE messages through its send_move'd handler (the moved session keeps decrypting record after record); leak-exact") {
       assert(Process.register(:tls_echo_coordinator))
       base = Socket.live_count()
-      acceptor = Process.spawn(&Concurrency.TlsServerTest.acceptor_entry/0)
-      _mon = Process.monitor(acceptor)
-      port = receive i64 {
-        p -> p
-      }
+      server = Concurrency.TlsServerTest.start_tls_server()
+      port = Socket.Server.port(server)
       assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
 
       client = Process.spawn(&Concurrency.TlsServerTest.multi_client_entry/0)
@@ -299,8 +255,7 @@ pub struct Concurrency.TlsServerTest {
       assert(total == 1)
 
       assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
-      _shutdown = Process.exit_signal(acceptor, :shutdown)
-      _down = Process.await_signal()
+      _drained = Socket.Server.drain(server)
       assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
       _unreg = Process.unregister(:tls_echo_coordinator)

@@ -113,6 +113,24 @@ pub struct Socket.Address {
   }
 
   @doc = """
+    The same endpoint with `port` swapped in — every other field (family,
+    IPv4 octets, IPv6 hextets, zone, Unix path) carried over unchanged.
+    The reuse_port acceptor-pool coordination needs exactly this: the
+    first acceptor binds an ephemeral port, and its siblings re-bind the
+    SAME host address at the now-known port.
+
+    ## Examples
+
+        Socket.Address.with_port(Socket.Address.loopback(0), 8080)   # 127.0.0.1:8080
+    """
+
+  @available_on(:network)
+
+  pub fn with_port(address :: Socket.Address, port :: i64) -> Socket.Address {
+    %Socket.Address{family: address.family, a: address.a, b: address.b, c: address.c, d: address.d, port: port, h0: address.h0, h1: address.h1, h2: address.h2, h3: address.h3, h4: address.h4, h5: address.h5, h6: address.h6, h7: address.h7, scope_id: address.scope_id, path: address.path}
+  }
+
+  @doc = """
     Builds a Unix-domain (`:unix`) address from a socket `path` (Phase S2) — the
     endpoint a `Socket.Datagram.bind`/`send_to` or a `Socket.connect`/`listen`
     over the Unix-domain names. A plain path is a FILESYSTEM socket (the caller

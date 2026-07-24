@@ -1,17 +1,18 @@
 # A BEAM-style HTTP/1.1 server: one Zap process per inbound connection.
 #
-# The shape (the S3 socket-server architecture, straight from the stdlib):
+# The shape (the Socket.Server INSTANCE, straight from the stdlib — the
+# ThousandIsland/Ranch consumer seat):
 #
-#   * the ROOT process binds the listener and runs the accept loop under the
-#     `Socket.Server` policy helpers (trap-exits, capacity gate, dead-handler
-#     reaping, graceful drain);
-#   * every accepted connection is MOVED (`Process.send_move`) to a freshly
-#     `Process.spawn_link`ed HANDLER process, which adopts it via
-#     `receive Socket` — the acceptor never touches the connection again;
-#   * a handler crash is an EXIT signal delivered to the (trapping) acceptor
-#     and reaped on its next turn — one bad connection can NEVER take down
-#     the server or its sibling connections. `GET /crash` demonstrates this
-#     live: the handler dies mid-request, the server keeps serving.
+#   * ONE call — `Socket.Server.start_link(&HttpServer.handle_connection/0,
+#     options)` — starts the whole server: the instance OWNS its listener,
+#     its acceptor process, and the spawning of a fresh HANDLER process per
+#     accepted connection; there is no accept loop in this file;
+#   * each accepted connection is MOVED to its handler, which adopts it via
+#     `receive Socket` — the instance never touches the connection again;
+#   * a handler crash is trapped and reaped INSIDE the instance — one bad
+#     connection can NEVER take down the server or its sibling connections.
+#     `GET /crash` demonstrates this live: the handler dies mid-request, the
+#     server keeps serving.
 #
 # Run with:
 #   zap run http_server                 # listens on http://127.0.0.1:8080
@@ -35,95 +36,48 @@ pub struct HttpRequest {
 }
 
 @doc = """
-  The per-connection-process HTTP server: root-process accept loop under the
-  `Socket.Server` policy helpers, one spawned handler process per connection,
+  The per-connection-process HTTP server: a `Socket.Server` instance owning
+  the listener and acceptor, one spawned handler process per connection,
   socket ownership transferred by move.
   """
 
 pub struct HttpServer {
   @doc = """
-    Binds the listener (port from the first CLI argument, default 8080) and
-    runs the accept loop in the root process. Returns 1 only when the bind
-    itself fails; the serving loop runs until the process is stopped.
+    Starts the `Socket.Server` instance (port from the first CLI argument,
+    default 8080) and parks watching it. The instance is linked to this
+    root process, so a failed bind — or any instance crash — takes the
+    program down LOUDLY with the failure's reason; while it serves, this
+    process sleeps on the monitor.
     """
 
   pub fn main(_args :: [String]) -> u8 {
     port = HttpServer.requested_port()
-    case Socket.listen(Socket.Address.loopback(port), 128) {
-      Result.Error(bind_error) ->
-        {
-          IO.puts("bind failed on port " <> Integer.to_string(port) <> ": " <> Atom.to_string(bind_error.reason))
-          1
-        }
-      Result.Ok(listener) ->
-        {
-          IO.puts("Listening on http://127.0.0.1:" <> Integer.to_string(Socket.Listener.local_port(listener)))
-          IO.puts("Every connection is served by its own Zap process — try GET /crash.")
-          # A server never exits, so the buffered banner must be flushed to
-          # become visible now rather than at process teardown.
-          _flushed = IO.flush()
-          # `Socket.Server.init` traps exits so handler crashes arrive as
-          # reapable EXIT signals; the options are (accept_poll_ms,
-          # max_connections, shutdown_timeout_ms).
-          state = Socket.Server.init(Socket.Server.options(100, 256, 5000))
-          HttpServer.accept_loop(state, listener)
-          0
-        }
-    }
+    # The instance owns everything: listener bind, the trapping acceptor,
+    # per-connection handler spawning, capacity shedding (256 concurrent
+    # connections), and graceful drain choreography.
+    server = Socket.Server.start_link(&HttpServer.handle_connection/0, %Socket.ServerOptions{address: Socket.Address.loopback(port), accept_poll_ms: 100, max_connections: 256})
+    bound_port = Socket.Server.port(server)
+    IO.puts("Listening on http://127.0.0.1:" <> Integer.to_string(bound_port))
+    IO.puts("Every connection is served by its own Zap process — try GET /crash.")
+    # A server never exits on its own, so the buffered banner must be flushed
+    # to become visible now rather than at process teardown.
+    _flushed = IO.flush()
+    # Park until the instance dies (it should not): the root process holds
+    # only this monitor, so the signal wait sleeps for the server's lifetime.
+    _watch = Process.monitor(server)
+    _down = Process.await_signal()
+    0
   }
 
   @doc = """
-    One accept-loop turn: reap dead handlers, honor a drain request, hold at
-    the capacity gate, otherwise accept the next connection and hand it — by
-    MOVE — to a fresh handler process.
-
-    Deliberately a SINGLE self-recursive function: every "keep serving" step
-    is a tail call to `accept_loop` ITSELF, which the compiler loopifies into
-    a constant-stack loop. Splitting the turn across mutually-recursive
-    helpers would defeat the self-recursion TCO and grow one fiber-stack
-    frame per accepted connection — a latent DoS on a long-lived server.
+    The per-connection handler process body — the entry
+    `Socket.Server.start_link` spawns once per accepted connection: adopt
+    the moved connection, read one request, respond, close. Runs in its
+    OWN process — an unhandled failure here is an EXIT the instance reaps,
+    never a server crash.
     """
 
-  pub fn accept_loop(state :: Socket.ServerState, listener :: Socket.Listener) -> Nil {
-    reaped = Socket.Server.reap_signals(state)
-    case Socket.Server.draining?(reaped) {
-      true ->
-        {
-          # Graceful drain: refuse new connections immediately, give
-          # in-flight handlers the shutdown grace, then force-reclaim.
-          _closed = Socket.Listener.close(listener)
-          _drained = Socket.Server.drain(reaped)
-          nil
-        }
-      false ->
-        case Socket.Server.at_capacity?(reaped) {
-          true -> HttpServer.accept_loop(Socket.Server.wait_for_slot(reaped), listener)
-          false ->
-            case Socket.accept(listener, reaped.options.accept_poll_ms) {
-              Result.Ok(conn) ->
-                {
-                  # One process per connection: the socket MOVES to the
-                  # handler (`conn` is consumed here); the handler adopts it
-                  # with `receive Socket` and owns its whole lifetime.
-                  handler = Process.spawn_link(&HttpServer.handler_entry/0)
-                  _moved = Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), conn)
-                  HttpServer.accept_loop(Socket.Server.admitted(reaped, handler), listener)
-                }
-              # `:etimedout` is the quiet-poll heartbeat — loop and re-reap.
-              Result.Error(_accept_error) -> HttpServer.accept_loop(reaped, listener)
-            }
-        }
-    }
-  }
-
-  @doc = """
-    The per-connection handler process body: adopt the moved connection,
-    read one request, respond, close. Runs in its OWN process — an
-    unhandled failure here is an EXIT the acceptor reaps, never a server
-    crash.
-    """
-
-  pub fn handler_entry() -> Nil {
+  pub fn handle_connection() -> Nil {
     conn = receive Socket {
       moved_connection -> moved_connection
     }
@@ -149,8 +103,8 @@ pub struct HttpServer {
 
   # Accumulate received chunks until the blank line that ends the head
   # (`CRLF CRLF`) is seen. Single self-recursive function (constant stack via
-  # the self-recursion TCO — same rule as `accept_loop`). Returns "" on a
-  # peer that closes, times out, or errors before completing a head.
+  # the self-recursion TCO). Returns "" on a peer that closes, times out, or
+  # errors before completing a head.
   fn read_request_head(conn :: Socket, accumulated :: String) -> String {
     case String.contains?(accumulated, "\r\n\r\n") {
       true -> accumulated
@@ -181,7 +135,7 @@ pub struct HttpServer {
 
   # The router. `/crash` deliberately kills THIS handler process mid-request
   # to demonstrate per-connection isolation: the client sees a dropped
-  # connection, the acceptor reaps the EXIT, and the server keeps serving.
+  # connection, the instance reaps the EXIT, and the server keeps serving.
   fn route(conn :: Socket, request :: HttpRequest) -> Nil {
     case request.method == "GET" {
       false ->
