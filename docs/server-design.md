@@ -580,6 +580,92 @@ types; Stage/Stream deliberately use uniform-arity `{Atom, …}` tuples to
 AVOID this gap — do not regress their shape. `zig build zir-test` is NEVER
 run by the assistant (user runs it).
 
+**Socket.Server on Server (2026-07-24) — the first production consumer
+of `use Server`; harness 45/0 twice (all socket suites + the new
+manager suite), http_server example compiled AND live-served.**
+
+`Socket.Server` was rearchitected from a pure data-policy module (pool
+state threaded through the acceptor's loop as plain `Socket.ServerState`
+values) into the classic OTP split built ON the `Server` abstraction:
+
+- **The acceptor keeps the blocking loop; the pool moves into a
+  server.** Two constraints pin the acceptor process: only it can block
+  in `Socket.accept` (it owns the listener fd), and only it receives
+  the pattern's SIGNALS (handlers are `spawn_link`ed to it, and the
+  supervisor's shutdown order is addressed to it — the tests and the
+  example spawn handlers in the acceptor, so link topology is public
+  contract). Everything else — live handler pids, draining flag,
+  capacity verdict — is now the state of `Socket.Server.Manager`
+  (`lib/socket/server/manager.zap`), a **`use Server` v1 struct**
+  started per-acceptor by `Socket.Server.init` via the generated
+  `start_link`. Every policy function in `Socket.Server` became an
+  acceptor-side translation: observe a signal / a loop event, issue a
+  typed `Server.request`, read the snapshot reply.
+- **v1 codegen FIT — no hand-wired loop needed.** The pre-design
+  expectation was a hand-wired P1 loop (notification-shaped
+  acceptor→manager traffic would need `perform/2`, deferred in v1).
+  Instead the protocol was designed all-request-shaped: ONE request
+  union `Socket.Server.Command` (`Admit`/`Reaped`/`Probe`/`ForceClose`/
+  `Close`) and ONE reply, the post-command `Socket.Server.Report`
+  snapshot (`live`/`draining`/`at_capacity`). That satisfies v1's
+  single-request-type scope, keeps the manager's mailbox a single
+  deterministic `Call(Socket.Server.Command)` shape (untagged-wire
+  discipline), makes admissions synchronous (natural backpressure and
+  read-your-write ordering for the capacity gate), and needs no
+  `perform`/`signal` at all — signals land at the ACCEPTOR by link
+  topology, never at the manager. The uniform snapshot reply also
+  avoids per-command reply unions and the impossible-variant unwrap
+  arms they would force at call sites.
+- **First non-scalar `use Server` customer.** `use_test` proved i64s;
+  the Manager runs the generated machinery with a nominal-union request
+  type, struct reply, struct state, and struct config
+  (`Socket.ServerOptions` handshake) — reflection, `Call(union)`
+  envelopes, verdict tuples carrying struct/union payloads
+  (`{:reply, Report, Pool}`), and the `{:closing, …}` clean-exit path
+  all worked UNMODIFIED. No compiler changes were needed.
+- **Retirement stays single-sourced on the signal path.** `ForceClose`
+  has the MANAGER kill every straggler (kill-all-before-reap-any
+  preserved), but the pool is NOT emptied there: each victim's EXIT
+  lands at the acceptor and is reaped back through `Reaped` until
+  `live` reaches zero (`reap_victims`). No pid list ever crosses the
+  wire, and a stray non-handler signal mid-reap never decrements the
+  count — the old `reap_all` soundness argument carries over intact.
+- **Manager lifetime.** `init` traps exits BEFORE `start_link`ing the
+  manager: acceptor crash → link kills the manager; manager crash
+  (pure bookkeeping) → reapable signal + the next request exits
+  `:noproc` (loud, supervisor-restartable — the request path
+  deliberately carries the death diagnosis instead of a special case).
+  The graceful path closes the manager explicitly: `drain`'s tail sends
+  `Close`, whose `{:closing, …}` verdict replies the final snapshot and
+  RETURNS `:normal` (never kills the linked trapping acceptor). A
+  drained handle is therefore TERMINAL — matching every in-tree caller,
+  whose next act after `drain` is to exit.
+- **Public API delta:** every `Socket.Server` function name, arity, and
+  return type is unchanged, and the acceptor loops in the tests and the
+  `http_server` example compile verbatim. Three surface notes:
+  (1) `Socket.ServerState` is now a HANDLE — fields `{manager, options}`
+  replacing `{live_pids, draining, options}`; every copy observes the
+  same pool (the new `socket_manager_test` pins exactly this aliasing:
+  it is red under the old value-threaded semantics). No test or example
+  touched the removed fields (`.options` was the only field read).
+  (2) `drain` is now terminal (closes the manager).
+  (3) `Socket.ServerOptions` moved to its own file
+  (`lib/socket/server_options.zap`) — see the defect below.
+- **Defect found (manifest discovery):** co-locating
+  `Socket.ServerOptions` with `Socket.Server` created a FILE-level
+  cycle — `socket/server.zap` → `Socket.Server.Manager` (init starts
+  it) while `manager.zap` → `Socket.ServerOptions` (its config) →
+  "circular struct dependency detected" at manifest discovery, even
+  though the STRUCT graph is acyclic. Resolved with the
+  `Socket.RecvDecoder` neutral-home precedent: the shared data type
+  moves to its own file. Rule of thumb: a `use Server` server's config
+  type must not live in a file that references the server.
+- New suite: `test/concurrency/socket_manager_test.zap` — drives the
+  manager protocol without sockets (the pool tracks PIDS, not fds):
+  admissions/retirements/capacity/draining classification through
+  `init`/`admitted`/`wait_for_slot`/`reap_signals`/`Probe` stats, the
+  full-grace straggler drain, and the empty-pool fast drain.
+
 ## 11. Open questions (settle during P0/P4)
 
 - `Responder` reply-type inference from `respond` clause vs annotation
