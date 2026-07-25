@@ -1,14 +1,17 @@
 # A BEAM-style HTTP/1.1 server: one Zap process per inbound connection.
 #
-# The shape (the Socket.Server INSTANCE, straight from the stdlib — the
-# ThousandIsland/Ranch consumer seat):
+# The shape (`use Socket.Server` — the idiomatic consumer seat):
 #
-#   * ONE call — `Socket.Server.start_link(&HttpServer.handle_connection/0,
-#     options)` — starts the whole server: the instance OWNS its listener,
-#     its acceptor process, and the spawning of a fresh HANDLER process per
-#     accepted connection; there is no accept loop in this file;
-#   * each accepted connection is MOVED to its handler, which adopts it via
-#     `receive Socket` — the instance never touches the connection again;
+#   * the struct carries `use Socket.Server` and writes ONE callback —
+#     `handle_connection(conn :: Socket)`; the using-macro generates the
+#     adoption entry and the `start_link(options)` starter, so neither an
+#     accept loop nor a `receive Socket` handoff preamble appears anywhere
+#     in this file;
+#   * ONE call — `HttpServer.start_link(options)` — starts the whole
+#     server: the instance OWNS its listener, its acceptor process, and
+#     the spawning of a fresh HANDLER process per accepted connection;
+#   * each accepted connection is MOVED to its handler process, which the
+#     generated entry adopts before calling `handle_connection`;
 #   * a handler crash is trapped and reaped INSIDE the instance — one bad
 #     connection can NEVER take down the server or its sibling connections.
 #     `GET /crash` demonstrates this live: the handler dies mid-request, the
@@ -36,18 +39,22 @@ pub struct HttpRequest {
 }
 
 @doc = """
-  The per-connection-process HTTP server: a `Socket.Server` instance owning
-  the listener and acceptor, one spawned handler process per connection,
-  socket ownership transferred by move.
+  The per-connection-process HTTP server: a `use Socket.Server` host —
+  the instance owns the listener and acceptor, one spawned handler
+  process per connection, socket ownership transferred by move; the
+  struct writes only `handle_connection/1` and the routing behind it.
   """
 
 pub struct HttpServer {
+  use Socket.Server
+
   @doc = """
-    Starts the `Socket.Server` instance (port from the first CLI argument,
-    default 8080) and parks watching it. The instance is linked to this
-    root process, so a failed bind — or any instance crash — takes the
-    program down LOUDLY with the failure's reason; while it serves, this
-    process sleeps on the monitor.
+    Starts the socket-server instance (port from the first CLI argument,
+    default 8080) through the generated `start_link(options)` starter and
+    parks watching it. The instance is linked to this root process, so a
+    failed bind — or any instance crash — takes the program down LOUDLY
+    with the failure's reason; while it serves, this process sleeps on
+    the monitor.
     """
 
   pub fn main(_args :: [String]) -> u8 {
@@ -55,7 +62,7 @@ pub struct HttpServer {
     # The instance owns everything: listener bind, the trapping acceptor,
     # per-connection handler spawning, capacity shedding (256 concurrent
     # connections), and graceful drain choreography.
-    server = Socket.Server.start_link(&HttpServer.handle_connection/0, %Socket.ServerOptions{address: Socket.Address.loopback(port), accept_poll_ms: 100, max_connections: 256})
+    server = HttpServer.start_link(%Socket.ServerOptions{address: Socket.Address.loopback(port), accept_poll_ms: 100, max_connections: 256})
     bound_port = Socket.Server.port(server)
     IO.puts("Listening on http://127.0.0.1:" <> Integer.to_string(bound_port))
     IO.puts("Every connection is served by its own Zap process — try GET /crash.")
@@ -70,26 +77,15 @@ pub struct HttpServer {
   }
 
   @doc = """
-    The per-connection handler process body — the entry
-    `Socket.Server.start_link` spawns once per accepted connection: adopt
-    the moved connection, read one request, respond, close. Runs in its
-    OWN process — an unhandled failure here is an EXIT the instance reaps,
-    never a server crash.
+    The per-connection callback — the `use Socket.Server` contract. The
+    generated adoption entry runs it in a FRESH process per accepted
+    connection, handing it the already-adopted `Socket`: read one request,
+    route it, respond, close (`Connection: close` keeps the example free
+    of keep-alive bookkeeping). An unhandled failure here is an EXIT the
+    instance reaps, never a server crash.
     """
 
-  pub fn handle_connection() -> Nil {
-    conn = receive Socket {
-      moved_connection -> moved_connection
-    }
-    HttpServer.serve(conn)
-  }
-
-  # ---- request handling (inside the handler process) -----------------------
-
-  # Read the request head, route it, respond, close. One request per
-  # connection (`Connection: close`) keeps the example free of keep-alive
-  # bookkeeping.
-  fn serve(conn :: Socket) -> Nil {
+  pub fn handle_connection(conn :: Socket) -> Nil {
     head = HttpServer.read_request_head(conn, "")
     case String.length(head) == 0 {
       true ->
@@ -100,6 +96,8 @@ pub struct HttpServer {
       false -> HttpServer.route(conn, HttpServer.parse_request_line(head))
     }
   }
+
+  # ---- request handling (inside the handler process) -----------------------
 
   # Accumulate received chunks until the blank line that ends the head
   # (`CRLF CRLF`) is seen. Single self-recursive function (constant stack via

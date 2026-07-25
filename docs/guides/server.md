@@ -385,6 +385,85 @@ rejects what it cannot yet serve with a **compile-time error at the
   supported entry points — they perform the config handshake the boot
   stage requires, and they are where the typed handle comes from.
 
+## Socket servers: `use Socket.Server`
+
+The same using-macro idiom is how you stand up a socket server —
+`Socket.Server` (the ThousandIsland/Ranch-shaped instance, itself a
+`use Server` struct) provides `use Socket.Server`: the host writes
+ONE callback, the per-connection entry, and the macro generates the
+rest. This is the idiomatic socket-server shape:
+
+```zap
+pub struct Concurrency.SocketUseTest.Echo {
+  use Socket.Server
+
+  pub fn handle_connection(conn :: Socket) -> Nil {
+    case Socket.recv(conn, 0, 5000) {
+      Socket.Recv.Chunk(bytes) ->
+        {
+          _sent = Socket.send(conn, bytes)
+          Concurrency.SocketUseTest.Echo.handle_connection(conn)
+        }
+      Socket.Recv.Closed ->
+        {
+          _closed = Socket.close(conn)
+          nil
+        }
+      Socket.Recv.TimedOut(_partial) ->
+        {
+          _closed = Socket.close(conn)
+          nil
+        }
+      Socket.Recv.Failed(_recv_error) ->
+        {
+          _closed = Socket.close(conn)
+          nil
+        }
+    }
+  }
+}
+```
+
+Driving it — the generated `start_link(options)` starts the whole
+instance (listener, acceptors, per-connection handler spawning) and
+returns the ordinary `Socket.Server` handle:
+
+```zap
+server = Concurrency.SocketUseTest.Echo.start_link(%Socket.ServerOptions{address: Socket.Address.loopback(0), max_connections: 16})
+port = Socket.Server.port(server)
+```
+
+What gets generated, for a host `Mod`:
+
+- **`zap_socket_entry/0`** — the per-connection spawn target: adopts
+  the accepted `Socket` the instance MOVES to the fresh handler
+  process (the `receive Socket { … }` preamble consumers of the
+  two-argument primitive write by hand), then calls the host's
+  `handle_connection/1`.
+- **`start_link(options)`, `start(options)`** — thin over the
+  two-argument primitive:
+  `Socket.Server.start_link(&Mod.zap_socket_entry/0, options)` (and
+  `start`'s unlinked twin).
+
+Nothing else moves onto the host: `Socket.Server.port`, `probe`,
+`drain`, and `stop` take the returned handle, and the raw protocol
+stays available from any process holding it —
+`(Server.request(server, Socket.Server.Command.Probe) ::
+Socket.Server.Report)`.
+
+The contract is enforced at compile time, `use Server`-style — there
+is no protocol/behaviour type behind it, just reflection and a loud
+`use`-site error. A host missing the callback, or typing its
+connection parameter as anything but `Socket`, fails with a message
+naming the exact expectation
+(`pub fn handle_connection(connection :: Socket) -> Nil`).
+
+The two-argument `Socket.Server.start_link(&handler/0, options)`
+remains public as the primitive — reach for it when the
+per-connection entry lives outside the starting struct; its handler
+writes the adoption preamble itself (see the `Socket.Server` struct
+docs).
+
 ## The failure surface
 
 `request` inherits `Process.call`'s failure semantics unchanged —

@@ -849,6 +849,90 @@ worker processes spawned by the instance).
   examples, or guides; the two Socket.Server blocks above are
   historical records of the superseded shape.
 
+**`use Socket.Server` (2026-07-24) — the using-macro consumer seat;
+harness 52/0 (all socket + server + verdict suites + the new
+`socket_use_test`), http_server example live-served in the use-form
+(/, /crash, fresh-pid /), Gate 1 exit 0.**
+
+- **DECISION: NO protocol/behaviour type for the handler contract.**
+  The callback contract is enforced by reflection + `macro_error` in
+  the using-macro, exactly like `use Server` enforces
+  `init`/`respond`. Future trigger for revisiting: a
+  connection-LIFECYCLE callback set (e.g. `handle_connection` /
+  `handle_error` / `handle_close` dispatched over connection state)
+  would justify a protocol; a single required function does not.
+- **What `use Socket.Server` injects** (host-side, the
+  `__using__`/`__before_compile__` mechanics of `lib/server.zap`
+  mirrored; hook name `"Socket.Server"`): the contract check —
+  `handle_connection/1` present (`struct_functions`) AND every
+  clause's param 0 typed `Socket`
+  (`function_clause_param_types` + `type_name`) — then three decls:
+  `pub fn zap_socket_entry() -> Nil` (the per-connection spawn
+  target: the `receive Socket { c -> c }` adoption preamble consumers
+  of the two-arg primitive write by hand, then
+  `Host.handle_connection(conn)`); thin starters
+  `pub fn start_link(options :: Socket.ServerOptions)` /
+  `pub fn start(options)`, each
+  `Socket.Server.start_link(&Host.zap_socket_entry/0, options)` (its
+  unlinked twin for `start`) returning the ordinary typed
+  `Pid(Call(Socket.Server.Command))` handle. NOTHING else moves onto
+  the host — `port`/`probe`/`drain`/`stop` stay on `Socket.Server`
+  (they take the handle; no duplication). The entry carries NO
+  `@receives`: handlers are spawned as plain
+  `Process.spawn_link(fn_value)` and adopt via the explicit typed
+  `receive Socket`, mirroring the hand-written handler path exactly.
+  The two-arg `Socket.Server.start_link(handler, options)` macro
+  stays public as the PRIMITIVE (Elixir keeps both the
+  handler-module option and `use Handler`); the guide documents the
+  use-form as the idiomatic path.
+- **Rendered contract errors** (all three manually verified in the
+  iso harness; a compile-fail fixture cannot live in a positive
+  suite): missing callback — ``error: `use Socket.Server` requires a
+  `pub fn handle_connection(connection :: Socket) -> Nil` callback —
+  the per-connection entry the instance runs in a fresh process for
+  every accepted connection``; unannotated param — ``error: `use
+  Socket.Server` requires `handle_connection/1` to annotate its
+  connection parameter as `Socket` (`pub fn
+  handle_connection(connection :: Socket) -> Nil`) — the generated
+  adoption entry hands the callback the accepted `Socket` ``;
+  mistyped param (probe used `String`) — ``error: `use Socket.Server`
+  requires `handle_connection/1` to take the accepted connection as
+  `Socket` (`pub fn handle_connection(connection :: Socket) -> Nil`)
+  — found `String`; the instance moves each accepted `Socket` to the
+  fresh handler process and the generated `zap_socket_entry/0` adopts
+  it before calling the callback``. Each points at the host struct
+  declaration.
+- **Seams proven en route** (none needed compiler changes): (1) a
+  MACRO CALL inside a hook-generated function body IS expanded — the
+  before-compile hook appends items and the fixed-point loop
+  re-enters, so the generated `start_link/1` body's two-arg
+  `Socket.Server.start_link(...)` call expands normally; (2) a typed
+  `receive Socket { … }` round-trips through `quote` (the codec's
+  `{:receive, meta, [type, clauses, after]}` first slot carries the
+  type token — token-less receives + `@receives` are NOT the only
+  quotable shape); (3) an in-struct call of the spliced starter from
+  the host's own `main` works (http_server — the starter-probe
+  finding extended to the bin pipeline).
+- **Defect found (stale installed stdlib, root-caused):** the example
+  initially failed `error: use of undeclared identifier
+  'HttpServer__start_link__1'`. Root cause: `zig-out/lib` is an
+  INSTALLED stdlib snapshot, and the example's project root
+  (`examples/http_server`) has no stdlib tier, so `resolveZapLibDir`
+  fell through to the exe-relative walk-up and served a
+  PRE-DISSOLUTION copy (it still contained
+  `socket/server/manager.zap`, visible as
+  `Socket_Server_Manager__start_link__1` in the IR dump) whose
+  `Socket.Server` had no `__using__` — and `use X` with no
+  `__using__/1` SILENTLY injects nothing (macro.zig
+  `expandUseDirective` returns null), so the failure surfaced only as
+  the downstream ZIR dangle. Fixed by syncing `zig-out/lib` to the
+  source tree (exactly what the install step produces); examples are
+  compiled against the installed copy, so lib edits require a
+  refreshed install even though `zap test` under a project-root
+  stdlib does not. Follow-up worth considering (pre-existing,
+  unchanged here): a LOUD diagnostic when `use X` finds no
+  `__using__/1`.
+
 ## 11. Open questions (settle during P0/P4)
 
 - `Responder` reply-type inference from `respond` clause vs annotation

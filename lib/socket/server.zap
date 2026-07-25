@@ -7,34 +7,60 @@
   protocol, and the handle `start_link` returns is the instance's own
   typed `Pid(Call(Socket.Server.Command))`. One call starts the whole
   thing; the instance OWNS its listener(s), its acceptor process(es),
-  and the spawning of per-connection handlers:
+  and the spawning of per-connection handlers.
 
-      server = Socket.Server.start_link(&MyApp.handle_connection/0, %Socket.ServerOptions{address: Socket.Address.loopback(8080)})
+  ## The idiomatic consumer shape: `use Socket.Server`
+
+  A socket server is a struct that carries `use Socket.Server` and
+  writes ONE callback — the per-connection entry:
+
+      pub struct MyApp.Server {
+        use Socket.Server
+
+        pub fn handle_connection(connection :: Socket) -> Nil {
+          serve(connection)
+        }
+      }
+
+      server = MyApp.Server.start_link(%Socket.ServerOptions{address: Socket.Address.loopback(8080)})
+      bound = Socket.Server.port(server)       # the OS-assigned port for a `0` bind
       report = Socket.Server.probe(server)     # live/draining/at_capacity/port snapshot
       _report = Socket.Server.drain(server)    # graceful: stop accepting, let handlers finish
       _report = Socket.Server.stop(server)     # immediate: force-close in-flight handlers
 
-  The wrappers above are thin: `probe` IS `(Server.request(server,
-  Socket.Server.Command.Probe) :: Socket.Server.Report)`, and any
-  process holding the handle may drive the protocol directly.
+  The using-macro checks the callback contract at compile time
+  (`handle_connection/1` taking a `Socket` — a missing or mistyped
+  callback is a loud `use`-site error) and generates the adoption
+  entry plus thin `start_link(options)`/`start(options)` starters
+  into the host; everything else stays HERE — `port`, `probe`,
+  `drain`, and `stop` take the returned handle, and any process
+  holding it may drive the `Socket.Server.Command` protocol directly:
+  `probe` IS `(Server.request(server, Socket.Server.Command.Probe) ::
+  Socket.Server.Report)`.
 
-  ## The connection handler
+  ## The connection handler (the two-argument primitive)
 
-  `start_link` takes the per-connection entry as a FUNCTION CAPTURE
-  (`&Struct.function/0` — the `Task.async`/`Process.spawn` shape): a
-  zero-parameter function the instance `spawn_link`s once per accepted
-  connection. Closures cannot cross processes, so the capture is baked
-  into the generated acceptor entry at COMPILE TIME; the accepted
-  `Socket` then reaches the fresh handler process by MOVE
-  (`Process.send_move` — owner-executed handoff), and the handler
-  ADOPTS it as its first act:
+  The generated starters are thin over the two-argument primitive,
+  which stays public: `start_link(handler, options)` takes the
+  per-connection entry as a FUNCTION CAPTURE (`&Struct.function/0` —
+  the `Task.async`/`Process.spawn` shape): a zero-parameter function
+  the instance `spawn_link`s once per accepted connection. Closures
+  cannot cross processes, so the capture is baked into the generated
+  acceptor entry at COMPILE TIME; the accepted `Socket` then reaches
+  the fresh handler process by MOVE (`Process.send_move` —
+  owner-executed handoff), and the handler ADOPTS it as its first
+  act:
 
-      pub fn handle_connection() -> Nil {
+      pub fn handler_entry() -> Nil {
         conn = receive Socket {
           moved_connection -> moved_connection
         }
         serve(conn)
       }
+
+  `use Socket.Server` generates exactly this adoption preamble
+  (`zap_socket_entry/0`) around the host's `handle_connection/1`, so
+  a `use`-form host never writes it.
 
   Handlers do NOT trap: a handler crash arrives at its acceptor as an
   EXIT signal and is reaped into a retirement — one bad connection can
@@ -218,7 +244,11 @@ pub struct Socket.Server {
   @doc = """
     Starts a socket-server instance LINKED to the caller and returns
     its handle — the instance's own typed
-    `Pid(Call(Socket.Server.Command))`. `connection_handler` is a
+    `Pid(Call(Socket.Server.Command))`. This two-argument form is the
+    PRIMITIVE the `use Socket.Server` starters generate through — the
+    using-macro is the idiomatic consumer shape (struct doc); reach
+    for this form when the per-connection entry lives outside the
+    starting struct. `connection_handler` is a
     zero-parameter function capture (`&Struct.function/0`) spawned once
     per accepted connection; it adopts its socket with a top-level
     `receive Socket { s -> s }` (struct doc). `options` carry the bind
@@ -330,6 +360,155 @@ pub struct Socket.Server {
 
   pub fn stop(server :: Pid(Call(Socket.Server.Command))) -> Socket.Server.Report {
     Socket.Server.wind_down(server, Socket.Server.Command.Stop)
+  }
+
+  # ------------------------------------------------------------------
+  # The `use Socket.Server` code-generation layer.
+  #
+  # Everything below runs at COMPILE TIME: `__using__` registers the
+  # `Socket.Server` before-compile hook, which enforces the
+  # `handle_connection/1` contract through clause reflection
+  # (`macro_error` at the `use` site — no protocol/behaviour type;
+  # the reflection check IS the contract, exactly as `use Server`
+  # enforces `init`/`respond` in lib/server.zap, the machinery this
+  # mirrors) and splices the generated adoption entry and the thin
+  # starters into the host.
+  # ------------------------------------------------------------------
+
+  @doc = """
+    Imports `Socket.Server` into the calling struct and registers the
+    `use Socket.Server` code generation: once the host's own
+    declarations are in place, `__before_compile__` checks the
+    `handle_connection/1` contract and generates the per-connection
+    adoption entry (`zap_socket_entry/0`) and the
+    `start_link(options)`/`start(options)` starters.
+    """
+
+  pub macro __using__(_opts :: Expr) -> Expr {
+    struct_register_attribute(:before_compile)
+    struct_put_attribute(:before_compile, "Socket.Server")
+
+    quote {
+      import Socket.Server
+    }
+  }
+
+  @doc = """
+    Generates the `use Socket.Server` machinery for a host struct.
+
+    The contract — enforced through clause reflection with a
+    compile-time error at the `use` site: the host declares
+    `pub fn handle_connection(connection :: Socket) -> Nil`, the
+    per-connection callback the instance runs in a FRESH process for
+    every accepted connection. Spliced into the host:
+
+    - `zap_socket_entry/0` — the per-connection spawn target: adopts
+      the moved `Socket` (the `receive Socket { … }` preamble
+      consumers of the two-argument primitive write by hand), then
+      calls the host's `handle_connection/1`.
+    - `start_link(options)`, `start(options)` — thin over the
+      two-argument primitive:
+      `Socket.Server.start_link(&Host.zap_socket_entry/0, options)`
+      (and `start`'s unlinked twin). Everything else stays on
+      `Socket.Server` — `port`, `probe`, `drain`, and `stop` take the
+      returned handle; the host gains no duplicates.
+    """
+
+  pub macro __before_compile__(env :: Expr) -> Decl {
+    declared_functions = struct_functions(env)
+    _handler_present = require_connection_callback(declared_functions)
+    _handler_typed = require_socket_connection_param(function_clause_param_types(make_call("&", [intern_atom("handle_connection"), 1]), 0))
+
+    list_concat(build_adoption_entry_decls(env), [build_use_start_link_decl(env), build_use_start_decl(env)])
+  }
+
+  macro require_connection_callback(declared_functions :: Expr) -> Expr {
+    matches = for declared <- declared_functions, map_get(declared, :name, "") == "handle_connection" and map_get(declared, :arity, 0) == 1 { declared }
+
+    if list_length(matches) > 0 {
+      nil
+    } else {
+      macro_error("`use Socket.Server` requires a `pub fn handle_connection(connection :: Socket) -> Nil` callback — the per-connection entry the instance runs in a fresh process for every accepted connection")
+    }
+  }
+
+  macro require_socket_connection_param(clause_types :: Expr) -> Expr {
+    unannotated = for clause_type <- clause_types, clause_type == nil { clause_type }
+
+    if list_length(unannotated) > 0 {
+      macro_error("`use Socket.Server` requires `handle_connection/1` to annotate its connection parameter as `Socket` (`pub fn handle_connection(connection :: Socket) -> Nil`) — the generated adoption entry hands the callback the accepted `Socket`")
+    } else {
+      mistyped = for clause_type <- clause_types, type_name(clause_type) != "Socket" { clause_type }
+
+      if list_length(mistyped) > 0 {
+        macro_error("`use Socket.Server` requires `handle_connection/1` to take the accepted connection as `Socket` (`pub fn handle_connection(connection :: Socket) -> Nil`) — found `" <> type_name(list_at(mistyped, 0)) <> "`; the instance moves each accepted `Socket` to the fresh handler process and the generated `zap_socket_entry/0` adopts it before calling the callback")
+      } else {
+        nil
+      }
+    }
+  }
+
+  macro build_adoption_entry_decls(env :: Expr) -> Expr {
+    handle_connection_call = make_call(".", [env, intern_atom("handle_connection")])
+    entry_doc = quote {
+      @doc = """
+        Generated by `use Socket.Server`: the per-connection spawn
+        target. Adopts the accepted connection the instance MOVES to
+        this fresh process — the `receive Socket { … }` preamble
+        consumers of the two-argument primitive write by hand — then
+        hands it to the host's `handle_connection/1`.
+        """
+    }
+    entry_fn = quote {
+      pub fn zap_socket_entry() -> Nil {
+        adopted_connection = receive Socket {
+          moved_connection -> moved_connection
+        }
+        unquote(handle_connection_call)(adopted_connection)
+      }
+    }
+
+    [entry_doc, entry_fn]
+  }
+
+  macro build_use_start_link_decl(env :: Expr) -> Expr {
+    entry_capture = make_call("&", [intern_atom("zap_socket_entry"), 0, elem(env, 2)])
+
+    quote {
+      @doc = """
+        Generated by `use Socket.Server`: starts the socket-server
+        instance LINKED to the caller, spawning this struct's
+        `handle_connection/1` (through the generated
+        `zap_socket_entry/0`) once per accepted connection. Thin over
+        the two-argument `Socket.Server.start_link(handler, options)`;
+        returns the same typed `Pid(Call(Socket.Server.Command))`
+        handle — read the bound port with `Socket.Server.port`, and
+        drive it with `Socket.Server.probe`/`drain`/`stop`.
+        """
+
+      pub fn start_link(options :: Socket.ServerOptions) -> Pid(Call(Socket.Server.Command)) {
+        Socket.Server.start_link(unquote(entry_capture), options)
+      }
+    }
+  }
+
+  macro build_use_start_decl(env :: Expr) -> Expr {
+    entry_capture = make_call("&", [intern_atom("zap_socket_entry"), 0, elem(env, 2)])
+
+    quote {
+      @doc = """
+        Generated by `use Socket.Server`: `start_link(options)`
+        without the link — the instance is started UNLINKED from the
+        caller, for an owner observing it from outside its failure
+        domain. Thin over the two-argument
+        `Socket.Server.start(handler, options)`; same handle and
+        consumer surface.
+        """
+
+      pub fn start(options :: Socket.ServerOptions) -> Pid(Call(Socket.Server.Command)) {
+        Socket.Server.start(unquote(entry_capture), options)
+      }
+    }
   }
 
   # ------------------------------------------------------------------
