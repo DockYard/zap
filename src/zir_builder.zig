@@ -620,6 +620,18 @@ fn appendDotSanitizedName(
     }
 }
 
+/// In-place dot-sanitize of a freshly-composed synthetic module name.
+/// IR value sites carry ORIGINAL (dotted) protocol/type names
+/// (`Socket.Stream`); synthetic modules are registered under the
+/// dot-sanitized form (`Socket_StreamVTable`, `..._for_Socket`), so
+/// every `@import` composed from an IR-carried name must be sanitized
+/// before emission.
+fn dotSanitizeModuleNameInPlace(name: []u8) void {
+    for (name) |*name_char| {
+        if (name_char.* == '.') name_char.* = '_';
+    }
+}
+
 fn renderSpecializationSourceFileBody(
     allocator: std.mem.Allocator,
     buf: *std.ArrayListUnmanaged(u8),
@@ -9787,6 +9799,10 @@ pub const ZirDriver = struct {
                     .{pd.protocol_name},
                 );
                 defer self.allocator.free(vtable_module_name);
+                // IR carries ORIGINAL (dotted) protocol names
+                // (`Socket.Stream`); the vtable module is registered
+                // under the dot-sanitized form (`Socket_StreamVTable`).
+                dotSanitizeModuleNameInPlace(vtable_module_name);
 
                 const vtable_import = zir_builder_emit_import(
                     self.handle,
@@ -10911,6 +10927,9 @@ pub const ZirDriver = struct {
                         .{protocol_name},
                     );
                     defer self.allocator.free(vtable_module_name);
+                    // IR carries ORIGINAL (dotted) protocol names; the
+                    // vtable module is registered dot-sanitized.
+                    dotSanitizeModuleNameInPlace(vtable_module_name);
 
                     const vtable_import = zir_builder_emit_import(
                         self.handle,
@@ -10957,6 +10976,9 @@ pub const ZirDriver = struct {
                         .{protocol_name},
                     );
                     defer self.allocator.free(vtable_module_name);
+                    // IR carries ORIGINAL (dotted) protocol names; the
+                    // vtable module is registered dot-sanitized.
+                    dotSanitizeModuleNameInPlace(vtable_module_name);
 
                     const vtable_import = zir_builder_emit_import(
                         self.handle,
@@ -11148,6 +11170,9 @@ pub const ZirDriver = struct {
                         .{protocol_name},
                     );
                     defer self.allocator.free(vtable_module_name);
+                    // IR carries ORIGINAL (dotted) protocol names; the
+                    // vtable module is registered dot-sanitized.
+                    dotSanitizeModuleNameInPlace(vtable_module_name);
 
                     const vtable_import = zir_builder_emit_import(
                         self.handle,

@@ -3,10 +3,12 @@
 # The shape (`use Socket.Server` — the idiomatic consumer seat):
 #
 #   * the struct carries `use Socket.Server` and writes ONE callback —
-#     `handle_connection(conn :: Socket)`; the using-macro generates the
-#     adoption entry and the `start_link(options)` starter, so neither an
-#     accept loop nor a `receive Socket` handoff preamble appears anywhere
-#     in this file;
+#     `handle_connection(conn :: Socket.Stream)`, typed against the
+#     Socket.Stream PROTOCOL so the handler is transport-generic (the same
+#     body serves plaintext TCP, TLS, or an in-memory test stream); the
+#     using-macro generates the adoption entry and the `start_link(options)`
+#     starter, so neither an accept loop nor a `receive Socket` handoff
+#     preamble appears anywhere in this file;
 #   * ONE call — `HttpServer.start_link(options)` — starts the whole
 #     server: the instance OWNS its listener, its acceptor process, and
 #     the spawning of a fresh HANDLER process per accepted connection;
@@ -77,20 +79,23 @@ pub struct HttpServer {
   }
 
   @doc = """
-    The per-connection callback — the `use Socket.Server` contract. The
-    generated adoption entry runs it in a FRESH process per accepted
-    connection, handing it the already-adopted `Socket`: read one request,
-    route it, respond, close (`Connection: close` keeps the example free
-    of keep-alive bookkeeping). An unhandled failure here is an EXIT the
-    instance reaps, never a server crash.
+    The per-connection callback — the `use Socket.Server` contract,
+    written against the `Socket.Stream` PROTOCOL. The generated adoption
+    entry runs it in a FRESH process per accepted connection, handing it
+    the already-adopted `Socket` boxed as a `Socket.Stream`: read one
+    request, route it, respond, close (`Connection: close` keeps the
+    example free of keep-alive bookkeeping). Because every I/O call goes
+    through the protocol, this same routing logic would serve a TLS
+    transport or an in-memory test stream unchanged. An unhandled
+    failure here is an EXIT the instance reaps, never a server crash.
     """
 
-  pub fn handle_connection(conn :: Socket) -> Nil {
+  pub fn handle_connection(conn :: Socket.Stream) -> Nil {
     head = HttpServer.read_request_head(conn, "")
     case String.length(head) == 0 {
       true ->
         {
-          _closed = Socket.close(conn)
+          _closed = Socket.Stream.close(conn)
           nil
         }
       false -> HttpServer.route(conn, HttpServer.parse_request_line(head))
@@ -102,12 +107,13 @@ pub struct HttpServer {
   # Accumulate received chunks until the blank line that ends the head
   # (`CRLF CRLF`) is seen. Single self-recursive function (constant stack via
   # the self-recursion TCO). Returns "" on a peer that closes, times out, or
-  # errors before completing a head.
-  fn read_request_head(conn :: Socket, accumulated :: String) -> String {
+  # errors before completing a head. Reads through the Socket.Stream
+  # protocol, so the framing logic never names the transport.
+  fn read_request_head(conn :: Socket.Stream, accumulated :: String) -> String {
     case String.contains?(accumulated, "\r\n\r\n") {
       true -> accumulated
       false ->
-        case Socket.recv(conn, 0, 10000) {
+        case Socket.Stream.recv(conn, 0, 10000) {
           Socket.Recv.Chunk(bytes) -> HttpServer.read_request_head(conn, accumulated <> bytes)
           Socket.Recv.Closed -> ""
           Socket.Recv.TimedOut(_partial) -> ""
@@ -134,7 +140,7 @@ pub struct HttpServer {
   # The router. `/crash` deliberately kills THIS handler process mid-request
   # to demonstrate per-connection isolation: the client sees a dropped
   # connection, the instance reaps the EXIT, and the server keeps serving.
-  fn route(conn :: Socket, request :: HttpRequest) -> Nil {
+  fn route(conn :: Socket.Stream, request :: HttpRequest) -> Nil {
     case request.method == "GET" {
       false ->
         case String.length(request.method) == 0 {
@@ -164,11 +170,13 @@ pub struct HttpServer {
 
   # One complete HTTP/1.1 response: status line, minimal headers with an
   # exact Content-Length, `Connection: close`, then the body — and close.
-  fn respond(conn :: Socket, status :: String, body :: String) -> Nil {
+  # The all-or-error deadline send and the close both go through the
+  # Socket.Stream protocol.
+  fn respond(conn :: Socket.Stream, status :: String, body :: String) -> Nil {
     status_line = "HTTP/1.1 " <> status <> "\r\n"
     headers = "Content-Type: text/html; charset=utf-8\r\nContent-Length: " <> Integer.to_string(String.length(body)) <> "\r\nConnection: close\r\n\r\n"
-    _sent = Socket.send_all(conn, status_line <> headers <> body, 10000)
-    _closed = Socket.close(conn)
+    _sent = Socket.Stream.send(conn, status_line <> headers <> body, 10000)
+    _closed = Socket.Stream.close(conn)
     nil
   }
 

@@ -13,30 +13,32 @@ pub struct Concurrency.SocketUseTest.Echo {
   @doc = """
     Serves one connection: echo every received chunk back until the
     peer closes (EOF), goes idle, or errors — then close the
-    connection. A single self-recursive function, so the compiler
-    loopifies it to constant stack.
+    connection. Written against the `Socket.Stream` PROTOCOL (the
+    `use Socket.Server` contract), so the same body would serve any
+    stream transport. A single self-recursive function, so the
+    compiler loopifies it to constant stack.
     """
 
-  pub fn handle_connection(conn :: Socket) -> Nil {
-    case Socket.recv(conn, 0, 5000) {
+  pub fn handle_connection(conn :: Socket.Stream) -> Nil {
+    case Socket.Stream.recv(conn, 0, 5000) {
       Socket.Recv.Chunk(bytes) ->
         {
-          _sent = Socket.send(conn, bytes)
+          _sent = Socket.Stream.send(conn, bytes, 0)
           Concurrency.SocketUseTest.Echo.handle_connection(conn)
         }
       Socket.Recv.Closed ->
         {
-          _closed = Socket.close(conn)
+          _closed = Socket.Stream.close(conn)
           nil
         }
       Socket.Recv.TimedOut(_partial) ->
         {
-          _closed = Socket.close(conn)
+          _closed = Socket.Stream.close(conn)
           nil
         }
       Socket.Recv.Failed(_recv_error) ->
         {
-          _closed = Socket.close(conn)
+          _closed = Socket.Stream.close(conn)
           nil
         }
     }

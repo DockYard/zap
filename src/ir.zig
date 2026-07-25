@@ -15862,7 +15862,14 @@ pub const IrBuilder = struct {
         if (name.parts.len == 0) return if (text.len == 0) 0 else null;
         for (name.parts, 0..) |part, part_index| {
             if (part_index > 0) {
-                if (offset >= text.len or text[offset] != '_') return null;
+                // A multi-part protocol name appears in TEXT either in
+                // its ORIGINAL dotted spelling (`Socket.Stream` — IR
+                // value sites, `.protocol_box` names from the interned
+                // `protocol_constraint`) or in the dot-sanitized
+                // module form (`Socket_Stream` — vtable/def names).
+                // Accept both separators; the two spell the same
+                // nominal identity (`namesEqlDotSanitized`).
+                if (offset >= text.len or (text[offset] != '_' and text[offset] != '.')) return null;
                 offset += 1;
             }
             const part_text = self.interner.get(part);
@@ -16103,7 +16110,10 @@ pub const IrBuilder = struct {
             const proto_text_prefix = try self.protocolNamePrefix(proto_entry.name);
             defer proto_text_prefix.deinit(self.allocator);
             const proto_text = proto_text_prefix.bytes();
-            if (!std.mem.eql(u8, proto_text, protocol_name_text)) continue;
+            // `protocol_name_text` arrives in ORIGINAL (dotted) form from
+            // call-site qualifiers and `.protocol_box` names; the prefix is
+            // the `_`-joined module form. Same nominal identity.
+            if (!namesEqlDotSanitized(proto_text, protocol_name_text)) continue;
 
             // Concrete type arguments carried by the receiver existential
             // (`Callable({i64}, i64)` -> `[{i64}, i64]`), used to resolve
@@ -17729,12 +17739,14 @@ pub const IrBuilder = struct {
         const target_name: []const u8 = concrete: {
             if (value_zig_type == .struct_ref) {
                 const struct_target_name = value_zig_type.struct_ref;
-                // The registered impl's `target_type` is a PART-WISE
-                // `ast.StructName` — a namespaced target (`impl P for
-                // Framer.LengthPrefixed`) carries TWO parts. Split the
-                // value's dotted type name into the same shape;
-                // interning it whole as a single part can never match
-                // (`structNamesMatch` compares part counts first).
+                // The registered impl's `target_type` AND `protocol_name`
+                // are PART-WISE `ast.StructName`s — a namespaced name
+                // (`impl P for Framer.LengthPrefixed`, or a namespaced
+                // protocol `impl Socket.Stream for T`) carries TWO
+                // parts. Split BOTH dotted names into the same shape;
+                // interning either whole as a single part can never
+                // match (`structNamesMatch` compares part counts
+                // first).
                 var target_parts_buf: [8]ast.StringId = undefined;
                 var target_parts_len: usize = 0;
                 var dotted_part_iter = std.mem.splitScalar(u8, struct_target_name, '.');
@@ -17747,9 +17759,22 @@ pub const IrBuilder = struct {
                     }
                     break :parts target_parts_buf[0..target_parts_len];
                 };
-                if (target_parts) |parts| {
+                var proto_parts_buf: [8]ast.StringId = undefined;
+                var proto_parts_len: usize = 0;
+                var proto_part_iter = std.mem.splitScalar(u8, base_protocol, '.');
+                const proto_parts: ?[]const ast.StringId = parts: {
+                    while (proto_part_iter.next()) |part_text| {
+                        if (proto_parts_len >= proto_parts_buf.len) break :parts null;
+                        const part_id = self.interner.lookupExisting(part_text) orelse break :parts null;
+                        proto_parts_buf[proto_parts_len] = part_id;
+                        proto_parts_len += 1;
+                    }
+                    break :parts proto_parts_buf[0..proto_parts_len];
+                };
+                if (target_parts != null and proto_parts != null) {
+                    const parts = target_parts.?;
                     const proto_struct_name: ast.StructName = .{
-                        .parts = &[_]ast.StringId{protocol_id},
+                        .parts = proto_parts.?,
                         .span = .{ .start = 0, .end = 0 },
                     };
                     const target_struct_name: ast.StructName = .{
@@ -18791,7 +18816,13 @@ pub const IrBuilder = struct {
                             // vtable-module key is the box name (so the right
                             // per-instantiation vtable is imported), while the
                             // method slot is looked up on the bare protocol.
-                            const exact = std.mem.eql(u8, box_name, mod);
+                            // A namespaced protocol spells the same identity
+                            // two ways here: the box name carries the ORIGINAL
+                            // dotted form (`Socket.Stream`, from the interned
+                            // `protocol_constraint`), while the HIR call
+                            // qualifier arrives dot-sanitized
+                            // (`Socket_Stream`) — compare modulo sanitization.
+                            const exact = namesEqlDotSanitized(box_name, mod);
                             const parametric = !exact and
                                 std.mem.startsWith(u8, box_name, mod) and
                                 box_name.len > mod.len and box_name[mod.len] == '_';
@@ -20106,7 +20137,7 @@ pub fn findProtocolMethodSlot(
     for (program.type_defs) |type_def| {
         switch (type_def.kind) {
             .protocol_vtable_def => |vt| {
-                if (!std.mem.eql(u8, vt.protocol_name, protocol_name)) continue;
+                if (!namesEqlDotSanitized(vt.protocol_name, protocol_name)) continue;
                 for (vt.methods, 0..) |method, idx| {
                     if (!std.mem.eql(u8, method.name, method_name)) continue;
                     return .{

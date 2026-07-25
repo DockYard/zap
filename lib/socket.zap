@@ -553,8 +553,24 @@ pub struct Socket {
   @available_on(:network)
 
   pub fn send(socket :: Socket, bytes :: String, timeout_ms :: i64) -> Result(i64, Socket.Error) {
+    Socket.send_to_handle(socket.zap_socket_handle, bytes, timeout_ms)
+  }
+
+  @doc = """
+    Sends ALL of `bytes` to a raw socket handle or fails — the ONE shared
+    all-or-error send core `send`/`send_all` and the `Socket.Stream` impl
+    all route through (the `recv_from_handle` companion on the send side),
+    so the full-delivery check and the `bytes_sent`-carrying error cannot
+    drift between forms. The status read must IMMEDIATELY follow the send
+    (a non-yielding per-process slot), so the two `:zig` calls are paired
+    with nothing between.
+    """
+
+  @available_on(:network)
+
+  pub fn send_to_handle(handle_bits :: u64, bytes :: String, timeout_ms :: i64) -> Result(i64, Socket.Error) {
     total = String.length(bytes)
-    sent = :zig.SocketRuntime.send(socket.zap_socket_handle, bytes, timeout_ms)
+    sent = :zig.SocketRuntime.send(handle_bits, bytes, timeout_ms)
     case sent == total {
       true -> Result(i64, Socket.Error).Ok(sent)
       false -> Result(i64, Socket.Error).Error(%Socket.Error{reason: Socket.Error.reason_from_code(:zig.SocketRuntime.last_error()), bytes_sent: sent})

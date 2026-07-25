@@ -933,6 +933,196 @@ harness 52/0 (all socket + server + verdict suites + the new
   unchanged here): a LOUD diagnostic when `use X` finds no
   `__using__/1`.
 
+**Socket.Stream protocol (2026-07-24) — handlers are transport-generic;
+the connection VALUE has a protocol. Harness 55/0 (52 prior + 3 new
+stream-protocol cases; 7 consecutive green runs — see the verification
+record below for the two load-flake runs), http_server example
+live-served with the protocol-typed handler (/, /crash → connection
+dropped + server survives, / → fresh handler pid).**
+
+- **Supersede note.** The earlier "NO protocol/behaviour type" decision
+  (the `use Socket.Server` block above) was about the HANDLER-MODULE
+  contract — which callbacks a host must declare — and STANDS: that
+  contract remains reflection + `macro_error`, exactly like
+  `use Server`. THIS protocol is over the CONNECTION VALUE:
+  `pub protocol Socket.Stream` (`lib/socket/stream.zap`) is the minimal
+  I/O contract a per-connection handler needs, so a handler typed
+  against it is transport-generic and unit-testable off-socket.
+- **Surface: `recv/3` → `Socket.Recv`, `send/3` →
+  `Result(i64, Socket.Error)`, `close/1` → `Bool`** — the EXACT
+  fullest forms of the `Socket` surface (`Socket.recv/3`,
+  `Socket.send/3`, `Socket.close/1`), so the `Socket` impl is a
+  three-line delegation. The contract is the intersection the in-tree
+  handler path actually calls (echo fixtures + http_server:
+  recv/3, send/2→send/3(…,0), send_all/3≡send/3, close/1), kept
+  deadline-carrying (a server handler must bound its I/O). ONE arity
+  per method name — the impl-conformance validator matches by name
+  with a single arity slot (collector.zig `validateImplConformance`),
+  so convenience arities stay on the concrete types. Excluded by
+  design: `recv_exact`/`recv_blob`/`send_some`/`shutdown`/`chunks`/
+  `fold`/address accessors (concrete-`Socket` concerns; the two-arg
+  primitive remains the escape hatch) and `Socket.Datagram`
+  (message-oriented, no byte stream/EOF — never a `Socket.Stream`).
+  WebSocket trigger recorded: once an HTTP layer exists, a framed
+  protocol (WebSocket) layers on ANY `Socket.Stream` as a new
+  implementor — that is the moment a second production impl appears.
+- **One impl covers TCP + Unix-domain + TLS:** a TLS connection IS a
+  `Socket` (`Tls.accept`/`connect` return the same `%Socket{}` handle;
+  lib/tls.zap struct doc), so `impl Socket.Stream for Socket` (in
+  `lib/socket/stream.zap`, beside the protocol — the
+  `lib/<type>/<protocol>.zap` placement precedent) serves every
+  transport the runtime hands out. There is NO separate TLS connection
+  type; no per-transport receive typing was needed anywhere.
+- **Handoff stays concretely typed; boxing is in-process, at the
+  call.** The acceptor still `send_move`s the concrete `Socket`; the
+  generated `zap_socket_entry/0` still opens with `receive Socket`;
+  the ONLY change is the callback call now boxes (`box_as_protocol`)
+  the adopted `Socket` into the `Socket.Stream` existential because
+  `handle_connection/1` is protocol-typed. Boxed existentials are
+  never wire-sent.
+- **Contract check now demands the protocol type:**
+  `use Socket.Server`'s `__before_compile__` requires every
+  `handle_connection/1` clause param 0 to `type_name` ==
+  "Socket.Stream" (`type_name` renders the dotted annotation
+  verbatim); all three macro_error texts updated to name
+  `(connection :: Socket.Stream)` and explain the box-at-call.
+  Decision: the check is STRICT (a concrete `Socket` annotation is
+  rejected — verified: probe rendered ``found `Socket` `` through the
+  same mistyped-param error) — one user-facing contract, one
+  documented shape; a handler needing the wider concrete surface
+  uses the two-argument primitive, which is exactly the documented
+  split. All three rendered errors verified in the iso harness,
+  each pointing at the host struct declaration: missing callback —
+  ``error: `use Socket.Server` requires a `pub fn
+  handle_connection(connection :: Socket.Stream) -> Nil` callback —
+  the per-connection entry the instance runs in a fresh process for
+  every accepted connection``; mistyped param (probes used `String`
+  and `Socket`) — ``error: `use Socket.Server` requires
+  `handle_connection/1` to take the connection as the
+  `Socket.Stream` protocol (`pub fn handle_connection(connection ::
+  Socket.Stream) -> Nil`) — found `<T>`; the instance moves each
+  accepted `Socket` to the fresh handler process and the generated
+  `zap_socket_entry/0` adopts it and boxes it as a `Socket.Stream`
+  at the callback call (write your handler against the protocol; it
+  stays testable with any in-memory `Socket.Stream` implementor)``;
+  the unannotated-param arm names the same expectation.
+- **The non-TCP proof** (`test/concurrency/socket_stream_protocol_test.zap`
+  + fixtures): (1) static dispatch — `Socket.Stream.recv/send/close`
+  on CONCRETE `Socket`s drive a real loopback pair (the checker's
+  `resolveProtocolDispatch` concrete path); (2) an in-memory
+  `Scripted` stream (process-backed transcript fixture; its `recv`
+  replies route through `Socket.RecvDecoder.decode`, the same status
+  vocabulary the real receive path uses, so the fixture cannot drift
+  from `Socket.Recv` semantics) is served DIRECTLY by the `use
+  Socket.Server` host's `handle_connection` — the Scripted value
+  boxes at the call exactly like the adopted `Socket` does — and the
+  transcript pins all three methods dispatching through the box
+  vtable; (3) the SAME host serves real TCP through the generated
+  starters. Honest scope: the ACCEPTOR path stays concrete — accept
+  is OS-level, so a fake transport cannot ride through the instance;
+  new transports plug in at the `Socket.Server.Transport` union with
+  an accept path yielding a `Socket.Stream`-implementing connection
+  value. The protocol makes the HANDLER transport-generic.
+- **COMPILER DEFECTS found + fixed (all general dotted-protocol name
+  seams — `Socket.Stream` is the first NAMESPACED protocol with
+  methods; `Memory.Manager` is dotted but zero-method, so none of
+  these paths had ever run for a dotted name):**
+  1. `ir.zig maybeBoxAsProtocol` built the impl-lookup protocol
+     `StructName` as a SINGLE part (`&.{protocol_id}`) — can never
+     match a registered 2-part protocol (`structNamesMatch` compares
+     part counts first) → call-site auto-boxing silently skipped →
+     Sema "expected ProtocolBox, found Socket". Fix: split the base
+     protocol name on '.' exactly like the target-type split beside
+     it.
+  2. `ir.zig` protocol-dispatch detection compared the box's ZigType
+     name (ORIGINAL dotted "Socket.Stream", from the interned
+     `protocol_constraint`) against the HIR call qualifier
+     (dot-SANITIZED "Socket_Stream") with `mem.eql` → the protocol
+     call fell through to the mangled `call_named` fallthrough and
+     misrouted into the `zap_runtime.Socket_Stream` builtin fallback.
+     Fix: compare via `namesEqlDotSanitized` (the established
+     bridging comparator); same fix in
+     `findProtocolMethodSlotForReceiver` and `findProtocolMethodSlot`
+     (vtable-def lookup), and `protocolNamePrefixLengthInText` now
+     accepts '.' as a segment separator alongside '_'.
+  3. `zir_builder.zig` composed `@import("<protocol>VTable")` module
+     names from IR-carried (dotted) protocol names at FOUR sites —
+     `protocol_dispatch`, `protocol_box_retain`, `protocol_box_share`,
+     `protocol_box_drop`/`aggregate_component` — while the synthetic
+     vtable modules are registered dot-sanitized
+     (`Socket_StreamVTable`); `protocol_box_unbox`/`vtable_eq`
+     already sanitized in place. Fix: shared
+     `dotSanitizeModuleNameInPlace` helper, applied at all six sites.
+  Latent, NOT needed here, recorded: the TypeExpr→ZigType protocol
+  match at ir.zig ~16326 compares only the LAST name part, so a
+  dotted protocol referenced inside a protocol METHOD SIGNATURE
+  (self-referential positions like `Option(Error)`-style) would not
+  resolve to a protocol box; `Socket.Stream`'s signatures don't
+  self-reference.
+- **Verification record (iso harness, 55 cases = 52 prior + the 3 new
+  stream-protocol cases):** two initial full runs failed ONLY
+  `tls_server_test`'s 4-concurrent-client case (3/4 round-trips, two
+  different seeds) — root-caused as a LOAD FLAKE, not a regression:
+  both failing runs had a stray `__manifest-incremental-daemon`
+  spinning a full core through the test phase; the SAME seed rerun
+  green on the same binary, the case is green in isolation, and 5
+  further fresh-seed runs were 55/0 (7 consecutive green). A control
+  harness at HEAD lib/tests under the same compiler binary was 52/0.
+  The 4-way concurrent TLS handshake case is load-sensitive (serial
+  handshakes in one acceptor under a 5 s client deadline) — same
+  character as the E7-under-load note.
+- **Gate-1 verdict for this change: NO regression attributable to the
+  diff; the gate could not complete cleanly in this session's
+  environment AT HEAD EITHER.** Evidence, in full: (1) under `zig
+  build test` (fork flags; sandboxed and unsandboxed) the same steps
+  reported `failed command` at the DIFF and at a stashed-HEAD control
+  — aggregation guard + E7 kernel (bit-identical cached binaries in
+  both runs) and the `main.zig` staging suite; (2) every one of those
+  binaries, BUILT FROM THE DIFF, passes standalone — guard 8/8 (also
+  with the gate's exact `--seed`), E7 380 passed/1 skipped, staging
+  227/227, addr2line E2E 3/3 (which drives full `zap run`
+  Debug + ReleaseFast script compiles of the changed stdlib
+  end-to-end); (3) both gates eventually WEDGE in the E2E phase with
+  idle test binaries — the `zap` CLI children spawn
+  `__manifest-incremental-daemon` processes that outlive the step
+  holding the runner's `--listen` pipes (orphaned daemons also burn a
+  core and load-flake the TLS/E7 cases — verification record above;
+  `pkill` them between runs). Setting `ZAP_NO_MANIFEST_DAEMON=1`
+  globally for the gate is NOT the fix: the `P4J2: manifest daemon
+  build propagates path allocation failure` test then fails by
+  design (`.fallback = .daemon_unavailable` instead of exercising
+  the daemon path). The runner-level `failed command`-despite-
+  standalone-green behavior is an open ENVIRONMENT issue (zig 0.16
+  build-runner protocol vs this session's process handling), not a
+  code defect on either side of the diff.
+- **DEFECT 4 (language footgun, resolved by the documented in-tree
+  convention — NOT a compiler change): the same-name impl-method
+  loop.** `impl Socket.Stream for Socket` declares
+  `recv/3`/`send/3`/`close/1` — the SAME names + arities as `Socket`'s
+  own fns. Impl function groups are spliced onto the target struct's
+  HIR function list and EMIT under the target-member symbol
+  (`Socket__recv__3`), so an impl body that calls the same-named
+  target fn resolves back to the IMPL METHOD ITSELF —
+  `tail_call Socket__recv__3` inside `Socket__recv__3` (loopified
+  infinite spin; first surfaced as 14/55 harness cases dying on the
+  60s SIGALRM reaper, including untouched socket suites, because
+  EVERY `Socket.recv/send/close` call site can route into the spliced
+  clone). This is the ALREADY-DOCUMENTED `impl Stringable for Atom`
+  rule ("`Atom.to_string` resolves back to this impl method — using
+  the Zap-level dispatch would loop forever"): a colliding impl
+  method must call the shared handle core / runtime primitive, never
+  the same-named target fn. Resolution: `recv` →
+  `Socket.recv_from_handle` (the existing ONE decode core); `send` →
+  NEW `Socket.send_to_handle` (the send-side core, extracted so
+  `Socket.send/3` and the impl share ONE all-or-error body — the
+  `recv_from_handle` pattern); `close` → `:zig.SocketRuntime.close`
+  (one-line primitive, the Atom precedent). The residual symbol
+  ambiguity (struct fn vs impl clone under one member name) is benign
+  ONLY because both bodies are now the same core — the deeper fix
+  (impl groups emitting under a protocol-qualified symbol, with the
+  vtable-adapter and concrete-dispatch naming made impl-aware) is
+  recorded here as the long-term language work.
+
 ## 11. Open questions (settle during P0/P4)
 
 - `Responder` reply-type inference from `respond` clause vs annotation

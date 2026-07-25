@@ -1,6 +1,6 @@
 @doc = """
   `use Socket.Server` acceptance: a host struct writes ONLY
-  `pub fn handle_connection(connection :: Socket) -> Nil`
+  `pub fn handle_connection(connection :: Socket.Stream) -> Nil`
   (fixture `socket_use_test/echo.zap`); the using-macro generates the
   per-connection adoption entry (`zap_socket_entry/0` — the
   `receive Socket { … }` preamble consumers of the two-argument
@@ -18,9 +18,10 @@
 
   The macro_error contract path (a host missing
   `handle_connection/1`, or annotating its connection parameter as
-  something other than `Socket`) is a COMPILE-TIME failure and cannot
-  live in a positive suite; it was verified manually — the rendered
-  errors are recorded in docs/server-design.md §10.
+  something other than the `Socket.Stream` protocol) is a
+  COMPILE-TIME failure and cannot live in a positive suite; it was
+  verified manually — the rendered errors are recorded in
+  docs/server-design.md §10.
   """
 
 pub struct Concurrency.SocketUseTest {

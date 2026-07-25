@@ -391,32 +391,36 @@ The same using-macro idiom is how you stand up a socket server —
 `Socket.Server` (the ThousandIsland/Ranch-shaped instance, itself a
 `use Server` struct) provides `use Socket.Server`: the host writes
 ONE callback, the per-connection entry, and the macro generates the
-rest. This is the idiomatic socket-server shape:
+rest. The callback is written against the **`Socket.Stream`
+protocol** — the minimal I/O contract over connection VALUES
+(`recv/3`, `send/3`, `close/1`, mirroring the fullest forms of the
+`Socket` surface) — so the handler is transport-generic. This is the
+idiomatic socket-server shape:
 
 ```zap
 pub struct Concurrency.SocketUseTest.Echo {
   use Socket.Server
 
-  pub fn handle_connection(conn :: Socket) -> Nil {
-    case Socket.recv(conn, 0, 5000) {
+  pub fn handle_connection(conn :: Socket.Stream) -> Nil {
+    case Socket.Stream.recv(conn, 0, 5000) {
       Socket.Recv.Chunk(bytes) ->
         {
-          _sent = Socket.send(conn, bytes)
+          _sent = Socket.Stream.send(conn, bytes, 0)
           Concurrency.SocketUseTest.Echo.handle_connection(conn)
         }
       Socket.Recv.Closed ->
         {
-          _closed = Socket.close(conn)
+          _closed = Socket.Stream.close(conn)
           nil
         }
       Socket.Recv.TimedOut(_partial) ->
         {
-          _closed = Socket.close(conn)
+          _closed = Socket.Stream.close(conn)
           nil
         }
       Socket.Recv.Failed(_recv_error) ->
         {
-          _closed = Socket.close(conn)
+          _closed = Socket.Stream.close(conn)
           nil
         }
     }
@@ -439,7 +443,10 @@ What gets generated, for a host `Mod`:
   the accepted `Socket` the instance MOVES to the fresh handler
   process (the `receive Socket { … }` preamble consumers of the
   two-argument primitive write by hand), then calls the host's
-  `handle_connection/1`.
+  `handle_connection/1` — the concrete `Socket` boxes as a
+  `Socket.Stream` at that call. The handoff wire stays concretely
+  typed: a boxed existential is in-process machinery, never a
+  message.
 - **`start_link(options)`, `start(options)`** — thin over the
   two-argument primitive:
   `Socket.Server.start_link(&Mod.zap_socket_entry/0, options)` (and
@@ -451,18 +458,33 @@ stays available from any process holding it —
 `(Server.request(server, Socket.Server.Command.Probe) ::
 Socket.Server.Report)`.
 
-The contract is enforced at compile time, `use Server`-style — there
-is no protocol/behaviour type behind it, just reflection and a loud
-`use`-site error. A host missing the callback, or typing its
-connection parameter as anything but `Socket`, fails with a message
-naming the exact expectation
-(`pub fn handle_connection(connection :: Socket) -> Nil`).
+The CALLBACK-SET contract is enforced at compile time,
+`use Server`-style — reflection and a loud `use`-site error. A host
+missing the callback, or typing its connection parameter as anything
+but `Socket.Stream`, fails with a message naming the exact
+expectation
+(`pub fn handle_connection(connection :: Socket.Stream) -> Nil`).
+
+The CONNECTION contract is the `Socket.Stream` protocol
+(`lib/socket/stream.zap`). One `impl Socket.Stream for Socket`
+covers every transport the runtime hands out as a `%Socket{}`
+handle — plaintext TCP, Unix-domain stream, and TLS (a TLS
+connection IS a `Socket`; the record layer decrypts/encrypts
+underneath the same calls). Because the handler names only the
+protocol, it is unit-testable against an in-memory `Socket.Stream`
+implementor — no socket, no port, no acceptor
+(`test/concurrency/socket_stream_protocol_test.zap` exercises the
+same echo callback both ways). Datagram sockets are deliberately
+NOT `Socket.Stream` implementors: `Socket.Datagram` is
+message-oriented, not a byte stream.
 
 The two-argument `Socket.Server.start_link(&handler/0, options)`
 remains public as the primitive — reach for it when the
-per-connection entry lives outside the starting struct; its handler
-writes the adoption preamble itself (see the `Socket.Server` struct
-docs).
+per-connection entry lives outside the starting struct, or when a
+handler needs the wider CONCRETE `Socket` surface (`recv_blob`,
+`send_some`, `shutdown`, `chunks`/`fold`, peer/local addresses);
+its handler writes the adoption preamble itself and types its
+connection however it likes (see the `Socket.Server` struct docs).
 
 ## The failure surface
 

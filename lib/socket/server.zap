@@ -12,12 +12,15 @@
   ## The idiomatic consumer shape: `use Socket.Server`
 
   A socket server is a struct that carries `use Socket.Server` and
-  writes ONE callback — the per-connection entry:
+  writes ONE callback — the per-connection entry, written against the
+  `Socket.Stream` PROTOCOL (`lib/socket/stream.zap`), so the handler
+  is transport-generic and unit-testable with any in-memory
+  `Socket.Stream` implementor:
 
       pub struct MyApp.Server {
         use Socket.Server
 
-        pub fn handle_connection(connection :: Socket) -> Nil {
+        pub fn handle_connection(connection :: Socket.Stream) -> Nil {
           serve(connection)
         }
       }
@@ -29,10 +32,14 @@
       _report = Socket.Server.stop(server)     # immediate: force-close in-flight handlers
 
   The using-macro checks the callback contract at compile time
-  (`handle_connection/1` taking a `Socket` — a missing or mistyped
-  callback is a loud `use`-site error) and generates the adoption
-  entry plus thin `start_link(options)`/`start(options)` starters
-  into the host; everything else stays HERE — `port`, `probe`,
+  (`handle_connection/1` taking a `Socket.Stream` — a missing or
+  mistyped callback is a loud `use`-site error) and generates the
+  adoption entry plus thin `start_link(options)`/`start(options)`
+  starters into the host; the entry adopts the moved concrete
+  `Socket` and BOXES it as a `Socket.Stream` at the callback call
+  (the handoff wire stays concretely typed — a boxed existential is
+  in-process machinery, never a message); everything else stays
+  HERE — `port`, `probe`,
   `drain`, and `stop` take the returned handle, and any process
   holding it may drive the `Socket.Server.Command` protocol directly:
   `probe` IS `(Server.request(server, Socket.Server.Command.Probe) ::
@@ -368,11 +375,12 @@ pub struct Socket.Server {
   # Everything below runs at COMPILE TIME: `__using__` registers the
   # `Socket.Server` before-compile hook, which enforces the
   # `handle_connection/1` contract through clause reflection
-  # (`macro_error` at the `use` site — no protocol/behaviour type;
-  # the reflection check IS the contract, exactly as `use Server`
-  # enforces `init`/`respond` in lib/server.zap, the machinery this
-  # mirrors) and splices the generated adoption entry and the thin
-  # starters into the host.
+  # (`macro_error` at the `use` site — the CALLBACK-SET contract is
+  # reflection-checked exactly as `use Server` enforces
+  # `init`/`respond` in lib/server.zap, the machinery this mirrors;
+  # the CONNECTION PARAMETER's contract is the `Socket.Stream`
+  # protocol over the connection value) and splices the generated
+  # adoption entry and the thin starters into the host.
   # ------------------------------------------------------------------
 
   @doc = """
@@ -398,14 +406,16 @@ pub struct Socket.Server {
 
     The contract — enforced through clause reflection with a
     compile-time error at the `use` site: the host declares
-    `pub fn handle_connection(connection :: Socket) -> Nil`, the
-    per-connection callback the instance runs in a FRESH process for
-    every accepted connection. Spliced into the host:
+    `pub fn handle_connection(connection :: Socket.Stream) -> Nil`,
+    the per-connection callback the instance runs in a FRESH process
+    for every accepted connection, written against the
+    `Socket.Stream` protocol. Spliced into the host:
 
     - `zap_socket_entry/0` — the per-connection spawn target: adopts
       the moved `Socket` (the `receive Socket { … }` preamble
       consumers of the two-argument primitive write by hand), then
-      calls the host's `handle_connection/1`.
+      calls the host's `handle_connection/1` — the concrete `Socket`
+      boxes as a `Socket.Stream` at that call.
     - `start_link(options)`, `start(options)` — thin over the
       two-argument primitive:
       `Socket.Server.start_link(&Host.zap_socket_entry/0, options)`
@@ -428,7 +438,7 @@ pub struct Socket.Server {
     if list_length(matches) > 0 {
       nil
     } else {
-      macro_error("`use Socket.Server` requires a `pub fn handle_connection(connection :: Socket) -> Nil` callback — the per-connection entry the instance runs in a fresh process for every accepted connection")
+      macro_error("`use Socket.Server` requires a `pub fn handle_connection(connection :: Socket.Stream) -> Nil` callback — the per-connection entry the instance runs in a fresh process for every accepted connection")
     }
   }
 
@@ -436,12 +446,12 @@ pub struct Socket.Server {
     unannotated = for clause_type <- clause_types, clause_type == nil { clause_type }
 
     if list_length(unannotated) > 0 {
-      macro_error("`use Socket.Server` requires `handle_connection/1` to annotate its connection parameter as `Socket` (`pub fn handle_connection(connection :: Socket) -> Nil`) — the generated adoption entry hands the callback the accepted `Socket`")
+      macro_error("`use Socket.Server` requires `handle_connection/1` to annotate its connection parameter as the `Socket.Stream` protocol (`pub fn handle_connection(connection :: Socket.Stream) -> Nil`) — the generated adoption entry boxes the accepted connection as a `Socket.Stream` before calling the callback")
     } else {
-      mistyped = for clause_type <- clause_types, type_name(clause_type) != "Socket" { clause_type }
+      mistyped = for clause_type <- clause_types, type_name(clause_type) != "Socket.Stream" { clause_type }
 
       if list_length(mistyped) > 0 {
-        macro_error("`use Socket.Server` requires `handle_connection/1` to take the accepted connection as `Socket` (`pub fn handle_connection(connection :: Socket) -> Nil`) — found `" <> type_name(list_at(mistyped, 0)) <> "`; the instance moves each accepted `Socket` to the fresh handler process and the generated `zap_socket_entry/0` adopts it before calling the callback")
+        macro_error("`use Socket.Server` requires `handle_connection/1` to take the connection as the `Socket.Stream` protocol (`pub fn handle_connection(connection :: Socket.Stream) -> Nil`) — found `" <> type_name(list_at(mistyped, 0)) <> "`; the instance moves each accepted `Socket` to the fresh handler process and the generated `zap_socket_entry/0` adopts it and boxes it as a `Socket.Stream` at the callback call (write your handler against the protocol; it stays testable with any in-memory `Socket.Stream` implementor)")
       } else {
         nil
       }
@@ -456,7 +466,9 @@ pub struct Socket.Server {
         target. Adopts the accepted connection the instance MOVES to
         this fresh process — the `receive Socket { … }` preamble
         consumers of the two-argument primitive write by hand — then
-        hands it to the host's `handle_connection/1`.
+        hands it to the host's `handle_connection/1`, boxing the
+        concrete `Socket` as the `Socket.Stream` protocol at the
+        call.
         """
     }
     entry_fn = quote {
