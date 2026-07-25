@@ -1,4 +1,5 @@
-# A BEAM-style HTTP/1.1 server: one Zap process per inbound connection.
+# A BEAM-style static HTTP/1.1 file server: one Zap process per inbound
+# connection, serving files from a directory you name on the command line.
 #
 # The shape (`use Socket.Server` — the idiomatic consumer seat):
 #
@@ -19,20 +20,26 @@
 #     `GET /crash` demonstrates this live: the handler dies mid-request, the
 #     server keeps serving.
 #
+# The served directory and the port are process-GLOBAL (OS argv), so every
+# handler process re-derives them itself — nothing needs to thread through
+# the closure-less spawn.
+#
 # Run with:
-#   zap run http_server                 # listens on http://127.0.0.1:8080
-#   zap run http_server -- 9000         # any port
+#   zap run http_server -- ./examples/http_server/public          # port 8080
+#   zap run http_server -- ./examples/http_server/public 9000     # any port
 #
 # Then, from another terminal:
-#   curl http://127.0.0.1:8080/          # hello page, shows the handler's pid
-#   curl http://127.0.0.1:8080/crash     # kills THAT handler only
-#   curl http://127.0.0.1:8080/          # ...and the server is still up
+#   curl http://127.0.0.1:8080/              # serves <dir>/index.html
+#   curl http://127.0.0.1:8080/style.css     # serves <dir>/style.css
+#   curl http://127.0.0.1:8080/missing       # 404
+#   curl http://127.0.0.1:8080/crash         # kills THAT handler only
+#   curl http://127.0.0.1:8080/              # ...and the server is still up
 
 @doc = """
-  A parsed HTTP request line: the method, the request target (path), and
-  everything needed to route. Header fields beyond the request line are
-  received (the handler reads the full head) but not interpreted — this is
-  a routing example, not a general HTTP library.
+  A parsed HTTP request line: the method and the request target (path).
+  Header fields beyond the request line are received (the handler reads
+  the full head) but not interpreted — this is a file-serving example,
+  not a general HTTP library.
   """
 
 pub struct HttpRequest {
@@ -41,32 +48,42 @@ pub struct HttpRequest {
 }
 
 @doc = """
-  The per-connection-process HTTP server: a `use Socket.Server` host —
-  the instance owns the listener and acceptor, one spawned handler
-  process per connection, socket ownership transferred by move; the
-  struct writes only `handle_connection/1` and the routing behind it.
+  A resolved static-file response: the HTTP status, the `Content-Type`
+  for the file's extension, and the body bytes. `found?` is false for the
+  404/403 cases, whose body is a short plain-text message.
+  """
+
+pub struct FileResponse {
+  status :: String
+  content_type :: String
+  body :: String
+}
+
+@doc = """
+  The per-connection-process static file server: a `use Socket.Server`
+  host — the instance owns the listener and acceptor, one spawned handler
+  process per connection, socket ownership transferred by move; the struct
+  writes only `handle_connection/1` and the file-serving behind it.
   """
 
 pub struct HttpServer {
   use Socket.Server
 
   @doc = """
-    Starts the socket-server instance (port from the first CLI argument,
-    default 8080) through the generated `start_link(options)` starter and
-    parks watching it. The instance is linked to this root process, so a
-    failed bind — or any instance crash — takes the program down LOUDLY
-    with the failure's reason; while it serves, this process sleeps on
-    the monitor.
+    Starts the socket-server instance (directory = first CLI argument or
+    `.`; port = second CLI argument or 8080) through the generated
+    `start_link(options)` starter and parks watching it. The instance is
+    linked to this root process, so a failed bind — or any instance crash
+    — takes the program down LOUDLY with the failure's reason; while it
+    serves, this process sleeps on the monitor.
     """
 
   pub fn main(_args :: [String]) -> u8 {
+    directory = HttpServer.served_directory()
     port = HttpServer.requested_port()
-    # The instance owns everything: listener bind, the trapping acceptor,
-    # per-connection handler spawning, capacity shedding (256 concurrent
-    # connections), and graceful drain choreography.
     server = HttpServer.start_link(%Socket.ServerOptions{address: Socket.Address.loopback(port), accept_poll_ms: 100, max_connections: 256})
     bound_port = Socket.Server.port(server)
-    IO.puts("Listening on http://127.0.0.1:" <> Integer.to_string(bound_port))
+    IO.puts("Serving " <> directory <> " on http://127.0.0.1:" <> Integer.to_string(bound_port))
     IO.puts("Every connection is served by its own Zap process — try GET /crash.")
     # A server never exits on its own, so the buffered banner must be flushed
     # to become visible now rather than at process teardown.
@@ -85,9 +102,9 @@ pub struct HttpServer {
     the already-adopted `Socket` boxed as a `Socket.Stream`: read one
     request, route it, respond, close (`Connection: close` keeps the
     example free of keep-alive bookkeeping). Because every I/O call goes
-    through the protocol, this same routing logic would serve a TLS
-    transport or an in-memory test stream unchanged. An unhandled
-    failure here is an EXIT the instance reaps, never a server crash.
+    through the protocol, this same logic would serve a TLS transport or
+    an in-memory test stream unchanged. An unhandled failure here is an
+    EXIT the instance reaps, never a server crash.
     """
 
   pub fn handle_connection(conn :: Socket.Stream) -> Nil {
@@ -137,54 +154,129 @@ pub struct HttpServer {
     }
   }
 
-  # The router. `/crash` deliberately kills THIS handler process mid-request
-  # to demonstrate per-connection isolation: the client sees a dropped
-  # connection, the instance reaps the EXIT, and the server keeps serving.
+  # The router. GET only. `/crash` is a RESERVED demonstration route that
+  # kills THIS handler process mid-request to show per-connection isolation:
+  # the client sees a dropped connection, the instance reaps the EXIT, and
+  # the server keeps serving. Every other GET path is served from disk.
   fn route(conn :: Socket.Stream, request :: HttpRequest) -> Nil {
     case request.method == "GET" {
       false ->
         case String.length(request.method) == 0 {
-          true -> HttpServer.respond(conn, "400 Bad Request", "malformed request line\n")
-          false -> HttpServer.respond(conn, "405 Method Not Allowed", "this example serves GET only\n")
+          true -> HttpServer.respond(conn, "400 Bad Request", "text/plain; charset=utf-8", "malformed request line\n")
+          false -> HttpServer.respond(conn, "405 Method Not Allowed", "text/plain; charset=utf-8", "this example serves GET only\n")
         }
       true ->
-        case request.path {
-          "/" -> HttpServer.respond(conn, "200 OK", HttpServer.hello_page())
-          "/crash" -> Process.exit_with(:demo_crash)
-          _ -> HttpServer.respond(conn, "404 Not Found", "no route for " <> request.path <> "\n")
+        case request.path == "/crash" {
+          true -> Process.exit_with(:demo_crash)
+          false -> HttpServer.serve_file(conn, request.path)
         }
     }
   }
 
-  # The hello page names the HANDLER process serving this exact connection —
-  # hit `/` twice and the pid changes: two connections, two processes.
-  fn hello_page() -> String {
-    pid_text = Integer.to_string(Process.self().raw)
-    page_open = "<!doctype html><html><head><title>Zap HTTP</title></head><body>"
-    page_open <> HttpServer.page_body(pid_text) <> "</body></html>\n"
+  # ---- static file serving -------------------------------------------------
+
+  # Resolve the request path to a file under the served directory and send
+  # it. `/` (and any path ending in `/`) serves `index.html` from that
+  # directory. A path containing `..` is REJECTED with 403 before any
+  # filesystem access — the directory-traversal guard that keeps a request
+  # for `/../../etc/passwd` inside the served tree.
+  fn serve_file(conn :: Socket.Stream, request_path :: String) -> Nil {
+    response = HttpServer.resolve_file(HttpServer.served_directory(), request_path)
+    HttpServer.respond(conn, response.status, response.content_type, response.body)
   }
 
-  fn page_body(pid_text :: String) -> String {
-    "<h1>Hello from Zap</h1><p>This connection is served by its own Zap process: <code>pid " <> pid_text <> "</code></p><p><a href=\"/crash\">/crash</a> kills this handler (and only this handler).</p>"
+  @doc = """
+    Resolves a request path against `directory` to a `FileResponse`:
+    403 if the path tries to escape (`..`), 200 with the file's bytes and
+    MIME type when a regular file exists at the mapped location, otherwise
+    404. `/` and trailing-slash paths map to `index.html`. Pure of I/O
+    except the existence/read of the resolved file, so it is unit-testable
+    against a fixture directory.
+    """
+
+  pub fn resolve_file(directory :: String, request_path :: String) -> FileResponse {
+    case String.contains?(request_path, "..") {
+      true -> %FileResponse{status: "403 Forbidden", content_type: "text/plain; charset=utf-8", body: "path traversal is not allowed\n"}
+      false ->
+        {
+          relative = HttpServer.relative_target(request_path)
+          full_path = Path.join(directory, relative)
+          case File.exists?(full_path) and File.regular?(full_path) {
+            true -> %FileResponse{status: "200 OK", content_type: HttpServer.content_type(full_path), body: File.read(full_path)}
+            false -> %FileResponse{status: "404 Not Found", content_type: "text/plain; charset=utf-8", body: "not found: " <> request_path <> "\n"}
+          }
+        }
+    }
   }
 
-  # One complete HTTP/1.1 response: status line, minimal headers with an
-  # exact Content-Length, `Connection: close`, then the body — and close.
+  # The request path as a directory-relative target: strip the leading
+  # slash; an empty result (the root `/`) or a directory-style path (one
+  # ending in `/`) resolves to `index.html` under it.
+  fn relative_target(request_path :: String) -> String {
+    stripped = case String.starts_with?(request_path, "/") {
+      true -> String.slice(request_path, 1, String.length(request_path))
+      false -> request_path
+    }
+    case String.length(stripped) == 0 or String.ends_with?(stripped, "/") {
+      true -> stripped <> "index.html"
+      false -> stripped
+    }
+  }
+
+  @doc = """
+    Maps a file path's extension to a `Content-Type`. Covers the common
+    web types; anything else is served as `application/octet-stream` (Zap
+    strings are byte buffers, so binary files round-trip through
+    `File.read`/`Socket.Stream.send` with an exact byte `Content-Length`).
+    """
+
+  pub fn content_type(path :: String) -> String {
+    case String.downcase(Path.extname(path)) {
+      ".html" -> "text/html; charset=utf-8"
+      ".htm" -> "text/html; charset=utf-8"
+      ".css" -> "text/css; charset=utf-8"
+      ".js" -> "text/javascript; charset=utf-8"
+      ".json" -> "application/json; charset=utf-8"
+      ".txt" -> "text/plain; charset=utf-8"
+      ".svg" -> "image/svg+xml"
+      ".png" -> "image/png"
+      ".jpg" -> "image/jpeg"
+      ".jpeg" -> "image/jpeg"
+      ".gif" -> "image/gif"
+      ".ico" -> "image/x-icon"
+      ".wasm" -> "application/wasm"
+      _ -> "application/octet-stream"
+    }
+  }
+
+  # One complete HTTP/1.1 response: status line, `Content-Type`, an exact
+  # byte `Content-Length`, `Connection: close`, then the body — and close.
   # The all-or-error deadline send and the close both go through the
   # Socket.Stream protocol.
-  fn respond(conn :: Socket.Stream, status :: String, body :: String) -> Nil {
+  fn respond(conn :: Socket.Stream, status :: String, content_type :: String, body :: String) -> Nil {
     status_line = "HTTP/1.1 " <> status <> "\r\n"
-    headers = "Content-Type: text/html; charset=utf-8\r\nContent-Length: " <> Integer.to_string(String.length(body)) <> "\r\nConnection: close\r\n\r\n"
+    headers = "Content-Type: " <> content_type <> "\r\nContent-Length: " <> Integer.to_string(String.length(body)) <> "\r\nConnection: close\r\n\r\n"
     _sent = Socket.Stream.send(conn, status_line <> headers <> body, 10000)
     _closed = Socket.Stream.close(conn)
     nil
   }
 
-  # The listen port: first CLI argument, default 8080 (multi-clause dispatch
-  # on the `i64 | nil` parse result).
-  fn requested_port() -> i64 {
+  # ---- CLI arguments (process-global; every handler re-derives them) -------
+
+  # The served directory: first CLI argument, default `.` (the current
+  # working directory).
+  fn served_directory() -> String {
     case System.arg_count() >= 1 {
-      true -> HttpServer.port_or_default(String.to_integer(System.arg_at(0)))
+      true -> System.arg_at(0)
+      false -> "."
+    }
+  }
+
+  # The listen port: second CLI argument, default 8080 (multi-clause
+  # dispatch on the `i64 | nil` parse result).
+  fn requested_port() -> i64 {
+    case System.arg_count() >= 2 {
+      true -> HttpServer.port_or_default(String.to_integer(System.arg_at(1)))
       false -> 8080
     }
   }
