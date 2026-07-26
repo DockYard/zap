@@ -63,7 +63,8 @@ pub struct RuntimeInfo {
 
   @doc = """
     Raw pid bits of captured process `index` (0 past the captured
-    count). Type them with `Process.pid` to build a sendable handle.
+    count). Type them with an ascribed `Pid.of` to build a sendable
+    handle: `(Pid.of(bits) :: Pid(i64))`.
     """
 
   pub fn process_pid_bits(index :: i64) -> u64 {

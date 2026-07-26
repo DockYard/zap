@@ -344,7 +344,7 @@ pub struct Concurrency.SignalTest {
   # Receives the parent pid, acks :ready, then blocks forever (until the parent
   # kills or exit-signals it).
   pub fn blocker_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _ready = Process.send(parent, :ready)
     _block = receive Atom { :never -> :never }
     nil
@@ -354,7 +354,7 @@ pub struct Concurrency.SignalTest {
   # untrappable (this process still dies on `Process.kill`).
   pub fn trap_blocker_entry() -> Nil {
     _trap = Process.trap_exit(true)
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _ready = Process.send(parent, :ready)
     _block = receive Atom { :never -> :never }
     nil
@@ -363,7 +363,7 @@ pub struct Concurrency.SignalTest {
   # Receives the parent pid then a victim pid, LINKS the victim, acks, and blocks
   # (so it dies when the victim's abnormal exit cascades over the link).
   pub fn linker_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     victim = Process.receive_raw(u64)
     _linked = Process.link(Process.handle(victim))
     _ready = Process.send(parent, :ready)
@@ -374,7 +374,7 @@ pub struct Concurrency.SignalTest {
   # Links a victim, acks, then serves pings — used to prove a NORMAL exit of the
   # linked victim leaves this (non-trapping) process alive and responsive.
   pub fn ping_linker_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     victim = Process.receive_raw(u64)
     _linked = Process.link(Process.handle(victim))
     _ready = Process.send(parent, :ready)
@@ -385,7 +385,7 @@ pub struct Concurrency.SignalTest {
 
   # Acks, waits for :go, then returns (a NORMAL exit).
   pub fn normal_exit_after_go_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _ready = Process.send(parent, :ready)
     _go = receive Atom { :go -> :go }
     nil
@@ -393,7 +393,7 @@ pub struct Concurrency.SignalTest {
 
   # Acks, waits for :go, then self-terminates ABNORMALLY with :mycrash.
   pub fn self_exit_after_go_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _ready = Process.send(parent, :ready)
     _go = receive Atom { :go -> :go }
     Process.exit_with(:mycrash)
@@ -404,7 +404,7 @@ pub struct Concurrency.SignalTest {
   # right there with reason `:normal`. The abnormal `exit_with` below is the
   # tripwire: reached only if the self-normal signal failed to terminate.
   pub fn self_normal_exit_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _ready = Process.send(parent, :ready)
     _go = receive Atom { :go -> :go }
     _exit = Process.exit_signal(Process.self(), :normal)

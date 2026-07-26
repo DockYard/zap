@@ -1608,7 +1608,14 @@ Exit gate: E6 re-run — crossover documented; ping-pong within target with move
   valid Zap, but the un-nesting is a workaround, not a style choice, and the guide's
   `main`s must not be "simplified" back to the nested idiom until this is fixed. Fix
   belongs in the script-mode top-level-`main` lowering's macro-argument resolution
-  scope (the deliberate `main/1` carve-out), not in `lib/process.zap`. *(Distinct
+  scope (the deliberate `main/1` carve-out), not in `lib/process.zap`.
+  **Historical note (macro-surface cleanup):** the `Process.pid(<token>, bits)` macro
+  family quoted above has since been DELETED as redundant with the plain generic
+  `Pid.of` — the corpus-wide idiom is now the ascription `(Pid.of(bits) :: Pid(M))`,
+  a `pub fn` call, not a macro splice. The 7.3a defect is therefore no longer
+  reachable through THIS shape; the underlying script-mode limitation ({top-level
+  `main`} × {capture spliced through a macro argument}) is unchanged and still open
+  for any other macro that takes a capture. *(Distinct
   non-concurrency limitation also reproduced during this investigation, recorded here
   so it isn't lost: an `if`/`case` in VALUE position whose arms are all integer
   literals — e.g. `if n > 0 { 1 } else { 0 }` from an `fn … -> i64` — fails with

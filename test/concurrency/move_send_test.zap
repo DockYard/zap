@@ -180,7 +180,7 @@ pub struct Concurrency.MoveSendTest {
     """
 
   pub fn arena_map_reporter() -> Nil {
-    parent = Process.pid(u64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
     got = receive %{i64 => i64} {
       m -> m
     }

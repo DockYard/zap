@@ -679,7 +679,7 @@ pub struct Concurrency.SupervisorTest {
   # A nested child supervisor: ack the parent's handshake, then run its own
   # subtree of two workers.
   pub fn child_sup_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _reg = Process.register(:child_sup)
     _ready = Process.send(parent, :ready)
     children = [Supervisor.worker(:nest_w1), Supervisor.worker(:nest_w2)]
@@ -739,7 +739,7 @@ pub struct Concurrency.SupervisorTest {
   # then block forever (an abnormal exit signal from outside kills it, its exit
   # reaching the linked supervisor).
   fn worker_body(name :: Atom) -> Nil {
-    sup = Process.pid(Atom, Process.receive_raw(u64))
+    sup = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _reg = Process.register(name)
     _ready = Process.send(sup, :ready)
     _block = receive Atom { :never -> :never }
@@ -748,7 +748,7 @@ pub struct Concurrency.SupervisorTest {
 
   # A worker that exits NORMALLY when told `:go` — the transient normal-exit case.
   fn exit_on_go_body(name :: Atom) -> Nil {
-    sup = Process.pid(Atom, Process.receive_raw(u64))
+    sup = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _reg = Process.register(name)
     _ready = Process.send(sup, :ready)
     _go = receive Atom { :go -> :go }
@@ -758,7 +758,7 @@ pub struct Concurrency.SupervisorTest {
   # A trapping worker that, on its shutdown signal, notifies the observer with
   # `down` and exits gracefully — makes right-to-left termination observable.
   fn terminating_body(name :: Atom, down :: Atom) -> Nil {
-    sup = Process.pid(Atom, Process.receive_raw(u64))
+    sup = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _trap = Process.trap_exit(true)
     _reg = Process.register(name)
     _ready = Process.send(sup, :ready)
@@ -770,7 +770,7 @@ pub struct Concurrency.SupervisorTest {
   # A trapping worker that consumes signals forever — only an untrappable
   # `brutal_kill` can stop it.
   fn trapping_blocker_body(name :: Atom) -> Nil {
-    sup = Process.pid(Atom, Process.receive_raw(u64))
+    sup = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _trap = Process.trap_exit(true)
     _reg = Process.register(name)
     _ready = Process.send(sup, :ready)
@@ -785,7 +785,7 @@ pub struct Concurrency.SupervisorTest {
   # A trapping worker that acknowledges the shutdown request (notifies `asked`)
   # but then IGNORES it, so a timeout shutdown must fall back to killing it.
   fn ignore_shutdown_body(name :: Atom, asked :: Atom) -> Nil {
-    sup = Process.pid(Atom, Process.receive_raw(u64))
+    sup = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _trap = Process.trap_exit(true)
     _reg = Process.register(name)
     _ready = Process.send(sup, :ready)
@@ -797,7 +797,7 @@ pub struct Concurrency.SupervisorTest {
   # A trapping worker that exits gracefully on its shutdown signal, notifying
   # `graceful` first — an infinity shutdown waits for exactly this exit.
   fn graceful_shutdown_body(name :: Atom, graceful :: Atom) -> Nil {
-    sup = Process.pid(Atom, Process.receive_raw(u64))
+    sup = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _trap = Process.trap_exit(true)
     _reg = Process.register(name)
     _ready = Process.send(sup, :ready)

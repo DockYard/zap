@@ -98,7 +98,7 @@ pub struct Concurrency.CrossModelSendTest {
   # reconstruct it into THIS process's Arena heap (bulk_or_never model) and
   # report a checksum over every field back over the scalar reply channel.
   pub fn arena_payload_reporter() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     got = receive Payload {
       p -> p
     }
@@ -112,7 +112,7 @@ pub struct Concurrency.CrossModelSendTest {
   # Arena producer: build a rich Payload in the Arena heap and send it to the
   # ARC parent — the Arena→ARC cross-model copy direction.
   pub fn arena_payload_producer() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     payload = %Payload{
       count: 7,
       label: "from arena",
@@ -125,7 +125,7 @@ pub struct Concurrency.CrossModelSendTest {
 
   # ARC child (same-model regression): receive a List and report its sum.
   pub fn arc_list_reporter() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     values = receive [i64] {
       got -> got
     }

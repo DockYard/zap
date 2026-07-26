@@ -106,7 +106,7 @@ pub struct Concurrency.OrcMoveTest {
     """
 
   pub fn orc_map_producer() -> Nil {
-    parent = Process.pid(u64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
     data = Concurrency.OrcMoveTest.build_map(%{}, 400)
     _sent = Process.send_move((Pid.of(parent.raw) :: Pid(%{i64 => i64})), data)
     nil
@@ -118,7 +118,7 @@ pub struct Concurrency.OrcMoveTest {
     """
 
   pub fn orc_map_verifier() -> Nil {
-    parent = Process.pid(u64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
     got = receive %{i64 => i64} {
       m -> m
     }
@@ -133,7 +133,7 @@ pub struct Concurrency.OrcMoveTest {
     """
 
   pub fn orc_list_receiver() -> Nil {
-    parent = Process.pid(u64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
     _ready = Process.send((Pid.of(parent.raw) :: Pid(Bool)), true)
     values = receive [i64] {
       got -> got
@@ -149,7 +149,7 @@ pub struct Concurrency.OrcMoveTest {
     """
 
   pub fn orc_list_producer() -> Nil {
-    target = Process.pid(u64, Process.receive_raw(u64))
+    target = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
     data = List.new_filled(1200, 5 :: i64)
     _sent = Process.send_move((Pid.of(target.raw) :: Pid([i64])), data)
     nil

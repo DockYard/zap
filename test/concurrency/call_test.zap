@@ -111,7 +111,7 @@ pub struct Concurrency.CallTest {
     # Handshake: register FIRST, then ack — the parent only calls by
     # name after the ack, so the whereis resolution cannot race the
     # registration. The name auto-releases at exit.
-    parent = Process.pid(u64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
     _registered = Process.register(:call_test_named_adder)
     _acked = Process.send(parent, Process.self().raw)
     call = receive Call(i64) { c -> c }

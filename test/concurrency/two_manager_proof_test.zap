@@ -69,13 +69,13 @@ pub struct Concurrency.TwoManagerProofTest {
   # -- raw pid bits as its reply channel, then reports its process-heap checksum)
 
   pub fn arc_worker() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _sent = Process.send(parent, Concurrency.TwoManagerProofTest.process_heap_checksum())
     nil
   }
 
   pub fn arena_worker() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _sent = Process.send(parent, Concurrency.TwoManagerProofTest.process_heap_checksum())
     nil
   }

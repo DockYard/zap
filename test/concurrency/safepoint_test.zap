@@ -241,7 +241,7 @@ pub struct Concurrency.SafepointTest {
     """
 
   pub fn quick_reply_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _sent = Process.send(parent, 2)
     nil
   }
@@ -255,7 +255,7 @@ pub struct Concurrency.SafepointTest {
     """
 
   pub fn slow_pure_reply_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     computed = Concurrency.SafepointTest.sum_loop(0, 300000)
     _sent = Process.send(parent, computed - 45000150000 + 1)
     nil
@@ -269,7 +269,7 @@ pub struct Concurrency.SafepointTest {
     """
 
   pub fn slow_alloc_reply_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     built = Concurrency.SafepointTest.build_list([], 60000)
     _sent = Process.send(parent, List.length(built) - 60000 + 1)
     nil
@@ -287,7 +287,7 @@ pub struct Concurrency.SafepointTest {
     """
 
   pub fn slow_reverse_reply_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     n = 600000 :: i64
     arr = List.new_filled(n, 0 :: i64)
     arr = Concurrency.SafepointTest.fill_identity(arr, 0 :: i64, n)

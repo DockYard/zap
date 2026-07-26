@@ -42,7 +42,7 @@
   environment is opaque — Phase 3's per-closure serialize glue) and
   values holding external resource handles. Raw pid bits are a `u64`, so a reply channel is
   handed to a child by sending `Process.self()` and re-typing it with
-  `Process.pid`/`Pid.of` on the other side.
+  an ascribed `Pid.of` on the other side.
 
   ## Spawn scope
 
@@ -79,7 +79,7 @@
   ## Examples
 
       pub fn echo_entry() -> Nil {
-        parent = receive Pid { p -> (p :: Pid(i64)) }
+        parent = receive Pid { p -> (Pid.of(p.raw) :: Pid(i64)) }
         value = Process.receive_raw(i64)
         _sent = Process.send(parent, value)
         nil
@@ -87,7 +87,7 @@
 
       child = Process.spawn(&MyServer.echo_entry/0)
       _hello = Process.send(child, Process.self())
-      _ping = Process.send((child :: Pid(i64)), 42)
+      _ping = Process.send((Pid.of(child.raw) :: Pid(i64)), 42)
       Process.receive_raw(i64)   # => 42
 
   """
@@ -96,8 +96,8 @@ pub struct Process {
   @doc = """
     The calling process's pid as its raw `u64` kernel bits. Nonzero
     for every live process (zero is the never-issued invalid pid).
-    Type the bits with `Process.pid` to build a sendable handle:
-    `Process.pid(i64, Process.self())` is this process's typed reply
+    Type the bits with an ascribed `Pid.of` to build a sendable handle:
+    `(Pid.of(Process.self()) :: Pid(i64))` is this process's typed reply
     channel for `i64` messages.
     """
 
@@ -201,10 +201,9 @@ pub struct Process {
   pub macro spawn(entry :: Expr, manager :: Expr) -> Expr {
     # Wrap the raw spawn through the CONCRETE `Process.handle` helper —
     # call-argument nesting around a non-generic callee, the exact shape
-    # the per-spawn manager pass has always resolved (the old
-    # `Process.pid(u64, spawn(...))` expansion); a struct-literal field,
-    # a macro-introduced binding, or a generic wrapper each break the
-    # entry-capture resolution (the plan-7.3a nesting limitation).
+    # the per-spawn manager pass has always resolved; a struct-literal
+    # field, a macro-introduced binding, or a generic wrapper each break
+    # the entry-capture resolution (the plan-7.3a nesting limitation).
     quote {
       Process.handle(:zig.ProcessRuntime.spawn_process_managed(unquote(entry), unquote(manager)))
     }
@@ -253,7 +252,7 @@ pub struct Process {
     (not `:noproc`, which a racy `spawn` then `monitor` could deliver). The
     returned `ref` is the monitor reference to match the eventual `DOWN` against
     (`Process.last_signal_ref` after `Process.await_signal`); the returned `pid`
-    is the child's raw bits (type them with `Process.pid`).
+    is the child's raw bits (type them with an ascribed `Pid.of`).
 
     Unlike a link, a monitor is unidirectional and never kills the monitoring
     process — it only delivers the `DOWN` message. `entry` is the same
@@ -405,42 +404,12 @@ pub struct Process {
     never-issued invalid pid) when `name` is unregistered — or registered to a
     process that has since died (the lookup is generation-validated, so a name
     pointing at a dead or reused pid resolves to `0`, never a stale process).
-    Type the nonzero result with `Process.pid`/`Pid.of` to send to it; prefer the
+    Type the nonzero result with an ascribed `Pid.of` to send to it; prefer the
     `Process.send(name, msg)` send-by-name form for the common case.
     """
 
   pub fn whereis(name :: Atom) -> Pid {
     %Pid{raw: :zig.ProcessRuntime.whereis(name)}
-  }
-
-  @doc = """
-    Types raw pid bits as a `Pid(t)` handle for the given message
-    type token: `Process.pid(i64, bits)` returns a `Pid(i64)`. Tokens
-    cover exactly the Phase 2 sendable set: `i64`, `u64`, `f64`,
-    `Bool`, `Atom`. This is the untyped escape hatch documented on
-    `Pid`: the stamp is an unchecked assertion about what the target
-    process expects, used to re-type `Process.spawn`/`Process.self`
-    bits and pids received inside messages.
-    """
-
-  pub macro pid(i64, raw_bits_expression :: Expr) -> Expr {
-    quote { Process.pid_of_i64(unquote(raw_bits_expression)) }
-  }
-
-  pub macro pid(u64, raw_bits_expression :: Expr) -> Expr {
-    quote { Process.pid_of_u64(unquote(raw_bits_expression)) }
-  }
-
-  pub macro pid(f64, raw_bits_expression :: Expr) -> Expr {
-    quote { Process.pid_of_f64(unquote(raw_bits_expression)) }
-  }
-
-  pub macro pid(Bool, raw_bits_expression :: Expr) -> Expr {
-    quote { Process.pid_of_bool(unquote(raw_bits_expression)) }
-  }
-
-  pub macro pid(Atom, raw_bits_expression :: Expr) -> Expr {
-    quote { Process.pid_of_atom(unquote(raw_bits_expression)) }
   }
 
   @doc = """
@@ -548,56 +517,6 @@ pub struct Process {
 
   pub fn heap_bytes() -> u64 {
     :zig.ProcessRuntime.heap_byte_count()
-  }
-
-  @doc = """
-    Types raw pid bits as `Pid(i64)`. Prefer the `Process.pid(i64,
-    bits)` token form; this named constructor is its expansion
-    target.
-    """
-
-  pub fn pid_of_i64(raw_bits :: u64) -> Pid(i64) {
-    %Pid{raw: raw_bits}
-  }
-
-  @doc = """
-    Types raw pid bits as `Pid(u64)`. Prefer the `Process.pid(u64,
-    bits)` token form; this named constructor is its expansion
-    target.
-    """
-
-  pub fn pid_of_u64(raw_bits :: u64) -> Pid(u64) {
-    %Pid{raw: raw_bits}
-  }
-
-  @doc = """
-    Types raw pid bits as `Pid(f64)`. Prefer the `Process.pid(f64,
-    bits)` token form; this named constructor is its expansion
-    target.
-    """
-
-  pub fn pid_of_f64(raw_bits :: u64) -> Pid(f64) {
-    %Pid{raw: raw_bits}
-  }
-
-  @doc = """
-    Types raw pid bits as `Pid(Bool)`. Prefer the `Process.pid(Bool,
-    bits)` token form; this named constructor is its expansion
-    target.
-    """
-
-  pub fn pid_of_bool(raw_bits :: u64) -> Pid(Bool) {
-    %Pid{raw: raw_bits}
-  }
-
-  @doc = """
-    Types raw pid bits as `Pid(Atom)`. Prefer the `Process.pid(Atom,
-    bits)` token form; this named constructor is its expansion
-    target.
-    """
-
-  pub fn pid_of_atom(raw_bits :: u64) -> Pid(Atom) {
-    %Pid{raw: raw_bits}
   }
 
   @doc = """

@@ -135,7 +135,7 @@ pub struct Concurrency.RuntimeInfoTest {
     """
 
   pub fn parked_echo_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _ready = Process.send(parent, 1)
     _stop = Process.receive_raw(i64)
     nil

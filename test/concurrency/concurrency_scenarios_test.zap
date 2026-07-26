@@ -64,7 +64,7 @@ pub struct Concurrency.ConcurrencyScenariosTest {
     test("a two-process exchange increments a value across four rounds") {
       ponger = Process.spawn(&Concurrency.ConcurrencyScenariosTest.incrementing_ponger_entry/0)
       _channel = Process.send(ponger, Process.self())
-      typed_ponger = Process.pid(i64, ponger.raw)
+      typed_ponger = (Pid.of(ponger.raw) :: Pid(i64))
       # Send 10; the ponger replies 11; carry 11 forward; ... four rounds:
       # 10 -> 11 -> 12 -> 13 -> 14.
       final_value = ping_exchange(typed_ponger, 4, 10)
@@ -89,10 +89,10 @@ pub struct Concurrency.ConcurrencyScenariosTest {
       # own subsequence must arrive monotonically (pairwise FIFO).
       sender_a = Process.spawn(&Concurrency.ConcurrencyScenariosTest.tagged_sequence_sender_entry/0)
       _channel_a = Process.send(sender_a, parent_bits)
-      _base_a = Process.send(Process.pid(i64, sender_a.raw), 100)
+      _base_a = Process.send((Pid.of(sender_a.raw) :: Pid(i64)), 100)
       sender_b = Process.spawn(&Concurrency.ConcurrencyScenariosTest.tagged_sequence_sender_entry/0)
       _channel_b = Process.send(sender_b, parent_bits)
-      _base_b = Process.send(Process.pid(i64, sender_b.raw), 200)
+      _base_b = Process.send((Pid.of(sender_b.raw) :: Pid(i64)), 200)
       # Drain all ten; last-seen starts one below each base so the first
       # of each stream must be the base value itself.
       assert(drain_pairwise_fifo_ok(10, 99, 199))
@@ -110,7 +110,7 @@ pub struct Concurrency.ConcurrencyScenariosTest {
       # torn down before this process resumes: its pid generation is
       # bumped and a send to the now-stale bits dead-letters (returns
       # false) rather than reaching a recycled process.
-      delivered = Process.send(Process.pid(i64, exiting_child.raw), 99)
+      delivered = Process.send((Pid.of(exiting_child.raw) :: Pid(i64)), 99)
       reject(delivered)
     }
 
@@ -126,7 +126,7 @@ pub struct Concurrency.ConcurrencyScenariosTest {
       # A brand-new child round-trips after all the teardown churn.
       echo_child = Process.spawn(&Concurrency.ConcurrencyScenariosTest.increment_once_entry/0)
       _echo_channel = Process.send(echo_child, Process.self())
-      _ping = Process.send(Process.pid(i64, echo_child.raw), 41)
+      _ping = Process.send((Pid.of(echo_child.raw) :: Pid(i64)), 41)
       final_echo = Process.receive_raw(i64)
       assert(final_echo == 42)
     }
@@ -233,7 +233,7 @@ pub struct Concurrency.ConcurrencyScenariosTest {
   # Receives four values, replying to each with value + 1, then exits by
   # returning — the ponger half of the multi-round ping-pong.
   pub fn incrementing_ponger_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     pong_rounds(parent, 4)
   }
 
@@ -251,7 +251,7 @@ pub struct Concurrency.ConcurrencyScenariosTest {
 
   # Sends the ascending sequence 0,1,2,3,4,5 to its reply channel.
   pub fn ordered_sequence_sender_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     send_ascending(parent, 0, 6)
   }
 
@@ -269,7 +269,7 @@ pub struct Concurrency.ConcurrencyScenariosTest {
   # Receives its reply channel and a tag base, then sends five messages
   # tagged base, base+1, ..., base+4 — a monotonic per-sender stream.
   pub fn tagged_sequence_sender_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     tag_base = Process.receive_raw(i64)
     send_tagged(parent, tag_base, 0, 5)
   }
@@ -287,14 +287,14 @@ pub struct Concurrency.ConcurrencyScenariosTest {
 
   # Replies with 1, then exits explicitly through the teardown path.
   pub fn ack_then_exit_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _sent = Process.send(parent, 1)
     Process.exit()
   }
 
   # Replies once with value + 1, then exits by returning.
   pub fn increment_once_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     value = Process.receive_raw(i64)
     _sent = Process.send(parent, value + 1)
     nil

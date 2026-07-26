@@ -184,7 +184,7 @@ pub struct Concurrency.RegistryTest {
   # acks :ready, then blocks forever (until the parent kills it). The workhorse
   # for the register/whereis/crash/cross-core tests.
   pub fn registering_blocker_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     name = Process.receive_raw(Atom)
     _registered = Process.register(name)
     _ready = Process.send(parent, :ready)
@@ -207,10 +207,10 @@ pub struct Concurrency.RegistryTest {
   # Receives the parent pid then a name, registers under it, acks, then echoes one
   # i64 back to the parent — the send-by-name target (reached via its NAME).
   pub fn echo_by_name_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     name = Process.receive_raw(Atom)
     _registered = Process.register(name)
-    _ready = Process.send(Process.pid(Atom, parent.raw), :ready)
+    _ready = Process.send((Pid.of(parent.raw) :: Pid(Atom)), :ready)
     value = receive i64 { n -> n }
     _echoed = Process.send(parent, value)
     nil

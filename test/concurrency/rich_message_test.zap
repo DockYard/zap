@@ -124,7 +124,7 @@ pub struct Concurrency.RichMessageTest {
   # -- child process entry: receives the parent's reply channel, then a list,
   # -- and reports the received copy's length back. -------------------------
   pub fn list_length_reporter() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     values = receive [i64] {
       got -> got
     }

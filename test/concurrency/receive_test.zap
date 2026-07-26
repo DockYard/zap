@@ -5,7 +5,7 @@ pub struct Concurrency.ReceiveTest {
     test("matches the arm for a sent i64 and binds the value") {
       echo_child = Process.spawn(&Concurrency.ReceiveTest.echo_receive_entry/0)
       _delivered = Process.send(echo_child, Process.self())
-      _sent = Process.send(Process.pid(i64, echo_child.raw), 41)
+      _sent = Process.send((Pid.of(echo_child.raw) :: Pid(i64)), 41)
       result = receive i64 {
         42 -> "matched forty-two"
         other -> "other #{other}"
@@ -37,7 +37,7 @@ pub struct Concurrency.ReceiveTest {
     test("round-trips a value between two processes via receive") {
       echo_child = Process.spawn(&Concurrency.ReceiveTest.echo_receive_entry/0)
       _delivered = Process.send(echo_child, Process.self())
-      _sent = Process.send(Process.pid(i64, echo_child.raw), 41)
+      _sent = Process.send((Pid.of(echo_child.raw) :: Pid(i64)), 41)
       echoed = receive i64 {
         n -> n
       }
@@ -86,7 +86,7 @@ pub struct Concurrency.ReceiveTest {
     test("a message that arrives before the deadline wins over the timeout") {
       echo_child = Process.spawn(&Concurrency.ReceiveTest.echo_receive_entry/0)
       _delivered = Process.send(echo_child, Process.self())
-      _sent = Process.send(Process.pid(i64, echo_child.raw), 41)
+      _sent = Process.send((Pid.of(echo_child.raw) :: Pid(i64)), 41)
       result = receive i64 {
         n -> n
       after
@@ -102,11 +102,11 @@ pub struct Concurrency.ReceiveTest {
       # dead-lettered (the child terminates cleanly). The program stays
       # alive, which we prove with a normal round-trip afterward.
       unmatched_child = Process.spawn(&Concurrency.ReceiveTest.only_matches_99_entry/0)
-      _sent = Process.send(Process.pid(i64, unmatched_child.raw), 7)
+      _sent = Process.send((Pid.of(unmatched_child.raw) :: Pid(i64)), 7)
 
       echo_child = Process.spawn(&Concurrency.ReceiveTest.echo_receive_entry/0)
       _delivered = Process.send(echo_child, Process.self())
-      _ping = Process.send(Process.pid(i64, echo_child.raw), 41)
+      _ping = Process.send((Pid.of(echo_child.raw) :: Pid(i64)), 41)
       still_alive = receive i64 {
         n -> n
       }
@@ -133,7 +133,7 @@ pub struct Concurrency.ReceiveTest {
     parent_bits = receive u64 {
       bits -> bits
     }
-    parent = Process.pid(i64, parent_bits)
+    parent = (Pid.of(parent_bits) :: Pid(i64))
     value = receive i64 {
       n -> n
     }
@@ -142,19 +142,19 @@ pub struct Concurrency.ReceiveTest {
   }
 
   pub fn send_seven_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _sent = Process.send(parent, 7)
     nil
   }
 
   pub fn send_twenty_one_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _sent = Process.send(parent, 21)
     nil
   }
 
   pub fn send_ready_atom_entry() -> Nil {
-    parent = Process.pid(Atom, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
     _sent = Process.send(parent, :ready)
     nil
   }

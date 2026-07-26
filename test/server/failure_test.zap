@@ -73,7 +73,7 @@ pub struct Server.FailureTest {
     """
 
   pub fn named_counter_entry() -> Nil {
-    parent = Process.pid(u64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
     _registered = Process.register(:failure_test_counter)
     _acked = Process.send(parent, Process.self().raw)
     Server.FailureTest.counter_loop(0)
@@ -102,7 +102,7 @@ pub struct Server.FailureTest {
     """
 
   pub fn named_consumer_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     _registered = Process.register(:failure_test_consumer)
     _acked = Process.send(Pid.erase(parent), Process.self().raw)
     first = receive i64 { n -> n }
