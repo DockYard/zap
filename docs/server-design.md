@@ -816,6 +816,13 @@ worker processes spawned by the instance).
   arity-1 starters are exactly what `launch_linked`/`launch_unlinked`
   spawn the instance process through (they replaced
   `Socket.Server.Manager.start_link`/`start`).
+  **(Updated 2026-07-25 by the "Elixir alignment" block below: the
+  arity-2 declarations are now plain FNs, so the family is fn+fn
+  dispatched by arity — still coexistent, both `@doc`s still attach
+  per name+arity. `launch_linked`/`launch_unlinked` are DELETED;
+  `start_link/2`/`start/2` now call the generated arity-1 starter
+  in-struct directly, which is the same spliced-member resolution this
+  seam proved.)**
 - **The merge itself.** `init/1` + `respond/3` and the pool arithmetic
   behind them (`report_of`, `capacity_reached`, `contains_handler`,
   `without_handler`, `owned_count`, `kill_owned`) moved onto
@@ -884,7 +891,11 @@ harness 52/0 (all socket + server + verdict suites + the new
   The two-arg `Socket.Server.start_link(handler, options)` macro
   stays public as the PRIMITIVE (Elixir keeps both the
   handler-module option and `use Handler`); the guide documents the
-  use-form as the idiomatic path.
+  use-form as the idiomatic path. **(Superseded 2026-07-25 by the
+  "Elixir alignment" block below: the two-arg primitive is now a
+  plain FUNCTION, not a macro — the generated arity-1 starters call
+  it as an ordinary function. Everything else here still holds, and
+  seam (1) below is simply no longer exercised by these starters.)**
 - **Rendered contract errors** (all three manually verified in the
   iso harness; a compile-fail fixture cannot live in a positive
   suite): missing callback — ``error: `use Socket.Server` requires a
@@ -1122,6 +1133,120 @@ dropped + server survives, / → fresh handler pid).**
   (impl groups emitting under a protocol-qualified symbol, with the
   vtable-adapter and concrete-dispatch naming made impl-aware) is
   recorded here as the long-term language work.
+
+**Elixir alignment — fn-pointer sendability and plain-function
+starters (2026-07-25). `Socket.Server.start_link/2` and `start/2` are
+now ORDINARY FUNCTIONS, not macros; harness 64/0 (socket, server, TLS,
+task, concurrency suites + a new fn-send suite), http_server example
+live-served, Gate 1 exit 0.**
+
+The user's complaint was exact: "start_link and friends are macros;
+Elixir doesn't need macros for these." They were macros for ONE
+reason — the per-connection handler had to be baked into a
+capture-LESS acceptor entry at COMPILE TIME, because a handler could
+not reach a spawned acceptor any other way. That reason is gone.
+
+- **A bare function value is now walker-sendable — the enabler.**
+  `runtime.zig` gained `isWalkerFunctionPointer` (only a `.pointer`
+  of `size == .one` whose child is `.@"fn"` — precisely the lowering
+  of a Zap `fn(..) -> R`), folded into `isWalkerScalar` so ONE
+  predicate change flows through every scalar consumer:
+  `measureValue`/`writeValue`/`deserializeValue`, the
+  `releaseWalkerValue` no-op arm, `isScalarShapedStruct` +
+  `scalarShapedByteSize`/`writeScalarShapedBytes` (so a struct of
+  scalars-plus-functions still takes the stack-buffer send fast
+  path), and the flat-container region-move predicates. The type
+  layer mirrors it: `TypeChecker.typeIsWalkerSendableBudgeted` gained
+  a `.function => true` arm (the N10 send/receive mirror must keep
+  agreeing, three-paths style). The ZIR layer needed two arms:
+  `emitContainerElementTypeRef` gained `.function` (so
+  `receiveMessage(T)` monomorphizes on a function message type), and
+  `emitClosureSignatureTypeRef` gained `.nil` alongside `.void` (Zap's
+  `Nil` IS `void`; without it every concrete `fn(..) -> Nil` type
+  position failed to emit).
+  RATIONALE, recorded in the code: Zap processes are FIBERS sharing
+  ONE address space but owning SEPARATE HEAPS. A DATA pointer names a
+  cell in the sender's private heap, so it must be deep-copied (or
+  rejected). A FUNCTION pointer names the process-invariant CODE
+  SEGMENT of the one binary — neither allocated nor owned nor
+  reclaimed by any heap, and the SAME address in every process — so
+  copying the address IS the correct copy semantic. BEAM's "code
+  travels by identity", specialized to the named, capture-less
+  functions Zap already supports.
+  DISTRIBUTION CAVEAT (stated in the code comment too): this is sound
+  WITHIN ONE BINARY. A cross-node send would carry a meaningless
+  address; distribution must ship the link-time function-id/vtable
+  registry designed in `docs/closure-sendability-brief.md` §1 and
+  resolve the id on the receiving node. Nothing here moves CAPTURING
+  closures: their `{call_fn, env}` lowering has a heap `env` field, so
+  `isWalkerSendable` still rejects them field-by-field — the
+  deliberate v1 posture of that brief.
+- **POSITION RULE (the design constraint that shaped the handshake).**
+  A `fn(..) -> R` is a bare function pointer only in TOP-LEVEL MESSAGE
+  or PARAMETER position. As a struct FIELD or container ELEMENT it
+  resolves to the boxed `Callable` existential
+  (`TypeChecker.resolveFieldTypeExpr` /
+  `callableConstraintFromFunctionTypeId` — the first-class-closure
+  unified model), whose `data_ptr` names the sender's heap and is
+  therefore correctly unsendable. So the handler CANNOT be a field of
+  the handshake struct; it rides its OWN receive phase. The acceptor
+  handshake accordingly went from THREE untagged phases
+  (`u64`, `Socket.ServerOptions`, `i64`) to TWO: one
+  `Socket.Server.Handshake` struct (`lib/socket/server/handshake.zap`
+  — instance bits, options, index) then the `fn() -> Nil` handler.
+  One receive phase, one shape, still strictly before anyone else
+  knows the acceptor's pid.
+- **What changed in `lib/socket/server.zap`.** `start_link/2` and
+  `start/2` are `pub fn`s taking `connection_handler :: fn() -> Nil`;
+  they call the shared `launch` directly. `launch_linked` and
+  `launch_unlinked` are DELETED (they existed only as macro expansion
+  targets). `acceptor_main` is now a PRIVATE, STATIC, ZERO-ARGUMENT
+  entry — the same `&Socket.Server.acceptor_main/0` for every
+  instance — spawned by `spawn_acceptors` and handed its handshake and
+  handler by message. Everything else is untouched: topology, link
+  hub, drain/stop choreography, capacity, pool port coordination,
+  `probe`/`port`/`drain`/`stop`, and the `use Socket.Server` codegen
+  (its generated `start_link/1`/`start/1` now call a plain fn instead
+  of expanding a macro — simpler, and the arity-1/arity-2 family still
+  dispatches by arity with both `@doc`s coexisting).
+- **`Task.async/1` stays a MACRO — blocker recorded, not papered
+  over.** The same conversion was attempted and reverted. `Task`'s
+  worker must be instantiated at `result_type`: it decides the
+  `receive` decode of the entry and the `send_correlated` encode of
+  the reply. Zap monomorphizes only through ARGUMENT/receiver types
+  (a generic Zap function is emitted once with Zig `anytype` params),
+  so a ZERO-ARGUMENT generic spawn entry has nothing to instantiate
+  from — the probe emitted a single un-instantiated
+  `Task__serve_entry__0` and failed ZIR emit on the
+  `receive fn() -> result_type` whose type var never resolved. Two
+  secondary findings from the same probe: a receive-bound `fn`-typed
+  local is not directly callable ("dynamic Function dispatch is not
+  supported" — `recordCasePatternBindingTypesWithOwnership` bails on
+  a scrutinee type containing type vars, so the binding type is never
+  recorded); pass it to a `fn`-typed PARAMETER instead, which is the
+  established stdlib idiom. The enabling language capability, when it
+  is wanted: monomorphize a generic function referenced by CAPTURE
+  through the ENCLOSING instantiation's substitution (and make
+  `extractSpawnEntryGroup` + the ZIR `decl_ref` path agree on the
+  instantiated symbol). Until then `Task.async` is a compile-time
+  capability with no Elixir analogue, like `Process.spawn/1` reading
+  `@receives(M)`.
+- **`Process.spawn(entry, argument)` (BEAM's `spawn(M,F,A)`) — SCOPED
+  OUT, with the reasons.** (1) NAME: `Process.spawn/2` is already the
+  Decision-Gate-0 memory-manager macro, which MUST stay comptime;
+  adding a same-arity fn family under that name is ambiguous, and
+  shipping the argument form on only `spawn_link/2`/`spawn_monitor/2`
+  would be a deliberately asymmetric API. (2) REACH: the argument form
+  would serve only CONCRETE arity-1 entries — the capture
+  `&Struct.entry/1` must name a concrete function, so a generic entry
+  hits exactly the `Task.async` blocker above, which is the one caller
+  that wanted it. The runtime half is designed and cheap if it is ever
+  wanted: a Zig-side `PointerEntryTrampolineWithArgument(EntryPtr,
+  ArgType)` reading a malloc'd `{entry, blob_ptr, blob_len}` from the
+  kernel's opaque argument slot and `deserializeMessage`-ing the
+  argument into the CHILD's heap (Erlang's copied-args semantics, the
+  same walker a message uses). Nothing in-tree needs it today: the
+  handler now travels as an ordinary message.
 
 ## 11. Open questions (settle during P0/P4)
 

@@ -48,15 +48,20 @@
   ## The connection handler (the two-argument primitive)
 
   The generated starters are thin over the two-argument primitive,
-  which stays public: `start_link(handler, options)` takes the
-  per-connection entry as a FUNCTION CAPTURE (`&Struct.function/0` —
-  the `Task.async`/`Process.spawn` shape): a zero-parameter function
-  the instance `spawn_link`s once per accepted connection. Closures
-  cannot cross processes, so the capture is baked into the generated
-  acceptor entry at COMPILE TIME; the accepted `Socket` then reaches
-  the fresh handler process by MOVE (`Process.send_move` —
-  owner-executed handoff), and the handler ADOPTS it as its first
-  act:
+  which stays public and is an ORDINARY FUNCTION (Elixir needs no
+  macro for `start_link`, and neither does Zap):
+  `start_link(handler, options)` takes the per-connection entry as a
+  FUNCTION CAPTURE (`&Struct.function/0` — the
+  `Task.async`/`Process.spawn` shape): a zero-parameter function the
+  instance `spawn_link`s once per accepted connection. The handler is
+  an ordinary runtime VALUE — a function is a CODE address, identical
+  in every process of this one binary, so it travels to each acceptor
+  as a message right after the acceptor's
+  `Socket.Server.Handshake` (CAPTURING closures still cannot cross a
+  process: their environment lives on the sender's heap). The accepted
+  `Socket` then reaches the fresh handler process by MOVE
+  (`Process.send_move` — owner-executed handoff), and the handler
+  ADOPTS it as its first act:
 
       pub fn handler_entry() -> Nil {
         conn = receive Socket {
@@ -252,7 +257,7 @@ pub struct Socket.Server {
     Starts a socket-server instance LINKED to the caller and returns
     its handle — the instance's own typed
     `Pid(Call(Socket.Server.Command))`. This two-argument form is the
-    PRIMITIVE the `use Socket.Server` starters generate through — the
+    PRIMITIVE the generated `use Socket.Server` starters call — the
     using-macro is the idiomatic consumer shape (struct doc); reach
     for this form when the per-connection entry lives outside the
     starting struct. `connection_handler` is a
@@ -262,26 +267,27 @@ pub struct Socket.Server {
     address, transport, pool size, capacity cap, and timing knobs
     (`Socket.ServerOptions`).
 
-    This arity-2 macro and the generated arity-1 `start_link(config)`
-    (the `use Server` starter `launch_linked` spawns through) are one
-    name family dispatched by arity. The start is ack-less: the
-    listener binds inside the first acceptor after this returns —
-    `Socket.Server.port(server)` blocks until the bind is reported
-    (and exits `:noproc` if binding failed, because a bind failure
-    kills the acceptor, the linked instance process, and — being
-    linked — the caller: a refused instance is LOUD, exactly like a
-    refusing `init`). The macro itself carries no `@available_on`
-    gate — a macro has no per-target runtime form; the expansion
-    target (`Socket.Server.launch_linked`) is `:network`-gated, which
-    gates every expansion site automatically.
+    This is an ORDINARY FUNCTION — Elixir needs no macro for
+    `start_link`, and neither does Zap. The handler is a runtime
+    `fn() -> Nil` VALUE that travels to each acceptor as a message
+    (a function is a CODE address, identical in every process of this
+    binary — `Socket.Server.Handshake`), so nothing about the start
+    has to happen at compile time. This arity-2 form and the generated
+    arity-1 `start_link(config)` (the `use Server` starter) are one
+    name family dispatched by arity.
+
+    The start is ack-less: the listener binds inside the first acceptor
+    after this returns — `Socket.Server.port(server)` blocks until the
+    bind is reported (and exits `:noproc` if binding failed, because a
+    bind failure kills the acceptor, the linked instance process, and —
+    being linked — the caller: a refused instance is LOUD, exactly like
+    a refusing `init`).
     """
 
-  pub macro start_link(connection_handler :: Expr, options :: Expr) -> Expr {
-    quote {
-      Socket.Server.launch_linked(unquote(options), fn() -> Nil {
-        Socket.Server.acceptor_main(unquote(connection_handler))
-      })
-    }
+  @available_on(:network)
+
+  pub fn start_link(connection_handler :: fn() -> Nil, options :: Socket.ServerOptions) -> Pid(Call(Socket.Server.Command)) {
+    Socket.Server.launch(options, Socket.Server.start_link(options), connection_handler)
   }
 
   @doc = """
@@ -289,18 +295,15 @@ pub struct Socket.Server {
     UNLINKED from the caller, for an owner that observes the instance
     from outside its failure domain (pair with `Process.monitor` on
     the returned handle). Everything else — topology, handle,
-    `probe`/`drain`/`stop` — is identical. Gated through its expansion
-    target (`Socket.Server.launch_unlinked`), exactly as `start_link`
-    is; the generated arity-1 `start(config)` starter is this name's
-    fn face, dispatched by arity.
+    `probe`/`drain`/`stop` — is identical. A plain function, exactly as
+    `start_link` is; the generated arity-1 `start(config)` starter is
+    the same name dispatched by arity.
     """
 
-  pub macro start(connection_handler :: Expr, options :: Expr) -> Expr {
-    quote {
-      Socket.Server.launch_unlinked(unquote(options), fn() -> Nil {
-        Socket.Server.acceptor_main(unquote(connection_handler))
-      })
-    }
+  @available_on(:network)
+
+  pub fn start(connection_handler :: fn() -> Nil, options :: Socket.ServerOptions) -> Pid(Call(Socket.Server.Command)) {
+    Socket.Server.launch(options, Socket.Server.start(options), connection_handler)
   }
 
   @doc = """
@@ -524,59 +527,35 @@ pub struct Socket.Server {
   }
 
   # ------------------------------------------------------------------
-  # Instance internals. `launch_linked`/`launch_unlinked` and
-  # `acceptor_main` are pub ONLY because they are the expansion
-  # targets of the `start_link`/`start` macros (the
-  # `Task.async_start`/`Task.serve` precedent); everything below them
-  # is the acceptor's own machinery.
+  # Instance internals: the shared stand-up and the acceptor's own
+  # machinery. `acceptor_main` is a STATIC, named, zero-parameter spawn
+  # entry — the same one for every instance — because the per-instance
+  # connection handler reaches it as a MESSAGE rather than being baked
+  # into a generated entry closure at compile time. That is precisely
+  # what makes the starters plain functions.
   # ------------------------------------------------------------------
-
-  @doc = """
-    Completes a `start_link` expansion: starts the instance process
-    LINKED to the caller (through the generated `start_link/1`
-    starter), then stands the acceptor pool up around it. INTERNAL —
-    the macro calls this; `acceptor_entry` is the generated
-    capture-less closure with the user's connection handler baked in.
-    """
-
-  @available_on(:network)
-
-  pub fn launch_linked(options :: Socket.ServerOptions, acceptor_entry :: fn() -> Nil) -> Pid(Call(Socket.Server.Command)) {
-    Socket.Server.launch(options, Socket.Server.start_link(options), acceptor_entry)
-  }
-
-  @doc = """
-    Completes a `start` expansion: the same instance stand-up as
-    `launch_linked`, with the instance process started UNLINKED from
-    the caller (through the generated `start/1` starter). INTERNAL —
-    the macro calls this.
-    """
-
-  @available_on(:network)
-
-  pub fn launch_unlinked(options :: Socket.ServerOptions, acceptor_entry :: fn() -> Nil) -> Pid(Call(Socket.Server.Command)) {
-    Socket.Server.launch(options, Socket.Server.start(options), acceptor_entry)
-  }
 
   @doc = """
     The shared instance stand-up: validate the transport/pool
     combination, spawn the acceptor pool (each acceptor handshaked with
-    the instance process's address, the options, and its index), and
-    return the instance handle.
+    the instance process's address, the options, and its index, then
+    handed the connection handler), and return the instance handle.
     """
 
-  fn launch(options :: Socket.ServerOptions, instance :: Pid(Call(Socket.Server.Command)), acceptor_entry :: fn() -> Nil) -> Pid(Call(Socket.Server.Command)) {
+  fn launch(options :: Socket.ServerOptions, instance :: Pid(Call(Socket.Server.Command)), connection_handler :: fn() -> Nil) -> Pid(Call(Socket.Server.Command)) {
     _validated = Socket.Server.validate_transport(options)
-    _spawned = Socket.Server.spawn_acceptors(options, instance, acceptor_entry, 0, Socket.Server.acceptor_count(options))
+    _spawned = Socket.Server.spawn_acceptors(options, instance, connection_handler, 0, Socket.Server.acceptor_count(options))
     instance
   }
 
   @doc = """
-    The acceptor process body. INTERNAL — the spawn target the
-    `start_link`/`start` macros generate around the user's baked
-    connection handler. Traps exits FIRST (so handler deaths and the
-    instance process's own death arrive as reapable signals), receives
-    its handshake (instance address, options, acceptor index), links
+    The acceptor process body — the ONE static spawn entry every
+    `Socket.Server` acceptor runs. Traps exits FIRST (so handler deaths
+    and the instance process's own death arrive as reapable signals),
+    receives its `Socket.Server.Handshake` (instance address, options,
+    acceptor index) and then the per-connection HANDLER (its own
+    receive phase — a function is only a bare, sendable code address in
+    top-level message position; see the handshake struct's doc), links
     itself to the instance process (the link hub — struct doc),
     resolves and binds its listener, reports the bound port when it is
     the first acceptor, and enters the accept loop. A bind failure
@@ -587,24 +566,23 @@ pub struct Socket.Server {
 
   @available_on(:network)
 
-  pub fn acceptor_main(connection_handler :: fn() -> Nil) -> Nil {
+  fn acceptor_main() -> Nil {
     _trapped = Process.trap_exit(true)
-    instance_bits = Process.receive_raw(u64)
-    options = receive Socket.ServerOptions {
-      handshake_options -> handshake_options
+    handshake = receive Socket.Server.Handshake {
+      acceptor_handshake -> acceptor_handshake
     }
-    acceptor_index = receive i64 {
-      handshake_index -> handshake_index
+    connection_handler = receive fn() -> Nil {
+      handed_handler -> handed_handler
     }
-    instance = (Pid.of(instance_bits) :: Pid(Call(Socket.Server.Command)))
+    instance = (Pid.of(handshake.instance) :: Pid(Call(Socket.Server.Command)))
     _linked = Process.link(instance)
-    bind_address = Socket.Server.resolve_bind_address(instance, options, acceptor_index, Process.monotonic_millis() + 5000)
-    case Socket.Server.bind_listener(options, bind_address) {
+    bind_address = Socket.Server.resolve_bind_address(instance, handshake.options, handshake.index, Process.monotonic_millis() + 5000)
+    case Socket.Server.bind_listener(handshake.options, bind_address) {
       Result.Error(bind_error) -> Process.exit_with(bind_error.reason)
       Result.Ok(listener) ->
         {
-          _reported = Socket.Server.report_bound(instance, listener, acceptor_index)
-          Socket.Server.acceptor_loop(connection_handler, instance, options, listener)
+          _reported = Socket.Server.report_bound(instance, listener, handshake.index)
+          Socket.Server.acceptor_loop(connection_handler, instance, handshake.options, listener)
         }
     }
   }
@@ -837,23 +815,26 @@ pub struct Socket.Server {
   }
 
   @doc = """
-    Spawn the acceptors `index..total` and handshake each with the
-    instance process's raw address, the instance options, and its
-    index — three ordered sends into the fresh, otherwise-empty
-    mailbox (the config phase strictly precedes anyone else knowing
-    the pid, so the untagged wire is unambiguous).
+    Spawn the acceptors `index..total` — every one of them the SAME
+    static entry (`Socket.Server.acceptor_main/0`) — and handshake each
+    with its `Socket.Server.Handshake` (instance address, options,
+    index) followed by the per-connection HANDLER: two ordered sends
+    into the fresh, otherwise-empty mailbox (the config phase strictly
+    precedes anyone else knowing the pid, so the untagged wire is
+    unambiguous). The handler rides its own phase because a `fn`-typed
+    struct FIELD would be the boxed `Callable` existential — see
+    `Socket.Server.Handshake`'s doc.
     """
 
-  fn spawn_acceptors(options :: Socket.ServerOptions, instance :: Pid(Call(Socket.Server.Command)), acceptor_entry :: fn() -> Nil, index :: i64, total :: i64) -> Bool {
+  fn spawn_acceptors(options :: Socket.ServerOptions, instance :: Pid(Call(Socket.Server.Command)), connection_handler :: fn() -> Nil, index :: i64, total :: i64) -> Bool {
     case index < total {
       false -> true
       true ->
         {
-          acceptor = Process.spawn(acceptor_entry)
-          _instance_sent = Process.send((Pid.of(acceptor.raw) :: Pid(u64)), instance.raw)
-          _options_sent = Process.send((Pid.of(acceptor.raw) :: Pid(Socket.ServerOptions)), options)
-          _index_sent = Process.send((Pid.of(acceptor.raw) :: Pid(i64)), index)
-          Socket.Server.spawn_acceptors(options, instance, acceptor_entry, index + 1, total)
+          acceptor = Process.spawn(&Socket.Server.acceptor_main/0)
+          _handshake_sent = Process.send((Pid.of(acceptor.raw) :: Pid(Socket.Server.Handshake)), %Socket.Server.Handshake{instance: instance.raw, options: options, index: index})
+          _handler_sent = Process.send((Pid.of(acceptor.raw) :: Pid(fn() -> Nil)), connection_handler)
+          Socket.Server.spawn_acceptors(options, instance, connection_handler, index + 1, total)
         }
     }
   }

@@ -5994,15 +5994,17 @@ pub const TypeChecker = struct {
     /// Whether `type_id` is a walker-sendable message type — the type-checker
     /// mirror of `runtime.zig`'s `isWalkerSendable` (the two are kept a mirror
     /// image by construction so send and receive agree): a scalar
-    /// (`int`/`float`/`Bool`/`Atom`), `String`, a `List`/`Map` of sendable
-    /// elements, a by-value struct whose every field is sendable, or a
-    /// payload-free non-parametric union (which travels as its `u32` atom id).
-    /// The `Zap.Blob` handle struct is admitted at the TOP LEVEL only
-    /// (depth 0 — it rides the atomic share path); nested inside a
+    /// (`int`/`float`/`Bool`/`Atom`), `String`, a bare `fn(..) -> R` value (a
+    /// process-invariant CODE address — see the `.function` arm), a
+    /// `List`/`Map` of sendable elements, a by-value struct whose every field
+    /// is sendable, or a payload-free non-parametric union (which travels as
+    /// its `u32` atom id). The `Zap.Blob` handle struct is admitted at the TOP
+    /// LEVEL only (depth 0 — it rides the atomic share path); nested inside a
     /// struct/List/Map it is rejected, mirroring the runtime's
     /// `isTopLevelSendable`/`isWalkerSendable` split. Everything else —
-    /// functions/closures, payload-bearing or parametric unions, tuples,
-    /// `Term`, opaque and generic-`applied` types — is unsendable.
+    /// CAPTURING closures / `Callable` existentials, payload-bearing or
+    /// parametric unions, tuples, `Term`, opaque and generic-`applied` types —
+    /// is unsendable.
     fn typeIsWalkerSendable(self: *const TypeChecker, type_id: TypeId) bool {
         var budget = TypeGraphBudget.init(default_type_graph_limits);
         // A depth/node-limit hit (a recursive/cyclic struct graph, whose
@@ -6020,6 +6022,25 @@ pub const TypeChecker = struct {
         try budget.enter(depth);
         return switch (self.store.getType(type_id)) {
             .int, .float, .bool_type, .atom_type, .string_type => true,
+            // A `fn(P...) -> R` VALUE lowers to a bare function pointer
+            // (`zir_builder.zig`'s `emitFuncPtrTypeRef` → `*const fn(P...) R`)
+            // — a CODE-segment address, not a heap address. Zap processes are
+            // fibers sharing one address space with SEPARATE heaps, so that
+            // address is identical and valid in every process of this binary:
+            // copying it IS the correct copy semantic, and the receiver can
+            // CALL the received value. This is the type-checker mirror of
+            // `runtime.zig`'s `isWalkerFunctionPointer` (folded into
+            // `isWalkerScalar` there) — the two halves of the N10 send/receive
+            // mirror must keep agreeing.
+            //
+            // A CAPTURING closure is not this shape: it lowers to a
+            // `{call_fn, env}` struct / boxed `Callable` whose `env` names the
+            // SENDER's heap, and the runtime walker rejects it field-by-field
+            // — the deliberate posture of `docs/closure-sendability-brief.md`.
+            // Cross-BINARY (distribution) sends would need that brief's
+            // link-time function-id registry, since a raw address is
+            // meaningless on another node.
+            .function => true,
             .list => |list_type| try self.typeIsWalkerSendableBudgeted(
                 list_type.element,
                 try budget.childDepth(depth),

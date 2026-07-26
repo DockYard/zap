@@ -3,6 +3,24 @@
 Status: DESIGN ONLY — implement on demand, after the `Callable` existential
 (docs/first-class-closures-plan.md) is the sole closure representation.
 
+**Partially landed, 2026-07-25 — the CAPTURE-LESS half.** A bare
+`fn(..) -> R` value (a named / capture-less function — a code-segment
+address) is now walker-sendable and travels as a scalar:
+`runtime.zig`'s `isWalkerFunctionPointer` folded into `isWalkerScalar`,
+mirrored by `TypeChecker.typeIsWalkerSendableBudgeted`'s `.function` arm.
+That is design point **1**'s "code travels by identity" for the case with
+NO environment, and it is what made `Socket.Server.start_link/2` an
+ordinary function (the connection handler travels to each acceptor as a
+message). Everything below is still open: points 2–4 (per-closure
+`__send_measure__`/`__send_write__`/`__send_read__` glue for a CAPTURED
+environment) and the `{vtable_id, env}` wire form of point 1, which is
+also what a cross-BINARY (distribution) send would need — a raw address
+is only valid inside one binary, and the landed increment is scoped to
+exactly that. Note the POSITION rule the landed half exposed: a
+`fn`-typed struct FIELD or container ELEMENT resolves to the boxed
+`Callable` existential (`resolveFieldTypeExpr`), so a function is
+sendable only in top-level message / parameter position.
+
 ## Problem
 
 `Process.send` serializes messages through the walker into the receiver's

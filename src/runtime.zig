@@ -4534,9 +4534,10 @@ fn unsendableMessageTypeError(comptime MessageType: type) noreturn {
     @compileError(
         "Process.send: message type `" ++ @typeName(MessageType) ++ "` is not sendable. " ++
             "Sendable message types are scalars (i64, u64, f64, Bool, Atom), String, List/Map of sendable " ++
-            "elements, by-value structs of those, and Blob as the TOP-LEVEL message (a Blob is shared by " ++
+            "elements, by-value structs of those, bare function values (`fn(..) -> R` — a code address, " ++
+            "identical in every process of this binary), and Blob as the TOP-LEVEL message (a Blob is shared by " ++
             "atomic pointer, never copied — v1 does not support a Blob nested inside a List/Map/struct " ++
-            "payload; send it as its own message). Still unsendable: closures / Callable existentials " ++
+            "payload; send it as its own message). Still unsendable: CAPTURING closures / Callable existentials " ++
             "(the captured environment is opaque — Phase 3's compiler-emitted per-closure serialize glue), " ++
             "payload-bearing or parametric unions, and values holding external resource handles.",
     );
@@ -4572,6 +4573,12 @@ fn unsendableMessageTypeError(comptime MessageType: type) noreturn {
 //
 // Sendable graph shapes THIS increment (mirrored by `isWalkerSendable`):
 //   * fixed scalars (`int`/`float`/`bool`, incl. atoms as `u32`) — bit-copy;
+//   * a BARE FUNCTION value (`fn(..) -> R`, lowered to `*const fn(..) R`) —
+//     bit-copy of a CODE-segment address. Zap processes are fibers sharing one
+//     address space with separate HEAPS, so a code address is identical and
+//     valid in every process of this binary while a heap address is not; see
+//     `isWalkerFunctionPointer` for the full argument and the cross-binary
+//     (distribution) boundary;
 //   * `String` (`[]const u8`) — DEEP-COPIED by value: the bytes are
 //     length-prefixed and inlined into the blob on the sender, and
 //     reconstructed into a fresh RECEIVER-OWNED arena allocation on
@@ -4600,13 +4607,15 @@ fn unsendableMessageTypeError(comptime MessageType: type) noreturn {
 //     how "a struct containing a List/Map/String" travels.
 //
 // NOT sendable (documented compile-time rejection — never a silent
-// truncation): closures / `Callable` existentials / `ProtocolBox` (the
-// captured environment / boxed inner is an opaque `*anyopaque`, so a
+// truncation): CAPTURING closures / `Callable` existentials / `ProtocolBox`
+// (the captured environment / boxed inner is an opaque `*anyopaque`, so a
 // reflection walk cannot traverse it — it needs the compiler-emitted
 // per-closure serialize glue the plan reserves as the "ZIR-emitted copy
-// walker"); payload-BEARING or parametric unions; and raw pointers /
-// resources holding external handles. (A payload-FREE union travels as its
-// `u32` atom id — a scalar — so it needs no union arm here.)
+// walker"; note the closure struct's `env` field is a HEAP pointer, so such a
+// value is rejected field-by-field even though its `call_fn` field is now a
+// sendable code address); payload-BEARING or parametric unions; and raw DATA
+// pointers / resources holding external handles. (A payload-FREE union travels
+// as its `u32` atom id — a scalar — so it needs no union arm here.)
 //
 // In-flight transport: Phase 2 rides the P2-J1 opaque-bytes seam (the
 // runtime payload ledger, `abi.zig`). The pool-carved envelope-fragment
@@ -4622,9 +4631,57 @@ fn unsendableMessageTypeError(comptime MessageType: type) noreturn {
 // scalar fast-paths (`receive_i64` … `receive_atom`) stay byte-compatible.
 // ============================================================
 
+/// Whether `T` is a BARE FUNCTION POINTER — `*const fn(P...) R`, the runtime
+/// representation a Zap `fn(P...) -> R` type lowers to (`zir_builder.zig`'s
+/// `emitFuncPtrTypeRef`): a single-item pointer whose pointee is a function.
+/// Recognized STRUCTURALLY and PRECISELY — a pointer to anything else (`*i64`,
+/// `*const anyopaque`, a slice) is NOT this shape and stays unsendable.
+///
+/// Why a function pointer is sendable while a DATA pointer never is: Zap
+/// processes are fibers that share ONE address space but own SEPARATE HEAPS.
+/// A data pointer names a cell inside the sender's private heap — the receiver
+/// must get an independent copy allocated from its OWN manager, which is
+/// exactly what the walker does for `List`/`Map`/`String`, and why a raw
+/// `*i64` (whose pointee the walker cannot type or own) is rejected. A
+/// function pointer names an address in the process-invariant CODE SEGMENT of
+/// the one binary every process runs: it is neither allocated nor owned nor
+/// reclaimed by any heap, and it denotes the SAME function in every process.
+/// So copying the address IS the correct copy semantic — the receiver's copy
+/// is already an independent, fully valid value, and calling it runs the same
+/// code the sender named. This is BEAM's `fun` identity rule specialized to
+/// the case Zap already supports end-to-end (a NAMED, capture-less function —
+/// `&Struct.f/0`): code travels by identity.
+///
+/// Distribution boundary — stated honestly: this is sound WITHIN ONE BINARY
+/// (one address space, one code segment: every Zap process today). Sending a
+/// function to a process in a DIFFERENT binary (cross-node distribution) would
+/// carry a meaningless address, so distribution must ship a link-time
+/// vtable/function-id registry and resolve the id on the receiving node — the
+/// `{vtable_id, env}` wire form designed in `docs/closure-sendability-brief.md`
+/// §1 (and its "no cross-BINARY sends" non-goal). Nothing here is a step
+/// toward CAPTURING closures either: a closure with an environment lowers to a
+/// `{call_fn, env}` struct or a boxed `Callable` (`ProtocolBox`) whose `env` is
+/// a heap pointer this predicate does not match, so such a value stays
+/// unsendable field-by-field through `isWalkerSendable` — the deliberate v1
+/// posture the brief keeps.
+fn isWalkerFunctionPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |pointer_info| pointer_info.size == .one and
+            @typeInfo(pointer_info.child) == .@"fn",
+        else => false,
+    };
+}
+
 /// A bit-copyable scalar leaf of the message grammar: `int`/`float`/`bool`
-/// (atoms travel as `u32`). Copied verbatim into and out of the blob.
+/// (atoms travel as `u32`) and a BARE FUNCTION POINTER (a Zap `fn(..) -> R`
+/// value — see `isWalkerFunctionPointer` for why a code address is copyable
+/// while a heap address is not). Copied verbatim into and out of the blob, so
+/// every scalar consumer — `measureValue`/`writeValue`/`deserializeValue`, the
+/// `releaseWalkerValue` no-op arm, `isScalarShapedStruct` and the
+/// stack-buffer send fast path, and the flat-container region-move predicates
+/// — treats it uniformly with no per-shape special casing.
 fn isWalkerScalar(comptime T: type) bool {
+    if (isWalkerFunctionPointer(T)) return true;
     return switch (@typeInfo(T)) {
         .int, .float, .bool => true,
         else => false,
@@ -5681,6 +5738,82 @@ test "message walker: isWalkerSendable vocabulary is locked (N10 send/receive mi
     try std.testing.expect(!isBlobHandleStruct(struct { zap_blob_handle: i64 }));
     try std.testing.expect(!isBlobHandleStruct(struct { zap_blob_handle: u64, extra: u64 }));
     try std.testing.expect(isWalkerSendable(struct { raw: u64 }));
+}
+
+test "message walker: a BARE function pointer is a sendable scalar leaf; a data pointer is not" {
+    // Zap processes are fibers sharing ONE address space with SEPARATE heaps,
+    // so a CODE address is process-invariant (the same function in every
+    // process of this binary) while a HEAP address is process-private. The
+    // walker therefore treats `*const fn(..) R` — the lowering of a Zap
+    // `fn(..) -> R` value — as a bit-copyable scalar leaf, and keeps every
+    // other pointer shape unsendable. Mirrored by `TypeChecker`'s `.function`
+    // arm in `src/types.zig` (the N10 send/receive mirror).
+
+    const NilaryEntry = *const fn () callconv(.c) void;
+    const ArgumentEntry = *const fn (i64) callconv(.c) i64;
+
+    try std.testing.expect(isWalkerFunctionPointer(NilaryEntry));
+    try std.testing.expect(isWalkerFunctionPointer(ArgumentEntry));
+    try std.testing.expect(isWalkerScalar(NilaryEntry));
+    try std.testing.expect(isWalkerSendable(NilaryEntry));
+    try std.testing.expect(isWalkerSendable(ArgumentEntry));
+    try std.testing.expect(isTopLevelSendable(NilaryEntry));
+
+    // Precision: ONLY a single-item pointer whose pointee is a function.
+    try std.testing.expect(!isWalkerFunctionPointer(*i64));
+    try std.testing.expect(!isWalkerFunctionPointer(*const anyopaque));
+    try std.testing.expect(!isWalkerFunctionPointer([]const u8));
+    try std.testing.expect(!isWalkerFunctionPointer([*]const u8));
+    try std.testing.expect(!isWalkerFunctionPointer(u64));
+    try std.testing.expect(!isWalkerSendable(*i64));
+    try std.testing.expect(!isWalkerSendable(*const anyopaque));
+
+    // A struct carrying a function field is sendable field-by-field at the
+    // WALKER level. (At the Zap SURFACE a `fn`-typed struct field resolves to
+    // the boxed `Callable` existential instead — `TypeChecker`'s
+    // `resolveFieldTypeExpr` — so a Zap program sends a function in top-level
+    // message position, in its own receive phase. This arm keeps the walker
+    // itself uniform: a function is a scalar wherever it appears.)
+    const HandshakeShape = struct { instance: u64, index: i64, handler: NilaryEntry };
+    try std.testing.expect(isWalkerSendable(HandshakeShape));
+    // It is scalar-SHAPED too, so it takes the stack-buffer send fast path.
+    try std.testing.expect(isScalarShapedStruct(HandshakeShape));
+    try std.testing.expectEqual(
+        @as(usize, @sizeOf(u64) + @sizeOf(i64) + @sizeOf(NilaryEntry)),
+        scalarShapedByteSize(HandshakeShape),
+    );
+
+    // A CAPTURING closure stays unsendable: its lowering is a `{call_fn, env}`
+    // struct whose `env` names the SENDER's heap — the code half is sendable,
+    // the environment half is not, so the struct is rejected field-by-field
+    // (the deliberate v1 posture of docs/closure-sendability-brief.md).
+    const CapturingClosureShape = struct { call_fn: NilaryEntry, env: *anyopaque };
+    try std.testing.expect(!isWalkerSendable(CapturingClosureShape));
+}
+
+test "message walker: a function pointer round-trips its address through serialize/deserialize" {
+    // End-to-end proof that the address SURVIVES the copy: serialize a struct
+    // carrying a function value, reconstruct it, and CALL the reconstructed
+    // pointer. The receiver's copy names the same code.
+    ensureMemoryStartup();
+
+    const Answer = struct {
+        fn compute() callconv(.c) i64 {
+            return 17;
+        }
+    };
+    const Order = struct { reply_to: u64, compute: *const fn () callconv(.c) i64 };
+
+    const original = Order{ .reply_to = 99, .compute = &Answer.compute };
+    const blob = try serializeMessage(Order, original, std.testing.allocator);
+    defer std.testing.allocator.free(blob);
+    // Field-wise bytes, no padding: `u64` + the pointer.
+    try std.testing.expectEqual(@as(usize, @sizeOf(u64) + @sizeOf(*const fn () callconv(.c) i64)), blob.len);
+
+    const received = try deserializeMessage(Order, blob);
+    try std.testing.expectEqual(@as(u64, 99), received.reply_to);
+    try std.testing.expectEqual(@intFromPtr(original.compute), @intFromPtr(received.compute));
+    try std.testing.expectEqual(@as(i64, 17), received.compute());
 }
 
 test "message walker: move-eligibility predicates accept exactly the flat container shapes (P6-J1)" {

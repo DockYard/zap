@@ -486,6 +486,18 @@ handler needs the wider CONCRETE `Socket` surface (`recv_blob`,
 its handler writes the adoption preamble itself and types its
 connection however it likes (see the `Socket.Server` struct docs).
 
+It is an ORDINARY FUNCTION, exactly as Elixir's `start_link` is —
+the handler is a runtime `fn() -> Nil` VALUE, not a comptime
+capture. A function value is a CODE address, identical and valid in
+every process of one binary, so it is walker-sendable like a scalar
+and simply travels to each acceptor as a message (right behind the
+acceptor's `Socket.Server.Handshake`). CAPTURING closures still
+cannot cross a process — their environment lives on the sender's
+heap — and note the position rule: a `fn`-typed struct FIELD or
+container ELEMENT is the boxed `Callable` existential, so a function
+crosses the wire only in top-level message position, in its own
+receive phase.
+
 ## The failure surface
 
 `request` inherits `Process.call`'s failure semantics unchanged —

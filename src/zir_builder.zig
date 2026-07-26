@@ -2113,8 +2113,16 @@ pub const ZirDriver = struct {
     /// nested `void` element must still resolve); everything else is
     /// emitted inline via `emitImportedTypeRef` so its support
     /// instructions land in the func-ptr type's body.
+    ///
+    /// Zap's `Nil` is that same `void`: an ordinary Zap function declared
+    /// `-> Nil` gets `mapReturnType`'s `0` and so is emitted with an
+    /// INFERRED (`void`) Zig return. A `fn(..) -> Nil` VALUE must therefore
+    /// resolve to `*const fn(..) void` — without this arm `Nil` fell through
+    /// to `emitImportedTypeRef`, which has no `.nil` case, so every concrete
+    /// `fn(..) -> Nil` type position (a `receive fn() -> Nil`, a container
+    /// element) failed to emit.
     fn emitClosureSignatureTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
-        if (zig_type == .void) return @intFromEnum(Zir.Inst.Ref.void_type);
+        if (zig_type == .void or zig_type == .nil) return @intFromEnum(Zir.Inst.Ref.void_type);
         const simple = mapReturnType(zig_type);
         if (simple != 0) return simple;
         return try self.emitImportedTypeRef(zig_type);
@@ -4905,6 +4913,20 @@ pub const ZirDriver = struct {
                 const ref = try self.emitBodyLocalTupleType(zig_type);
                 return ref;
             },
+            // A bare `fn(P...) -> R` value type — `*const fn(P...) R`. Reached
+            // when a FUNCTION is the message type of a `receive`: the walker
+            // decode `ProcessRuntime.receiveMessage(T)` is monomorphized on
+            // this ref. A function value is a CODE-segment address, so it is
+            // walker-sendable exactly like a scalar (`runtime.zig`'s
+            // `isWalkerFunctionPointer`) — this is how
+            // `Socket.Server.start_link/2` (a plain FUNCTION, not a macro)
+            // hands its connection handler to each spawned acceptor. A
+            // `fn`-typed struct FIELD or CONTAINER ELEMENT does not arrive
+            // here: those resolve to the boxed `Callable` existential
+            // (`.protocol_box`, the arm above). The func-ptr type's support
+            // instructions are emitted inline into the current body, the same
+            // discipline the `.tuple` arm above uses.
+            .function => |fn_type| return try self.emitFuncPtrTypeRef(fn_type),
             else => null,
         };
     }
