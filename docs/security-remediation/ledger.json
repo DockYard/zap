@@ -3699,7 +3699,7 @@
       "title": "Publish RuntimeInfo as immutable retained snapshot generations",
       "priority": "P0",
       "wave": 1,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
       "updated_at": "2026-07-31",
       "audit_refs": {
@@ -3752,7 +3752,7 @@
       },
       "branch_checkpoint": {
         "protocol_version": 1,
-        "zap_branch": "security/remediation-wave-1-p0-12-runtime-info-snapshots",
+        "zap_branch": "security/remediation-wave-1-p0-12-runtime-info",
         "fork_branch": null,
         "base_commits": {
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
@@ -3761,19 +3761,40 @@
         "commit_sets": [],
         "active_commit_set_id": null,
         "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "checkpoint_state": "test_red",
         "checkpoint_required_before_context_boundary": true
       },
       "repro_cases": [],
       "tests": [
         {
+          "id": "P0-12-TEST-00",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/observability_test.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel",
+          "status": "test-red",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Contract tests for the required new src/runtime/concurrency/observability.zig immutable-generation store (ProcessListingStore/TraceStore, SnapshotHandle, SnapshotLedger): one capture = one immutable generation (I1), retained generation byte-stable across later count-changing publications (I3, the D2 realloc shape), stale/released/fabricated handles fail typed and never alias a recycled slot (I8), transactional OOM leaves the previous generation published (I11), bounded publication behind a held handle (I4 + writer-never-blocks), shutdown revocation with retained-handle validity until last release (I7), per-owner ledger drain independence (I6), trace reset installs an empty generation with retained readers untouched, empty-generation totality (I9), and the multi-threaded publish/read/reset TSan coherence stress (I2/I5/I12). Red state: compile failure — observability.zig does not exist (both Debug and ReleaseFast kernel halves, 6 errors). Aggregated in concurrency.zig's test block per the subtree aggregation guard."
+        },
+        {
+          "id": "P0-12-TEST-00a",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/abi.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel",
+          "status": "test-red",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Three deterministic red tests pinning the required handle-based ABI: (1) a retained introspection snapshot is immutable across a second in-process capture and fails typed (count -1 / pid 0, double-release false) after zap_introspect_release; (2) observer teardown drains snapshot handles independently — an exited-mid-observation leaver's generation is drained at PCB teardown while a parked holder's survives (live count baseline+1 observed by a polling root), and runtime deinit kills the holder mid-observation and drains it (live count 0), pinning zap_observability_live_generation_count; (3) a detached (driver-thread, null-process) snapshot retained across runtime deinit stays fully valid until release, capture-after-deinit fails typed (0 handle), and the final release returns the counter to 0 (I7/I8). Red state: compile failure — zap_introspect_count and zap_observability_live_generation_count undeclared (the current count/index exports cannot express retention)."
+        },
+        {
           "id": "P0-12-TEST-01",
           "kind": "program_specific",
           "path": "test/concurrency/runtime_info_test.zap",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zap test -Druntime-concurrency=on test/concurrency/runtime_info_test.zap",
+          "status": "test-red",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Migrated to the required snapshot-handle API (T0/T7): capture_processes()/trace_capture() return RuntimeInfo.Snapshot, snapshot_count and the process_*/trace_* getters take (snapshot, index), RuntimeInfo.close(snapshot) releases, closed-snapshot getters return the typed invalid-class sentinels (count -1 / pid 0 / :invalid, double-close false), plus two new concurrent-observer tests — two processes capturing concurrently each assert self-coherent listings, and an observer killed mid-capture (holding an open snapshot) never disturbs the survivor (auto-release at teardown). Red state: zap compile failure — 'I cannot find a type named RuntimeInfo.Snapshot' and count/index type mismatches against the current i64-returning API."
         },
         {
           "id": "P0-12-TEST-02",
@@ -3782,7 +3803,8 @@
           "command": null,
           "status": "planned",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Scheduler-integrated adversarial rounds (concurrent capture/read/reset across scheduler threads against the live runtime) land here at implementation time per the spec's T11 home; the store-seam multi-threaded stress cell is already red-pinned in src/runtime/concurrency/observability_test.zig (P0-12-TEST-00)."
         },
         {
           "id": "P0-12-TEST-FULL",
