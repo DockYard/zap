@@ -1,44 +1,48 @@
-//! P0-11 red tests — the contract for the ONE authoritative atom interner.
+//! P0-11 tests — the contract for the ONE authoritative atom interner.
 //!
-//! These tests are written AGAINST THE REQUIRED NEW API in the sibling module
-//! `src/runtime/atom_interner.zig`, which does not exist yet. The red state
-//! for P0-11 is therefore a COMPILE failure of this module: the current
-//! runtime atom table (`src/runtime.zig:15364-15409` and the divergent
-//! `AtomTable` at `src/runtime.zig:15299-15341`) cannot express a single one
-//! of these guarantees:
+//! These tests pin the guarantees of the sibling module
+//! `src/runtime/atom_interner.zig` against every failure mode of the
+//! former runtime atom table it replaced (the unsynchronized global
+//! `ArrayListUnmanaged` in `runtime.zig` and the divergent duplicate
+//! `AtomTable`):
 //!
-//!   * D3/D6 — `atomIntern` returns a BARE u32 and aliases OOM to id 0
-//!     (`:nil`), `to_existing_atom` returns the forgeable 0xFFFFFFFF sentinel,
-//!     and `atomToString` fabricates the literal "<unknown_atom>". The new
-//!     `intern` MUST have a typed failure channel
+//!   * D3/D6 — typed failure channel
 //!     (`error{OutOfMemory, NameTooLong, CountExceeded,
-//!     RetainedBytesExceeded, IdSpaceExhausted}!u32`); `internExisting` MUST
-//!     return `?u32` (null = not found, unaliasable); `name` MUST return
-//!     `?[]const u8`.
-//!   * D1 — the global table is an unsynchronized `ArrayListUnmanaged` with a
-//!     non-atomic `initialized` flag: concurrent interns duplicate ids and
-//!     tear the backing storage. The new interner MUST linearize
-//!     lookup+insert under one lock so N racing threads interning the same
-//!     new name all observe the SAME single id (bijection).
-//!   * D2 — bootstrap sets the flag BEFORE appending the builtin prefix and
-//!     swallows each append failure with `catch {}`. The new bootstrap MUST
-//!     fail closed: no partial table is ever observable, readiness is
-//!     release-published only after full commit.
-//!   * D4 — no quota on name length, count, retained bytes, or id space, and
-//!     O(n) scans per intern. The new interner MUST enforce a checked
-//!     `Quota` with distinct typed rejections.
-//!   * D5 — two unsynchronized sources of truth for the builtin prefix. The
-//!     new module is the single authority; `AtomTable` is deleted (not
-//!     shimmed) by the implementation commit.
-//!   * D7 — no freeze barrier before user-process admission. The new
-//!     `bootstrapGlobal` MUST publish `isReady()` atomically before the abi
-//!     bootstrap sets `runtime_initialized`.
+//!     RetainedBytesExceeded, IdSpaceExhausted}!u32`): OOM can never
+//!     alias id 0 (`:nil`), `internExisting` returns `?u32` (null = not
+//!     found, unaliasable — never the forgeable 0xFFFFFFFF sentinel as a
+//!     success value), and `name` returns `?[]const u8` (never a
+//!     fabricated "<unknown_atom>").
+//!   * D1 — lookup+insert is linearized under one lock: N racing threads
+//!     interning the same new name all observe the SAME single id
+//!     (bijection), and published name storage never tears under growth.
+//!   * D2 — bootstrap fails closed: no partial table is ever observable,
+//!     readiness is release-published only after full commit.
+//!   * D4 — bounded dynamic admission: a checked `Quota` with distinct
+//!     typed rejections; O(1) hash lookup per intern.
+//!   * D5 — single authority: this module holds the ONLY builtin-name
+//!     registration list; the divergent `AtomTable` is deleted.
+//!   * D7 — freeze before admission: `bootstrapGlobal` publishes
+//!     `isReady()` atomically before any consumer can intern.
 //!
 //! Invariants pinned here (from the P0-11 specification): bijection,
 //! linearizability, bounded dynamic admission, failure distinctness, stable
 //! builtin prefix (ids 0..7 = nil,true,false,ok,error,cont,halt,done),
 //! freeze before admission, no partial publication, transactional insert,
 //! concurrency-off equivalence, single authority, existing-only discipline.
+//!
+//! Process-global ordering (critic iteration 1, finding F2): the "global
+//! bootstrap fails closed" test below publishes the PROCESS-GLOBAL
+//! interner, which is process-lifetime by design and never deinitialized.
+//! `runtime.zig`'s atom entries now lazily bootstrap through
+//! `ensureAtomInternerBootstrap`, so every atom operation in this host
+//! test binary is self-bootstrapping and NO consumer's behavior depends
+//! on test execution order anymore. This file is itself order-
+//! independent: the fail-closed test exercises the failure-injection
+//! phase when it observes the pristine not-ready state — the default
+//! suite order aggregates this module BEFORE `runtime.zig`'s tests in
+//! `src/root.zig` precisely so that phase stays live — and otherwise
+//! pins the exactly-once no-op re-bootstrap half of the contract.
 //!
 //! Aggregated into `src/root.zig`'s `test {}` block per the
 //! test-aggregation guard (`tools/test_aggregation_guard_test.zig`).
@@ -620,28 +624,49 @@ test "sequential intern order assigns deterministic ids across instances" {
 // ---------------------------------------------------------------------------
 
 test "global bootstrap fails closed and publishes the frozen prefix exactly once" {
-    // Phase 1: inject an allocation failure at builtin prefix index 3.
-    // Bootstrap MUST return the typed failure, MUST NOT publish readiness,
-    // and MUST leave no observable partial table (no "nil"/"true"/"false"
-    // resolvable, no name behind id 0).
-    var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{ .fail_index = 3 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        atom_interner.bootstrapGlobal(failing.allocator(), .default),
-    );
-    try std.testing.expect(!atom_interner.isReady());
-    for (builtin_names) |builtin_name| {
-        try std.testing.expect(atom_interner.globalInternExisting(builtin_name) == null);
+    if (atom_interner.isReady()) {
+        // Already-published branch: an earlier consumer in this process
+        // committed the process-global before this test ran (`runtime.zig`'s
+        // lazy gate makes every atom entry self-bootstrapping, so any
+        // earlier atom operation publishes). The fail-closed injection is
+        // unobservable post-publication BY CONSTRUCTION — `bootstrapGlobal`
+        // is exactly-once — so this branch pins the other half of the
+        // contract instead: a repeat bootstrap (even with a different
+        // allocator) is a no-op success that disturbs nothing.
+        try atom_interner.bootstrapGlobal(std.heap.page_allocator, .default);
+        try std.testing.expect(atom_interner.isReady());
+    } else {
+        // Phase 1: inject an allocation failure at the FIRST builtin name
+        // duplication — allocation index 3 counts every bootstrap
+        // allocation in order: interner `create` = 0, names capacity
+        // reservation = 1, index capacity reservation = 2, first builtin
+        // dupe = 3. Bootstrap MUST return the typed failure, MUST NOT
+        // publish readiness, and MUST leave no observable partial table
+        // (no "nil"/"true"/"false" resolvable, no name behind id 0).
+        var failing = std.testing.FailingAllocator.init(std.heap.page_allocator, .{ .fail_index = 3 });
+        try std.testing.expectError(
+            error.OutOfMemory,
+            atom_interner.bootstrapGlobal(failing.allocator(), .default),
+        );
+        try std.testing.expect(!atom_interner.isReady());
+        for (builtin_names) |builtin_name| {
+            try std.testing.expect(atom_interner.globalInternExisting(builtin_name) == null);
+        }
+        try std.testing.expect(atom_interner.globalName(atom_interner.nil_id) == null);
+
+        // Phase 2: a clean bootstrap from the exact prior (empty) state
+        // succeeds and publishes the complete frozen prefix. The global
+        // interner is process-lifetime by design, so its backing allocator
+        // must be process-lifetime too: `page_allocator` (never
+        // deinitialized, no stack frame to outlive — a stack-local arena
+        // here would turn every LATER test's dynamic intern into a
+        // use-after-free once this frame returns).
+        try atom_interner.bootstrapGlobal(std.heap.page_allocator, .default);
     }
-    try std.testing.expect(atom_interner.globalName(atom_interner.nil_id) == null);
 
-    // Phase 2: a clean bootstrap from the exact prior (empty) state
-    // succeeds and publishes the complete frozen prefix. The global
-    // interner is process-lifetime by design — backed by a page-allocator
-    // arena that is deliberately never deinitialized.
-    var process_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    try atom_interner.bootstrapGlobal(process_arena.allocator(), .default);
-
+    // Shared postconditions (both branches): the complete frozen prefix is
+    // published and dynamic admission works. Whichever path published the
+    // global, the identities below must hold.
     try std.testing.expect(atom_interner.isReady());
     for (builtin_names, 0..) |builtin_name, index| {
         const expected_id: u32 = @intCast(index);

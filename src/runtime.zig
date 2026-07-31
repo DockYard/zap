@@ -9071,8 +9071,15 @@ fn RootProcessTrampoline(comptime root_main: anytype, comptime Result: type) typ
 /// the test-only ARC fallback state so `List`/`Map`/`String` allocation and
 /// the deep-copy walker work. Public so those host embedders can call it once
 /// before allocating (the walker unit tests already do).
+///
+/// The lazy startup mirrors the prologue's ordering contract: the process-wide
+/// atom interner bootstraps FIRST (the P0-11 freeze barrier — a bootstrap
+/// failure traps instead of admitting execution on a torn table), then the
+/// memory manager binds. Host embedders that call only this entry therefore
+/// get the same frozen-prefix guarantee as prologue-emitted binaries.
 pub inline fn ensureMemoryStartup() void {
     if (comptime MEMORY_STARTUP_PROLOGUE_EMITTED) return;
+    ensureAtomInternerBootstrap();
     if (!active_manager_state.started) zapMemoryStartup();
 }
 
@@ -15340,11 +15347,37 @@ pub const Atom = struct {
 /// called, so no user code, root process, or scheduler worker can reach
 /// an interner entry before the barrier — and a bootstrap failure aborts
 /// startup (trap) instead of admitting user execution on a torn table.
-/// Names are interned write-once for the whole process lifetime, so the
-/// interner is backed by `runtime_arena` and never deinitialized.
+/// In runtime shapes WITHOUT that prologue (host tests, external runtime
+/// source consumers) it is instead reached lazily through
+/// `ensureAtomInternerBootstrap` on the first atom operation or
+/// `ensureMemoryStartup` call. `bootstrapGlobal` is exactly-once under
+/// its own serialization mutex, so the two entry paths can never
+/// double-publish. Names are interned write-once for the whole process
+/// lifetime, so the interner is backed by `runtime_arena` and never
+/// deinitialized.
 fn atomInternerBootstrap() void {
     atom_interner.bootstrapGlobal(runtime_arena.allocator(), .default) catch
         @panic("zap: atom interner bootstrap failed (out of memory)");
+}
+
+/// Lazily bootstrap the process-wide atom interner for runtime shapes
+/// that lack the compiler-emitted entry prologue — host tests, external
+/// consumers of the runtime source, and any non-prologue shape (the same
+/// consumer set `ensureMemoryStartup` serves). Mirrors
+/// `ensureMemoryStartup`'s comptime-gated lazy pattern exactly: in
+/// compiler-driven Zap binaries the emitted prologue
+/// (`memoryStartupForEntry`) supersedes this, so the
+/// `MEMORY_STARTUP_PROLOGUE_EMITTED` early-return comptime-eliminates
+/// the whole body — zero cost in shipped binaries.
+///
+/// Race-safe: the fast path is one acquire load of the readiness flag;
+/// the slow path re-enters `bootstrapGlobal`, which serializes under its
+/// own bootstrap mutex and rechecks readiness inside the critical
+/// section, so racing lazy callers publish exactly once and all observe
+/// the same frozen table.
+pub inline fn ensureAtomInternerBootstrap() void {
+    if (comptime MEMORY_STARTUP_PROLOGUE_EMITTED) return;
+    if (!atom_interner.isReady()) atomInternerBootstrap();
 }
 
 /// Intern a string as an atom. Returns the atom's u32 ID. Interning is
@@ -15352,6 +15385,7 @@ fn atomInternerBootstrap() void {
 /// workers all observe the SAME single id (name/id bijection). A failure
 /// (out of memory or quota exhaustion) traps — never a forged id.
 pub fn atomIntern(name: [*]const u8, len: u32) u32 {
+    ensureAtomInternerBootstrap();
     return atom_interner.globalIntern(name[0..len]) catch
         @panic("zap: atom intern failed (out of memory or atom quota exhausted)");
 }
@@ -15360,6 +15394,7 @@ pub fn atomIntern(name: [*]const u8, len: u32) u32 {
 /// never issued: fabricating a name for an unknown id masks corruption as
 /// a genuine internable name.
 pub fn atomToString(id: u32) []const u8 {
+    ensureAtomInternerBootstrap();
     return atom_interner.globalName(id) orelse
         @panic("zap: atom id was never issued");
 }
@@ -15628,6 +15663,7 @@ pub const String = struct {
     /// open-cardinality inputs (protocol decoders, untrusted strings)
     /// cannot grow the table through this entry.
     pub fn to_existing_atom(name: []const u8) u32 {
+        ensureAtomInternerBootstrap();
         return atom_interner.globalInternExisting(name) orelse atom_interner.not_found_id;
     }
 
@@ -26993,7 +27029,11 @@ pub const IO = struct {
         } else if (T == u32) {
             // Could be an atom ID — print as atom if the id resolves.
             // Existing-only lookup: an arbitrary u32 that was never
-            // issued prints as a number, never a fabricated name.
+            // issued prints as a number, never a fabricated name. The
+            // lazy bootstrap keeps this render identical in non-prologue
+            // host shapes (an issued builtin id prints as `:name` there
+            // too, not as a bare number).
+            ensureAtomInternerBootstrap();
             if (atom_interner.globalName(value)) |name| {
                 stdoutPrint(":{s}\n", .{name});
             } else {
@@ -27148,7 +27188,9 @@ pub const IO = struct {
         // target without a controlling terminal (Windows/WASI,
         // `caps.supports_termios == false`) provides a no-op backend, so
         // this degrades cleanly. `"Raw"` enters raw mode; any other value
-        // restores the saved attributes.
+        // restores the saved attributes. The lazy bootstrap keeps the
+        // name resolution identical in non-prologue host shapes.
+        ensureAtomInternerBootstrap();
         const is_raw = if (atom_interner.globalName(mode)) |mode_name|
             std.mem.eql(u8, mode_name, "Raw")
         else
@@ -28004,6 +28046,47 @@ test "Phase 7e: memory startup prologue defaults to lazy fallback in host runtim
     // prologue. The runtime must therefore keep dispatchers on the
     // lazy startup path in this shape.
     try std.testing.expect(!MEMORY_STARTUP_PROLOGUE_EMITTED);
+}
+
+test "P0-11 atom interner lazy bootstrap serves non-prologue consumers" {
+    // This host build has NO compiler-emitted entry prologue
+    // (`MEMORY_STARTUP_PROLOGUE_EMITTED == false`, pinned by the test
+    // above), so the freeze barrier in `memoryStartupForEntry` never
+    // runs here. The atom entry points must therefore lazily bootstrap
+    // the process-wide interner themselves: a fresh atom operation
+    // after `ensureMemoryStartup` — and equally a bare `String.to_atom`
+    // with no startup call at all — must succeed (no
+    // "reached before bootstrap publication" trap) with the frozen
+    // builtin ids intact. This test is order-independent: whether the
+    // global was already published by an earlier consumer or is
+    // published by this test's first atom operation, the postconditions
+    // are identical.
+    try std.testing.expect(!MEMORY_STARTUP_PROLOGUE_EMITTED);
+    ensureMemoryStartup();
+    try std.testing.expect(atom_interner.isReady());
+
+    // Builtin ids resolve through the frozen prefix on every atom
+    // entry surface.
+    try std.testing.expectEqual(atom_interner.nil_id, atomIntern("nil", 3));
+    try std.testing.expectEqualStrings("nil", atomToString(atom_interner.nil_id));
+    try std.testing.expectEqualStrings("done", atomToString(atom_interner.done_id));
+    try std.testing.expectEqual(atom_interner.ok_id, String.to_atom("ok"));
+    try std.testing.expectEqual(atom_interner.ok_id, String.to_existing_atom("ok"));
+    try std.testing.expectEqual(atom_interner.not_found_id, String.to_existing_atom("p0_11_lazy_never_interned"));
+
+    // Dynamic admission works and is stable across repeated interning.
+    const dynamic_id = String.to_atom("p0_11_lazy_bootstrap_probe");
+    try std.testing.expect(dynamic_id >= atom_interner.builtin_count);
+    try std.testing.expect(dynamic_id != atom_interner.not_found_id);
+    try std.testing.expectEqual(dynamic_id, String.to_atom("p0_11_lazy_bootstrap_probe"));
+    try std.testing.expectEqualStrings("p0_11_lazy_bootstrap_probe", atomToString(dynamic_id));
+
+    // A second bootstrap attempt is a no-op (`bootstrapGlobal` is
+    // exactly-once): no identity already issued may move.
+    atomInternerBootstrap();
+    try std.testing.expectEqual(atom_interner.nil_id, atomIntern("nil", 3));
+    try std.testing.expectEqual(dynamic_id, String.to_atom("p0_11_lazy_bootstrap_probe"));
+    try std.testing.expectEqualStrings("p0_11_lazy_bootstrap_probe", atomToString(dynamic_id));
 }
 
 test "Phase 2 adapters: host runtime defaults to fallback manager state" {
