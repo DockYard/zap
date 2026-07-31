@@ -172,6 +172,10 @@ test {
     _ = @import("zir_builder.zig");
     _ = @import("zir_backend.zig");
     _ = @import("runtime.zig");
+    // P0-11 red tests for the authoritative atom interner — pinned against
+    // the required new runtime/atom_interner.zig module API (compile-red
+    // until that module lands).
+    _ = @import("runtime/atom_interner_test.zig");
     _ = @import("diagnostics.zig");
     _ = @import("error_ir.zig");
     _ = @import("error_format.zig");
