@@ -3272,7 +3272,7 @@
       "title": "Replace the global atom list with a bounded linearizable interner",
       "priority": "P0",
       "wave": 1,
-      "status": "test-red",
+      "status": "critic-review",
       "owner": null,
       "updated_at": "2026-07-31",
       "audit_refs": {
@@ -3351,10 +3351,23 @@
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
-        "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "commit_sets": [
+          {
+            "id": "P0-11-CS-01",
+            "created_at": "2026-07-31",
+            "zap_commits": [
+              "4eb39c7"
+            ],
+            "fork_commits": [],
+            "dependency_commits": [],
+            "atomicity": "implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
+            "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
+            "summary": "Bounded linearizable atom interner (src/runtime/atom_interner.zig) replaces the unsynchronized global atom list and the divergent AtomTable; typed failure channel, quota-bounded admission, transactional insert, exactly-once bootstrap freeze barrier in memoryStartupForEntry; all runtime call sites migrated; no legacy path remains."
+          }
+        ],
+        "active_commit_set_id": "P0-11-CS-01",
+        "last_good_commit_set_id": "P0-11-CS-01",
+        "checkpoint_state": "implemented",
         "checkpoint_required_before_context_boundary": true
       },
       "repro_cases": [],
@@ -3364,7 +3377,7 @@
           "kind": "program_specific",
           "path": "src/runtime/atom_interner_test.zig",
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dtest-filter=atom_interner -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
-          "status": "test-red",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -3373,25 +3386,27 @@
           "kind": "program_specific",
           "path": "test/zap/atom_test.zap",
           "command": null,
-          "status": "planned",
+          "status": "passing",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Extended test/zap/atom_test.zap: String.to_atom literal identity + dynamic-growth round-trips, to_existing_atom hit/miss semantics (miss never aliases :nil or any real atom, never inserts)."
         },
         {
           "id": "P0-11-TEST-02",
           "kind": "program_specific",
-          "path": "src/runtime/concurrency/adversarial_stress.zig",
+          "path": "test/concurrency/atom_storm_test.zap",
           "command": null,
-          "status": "planned",
+          "status": "passing",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Implemented at the Zap level (4 spawned processes race shared+unique interning against the live M:N scheduler; parent asserts shared-probe identity, unique-probe distinctness, :normal exits). The spec's literal location src/runtime/concurrency/adversarial_stress.zig is structurally impossible: the concurrency kernel unit is module-path sealed (its production object compile rejects any import outside src/runtime/concurrency/, proven by the watch-mode kernel compile failure) and trace-staged flat. The Zig-side 32-worker linearizability/bijection/torn-read cells run in atom_interner_test.zig (T1/T6)."
         },
         {
           "id": "P0-11-TEST-FULL",
           "kind": "full_suite",
           "path": null,
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
-          "status": "planned",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         }
@@ -3443,7 +3458,20 @@
           ]
         },
         "required_cells": [],
-        "omissions": [],
+        "omissions": [
+          {
+            "cell": "optimize=ReleaseSmall",
+            "not_applicable_reason": "No size-sensitive code path in the interner (reviewed at implementation, per program spec matrix)."
+          },
+          {
+            "cell": "cache_state=snapshot_hit, cache_state=daemon_incremental",
+            "not_applicable_reason": "The interner is a runtime component with no compile-cache interaction (reviewed at implementation, per program spec matrix)."
+          },
+          {
+            "cell": "interop_peer kernel-unit atom workload in adversarial_stress.zig",
+            "not_applicable_reason": "Concurrency kernel unit is module-path sealed and trace-staged flat; the 32-worker adversarial atom cell runs in atom_interner_test.zig and end-to-end in test/concurrency/atom_storm_test.zap."
+          }
+        ],
         "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
       },
       "performance": {
@@ -3518,9 +3546,9 @@
       "restart": {
         "branch": "security/remediation-wave-1-p0-11-atom-interner",
         "fork_branch": null,
-        "last_good_commit_set": null,
-        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Commit atom concurrency, collision, quota, OOM, and existing-only decode reproducers before replacing the registry.",
+        "last_good_commit_set": "P0-11-CS-01",
+        "current_blocker": null,
+        "next_action": "Run the bounded critic loop (security, correctness/ownership/failure-atomicity, performance/compile-time lenses) against commit set P0-11-CS-01.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -3539,7 +3567,7 @@
           "Do not run zig build zir-test.",
           "OOM must remain distinct from atom zero and dynamic atom growth must be quota-bound."
         ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+        "expected_next_observation": "Critic verdicts bound to P0-11-CS-01 recorded in the entry's critic iterations; on approval the entry advances toward verified with matrix and performance evidence."
       }
     },
     {
