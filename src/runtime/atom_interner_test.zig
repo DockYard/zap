@@ -45,7 +45,12 @@
 
 const std = @import("std");
 
-const atom_interner = @import("atom_interner.zig");
+// Imported by NAME (not relatively) so the module under test is exactly
+// the instance `runtime.zig`'s atom section uses — one authoritative
+// module in every compilation. A relative import would make the file
+// belong to two modules (host `zap` module + the `zap_atom_interner`
+// sibling module registered for user binaries and the host build).
+const atom_interner = @import("zap_atom_interner");
 const AtomInterner = atom_interner.AtomInterner;
 const Quota = atom_interner.Quota;
 

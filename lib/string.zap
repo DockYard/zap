@@ -182,6 +182,12 @@ pub struct String {
     Converts a string to an atom, creating it if it doesn't exist.
 
     Atoms are interned — each unique string maps to a single atom ID.
+    Dynamic atom creation is quota-bound (maximum name length, total
+    dynamic atom count, and retained name bytes); exhausting a quota is
+    a canonical failure, never a forged atom. For open-cardinality or
+    untrusted input (protocol decoders, external strings), prefer
+    `to_existing_atom/1` so admission stays bounded by what the program
+    already interned.
 
     ## Examples
 
@@ -197,7 +203,9 @@ pub struct String {
     Converts a string to an existing atom.
 
     Unlike `to_atom/1`, this does not create new atoms. Returns a
-    sentinel value if the atom has not been previously interned.
+    reserved not-found marker — which can never be a real atom, and in
+    particular is never `:nil` — if the atom has not been previously
+    interned.
 
     ## Examples
 

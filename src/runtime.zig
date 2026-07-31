@@ -17,6 +17,15 @@ const builtin = @import("builtin");
 /// every user-binary compile.
 const active_manager = @import("zap_active_manager");
 
+/// P0-11: the ONE authoritative atom interner — a bounded, linearizable,
+/// hash-consed table with a typed failure channel and a bootstrap freeze
+/// barrier. Registered as a sibling struct-source module of `zap_runtime`
+/// for user binaries (`src/zir_backend.zig`) and as an anonymous import
+/// for the host test build (`build.zig`); the concurrency kernel compiles
+/// no copy — the barrier lives in `memoryStartupForEntry`, which runs
+/// before the kernel's init entry is ever called.
+const atom_interner = @import("zap_atom_interner");
+
 /// Read an environment variable for a runtime-known name. The runtime
 /// can't `@import("env.zig")` because runtime.zig is injected into Zap
 /// binaries as standalone source — it has no sibling files in the
@@ -29,11 +38,13 @@ fn envGetRuntime(name: []const u8) ?[]const u8 {
     return RuntimeOs.getEnv(name);
 }
 
-// Well-known atom IDs — must match the registration order in initGlobalAtomTable
-// and AtomTable.init: nil=0, true=1, false=2, ok=3, error=4, cont=5, halt=6, done=7
-pub const ATOM_CONT: u32 = 5;
-pub const ATOM_HALT: u32 = 6;
-pub const ATOM_DONE: u32 = 7;
+// Well-known atom IDs — single-sourced from `runtime/atom_interner.zig`,
+// the ONE authoritative interner (P0-11). The builtin prefix registration
+// order there is the runtime ABI contract: nil=0, true=1, false=2, ok=3,
+// error=4, cont=5, halt=6, done=7.
+pub const ATOM_CONT: u32 = atom_interner.cont_id;
+pub const ATOM_HALT: u32 = atom_interner.halt_id;
+pub const ATOM_DONE: u32 = atom_interner.done_id;
 
 // ============================================================
 // runtime_os seam
@@ -3704,6 +3715,15 @@ pub fn memoryStartupForEntry() void {
     // the one-time non-signal-safe setup here so every later crash path stays
     // async-signal-safe.
     installZapCrashHandlers();
+    // P0-11 freeze barrier: bootstrap the process-wide atom interner
+    // (complete frozen builtin prefix, readiness atomically published)
+    // BEFORE the memory manager binds and BEFORE the concurrency runtime
+    // init entry is called below — no user code, root process, or
+    // scheduler worker can reach an interner entry before the barrier,
+    // and a bootstrap failure traps here instead of admitting user
+    // execution on a torn table. The crash reporter is already armed, so
+    // the trap renders as a symbolized Zap report.
+    atomInternerBootstrap();
     zapMemoryStartup();
     // P2-J1: the concurrency runtime initializes AFTER the memory manager
     // (its atexit shutdown therefore fires BEFORE the manager's — LIFO —
@@ -15272,11 +15292,11 @@ comptime {
 pub const Atom = struct {
     id: u32,
 
-    pub const nil_id: u32 = 0;
-    pub const true_id: u32 = 1;
-    pub const false_id: u32 = 2;
-    pub const ok_id: u32 = 3;
-    pub const error_id: u32 = 4;
+    pub const nil_id: u32 = atom_interner.nil_id;
+    pub const true_id: u32 = atom_interner.true_id;
+    pub const false_id: u32 = atom_interner.false_id;
+    pub const ok_id: u32 = atom_interner.ok_id;
+    pub const error_id: u32 = atom_interner.error_id;
 
     pub const nil: Atom = .{ .id = nil_id };
     pub const @"true": Atom = .{ .id = true_id };
@@ -15296,116 +15316,52 @@ pub const Atom = struct {
     }
 };
 
-pub const AtomTable = struct {
-    allocator: std.mem.Allocator,
-    strings: std.ArrayList([]const u8),
-    lookup: std.StringHashMap(u32),
-
-    pub fn init(allocator: std.mem.Allocator) AtomTable {
-        var table = AtomTable{
-            .allocator = allocator,
-            .strings = .empty,
-            .lookup = std.StringHashMap(u32).init(allocator),
-        };
-        // Register well-known atoms
-        const builtins = [_][]const u8{ "nil", "true", "false", "ok", "error", "cont", "halt", "done" };
-        for (builtins) |name| {
-            table.strings.append(allocator, name) catch {};
-            table.lookup.put(name, @intCast(table.strings.items.len - 1)) catch {};
-        }
-        return table;
-    }
-
-    pub fn deinit(self: *AtomTable) void {
-        self.strings.deinit(self.allocator);
-        self.lookup.deinit();
-    }
-
-    pub fn intern(self: *AtomTable, name: []const u8) !Atom {
-        if (self.lookup.get(name)) |id| {
-            return .{ .id = id };
-        }
-        const id: u32 = @intCast(self.strings.items.len);
-        const duped = try self.allocator.dupe(u8, name);
-        try self.strings.append(self.allocator, duped);
-        try self.lookup.put(duped, id);
-        return .{ .id = id };
-    }
-
-    pub fn getName(self: *const AtomTable, atom: Atom) []const u8 {
-        if (atom.id < self.strings.items.len) {
-            return self.strings.items[atom.id];
-        }
-        return "<unknown_atom>";
-    }
-};
-
 // ============================================================
-// Global Atom Table — process-wide interned atom registry
+// Global Atom Interner — process-wide interned atom registry (P0-11)
 // ============================================================
 
-// Dynamic, length-safe atom table. Atoms are interned write-once for
-// the whole process lifetime, so names live in `runtime_arena` (never
-// individually freed) and the id->name index grows without a fixed
-// cap.
+// The ONE authoritative atom interner lives in `runtime/atom_interner.zig`
+// (imported above as `atom_interner`): a bounded, linearizable, hash-consed
+// table with a typed failure channel. This section holds only the thin
+// emitted-code ABI wrappers, which map the typed failure to a canonical
+// trap — the historical failure modes (OOM aliased to id 0 `:nil`, the
+// forgeable 0xFFFFFFFF not-found sentinel, and the fabricated
+// "<unknown_atom>" name) are removed, not shimmed.
 //
-// This replaces a former fixed `[256][64]u8` / `[256]u32` design whose
-// `@memcpy(atom_names[id][0..len], name)` had NO bound on `len` against
-// the 64-byte row: any interned atom name longer than 64 bytes
-// silently overran the row into adjacent merged globals — including the
-// C allocator's bookkeeping — so the next `malloc` aborted with no
-// output. Larger programs intern more and longer (fully-qualified
-// struct/test/signature) names, which is why the crash was build-size
-// dependent. The 256-atom cap was a second defect (it silently
-// returned atom 0 once exceeded). Both are removed here: names are of
-// arbitrary length and the table is unbounded. `std.ArrayListUnmanaged`
-// + the arena are already used elsewhere in this runtime, so the old
-// "avoid std containers" rationale no longer applies.
-var atom_table: std.ArrayListUnmanaged([]const u8) = .empty;
-var atom_table_initialized: bool = false;
+// The former divergent duplicate table struct is deleted; the
+// builtin prefix has exactly one registration list (in the interner
+// module), single-sourcing the ids the `Atom` constants above and
+// emitted code rely on.
 
-fn atomAllocator() std.mem.Allocator {
-    return runtime_arena.allocator();
+/// Bootstrap the process-wide interner: install the complete frozen
+/// builtin prefix (ids 0..7) and publish readiness atomically. Called
+/// from `memoryStartupForEntry` BEFORE the memory-manager bind and BEFORE
+/// the concurrency runtime init entry (`zap_proc_runtime_init`) is
+/// called, so no user code, root process, or scheduler worker can reach
+/// an interner entry before the barrier — and a bootstrap failure aborts
+/// startup (trap) instead of admitting user execution on a torn table.
+/// Names are interned write-once for the whole process lifetime, so the
+/// interner is backed by `runtime_arena` and never deinitialized.
+fn atomInternerBootstrap() void {
+    atom_interner.bootstrapGlobal(runtime_arena.allocator(), .default) catch
+        @panic("zap: atom interner bootstrap failed (out of memory)");
 }
 
-fn initAtomTable() void {
-    if (atom_table_initialized) return;
-    atom_table_initialized = true;
-    // Well-known atoms occupy ids 0..7 in this exact order (callers and
-    // emitted code depend on the assignment being sequential and
-    // stable). These are static string literals with process lifetime,
-    // so the literal slice is stored directly — no dup needed.
-    const builtins = [_][]const u8{ "nil", "true", "false", "ok", "error", "cont", "halt", "done" };
-    for (builtins) |name| {
-        atom_table.append(atomAllocator(), name) catch {};
-    }
-}
-
-/// Intern a string as an atom. Returns the atom's u32 ID. Atom names
-/// may be of any length. Returns 0 only on genuine allocation failure
-/// (preserving the historical non-erroring contract).
+/// Intern a string as an atom. Returns the atom's u32 ID. Interning is
+/// linearizable: concurrent interns of the same new name from scheduler
+/// workers all observe the SAME single id (name/id bijection). A failure
+/// (out of memory or quota exhaustion) traps — never a forged id.
 pub fn atomIntern(name: [*]const u8, len: u32) u32 {
-    initAtomTable();
-    const name_slice = name[0..len];
-    for (atom_table.items, 0..) |existing, idx| {
-        if (existing.len == len and std.mem.eql(u8, existing, name_slice)) {
-            return @intCast(idx);
-        }
-    }
-    // New atom: dup the name into the process-lifetime arena (the
-    // caller's `name` may be transient) and append it.
-    const owned = atomAllocator().dupe(u8, name_slice) catch return 0;
-    atom_table.append(atomAllocator(), owned) catch return 0;
-    return @intCast(atom_table.items.len - 1);
+    return atom_interner.globalIntern(name[0..len]) catch
+        @panic("zap: atom intern failed (out of memory or atom quota exhausted)");
 }
 
-/// Get the string name of an atom by its u32 ID.
+/// Get the string name of an atom by its u32 ID. Traps on an id that was
+/// never issued: fabricating a name for an unknown id masks corruption as
+/// a genuine internable name.
 pub fn atomToString(id: u32) []const u8 {
-    initAtomTable();
-    if (id < atom_table.items.len) {
-        return atom_table.items[id];
-    }
-    return "<unknown_atom>";
+    return atom_interner.globalName(id) orelse
+        @panic("zap: atom id was never issued");
 }
 
 /// Compare two atom IDs for equality.
@@ -15658,20 +15614,21 @@ const byte_intern_table: [256]u8 = init: {
 
 pub const String = struct {
     /// Convert a string to an atom, creating it if it doesn't exist.
+    /// Dynamic admission is quota-bound (`atom_interner.Quota.default`);
+    /// exhaustion traps via `atomIntern` — never a forged id.
     pub fn to_atom(name: []const u8) u32 {
         return atomIntern(name.ptr, @intCast(name.len));
     }
 
-    /// Convert a string to an existing atom. Returns null (0xFFFFFFFF)
-    /// if the atom has not been previously interned.
+    /// Convert a string to an existing atom. Returns the RESERVED
+    /// not-found marker (`atom_interner.not_found_id` — 0xFFFFFFFF, the
+    /// top of the u32 id space) if the atom has not been previously
+    /// interned. The marker can never be issued as a real id, so a miss
+    /// can never alias a future atom. Existing-only: never inserts, so
+    /// open-cardinality inputs (protocol decoders, untrusted strings)
+    /// cannot grow the table through this entry.
     pub fn to_existing_atom(name: []const u8) u32 {
-        initAtomTable();
-        for (atom_table.items, 0..) |existing, idx| {
-            if (existing.len == name.len and std.mem.eql(u8, existing, name)) {
-                return @intCast(idx);
-            }
-        }
-        return 0xFFFFFFFF;
+        return atom_interner.globalInternExisting(name) orelse atom_interner.not_found_id;
     }
 
     /// Concatenate two strings into an allocation backed by the runtime
@@ -27034,9 +26991,10 @@ pub const IO = struct {
         } else if (info == .@"enum") {
             stdoutPrint(":{s}\n", .{@tagName(value)});
         } else if (T == u32) {
-            // Could be an atom ID — print as atom if it looks up
-            const name = atomToString(value);
-            if (!std.mem.eql(u8, name, "<unknown_atom>")) {
+            // Could be an atom ID — print as atom if the id resolves.
+            // Existing-only lookup: an arbitrary u32 that was never
+            // issued prints as a number, never a fabricated name.
+            if (atom_interner.globalName(value)) |name| {
                 stdoutPrint(":{s}\n", .{name});
             } else {
                 stdoutPrint("{d}\n", .{value});
@@ -27191,7 +27149,10 @@ pub const IO = struct {
         // `caps.supports_termios == false`) provides a no-op backend, so
         // this degrades cleanly. `"Raw"` enters raw mode; any other value
         // restores the saved attributes.
-        const is_raw = std.mem.eql(u8, atomToString(mode), "Raw");
+        const is_raw = if (atom_interner.globalName(mode)) |mode_name|
+            std.mem.eql(u8, mode_name, "Raw")
+        else
+            false;
         if (is_raw) {
             RuntimeOs.enterRawMode();
         } else {
@@ -28449,28 +28410,6 @@ test "Atom well-known values" {
     try std.testing.expectEqual(@as(u32, 1), Atom.true.id);
     try std.testing.expect(Atom.nil.eql(Atom.nil));
     try std.testing.expect(!Atom.nil.eql(Atom.true));
-}
-
-test "AtomTable intern and retrieve" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var table = AtomTable.init(alloc);
-    defer table.deinit();
-
-    const hello = try table.intern("hello");
-    const world = try table.intern("world");
-    const hello2 = try table.intern("hello");
-
-    try std.testing.expect(hello.eql(hello2));
-    try std.testing.expect(!hello.eql(world));
-    try std.testing.expectEqualStrings("hello", table.getName(hello));
-    try std.testing.expectEqualStrings("world", table.getName(world));
-
-    // Well-known atoms should exist
-    try std.testing.expectEqualStrings("nil", table.getName(Atom.nil));
-    try std.testing.expectEqualStrings("true", table.getName(Atom.true));
 }
 
 test "String operations" {

@@ -24,6 +24,14 @@ const diagnostics = @import("diagnostics.zig");
 const socket_table_source = @embedFile("runtime/concurrency/socket_table.zig");
 const socket_io_source = @embedFile("runtime/concurrency/socket_io.zig");
 
+// P0-11: the ONE authoritative atom interner, embedded so it can be
+// registered as a sibling struct-source module of `zap_runtime` (the
+// runtime's atom section imports it by name). Self-contained (std only);
+// the concurrency kernel compiles NO copy — the bootstrap freeze barrier
+// lives in the runtime's entry prologue (`memoryStartupForEntry`), which
+// runs before the kernel's init entry is ever called.
+const atom_interner_source = @embedFile("runtime/atom_interner.zig");
+
 // ---------------------------------------------------------------------------
 // Extern declarations for the C-ABI functions in libzig_compiler.a
 // ---------------------------------------------------------------------------
@@ -710,6 +718,20 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
     // Register embedded runtime source if provided.
     if (options.runtime_source) |source| {
         if (zir_compilation_add_struct_source(ctx, "zap_runtime", source.ptr, @intCast(source.len)) != 0) {
+            zir_compilation_destroy(ctx);
+            return error.CompilationFailed;
+        }
+        // P0-11: the authoritative atom interner as a sibling struct-source
+        // module (`@import("zap_atom_interner")` from the runtime's atom
+        // section). Always-linked alongside `zap_runtime`: the entry
+        // prologue's bootstrap freeze barrier references it in every
+        // generated executable.
+        if (zir_compilation_add_struct_source(
+            ctx,
+            "zap_atom_interner",
+            atom_interner_source.ptr,
+            @intCast(atom_interner_source.len),
+        ) != 0) {
             zir_compilation_destroy(ctx);
             return error.CompilationFailed;
         }
