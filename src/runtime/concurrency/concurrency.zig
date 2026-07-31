@@ -324,6 +324,11 @@ test {
     _ = trace;
     _ = @import("teardown_stress.zig");
     _ = @import("adversarial_stress.zig");
+    // P0-12 red tests: the immutable-generation observability store contract
+    // (snapshot handles, retain-before-read, typed stale handles, per-owner
+    // ledger drains, shutdown safety, transactional OOM, concurrent
+    // capture/read/reset coherence). Compile-red until observability.zig lands.
+    _ = @import("observability_test.zig");
     // P4-J1: the scheduler-local-refcount invariant under REAL M:N scheduling
     // (gate E3's full half by measurement — run under `-fsanitize-thread`).
     _ = @import("mn_refcount_stress.zig");

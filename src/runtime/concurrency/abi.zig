@@ -6656,6 +6656,224 @@ test "abi: observability — process listing, scheduler surfaces, and the trace-
     try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
 }
 
+// ---------------------------------------------------------------------------
+// P0-12 red tests — the handle-based observability ABI (immutable snapshot
+// generations). These pin the REQUIRED NEW export surface; they are
+// compile-red until the implementation lands it (the count/index exports
+// above cannot express retention, typed stale handles, or teardown drains):
+//
+//   export fn zap_introspect_capture(process: ?*anyopaque) callconv(.c) u64;
+//     — returns an opaque SNAPSHOT HANDLE (0 = typed failure: uninitialized,
+//       shut down, or OOM; never a count). A null process captures DETACHED
+//       (no per-process ledger entry; explicit release required).
+//   export fn zap_introspect_count(snapshot: u64) callconv(.c) i64;
+//     — the snapshot's immutable record count (-1 = stale/revoked handle).
+//   export fn zap_introspect_pid/state/mailbox_depth/heap_bytes(snapshot,
+//     index) — whole-record field copies out of the RETAINED generation
+//     (0 / -1 = out of range OR invalid handle; never a deref).
+//   export fn zap_introspect_release(process: ?*anyopaque, snapshot: u64)
+//     callconv(.c) bool — explicit close (false = stale handle, no fault).
+//   export fn zap_trace_capture/trace_sequence/trace_timestamp_nanos/
+//     trace_kind/trace_pid/trace_peer/trace_detail/trace_release — the same
+//     handle discipline for the trace ring.
+//   export fn zap_observability_live_generation_count() callconv(.c) u64;
+//     — test/diagnostic live-generation counter across both stores.
+// ---------------------------------------------------------------------------
+
+/// The observations a retained-snapshot probe records inside a process.
+const ObservabilityRetainProbe = struct {
+    captured_count: i64 = -1,
+    first_pid_bits: u64 = 0,
+    first_state: i64 = -2,
+    second_count: i64 = -1,
+    re_read_pid_bits: u64 = 0,
+    re_read_state: i64 = -2,
+    release_ok: bool = false,
+    stale_count: i64 = -2,
+    stale_pid_bits: u64 = 0xdead_beef,
+    double_release_ok: bool = true,
+};
+
+fn observabilityRetainProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ObservabilityRetainProbe = @ptrCast(@alignCast(argument.?));
+    const snapshot = zap_introspect_capture(process);
+    probe.captured_count = zap_introspect_count(snapshot);
+    probe.first_pid_bits = zap_introspect_pid(snapshot, 0);
+    probe.first_state = zap_introspect_state(snapshot, 0);
+    // A SECOND capture publishes a NEW generation; the retained handle MUST
+    // keep reading ITS OWN immutable generation (P0-12 I1/I3 — the D1/D2/D4
+    // defect shape: the old shared storage was overwritten by this call).
+    const second = zap_introspect_capture(process);
+    probe.second_count = zap_introspect_count(second);
+    probe.re_read_pid_bits = zap_introspect_pid(snapshot, 0);
+    probe.re_read_state = zap_introspect_state(snapshot, 0);
+    probe.release_ok = zap_introspect_release(process, snapshot);
+    // Stale handle: typed invalid-class sentinels, never a deref (I8).
+    probe.stale_count = zap_introspect_count(snapshot);
+    probe.stale_pid_bits = zap_introspect_pid(snapshot, 0);
+    probe.double_release_ok = zap_introspect_release(process, snapshot);
+    _ = zap_introspect_release(process, second);
+}
+
+test "abi: a retained introspection snapshot is immutable across later captures and fails typed after release (P0-12)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    var runtime_live = true;
+    defer if (runtime_live) zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = ObservabilityRetainProbe{};
+    const root_bits = zap_proc_spawn(observabilityRetainProbeEntry, &probe);
+    try testing.expect(root_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(root_bits));
+
+    // The probing process was the only live process: it captured exactly
+    // itself, running, at index 0.
+    try testing.expectEqual(@as(i64, 1), probe.captured_count);
+    try testing.expectEqual(root_bits, probe.first_pid_bits);
+    try testing.expectEqual(@as(i64, 2), probe.first_state); // running
+    // The second capture did not disturb the retained generation's bytes.
+    try testing.expect(probe.second_count >= 1);
+    try testing.expectEqual(probe.first_pid_bits, probe.re_read_pid_bits);
+    try testing.expectEqual(probe.first_state, probe.re_read_state);
+    // Release is typed; the stale handle fails with the documented
+    // invalid-class sentinels and a double release never faults.
+    try testing.expect(probe.release_ok);
+    try testing.expectEqual(@as(i64, -1), probe.stale_count);
+    try testing.expectEqual(@as(u64, 0), probe.stale_pid_bits);
+    try testing.expect(!probe.double_release_ok);
+
+    zap_proc_runtime_deinit();
+    runtime_live = false;
+}
+
+/// Shared state for the independent-observer-lifetimes drain test.
+const ObservabilityDrainProbe = struct {
+    holder_holding: std.atomic.Value(u32) = .init(0),
+    leaver_ran: std.atomic.Value(u32) = .init(0),
+    baseline: u64 = 0,
+    mid_count: u64 = 0,
+    timed_out: bool = false,
+};
+
+/// Captures a snapshot and parks FOREVER with the handle still open — the
+/// killed-at-teardown observer whose ledger drain runtime deinit must run.
+fn observabilityHolderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ObservabilityDrainProbe = @ptrCast(@alignCast(argument.?));
+    const snapshot = zap_introspect_capture(process);
+    std.debug.assert(snapshot != 0);
+    probe.holder_holding.store(1, .release);
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    @panic("the holder must never receive a message");
+}
+
+/// Captures a snapshot and exits NORMALLY without releasing — the
+/// exited-mid-observation observer whose teardown drain must fire while a
+/// concurrent observer's generation survives (P0-12 I6).
+fn observabilityLeaverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ObservabilityDrainProbe = @ptrCast(@alignCast(argument.?));
+    const snapshot = zap_introspect_capture(process);
+    std.debug.assert(snapshot != 0);
+    _ = zap_introspect_count(snapshot);
+    probe.leaver_ran.store(1, .release);
+}
+
+/// Root: polls (bounded) until the holder is parked with its handle open
+/// AND the leaver's exit drained exactly its own generation — the live
+/// count returning to baseline+1 (holder's retain only) is the INDEPENDENT
+/// LIFETIMES proof (I6): one observer's teardown never touches another's.
+fn observabilityDrainRootEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ObservabilityDrainProbe = @ptrCast(@alignCast(argument.?));
+    var polls: usize = 0;
+    while (polls < 2000) : (polls += 1) {
+        const holding = probe.holder_holding.load(.acquire) == 1;
+        const leaver_done = probe.leaver_ran.load(.acquire) == 1;
+        const count = zap_observability_live_generation_count();
+        if (holding and leaver_done and count == probe.baseline + 1) {
+            probe.mid_count = count;
+            return;
+        }
+        _ = zap_proc_receive_wait_timeout(process, 1_000_000); // 1 ms
+    }
+    probe.timed_out = true;
+}
+
+test "abi: observer teardown drains snapshot handles independently — exit and kill never disturb another observer (P0-12)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    var runtime_live = true;
+    defer if (runtime_live) zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = ObservabilityDrainProbe{};
+    probe.baseline = zap_observability_live_generation_count();
+
+    const holder_bits = zap_proc_spawn(observabilityHolderEntry, &probe);
+    try testing.expect(holder_bits != concurrency.Pid.invalid.toBits());
+    const leaver_bits = zap_proc_spawn(observabilityLeaverEntry, &probe);
+    try testing.expect(leaver_bits != concurrency.Pid.invalid.toBits());
+    const root_bits = zap_proc_spawn(observabilityDrainRootEntry, &probe);
+    try testing.expect(root_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(root_bits));
+
+    // The leaver's generation was drained at ITS teardown (normal exit,
+    // handle never released) while the holder's retained generation
+    // survived untouched: exactly baseline + 1 (the holder) was live.
+    try testing.expect(!probe.timed_out);
+    try testing.expectEqual(probe.baseline + 1, probe.mid_count);
+
+    // Deinit KILLS the parked holder mid-observation (a non-cooperative
+    // teardown point): its ledger drain releases its handle, and the
+    // publication revocation frees the stores' own generations — nothing
+    // observability-owned outlives the runtime without a live reader (D6).
+    zap_proc_runtime_deinit();
+    runtime_live = false;
+    try testing.expectEqual(@as(u64, 0), zap_observability_live_generation_count());
+}
+
+test "abi: a detached snapshot retained across runtime deinit stays valid until release; capture after deinit fails typed (P0-12 I7/I8)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    var runtime_live = true;
+    defer if (runtime_live) zap_proc_runtime_deinit();
+    bindTestManager();
+
+    // One parked straggler so the capture lists a real process.
+    const straggler_bits = zap_proc_spawn(parkForeverEntry, null);
+    try testing.expect(straggler_bits != concurrency.Pid.invalid.toBits());
+    const driver_bits = zap_proc_spawn(immediateExitEntry, null);
+    try testing.expect(driver_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(driver_bits));
+
+    // Driver-thread capture (null process = detached owner, no ledger).
+    const snapshot = zap_introspect_capture(null);
+    try testing.expect(snapshot != 0);
+    const captured_count = zap_introspect_count(snapshot);
+    try testing.expect(captured_count >= 1);
+    const first_pid_bits = zap_introspect_pid(snapshot, 0);
+    try testing.expect(first_pid_bits != 0);
+
+    // Runtime deinit kills the straggler and revokes the publications, but
+    // the DETACHED retain keeps its generation fully valid (I7): every read
+    // through the retained handle returns the generation's original bytes.
+    zap_proc_runtime_deinit();
+    runtime_live = false;
+    try testing.expectEqual(captured_count, zap_introspect_count(snapshot));
+    try testing.expectEqual(first_pid_bits, zap_introspect_pid(snapshot, 0));
+    try testing.expect(zap_introspect_state(snapshot, 0) >= 0);
+
+    // NEW captures after deinit fail typed (0 handle — never aliased to a
+    // success), never publishing anything partial (I7/I11).
+    try testing.expectEqual(@as(u64, 0), zap_introspect_capture(null));
+
+    // The last release reclaims the generation; the handle is then
+    // stale-typed forever (I8) and the live counter reaches zero.
+    try testing.expect(zap_introspect_release(null, snapshot));
+    try testing.expectEqual(@as(i64, -1), zap_introspect_count(snapshot));
+    try testing.expectEqual(@as(u64, 0), zap_introspect_pid(snapshot, 0));
+    try testing.expect(!zap_introspect_release(null, snapshot));
+    try testing.expectEqual(@as(u64, 0), zap_observability_live_generation_count());
+}
+
 fn deadLetterSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const status_out: *i32 = @ptrCast(@alignCast(argument.?));
     // A never-issued pid: slot 7, generation 1 was released by no one —
