@@ -3272,7 +3272,7 @@
       "title": "Replace the global atom list with a bounded linearizable interner",
       "priority": "P0",
       "wave": 1,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
       "updated_at": "2026-07-31",
       "audit_refs": {
@@ -3359,6 +3359,15 @@
       },
       "repro_cases": [],
       "tests": [
+        {
+          "id": "P0-11-TEST-00",
+          "kind": "program_specific",
+          "path": "src/runtime/atom_interner_test.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dtest-filter=atom_interner -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "test-red",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
         {
           "id": "P0-11-TEST-01",
           "kind": "program_specific",
