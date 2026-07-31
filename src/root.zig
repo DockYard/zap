@@ -171,6 +171,14 @@ test {
     _ = @import("macro_eval.zig");
     _ = @import("zir_builder.zig");
     _ = @import("zir_backend.zig");
+    // P0-11 contract tests for the authoritative atom interner —
+    // aggregated BEFORE `runtime.zig` so the process-global fail-closed
+    // bootstrap test observes the pristine not-ready state in the default
+    // suite order (every `runtime.zig` atom entry is self-bootstrapping
+    // via the lazy gate; an interner test running after any of them would
+    // take its exactly-once branch instead). The test is correct under
+    // ANY order; this placement keeps the failure-injection phase live.
+    _ = @import("runtime/atom_interner_test.zig");
     _ = @import("runtime.zig");
     _ = @import("diagnostics.zig");
     _ = @import("error_ir.zig");

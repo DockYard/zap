@@ -73,6 +73,14 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("zap_socket_io", .{
         .root_source_file = b.path("src/runtime/concurrency/socket_io.zig"),
     });
+    // P0-11: `runtime.zig`'s atom section imports the ONE authoritative
+    // atom interner by name (registered as a sibling struct-source module
+    // of `zap_runtime` for user binaries — `src/zir_backend.zig`). The
+    // host `zig build test` flow compiles `runtime.zig` as part of the
+    // `zap` module, so provide the same module here from the real file.
+    mod.addAnonymousImport("zap_atom_interner", .{
+        .root_source_file = b.path("src/runtime/atom_interner.zig"),
+    });
     // -----------------------------------------------------------------------
     // Setup step: download pre-built deps
     // -----------------------------------------------------------------------
@@ -134,6 +142,20 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_aggregation_guard_tests = b.addRunArtifact(test_aggregation_guard_tests);
     test_step.dependOn(&run_test_aggregation_guard_tests.step);
+
+    // P0-11 single-authority guard (spec test T12): the builtin atom
+    // prefix has exactly ONE registration list (`src/runtime/atom_interner.zig`);
+    // this meta-test fails the build if a second builtin-name list or the
+    // deleted divergent table struct ever reappears in `src/runtime.zig`.
+    const atom_interner_guard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/atom_interner_single_authority_guard_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_atom_interner_guard_tests = b.addRunArtifact(atom_interner_guard_tests);
+    test_step.dependOn(&run_atom_interner_guard_tests.step);
 
     // Cross-check that the byte-keyed slab pool's layout constants in
     // `src/runtime.zig`'s `TestOnlyArcSlabPool` block agree byte-for-
