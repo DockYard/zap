@@ -1,0 +1,5154 @@
+{
+  "schema_version": "1.0.0",
+  "campaign_id": "zap-whole-language-security-remediation",
+  "generated_at": "2026-07-31",
+  "current_release_posture": "stop_ship_p0_open",
+  "program_count": 17,
+  "audit_source": {
+    "audit_id": "security-audit-2026-07-29",
+    "generated_at": "2026-07-29",
+    "artifact_uri": "file:///Users/bcardarella/projects/zap/tmp/analysis/security-audit-2026-07-29",
+    "repository_tracked": false,
+    "publication_status": "immutable_retrievable_artifact_required_before_any_program_closure",
+    "counts": {
+      "roadmap_items": 331,
+      "programs": 187,
+      "p0_programs": 17,
+      "p0_roadmap_items": 22
+    },
+    "sha256_manifest": [
+      {
+        "path": "portfolio-program-index.json",
+        "sha256": "801c5216f6dccd30d238aebefe80fe5fbe9d5b6702d7a94dfa7e608f452e4e6f"
+      },
+      {
+        "path": "portfolio-p0-p1.jsonl",
+        "sha256": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93"
+      },
+      {
+        "path": "global-roadmap-items.jsonl",
+        "sha256": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641"
+      },
+      {
+        "path": "all-adversarial-verdicts.jsonl",
+        "sha256": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9"
+      },
+      {
+        "path": "all-final-judgments.jsonl",
+        "sha256": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+      },
+      {
+        "path": "final-confirmed-candidates.jsonl",
+        "sha256": "bac69979b283545fc68e53a43bd05c4d9dcc9fc8112fa0e7836c3303d6384980"
+      },
+      {
+        "path": "final-review-panel.json",
+        "sha256": "d3bb721b123a95bcd52bfe69041b2f683265a04f4854719c4e2b3fe459052f0c"
+      }
+    ],
+    "raw_detail_policy": "Reference IDs and digests only; do not duplicate the 331-item audit narrative in tracked campaign prose."
+  },
+  "repositories": {
+    "zap": {
+      "path": "/Users/bcardarella/projects/zap",
+      "foundation_branch": "security/remediation-wave-0",
+      "foundation_commit": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+      "dirty_at_capture": false
+    },
+    "zig_fork": {
+      "path": "/Users/bcardarella/projects/zig",
+      "foundation_branch": "feat/error-system-phase-0-dbg-var",
+      "foundation_commit": "59fce2f5b430df89f96b6954dfd239e36123a93f",
+      "dirty_at_capture": false
+    }
+  },
+  "status_vocabulary": {
+    "planned": "Seeded but not yet specified.",
+    "specifying": "Invariants, dependencies, exact matrix, repro, and baseline are being frozen.",
+    "test-red": "The failing reproducer/regression test is committed.",
+    "implementing": "Architectural implementation is active on the recorded branch and commit set.",
+    "critic-review": "Implementation is complete for the active commit set and bounded critic review is running.",
+    "blocked": "Progress stopped with a persisted blocker, command, evidence, and next action.",
+    "verified": "All correctness, matrix, performance, evidence, and independent critic gates passed for the recorded commit set."
+  },
+  "architecture_rule": {
+    "zap_policy": "Public semantics, policy, errors/results, limits, protocol state machines, resource APIs, and user-facing capability contracts live in lib/*.zap.",
+    "compiler": "Syntax, macro validation, canonical semantic identity, type/effect/ownership proofs, HIR/IR/ZIR mechanics, and phase verification live in Zap compiler src/*.zig.",
+    "runtime": "Scheduling, synchronization, allocation, runtime-minted capabilities, process state, transactional transport, OS handles, and reactors live in Zap runtime code.",
+    "zig_fork": "Only missing generic ZIR/C-ABI/backend/OS/crypto primitives belong in the fork.",
+    "forbidden": [
+      "Zap-name hardcoding",
+      "generated-Zig fallback",
+      "source-text interpolation",
+      "path reopen after validation",
+      "receiver-side authority upgrade",
+      "representation-based capability",
+      "compatibility weakening",
+      "workaround-only fix"
+    ]
+  },
+  "checkpoint_protocol": {
+    "version": 1,
+    "source_of_truth": "repository_tracked_ledger_wave_and_evidence_commits",
+    "branching": "Named Zap branch per wave/program; paired named fork branch when required.",
+    "commit_sets": "Explicit arrays of Zap, fork, and dependency commits with atomicity and compatibility state.",
+    "tdd": "Commit a failing Zap/Zest, compiler-harness, or fork unit test before implementation.",
+    "commit_frequency": "Commit every coherent milestone and before context/subscription boundaries.",
+    "fork_order": [
+      "generic fork primitive or ABI",
+      "Zap consumer",
+      "Zap ledger and evidence checkpoint"
+    ],
+    "interruption": "Commit coherent partial state, persist status/blocker/next command/evidence, and stop; never rely on transcript or uncommitted work.",
+    "fallback_policy": "No legacy or compatibility fallback remains reachable beside the replacement."
+  },
+  "critic_loop_policy": {
+    "max_iterations_per_program_checkpoint": 3,
+    "required_lenses": [
+      "security",
+      "correctness_ownership_failure_atomicity",
+      "performance_compile_time"
+    ],
+    "stop_conditions": [
+      "all required lenses approve",
+      "blocking finding requires implementation",
+      "evidence is nondeterministic or non-comparable",
+      "required baseline or matrix cell unavailable",
+      "iteration limit reached"
+    ],
+    "persistence_on_stop": [
+      "last command",
+      "artifact URI and digest",
+      "verdict",
+      "blocker",
+      "next action"
+    ],
+    "silent_retry_allowed": false,
+    "verdict_scope": "exact commit set and exact matrix only",
+    "stale_on_relevant_change": true
+  },
+  "wave_order": [
+    {
+      "wave": 0,
+      "slug": "foundation-and-baselines",
+      "purpose": "Durable ledger, evidence rules, executable repro ownership, and compatible performance baselines.",
+      "p0_programs": []
+    },
+    {
+      "wave": 1,
+      "slug": "independent-p0-containment",
+      "purpose": "Independent containment and typed backend/TLS/runtime publication migrations.",
+      "p0_programs": [
+        "P0-08",
+        "P0-11",
+        "P0-12",
+        "P0-13",
+        "P0-16",
+        "P0-17"
+      ]
+    },
+    {
+      "wave": 2,
+      "slug": "authority-and-generations",
+      "purpose": "Shared canonical identity, immutable generation, rooted capability, digest/provenance, and generic fork substrate.",
+      "p0_programs": []
+    },
+    {
+      "wave": 3,
+      "slug": "build-filesystem-cache-daemon",
+      "purpose": "Secure consumers for authenticated toolchains, caches, artifacts, filesystem APIs, and daemon IPC.",
+      "p0_programs": []
+    },
+    {
+      "wave": 4,
+      "slug": "semantic-identity-proof-spine",
+      "purpose": "Canonical identities, explicit control flow, pattern/shape proofs, protocol witnesses, and typed Term.",
+      "p0_programs": [
+        "P0-01",
+        "P0-05",
+        "P0-06",
+        "P0-07",
+        "P0-15"
+      ]
+    },
+    {
+      "wave": 5,
+      "slug": "native-authority-ownership-memory",
+      "purpose": "Primitive authority, manager binding, transactional ownership, checked collections, GC roots, receive reclamation, and stack probing.",
+      "p0_programs": [
+        "P0-02",
+        "P0-03",
+        "P0-09",
+        "P0-10",
+        "P0-14"
+      ]
+    },
+    {
+      "wave": 6,
+      "slug": "scheduler-process-network",
+      "purpose": "Scheduler provenance, blocking effects, fault containment, bounded process control, reactors, and endpoint codecs.",
+      "p0_programs": [
+        "P0-04"
+      ]
+    },
+    {
+      "wave": 7,
+      "slug": "socket-server-tls-lifecycle",
+      "purpose": "Exclusive listeners, bounded admission, lifecycle linearizability, Unix exactness, and complete TLS state/secret handling.",
+      "p0_programs": []
+    },
+    {
+      "wave": 8,
+      "slug": "release-qualification",
+      "purpose": "P2/P3 completion, residual reranking, conformance evidence, and release claim qualification.",
+      "p0_programs": []
+    }
+  ],
+  "performance_baselines": [
+    {
+      "baseline_id": "W0-COMPILE-GENERATIONS",
+      "capture_status": "pending",
+      "harness": "tools/security-remediation-baseline.sh",
+      "scenarios": [
+        "cold_direct",
+        "warm_direct",
+        "snapshot_hit",
+        "daemon_incremental"
+      ],
+      "minimum_samples": 5,
+      "required_fields": [
+        "wall_ns",
+        "user_ns",
+        "sys_ns",
+        "max_rss_bytes",
+        "profile_records",
+        "cache_outcome",
+        "artifact_sha256",
+        "artifact_size_bytes",
+        "host_load",
+        "raw_evidence_uri"
+      ],
+      "comparison_rule": "Fresh archived fixture per repetition; paired/interleaved and identical commits, toolchain digests, target, optimize, manager, gate, and host/load class."
+    },
+    {
+      "baseline_id": "W0-TOOLCHAIN-IDENTITY",
+      "capture_status": "pending",
+      "harness": "tools/toolchain_identity_baseline.zig",
+      "scenarios": [
+        "compiler_cold",
+        "compiler_hit",
+        "zig_lib_cold",
+        "zig_lib_hit"
+      ],
+      "minimum_samples": 5,
+      "required_fields": [
+        "manifest_hit",
+        "files_discovered",
+        "files_hashed",
+        "files_statted",
+        "bytes_hashed",
+        "elapsed_ns",
+        "digest_hex",
+        "manifest_path",
+        "manifest_size_bytes"
+      ]
+    },
+    {
+      "baseline_id": "W0-RUNTIME-CONCURRENCY",
+      "capture_status": "pending",
+      "harnesses": [
+        "bench/concurrency-kernel",
+        "bench/concurrency-copy",
+        "bench/concurrency-baseline/run-baseline.sh"
+      ],
+      "minimum_samples": 5,
+      "required_fields": [
+        "median",
+        "minimum",
+        "p95",
+        "dispersion",
+        "host_load",
+        "raw_evidence_uri"
+      ]
+    },
+    {
+      "baseline_id": "W0-MM-CODESIZE",
+      "capture_status": "pending",
+      "harnesses": [
+        "bench/mm-codesize",
+        "script_fixtures/run_custom_manager_proof.sh"
+      ],
+      "minimum_samples": 5,
+      "required_fields": [
+        "compile_time_ns",
+        "max_rss_bytes",
+        "artifact_size_bytes",
+        "text_size_bytes",
+        "allocation_balance"
+      ]
+    },
+    {
+      "baseline_id": "W0-TLS-RESOLVER",
+      "capture_status": "pending",
+      "harnesses": [
+        "test/tls_test.zap",
+        "test/concurrency/tls_server_test.zap",
+        "src/runtime/concurrency/socket_io.zig",
+        "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Server_test.zig",
+        "/Users/bcardarella/projects/zig/tools/bogo/run.sh"
+      ],
+      "minimum_samples": 5,
+      "required_fields": [
+        "latency_ns",
+        "deadline_overshoot_ns",
+        "fd_delta",
+        "pool_counters",
+        "flight_or_chain_bytes",
+        "raw_evidence_uri"
+      ]
+    },
+    {
+      "baseline_id": "W0-ATOM-RUNTIMEINFO",
+      "capture_status": "pending",
+      "harnesses": [
+        "test/zap/atom_test.zap",
+        "test/concurrency/runtime_info_test.zap",
+        "planned contention and latency probes"
+      ],
+      "minimum_samples": 5,
+      "required_fields": [
+        "p50_ns",
+        "p95_ns",
+        "p99_ns",
+        "throughput_per_s",
+        "retained_bytes",
+        "race_or_failure_count",
+        "raw_evidence_uri"
+      ]
+    }
+  ],
+  "programs": [
+    {
+      "id": "P0-01",
+      "title": "Rebuild recoverable raises as immediate process-owned control flow",
+      "priority": "P0",
+      "wave": 4,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM01-001",
+          "RM08-01"
+        ],
+        "source_campaign_ids": [
+          "R0057",
+          "R0187"
+        ],
+        "candidate_ids": [
+          "V026",
+          "V199",
+          "V361"
+        ],
+        "verification_ids": [
+          "V026",
+          "V199",
+          "V361"
+        ],
+        "critic_job_ids": [
+          "J669",
+          "J670",
+          "J671",
+          "J306",
+          "J307",
+          "J308",
+          "J867",
+          "J868",
+          "J869"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-01",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-01:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-02-A",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-01",
+          "summary": "Canonical declaration, function, and binding identities must survive the explicit CFG migration."
+        },
+        {
+          "program_id": "P0-10",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-01",
+          "summary": "Raise transport and compiler-only native authority share abnormal-control provenance."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "lib/kernel.zap",
+          "lib/error.zap",
+          "src/hir.zig",
+          "src/ir.zig",
+          "src/zir_builder.zig",
+          "src/runtime.zig",
+          "src/runtime/concurrency/scheduler.zig"
+        ],
+        "fork_paths": [
+          "src/zir_builder.zig"
+        ],
+        "trust_boundaries": [
+          "safe_source_to_control_flow",
+          "process_heap_ownership"
+        ],
+        "claims_blocked": [
+          "abortive raise semantics",
+          "safe-source control-flow soundness",
+          "process-owned Error isolation"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "conditional_generic_fork_mechanics_only",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-4-p0-01-abortive-raises",
+        "fork_branch": "security/remediation-wave-4-p0-01-abortive-raises-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-01-TEST-01",
+          "kind": "program_specific",
+          "path": "test/pub_error_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-01-TEST-02",
+          "kind": "program_specific",
+          "path": "test/fixtures/try_rescue/",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-01-TEST-03",
+          "kind": "program_specific",
+          "path": "test/fixtures/raise_cross_fn/",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-01-TEST-04",
+          "kind": "program_specific",
+          "path": "test/fixtures/raise_closure/",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-01-TEST-05",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-01-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC",
+            "Memory.Tracking",
+            "heterogeneous affected managers"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-RUNTIME-CONCURRENCY"
+        ],
+        "metric_ids": [
+          "frontend_phase_ms",
+          "runtime_raise_latency_ns",
+          "cleanup_balance",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J669",
+          "J670",
+          "J671",
+          "J306",
+          "J307",
+          "J308",
+          "J867",
+          "J868",
+          "J869"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-01:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-4-p0-01-abortive-raises",
+        "fork_branch": "security/remediation-wave-4-p0-01-abortive-raises-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Write the wave specification for explicit nonreturning raise edges, landing pads, process ownership, and cleanup, then commit the first failing direct/transitive raise test.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-01\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Do not preserve the returning pending-error convention as a compatibility path."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-02",
+      "title": "Make mailbox transport authoritative and native resources capability-typed",
+      "priority": "P0",
+      "wave": 5,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM01-002",
+          "RM02-02"
+        ],
+        "source_campaign_ids": [
+          "R0490",
+          "R0304",
+          "R0303",
+          "R0378"
+        ],
+        "candidate_ids": [
+          "V016",
+          "V034",
+          "V035",
+          "V036",
+          "V071"
+        ],
+        "verification_ids": [
+          "V016",
+          "V034",
+          "V035",
+          "V036",
+          "V071"
+        ],
+        "critic_job_ids": [
+          "J016",
+          "J017",
+          "J018",
+          "J039",
+          "J040",
+          "J041",
+          "J042",
+          "J043",
+          "J044",
+          "J045",
+          "J046",
+          "J047",
+          "J111",
+          "J112",
+          "J113"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-02",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-02:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-02-A",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-02",
+          "summary": "Producer schema and callable identities must be canonical."
+        },
+        {
+          "program_id": "P1-PROG-03",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-02",
+          "summary": "Manager and relocation-domain authority must exist before zero-copy adoption."
+        },
+        {
+          "program_id": "P0-15",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-02",
+          "summary": "Recursive Term descriptors and transport schemas must agree."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "lib/blob.zap",
+          "src/types.zig",
+          "src/runtime.zig",
+          "src/runtime/concurrency/abi.zig",
+          "src/runtime/concurrency/blob.zig",
+          "lib/pid.zap",
+          "lib/process.zap",
+          "src/runtime/concurrency/mailbox.zig",
+          "src/runtime/concurrency/socket_table.zig",
+          "test/concurrency/function_send_test.zap"
+        ],
+        "fork_paths": [
+          "src/zir_api.zig"
+        ],
+        "trust_boundaries": [
+          "process_message_transport",
+          "native_resource_authority",
+          "manager_relocation"
+        ],
+        "claims_blocked": [
+          "unforgeable native resources",
+          "typed message safety",
+          "failure-atomic ownership transfer"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "conditional_generic_fork_mechanics_only",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-5-p0-02-typed-transport",
+        "fork_branch": "security/remediation-wave-5-p0-02-typed-transport-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-02-TEST-01",
+          "kind": "program_specific",
+          "path": "test/concurrency/function_send_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-02-TEST-02",
+          "kind": "program_specific",
+          "path": "test/concurrency/socket_handoff_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-02-TEST-03",
+          "kind": "program_specific",
+          "path": "test/concurrency/two_manager_proof_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-02-TEST-04",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/mailbox.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-02-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC",
+            "Memory.Tracking",
+            "Memory.Arena",
+            "compatible custom managers"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-RUNTIME-CONCURRENCY",
+          "W0-MM-CODESIZE"
+        ],
+        "metric_ids": [
+          "message_latency_ns",
+          "message_throughput_per_s",
+          "copy_move_crossover_bytes",
+          "allocation_balance"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J016",
+          "J017",
+          "J018",
+          "J039",
+          "J040",
+          "J041",
+          "J042",
+          "J043",
+          "J044",
+          "J045",
+          "J046",
+          "J047",
+          "J111",
+          "J112",
+          "J113"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-02:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-5-p0-02-typed-transport",
+        "fork_branch": "security/remediation-wave-5-p0-02-typed-transport-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Specify sealed nominal resources, canonical producer schemas, manager relocation domains, and two-phase receive before committing forged-resource and callable tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-02\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Slot/generation bits and structural resource fields are identity data, never authorization."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-03",
+      "title": "Validate collection indices in their original integer domain",
+      "priority": "P0",
+      "wave": 5,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM02-01"
+        ],
+        "source_campaign_ids": [
+          "R0081",
+          "R0306"
+        ],
+        "candidate_ids": [
+          "V028"
+        ],
+        "verification_ids": [
+          "V028"
+        ],
+        "critic_job_ids": [
+          "J032",
+          "J033",
+          "J034"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-03",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-03:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [],
+      "scope": {
+        "zap_paths": [
+          "lib/list.zap",
+          "src/runtime.zig",
+          "src/arc_ownership.zig"
+        ],
+        "fork_paths": [
+          "src/codegen/llvm/FuncGen.zig"
+        ],
+        "trust_boundaries": [
+          "safe_source_to_native_memory"
+        ],
+        "claims_blocked": [
+          "safe collection mutation",
+          "mode-independent collection semantics"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "not_expected",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-5-p0-03-collection-indices",
+        "fork_branch": null,
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-03-TEST-01",
+          "kind": "program_specific",
+          "path": "test/zap/list_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-03-TEST-02",
+          "kind": "program_specific",
+          "path": "test/generic_list_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-03-TEST-03",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-03-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC",
+            "Memory.Tracking"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-MM-CODESIZE"
+        ],
+        "metric_ids": [
+          "collection_operation_latency_ns",
+          "artifact_size_bytes",
+          "allocation_balance"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J032",
+          "J033",
+          "J034"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-03:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-5-p0-03-collection-indices",
+        "fork_branch": null,
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Commit failing original-i64-domain get/set/slice/take/drop tests across all optimization modes before changing conversions.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-03\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Validation must dominate narrowing and ARC uniqueness rewrites in every optimization mode."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-04",
+      "title": "Enforce scheduler provenance and transitive blocking effects",
+      "priority": "P0",
+      "wave": 6,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM02-03"
+        ],
+        "source_campaign_ids": [
+          "R0001",
+          "R0308",
+          "R0409"
+        ],
+        "candidate_ids": [
+          "V022",
+          "V040",
+          "V043",
+          "V048"
+        ],
+        "verification_ids": [
+          "V022",
+          "V040",
+          "V043",
+          "V048"
+        ],
+        "critic_job_ids": [
+          "J024",
+          "J025",
+          "J026",
+          "J052",
+          "J053",
+          "J054",
+          "J061",
+          "J070",
+          "J071",
+          "J072"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-04",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-04:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-PROG-04",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-04",
+          "summary": "The scheduler/process control plane owns execution provenance and blocking domains."
+        },
+        {
+          "program_id": "P0-09",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-04",
+          "summary": "Scheduler-owned roots and GC admission share process execution provenance."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "lib/process.zap",
+          "src/runtime.zig",
+          "src/runtime/concurrency/abi.zig",
+          "src/runtime/concurrency/scheduler.zig",
+          "src/runtime/concurrency/blocking_pool.zig"
+        ],
+        "fork_paths": [],
+        "trust_boundaries": [
+          "scheduler_owner_state",
+          "blocking_worker_to_process_runtime"
+        ],
+        "claims_blocked": [
+          "scheduler liveness",
+          "authenticated runtime entry",
+          "process fault containment"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "not_expected",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-6-p0-04-scheduler-effects",
+        "fork_branch": null,
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-04-TEST-01",
+          "kind": "program_specific",
+          "path": "test/concurrency/process_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-04-TEST-02",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/adversarial_stress.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-04-TEST-03",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/blocking_pool.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-04-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC",
+            "Memory.Tracking"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-RUNTIME-CONCURRENCY"
+        ],
+        "metric_ids": [
+          "spawn_latency_ns",
+          "scheduler_throughput_per_s",
+          "blocking_deadline_overshoot_ns",
+          "max_rss_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J024",
+          "J025",
+          "J026",
+          "J052",
+          "J053",
+          "J054",
+          "J061",
+          "J070",
+          "J071",
+          "J072"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-04:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-6-p0-04-scheduler-effects",
+        "fork_branch": null,
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Specify scheduler provenance classes and transitive blocking effects, then commit compile-fail and off-core bypass tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-04\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Missing scheduler TLS must fail closed and must never imply bootstrap authority."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-05",
+      "title": "Make protocol coherence and existential dispatch witness-based",
+      "priority": "P0",
+      "wave": 4,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM06-13",
+          "RM18-003"
+        ],
+        "source_campaign_ids": [
+          "R0186",
+          "R0156",
+          "R0172",
+          "R0157",
+          "R0099",
+          "R0559",
+          "R0226",
+          "R0523"
+        ],
+        "candidate_ids": [
+          "V142",
+          "V147",
+          "V150",
+          "V157",
+          "V458",
+          "V459",
+          "V484",
+          "V485",
+          "V495"
+        ],
+        "verification_ids": [
+          "V142",
+          "V147",
+          "V150",
+          "V157",
+          "V458",
+          "V459",
+          "V484",
+          "V485",
+          "V495"
+        ],
+        "critic_job_ids": [
+          "J217",
+          "J218",
+          "J219",
+          "J229",
+          "J230",
+          "J231",
+          "J233",
+          "J234",
+          "J235",
+          "J679",
+          "J680",
+          "J681",
+          "J539",
+          "J540",
+          "J541",
+          "J542",
+          "J573",
+          "J574",
+          "J572",
+          "J575",
+          "J576",
+          "J577",
+          "J585",
+          "J586",
+          "J587"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-05",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-05:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-02-A",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-05",
+          "summary": "ImplId, TypeId, FunctionId, package, and emitted symbol identities must be canonical."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/collector.zig",
+          "src/scope.zig",
+          "src/types.zig",
+          "src/hir.zig",
+          "src/monomorphize.zig",
+          "src/ir.zig",
+          "src/zir_builder.zig",
+          "src/runtime.zig"
+        ],
+        "fork_paths": [
+          "src/zir_api.zig"
+        ],
+        "trust_boundaries": [
+          "nominal_type_to_native_dispatch",
+          "package_visibility"
+        ],
+        "claims_blocked": [
+          "nominal protocol coherence",
+          "safe existential dispatch"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "conditional_generic_fork_mechanics_only",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-4-p0-05-protocol-witnesses",
+        "fork_branch": "security/remediation-wave-4-p0-05-protocol-witnesses-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-05-TEST-01",
+          "kind": "program_specific",
+          "path": "test/protocol_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-05-TEST-02",
+          "kind": "program_specific",
+          "path": "test/zap/protocol_box_composite_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-05-TEST-03",
+          "kind": "program_specific",
+          "path": "test/zap/parametric_multiparam_protocol_box_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-05-TEST-04",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-05-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC",
+            "Memory.Tracking"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-MM-CODESIZE"
+        ],
+        "metric_ids": [
+          "frontend_phase_ms",
+          "monomorphize_ms",
+          "protocol_dispatch_ns",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J217",
+          "J218",
+          "J219",
+          "J229",
+          "J230",
+          "J231",
+          "J233",
+          "J234",
+          "J235",
+          "J679",
+          "J680",
+          "J681",
+          "J539",
+          "J540",
+          "J541",
+          "J542",
+          "J573",
+          "J574",
+          "J572",
+          "J575",
+          "J576",
+          "J577",
+          "J585",
+          "J586",
+          "J587"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-05:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-4-p0-05-protocol-witnesses",
+        "fork_branch": "security/remediation-wave-4-p0-05-protocol-witnesses-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Specify canonical ImplId/method witnesses and atomic coherence, then commit overlap, visibility, ABI, and existential mismatch tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-05\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Runtime vtable checks are defense in depth; source mismatches must fail before emission."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-06",
+      "title": "Require exact tuple-shape proofs before native extraction",
+      "priority": "P0",
+      "wave": 4,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM08-02"
+        ],
+        "source_campaign_ids": [
+          "R0204"
+        ],
+        "candidate_ids": [
+          "V216"
+        ],
+        "verification_ids": [
+          "V216"
+        ],
+        "critic_job_ids": [
+          "J335",
+          "J336",
+          "J337"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-06",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-06:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-02-A",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-06",
+          "summary": "Exact tuple identity and extraction proofs must use canonical type identities."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/hir.zig",
+          "src/ir.zig",
+          "src/zir_builder.zig"
+        ],
+        "fork_paths": [
+          "lib/std/zig/Zir.zig",
+          "src/Sema.zig"
+        ],
+        "trust_boundaries": [
+          "dynamic_shape_to_native_extraction"
+        ],
+        "claims_blocked": [
+          "safe dynamic tuple matching",
+          "proof-dominated native extraction"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "conditional_generic_fork_mechanics_only",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-4-p0-06-tuple-proofs",
+        "fork_branch": "security/remediation-wave-4-p0-06-tuple-proofs-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-06-TEST-01",
+          "kind": "program_specific",
+          "path": "test/tuple_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-06-TEST-02",
+          "kind": "program_specific",
+          "path": "test/zap/tagged_tuple_type_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-06-TEST-03",
+          "kind": "program_specific",
+          "path": "test/zap/union_tuple_payload_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-06-TEST-04",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-06-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS"
+        ],
+        "metric_ids": [
+          "frontend_phase_ms",
+          "ir_generation_ms",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J335",
+          "J336",
+          "J337"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-06:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-4-p0-06-tuple-proofs",
+        "fork_branch": "security/remediation-wave-4-p0-06-tuple-proofs-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Commit failing tuple kind/arity mismatch and extraction-dominance tests before changing HIR/IR/ZIR.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-06\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "A compiler non-crash is insufficient; mismatches must take ordinary pattern failure or a controlled diagnostic."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-07",
+      "title": "Preserve lexical pin identity and row-local pattern equality",
+      "priority": "P0",
+      "wave": 4,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM13-03"
+        ],
+        "source_campaign_ids": [
+          "R0506",
+          "R0131"
+        ],
+        "candidate_ids": [
+          "V343"
+        ],
+        "verification_ids": [
+          "V343"
+        ],
+        "critic_job_ids": [
+          "J840",
+          "J841",
+          "J842"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-07",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-07:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-02-A",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-07",
+          "summary": "Lexical pins require compiler-minted BindingId identity."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/resolver.zig",
+          "src/hir.zig",
+          "src/ir.zig",
+          "src/scope.zig"
+        ],
+        "fork_paths": [],
+        "trust_boundaries": [
+          "lexical_binding_to_authorization_control_flow"
+        ],
+        "claims_blocked": [
+          "hygienic pattern authorization",
+          "row-local pattern equality"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "not_expected",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-4-p0-07-pattern-identity",
+        "fork_branch": null,
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-07-TEST-01",
+          "kind": "program_specific",
+          "path": "test/pattern_matching_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-07-TEST-02",
+          "kind": "program_specific",
+          "path": "test/binary_pattern_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-07-TEST-03",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-07-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS"
+        ],
+        "metric_ids": [
+          "frontend_phase_ms",
+          "ir_generation_ms",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J840",
+          "J841",
+          "J842"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-07:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-4-p0-07-pattern-identity",
+        "fork_branch": null,
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Specify BindingId and row/path proof environments, then commit cross-row pin/guard authorization tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-07\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Do not key pin identity or row equality by source text."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-08",
+      "title": "Eliminate Zap-to-Zig synthetic-source injection",
+      "priority": "P0",
+      "wave": 1,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM09-01"
+        ],
+        "source_campaign_ids": [
+          "R0206",
+          "R0260",
+          "R0025"
+        ],
+        "candidate_ids": [
+          "V223",
+          "V226",
+          "V244"
+        ],
+        "verification_ids": [
+          "V223",
+          "V226",
+          "V244"
+        ],
+        "critic_job_ids": [
+          "J352",
+          "J353",
+          "J354",
+          "J357",
+          "J358",
+          "J359",
+          "J695",
+          "J696",
+          "J697"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-08",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-08:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-05-F",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-08",
+          "summary": "Typed declaration construction and the closed native boundary must share one deny-by-default authority model without blocking the independent Wave 1 migration."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/lexer.zig",
+          "src/parser.zig",
+          "src/macro_eval.zig",
+          "src/ast_data.zig",
+          "src/types.zig",
+          "src/ir.zig",
+          "src/zir_builder.zig"
+        ],
+        "fork_paths": [
+          "src/zir_api.zig"
+        ],
+        "trust_boundaries": [
+          "lower_trust_source_to_native_artifact"
+        ],
+        "claims_blocked": [
+          "trusted source-to-native lowering",
+          "artifact integrity from lower-trust source"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "required_generic_fork_mechanics",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-1-p0-08-typed-zir-declarations",
+        "fork_branch": "security/remediation-wave-1-p0-08-typed-zir-declarations-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-08-TEST-01",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-08-TEST-02",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/src/zir_api.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-08-TEST-03",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/src/zir_builder.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-08-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-TOOLCHAIN-IDENTITY"
+        ],
+        "metric_ids": [
+          "frontend_phase_ms",
+          "zir_emission_ms",
+          "toolchain_files_hashed",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J352",
+          "J353",
+          "J354",
+          "J357",
+          "J358",
+          "J359",
+          "J695",
+          "J696",
+          "J697"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-08:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-1-p0-08-typed-zir-declarations",
+        "fork_branch": "security/remediation-wave-1-p0-08-typed-zir-declarations-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Design the paired generic typed declaration API and commit source-injection negative tests before removing every synthetic-source path.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-08\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "No generated-Zig or source-text fallback may coexist with the typed path; fork APIs must remain Zap-name agnostic."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-09",
+      "title": "Make tracing-GC root coverage explicit and fail closed",
+      "priority": "P0",
+      "wave": 5,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM11-001"
+        ],
+        "source_campaign_ids": [
+          "R0491"
+        ],
+        "candidate_ids": [
+          "V295"
+        ],
+        "verification_ids": [
+          "V295"
+        ],
+        "critic_job_ids": [
+          "J767",
+          "J768",
+          "J769"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-09",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-09:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-PROG-03",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-09",
+          "summary": "Tracing admission and lifecycle must use authoritative manager profiles."
+        },
+        {
+          "program_id": "P1-PROG-04",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-09",
+          "summary": "Scheduler-owned root providers and GC admission must share process execution provenance across the Wave 5/6 boundary."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/memory/driver.zig",
+          "src/memory/gc/manager.zig",
+          "src/runtime/concurrency/abi.zig"
+        ],
+        "fork_paths": [
+          "src/zir_api.zig"
+        ],
+        "trust_boundaries": [
+          "traced_manager_to_live_native_memory"
+        ],
+        "claims_blocked": [
+          "tracing-GC memory safety",
+          "complete root coverage"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "conditional_generic_fork_mechanics_only",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-5-p0-09-gc-root-proof",
+        "fork_branch": "security/remediation-wave-5-p0-09-gc-root-proof-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-09-TEST-01",
+          "kind": "program_specific",
+          "path": "src/memory/gc/manager.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-09-TEST-02",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/adversarial_stress.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-09-TEST-03",
+          "kind": "program_specific",
+          "path": "script_fixtures/run_custom_manager_proof.sh",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-09-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "tracing manager",
+            "Memory.ARC negative control"
+          ],
+          "concurrency_gate": [
+            "on",
+            "off_negative_control"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-RUNTIME-CONCURRENCY",
+          "W0-MM-CODESIZE"
+        ],
+        "metric_ids": [
+          "gc_pause_ns",
+          "allocation_throughput_per_s",
+          "max_rss_bytes",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J767",
+          "J768",
+          "J769"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-09:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-5-p0-09-gc-root-proof",
+        "fork_branch": "security/remediation-wave-5-p0-09-gc-root-proof-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Specify root-provider admission and fail-closed collection outcomes, then commit missing-root and guarded-memory tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-09\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Fail-closed non-sweeping behavior must also have a bounded recovery policy."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-10",
+      "title": "Seal native primitive authority and make receive reclamation proof-bearing",
+      "priority": "P0",
+      "wave": 5,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM13-01",
+          "RM13-02",
+          "RM18-001"
+        ],
+        "source_campaign_ids": [
+          "R0555",
+          "R0277",
+          "R0049",
+          "R0240",
+          "R0185",
+          "R0224"
+        ],
+        "candidate_ids": [
+          "V341",
+          "V521",
+          "V003",
+          "V200",
+          "V473",
+          "V474",
+          "V496"
+        ],
+        "verification_ids": [
+          "V341",
+          "V521",
+          "V003",
+          "V200",
+          "V473",
+          "V474",
+          "V496"
+        ],
+        "critic_job_ids": [
+          "J837",
+          "J838",
+          "J839",
+          "J625",
+          "J627",
+          "J626",
+          "J003",
+          "J004",
+          "J005",
+          "J309",
+          "J310",
+          "J311",
+          "J556",
+          "J557",
+          "J558",
+          "J559",
+          "J560",
+          "J561",
+          "J588",
+          "J589",
+          "J590"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-10",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-10:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P0-01",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-10",
+          "summary": "Receive cleanup must be re-derived over explicit normal and abnormal CFG predecessors."
+        },
+        {
+          "program_id": "P1-05-F",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-10",
+          "summary": "Compiler-only lifecycle operations require the closed primitive manifest."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/receive_reset.zig",
+          "src/types.zig",
+          "src/hir.zig",
+          "src/ir.zig",
+          "src/zir_builder.zig",
+          "src/runtime/concurrency/abi.zig",
+          "src/runtime.zig",
+          "src/capability_inference.zig",
+          "src/runtime/concurrency/signal.zig",
+          "lib/supervisor.zap"
+        ],
+        "fork_paths": [
+          "lib/std/heap/ArenaAllocator.zig"
+        ],
+        "trust_boundaries": [
+          "safe_source_to_compiler_only_primitive",
+          "receive_arena_ownership"
+        ],
+        "claims_blocked": [
+          "closed native primitive authority",
+          "safe receive-arena reclamation"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "conditional_generic_fork_mechanics_only",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-5-p0-10-native-authority-receive-reset",
+        "fork_branch": "security/remediation-wave-5-p0-10-native-authority-receive-reset-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-10-TEST-01",
+          "kind": "program_specific",
+          "path": "test/socket_recv_arena_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-10-TEST-02",
+          "kind": "program_specific",
+          "path": "test/concurrency/two_manager_proof_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-10-TEST-03",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-10-TEST-04",
+          "kind": "program_specific",
+          "path": "src/receive_reset.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-10-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC",
+            "Memory.Tracking",
+            "Memory.Arena",
+            "affected custom managers"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-RUNTIME-CONCURRENCY",
+          "W0-MM-CODESIZE"
+        ],
+        "metric_ids": [
+          "receive_latency_ns",
+          "reset_latency_ns",
+          "allocation_balance",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J837",
+          "J838",
+          "J839",
+          "J625",
+          "J627",
+          "J626",
+          "J003",
+          "J004",
+          "J005",
+          "J309",
+          "J310",
+          "J311",
+          "J556",
+          "J557",
+          "J558",
+          "J559",
+          "J560",
+          "J561",
+          "J588",
+          "J589",
+          "J590"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-10:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-5-p0-10-native-authority-receive-reset",
+        "fork_branch": "security/remediation-wave-5-p0-10-native-authority-receive-reset-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Sequence primitive sealing before receive-reset migration, then commit source-callable primitive and stale-watermark reproducers.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-10\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Do not hardcode Kernel or runtime function names to protect compiler-only authority."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-11",
+      "title": "Replace the global atom list with a bounded linearizable interner",
+      "priority": "P0",
+      "wave": 1,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM14-01"
+        ],
+        "source_campaign_ids": [
+          "R0333",
+          "R0410",
+          "R0357"
+        ],
+        "candidate_ids": [
+          "V082",
+          "V344",
+          "V379"
+        ],
+        "verification_ids": [
+          "V082",
+          "V344",
+          "V379"
+        ],
+        "critic_job_ids": [
+          "J133",
+          "J134",
+          "J135",
+          "J843",
+          "J844",
+          "J845",
+          "J888",
+          "J889",
+          "J890"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-11",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-11:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P0-10",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-11",
+          "summary": "Internal bootstrap reason identities must be frozen without exposing mutable atom authority."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/runtime.zig",
+          "src/runtime/concurrency/scheduler_pool.zig",
+          "src/runtime/concurrency/scheduler.zig",
+          "lib/string.zap",
+          "src/zir_builder.zig"
+        ],
+        "fork_paths": [],
+        "trust_boundaries": [
+          "concurrent_processes_to_global_atom_identity"
+        ],
+        "claims_blocked": [
+          "stable atom identity under concurrency",
+          "bounded dynamic atom policy"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "not_expected",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-1-p0-11-atom-interner",
+        "fork_branch": null,
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-11-TEST-01",
+          "kind": "program_specific",
+          "path": "test/zap/atom_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-11-TEST-02",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/adversarial_stress.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-11-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-ATOM-RUNTIMEINFO"
+        ],
+        "metric_ids": [
+          "atom_intern_existing_ns",
+          "atom_intern_new_ns",
+          "atom_throughput_per_s",
+          "retained_atom_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J133",
+          "J134",
+          "J135",
+          "J843",
+          "J844",
+          "J845",
+          "J888",
+          "J889",
+          "J890"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-11:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-1-p0-11-atom-interner",
+        "fork_branch": null,
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Commit atom concurrency, collision, quota, OOM, and existing-only decode reproducers before replacing the registry.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-11\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "OOM must remain distinct from atom zero and dynamic atom growth must be quota-bound."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-12",
+      "title": "Publish RuntimeInfo as immutable retained snapshot generations",
+      "priority": "P0",
+      "wave": 1,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM15-13"
+        ],
+        "source_campaign_ids": [
+          "R0423",
+          "R0358"
+        ],
+        "candidate_ids": [
+          "V381"
+        ],
+        "verification_ids": [
+          "V381"
+        ],
+        "critic_job_ids": [
+          "J423",
+          "J424",
+          "J425"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-12",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-12:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [],
+      "scope": {
+        "zap_paths": [
+          "src/runtime/concurrency/abi.zig",
+          "lib/runtime_info.zap"
+        ],
+        "fork_paths": [
+          "lib/std/array_list.zig"
+        ],
+        "trust_boundaries": [
+          "concurrent_observers_to_global_runtime_snapshot"
+        ],
+        "claims_blocked": [
+          "race-free RuntimeInfo observation",
+          "immutable runtime snapshots"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "not_expected",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-1-p0-12-runtime-info-snapshots",
+        "fork_branch": null,
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-12-TEST-01",
+          "kind": "program_specific",
+          "path": "test/concurrency/runtime_info_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-12-TEST-02",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/adversarial_stress.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-12-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-ATOM-RUNTIMEINFO"
+        ],
+        "metric_ids": [
+          "runtime_info_capture_ns",
+          "runtime_info_getter_ns",
+          "capture_allocation_bytes",
+          "max_rss_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J423",
+          "J424",
+          "J425"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-12:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-1-p0-12-runtime-info-snapshots",
+        "fork_branch": null,
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Commit concurrent capture/reader, process-exit, stale-generation, and guarded-unmap reproducers before changing publication.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-12\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Readers must retain one immutable generation through a whole-record copy."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-13",
+      "title": "Unify and bound hostname resolution end to end",
+      "priority": "P0",
+      "wave": 1,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM17-001"
+        ],
+        "source_campaign_ids": [
+          "R0557",
+          "R0071"
+        ],
+        "candidate_ids": [
+          "V430"
+        ],
+        "verification_ids": [
+          "V430"
+        ],
+        "critic_job_ids": [
+          "J508",
+          "J509",
+          "J510"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-13",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-13:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P0-16",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-13",
+          "summary": "Resolver hostname semantics and TLS DNS/IP reference identity must not diverge."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/runtime/concurrency/socket_io.zig",
+          "src/runtime/concurrency/resolver_pool.zig",
+          "src/runtime/concurrency/abi.zig"
+        ],
+        "fork_paths": [
+          "lib/std/Io/net/HostName.zig",
+          "lib/std/Io/Threaded.zig",
+          "lib/std/Io.zig"
+        ],
+        "trust_boundaries": [
+          "hostname_and_dns_to_native_resolver",
+          "resolver_worker_liveness"
+        ],
+        "claims_blocked": [
+          "bounded hostname resolution",
+          "resolver memory and liveness safety"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "required_generic_fork_mechanics",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-1-p0-13-resolver-bounds",
+        "fork_branch": "security/remediation-wave-1-p0-13-resolver-bounds-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-13-TEST-01",
+          "kind": "program_specific",
+          "path": "test/concurrency/socket_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-13-TEST-02",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/resolver_pool.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-13-TEST-03",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/socket_io.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-13-TEST-04",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/lib/std/Io/net/HostName.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-13-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-TLS-RESOLVER"
+        ],
+        "metric_ids": [
+          "resolver_latency_ns",
+          "deadline_overshoot_ns",
+          "peak_resolver_slots",
+          "healthy_io_latency_ns"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J508",
+          "J509",
+          "J510"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-13:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-1-p0-13-resolver-bounds",
+        "fork_branch": "security/remediation-wave-1-p0-13-resolver-bounds-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Commit 253/254/255 hostname boundary and over-cap producer/terminal-closure tests across Zap and fork backends.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-13\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Producer result limits and terminal stream closure must prevent worker deadlock before consumer drain."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-14",
+      "title": "Guarantee stack-clash protection for every fiber-executed object",
+      "priority": "P0",
+      "wave": 5,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM17-002"
+        ],
+        "source_campaign_ids": [
+          "R0556"
+        ],
+        "candidate_ids": [
+          "V449"
+        ],
+        "verification_ids": [
+          "V449"
+        ],
+        "critic_job_ids": [
+          "J532",
+          "J533",
+          "J534"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-14",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-14:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [],
+      "scope": {
+        "zap_paths": [
+          "src/runtime/concurrency/stack_pool.zig",
+          "src/zir_builder.zig"
+        ],
+        "fork_paths": [
+          "src/codegen/llvm.zig",
+          "src/zir_api.zig"
+        ],
+        "trust_boundaries": [
+          "safe_source_stack_frame_to_adjacent_fiber_memory"
+        ],
+        "claims_blocked": [
+          "fiber stack isolation",
+          "cross-process stack-clash protection"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "required_generic_fork_mechanics",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
+        "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-14-TEST-01",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/stack_pool.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-14-TEST-02",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-14-TEST-03",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/src/codegen/llvm.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-14-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "single_core",
+            "multi_core"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-RUNTIME-CONCURRENCY"
+        ],
+        "metric_ids": [
+          "function_prologue_size_bytes",
+          "deep_frame_latency_ns",
+          "fiber_stack_rss_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J532",
+          "J533",
+          "J534"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-14:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
+        "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Specify mandatory all-root stack-check policy and fork AArch64 probing, then commit prologue and adjacent-fiber guard tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-14\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Every separately linked object that can execute on a fiber must inherit the effective stack-check policy."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-15",
+      "title": "Make Term a total recursively typed ownership-sound existential",
+      "priority": "P0",
+      "wave": 4,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM18-002"
+        ],
+        "source_campaign_ids": [
+          "R0143",
+          "R0225",
+          "R0362"
+        ],
+        "candidate_ids": [
+          "V475",
+          "V491",
+          "V492",
+          "V497"
+        ],
+        "verification_ids": [
+          "V475",
+          "V491",
+          "V492",
+          "V497"
+        ],
+        "critic_job_ids": [
+          "J562",
+          "J580",
+          "J581",
+          "J582",
+          "J583",
+          "J591",
+          "J592",
+          "J593"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-15",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-15:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P1-02-A",
+          "kind": "requires",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-15",
+          "summary": "Recursive descriptors derive from canonical Zap TypeId identity."
+        },
+        {
+          "program_id": "P1-PROG-03",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-15",
+          "summary": "Term descriptors and lifecycle must remain compatible with the manager-authority work that follows in Wave 5."
+        },
+        {
+          "program_id": "P0-05",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-15",
+          "summary": "Protocol existentials and Term descriptors must preserve compatible exact type identity."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/types.zig",
+          "src/hir.zig",
+          "src/zir_builder.zig",
+          "src/runtime.zig",
+          "src/memory/arc/manager.zig",
+          "lib/map.zap"
+        ],
+        "fork_paths": [],
+        "trust_boundaries": [
+          "erased_term_to_native_type_and_ownership"
+        ],
+        "claims_blocked": [
+          "type-safe Term erasure and recovery",
+          "ownership-sound recursive existentials"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "not_expected",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-4-p0-15-typed-term",
+        "fork_branch": null,
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-15-TEST-01",
+          "kind": "program_specific",
+          "path": "test/zap/protocol_box_composite_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-15-TEST-02",
+          "kind": "program_specific",
+          "path": "test/zap/list_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-15-TEST-03",
+          "kind": "program_specific",
+          "path": "test/concurrency/two_manager_proof_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-15-TEST-04",
+          "kind": "program_specific",
+          "path": "src/zir_integration_tests.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-15-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC",
+            "Memory.Tracking",
+            "affected custom managers"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-MM-CODESIZE"
+        ],
+        "metric_ids": [
+          "frontend_phase_ms",
+          "term_operation_latency_ns",
+          "allocation_balance",
+          "artifact_size_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J562",
+          "J580",
+          "J581",
+          "J582",
+          "J583",
+          "J591",
+          "J592",
+          "J593"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-15:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-4-p0-15-typed-term",
+        "fork_branch": null,
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Specify recursive TypeId-derived descriptors and directional unwraps, then commit aggregate reinterpretation and lifecycle tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-15\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Layouts and lifecycle vtables cannot substitute for recursive semantic type identity."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-16",
+      "title": "Build authoritative TLS path and reference-identity validation",
+      "priority": "P0",
+      "wave": 1,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM20-04"
+        ],
+        "source_campaign_ids": [
+          "R0144",
+          "R0541",
+          "R0548"
+        ],
+        "candidate_ids": [
+          "V525",
+          "V532",
+          "V533"
+        ],
+        "verification_ids": [
+          "V525",
+          "V532",
+          "V533"
+        ],
+        "critic_job_ids": [
+          "J631",
+          "J632",
+          "J633",
+          "J650",
+          "J651"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-16",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-16:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [
+        {
+          "program_id": "P0-13",
+          "kind": "coordinates_with",
+          "state": "open",
+          "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-16",
+          "summary": "TLS DNS names consume the same checked hostname contract while IP identity remains distinct."
+        }
+      ],
+      "scope": {
+        "zap_paths": [
+          "src/runtime/concurrency/socket_io.zig",
+          "lib/tls.zap"
+        ],
+        "fork_paths": [
+          "lib/std/crypto/Certificate.zig",
+          "lib/std/crypto/Certificate/Bundle.zig",
+          "lib/std/crypto/Certificate/Bundle/macos.zig",
+          "lib/std/crypto/tls/Client.zig"
+        ],
+        "trust_boundaries": [
+          "remote_peer_to_tls_authentication"
+        ],
+        "claims_blocked": [
+          "authoritative TLS authentication",
+          "typed DNS/IP reference identity"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "required_generic_fork_mechanics",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-1-p0-16-tls-path-identity",
+        "fork_branch": "security/remediation-wave-1-p0-16-tls-path-identity-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-16-TEST-01",
+          "kind": "program_specific",
+          "path": "test/tls_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-16-TEST-02",
+          "kind": "program_specific",
+          "path": "test/tls_live_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-16-TEST-03",
+          "kind": "program_specific",
+          "path": "test/concurrency/tls_server_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-16-TEST-04",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/lib/std/crypto/Certificate.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-16-TEST-05",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Client.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-16-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-TLS-RESOLVER"
+        ],
+        "metric_ids": [
+          "certificate_validation_ns",
+          "handshake_latency_ns",
+          "handshakes_per_s",
+          "max_rss_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J631",
+          "J632",
+          "J633",
+          "J650",
+          "J651"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-16:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-1-p0-16-tls-path-identity",
+        "fork_branch": "security/remediation-wave-1-p0-16-tls-path-identity-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Freeze typed DNS/IP reference identity and adversarial path corpus, then commit CA:FALSE, platform-policy, and IP-SAN tests.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-16\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "System-trust and custom-anchor modes must not broaden each other; a platform denial has no manual-success fallback."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    },
+    {
+      "id": "P0-17",
+      "title": "Make TLS server flight construction capacity-safe",
+      "priority": "P0",
+      "wave": 1,
+      "status": "planned",
+      "owner": null,
+      "updated_at": "2026-07-31",
+      "audit_refs": {
+        "roadmap_ids": [
+          "RM20-10"
+        ],
+        "source_campaign_ids": [
+          "R0481",
+          "R0439"
+        ],
+        "candidate_ids": [
+          "V527"
+        ],
+        "verification_ids": [
+          "V527"
+        ],
+        "critic_job_ids": [
+          "J637",
+          "J638",
+          "J639"
+        ],
+        "program_record": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-17",
+        "definition_of_done_ref": "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-17:definition_of_done",
+        "source_artifact_digests": {
+          "portfolio-p0-p1.jsonl": "86e259e36fc6dc71cf310d7134c526a075f9b285f748756907c5144da4361e93",
+          "global-roadmap-items.jsonl": "4fa756fffe1ae33de6199358a1e8fdc0b6d6d37cbade4be700169428d187b641",
+          "all-adversarial-verdicts.jsonl": "b3701d70fceb065546254a760ecbed62006888b466d1dd0d33da93a68d7de8b9",
+          "all-final-judgments.jsonl": "ca3e0f45dfab36703a2506d3c6809cee0f2ea2a0f5172ca465fe1e7c10d793ed"
+        }
+      },
+      "dependencies": [],
+      "scope": {
+        "zap_paths": [
+          "src/runtime/concurrency/socket_io.zig",
+          "src/runtime/concurrency/abi.zig",
+          "lib/tls.zap",
+          "lib/tls/server_config.zap"
+        ],
+        "fork_paths": [
+          "lib/std/crypto/tls/Server.zig",
+          "lib/std/crypto/tls/PrivateKey.zig",
+          "lib/std/crypto/Certificate.zig"
+        ],
+        "trust_boundaries": [
+          "unauthenticated_peer_to_tls_server_memory"
+        ],
+        "claims_blocked": [
+          "TLS server memory safety under unauthenticated input",
+          "bounded TLS configuration"
+        ],
+        "layer_rule": "Policy and public contracts in Zap; canonical proofs and generic mechanics in compiler/runtime/fork; no name hardcoding or fallback.",
+        "fork_change_policy": "required_generic_fork_mechanics",
+        "fork_paths_role": "Audit-linked generic implementation or reference paths; presence never authorizes Zap-specific fork policy."
+      },
+      "branch_checkpoint": {
+        "protocol_version": 1,
+        "zap_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity",
+        "fork_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity-fork",
+        "base_commits": {
+          "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
+          "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
+        },
+        "commit_sets": [],
+        "active_commit_set_id": null,
+        "last_good_commit_set_id": null,
+        "checkpoint_state": "unstarted",
+        "checkpoint_required_before_context_boundary": true
+      },
+      "repro_cases": [],
+      "tests": [
+        {
+          "id": "P0-17-TEST-01",
+          "kind": "program_specific",
+          "path": "test/tls_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-17-TEST-02",
+          "kind": "program_specific",
+          "path": "test/concurrency/tls_server_test.zap",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-17-TEST-03",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Server_test.zig",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-17-TEST-04",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/tools/bogo/run.sh",
+          "command": null,
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-17-TEST-FULL",
+          "kind": "full_suite",
+          "path": null,
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        }
+      ],
+      "evidence": [],
+      "matrix": {
+        "specification_status": "pending",
+        "required_values": {
+          "optimize": [
+            "Debug",
+            "ReleaseSafe",
+            "ReleaseFast",
+            "ReleaseSmall"
+          ],
+          "target": [
+            "native",
+            "second_supported_architecture",
+            "all_affected_supported_targets"
+          ],
+          "memory_manager": [
+            "Memory.ARC"
+          ],
+          "concurrency_gate": [
+            "off",
+            "on"
+          ],
+          "cache_state": [
+            "cold_direct",
+            "warm_direct",
+            "snapshot_hit",
+            "daemon_incremental"
+          ],
+          "scheduler_shape": [
+            "not_yet_adjudicated"
+          ],
+          "sanitizer": [
+            "guarded_or_asan",
+            "tsan_when_concurrent",
+            "production_control"
+          ],
+          "fault_injection": [
+            "deterministic_oom_or_failure",
+            "normal_control"
+          ],
+          "interop_peer": [
+            "program_defined",
+            "negative_control"
+          ]
+        },
+        "required_cells": [],
+        "omissions": [],
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+      },
+      "performance": {
+        "required": true,
+        "baseline_ids": [
+          "W0-COMPILE-GENERATIONS",
+          "W0-TLS-RESOLVER"
+        ],
+        "metric_ids": [
+          "flight_construction_ns",
+          "handshake_latency_ns",
+          "flight_bytes",
+          "max_rss_bytes"
+        ],
+        "baseline_capture_status": "pending",
+        "baseline_values": {
+          "compile_wall_ns": null,
+          "compile_user_ns": null,
+          "compile_sys_ns": null,
+          "compile_max_rss_bytes": null,
+          "artifact_size_bytes": null,
+          "program_metrics": {}
+        },
+        "budget": {
+          "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
+          "minimum_samples": 5,
+          "thresholds": {},
+          "reviewer_acceptance_required_for_regression": true
+        },
+        "result_ids": [],
+        "verdict": "not_measured"
+      },
+      "critic": {
+        "required_lenses": [
+          "security",
+          "correctness_ownership_failure_atomicity",
+          "performance_compile_time"
+        ],
+        "historical_audit_job_refs": [
+          "J637",
+          "J638",
+          "J639"
+        ],
+        "historical_jobs_are_remediation_approval": false,
+        "status": "unreviewed",
+        "max_iterations_per_checkpoint": 3,
+        "current_iteration": 0,
+        "iterations": [],
+        "verdict": null,
+        "verdict_refs": [],
+        "blocking_findings": [],
+        "adjudication": null,
+        "commit_set_id": null,
+        "stale_on_relevant_change": true
+      },
+      "closure": {
+        "definition_of_done_refs": [
+          "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-17:definition_of_done"
+        ],
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": [],
+        "closed_by": null,
+        "closed_at": null
+      },
+      "restart": {
+        "branch": "security/remediation-wave-1-p0-17-tls-flight-capacity",
+        "fork_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity-fork",
+        "last_good_commit_set": null,
+        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
+        "next_action": "Commit RSA-4096 exact-fit/one-byte-over, ALPN, malformed-DER, and all-mode guarded flight tests before writer changes.",
+        "exact_commands": [
+          "git -C /Users/bcardarella/projects/zap status --short",
+          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
+          "jq '.programs[] | select(.id == \"P0-17\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
+          "git -C /Users/bcardarella/projects/zig status --short",
+          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
+          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        ],
+        "prerequisites": [
+          "Read docs/security-remediation/README.md and the active wave document.",
+          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
+          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
+          "Commit the failing test before behavior changes."
+        ],
+        "gotchas": [
+          "Do not infer progress from agent transcripts or uncommitted work.",
+          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
+          "Do not run zig build zir-test.",
+          "Every append remains independently fallible even if exact precomputation exists; use the fork source stdlib for fork tests."
+        ],
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+      }
+    }
+  ]
+}
