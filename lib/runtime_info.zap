@@ -10,16 +10,24 @@
   `-Druntime-concurrency=on`); calling any `RuntimeInfo` function in a
   gate-off build is a compile error.
 
-  ## Consistency contract
+  ## Owned, immutable snapshots
+
+  `capture_processes/0` and `trace_capture/0` return an OWNED,
+  IMMUTABLE `RuntimeInfo.Snapshot`: one consistent generation whose
+  count and records never change. Concurrent captures by other
+  processes — or kills of whole observing processes — can never tear,
+  mix, or invalidate a snapshot you hold; every indexed getter takes
+  `(snapshot, index)` and reads exactly that generation. Close a
+  snapshot with `close/1`; snapshots still open at process exit
+  (normal, killed, or hibernated away) are auto-released by teardown.
+  Using a closed snapshot fails typed — every getter returns its
+  documented invalid sentinel, never a fault.
 
   Nothing here stops the world. The process listing is captured
   per-process point-in-time (two entries from one capture may straddle
   a state change), mailbox depths are approximate under concurrency
   and exact at quiescence, and each scheduler getter is an independent
-  snapshot. `capture_processes`/`trace_capture` copy into runtime-owned
-  storage read by the indexed getters, so interleaved captures from
-  concurrent processes overwrite each other — the intended discipline
-  is one observing process per capture.
+  live read (deliberately NOT a snapshot).
 
   Counts, indexes, depths, and nanosecond spans are `i64` (the stdlib
   integer idiom); raw pid bits are the full `u64` kernel encoding. A
@@ -32,53 +40,87 @@
   the `Zap.Manifest`, or `-Druntime-tracing=on`; requires the
   concurrency gate). When OFF — the default — the kernel contains zero
   trace instructions and `trace_enabled()` is `false`; the read API
-  stays callable and reports empty. When ON, every spawn / exit /
-  send / receive / signal-delivery event is recorded into a bounded
-  in-memory ring (the newest 4096 events), readable here.
+  stays callable and every trace snapshot is permanently empty. When
+  ON, every spawn / exit / send / receive / signal-delivery event is
+  recorded into a bounded in-memory ring (the newest 4096 events),
+  readable here.
 
   ## Examples
 
-      count = RuntimeInfo.capture_processes()
-      state = RuntimeInfo.process_state(0)      # :waiting
+      snapshot = RuntimeInfo.capture_processes()
+      count = RuntimeInfo.snapshot_count(snapshot)
+      state = RuntimeInfo.process_state(snapshot, 0)   # :waiting
+      _closed = RuntimeInfo.close(snapshot)
       depth = RuntimeInfo.run_queue_depth(0)
       busy = RuntimeInfo.scheduler_utilization_permille(0)
 
       if RuntimeInfo.trace_enabled() {
-        events = RuntimeInfo.trace_capture()
-        kind = RuntimeInfo.trace_kind(0)        # :spawn | :send | ...
+        trace = RuntimeInfo.trace_capture()
+        kind = RuntimeInfo.trace_kind(trace, 0)        # :spawn | :send | ...
+        _closed = RuntimeInfo.close(trace)
       }
 
   """
 
 pub struct RuntimeInfo {
   @doc = """
-    Snapshot the live process set into runtime-owned storage and
-    return how many processes were captured. The indexed `process_*`
-    getters read this snapshot until the next capture.
+    Snapshot the live process set into ONE immutable generation and
+    return the owned `RuntimeInfo.Snapshot`. The generation lists every
+    process live at its capture instant (pid, state, mailbox depth,
+    heap bytes each — point-in-time per process, never a
+    stop-the-world); the indexed `process_*` getters read exactly this
+    generation until it is closed. The calling process owns the
+    snapshot: close it with `close/1`, or let process teardown release
+    it automatically.
     """
 
-  pub fn capture_processes() -> i64 {
-    :zig.RuntimeInfo.capture_processes()
+  pub fn capture_processes() -> RuntimeInfo.Snapshot {
+    %RuntimeInfo.Snapshot{handle: :zig.RuntimeInfo.capture_processes()}
   }
 
   @doc = """
-    Raw pid bits of captured process `index` (0 past the captured
-    count). Type them with an ascribed `Pid.of` to build a sendable
-    handle: `(Pid.of(bits) :: Pid(i64))`.
+    Immutable record count of `snapshot` (processes for a
+    `capture_processes` snapshot, events for a `trace_capture`
+    snapshot). `-1` for a closed or stale snapshot — the typed invalid
+    sentinel, distinct from a live snapshot's `0`.
     """
 
-  pub fn process_pid_bits(index :: i64) -> u64 {
-    :zig.RuntimeInfo.process_pid_bits(index)
+  pub fn snapshot_count(snapshot :: RuntimeInfo.Snapshot) -> i64 {
+    :zig.RuntimeInfo.snapshot_count(snapshot.handle)
   }
 
   @doc = """
-    Scheduling state of captured process `index` as an atom:
+    Explicitly close `snapshot`, releasing the calling process's
+    ownership (`true`); returns `false` for an already-closed or
+    never-owned snapshot — typed, never a fault. Snapshots still open
+    at process exit are auto-released by teardown, so short-lived
+    processes never need to close by hand; long-lived observers should
+    close promptly to keep retained memory bounded.
+    """
+
+  pub fn close(snapshot :: RuntimeInfo.Snapshot) -> Bool {
+    :zig.RuntimeInfo.close_snapshot(snapshot.handle)
+  }
+
+  @doc = """
+    Raw pid bits of process `index` in `snapshot` (0 past its count or
+    for a closed snapshot). Type them with an ascribed `Pid.of` to
+    build a sendable handle: `(Pid.of(bits) :: Pid(i64))`.
+    """
+
+  pub fn process_pid_bits(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> u64 {
+    :zig.RuntimeInfo.process_pid_bits(snapshot.handle, index)
+  }
+
+  @doc = """
+    Scheduling state of process `index` in `snapshot` as an atom:
     `:embryo`, `:runnable`, `:running`, `:waiting`, `:blocking`,
-    `:exiting` — or `:invalid` past the captured count.
+    `:exiting` — or `:invalid` past its count or for a closed
+    snapshot.
     """
 
-  pub fn process_state(index :: i64) -> Atom {
-    case :zig.RuntimeInfo.process_state_code(index) {
+  pub fn process_state(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> Atom {
+    case :zig.RuntimeInfo.process_state_code(snapshot.handle, index) {
       0 -> :embryo
       1 -> :runnable
       2 -> :running
@@ -90,22 +132,22 @@ pub struct RuntimeInfo {
   }
 
   @doc = """
-    Mailbox depth (queued, undelivered messages) of captured process
-    `index`. Approximate under concurrency; exact at quiescence.
+    Mailbox depth (queued, undelivered messages) of process `index` in
+    `snapshot`. Approximate under concurrency; exact at quiescence.
     """
 
-  pub fn process_mailbox_depth(index :: i64) -> i64 {
-    :zig.RuntimeInfo.process_mailbox_depth(index)
+  pub fn process_mailbox_depth(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> i64 {
+    :zig.RuntimeInfo.process_mailbox_depth(snapshot.handle, index)
   }
 
   @doc = """
-    Live heap bytes of captured process `index`, per its memory
+    Live heap bytes of process `index` in `snapshot`, per its memory
     manager's `STAT` accounting (0 for a manager without one — the
     same source as `Process.heap_bytes` for the calling process).
     """
 
-  pub fn process_heap_bytes(index :: i64) -> i64 {
-    :zig.RuntimeInfo.process_heap_bytes(index)
+  pub fn process_heap_bytes(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> i64 {
+    :zig.RuntimeInfo.process_heap_bytes(snapshot.handle, index)
   }
 
   @doc = """
@@ -167,7 +209,7 @@ pub struct RuntimeInfo {
   @doc = """
     Utilization of core `core_index` in permille (0–1000): busy time
     over the run window. 0 when the core has not run a window yet.
-    Each underlying getter is an independent snapshot, so a LIVE
+    Each underlying getter is an independent live read, so a LIVE
     core's ratio is approximate; it is exact once the run has ended.
     """
 
@@ -194,7 +236,7 @@ pub struct RuntimeInfo {
     Whether the message-flow trace instrumentation was compiled into
     this binary (`runtime_tracing: true` in the `Zap.Manifest`, or
     `-Druntime-tracing=on`). When `false`, the trace read API is
-    callable but always empty.
+    callable but every trace snapshot is permanently empty.
     """
 
   pub fn trace_enabled() -> Bool {
@@ -203,42 +245,45 @@ pub struct RuntimeInfo {
 
   @doc = """
     Snapshot the trace ring (oldest first, the newest 4096 events)
-    into runtime-owned storage and return how many events were
-    captured. Always 0 when tracing is compiled OFF. Exact at
-    quiescence; a capture racing active senders may skip the oldest
-    entries being overwritten in that instant.
+    into ONE immutable generation and return the owned
+    `RuntimeInfo.Snapshot`; permanently empty when tracing is compiled
+    OFF. Exact at quiescence; a capture racing active senders may skip
+    the oldest entries being overwritten in that instant. The calling
+    process owns the snapshot: close it with `close/1`, or let process
+    teardown release it automatically.
     """
 
-  pub fn trace_capture() -> i64 {
-    :zig.RuntimeInfo.trace_capture()
+  pub fn trace_capture() -> RuntimeInfo.Snapshot {
+    %RuntimeInfo.Snapshot{handle: :zig.RuntimeInfo.trace_capture()}
   }
 
   @doc = """
-    Global emission sequence number of captured trace event `index` —
-    strictly increasing across every scheduler core, so two events
-    from one capture compare by sequence.
+    Global emission sequence number of trace event `index` in
+    `snapshot` — strictly increasing across every scheduler core, so
+    two events from one snapshot compare by sequence.
     """
 
-  pub fn trace_sequence(index :: i64) -> i64 {
-    :zig.RuntimeInfo.trace_sequence(index)
+  pub fn trace_sequence(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> i64 {
+    :zig.RuntimeInfo.trace_sequence(snapshot.handle, index)
   }
 
   @doc = """
-    Monotonic-nanosecond timestamp of captured trace event `index`.
+    Monotonic-nanosecond timestamp of trace event `index` in
+    `snapshot`.
     """
 
-  pub fn trace_timestamp_nanos(index :: i64) -> i64 {
-    :zig.RuntimeInfo.trace_timestamp_nanos(index)
+  pub fn trace_timestamp_nanos(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> i64 {
+    :zig.RuntimeInfo.trace_timestamp_nanos(snapshot.handle, index)
   }
 
   @doc = """
-    Kind of captured trace event `index` as an atom: `:spawn`,
-    `:exit`, `:send`, `:receive`, `:signal` — or `:invalid` past the
-    captured count.
+    Kind of trace event `index` in `snapshot` as an atom: `:spawn`,
+    `:exit`, `:send`, `:receive`, `:signal` — or `:invalid` past its
+    count or for a closed snapshot.
     """
 
-  pub fn trace_kind(index :: i64) -> Atom {
-    case :zig.RuntimeInfo.trace_kind_code(index) {
+  pub fn trace_kind(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> Atom {
+    case :zig.RuntimeInfo.trace_kind_code(snapshot.handle, index) {
       1 -> :spawn
       2 -> :exit
       3 -> :send
@@ -249,38 +294,40 @@ pub struct RuntimeInfo {
   }
 
   @doc = """
-    Acting process's raw pid bits of captured trace event `index`
+    Acting process's raw pid bits of trace event `index` in `snapshot`
     (the spawned/exited/sending/receiving process, or the signal's
     origin).
     """
 
-  pub fn trace_pid_bits(index :: i64) -> u64 {
-    :zig.RuntimeInfo.trace_pid_bits(index)
+  pub fn trace_pid_bits(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> u64 {
+    :zig.RuntimeInfo.trace_pid_bits(snapshot.handle, index)
   }
 
   @doc = """
-    Counterparty raw pid bits of captured trace event `index`: the
-    send target or the signal target; 0 when the event has none.
+    Counterparty raw pid bits of trace event `index` in `snapshot`:
+    the send target or the signal target; 0 when the event has none.
     """
 
-  pub fn trace_peer_bits(index :: i64) -> u64 {
-    :zig.RuntimeInfo.trace_peer_bits(index)
+  pub fn trace_peer_bits(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> u64 {
+    :zig.RuntimeInfo.trace_peer_bits(snapshot.handle, index)
   }
 
   @doc = """
-    Kind-specific detail of captured trace event `index`. Exit events:
-    0 normal, 1 killed. Send events: 0 delivered, 1 dead-lettered.
-    Signal events: the kernel signal kind.
+    Kind-specific detail of trace event `index` in `snapshot`. Exit
+    events: 0 normal, 1 killed. Send events: 0 delivered,
+    1 dead-lettered. Signal events: the kernel signal kind.
     """
 
-  pub fn trace_detail(index :: i64) -> i64 {
-    :zig.RuntimeInfo.trace_detail(index)
+  pub fn trace_detail(snapshot :: RuntimeInfo.Snapshot, index :: i64) -> i64 {
+    :zig.RuntimeInfo.trace_detail(snapshot.handle, index)
   }
 
   @doc = """
     Discard every retained trace event and restart sequencing. A
     test/diagnostic aid — call at a quiescent point (concurrent
-    senders may race a reset). Returns `true`.
+    senders may race a reset). Snapshots captured BEFORE the reset
+    keep reading their own pre-reset generation untouched. Returns
+    `true`.
     """
 
   pub fn trace_reset() -> Bool {

@@ -376,6 +376,11 @@ pub const MnSimulator = struct {
         /// or null (blob-free scenarios). The ABI's seeded backend passes the
         /// runtime's shared instance so seeded blob-share runs work.
         blob_domain: ?*@import("blob.zig").BlobDomain = null,
+        /// The runtime-global observability generation stores (P0-12,
+        /// `observability.zig`) shared across the simulated cores, or null
+        /// (observability-free scenarios). The ABI's seeded backend passes
+        /// the runtime's pair so PCB teardown drains snapshot ledgers.
+        observability: ?*@import("observability.zig").Stores = null,
     };
 
     /// Build a seeded M:N simulator for `seed` over a BORROWED pid table and
@@ -452,6 +457,7 @@ pub const MnSimulator = struct {
                 .signal_runtime = options.signal_runtime,
                 .registry = options.registry,
                 .blob_domain = options.blob_domain,
+                .observability = options.observability,
             });
         }
         return simulator;

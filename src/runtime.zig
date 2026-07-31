@@ -4209,17 +4209,23 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_hibernate(process: *anyopaque) callconv(.c) void;
     extern fn zap_proc_heap_byte_count(process: *anyopaque) callconv(.c) usize;
 
-    // P6-J6 (plan item 6.5): the observability read surface behind
-    // `lib/runtime_info.zap` (`:zig.RuntimeInfo.*`) — process listing
-    // (capture + indexed getters), per-core scheduler utilization and
-    // run-queue depth, and the trace-ring read API. Present in BOTH trace
-    // modes (the kernel exports report disabled/empty when the
-    // `runtime_tracing` gate is OFF, so these externs always resolve).
-    extern fn zap_introspect_capture() callconv(.c) u64;
-    extern fn zap_introspect_pid(index: u64) callconv(.c) u64;
-    extern fn zap_introspect_state(index: u64) callconv(.c) i64;
-    extern fn zap_introspect_mailbox_depth(index: u64) callconv(.c) u64;
-    extern fn zap_introspect_heap_bytes(index: u64) callconv(.c) u64;
+    // P6-J6 (plan item 6.5) + P0-12 (immutable snapshot generations): the
+    // observability read surface behind `lib/runtime_info.zap`
+    // (`:zig.RuntimeInfo.*`) — process listing and trace-ring reads as
+    // OWNED, IMMUTABLE snapshot generations (capture returns an opaque
+    // generation-validated handle; every getter takes (handle, index) and
+    // copies out of that retained generation; release closes a handle),
+    // plus per-core scheduler utilization and run-queue depth (independent
+    // live reads, deliberately not snapshots). Present in BOTH trace modes
+    // (the kernel exports report disabled/empty when the `runtime_tracing`
+    // gate is OFF, so these externs always resolve).
+    extern fn zap_introspect_capture(process: ?*anyopaque) callconv(.c) u64;
+    extern fn zap_introspect_count(snapshot: u64) callconv(.c) i64;
+    extern fn zap_introspect_pid(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_introspect_state(snapshot: u64, index: u64) callconv(.c) i64;
+    extern fn zap_introspect_mailbox_depth(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_introspect_heap_bytes(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_introspect_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool;
     extern fn zap_sched_core_count() callconv(.c) u64;
     extern fn zap_sched_run_queue_depth(core_index: u64) callconv(.c) u64;
     extern fn zap_sched_global_queue_depth() callconv(.c) u64;
@@ -4228,14 +4234,18 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_sched_busy_nanos(core_index: u64) callconv(.c) u64;
     extern fn zap_sched_park_count(core_index: u64) callconv(.c) u64;
     extern fn zap_trace_enabled() callconv(.c) bool;
-    extern fn zap_trace_capture() callconv(.c) u64;
-    extern fn zap_trace_sequence(index: u64) callconv(.c) u64;
-    extern fn zap_trace_timestamp_nanos(index: u64) callconv(.c) u64;
-    extern fn zap_trace_kind(index: u64) callconv(.c) i64;
-    extern fn zap_trace_pid(index: u64) callconv(.c) u64;
-    extern fn zap_trace_peer(index: u64) callconv(.c) u64;
-    extern fn zap_trace_detail(index: u64) callconv(.c) u64;
+    extern fn zap_trace_capture(process: ?*anyopaque) callconv(.c) u64;
+    extern fn zap_trace_count(snapshot: u64) callconv(.c) i64;
+    extern fn zap_trace_sequence(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_timestamp_nanos(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_kind(snapshot: u64, index: u64) callconv(.c) i64;
+    extern fn zap_trace_pid(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_peer(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_detail(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool;
     extern fn zap_trace_reset() callconv(.c) void;
+    extern fn zap_observability_snapshot_count(snapshot: u64) callconv(.c) i64;
+    extern fn zap_observability_snapshot_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool;
 
     // Kernel signal primitives (P5-J1, `src/runtime/concurrency/abi.zig`): links,
     // monitors, exit signals, trap_exit — the mechanism J2/J3 build supervision
@@ -5983,14 +5993,22 @@ fn blobFlightReclaim(payload_pointer: [*]const u8) callconv(.c) void {
 }
 
 /// `:zig.RuntimeInfo.*` — the observability intrinsic bridge behind
-/// `lib/runtime_info.zap` (P6-J6, plan item 6.5): process listing,
-/// per-core scheduler utilization + run-queue depth, and the trace-ring
-/// read API. Thin, total wrappers over the kernel's `zap_introspect_*` /
-/// `zap_sched_*` / `zap_trace_*` exports; every function is gate-checked
-/// so a gate-OFF binary gets the actionable compile error instead of a
-/// link failure. The trace READ surface works in both trace modes —
-/// `trace_enabled()` reports whether the emit instrumentation was
-/// compiled in (`runtime_tracing`).
+/// `lib/runtime_info.zap` (P6-J6, plan item 6.5; P0-12 immutable snapshot
+/// generations): process listing, per-core scheduler utilization and
+/// run-queue depth, and the trace-ring read API. Thin, total wrappers over
+/// the kernel's `zap_introspect_*` / `zap_sched_*` / `zap_trace_*` exports;
+/// every function is gate-checked so a gate-OFF binary gets the actionable
+/// compile error instead of a link failure. The trace READ surface works in
+/// both trace modes — `trace_enabled()` reports whether the emit
+/// instrumentation was compiled in (`runtime_tracing`).
+///
+/// Snapshot discipline (P0-12): `capture_processes`/`trace_capture` return
+/// an opaque OWNED snapshot handle (the raw `u64` word Zap wraps in
+/// `RuntimeInfo.Snapshot`) — one immutable generation, ledger-tracked on
+/// the calling process and auto-released at its teardown. Every getter
+/// takes (handle, index) and reads exactly that retained generation;
+/// `snapshot_count`/`close_snapshot` route on the handle's kernel kind
+/// tag, so the Zap surface needs no kind word of its own.
 ///
 /// Signature convention: counts, indexes, depths, and nanosecond spans
 /// are `i64` (the Zap stdlib's integer idiom — `Blob.size` etc.; every
@@ -6004,40 +6022,62 @@ pub const RuntimeInfo = struct {
         return if (index < 0) std.math.maxInt(u64) else @intCast(index);
     }
 
-    /// Snapshot the live process set into runtime-owned storage; returns
-    /// the captured count. The indexed `process_*` getters read this
-    /// snapshot until the next capture (single-capturer discipline —
-    /// captures serialize, getters don't).
-    pub fn capture_processes() i64 {
+    /// Snapshot the live process set into ONE immutable generation and
+    /// return its owned snapshot handle (ledger-tracked on the calling
+    /// process). Panics on capture failure — with the runtime live (always
+    /// true inside a process) a 0 handle is the kernel's typed OOM, and
+    /// the runtime's OOM posture is to panic rather than hand back a
+    /// sentinel callers can mishandle.
+    pub fn capture_processes() u64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_introspect_capture());
+        const handle = ZapConcurrencyKernel.zap_introspect_capture(requireCurrentProcessHandle());
+        if (handle == 0) @panic("zap: RuntimeInfo.capture_processes failed (out of memory)");
+        return handle;
     }
 
-    /// Raw pid bits of captured process `index` (0 past the count).
-    pub fn process_pid_bits(index: i64) u64 {
+    /// Immutable record count of a snapshot (−1 for a closed/stale
+    /// handle). Kind-generic — routes on the handle's kernel kind tag.
+    pub fn snapshot_count(snapshot_handle: u64) i64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_introspect_pid(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_observability_snapshot_count(snapshot_handle);
     }
 
-    /// State code of captured process `index`: 0 embryo, 1 runnable,
-    /// 2 running, 3 waiting, 4 blocking, 5 exiting; −1 past the count.
-    pub fn process_state_code(index: i64) i64 {
+    /// Explicitly close a snapshot, releasing the calling process's
+    /// retain (false = already closed or never owned — typed, no fault).
+    /// Snapshots still open at process exit are auto-released by
+    /// teardown, so short-lived processes never need to close by hand.
+    pub fn close_snapshot(snapshot_handle: u64) bool {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_introspect_state(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_observability_snapshot_release(requireCurrentProcessHandle(), snapshot_handle);
     }
 
-    /// Mailbox depth of captured process `index` (approximate under
-    /// concurrency; exact at quiescence).
-    pub fn process_mailbox_depth(index: i64) i64 {
+    /// Raw pid bits of process `index` in the snapshot (0 past its count
+    /// or for a stale handle).
+    pub fn process_pid_bits(snapshot_handle: u64, index: i64) u64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_introspect_mailbox_depth(kernelIndex(index)));
+        return ZapConcurrencyKernel.zap_introspect_pid(snapshot_handle, kernelIndex(index));
     }
 
-    /// Heap bytes of captured process `index` per its manager's `STAT`
-    /// accounting (0 for a manager without one).
-    pub fn process_heap_bytes(index: i64) i64 {
+    /// State code of process `index` in the snapshot: 0 embryo,
+    /// 1 runnable, 2 running, 3 waiting, 4 blocking, 5 exiting; −1 past
+    /// the count or for a stale handle.
+    pub fn process_state_code(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_introspect_heap_bytes(kernelIndex(index)));
+        return ZapConcurrencyKernel.zap_introspect_state(snapshot_handle, kernelIndex(index));
+    }
+
+    /// Mailbox depth of process `index` in the snapshot (approximate
+    /// under concurrency; exact at quiescence).
+    pub fn process_mailbox_depth(snapshot_handle: u64, index: i64) i64 {
+        requireConcurrencyRuntimeGate();
+        return @intCast(ZapConcurrencyKernel.zap_introspect_mailbox_depth(snapshot_handle, kernelIndex(index)));
+    }
+
+    /// Heap bytes of process `index` in the snapshot per its manager's
+    /// `STAT` accounting (0 for a manager without one).
+    pub fn process_heap_bytes(snapshot_handle: u64, index: i64) i64 {
+        requireConcurrencyRuntimeGate();
+        return @intCast(ZapConcurrencyKernel.zap_introspect_heap_bytes(snapshot_handle, kernelIndex(index)));
     }
 
     /// Number of scheduler cores in the running backend.
@@ -6088,55 +6128,64 @@ pub const RuntimeInfo = struct {
         return ZapConcurrencyKernel.zap_trace_enabled();
     }
 
-    /// Snapshot the trace ring (oldest first); returns the captured count
-    /// (0 when tracing is compiled OFF).
-    pub fn trace_capture() i64 {
+    /// Snapshot the trace ring (oldest first) into ONE immutable
+    /// generation and return its owned snapshot handle (ledger-tracked on
+    /// the calling process); the generation is permanently empty when
+    /// tracing is compiled OFF. Panics on capture failure (the kernel's
+    /// typed OOM — see `capture_processes`).
+    pub fn trace_capture() u64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_capture());
+        const handle = ZapConcurrencyKernel.zap_trace_capture(requireCurrentProcessHandle());
+        if (handle == 0) @panic("zap: RuntimeInfo.trace_capture failed (out of memory)");
+        return handle;
     }
 
-    /// Global emission sequence of captured trace event `index`.
-    pub fn trace_sequence(index: i64) i64 {
+    /// Global emission sequence of trace event `index` in the snapshot.
+    pub fn trace_sequence(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_sequence(kernelIndex(index)));
+        return @intCast(ZapConcurrencyKernel.zap_trace_sequence(snapshot_handle, kernelIndex(index)));
     }
 
-    /// Monotonic-nanosecond timestamp of captured trace event `index`.
-    pub fn trace_timestamp_nanos(index: i64) i64 {
+    /// Monotonic-nanosecond timestamp of trace event `index` in the
+    /// snapshot.
+    pub fn trace_timestamp_nanos(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_timestamp_nanos(kernelIndex(index)));
+        return @intCast(ZapConcurrencyKernel.zap_trace_timestamp_nanos(snapshot_handle, kernelIndex(index)));
     }
 
-    /// Kind code of captured trace event `index`: 1 spawn, 2 exit,
-    /// 3 send, 4 receive, 5 signal; 0 past the count.
-    pub fn trace_kind_code(index: i64) i64 {
+    /// Kind code of trace event `index` in the snapshot: 1 spawn, 2 exit,
+    /// 3 send, 4 receive, 5 signal; 0 past the count or for a stale
+    /// handle.
+    pub fn trace_kind_code(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_trace_kind(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_trace_kind(snapshot_handle, kernelIndex(index));
     }
 
-    /// Acting process's raw pid bits of captured trace event `index`.
-    pub fn trace_pid_bits(index: i64) u64 {
+    /// Acting process's raw pid bits of trace event `index` in the
+    /// snapshot.
+    pub fn trace_pid_bits(snapshot_handle: u64, index: i64) u64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_trace_pid(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_trace_pid(snapshot_handle, kernelIndex(index));
     }
 
-    /// Counterparty raw pid bits of captured trace event `index` (send /
-    /// signal target; 0 when the event has none).
-    pub fn trace_peer_bits(index: i64) u64 {
+    /// Counterparty raw pid bits of trace event `index` in the snapshot
+    /// (send / signal target; 0 when the event has none).
+    pub fn trace_peer_bits(snapshot_handle: u64, index: i64) u64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_trace_peer(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_trace_peer(snapshot_handle, kernelIndex(index));
     }
 
-    /// Kind-specific detail of captured trace event `index` (exit:
+    /// Kind-specific detail of trace event `index` in the snapshot (exit:
     /// 0 normal / 1 killed; send: 0 delivered / 1 dead-lettered; signal:
     /// the kernel signal kind).
-    pub fn trace_detail(index: i64) i64 {
+    pub fn trace_detail(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_detail(kernelIndex(index)));
+        return @intCast(ZapConcurrencyKernel.zap_trace_detail(snapshot_handle, kernelIndex(index)));
     }
 
     /// Discard retained trace events and restart sequencing (call at
-    /// quiescence — a test/diagnostic aid).
+    /// quiescence — a test/diagnostic aid). Retained snapshot handles
+    /// keep reading their own pre-reset generation untouched.
     pub fn trace_reset() bool {
         requireConcurrencyRuntimeGate();
         ZapConcurrencyKernel.zap_trace_reset();

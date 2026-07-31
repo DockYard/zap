@@ -279,13 +279,21 @@ pub struct Concurrency.RuntimeInfoTest {
 
   @doc = """
     Unbounded capture/enumerate/close loop (tail-recursive), stopped only
-    by an external kill.
+    by an external kill. The 1ms `receive … after` park is the
+    cooperative safepoint: a kill lands while the fiber is parked between
+    rounds (a bare capture/close back-edge never parks, so a zero-timeout
+    poll would spin unkillably).
     """
 
   pub fn spin_observe() -> Nil {
     snapshot = RuntimeInfo.capture_processes()
     _count = RuntimeInfo.snapshot_count(snapshot)
     _closed = RuntimeInfo.close(snapshot)
+    _tick = receive Atom {
+      message -> message
+    after
+      1 -> :empty
+    }
     Concurrency.RuntimeInfoTest.spin_observe()
   }
 }

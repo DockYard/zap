@@ -198,6 +198,7 @@ pub const futex = @import("futex.zig");
 pub const deterministic = @import("deterministic.zig");
 pub const deterministic_mn = @import("deterministic_mn.zig");
 pub const introspection = @import("introspection.zig");
+pub const observability = @import("observability.zig");
 pub const crash_report = @import("crash_report.zig");
 pub const trace = @import("trace.zig");
 
@@ -316,6 +317,11 @@ test {
     // failing-seed contract (plan item 4.4).
     _ = deterministic_mn;
     _ = introspection;
+    // P0-12: the immutable-generation observability snapshot stores
+    // (snapshot handles, retain-before-read, typed stale handles,
+    // per-owner ledger drains, shutdown safety, transactional OOM); its
+    // contract tests live in `observability_test.zig` (aggregated below).
+    _ = observability;
     _ = crash_report;
     // P6-J6: the compile-time-optional message-flow trace ring (plan item
     // 6.5) — the ring mechanics are tested directly (small capacities, wrap,
@@ -324,10 +330,10 @@ test {
     _ = trace;
     _ = @import("teardown_stress.zig");
     _ = @import("adversarial_stress.zig");
-    // P0-12 red tests: the immutable-generation observability store contract
+    // P0-12: the immutable-generation observability store contract
     // (snapshot handles, retain-before-read, typed stale handles, per-owner
     // ledger drains, shutdown safety, transactional OOM, concurrent
-    // capture/read/reset coherence). Compile-red until observability.zig lands.
+    // capture/read/reset coherence).
     _ = @import("observability_test.zig");
     // P4-J1: the scheduler-local-refcount invariant under REAL M:N scheduling
     // (gate E3's full half by measurement — run under `-fsanitize-thread`).

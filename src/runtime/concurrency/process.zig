@@ -93,6 +93,7 @@ const pid_table = @import("pid_table.zig");
 const mailbox_module = @import("mailbox.zig");
 const signal_module = @import("signal.zig");
 const blob_module = @import("blob.zig");
+const observability_module = @import("observability.zig");
 const socket_table = @import("socket_table.zig");
 const socket_io = @import("socket_io.zig");
 
@@ -407,6 +408,18 @@ pub const ProcessControlBlock = struct {
     /// the drop-list discipline (research.md §6.5) applied to the one
     /// sanctioned share tier.
     blob_ledger: blob_module.BlobLedger,
+    /// The per-process ledgers of open `RuntimeInfo` snapshot handles
+    /// (P0-12, `observability.zig`): one entry per process-listing /
+    /// trace snapshot this process captured and has not closed. Owner-
+    /// only like `blob_ledger`; the scheduler drains both at teardown
+    /// (`releaseAllOwned`, step 4b) so a process dying mid-observation —
+    /// exit, kill, or hibernate teardown — releases exactly its own
+    /// retained generations and can never invalidate another observer's
+    /// (independent observer lifetimes). Two ledgers because the two
+    /// stores validate handles independently.
+    snapshot_listing_ledger: observability_module.SnapshotLedger,
+    /// The trace-kind twin of `snapshot_listing_ledger`.
+    snapshot_trace_ledger: observability_module.SnapshotLedger,
     /// The per-process ledger of owned `Socket` handles (Phase S0,
     /// `socket_table.zig`): one entry per open socket this process owns.
     /// Owner-only like `drop_list_head`. Unlike `blob_ledger` (atomic
@@ -525,6 +538,8 @@ pub const ProcessControlBlock = struct {
         process.signal_state = .{};
         process.registered_name = 0;
         process.blob_ledger = .empty;
+        process.snapshot_listing_ledger = .empty;
+        process.snapshot_trace_ledger = .empty;
         process.socket_ledger = .empty;
         process.socket_sweep_node = .{ .destructor = unregisteredSocketSweepDestructor };
         process.socket_sweep_registered = false;

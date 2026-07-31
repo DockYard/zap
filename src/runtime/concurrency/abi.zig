@@ -108,6 +108,7 @@ const envelope_pool_module = @import("envelope_pool.zig");
 const mailbox_module = @import("mailbox.zig");
 const pid_table = @import("pid_table.zig");
 const trace_module = @import("trace.zig");
+const observability = @import("observability.zig");
 
 /// Backing allocator for every runtime-owned structure this bridge
 /// creates (pid table, envelope-pool pages, scheduler records, payload
@@ -750,6 +751,30 @@ const RuntimeState = struct {
     /// the teardown sweep destructor reaches it through this global, and
     /// standalone kernel schedulers never open sockets.
     socket_domain: concurrency.SocketDomain,
+    /// The process-listing observability generation store (P0-12,
+    /// `observability.zig`): immutable, refcounted snapshot generations
+    /// behind the `zap_introspect_*` surface, reached by readers only
+    /// through generation-validated snapshot handles. Heap-owned and
+    /// SELF-FREEING: `zap_proc_runtime_deinit` revokes its publication
+    /// (`shutdown`), and the store's storage is reclaimed when nothing
+    /// can reach it any more — a detached handle retained across deinit
+    /// keeps it (and its generation) fully valid until the last release,
+    /// at which point the destroy hook clears this pointer so later
+    /// calls miss typed instead of dereferencing freed storage. Null
+    /// before init and after self-free.
+    observability_listing: ?*observability.ProcessListingStore,
+    /// The trace-event twin of `observability_listing` (the
+    /// `zap_trace_*` surface; permanently-empty generations in a
+    /// trace-OFF kernel — the read API stays total, I9).
+    observability_trace: ?*observability.TraceStore,
+    /// The store pair handed to every scheduler core via
+    /// `Scheduler.Options.observability` (PCB teardown drains each dying
+    /// process's per-kind snapshot ledgers into it — independent
+    /// observer lifetimes). Rewritten at every init before the backend
+    /// is created; the pointed-to stores outlive every process because
+    /// deinit revokes them only AFTER `shutdownAndDeinit` tore down the
+    /// last process.
+    observability_store_refs: observability.Stores,
     /// The per-spawn manager registry (plan item 3.1/3.3, P3-J3): core
     /// vtables indexed by manager id. Slot 0 is the manifest default (bound by
     /// `zap_proc_bind_manager`); slots 1.. are the distinct `spawn(f, .{
@@ -922,6 +947,63 @@ fn contextFromHandle(process: *anyopaque) *concurrency.ProcessContext {
 }
 
 // ---------------------------------------------------------------------------
+// Observability store lifecycle (P0-12): the runtime-global generation
+// store pair. Created at every runtime init BEFORE the backend (so no
+// process can capture before publication exists), wired into every
+// scheduler core for the PCB-teardown ledger drain, and revoked at deinit
+// AFTER the last process is torn down. The stores self-free: a store whose
+// publication is revoked and whose last generation is released destroys
+// its own storage and clears its global slot here through the destroy
+// hook, so a getter reaching in afterwards misses typed.
+// ---------------------------------------------------------------------------
+
+/// Destroy hook for the listing store: clear the runtime's global slot
+/// when the store self-frees (compare-and-clear — a NEW runtime cycle may
+/// already have installed its own store).
+fn observabilityListingDestroyed(context: ?*anyopaque, store: *observability.ProcessListingStore) void {
+    _ = context;
+    if (runtime_state.observability_listing == store) runtime_state.observability_listing = null;
+}
+
+/// Destroy hook for the trace store (see `observabilityListingDestroyed`).
+fn observabilityTraceDestroyed(context: ?*anyopaque, store: *observability.TraceStore) void {
+    _ = context;
+    if (runtime_state.observability_trace == store) runtime_state.observability_trace = null;
+}
+
+/// Create the observability store pair for a runtime init. Returns false
+/// on allocation failure with nothing observable (each store's `create`
+/// is transactional; the first store is revoked — and thereby destroyed —
+/// if the second fails).
+fn createObservabilityStores() bool {
+    // A non-null slot here means a PREVIOUS cycle's detached handle was
+    // never released — a leak only driver-thread test code can produce
+    // (Zap always captures with its process handle, drained at teardown);
+    // surface it loudly like the kernel's other leak oracles.
+    std.debug.assert(runtime_state.observability_listing == null);
+    std.debug.assert(runtime_state.observability_trace == null);
+    const listing = observability.ProcessListingStore.create(backing_allocator) catch return false;
+    const trace_store = observability.TraceStore.create(backing_allocator) catch {
+        listing.shutdown();
+        return false;
+    };
+    listing.destroy_hook = observabilityListingDestroyed;
+    trace_store.destroy_hook = observabilityTraceDestroyed;
+    runtime_state.observability_listing = listing;
+    runtime_state.observability_trace = trace_store;
+    runtime_state.observability_store_refs = .{ .listing = listing, .trace = trace_store };
+    return true;
+}
+
+/// Roll back `createObservabilityStores` on an init error path: no
+/// process exists yet, so no handle can be open — `shutdown` reclaims
+/// each store synchronously (the destroy hooks clear the globals).
+fn destroyObservabilityStoresAtInit() void {
+    if (runtime_state.observability_listing) |store| store.shutdown();
+    if (runtime_state.observability_trace) |store| store.shutdown();
+}
+
+// ---------------------------------------------------------------------------
 // Signal payload seam (P5-J1): an exit/`DOWN` message payload lives in a ledger
 // block so the receiver's ordinary `zap_proc_envelope_free` reclaims it exactly
 // like a copied user payload. The scheduler allocates/frees through these hooks
@@ -979,6 +1061,11 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
 
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
+    // P0-12: no store survives from a previous cycle unless a detached
+    // handle is still retaining it (the destroy hooks clear these on
+    // self-free) — `createObservabilityStores` asserts exactly that.
+    runtime_state.observability_listing = null;
+    runtime_state.observability_trace = null;
     runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
     runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
@@ -1002,6 +1089,17 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
     // that grows on demand). Placed after the blob domain so the cleanup
     // paths below tear it down in the reverse order they were built.
     runtime_state.socket_domain = concurrency.SocketDomain.init();
+    // P0-12: the observability generation stores, created BEFORE the
+    // backend so no process can capture before publication exists.
+    if (!createObservabilityStores()) {
+        runtime_state.socket_domain.deinit();
+        runtime_state.blob_domain.deinit();
+        runtime_state.registry.deinit();
+        runtime_state.signal_runtime.deinit();
+        runtime_state.envelope_pool.deinit();
+        runtime_state.pid_table.deinit();
+        return ZapProcStatus.out_of_memory;
+    }
 
     if (readSeededSchedulerSeed()) |seed| {
         // Seeded deterministic M:N backend (P4-J4): a single-threaded,
@@ -1018,8 +1116,10 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
                 .signal_runtime = &runtime_state.signal_runtime,
                 .registry = &runtime_state.registry,
                 .blob_domain = &runtime_state.blob_domain,
+                .observability = &runtime_state.observability_store_refs,
             },
         ) catch {
+            destroyObservabilityStoresAtInit();
             runtime_state.socket_domain.deinit();
             runtime_state.blob_domain.deinit();
             runtime_state.registry.deinit();
@@ -1049,6 +1149,9 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
                     .signal_runtime = &runtime_state.signal_runtime,
                     .registry = &runtime_state.registry,
                     .blob_domain = &runtime_state.blob_domain,
+                    // P0-12: PCB teardown drains each dying process's
+                    // snapshot ledgers into the generation stores.
+                    .observability = &runtime_state.observability_store_refs,
                     // P6-J6: the deadlock detector's post-report action
                     // (default: report to stderr once, keep parking).
                     .deadlock_action = readDeadlockAction(),
@@ -1078,6 +1181,7 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
                 .resolver_pool_options = readResolverPoolOptions(),
             },
         ) catch {
+            destroyObservabilityStoresAtInit();
             runtime_state.socket_domain.deinit();
             runtime_state.blob_domain.deinit();
             runtime_state.registry.deinit();
@@ -1099,6 +1203,11 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
+    // P0-12: no store survives from a previous cycle unless a detached
+    // handle is still retaining it (the destroy hooks clear these on
+    // self-free) — `createObservabilityStores` asserts exactly that.
+    runtime_state.observability_listing = null;
+    runtime_state.observability_trace = null;
     runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
     runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
@@ -1119,6 +1228,15 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
         return ZapProcStatus.out_of_memory;
     };
     runtime_state.socket_domain = concurrency.SocketDomain.init();
+    if (!createObservabilityStores()) {
+        runtime_state.socket_domain.deinit();
+        runtime_state.blob_domain.deinit();
+        runtime_state.registry.deinit();
+        runtime_state.signal_runtime.deinit();
+        runtime_state.envelope_pool.deinit();
+        runtime_state.pid_table.deinit();
+        return ZapProcStatus.out_of_memory;
+    }
     const simulator = concurrency.MnSimulator.create(
         backing_allocator,
         &runtime_state.pid_table,
@@ -1129,8 +1247,10 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
             .signal_runtime = &runtime_state.signal_runtime,
             .registry = &runtime_state.registry,
             .blob_domain = &runtime_state.blob_domain,
+            .observability = &runtime_state.observability_store_refs,
         },
     ) catch {
+        destroyObservabilityStoresAtInit();
         runtime_state.socket_domain.deinit();
         runtime_state.blob_domain.deinit();
         runtime_state.registry.deinit();
@@ -1156,6 +1276,11 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
+    // P0-12: no store survives from a previous cycle unless a detached
+    // handle is still retaining it (the destroy hooks clear these on
+    // self-free) — `createObservabilityStores` asserts exactly that.
+    runtime_state.observability_listing = null;
+    runtime_state.observability_trace = null;
     runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
     runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
@@ -1176,10 +1301,20 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
         return ZapProcStatus.out_of_memory;
     };
     runtime_state.socket_domain = concurrency.SocketDomain.init();
+    if (!createObservabilityStores()) {
+        runtime_state.socket_domain.deinit();
+        runtime_state.blob_domain.deinit();
+        runtime_state.registry.deinit();
+        runtime_state.signal_runtime.deinit();
+        runtime_state.envelope_pool.deinit();
+        runtime_state.pid_table.deinit();
+        return ZapProcStatus.out_of_memory;
+    }
     var options = pool_options;
     options.core_options.signal_runtime = &runtime_state.signal_runtime;
     options.core_options.registry = &runtime_state.registry;
     options.core_options.blob_domain = &runtime_state.blob_domain;
+    options.core_options.observability = &runtime_state.observability_store_refs;
     runtime_state.backend = .{ .production_pool = undefined };
     concurrency.SchedulerPool.init(
         &runtime_state.backend.production_pool,
@@ -1188,6 +1323,7 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
         &runtime_state.envelope_pool,
         options,
     ) catch {
+        destroyObservabilityStoresAtInit();
         runtime_state.socket_domain.deinit();
         runtime_state.blob_domain.deinit();
         runtime_state.registry.deinit();
@@ -1277,10 +1413,15 @@ export fn zap_proc_runtime_deinit() callconv(.c) void {
     // `deinit` releases those and asserts ZERO live blobs (the share tier's
     // leak-exactness oracle), then frees the domain.
     runtime_state.blob_domain.deinit();
-    // P6-J6: release the observability capture storage (grown lazily by
-    // `zap_introspect_capture`).
-    introspect_snapshot_storage.deinit(backing_allocator);
-    introspect_snapshot_storage = .empty;
+    // P0-12: revoke both observability publications. Process teardown
+    // (above) already drained every process-owned snapshot handle, so
+    // this reclaims each store — UNLESS a detached handle still retains
+    // a generation, in which case the store stays fully valid until that
+    // last release and self-frees there (the destroy hook clears the
+    // global slot). Either way no raw snapshot storage outlives its
+    // readers (D6).
+    if (runtime_state.observability_listing) |store| store.shutdown();
+    if (runtime_state.observability_trace) |store| store.shutdown();
     runtime_initialized = false;
 }
 
@@ -1776,7 +1917,8 @@ export fn zap_proc_hibernate(process: *anyopaque) callconv(.c) void {
 }
 
 // ---------------------------------------------------------------------------
-// Intrinsics — observability (P6-J6, plan item 6.5)
+// Intrinsics — observability (P6-J6, plan item 6.5; P0-12 immutable
+// snapshot generations)
 //
 // The runtime-wide introspection surface behind `lib/runtime_info.zap`
 // (`:zig.RuntimeInfo.*`): process listing, per-core scheduler utilization and
@@ -1785,31 +1927,26 @@ export fn zap_proc_hibernate(process: *anyopaque) callconv(.c) void {
 // exports exist in BOTH trace modes so the runtime's externs always resolve
 // (they report disabled/empty when tracing is compiled OFF).
 //
-// Snapshot protocol (capture + indexed getters): a `*_capture` intrinsic
-// copies a consistent point-in-time snapshot into runtime-owned storage and
-// returns the entry count; the indexed getters then read that snapshot.
-// Captures serialize on a spinlock; the getters read the captured arrays
-// without it, so they are meaningful between ONE process's capture and its
-// next (the Zap surface documents the single-capturer discipline). The
+// Snapshot protocol (P0-12 — immutable retained generations, replacing the
+// former overwrite-in-place capture buffer): a `*_capture` intrinsic builds
+// ONE immutable generation (pid, state, mailbox depth, heap bytes per
+// process / one trace window) inside the runtime-global generation store
+// (`observability.zig`) and returns an opaque SNAPSHOT HANDLE — a
+// generation-validated table word, never a pointer and never a count. Every
+// indexed getter takes (handle, index), validates the handle, and copies
+// the requested field(s) out of that RETAINED generation by value, so one
+// logical observation is always one consistent generation: concurrent
+// captures by other processes can never tear, mix, or invalidate it. A
+// capture taken with a live process handle is ledger-tracked on that
+// process and drained at its teardown (exit, kill, or hibernate teardown —
+// independent observer lifetimes); a null process captures DETACHED (the
+// caller owns the release — driver-thread/test code only). A detached
+// handle must be released before the runtime is re-initialized; reading or
+// releasing one across a re-init may alias the new cycle's stores. The
 // listing inherits `introspection.zig`'s consistency contract: per-process
 // point-in-time, never globally atomic; mailbox depth approximate; exact at
 // quiescence.
 // ---------------------------------------------------------------------------
-
-/// Serializes `zap_introspect_capture` / `zap_trace_capture` (and reset)
-/// against each other. Kernel spinlock convention (`std.atomic.Mutex`).
-var observability_lock: std.atomic.Mutex = .unlocked;
-
-inline fn lockObservability() void {
-    while (!observability_lock.tryLock()) std.atomic.spinLoopHint();
-}
-
-inline fn unlockObservability() void {
-    observability_lock.unlock();
-}
-
-/// The captured process listing (grown as needed; freed at runtime deinit).
-var introspect_snapshot_storage: std.ArrayListUnmanaged(concurrency.introspection.ProcessSnapshot) = .empty;
 
 /// Stable ABI encoding of a `ProcessState` (independent of the kernel
 /// enum's ordinal layout; `lib/runtime_info.zap` maps these to atoms).
@@ -1824,52 +1961,110 @@ fn processStateCode(state: process_module.ProcessState) i64 {
     };
 }
 
-/// Snapshot the live process set (pid, state, mailbox depth, heap bytes per
-/// process) into runtime-owned storage and return how many were captured.
-/// Callable from any process; captures serialize. Returns 0 when the
-/// runtime is not initialized or memory is exhausted.
-export fn zap_introspect_capture() callconv(.c) u64 {
-    if (!runtime_initialized) return 0;
-    lockObservability();
-    defer unlockObservability();
-    introspect_snapshot_storage.clearRetainingCapacity();
+/// The `publishFill` producer for the process listing: walk the pid
+/// table's lock-free live-process iterator, materializing one
+/// `ProcessSnapshot` per live process into the private generation
+/// storage. Spawns racing the walk past the capacity bound simply fall
+/// outside the snapshot — the iterator's own consistency contract.
+fn introspectListingFill(context: ?*anyopaque, buffer: []concurrency.introspection.ProcessSnapshot) usize {
+    _ = context;
     var listing = concurrency.introspection.listProcesses(&runtime_state.pid_table);
-    while (listing.next()) |snapshot| {
-        introspect_snapshot_storage.append(backing_allocator, snapshot) catch return 0;
+    var written: usize = 0;
+    while (written < buffer.len) {
+        const snapshot = listing.next() orelse break;
+        buffer[written] = snapshot;
+        written += 1;
     }
-    return introspect_snapshot_storage.items.len;
+    return written;
 }
 
-/// The captured process at `index`, or null past the captured count.
-fn capturedProcessAt(index: u64) ?*const concurrency.introspection.ProcessSnapshot {
-    if (index >= introspect_snapshot_storage.items.len) return null;
-    return &introspect_snapshot_storage.items[@intCast(index)];
+/// Snapshot the live process set into ONE immutable generation and return
+/// the caller's owned snapshot handle (0 = typed failure: runtime not
+/// initialized, shut down, or memory exhausted — never a count, never a
+/// partial capture). With a live `process` the handle is ledger-tracked
+/// and drained at that process's teardown; a null `process` captures
+/// DETACHED (explicit `zap_introspect_release` required).
+export fn zap_introspect_capture(process: ?*anyopaque) callconv(.c) u64 {
+    if (!runtime_initialized) return 0;
+    const store = runtime_state.observability_listing orelse return 0;
+    // Capacity: the live-process count plus one (the walk is racy anyway;
+    // excess spawns simply fall outside the snapshot).
+    const capacity = @as(usize, runtime_state.pid_table.statistics().live_process_count) + 1;
+    const handle = store.publishFill(capacity, null, introspectListingFill) catch return 0;
+    if (process) |process_handle| {
+        contextFromHandle(process_handle).snapshotListingLedger().append(backing_allocator, handle.toBits()) catch {
+            _ = store.release(handle);
+            return 0;
+        };
+    }
+    return handle.toBits();
 }
 
-/// Raw pid bits of captured process `index` (0 past the captured count).
-export fn zap_introspect_pid(index: u64) callconv(.c) u64 {
-    const snapshot = capturedProcessAt(index) orelse return 0;
-    return snapshot.pid.toBits();
+/// The captured process record at `index` of the RETAINED generation
+/// behind `snapshot`, or null when the handle is stale or the index is
+/// past the generation's immutable count. Copies the whole record out by
+/// value while the caller's retain is held — one observation, one
+/// generation (no cross-generation field mixing).
+fn capturedProcessRecordAt(snapshot: u64, index: u64) ?concurrency.introspection.ProcessSnapshot {
+    const store = runtime_state.observability_listing orelse return null;
+    return (store.recordAt(.fromBits(snapshot), @intCast(index)) catch return null) orelse return null;
 }
 
-/// State code of captured process `index` (see `processStateCode`; −1 past
-/// the captured count).
-export fn zap_introspect_state(index: u64) callconv(.c) i64 {
-    const snapshot = capturedProcessAt(index) orelse return -1;
-    return processStateCode(snapshot.state);
+/// Immutable record count of the snapshot behind `handle` (−1 = stale or
+/// revoked handle — the typed invalid sentinel).
+export fn zap_introspect_count(snapshot: u64) callconv(.c) i64 {
+    const store = runtime_state.observability_listing orelse return -1;
+    const count = store.recordCount(.fromBits(snapshot)) catch return -1;
+    return @intCast(count);
 }
 
-/// Mailbox depth of captured process `index` (0 past the captured count).
-export fn zap_introspect_mailbox_depth(index: u64) callconv(.c) u64 {
-    const snapshot = capturedProcessAt(index) orelse return 0;
-    return snapshot.mailbox_depth;
+/// Raw pid bits of process `index` in the snapshot (0 past the snapshot's
+/// count or for a stale handle).
+export fn zap_introspect_pid(snapshot: u64, index: u64) callconv(.c) u64 {
+    const record = capturedProcessRecordAt(snapshot, index) orelse return 0;
+    return record.pid.toBits();
 }
 
-/// Heap bytes of captured process `index` per its manager's accounting
-/// (the P6-J4 `STAT` capability; 0 without one, and 0 past the count).
-export fn zap_introspect_heap_bytes(index: u64) callconv(.c) u64 {
-    const snapshot = capturedProcessAt(index) orelse return 0;
-    return snapshot.heap_byte_count;
+/// State code of process `index` in the snapshot (see `processStateCode`;
+/// −1 past the count or for a stale handle).
+export fn zap_introspect_state(snapshot: u64, index: u64) callconv(.c) i64 {
+    const record = capturedProcessRecordAt(snapshot, index) orelse return -1;
+    return processStateCode(record.state);
+}
+
+/// Mailbox depth of process `index` in the snapshot (0 past the count or
+/// for a stale handle).
+export fn zap_introspect_mailbox_depth(snapshot: u64, index: u64) callconv(.c) u64 {
+    const record = capturedProcessRecordAt(snapshot, index) orelse return 0;
+    return record.mailbox_depth;
+}
+
+/// Heap bytes of process `index` in the snapshot per its manager's
+/// accounting (the P6-J4 `STAT` capability; 0 without one, past the
+/// count, or for a stale handle).
+export fn zap_introspect_heap_bytes(snapshot: u64, index: u64) callconv(.c) u64 {
+    const record = capturedProcessRecordAt(snapshot, index) orelse return 0;
+    return record.heap_byte_count;
+}
+
+/// Explicit close of a process-listing snapshot handle. With a live
+/// `process` the handle must be one THAT process captured (the ledger
+/// ownership gate — releasing another process's handle, or one already
+/// released, fails typed `false` without touching the store); with a
+/// null `process` the detached handle is released directly. Returns
+/// false for a stale/released/fabricated handle — never a fault, never a
+/// second free.
+export fn zap_introspect_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool {
+    const store = runtime_state.observability_listing orelse return false;
+    if (process) |process_handle| {
+        if (!contextFromHandle(process_handle).snapshotListingLedger().removeOne(snapshot)) return false;
+        const outcome = store.release(.fromBits(snapshot));
+        // A ledger entry means the handle was minted for this owner and
+        // never released — the store must still hold it live.
+        std.debug.assert(outcome == .released);
+        return true;
+    }
+    return store.release(.fromBits(snapshot)) == .released;
 }
 
 /// The scheduler core at `core_index` for the active backend, or null out
@@ -1940,16 +2135,6 @@ export fn zap_sched_park_count(core_index: u64) callconv(.c) u64 {
     return core.parkCount();
 }
 
-/// The captured trace events (storage comptime-gated away when tracing is
-/// compiled OFF — see `trace.zig`).
-var trace_snapshot_storage: if (trace_module.runtime_trace_active)
-    [trace_module.ring_capacity]trace_module.TraceEventRecord
-else
-    void = undefined;
-
-/// Number of valid entries in `trace_snapshot_storage`.
-var trace_snapshot_count: usize = 0;
-
 /// Whether this binary's kernel was compiled with the message-flow trace
 /// instrumentation (`runtime_tracing` — manifest field or
 /// `-Druntime-tracing=on`).
@@ -1957,78 +2142,165 @@ export fn zap_trace_enabled() callconv(.c) bool {
     return trace_module.runtime_trace_active;
 }
 
-/// Snapshot the trace ring (oldest first) into runtime-owned storage and
-/// return how many events were captured. 0 when tracing is compiled OFF.
-/// Exact at quiescence; a capture racing active emitters may skip the
-/// entries being overwritten in that instant (`trace.zig` module doc).
-export fn zap_trace_capture() callconv(.c) u64 {
+/// Capacity bound for a trace generation: the events the ring can still
+/// yield (0 when tracing is compiled OFF — the permanently-empty
+/// generation path, I9).
+fn traceCaptureCapacity() usize {
     if (comptime !trace_module.runtime_trace_active) return 0;
-    lockObservability();
-    defer unlockObservability();
-    trace_snapshot_count = trace_module.captureGlobal(&trace_snapshot_storage);
-    return trace_snapshot_count;
+    return @intCast(@min(trace_module.emittedTotalGlobal(), trace_module.ring_capacity));
 }
 
-/// The captured trace event at `index`, or null past the captured count
-/// (always null when tracing is compiled OFF).
-fn capturedTraceEventAt(index: u64) ?*const trace_module.TraceEventRecord {
-    if (comptime !trace_module.runtime_trace_active) return null;
-    if (index >= trace_snapshot_count) return null;
-    return &trace_snapshot_storage[@intCast(index)];
+/// The `publishFill` producer for the trace ring: copy the ring's
+/// retained events (oldest first) into the private generation storage
+/// (`trace.zig`'s seqlock-consistent ring capture; 0 when OFF).
+fn traceRingFill(context: ?*anyopaque, buffer: []trace_module.TraceEventRecord) usize {
+    _ = context;
+    return trace_module.captureGlobal(buffer);
 }
 
-/// Global emission sequence of captured event `index` (strictly increasing
-/// across the capture; 0 past the count).
-export fn zap_trace_sequence(index: u64) callconv(.c) u64 {
-    const event = capturedTraceEventAt(index) orelse return 0;
+/// Snapshot the trace ring into ONE immutable generation and return the
+/// caller's owned snapshot handle (0 = typed failure: runtime not
+/// initialized, shut down, or memory exhausted). When tracing is compiled
+/// OFF the generation is permanently empty — the read API stays total.
+/// Ledger/teardown semantics match `zap_introspect_capture`. Exact at
+/// quiescence; a capture racing active emitters may skip the entries
+/// being overwritten in that instant (`trace.zig` module doc).
+export fn zap_trace_capture(process: ?*anyopaque) callconv(.c) u64 {
+    if (!runtime_initialized) return 0;
+    const store = runtime_state.observability_trace orelse return 0;
+    const handle = store.publishFill(traceCaptureCapacity(), null, traceRingFill) catch return 0;
+    if (process) |process_handle| {
+        contextFromHandle(process_handle).snapshotTraceLedger().append(backing_allocator, handle.toBits()) catch {
+            _ = store.release(handle);
+            return 0;
+        };
+    }
+    return handle.toBits();
+}
+
+/// The captured trace event at `index` of the RETAINED generation behind
+/// `snapshot`, or null when the handle is stale or the index is past the
+/// generation's immutable count (always null when tracing is compiled
+/// OFF). Whole-record copy by value — one observation, one generation.
+fn capturedTraceEventAt(snapshot: u64, index: u64) ?trace_module.TraceEventRecord {
+    const store = runtime_state.observability_trace orelse return null;
+    return (store.recordAt(.fromBits(snapshot), @intCast(index)) catch return null) orelse return null;
+}
+
+/// Immutable event count of the trace snapshot behind `handle` (−1 =
+/// stale or revoked handle).
+export fn zap_trace_count(snapshot: u64) callconv(.c) i64 {
+    const store = runtime_state.observability_trace orelse return -1;
+    const count = store.recordCount(.fromBits(snapshot)) catch return -1;
+    return @intCast(count);
+}
+
+/// Global emission sequence of trace event `index` in the snapshot
+/// (strictly increasing across the generation; 0 past the count or for a
+/// stale handle).
+export fn zap_trace_sequence(snapshot: u64, index: u64) callconv(.c) u64 {
+    const event = capturedTraceEventAt(snapshot, index) orelse return 0;
     return event.sequence;
 }
 
-/// Monotonic-nanosecond timestamp of captured event `index` (0 past the
-/// count).
-export fn zap_trace_timestamp_nanos(index: u64) callconv(.c) u64 {
-    const event = capturedTraceEventAt(index) orelse return 0;
+/// Monotonic-nanosecond timestamp of trace event `index` in the snapshot
+/// (0 past the count or for a stale handle).
+export fn zap_trace_timestamp_nanos(snapshot: u64, index: u64) callconv(.c) u64 {
+    const event = capturedTraceEventAt(snapshot, index) orelse return 0;
     return event.timestamp_nanoseconds;
 }
 
-/// Kind of captured event `index` (`trace.TraceEventKind` raw value:
-/// 1 = spawn, 2 = exit, 3 = send, 4 = receive, 5 = signal; 0 past the
-/// count).
-export fn zap_trace_kind(index: u64) callconv(.c) i64 {
-    const event = capturedTraceEventAt(index) orelse return 0;
+/// Kind of trace event `index` in the snapshot (`trace.TraceEventKind`
+/// raw value: 1 = spawn, 2 = exit, 3 = send, 4 = receive, 5 = signal; 0
+/// past the count or for a stale handle).
+export fn zap_trace_kind(snapshot: u64, index: u64) callconv(.c) i64 {
+    const event = capturedTraceEventAt(snapshot, index) orelse return 0;
     return @intFromEnum(event.kind);
 }
 
-/// Acting process's raw pid bits of captured event `index` (0 past the
-/// count).
-export fn zap_trace_pid(index: u64) callconv(.c) u64 {
-    const event = capturedTraceEventAt(index) orelse return 0;
+/// Acting process's raw pid bits of trace event `index` in the snapshot
+/// (0 past the count or for a stale handle).
+export fn zap_trace_pid(snapshot: u64, index: u64) callconv(.c) u64 {
+    const event = capturedTraceEventAt(snapshot, index) orelse return 0;
     return event.pid_bits;
 }
 
-/// Counterparty raw pid bits of captured event `index` (send target /
-/// signal target; 0 when the event has none or past the count).
-export fn zap_trace_peer(index: u64) callconv(.c) u64 {
-    const event = capturedTraceEventAt(index) orelse return 0;
+/// Counterparty raw pid bits of trace event `index` in the snapshot (send
+/// target / signal target; 0 when the event has none, past the count, or
+/// for a stale handle).
+export fn zap_trace_peer(snapshot: u64, index: u64) callconv(.c) u64 {
+    const event = capturedTraceEventAt(snapshot, index) orelse return 0;
     return event.peer_pid_bits;
 }
 
-/// Kind-specific detail byte of captured event `index` (see
-/// `trace.TraceEventKind`; 0 past the count).
-export fn zap_trace_detail(index: u64) callconv(.c) u64 {
-    const event = capturedTraceEventAt(index) orelse return 0;
+/// Kind-specific detail byte of trace event `index` in the snapshot (see
+/// `trace.TraceEventKind`; 0 past the count or for a stale handle).
+export fn zap_trace_detail(snapshot: u64, index: u64) callconv(.c) u64 {
+    const event = capturedTraceEventAt(snapshot, index) orelse return 0;
     return event.detail;
+}
+
+/// Explicit close of a trace snapshot handle — the same ownership-gated,
+/// typed-stale discipline as `zap_introspect_release`.
+export fn zap_trace_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool {
+    const store = runtime_state.observability_trace orelse return false;
+    if (process) |process_handle| {
+        if (!contextFromHandle(process_handle).snapshotTraceLedger().removeOne(snapshot)) return false;
+        const outcome = store.release(.fromBits(snapshot));
+        std.debug.assert(outcome == .released);
+        return true;
+    }
+    return store.release(.fromBits(snapshot)) == .released;
 }
 
 /// Discard the retained trace events and restart sequence numbering — a
 /// test/diagnostic aid; call at quiescence (`trace.TraceRing.reset`).
-/// No-op when tracing is compiled OFF.
+/// Revokes the current trace publication (installing an empty
+/// generation; a retained reader keeps its old generation untouched) and
+/// resets the ring. No-op when tracing is compiled OFF or the runtime is
+/// not initialized.
 export fn zap_trace_reset() callconv(.c) void {
-    if (comptime !trace_module.runtime_trace_active) return;
-    lockObservability();
-    defer unlockObservability();
-    trace_snapshot_count = 0;
+    if (!runtime_initialized) return;
+    // Transactional like every publication: an allocation failure leaves
+    // the previous publication installed (the ring reset below still
+    // stands — the next capture simply observes the fresh window through
+    // the previous generation's successor).
+    if (runtime_state.observability_trace) |store| store.resetPublication() catch {};
     trace_module.resetGlobal();
+}
+
+/// Snapshot-kind-generic record count for the `:zig.RuntimeInfo` bridge:
+/// routes on the handle's kind tag so Zap's `RuntimeInfo.snapshot_count`
+/// needs no kind word of its own (−1 = stale or revoked handle).
+export fn zap_observability_snapshot_count(snapshot: u64) callconv(.c) i64 {
+    return switch (observability.SnapshotHandle.fromBits(snapshot).kind) {
+        .process_listing => zap_introspect_count(snapshot),
+        .trace => zap_trace_count(snapshot),
+    };
+}
+
+/// Snapshot-kind-generic close for the `:zig.RuntimeInfo` bridge (see
+/// `zap_observability_snapshot_count`; the same ownership gate and typed
+/// stale failure as the per-store releases).
+export fn zap_observability_snapshot_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool {
+    return switch (observability.SnapshotHandle.fromBits(snapshot).kind) {
+        .process_listing => zap_introspect_release(process, snapshot),
+        .trace => zap_trace_release(process, snapshot),
+    };
+}
+
+/// Test/diagnostic counter of HANDLE-RETAINED generations across BOTH
+/// observability stores (0 for a store that has self-freed): each open
+/// snapshot handle pins exactly one generation. The independent-
+/// lifetimes oracle — capturing and HOLDING a snapshot pins exactly one
+/// generation until its owner releases it or is torn down, regardless of
+/// which generation the publication slot has moved on to (a published-
+/// but-released generation is reclaimed without moving this counter).
+export fn zap_observability_live_generation_count() callconv(.c) u64 {
+    var total: u64 = 0;
+    if (runtime_state.observability_listing) |store| total += store.openHandleCount();
+    if (runtime_state.observability_trace) |store| total += store.openHandleCount();
+    return total;
 }
 
 // ---------------------------------------------------------------------------
@@ -6556,9 +6828,11 @@ test "abi: observability — process listing, scheduler surfaces, and the trace-
     defer if (runtime_live) zap_proc_runtime_deinit();
     bindTestManager();
 
-    // Uninitialized-index and empty-capture behavior is total (no traps).
-    try testing.expectEqual(@as(u64, 0), zap_introspect_pid(0));
-    try testing.expectEqual(@as(i64, -1), zap_introspect_state(0));
+    // Stale-handle and never-captured behavior is total (no traps): the
+    // all-zero handle misses generation validation typed.
+    try testing.expectEqual(@as(i64, -1), zap_introspect_count(0));
+    try testing.expectEqual(@as(u64, 0), zap_introspect_pid(0, 0));
+    try testing.expectEqual(@as(i64, -1), zap_introspect_state(0, 0));
 
     // Two parked stragglers to list, and a root whose exit stops the run.
     const first_pid_bits = zap_proc_spawn(parkForeverEntry, null);
@@ -6572,16 +6846,21 @@ test "abi: observability — process listing, scheduler surfaces, and the trace-
     // stop-the-world (introspection.zig's consistency contract). Every
     // violation prints its observed state: a bare `expect` here once failed
     // "without output" in-suite, which made the flake undiagnosable.
-    const captured = zap_introspect_capture();
-    try testing.expectEqual(@as(u64, 2), captured);
+    // P0-12: the capture returns an opaque snapshot HANDLE (detached — the
+    // driver thread owns the release); the getters read that one retained,
+    // immutable generation.
+    const snapshot = zap_introspect_capture(null);
+    try testing.expect(snapshot != 0);
+    const captured = zap_introspect_count(snapshot);
+    try testing.expectEqual(@as(i64, 2), captured);
     var found_first = false;
     var found_second = false;
     var index: u64 = 0;
-    while (index < captured) : (index += 1) {
-        const pid_bits = zap_introspect_pid(index);
+    while (index < @as(u64, @intCast(captured))) : (index += 1) {
+        const pid_bits = zap_introspect_pid(snapshot, index);
         if (pid_bits == first_pid_bits) found_first = true;
         if (pid_bits == second_pid_bits) found_second = true;
-        const state_code = zap_introspect_state(index);
+        const state_code = zap_introspect_state(snapshot, index);
         if (!(state_code == 1 or state_code == 3)) { // runnable | waiting
             std.debug.print(
                 "captured process {d} (pid 0x{x}) in unexpected state code {d} (want runnable=1 or waiting=3)\n",
@@ -6589,18 +6868,23 @@ test "abi: observability — process listing, scheduler surfaces, and the trace-
             );
             return error.TestUnexpectedResult;
         }
-        try testing.expectEqual(@as(u64, 0), zap_introspect_mailbox_depth(index));
+        try testing.expectEqual(@as(u64, 0), zap_introspect_mailbox_depth(snapshot, index));
     }
     if (!found_first or !found_second) {
         std.debug.print(
             "straggler listing mismatch: want pids 0x{x} and 0x{x}, captured 0x{x} and 0x{x}\n",
-            .{ first_pid_bits, second_pid_bits, zap_introspect_pid(0), zap_introspect_pid(1) },
+            .{ first_pid_bits, second_pid_bits, zap_introspect_pid(snapshot, 0), zap_introspect_pid(snapshot, 1) },
         );
         return error.TestUnexpectedResult;
     }
-    // Past-the-count getters are total.
-    try testing.expectEqual(@as(u64, 0), zap_introspect_pid(captured));
-    try testing.expectEqual(@as(i64, -1), zap_introspect_state(captured));
+    // Past-the-count getters are total (against the LIVE handle — distinct
+    // from the stale-handle sentinels above).
+    try testing.expectEqual(@as(u64, 0), zap_introspect_pid(snapshot, @intCast(captured)));
+    try testing.expectEqual(@as(i64, -1), zap_introspect_state(snapshot, @intCast(captured)));
+    // The detached handle releases cleanly; the store reclaims its
+    // generation when the publication moves on.
+    try testing.expect(zap_introspect_release(null, snapshot));
+    try testing.expect(!zap_introspect_release(null, snapshot));
 
     // Scheduler surfaces. The run has returned (workers joined), so every
     // utilization window is CLOSED and the busy/parked split is frozen and
@@ -6642,25 +6926,32 @@ test "abi: observability — process listing, scheduler surfaces, and the trace-
     try testing.expectEqual(@as(u64, 0), zap_sched_window_nanos(core_count + 7));
 
     // The trace read surface in a trace-OFF kernel build (this test binary):
-    // disabled, empty, and total — the Zap-level API never traps.
+    // disabled and permanently empty but TOTAL — capture still mints an
+    // owned snapshot handle over the empty generation (I9), every getter
+    // reports empty/out-of-range, and close is typed.
     try testing.expect(!zap_trace_enabled());
-    try testing.expectEqual(@as(u64, 0), zap_trace_capture());
-    try testing.expectEqual(@as(i64, 0), zap_trace_kind(0));
-    try testing.expectEqual(@as(u64, 0), zap_trace_pid(0));
-    try testing.expectEqual(@as(u64, 0), zap_trace_sequence(0));
+    const trace_snapshot = zap_trace_capture(null);
+    try testing.expect(trace_snapshot != 0);
+    try testing.expectEqual(@as(i64, 0), zap_trace_count(trace_snapshot));
+    try testing.expectEqual(@as(i64, 0), zap_trace_kind(trace_snapshot, 0));
+    try testing.expectEqual(@as(u64, 0), zap_trace_pid(trace_snapshot, 0));
+    try testing.expectEqual(@as(u64, 0), zap_trace_sequence(trace_snapshot, 0));
+    try testing.expect(zap_trace_release(null, trace_snapshot));
     zap_trace_reset();
 
-    // Deinit reaps the stragglers and releases the capture storage.
+    // Deinit reaps the stragglers and revokes the observability stores
+    // (no handle outlives its release, so they self-free synchronously).
     zap_proc_runtime_deinit();
     runtime_live = false;
     try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+    try testing.expectEqual(@as(u64, 0), zap_observability_live_generation_count());
 }
 
 // ---------------------------------------------------------------------------
-// P0-12 red tests — the handle-based observability ABI (immutable snapshot
-// generations). These pin the REQUIRED NEW export surface; they are
-// compile-red until the implementation lands it (the count/index exports
-// above cannot express retention, typed stale handles, or teardown drains):
+// P0-12 tests — the handle-based observability ABI (immutable snapshot
+// generations). These pin the implemented export surface (the count/index
+// exports they replaced could not express retention, typed stale handles,
+// or teardown drains):
 //
 //   export fn zap_introspect_capture(process: ?*anyopaque) callconv(.c) u64;
 //     — returns an opaque SNAPSHOT HANDLE (0 = typed failure: uninitialized,
