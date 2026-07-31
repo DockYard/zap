@@ -3363,10 +3363,22 @@
             "atomicity": "implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
             "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
             "summary": "Bounded linearizable atom interner (src/runtime/atom_interner.zig) replaces the unsynchronized global atom list and the divergent AtomTable; typed failure channel, quota-bounded admission, transactional insert, exactly-once bootstrap freeze barrier in memoryStartupForEntry; all runtime call sites migrated; no legacy path remains."
+          },
+          {
+            "id": "P0-11-CS-02",
+            "created_at": "2026-07-31",
+            "zap_commits": [
+              "37cc40f"
+            ],
+            "fork_commits": [],
+            "dependency_commits": [],
+            "atomicity": "critic-fix implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
+            "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
+            "summary": "Critic iteration 1 fix: comptime-gated lazy atom interner bootstrap (ensureAtomInternerBootstrap, mirroring ensureMemoryStartup) closes the F1 non-prologue consumer-shape gap \u2014 atomIntern/atomToString/String.to_existing_atom/the IO globalName render paths/ensureMemoryStartup self-bootstrap when MEMORY_STARTUP_PROLOGUE_EMITTED is false, comptime-eliminated in shipped binaries. Fail-closed bootstrap test made order-independent (injection phase in pristine state, exactly-once no-op re-bootstrap once published); its process-global bootstrap moved off a stack-local arena onto page_allocator (latent use-after-free for any later dynamic intern); F4 injection-point comment corrected; root.zig aggregates interner tests before runtime.zig so the injection phase stays live in the default suite order."
           }
         ],
-        "active_commit_set_id": "P0-11-CS-01",
-        "last_good_commit_set_id": "P0-11-CS-01",
+        "active_commit_set_id": "P0-11-CS-02",
+        "last_good_commit_set_id": "P0-11-CS-02",
         "checkpoint_state": "implemented",
         "checkpoint_required_before_context_boundary": true
       },
@@ -3376,10 +3388,23 @@
           "id": "P0-11-TEST-00",
           "kind": "program_specific",
           "path": "src/runtime/atom_interner_test.zig",
-          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dtest-filter=atom_interner -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
           "status": "passing",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Interner contract cells run inside the primary module test binary (no single substring selects them; the prior -Dtest-filter=atom_interner matched no test names and was vacuous). The fail-closed bootstrap cell is order-independent: pristine-state injection phase when aggregated first (root.zig places it before runtime.zig), exactly-once no-op re-bootstrap otherwise; its process-global bootstrap uses page_allocator (process-lifetime), not a stack-local arena."
+        },
+        {
+          "id": "P0-11-TEST-00a",
+          "kind": "program_specific",
+          "path": "src/runtime.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dtest-filter=\"lazy bootstrap\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+          "status": "passing",
+          "evidence_ids": [
+            "P0-11-EV-01"
+          ],
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "runtime.test.P0-11 atom interner lazy bootstrap serves non-prologue consumers \u2014 the F1 closure cell: with MEMORY_STARTUP_PROLOGUE_EMITTED=false a fresh atom operation after ensureMemoryStartup succeeds (no trap), builtin ids are stable, and a second bootstrap attempt is a no-op. Written red-first (failed on isReady()==false before the gate)."
         },
         {
           "id": "P0-11-TEST-01",
@@ -3411,7 +3436,20 @@
           "cwd": "/Users/bcardarella/projects/zap"
         }
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "id": "P0-11-EV-01",
+          "kind": "critic_fix_verification",
+          "created_at": "2026-07-31",
+          "commit_set_id": "P0-11-CS-02",
+          "summary": "F1 non-prologue consumer-shape closure: red-first runtime test proved the trap (isReady()==false after ensureMemoryStartup), then passed with the lazy gate; fail-closed injection phase verified standalone (pristine) and in mixed-order filtered runs (order-independent); full zig build test suite green.",
+          "commands": [
+            "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dtest-filter=\"lazy bootstrap\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+            "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dtest-filter=\"bootstrap\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
+            "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs"
+          ]
+        }
+      ],
       "matrix": {
         "specification_status": "pending",
         "required_values": {
@@ -3472,7 +3510,16 @@
             "not_applicable_reason": "Concurrency kernel unit is module-path sealed and trace-staged flat; the 32-worker adversarial atom cell runs in atom_interner_test.zig and end-to-end in test/concurrency/atom_storm_test.zap."
           }
         ],
-        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
+        "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation.",
+        "gap_closures": [
+          {
+            "gap_id": "F1",
+            "cell": "consumer_shape=non_prologue (host mod_tests binary and external runtime-source consumers, MEMORY_STARTUP_PROLOGUE_EMITTED=false, concurrency_gate off, memory_manager=Memory.ARC test fallback, fault_injection=deterministic_oom_or_failure + normal_control)",
+            "gap": "Atom interner bootstrap existed only in the prologue-emitted .bin entry shape; the non-prologue consumer-shape cell trapped on every atom intern.",
+            "closure": "Lazy exactly-once bootstrap behind the same comptime gate as ensureMemoryStartup; prologue-emitted binaries compile the lazy path away. Verified by runtime.test.P0-11 atom interner lazy bootstrap serves non-prologue consumers (fresh atom op after ensureMemoryStartup succeeds, builtin ids 0..7 stable, second bootstrap a no-op) and by the order-independent fail-closed bootstrap test in atom_interner_test.zig.",
+            "closed_in_commit_set_id": "P0-11-CS-02"
+          }
+        ]
       },
       "performance": {
         "required": true,
@@ -3522,10 +3569,49 @@
           "J890"
         ],
         "historical_jobs_are_remediation_approval": false,
-        "status": "unreviewed",
+        "status": "in_review",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 0,
-        "iterations": [],
+        "current_iteration": 1,
+        "iterations": [
+          {
+            "iteration": 1,
+            "commit_set_id": "P0-11-CS-01",
+            "lenses": [
+              "security",
+              "correctness_ownership_failure_atomicity",
+              "performance_compile_time"
+            ],
+            "verdict": "reject",
+            "findings": [
+              {
+                "id": "F1",
+                "severity": "reject",
+                "summary": "Freeze barrier covered only the compiler-emitted .bin entry prologue (memoryStartupForEntry, sole caller of atomInternerBootstrap); ensureMemoryStartup \u2014 the documented lazy fallback for host tests, external runtime-source consumers, and non-prologue shapes \u2014 did not bootstrap the interner, so those consumer shapes trapped on ALL atom interning.",
+                "resolution": "fixed in 37cc40f: ensureAtomInternerBootstrap mirrors ensureMemoryStartup's comptime-gated lazy pattern; gated surfaces are atomIntern, atomToString, String.to_existing_atom, the IO.println/set_terminal_mode globalName render paths, and ensureMemoryStartup itself (interner first, then manager bind \u2014 prologue ordering). bootstrapGlobal is exactly-once under its own serialization mutex, so the lazy gate is race-safe; with MEMORY_STARTUP_PROLOGUE_EMITTED=true the body is comptime-eliminated (zero cost in shipped binaries)."
+              },
+              {
+                "id": "F2",
+                "severity": "major",
+                "summary": "The host mod_tests binary (MEMORY_STARTUP_PROLOGUE_EMITTED=false) was one String.to_atom/atomIntern away from the pre-bootstrap panic, and atom_interner_test.zig's fail-closed test permanently published the process-global interner, creating test-order-dependent pass/panic behavior.",
+                "resolution": "fixed in 37cc40f: with the lazy gate every atom operation in the host binary is self-bootstrapping, and the fail-closed test is order-independent \u2014 fail-closed injection in the pristine not-ready state (kept live by aggregating interner tests before runtime.zig in root.zig), exactly-once no-op re-bootstrap once published. The test's process-global bootstrap also moved from a stack-local arena to page_allocator, closing a latent use-after-free for any later dynamic intern."
+              },
+              {
+                "id": "F4",
+                "severity": "cosmetic",
+                "summary": "Bootstrap fail-closed test comment said injection \"at builtin prefix index 3\" but fail_index=3 actually fails the FIRST builtin name duplication (interner create=0, names capacity=1, index capacity=2, first dupe=3).",
+                "resolution": "fixed in 37cc40f: comment now names the exact allocation index sequence."
+              }
+            ],
+            "fix_commit_set_id": "P0-11-CS-02",
+            "fix_evidence": [
+              "red-first: runtime.test.P0-11 atom interner lazy bootstrap serves non-prologue consumers failed on atom_interner.isReady()==false after ensureMemoryStartup before the gate; passes after",
+              "zig build test -Dtest-filter=\"lazy bootstrap\" (focused): 44/44 steps, 307/307 tests passed",
+              "zig build test -Dtest-filter=\"bootstrap\" (fail-closed + lazy, both orders reachable): 44/44 steps, 309/309 tests passed",
+              "zig build test -Dtest-filter=\"fails closed\" (pristine-state injection phase standalone): 44/44 steps, 307/307 tests passed",
+              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... \u2014 44/44 steps, all tests passed"
+            ]
+          }
+        ],
         "verdict": null,
         "verdict_refs": [],
         "blocking_findings": [],
@@ -3546,9 +3632,9 @@
       "restart": {
         "branch": "security/remediation-wave-1-p0-11-atom-interner",
         "fork_branch": null,
-        "last_good_commit_set": "P0-11-CS-01",
+        "last_good_commit_set": "P0-11-CS-02",
         "current_blocker": null,
-        "next_action": "Run the bounded critic loop (security, correctness/ownership/failure-atomicity, performance/compile-time lenses) against commit set P0-11-CS-01.",
+        "next_action": "Re-run the bounded critic loop (security, correctness/ownership/failure-atomicity, performance/compile-time lenses) against commit set P0-11-CS-02, which closes iteration-1 findings F1/F2/F4.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -3567,7 +3653,7 @@
           "Do not run zig build zir-test.",
           "OOM must remain distinct from atom zero and dynamic atom growth must be quota-bound."
         ],
-        "expected_next_observation": "Critic verdicts bound to P0-11-CS-01 recorded in the entry's critic iterations; on approval the entry advances toward verified with matrix and performance evidence."
+        "expected_next_observation": "Critic verdicts bound to P0-11-CS-02 recorded in the entry's critic iterations; on approval the entry advances toward verified with matrix and performance evidence."
       }
     },
     {
