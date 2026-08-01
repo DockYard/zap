@@ -4043,12 +4043,29 @@ pub const ServerConfigOutcome = struct {
     config: ?*anyopaque,
 };
 
+/// The most certificates a TLS server chain may carry (leaf + intermediates).
+const max_cert_chain_entries = 16;
+/// The most DER bytes a TLS server chain may carry in total.
+const max_cert_chain_der_len = 128 * 1024;
+
 /// Decode every `-----BEGIN CERTIFICATE-----`/`-----END CERTIFICATE-----` block
 /// of `cert_pem` (leaf first) into one contiguous owned DER buffer and build the
 /// `[]Certificate` chain indexing into it. The decoded DER is always smaller
 /// than its base64 PEM, so the buffer is sized to `cert_pem.len` then shrunk to
-/// the exact decoded length. Returns `error.MalformedCertPem` when no complete
-/// block is present, propagates `error.OutOfMemory`.
+/// the exact decoded length.
+///
+/// SECURITY (P0-17 ingress contract):
+///   * EVERY block must decode to exactly ONE complete top-level DER element
+///     consumed to its end — an incomplete element (declared length beyond the
+///     block end) or trailing bytes after it are rejected for EVERY chain
+///     entry, not just the leaf. What binds is exactly what goes on the wire.
+///   * Every chain entry's `Certificate` carries EXACTLY its own DER bytes
+///     (a per-entry slice with `.index = 0`), so the fork flight emits
+///     per-certificate wire entries — never a chain suffix.
+///   * Bounded configuration: at most `max_cert_chain_entries` entries and
+///     `max_cert_chain_der_len` total DER bytes.
+/// Returns `error.MalformedCertPem` on any violation (or when no complete
+/// block is present), propagates `error.OutOfMemory`.
 fn decodeCertChain(
     allocator: std.mem.Allocator,
     cert_pem: []const u8,
@@ -4068,14 +4085,15 @@ fn decodeCertChain(
             scan = body_end + end_marker.len;
         }
     }
-    if (block_count == 0) return error.MalformedCertPem;
+    if (block_count == 0 or block_count > max_cert_chain_entries) return error.MalformedCertPem;
 
     var bytes = try allocator.alloc(u8, cert_pem.len);
     errdefer allocator.free(bytes);
     const chain = try allocator.alloc(Certificate, block_count);
     errdefer allocator.free(chain);
 
-    // Pass 2: decode each block into `bytes`, recording the start offset.
+    // Pass 2: decode each block into `bytes`, requiring exactly ONE complete
+    // top-level DER element per block, and record a per-entry exact slice.
     var written: usize = 0;
     var chain_index: usize = 0;
     var scan: usize = 0;
@@ -4086,35 +4104,62 @@ fn decodeCertChain(
         const decoded_start = written;
         const decoded_len = decoder.decode(bytes[written..], encoded) catch return error.MalformedCertPem;
         written += decoded_len;
-        chain[chain_index] = .{ .buffer = bytes[0..written], .index = @intCast(decoded_start) };
+        if (written > max_cert_chain_der_len) return error.MalformedCertPem;
+        const entry_der = bytes[decoded_start..written];
+        // Exactly one complete top-level DER element, consumed to the block's
+        // end: a truncated element errors out of the parser; trailing bytes
+        // leave the element's end short of the block end.
+        const top_level = Certificate.der.Element.parse(entry_der, 0) catch return error.MalformedCertPem;
+        if (top_level.slice.end != entry_der.len) return error.MalformedCertPem;
+        chain[chain_index] = .{ .buffer = entry_der, .index = 0 };
         chain_index += 1;
         scan = body_end + end_marker.len;
     }
 
     // Shrink the DER buffer to the exact decoded length; re-point every chain
-    // entry's `buffer` at the resized (possibly moved) allocation.
+    // entry's `buffer` at the resized (possibly moved) allocation, keeping the
+    // per-entry exact slicing (each entry's pre-shrink slice length IS its
+    // DER length).
     if (written != bytes.len) bytes = try allocator.realloc(bytes, written);
-    for (chain) |*cert| cert.buffer = bytes;
+    var entry_start: usize = 0;
+    for (chain) |*cert| {
+        const entry_len = cert.buffer.len;
+        cert.buffer = bytes[entry_start..][0..entry_len];
+        entry_start += entry_len;
+    }
     return .{ .bytes = bytes, .chain = chain };
 }
+
+/// The most ALPN protocols a TLS server may offer (RFC 7301 preference list).
+const max_alpn_protocols = 16;
 
 /// Split the newline-joined ALPN wire `alpn_wire` (the format the Zap surface
 /// builds with `String.join(protocols, "\n")`) into an owned `[][]const u8`
 /// preference list, skipping empty segments. The slices point into an owned copy
 /// of the wire so they outlive the caller's buffer. An empty/whitespace wire
 /// yields an empty list (no ALPN).
+///
+/// SECURITY (P0-17 ingress contract): a kept entry must fit the u8 wire width
+/// (1..255 bytes — a wider protocol could never be length-prefixed into the
+/// EncryptedExtensions echo, and the flight derivation rejects it) and the
+/// list is capped at `max_alpn_protocols` entries. A violation is a typed
+/// `error.TlsConfigInvalid`, never a truncation.
 fn parseAlpnList(
     allocator: std.mem.Allocator,
     alpn_wire: []const u8,
-) error{OutOfMemory}!struct { storage: []u8, protocols: [][]const u8 } {
+) error{ OutOfMemory, TlsConfigInvalid }!struct { storage: []u8, protocols: [][]const u8 } {
     const storage = try allocator.dupe(u8, alpn_wire);
     errdefer allocator.free(storage);
 
     var count: usize = 0;
     var counter = std.mem.splitScalar(u8, storage, '\n');
     while (counter.next()) |segment| {
-        if (segment.len != 0) count += 1;
+        if (segment.len != 0) {
+            if (segment.len > 255) return error.TlsConfigInvalid;
+            count += 1;
+        }
     }
+    if (count > max_alpn_protocols) return error.TlsConfigInvalid;
 
     const protocols = try allocator.alloc([]const u8, count);
     errdefer allocator.free(protocols);
@@ -4196,6 +4241,32 @@ fn buildServerConfig(
     const alpn = try parseAlpnList(allocator, alpn_wire);
     errdefer allocator.free(alpn.storage);
     errdefer allocator.free(alpn.protocols);
+
+    // ADMISSION (P0-17): derive the worst server flight the fork could stage
+    // for this configuration — over EVERYTHING it can negotiate — via the ONE
+    // shared derivation (`tls.Server.requiredFlightCapacity`), and reject
+    // BEFORE bind when it cannot fit the fork's staging capacity. The worst
+    // case charges the actual per-certificate DER bytes, the widest configured
+    // ALPN protocol, the largest signature the leaf key can produce, and the
+    // Finished width of the largest negotiable cipher hash (SHA-512/AEGIS_256).
+    // A configuration admitted here can never fault a connection at the
+    // unauthenticated handshake boundary.
+    {
+        const WorstCipher = @FieldType(tls.HandshakeCipher, "AEGIS_256_SHA512").A;
+        var der_lens: [max_cert_chain_entries]usize = undefined;
+        for (decoded.chain, 0..) |cert, entry_index| {
+            der_lens[entry_index] = cert.buffer.len - cert.index;
+        }
+        var widest_alpn_len: usize = 0;
+        for (alpn.protocols) |proto| widest_alpn_len = @max(widest_alpn_len, proto.len);
+        const required_flight_len = tls.Server.requiredFlightCapacity(
+            WorstCipher,
+            der_lens[0..decoded.chain.len],
+            widest_alpn_len,
+            private_key.maxSignatureLen(),
+        ) catch return error.TlsConfigInvalid;
+        if (required_flight_len > tls.Server.flight_staging_capacity) return error.TlsConfigInvalid;
+    }
 
     const config = try allocator.create(TlsServerConfig);
     config.* = .{
