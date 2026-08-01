@@ -6430,3 +6430,103 @@ test "socket_io/tls: the INSECURE handshake genuinely SKIPS verification — the
         try testing.expect(!session.handshake_complete);
     }
 }
+
+// ---------------------------------------------------------------------------
+// P0-13 red tests — the resolver seam consumes the fork's ONE hostname
+// contract: the 8-address policy enforced AT PRODUCTION via `max_results`
+// (I4/I8), typed truncation (I5), a queue depth DERIVED from that cap (never
+// a magic number justified by the fork's old, false "never blocks with
+// capacity >= 16" guarantee), and RFC-8305 family-fair production preserved
+// under truncation (I9).
+// ---------------------------------------------------------------------------
+
+test "socket_io: dns_queue_capacity derives from max_connect_attempts + the canonical-name slot (P0-13, I4, I8)" {
+    // The fork contract (I4): a producer never blocks when queue capacity >=
+    // max_results + 1 (the canonical-name slot). Zap's max_results IS
+    // max_connect_attempts — the 8-address policy enforced at production —
+    // so the queue depth is derived, never a standalone magic 32. 32 was the
+    // depth at which a >32-record answer self-deadlocked the
+    // synchronous-lookup-then-drain consumer.
+    try testing.expectEqual(max_connect_attempts + 1, dns_queue_capacity);
+}
+
+/// A stub `Io` whose `netLookup` honors the fork's producer contract exactly
+/// as every fixed backend must: never insert beyond the caller's
+/// `max_results`, report typed truncation, close the stream exactly once.
+/// It offers 16 AAAA + 16 A records — four times Zap's 8-address policy — so
+/// a missing or ignored `max_results` is observable.
+const ResolverStub = struct {
+    vtable: std.Io.VTable,
+    io_value: std.Io,
+    observed_max_results: usize = 0,
+
+    fn init(stub: *ResolverStub) void {
+        stub.vtable = std.Io.failing.vtable.*;
+        stub.vtable.netLookup = netLookup;
+        stub.io_value = .{ .userdata = stub, .vtable = &stub.vtable };
+    }
+
+    fn netLookup(
+        userdata: ?*anyopaque,
+        host_name: net.HostName,
+        resolved: *std.Io.Queue(net.HostName.LookupResult),
+        options: net.HostName.LookupOptions,
+    ) net.HostName.LookupError!net.HostName.LookupSummary {
+        const stub: *ResolverStub = @ptrCast(@alignCast(userdata.?));
+        _ = host_name;
+        stub.observed_max_results = options.max_results;
+        defer resolved.close(stub.io_value);
+        var summary: net.HostName.LookupSummary = .{ .addresses = 0, .truncated = false };
+        // Family-fair production (v6, v4, v6, v4 …) so truncation can never
+        // starve one address family (I9).
+        const loopback_v6: [16]u8 = [_]u8{0} ** 15 ++ [_]u8{1};
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            if (summary.addresses >= options.max_results) {
+                summary.truncated = true;
+                break;
+            }
+            try resolved.putOne(stub.io_value, .{ .address = .{ .ip6 = .{ .bytes = loopback_v6, .port = options.port } } });
+            summary.addresses += 1;
+            if (summary.addresses >= options.max_results) {
+                summary.truncated = true;
+                break;
+            }
+            try resolved.putOne(stub.io_value, .{ .address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, @intCast(i + 1) }, .port = options.port } } });
+            summary.addresses += 1;
+        }
+        return summary;
+    }
+};
+
+test "socket_io: resolveInterleaved enforces the 8-address policy AT PRODUCTION and surfaces typed truncation (P0-13, I4, I5, I8, I9)" {
+    var stub: ResolverStub = undefined;
+    stub.init();
+    var out: [max_connect_attempts]net.IpAddress = undefined;
+    const summary = try resolveInterleaved(stub.io_value, "example.test", 80, &out);
+    // The caller's cap reached the producer (I8) — the 8-address policy is
+    // enforced at production, not as a post-lookup drain discard.
+    try testing.expectEqual(max_connect_attempts, stub.observed_max_results);
+    try testing.expectEqual(@as(usize, 8), summary.count);
+    // Truncation is a typed, observable outcome — never a silent discard
+    // (I5). Zap surfaces it via the resolver observability counter.
+    try testing.expect(summary.truncated);
+    // The RFC 8305 family-fair interleave survives the cap (I9): v6 first,
+    // then alternating — production-side capping must not starve a family.
+    var v6_count: usize = 0;
+    var v4_count: usize = 0;
+    for (out[0..summary.count], 0..) |address, idx| {
+        switch (address) {
+            .ip6 => {
+                v6_count += 1;
+                try testing.expectEqual(@as(usize, 0), idx % 2);
+            },
+            .ip4 => {
+                v4_count += 1;
+                try testing.expectEqual(@as(usize, 1), idx % 2);
+            },
+        }
+    }
+    try testing.expectEqual(4, v6_count);
+    try testing.expectEqual(4, v4_count);
+}

@@ -784,3 +784,14 @@ test "ResolverPool: an abandoned-before-start slot never resolves and returns to
     try testing.expectEqual(@as(u64, 0), stats.execute_total);
     try testing.expectEqual(@as(usize, 8), stats.free_count); // slot reclaimed
 }
+
+test "ResolverPool: host_max_len is the fork's single-sourced hostname contract, never restated (P0-13, I1)" {
+    // ONE DNS textual contract: a hostname is at most 253 bytes excluding at
+    // most one trailing root dot. The resolver-pool slot size, the abi
+    // connect_host gate (`abi.zig` reads `host_max_len`), and the fork's
+    // `HostName.max_len` are ONE number — imported, never restated. Before
+    // the remediation this was a local literal 255 that silently truncated
+    // (in `fillHost`) what the fork's wire contract rejects.
+    try testing.expectEqual(std.Io.net.HostName.max_len, host_max_len);
+    try testing.expectEqual(@as(usize, 253), host_max_len);
+}
