@@ -78,6 +78,61 @@ pub struct Concurrency.SocketTest {
     }
   }
 
+  describe("connect_host hostname boundary contract (P0-13, spec T11/T12)") {
+    # The ONE DNS textual contract (RFC 1035 section 2.3.4 / RFC 1123),
+    # single-sourced in the fork's HostName: at most 253 textual bytes
+    # excluding at most one trailing root dot (the wire form then never
+    # exceeds 255 octets). These tests pin the typed outcomes at the ZAP
+    # surface under the live kernel: an over-contract name fails
+    # `Result.Error(:einval)` AT THE SEAM — before one byte reaches the
+    # resolver — never trapping and never silently truncating into the
+    # fixed resolver slot; an in-contract boundary name is ACCEPTED past
+    # validation and its answer is typed by the RESOLVER
+    # (`:nxdomain`/`:etimedout`), never `:einval`.
+    #
+    # Typed truncation of a >8-record answer and the RFC-8305 family-fair
+    # interleave under the 8-address cap are pinned at the kernel seam (the
+    # socket_io ResolverStub P0-13 test — Zap cannot inject a stub
+    # resolver); that production-side bound is what lets these boundary
+    # names resolve under ONE short deadline here.
+
+    test("a 253-byte name (the textual maximum) passes validation — the resolver answers typed, never :einval") {
+      base = Socket.live_count()
+      assert(Concurrency.SocketTest.boundary_resolves_typed(Concurrency.SocketTest.name_of_length(253)))
+      assert(Socket.live_count() == base)
+    }
+
+    test("a 253-byte name + trailing root dot (254 bytes total) passes validation") {
+      base = Socket.live_count()
+      assert(Concurrency.SocketTest.boundary_resolves_typed(Concurrency.SocketTest.name_of_length(253) <> "."))
+      assert(Socket.live_count() == base)
+    }
+
+    test("a 254-byte name fails typed :einval at the seam, before any resolve") {
+      base = Socket.live_count()
+      assert(Concurrency.SocketTest.boundary_rejected_typed(Concurrency.SocketTest.name_of_length(254)))
+      assert(Socket.live_count() == base)
+    }
+
+    test("a 254-byte name + trailing root dot (255 bytes total) fails typed :einval") {
+      base = Socket.live_count()
+      assert(Concurrency.SocketTest.boundary_rejected_typed(Concurrency.SocketTest.name_of_length(254) <> "."))
+      assert(Socket.live_count() == base)
+    }
+
+    test("a 255-byte name fails typed :einval at the seam") {
+      base = Socket.live_count()
+      assert(Concurrency.SocketTest.boundary_rejected_typed(Concurrency.SocketTest.name_of_length(255)))
+      assert(Socket.live_count() == base)
+    }
+
+    test("a 256-byte name fails typed :einval at the seam") {
+      base = Socket.live_count()
+      assert(Concurrency.SocketTest.boundary_rejected_typed(Concurrency.SocketTest.name_of_length(256)))
+      assert(Socket.live_count() == base)
+    }
+  }
+
   fn loopback_ok() -> Bool {
     case Socket.listen(Socket.Address.loopback(0), 128) {
       Result.Error(_e) -> false
@@ -213,5 +268,48 @@ pub struct Concurrency.SocketTest {
       _any -> :ok
     }
     nil
+  }
+
+  # Builds a syntactically valid host name of EXACTLY `total_len` textual
+  # bytes: three maximal 63-byte labels plus a final label sized to land the
+  # total on the requested boundary — "aaa…a.bbb…b.ccc…c.ddd…d" with
+  # 63 + 1 + 63 + 1 + 63 + 1 + (total_len - 192) bytes. Every label is
+  # alphanumeric, so length is the ONLY contract variable under test.
+  fn name_of_length(total_len :: i64) -> String {
+    tail_len = total_len - 192
+    String.repeat("a", 63) <> "." <> String.repeat("b", 63) <> "." <> String.repeat("c", 63) <> "." <> String.repeat("d", tail_len)
+  }
+
+  # Drives connect_host on an IN-contract boundary name under a short
+  # deadline: validation must PASS, so the answer is typed by the resolver
+  # (`:nxdomain` when the name does not exist, `:etimedout` when the
+  # deadline lands first) — never `:einval`. A search-domain wildcard could
+  # in principle resolve the name; that outcome also proves validation
+  # passed, so the socket is closed and the pin holds.
+  fn boundary_resolves_typed(name :: String) -> Bool {
+    case Socket.connect_host(name, 80, 500) {
+      Result.Ok(socket) ->
+        {
+          _closed = Socket.close(socket)
+          true
+        }
+      Result.Error(error) -> error.reason != :einval
+    }
+  }
+
+  # Drives connect_host on an OVER-contract boundary name: the name must be
+  # rejected typed `:einval` AT THE SEAM — before one byte reaches the
+  # resolver — never trapping and never silently truncating into the fixed
+  # resolver slot. A connected socket here is a hard failure (closed first,
+  # so the leak-exactness oracle is not disturbed).
+  fn boundary_rejected_typed(name :: String) -> Bool {
+    case Socket.connect_host(name, 80, 1000) {
+      Result.Ok(socket) ->
+        {
+          _closed = Socket.close(socket)
+          false
+        }
+      Result.Error(error) -> error.reason == :einval
+    }
   }
 }
