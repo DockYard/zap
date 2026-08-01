@@ -3374,7 +3374,7 @@
             "dependency_commits": [],
             "atomicity": "critic-fix implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
             "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
-            "summary": "Critic iteration 1 fix: comptime-gated lazy atom interner bootstrap (ensureAtomInternerBootstrap, mirroring ensureMemoryStartup) closes the F1 non-prologue consumer-shape gap — atomIntern/atomToString/String.to_existing_atom/the IO globalName render paths/ensureMemoryStartup self-bootstrap when MEMORY_STARTUP_PROLOGUE_EMITTED is false, comptime-eliminated in shipped binaries. Fail-closed bootstrap test made order-independent (injection phase in pristine state, exactly-once no-op re-bootstrap once published); its process-global bootstrap moved off a stack-local arena onto page_allocator (latent use-after-free for any later dynamic intern); F4 injection-point comment corrected; root.zig aggregates interner tests before runtime.zig so the injection phase stays live in the default suite order."
+            "summary": "Critic iteration 1 fix: comptime-gated lazy atom interner bootstrap (ensureAtomInternerBootstrap, mirroring ensureMemoryStartup) closes the F1 non-prologue consumer-shape gap \u2014 atomIntern/atomToString/String.to_existing_atom/the IO globalName render paths/ensureMemoryStartup self-bootstrap when MEMORY_STARTUP_PROLOGUE_EMITTED is false, comptime-eliminated in shipped binaries. Fail-closed bootstrap test made order-independent (injection phase in pristine state, exactly-once no-op re-bootstrap once published); its process-global bootstrap moved off a stack-local arena onto page_allocator (latent use-after-free for any later dynamic intern); F4 injection-point comment corrected; root.zig aggregates interner tests before runtime.zig so the injection phase stays live in the default suite order."
           }
         ],
         "active_commit_set_id": "P0-11-CS-02",
@@ -3404,7 +3404,7 @@
             "P0-11-EV-01"
           ],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "runtime.test.P0-11 atom interner lazy bootstrap serves non-prologue consumers — the F1 closure cell: with MEMORY_STARTUP_PROLOGUE_EMITTED=false a fresh atom operation after ensureMemoryStartup succeeds (no trap), builtin ids are stable, and a second bootstrap attempt is a no-op. Written red-first (failed on isReady()==false before the gate)."
+          "notes": "runtime.test.P0-11 atom interner lazy bootstrap serves non-prologue consumers \u2014 the F1 closure cell: with MEMORY_STARTUP_PROLOGUE_EMITTED=false a fresh atom operation after ensureMemoryStartup succeeds (no trap), builtin ids are stable, and a second bootstrap attempt is a no-op. Written red-first (failed on isReady()==false before the gate)."
         },
         {
           "id": "P0-11-TEST-01",
@@ -3586,14 +3586,14 @@
               {
                 "id": "F1",
                 "severity": "reject",
-                "summary": "Freeze barrier covered only the compiler-emitted .bin entry prologue (memoryStartupForEntry, sole caller of atomInternerBootstrap); ensureMemoryStartup — the documented lazy fallback for host tests, external runtime-source consumers, and non-prologue shapes — did not bootstrap the interner, so those consumer shapes trapped on ALL atom interning.",
-                "resolution": "fixed in 37cc40f: ensureAtomInternerBootstrap mirrors ensureMemoryStartup's comptime-gated lazy pattern; gated surfaces are atomIntern, atomToString, String.to_existing_atom, the IO.println/set_terminal_mode globalName render paths, and ensureMemoryStartup itself (interner first, then manager bind — prologue ordering). bootstrapGlobal is exactly-once under its own serialization mutex, so the lazy gate is race-safe; with MEMORY_STARTUP_PROLOGUE_EMITTED=true the body is comptime-eliminated (zero cost in shipped binaries)."
+                "summary": "Freeze barrier covered only the compiler-emitted .bin entry prologue (memoryStartupForEntry, sole caller of atomInternerBootstrap); ensureMemoryStartup \u2014 the documented lazy fallback for host tests, external runtime-source consumers, and non-prologue shapes \u2014 did not bootstrap the interner, so those consumer shapes trapped on ALL atom interning.",
+                "resolution": "fixed in 37cc40f: ensureAtomInternerBootstrap mirrors ensureMemoryStartup's comptime-gated lazy pattern; gated surfaces are atomIntern, atomToString, String.to_existing_atom, the IO.println/set_terminal_mode globalName render paths, and ensureMemoryStartup itself (interner first, then manager bind \u2014 prologue ordering). bootstrapGlobal is exactly-once under its own serialization mutex, so the lazy gate is race-safe; with MEMORY_STARTUP_PROLOGUE_EMITTED=true the body is comptime-eliminated (zero cost in shipped binaries)."
               },
               {
                 "id": "F2",
                 "severity": "major",
                 "summary": "The host mod_tests binary (MEMORY_STARTUP_PROLOGUE_EMITTED=false) was one String.to_atom/atomIntern away from the pre-bootstrap panic, and atom_interner_test.zig's fail-closed test permanently published the process-global interner, creating test-order-dependent pass/panic behavior.",
-                "resolution": "fixed in 37cc40f: with the lazy gate every atom operation in the host binary is self-bootstrapping, and the fail-closed test is order-independent — fail-closed injection in the pristine not-ready state (kept live by aggregating interner tests before runtime.zig in root.zig), exactly-once no-op re-bootstrap once published. The test's process-global bootstrap also moved from a stack-local arena to page_allocator, closing a latent use-after-free for any later dynamic intern."
+                "resolution": "fixed in 37cc40f: with the lazy gate every atom operation in the host binary is self-bootstrapping, and the fail-closed test is order-independent \u2014 fail-closed injection in the pristine not-ready state (kept live by aggregating interner tests before runtime.zig in root.zig), exactly-once no-op re-bootstrap once published. The test's process-global bootstrap also moved from a stack-local arena to page_allocator, closing a latent use-after-free for any later dynamic intern."
               },
               {
                 "id": "F4",
@@ -3608,7 +3608,7 @@
               "zig build test -Dtest-filter=\"lazy bootstrap\" (focused): 44/44 steps, 307/307 tests passed",
               "zig build test -Dtest-filter=\"bootstrap\" (fail-closed + lazy, both orders reachable): 44/44 steps, 309/309 tests passed",
               "zig build test -Dtest-filter=\"fails closed\" (pristine-state injection phase standalone): 44/44 steps, 307/307 tests passed",
-              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... — 44/44 steps, all tests passed"
+              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... \u2014 44/44 steps, all tests passed"
             ]
           },
           {
@@ -3672,7 +3672,7 @@
         "fork_branch": null,
         "last_good_commit_set": "P0-11-CS-02",
         "current_blocker": null,
-        "next_action": "None — program verified. Follow-up: arena-wide synchronization audit (recorded as residual risk).",
+        "next_action": "None \u2014 program verified. Follow-up: arena-wide synchronization audit (recorded as residual risk).",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -3769,7 +3769,7 @@
             "dependency_commits": [],
             "atomicity": "implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
             "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
-            "summary": "Immutable retained RuntimeInfo snapshot generations: new src/runtime/concurrency/observability.zig (self-contained generation store — one single-allocation immutable generation per capture, atomic publication swap, generational snapshot handles with a kind tag, refcount reclamation at zero, bounded publication, transactional OOM, shutdown revocation with retained-handle validity and store self-free, per-owner SnapshotLedger); handle-based zap_introspect_*/zap_trace_* ABI replaces the mutable-global count/index storage (D1-D6 closed: no unlocked readers, no read-after-realloc, no cross-generation field mixing, no advisory one-observer discipline, no teardown UAF); PCB snapshot ledgers drained at teardown step 4b (independent observer lifetimes); zap_observability_live_generation_count pins handle-retained generations; lib/runtime_info.zap rewritten around owned RuntimeInfo.Snapshot (new lib/runtime_info/snapshot.zap) with close/auto-release and typed stale-handle sentinels; :zig.RuntimeInfo bridge re-bound; traced suite migrated; legacy count/index protocol and the one-observer discipline deleted with no compatibility path."
+            "summary": "Immutable retained RuntimeInfo snapshot generations: new src/runtime/concurrency/observability.zig (self-contained generation store \u2014 one single-allocation immutable generation per capture, atomic publication swap, generational snapshot handles with a kind tag, refcount reclamation at zero, bounded publication, transactional OOM, shutdown revocation with retained-handle validity and store self-free, per-owner SnapshotLedger); handle-based zap_introspect_*/zap_trace_* ABI replaces the mutable-global count/index storage (D1-D6 closed: no unlocked readers, no read-after-realloc, no cross-generation field mixing, no advisory one-observer discipline, no teardown UAF); PCB snapshot ledgers drained at teardown step 4b (independent observer lifetimes); zap_observability_live_generation_count pins handle-retained generations; lib/runtime_info.zap rewritten around owned RuntimeInfo.Snapshot (new lib/runtime_info/snapshot.zap) with close/auto-release and typed stale-handle sentinels; :zig.RuntimeInfo bridge re-bound; traced suite migrated; legacy count/index protocol and the one-observer discipline deleted with no compatibility path."
           },
           {
             "id": "P0-12-CS-02",
@@ -3781,7 +3781,7 @@
             "dependency_commits": [],
             "atomicity": "critic-fix implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
             "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
-            "summary": "Critic iteration 1 fixes. F1 (security): the premature nulling of runtime_state.observability_listing/trace in all three init paths (zap_proc_runtime_init, runtimeInitSeededForTest, runtimeInitProductionForTest) is deleted — the slots are initialized null exactly once at the runtime_state_storage declaration, so createObservabilityStores' assertions regain teeth: a re-init while a previous cycle's detached handle still retains its store now trips the cross-cycle leak oracle instead of silently orphaning the store (destroy hooks clear the slots on clean self-free). R1 (performance): SnapshotStore.releaseAllOwned performs the empty-ledger check BEFORE acquiring the store mutex (mirroring BlobLedger.releaseAllOwned) — a process exit with no captures no longer serializes on the two global store spinlocks. F2 (non-blocking): the T11 multi-threaded capture/read/reset stress cell moved from observability_test.zig into adversarial_stress.zig (the spec-named stress home; no module-path-seal blocker — all imports are inside the concurrency subtree), sharing the record factories via pub re-use from observability_test.zig. Red-first proofs: the wild-store-pointer probe SEGV'd pre-fix (the drain led with the mutex acquisition) and the panic-guard child survived re-init pre-fix (guard-removed panic); both green post-fix."
+            "summary": "Critic iteration 1 fixes. F1 (security): the premature nulling of runtime_state.observability_listing/trace in all three init paths (zap_proc_runtime_init, runtimeInitSeededForTest, runtimeInitProductionForTest) is deleted \u2014 the slots are initialized null exactly once at the runtime_state_storage declaration, so createObservabilityStores' assertions regain teeth: a re-init while a previous cycle's detached handle still retains its store now trips the cross-cycle leak oracle instead of silently orphaning the store (destroy hooks clear the slots on clean self-free). R1 (performance): SnapshotStore.releaseAllOwned performs the empty-ledger check BEFORE acquiring the store mutex (mirroring BlobLedger.releaseAllOwned) \u2014 a process exit with no captures no longer serializes on the two global store spinlocks. F2 (non-blocking): the T11 multi-threaded capture/read/reset stress cell moved from observability_test.zig into adversarial_stress.zig (the spec-named stress home; no module-path-seal blocker \u2014 all imports are inside the concurrency subtree), sharing the record factories via pub re-use from observability_test.zig. Red-first proofs: the wild-store-pointer probe SEGV'd pre-fix (the drain led with the mutex acquisition) and the panic-guard child survived re-init pre-fix (guard-removed panic); both green post-fix."
           }
         ],
         "active_commit_set_id": "P0-12-CS-02",
@@ -3799,7 +3799,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "All contract cells green in zig build test-kernel (5/5 steps; 788/794 passed + 6 skipped, zero failures — the skips include the ReleaseFast skip of the assert-teeth guard): one capture = one immutable generation, retained-generation byte-stability across count-changing publications, typed stale/released/fabricated handles (never aliasing recycled slots), transactional OOM, bounded publication behind a held handle, shutdown revocation with retained-handle validity until last release + store self-free, per-owner ledger drain independence, trace reset installing an empty generation with retained readers untouched, empty-generation totality, and the R1 wild-pointer probe (releaseAllOwned on an empty ledger never touches the store — SEGV'd pre-fix, green post-fix). The 7-thread concurrent publish/read/reset stress cell MOVED to src/runtime/concurrency/adversarial_stress.zig (the T11-specified stress home, P0-12-TEST-02); this file keeps the single-threaded contract cells and shares its record factories with the stress cell via pub. NOTE: `failed command:` lines in this suite's stderr are the panic_guards.zig dispatch children's EXPECTED failures (asserted-upon noise on passing steps — the documented \"run test w\" red herring), not step failures; gate on the build exit code/Build Summary, not on stderr text."
+          "notes": "All contract cells green in zig build test-kernel (5/5 steps; 788/794 passed + 6 skipped, zero failures \u2014 the skips include the ReleaseFast skip of the assert-teeth guard): one capture = one immutable generation, retained-generation byte-stability across count-changing publications, typed stale/released/fabricated handles (never aliasing recycled slots), transactional OOM, bounded publication behind a held handle, shutdown revocation with retained-handle validity until last release + store self-free, per-owner ledger drain independence, trace reset installing an empty generation with retained readers untouched, empty-generation totality, and the R1 wild-pointer probe (releaseAllOwned on an empty ledger never touches the store \u2014 SEGV'd pre-fix, green post-fix). The 7-thread concurrent publish/read/reset stress cell MOVED to src/runtime/concurrency/adversarial_stress.zig (the T11-specified stress home, P0-12-TEST-02); this file keeps the single-threaded contract cells and shares its record factories with the stress cell via pub. NOTE: `failed command:` lines in this suite's stderr are the panic_guards.zig dispatch children's EXPECTED failures (asserted-upon noise on passing steps \u2014 the documented \"run test w\" red herring), not step failures; gate on the build exit code/Build Summary, not on stderr text."
         },
         {
           "id": "P0-12-TEST-00a",
@@ -3809,7 +3809,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "All three deterministic handle-ABI cells green: retained-snapshot immutability across a second in-process capture + typed stale sentinels (count -1 / pid 0 / double-release false); independent observer lifetimes (exit drain at baseline+1 observed by the polling root, deinit kill drains to 0) — the live-generation counter pins HANDLE-RETAINED generations (open handles), so the invariant is capture-order-independent; detached snapshot valid across deinit until release, capture-after-deinit typed 0, final release returns the counter to 0. The P6-J6 abi observability test was migrated to the handle API (detached capture, typed stale handle, trace-OFF permanent-empty totality)."
+          "notes": "All three deterministic handle-ABI cells green: retained-snapshot immutability across a second in-process capture + typed stale sentinels (count -1 / pid 0 / double-release false); independent observer lifetimes (exit drain at baseline+1 observed by the polling root, deinit kill drains to 0) \u2014 the live-generation counter pins HANDLE-RETAINED generations (open handles), so the invariant is capture-order-independent; detached snapshot valid across deinit until release, capture-after-deinit typed 0, final release returns the counter to 0. The P6-J6 abi observability test was migrated to the handle API (detached capture, typed stale handle, trace-OFF permanent-empty totality)."
         },
         {
           "id": "P0-12-TEST-01",
@@ -3819,7 +3819,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "Green: ./zig-out/bin/zap test -Druntime-concurrency=on test/concurrency/runtime_info_test.zap (9 tests, 40 assertions, 0 failures) — the snapshot-handle Zap API (RuntimeInfo.Snapshot at lib/runtime_info/snapshot.zap, snapshot_count, (snapshot, index) getters, RuntimeInfo.close), closed-snapshot typed sentinels, concurrent capture coherence, and kill-mid-capture survivor coherence with teardown auto-release. Two test-shape fixes landed during implementation: the kill-test spinner parks 1ms per round (a bare capture/close back-edge never reaches a safepoint and spins unkillably), and the traced suite moved to the snapshot API + post-c9ce82a Pid.of idiom (green: 3 tests, 21 assertions, -Druntime-tracing=on). Requires the installed stdlib rsynced from lib/ (zig-out/lib), the installed kernel unit rsynced (zig-out/src/runtime/concurrency), and a rebuilt zap binary (runtime.zig is @embedFile'd into the compiler)."
+          "notes": "Green: ./zig-out/bin/zap test -Druntime-concurrency=on test/concurrency/runtime_info_test.zap (9 tests, 40 assertions, 0 failures) \u2014 the snapshot-handle Zap API (RuntimeInfo.Snapshot at lib/runtime_info/snapshot.zap, snapshot_count, (snapshot, index) getters, RuntimeInfo.close), closed-snapshot typed sentinels, concurrent capture coherence, and kill-mid-capture survivor coherence with teardown auto-release. Two test-shape fixes landed during implementation: the kill-test spinner parks 1ms per round (a bare capture/close back-edge never reaches a safepoint and spins unkillably), and the traced suite moved to the snapshot API + post-c9ce82a Pid.of idiom (green: 3 tests, 21 assertions, -Druntime-tracing=on). Requires the installed stdlib rsynced from lib/ (zig-out/lib), the installed kernel unit rsynced (zig-out/src/runtime/concurrency), and a rebuilt zap binary (runtime.zig is @embedFile'd into the compiler)."
         },
         {
           "id": "P0-12-TEST-02",
@@ -3829,7 +3829,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "NOW AT HOME: the multi-threaded observability stress cell lives in src/runtime/concurrency/adversarial_stress.zig per the T11 specification (moved from observability_test.zig in P0-12-CS-02; no structural blocker — every import is inside the concurrency subtree, so the P0-11 module-path seal does not apply; the record factories are shared from observability_test.zig via pub). 7 threads: concurrent publish/read/reset asserting whole single-generation records and strictly monotone in-generation sequences, leak-exact handle accounting — green in zig build test-kernel (both Debug and ReleaseFast compile units). Scheduler-integrated adversarial rounds against the live runtime are covered by the abi-level P0-12 tests (retain/drain/detached-deinit) and the Zap-level concurrent-observer + kill-mid-capture tests (P0-12-TEST-01); TSan/guarded-allocator matrix cells are critic-gate work."
+          "notes": "NOW AT HOME: the multi-threaded observability stress cell lives in src/runtime/concurrency/adversarial_stress.zig per the T11 specification (moved from observability_test.zig in P0-12-CS-02; no structural blocker \u2014 every import is inside the concurrency subtree, so the P0-11 module-path seal does not apply; the record factories are shared from observability_test.zig via pub). 7 threads: concurrent publish/read/reset asserting whole single-generation records and strictly monotone in-generation sequences, leak-exact handle accounting \u2014 green in zig build test-kernel (both Debug and ReleaseFast compile units). Scheduler-integrated adversarial rounds against the live runtime are covered by the abi-level P0-12 tests (retain/drain/detached-deinit) and the Zap-level concurrent-observer + kill-mid-capture tests (P0-12-TEST-01); TSan/guarded-allocator matrix cells are critic-gate work."
         },
         {
           "id": "P0-12-TEST-FULL",
@@ -3851,7 +3851,7 @@
             "P0-12-EV-01"
           ],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "F1 closure cell (red-first): 'PanicGuard: runtime re-init with a leaked observability store trips the init assertion (P0-12)' — a guard child captures a DETACHED driver-thread snapshot, deinits (the retained store survives self-free, its global slot non-null), then re-inits. Post-fix the createObservabilityStores assertion kills the child ('reached unreachable code'); pre-fix the premature nulling masked the leak, the second init returned ok, and the child died with the trailing guard-removed panic (error.GuardPanicMissing on the parent — the captured red). Skips under ReleaseFast/ReleaseSmall where std.debug.assert compiles out. Uses the new pub cross-file hooks runtimeInitForTest/runtimeDeinitForTest/introspectCaptureDetachedForTest in abi.zig (export fns are not cross-file visible)."
+          "notes": "F1 closure cell (red-first): 'PanicGuard: runtime re-init with a leaked observability store trips the init assertion (P0-12)' \u2014 a guard child captures a DETACHED driver-thread snapshot, deinits (the retained store survives self-free, its global slot non-null), then re-inits. Post-fix the createObservabilityStores assertion kills the child ('reached unreachable code'); pre-fix the premature nulling masked the leak, the second init returned ok, and the child died with the trailing guard-removed panic (error.GuardPanicMissing on the parent \u2014 the captured red). Skips under ReleaseFast/ReleaseSmall where std.debug.assert compiles out. Uses the new pub cross-file hooks runtimeInitForTest/runtimeDeinitForTest/introspectCaptureDetachedForTest in abi.zig (export fns are not cross-file visible)."
         }
       ],
       "evidence": [
@@ -3860,7 +3860,7 @@
           "kind": "critic_fix_verification",
           "created_at": "2026-07-31",
           "commit_set_id": "P0-12-CS-02",
-          "summary": "Iteration-1 closure: red-first proofs captured for F1 (guard child survived re-init with a leaked store — error.GuardPanicMissing) and R1 (wild-pointer drain probe SEGV'd on the pre-fix mutex-first path); both green post-fix; the T11 stress cell green in its adversarial_stress.zig home; full kernel suite and full zig build test suite green.",
+          "summary": "Iteration-1 closure: red-first proofs captured for F1 (guard child survived re-init with a leaked store \u2014 error.GuardPanicMissing) and R1 (wild-pointer drain probe SEGV'd on the pre-fix mutex-first path); both green post-fix; the T11 stress cell green in its adversarial_stress.zig home; full kernel suite and full zig build test suite green.",
           "commands": [
             "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"leaked observability store\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
             "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"wild-pointer probe\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
@@ -3978,31 +3978,31 @@
               {
                 "id": "F1",
                 "severity": "reject",
-                "summary": "zap_proc_runtime_init and both test-init paths assigned runtime_state.observability_listing/trace = null immediately before createObservabilityStores asserts those same slots are null — the assertion was vacuous and cross-re-init store orphans/ABA were masked.",
-                "resolution": "fixed in P0-12-CS-02: the premature nulling is deleted in all three init paths; the slots are initialized null exactly once at the runtime_state_storage declaration (they must be valid before the first init), and the destroy hooks clear them on clean self-free, so the assertions regain teeth — a re-init with a previous cycle's detached-retained store now trips the leak oracle. Red-first proof: the panic-guard child (detached capture → deinit → re-init) survived pre-fix with the guard-removed panic (parent: error.GuardPanicMissing) and dies with the assertion post-fix; skips where std.debug.assert compiles out."
+                "summary": "zap_proc_runtime_init and both test-init paths assigned runtime_state.observability_listing/trace = null immediately before createObservabilityStores asserts those same slots are null \u2014 the assertion was vacuous and cross-re-init store orphans/ABA were masked.",
+                "resolution": "fixed in P0-12-CS-02: the premature nulling is deleted in all three init paths; the slots are initialized null exactly once at the runtime_state_storage declaration (they must be valid before the first init), and the destroy hooks clear them on clean self-free, so the assertions regain teeth \u2014 a re-init with a previous cycle's detached-retained store now trips the leak oracle. Red-first proof: the panic-guard child (detached capture \u2192 deinit \u2192 re-init) survived pre-fix with the guard-removed panic (parent: error.GuardPanicMissing) and dies with the assertion post-fix; skips where std.debug.assert compiles out."
               },
               {
                 "id": "R1",
                 "severity": "reject",
-                "summary": "SnapshotStore.releaseAllOwned took the global store mutex BEFORE checking ledger emptiness — every process exit serialized on two global spinlocks even when the process never captured.",
-                "resolution": "fixed in P0-12-CS-02: the empty-ledger check now precedes the store mutex (entries == null → assert entry_count == 0, reset to empty, return without touching the store), mirroring BlobLedger.releaseAllOwned. Red-first proof: the wild-store-pointer probe (page-zero *Store) SEGV'd pre-fix on the mutex acquisition and passes post-fix — the fast path performs no store contact at all."
+                "summary": "SnapshotStore.releaseAllOwned took the global store mutex BEFORE checking ledger emptiness \u2014 every process exit serialized on two global spinlocks even when the process never captured.",
+                "resolution": "fixed in P0-12-CS-02: the empty-ledger check now precedes the store mutex (entries == null \u2192 assert entry_count == 0, reset to empty, return without touching the store), mirroring BlobLedger.releaseAllOwned. Red-first proof: the wild-store-pointer probe (page-zero *Store) SEGV'd pre-fix on the mutex acquisition and passes post-fix \u2014 the fast path performs no store contact at all."
               },
               {
                 "id": "F2",
                 "severity": "non_blocking",
                 "summary": "T11 specified stress rounds live in adversarial_stress.zig; they landed in observability_test.zig.",
-                "resolution": "fixed in P0-12-CS-02 per spec (no structural blocker — the P0-11 module-path seal does not apply: every import stays inside src/runtime/concurrency/): the 7-thread concurrent publish/read/reset cell moved into adversarial_stress.zig as 'AdversarialStress: concurrent observability publish/read/reset' with the module doc gaining a P0-12 section; the record factories are shared (pub) from observability_test.zig so the single-threaded contract cells and the stress cell drive one source. P0-12-TEST-02 ratified at its specified path."
+                "resolution": "fixed in P0-12-CS-02 per spec (no structural blocker \u2014 the P0-11 module-path seal does not apply: every import stays inside src/runtime/concurrency/): the 7-thread concurrent publish/read/reset cell moved into adversarial_stress.zig as 'AdversarialStress: concurrent observability publish/read/reset' with the module doc gaining a P0-12 section; the record factories are shared (pub) from observability_test.zig so the single-threaded contract cells and the stress cell drive one source. P0-12-TEST-02 ratified at its specified path."
               }
             ],
             "fix_commit_set_id": "P0-12-CS-02",
             "fix_evidence": [
               "red-first F1: 'PanicGuard: runtime re-init with a leaked observability store trips the init assertion (P0-12)' failed with error.GuardPanicMissing (the child survived re-init and hit the guard-removed panic) before the fix; passes after (child dies with 'reached unreachable code' from the createObservabilityStores assertion)",
-              "red-first R1: 'releaseAllOwned on an empty ledger never touches the store — wild-pointer probe (R1)' terminated with signal SEGV before the fix (the drain led with the store mutex acquisition); passes after",
-              "focused: zig build test-kernel -Dtest-filter=\"leaked observability store\" — 5/5 steps, 3/4 tests passed (1 ReleaseFast skip, assert compiles out)",
-              "focused: zig build test-kernel -Dtest-filter=\"wild-pointer probe\" — 5/5 steps, 4/4 tests passed",
-              "focused: zig build test-kernel -Dtest-filter=\"concurrent observability publish/read/reset\" — 5/5 steps, 4/4 tests passed (the T11 cell green in adversarial_stress.zig)",
-              "full kernel: zig build test-kernel — 5/5 steps, 788/794 tests passed (6 skipped), zero failures",
-              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... — exit 0"
+              "red-first R1: 'releaseAllOwned on an empty ledger never touches the store \u2014 wild-pointer probe (R1)' terminated with signal SEGV before the fix (the drain led with the store mutex acquisition); passes after",
+              "focused: zig build test-kernel -Dtest-filter=\"leaked observability store\" \u2014 5/5 steps, 3/4 tests passed (1 ReleaseFast skip, assert compiles out)",
+              "focused: zig build test-kernel -Dtest-filter=\"wild-pointer probe\" \u2014 5/5 steps, 4/4 tests passed",
+              "focused: zig build test-kernel -Dtest-filter=\"concurrent observability publish/read/reset\" \u2014 5/5 steps, 4/4 tests passed (the T11 cell green in adversarial_stress.zig)",
+              "full kernel: zig build test-kernel \u2014 5/5 steps, 788/794 tests passed (6 skipped), zero failures",
+              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... \u2014 exit 0"
             ]
           }
         ],
@@ -4048,7 +4048,7 @@
         "fork_branch": null,
         "last_good_commit_set": "P0-12-CS-02",
         "current_blocker": null,
-        "next_action": "None — program verified.",
+        "next_action": "None \u2014 program verified.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -4075,7 +4075,7 @@
       "title": "Unify and bound hostname resolution end to end",
       "priority": "P0",
       "wave": 1,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
       "updated_at": "2026-07-31",
       "audit_refs": {
@@ -4112,7 +4112,7 @@
           "kind": "coordinates_with",
           "state": "open",
           "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-13",
-          "summary": "Resolver hostname semantics and TLS DNS/IP reference identity must not diverge."
+          "summary": "Resolver hostname semantics and TLS DNS/IP reference identity must not diverge. SHARED INTERFACE INVARIANT (published at P0-13 test-red, commit set P0-13-CS-01): the fork HostName.normalize() single root-dot-stripping validator (max_len=253 textual, max_len_with_root_dot=254, wire_max_len=255), the typed LookupSummary{addresses,truncated} return, and the LookupOptions.max_results producer cap ARE the seam P0-16 TLS reference-identity must consume \u2014 P0-16 must not restate the length contract or validate independently."
         }
       ],
       "scope": {
@@ -4140,16 +4140,31 @@
       },
       "branch_checkpoint": {
         "protocol_version": 1,
-        "zap_branch": "security/remediation-wave-1-p0-13-resolver-bounds",
-        "fork_branch": "security/remediation-wave-1-p0-13-resolver-bounds-fork",
+        "zap_branch": "security/remediation-wave-1-p0-13-resolver",
+        "fork_branch": "security/remediation-wave-1-p0-13-resolver-fork",
         "base_commits": {
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
+        "commit_sets": [
+          {
+            "id": "P0-13-CS-01",
+            "created_at": "2026-07-31",
+            "zap_commits": [
+              "f3255ff"
+            ],
+            "fork_commits": [
+              "32ccd023b9"
+            ],
+            "dependency_commits": [],
+            "atomicity": "test-red milestone: fork red tests committed first (32ccd023b9), Zap red tests second (f3255ff), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the red phase; no behavior change in either repo",
+            "compatibility_state": "test_red_only (both repos compile/run identically to base except the committed failing tests; fork std test binary does not compile while the compile-red new-API tests are present \u2014 expected red state)",
+            "summary": "P0-13 red tests. Fork (32ccd023b9): test validate rewritten to the 253 textual contract (254/255 \u00b1root-dot must fail typed NameTooLong \u2014 runtime red, captured Debug + ReleaseFast); ResolvConf options clamp attempts:0/timeout:0 \u2192 1 (runtime red \u2014 division-by-zero input today); oversized search directive ignored whole (runtime red \u2014 Debug index-OOB panic at ResolvConf.parse, ReleaseFast silent 300-byte stack overwrite: mode-dependent memory corruption captured); compile-red new API: max_len/max_len_with_root_dot/wire_max_len constants, normalize(), appendSearchDomain(), LookupOptions.max_results, lookup() -> LookupSummary, ResultProducer capped-insert mechanic; Threaded.zig copyCanon oversize canonname (runtime red \u2014 index-OOB panic at copyCanon captured) and lookupHostsReader 33-line hosts fixture producer cap (compile red). Zap (f3255ff): resolver_pool host_max_len single-sourced 253 pin (runtime red \u2014 255 today, Debug + ReleaseFast kernel); socket_io dns_queue_capacity = max_connect_attempts + 1 pin (runtime red \u2014 magic 32 today, both modes); ResolverStub-backed resolveInterleaved test demanding max_results at production, typed truncation, RFC-8305 family-fair interleave under the cap (compile red \u2014 no fork LookupSummary, no Io-injection seam)."
+          }
+        ],
+        "active_commit_set_id": "P0-13-CS-01",
         "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "checkpoint_state": "test-red",
         "checkpoint_required_before_context_boundary": true
       },
       "repro_cases": [],
@@ -4161,34 +4176,38 @@
           "command": null,
           "status": "planned",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "Zest boundary + typed-outcome suite (spec T11/T12) deferred to the implementation phase: 253/254/255/256-byte names \u00b1root dot through connect_host, typed invalid-argument outcomes, RFC-8305 interleave preservation under the 8-cap."
         },
         {
           "id": "P0-13-TEST-02",
           "kind": "program_specific",
           "path": "src/runtime/concurrency/resolver_pool.zig",
-          "command": null,
-          "status": "planned",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-13\"",
+          "status": "red",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "RED committed (f3255ff): \"ResolverPool: host_max_len is the fork's single-sourced hostname contract, never restated (P0-13, I1)\" fails in BOTH Debug and ReleaseFast kernel runs \u2014 expected 253, found 255 (the restated literal that silently truncates in fillHost; abi.zig:3017 reads the same constant)."
         },
         {
           "id": "P0-13-TEST-03",
           "kind": "program_specific",
           "path": "src/runtime/concurrency/socket_io.zig",
-          "command": null,
-          "status": "planned",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-13\"",
+          "status": "red",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "RED committed (f3255ff). Runtime red (Debug + ReleaseFast kernel): \"dns_queue_capacity derives from max_connect_attempts + the canonical-name slot\" \u2014 expected 9, found 32 (the magic 32 is the self-deadlock depth of D3). Compile red (both kernel modes): the ResolverStub-backed resolveInterleaved test \u2014 fork HostName has no member LookupSummary, and resolveInterleaved has no Io-injection seam (expected 3 arguments, found 4). The stub honors the producer contract (max_results cap, typed LookupSummary, exactly-once close) and demands max_results = max_connect_attempts AT PRODUCTION (I8), typed truncation (I5), and v6-first family-fair interleave of 4 v6 + 4 v4 under the cap (I9)."
         },
         {
           "id": "P0-13-TEST-04",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/Io/net/HostName.zig",
-          "command": null,
-          "status": "planned",
+          "command": "zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter \"HostName\" (run from /Users/bcardarella/projects/zig)",
+          "status": "red",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zig"
+          "cwd": "/Users/bcardarella/projects/zig",
+          "notes": "RED committed (32ccd023b9). Runtime red captured in Debug: decltest.validate \u2014 \"expected error.NameTooLong, found void\" for textual-254 names (D1: validate accepts 254/255 today); ResolvConf clamp test \u2014 \"expected 1, found 0\" for attempts:0 (D4 division-by-zero input) and timeout:0; oversized-search test \u2014 thread panic \"index out of bounds: index 300, len 255\" at ResolvConf.parse @memcpy (D5). ReleaseFast parity captured: same clamp failure, and the oversized-search defect flips to SILENT corruption \u2014 \"expected 0, found 300\" (no trap), the mode-dependent UB of I2/I3. Compile red captured for the required new API: max_len_with_root_dot, normalize, appendSearchDomain, ResultProducer undeclared; no field max_results in LookupOptions; lookup() must return LookupSummary. NOTE: the focused fork command requires --zig-lib-dir lib so repo and installed std do not collide."
         },
         {
           "id": "P0-13-TEST-FULL",
@@ -4198,6 +4217,16 @@
           "status": "planned",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-13-TEST-05",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/lib/std/Io/Threaded.zig",
+          "command": "zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter \"copyCanon\" (run from /Users/bcardarella/projects/zig)",
+          "status": "red",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig",
+          "notes": "RED committed (32ccd023b9). Runtime red captured: copyCanon over-long canonname test panics \"index out of bounds: index 300, len 255\" at copyCanon (D6 \u2014 hostile CNAME >255 bytes smashes the caller canonical_name_buffer). The lookupHostsReader 33-line hosts-fixture producer-cap test (spec T6 anchor) is compile red \u2014 the ResultProducer seam does not exist yet."
         }
       ],
       "evidence": [],
@@ -4314,11 +4343,11 @@
         "closed_at": null
       },
       "restart": {
-        "branch": "security/remediation-wave-1-p0-13-resolver-bounds",
-        "fork_branch": "security/remediation-wave-1-p0-13-resolver-bounds-fork",
-        "last_good_commit_set": null,
-        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Commit 253/254/255 hostname boundary and over-cap producer/terminal-closure tests across Zap and fork backends.",
+        "branch": "security/remediation-wave-1-p0-13-resolver",
+        "fork_branch": "security/remediation-wave-1-p0-13-resolver-fork",
+        "last_good_commit_set": "P0-13-CS-01",
+        "current_blocker": "Implementation not started: fork normalize/max_len=253 single-source, LookupSummary + max_results producer cap (ResultProducer) across all four backends, ResolvConf clamp/ignore policy, checked search-suffix and copyCanon builders, then Zap consumers (resolveInterleaved Io seam + max_results at production, single-sourced host_max_len, derived dns_queue_capacity).",
+        "next_action": "Implement the fork generic mechanics to green the P0-13-CS-01 red tests (HostName.zig + Threaded.zig), then the Zap consumers (socket_io.zig + resolver_pool.zig + abi.zig), sequential-solo builds, then the full Zap suite via the P0-13-TEST-FULL command. NOTE: after fork std changes, rsync lib/std into zig-out/lib/zig before kernel tests (stale-installed-stdlib gotcha).",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -4340,7 +4369,7 @@
           "Do not run zig build zir-test.",
           "Producer result limits and terminal stream closure must prevent worker deadlock before consumer drain."
         ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+        "expected_next_observation": "The entry advances to implementing with the fork primitive milestone greening the fork red tests under zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter HostName (and copyCanon), followed by the Zap consumer milestone greening zig build test-kernel -Dtest-filter=P0-13."
       }
     },
     {
