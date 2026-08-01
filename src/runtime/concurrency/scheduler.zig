@@ -321,6 +321,7 @@ const timing_wheel_module = @import("timing_wheel.zig");
 const signal_module = @import("signal.zig");
 const registry_module = @import("registry.zig");
 const blob_module = @import("blob.zig");
+const observability_module = @import("observability.zig");
 const socket_table = @import("socket_table.zig");
 const socket_io = @import("socket_io.zig");
 const trace_module = @import("trace.zig");
@@ -1058,6 +1059,19 @@ pub const ProcessContext = struct {
     /// it and teardown drains it).
     pub fn blobLedger(context: *ProcessContext) *blob_module.BlobLedger {
         return &context.record.pcb.blob_ledger;
+    }
+
+    /// This process's process-listing snapshot-handle ledger (P0-12 —
+    /// owner-only, like every PCB field; the `zap_introspect_*`
+    /// intrinsics append/remove through it and teardown drains it).
+    pub fn snapshotListingLedger(context: *ProcessContext) *observability_module.SnapshotLedger {
+        return &context.record.pcb.snapshot_listing_ledger;
+    }
+
+    /// This process's trace snapshot-handle ledger (P0-12 — the
+    /// trace-kind twin of `snapshotListingLedger`).
+    pub fn snapshotTraceLedger(context: *ProcessContext) *observability_module.SnapshotLedger {
+        return &context.record.pcb.snapshot_trace_ledger;
     }
 
     /// This process's socket-ownership ledger (Phase S0 — owner-only, like
@@ -2677,6 +2691,16 @@ pub const Scheduler = struct {
         /// a standalone scheduler with no blob usage (its processes' ledgers
         /// are empty, asserted at teardown).
         blob_domain: ?*blob_module.BlobDomain = null,
+        /// The runtime-global observability generation stores (P0-12,
+        /// `observability.zig`): the immutable-snapshot pair behind
+        /// `RuntimeInfo`. Shared across every core exactly like the blob
+        /// domain; teardown drains each process's per-kind snapshot
+        /// ledgers into them (`releaseAllOwned`) so a process dying
+        /// mid-observation releases exactly its own retained generations
+        /// (independent observer lifetimes). Null for a standalone
+        /// scheduler with no observability usage (its processes' ledgers
+        /// are empty, asserted at teardown).
+        observability: ?*observability_module.Stores = null,
     };
 
     /// Per-spawn options.
@@ -4731,6 +4755,25 @@ pub const Scheduler = struct {
         // teardown below is immaterial; the ledger's storage itself is
         // freed here.
         pcb.blob_ledger.releaseAllOwned(scheduler.options.blob_domain);
+
+        // (4b-ii) Drain the snapshot ledgers (P0-12): release every
+        // RuntimeInfo snapshot handle this process still holds — one
+        // refcount decrement per handle into the shared generation
+        // stores, safe from any thread (the stores serialize internally).
+        // This is what makes observer lifetimes independent: a process
+        // exiting, killed, or hibernate-torn-down mid-observation drops
+        // exactly its own retained generations; a concurrent observer's
+        // generation is never touched. Generation storage lives in the
+        // stores' allocation domain, not this process's manager heap, so
+        // ordering against the manager teardown below is immaterial; the
+        // ledgers' storage itself is freed here.
+        if (scheduler.options.observability) |observability_stores| {
+            observability_stores.listing.releaseAllOwned(&pcb.snapshot_listing_ledger);
+            observability_stores.trace.releaseAllOwned(&pcb.snapshot_trace_ledger);
+        } else {
+            std.debug.assert(pcb.snapshot_listing_ledger.ownedCount() == 0);
+            std.debug.assert(pcb.snapshot_trace_ledger.ownedCount() == 0);
+        }
 
         // (4c) Wholesale-reclaim this process's received-chunk arena (the
         // HIGH-4 recv-lifetime fix). Every `Socket.recv` chunk the process read
