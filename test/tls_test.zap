@@ -276,4 +276,153 @@ pub struct TlsTest {
     """
   }
 
+  # ---- P0-16 typed reference identity + custom-anchor surface (RED-FIRST) ----
+  #
+  # The P0-16 audit defects pinned here (docs/security-remediation ledger
+  # P0-16): today `Tls.connect`/`connect_host`/`upgrade` take ONE bare
+  # `host :: String` used as BOTH the SNI server name and the certificate
+  # verification target (D8) — no DNS-vs-IP type distinction exists from Zap
+  # source to the fork verifier, so an IP literal goes on the wire as SNI
+  # (D7) and is matched textually against dNSName SANs (D6). The remediation
+  # makes the verification target a TYPE: `Tls.ReferenceIdentity` with
+  # `Dns`/`IpV4`/`IpV6` variants — an `Ip` identity NEVER emits SNI and
+  # matches ONLY exact binary iPAddress SANs. Verified connects against
+  # hermetic fixture chains need a custom-anchor mode that never broadens
+  # (or is broadened by) the system trust store: `Tls.connect_anchor/4` and
+  # `Tls.upgrade_anchor/4` carry the trusted-anchor PEM explicitly.
+  #
+  # These surface tests are COMPILE RED until `Tls.ReferenceIdentity` and
+  # the anchor variants exist; the over-the-wire SNI and forged-chain
+  # end-to-end proofs live in `test/concurrency/tls_identity_test.zap`.
+
+  describe("P0-16: Tls.ReferenceIdentity — the verification target is a typed DNS/IP identity, not a bare string") {
+    test("Tls.connect/3 accepts a Dns identity (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_typed_dns_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+
+    test("Tls.connect/3 accepts an IpV4 identity (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_typed_ip4_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+
+    test("Tls.connect_host/3 accepts an IpV6 identity (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_host_typed_ip6_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+
+    test("Tls.upgrade/3 accepts a Dns identity (compose over a non-TLS peer, closes the consumed socket, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.upgrade_typed_dns_non_tls_fails())
+      assert(Socket.live_count() == base)
+    }
+  }
+
+  describe("P0-16: the custom-anchor mode is explicit and never broadens system trust") {
+    test("Tls.connect_anchor/4 takes a trusted-anchor PEM (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_anchor_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+  }
+
+  fn connect_typed_dns_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.dns("example.com")
+    case Tls.connect(Socket.Address.loopback(TlsTest.dead_port()), identity, 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  fn connect_typed_ip4_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.ip4(127, 0, 0, 1)
+    case Tls.connect(Socket.Address.loopback(TlsTest.dead_port()), identity, 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  fn connect_host_typed_ip6_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.ip6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    case Tls.connect_host(identity, TlsTest.dead_port(), 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  # STARTTLS with a typed identity over a live NON-TLS peer: the handshake
+  # times out; Tls.upgrade closes the CONSUMED socket, so no fd leaks.
+  fn upgrade_typed_dns_non_tls_fails() -> Bool {
+    case Socket.listen(Socket.Address.loopback(0), 8) {
+      Result.Error(_e) -> false
+      Result.Ok(listener) ->
+        {
+          port = Socket.Listener.local_port(listener)
+          outcome = TlsTest.upgrade_typed_client(port)
+          _closed = Socket.Listener.close(listener)
+          outcome
+        }
+    }
+  }
+
+  fn upgrade_typed_client(port :: i64) -> Bool {
+    case Socket.connect(Socket.Address.loopback(port), 5000) {
+      Result.Error(_e) -> false
+      Result.Ok(client) ->
+        case Tls.upgrade(client, Tls.ReferenceIdentity.dns("example.com"), 300) {
+          Result.Error(_e2) -> true
+          Result.Ok(secure) ->
+            {
+              _c = Socket.close(secure)
+              false
+            }
+        }
+    }
+  }
+
+  fn connect_anchor_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.dns("victim.example")
+    case Tls.connect_anchor(Socket.Address.loopback(TlsTest.dead_port()), identity, TlsTest.p016_root_ca_pem(), 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  # The P0-16 fixture trust anchor (test/fixtures/tls/p016_root_ca.pem) —
+  # the root of the hermetic fixture chains the concurrency suite serves.
+  fn p016_root_ca_pem() -> String {
+    """
+    -----BEGIN CERTIFICATE-----
+    MIIBnzCCAUWgAwIBAgIUEflm6QXzx5CiFMW7wscXQmeZT+swCgYIKoZIzj0EAwIw
+    HTEbMBkGA1UEAwwSUDAtMTYgVGVzdCBSb290IENBMB4XDTI2MDgwMTA0Mjk0M1oX
+    DTQ2MDcyNzA0Mjk0M1owHTEbMBkGA1UEAwwSUDAtMTYgVGVzdCBSb290IENBMFkw
+    EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEk+39vM6T/rgfjg8SDo3+iGHv4P+WWT4d
+    5DQECwYRzBdN/Cb6oogHDdecUnua6AEdzcxML5uyv/LFHzt7s5zCnqNjMGEwHQYD
+    VR0OBBYEFIEksSZnz/MS02OzPkY3DLwXgNadMB8GA1UdIwQYMBaAFIEksSZnz/MS
+    02OzPkY3DLwXgNadMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoG
+    CCqGSM49BAMCA0gAMEUCIQDqlgUBqC/2p7QY6WCmXLLlDY2JWDXJQNYsgCXbx4tE
+    QQIgc9ofQwkmXZbRfnCNrKdVtIun1x2EeL/mhZkVO11i6Qw=
+    -----END CERTIFICATE-----
+    """
+  }
+
 }

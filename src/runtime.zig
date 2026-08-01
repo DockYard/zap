@@ -4154,12 +4154,15 @@ const ZapConcurrencyKernel = struct {
     // Phase S4 — the TLS client handshake over an owned fd. `tls_handshake`
     // binds the session to the SAME handle (fresh-connect); `tls_upgrade`
     // consumes the plaintext handle and returns the TLS successor (STARTTLS).
-    extern fn zap_socket_tls_handshake(process: *anyopaque, handle_bits: u64, host_ptr: [*]const u8, host_len: usize, timeout_ms: i64) callconv(.c) i32;
+    // The reference identity is the P0-16 TYPED wire form (`identity_kind`:
+    // 0 = DNS, 1 = IPv4, 2 = IPv6) — an IP identity never emits SNI; the
+    // optional anchors carry a custom-anchor PEM (empty = OS system trust).
+    extern fn zap_socket_tls_handshake(process: *anyopaque, handle_bits: u64, identity_kind: u8, identity_payload_ptr: [*]const u8, identity_payload_len: usize, anchors_ptr: [*]const u8, anchors_len: usize, timeout_ms: i64) callconv(.c) i32;
     // ⚠ The verification-disabled (testing-only) fresh-connect handshake — a
     // SEPARATE export from the verified `zap_socket_tls_handshake` so the
     // default path can never be weakened; reached only via `Tls.*_insecure`.
     extern fn zap_socket_tls_handshake_insecure(process: *anyopaque, handle_bits: u64, host_ptr: [*]const u8, host_len: usize, timeout_ms: i64) callconv(.c) i32;
-    extern fn zap_socket_tls_upgrade(process: *anyopaque, handle_bits: u64, host_ptr: [*]const u8, host_len: usize, timeout_ms: i64) callconv(.c) u64;
+    extern fn zap_socket_tls_upgrade(process: *anyopaque, handle_bits: u64, identity_kind: u8, identity_payload_ptr: [*]const u8, identity_payload_len: usize, anchors_ptr: [*]const u8, anchors_len: usize, timeout_ms: i64) callconv(.c) u64;
     // Phase S5 — the TLS SERVER surface. `tls_listen` parses + owns the cert
     // chain/key/ALPN and binds a `.tls_listener`; `tls_accept` accepts +
     // completes the server handshake and attaches the session to the SAME
@@ -7781,13 +7784,19 @@ pub const SocketRuntime = struct {
     /// handshake failure (also stored in the last-error slot). Gate-ON offloads
     /// the whole handshake onto the blocking pool (Decision D); gate-OFF runs it
     /// inline on the single OS thread. Panics on a foreign/stale handle.
-    pub fn tls_handshake(handle_bits: u64, host: []const u8, timeout_ms: i64) i64 {
+    pub fn tls_handshake(handle_bits: u64, identity_kind: i64, identity_payload: []const u8, anchors_pem: []const u8, timeout_ms: i64) i64 {
         if (comptime runtime_concurrency_active) {
+            const kind: u8 = std.math.cast(u8, identity_kind) orelse {
+                return @intFromEnum(socket_io.Reason.invalid_argument);
+            };
             const result = ZapConcurrencyKernel.zap_socket_tls_handshake(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                host.ptr,
-                host.len,
+                kind,
+                identity_payload.ptr,
+                identity_payload.len,
+                anchors_pem.ptr,
+                anchors_pem.len,
                 timeout_ms,
             );
             if (result < 0) @panic(
@@ -7795,7 +7804,11 @@ pub const SocketRuntime = struct {
             );
             return result;
         } else {
-            return tlsHandshakeGateOff(handle_bits, host, timeout_ms, false);
+            const identity = gateOffIdentity(identity_kind, identity_payload) orelse {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return @intFromEnum(socket_io.Reason.invalid_argument);
+            };
+            return tlsHandshakeGateOff(handle_bits, identity, gateOffAnchors(anchors_pem), timeout_ms, false);
         }
     }
 
@@ -7821,8 +7834,22 @@ pub const SocketRuntime = struct {
             );
             return result;
         } else {
-            return tlsHandshakeGateOff(handle_bits, host, timeout_ms, true);
+            return tlsHandshakeGateOff(handle_bits, .{ .dns = host }, null, timeout_ms, true);
         }
+    }
+
+    /// Decode the gate-OFF typed identity (`0` = dns, `1` = ip4, `2` = ip6),
+    /// null on an out-of-range tag or wrong-length payload (the caller denies
+    /// with `invalid_argument`).
+    fn gateOffIdentity(identity_kind: i64, identity_payload: []const u8) ?socket_io.TlsIdentity {
+        if (identity_kind < 0 or identity_kind > 255) return null;
+        return socket_io.tlsIdentityFromWire(@intCast(identity_kind), identity_payload);
+    }
+
+    /// The custom-anchor PEM option: an empty string means the OS system
+    /// trust store (null across the internal boundary).
+    fn gateOffAnchors(anchors_pem: []const u8) ?[]const u8 {
+        return if (anchors_pem.len == 0) null else anchors_pem;
     }
 
     /// The shared gate-OFF handshake body for `tls_handshake` (`insecure ==
@@ -7832,14 +7859,14 @@ pub const SocketRuntime = struct {
     /// (`attachTls`, no gen bump). Returns `0` on success or a positive `Reason`
     /// code on failure (also stored in the last-error slot). Frees the session
     /// on every failure path (no leak, no key residue).
-    fn tlsHandshakeGateOff(handle_bits: u64, host: []const u8, timeout_ms: i64, insecure: bool) i64 {
+    fn tlsHandshakeGateOff(handle_bits: u64, identity: socket_io.TlsIdentity, anchors_pem: ?[]const u8, timeout_ms: i64, insecure: bool) i64 {
         const handle = socket_table.SocketHandle.fromBits(handle_bits);
         const fd = gateOffFd(handle_bits);
         const session = socket_io.tlsSessionCreate(fd, timeout_ms, null) orelse {
             gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
             return @intFromEnum(socket_io.Reason.out_of_memory);
         };
-        const reason = socket_io.tlsHandshake(session, host, timeout_ms, null, insecure);
+        const reason = socket_io.tlsHandshake(session, identity, anchors_pem, timeout_ms, null, insecure);
         if (reason != .ok) {
             socket_io.tlsFreeSession(session);
             gate_off_last_error = @intFromEnum(reason);
@@ -7860,23 +7887,34 @@ pub const SocketRuntime = struct {
     /// Returns `0` on failure with the reason in the last-error slot. Gate-ON
     /// offloads; gate-OFF runs inline (no ledger to re-home). Panics on a
     /// foreign/stale handle gate-OFF via `gateOffFd`.
-    pub fn tls_upgrade(handle_bits: u64, host: []const u8, timeout_ms: i64) u64 {
+    pub fn tls_upgrade(handle_bits: u64, identity_kind: i64, identity_payload: []const u8, anchors_pem: []const u8, timeout_ms: i64) u64 {
         if (comptime runtime_concurrency_active) {
+            const kind: u8 = std.math.cast(u8, identity_kind) orelse {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return 0;
+            };
             return ZapConcurrencyKernel.zap_socket_tls_upgrade(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                host.ptr,
-                host.len,
+                kind,
+                identity_payload.ptr,
+                identity_payload.len,
+                anchors_pem.ptr,
+                anchors_pem.len,
                 timeout_ms,
             );
         } else {
+            const identity = gateOffIdentity(identity_kind, identity_payload) orelse {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return 0;
+            };
             const handle = socket_table.SocketHandle.fromBits(handle_bits);
             const fd = gateOffFd(handle_bits);
             const session = socket_io.tlsSessionCreate(fd, timeout_ms, null) orelse {
                 gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
                 return 0;
             };
-            const reason = socket_io.tlsHandshake(session, host, timeout_ms, null, false);
+            const reason = socket_io.tlsHandshake(session, identity, gateOffAnchors(anchors_pem), timeout_ms, null, false);
             if (reason != .ok) {
                 socket_io.tlsFreeSession(session);
                 gate_off_last_error = @intFromEnum(reason);

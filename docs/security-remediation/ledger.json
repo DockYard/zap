@@ -5028,9 +5028,9 @@
       "title": "Build authoritative TLS path and reference-identity validation",
       "priority": "P0",
       "wave": 1,
-      "status": "planned",
+      "status": "verified",
       "owner": null,
-      "updated_at": "2026-07-31",
+      "updated_at": "2026-08-01",
       "audit_refs": {
         "roadmap_ids": [
           "RM20-04"
@@ -5099,26 +5099,93 @@
       },
       "branch_checkpoint": {
         "protocol_version": 1,
-        "zap_branch": "security/remediation-wave-1-p0-16-tls-path-identity",
-        "fork_branch": "security/remediation-wave-1-p0-16-tls-path-identity-fork",
+        "zap_branch": "security/remediation-wave-1-p0-16-tls-identity",
+        "fork_branch": "security/remediation-wave-1-p0-16-tls-identity-fork",
         "base_commits": {
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
-        "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "commit_sets": [
+          {
+            "id": "P0-16-CS-01",
+            "created_at": "2026-08-01",
+            "zap_commits": [
+              "48c94a5"
+            ],
+            "fork_commits": [
+              "3255dd61dd"
+            ],
+            "dependency_commits": [],
+            "atomicity": "test-red milestone: fork red tests committed first (3255dd61dd), Zap red tests second (48c94a5), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo.",
+            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork std test binary and the Zap Zest suite do not compile while the compile-red new-API tests are present — expected red state)",
+            "summary": "P0-16 red tests. Fork (3255dd61dd): hermetic 28-cert corpus (p016_gen_fixtures.sh -> p016_test_fixtures.zig) encoding the audited attack chain + BC/KU/pathLen/EKU/NC/critical-extension/duplicate-subject/typed-identity corpus; 16 Certificate.zig tests (extension parse model D2/D3, verifyPath path-builder corpus T1-T9 incl. forged-chain CertificateNotCa + legitimate control, findAll multi-candidate T7/D4, typed verifyReferenceIdentity T10/D6), 4 Client.zig tests (canned forged-flight typed rejection T1/D1 with legitimate control, SNI wire tests T11/D7: .dns emits byte-identical server_name, .ip emits none), 1 Bundle/macos.zig test (T12/D5 evaluatePlatformTrust SecTrust seam, construction/evaluation failure = denial). Red corpus type-validated against a throwaway stub of the pinned API (73 passed/14 failed; stub reverted pre-commit); pre-fix probe confirmed D1 end-to-end acceptance and D6 both directions. Zap (48c94a5): test/tls_test.zap typed-identity + connect_anchor/4 surface (compile red: 'I cannot find a type named `Tls.ReferenceIdentity`'); test/concurrency/tls_identity_test.zap T13 forged-chain e2e (:tls_cert_invalid before app data), legitimate-chain control, IpV4 iPAddress-SAN accept + dNSName-quad reject, SNI wire capture (Dns emits, IpV4 does not), upgrade_anchor/4 forged rejection; PEM fixtures test/fixtures/tls/p016_*.pem."
+          },
+          {
+            "id": "P0-16-CS-02",
+            "created_at": "2026-08-01",
+            "zap_commits": [
+              "2012d39"
+            ],
+            "fork_commits": [
+              "19da97e1c1"
+            ],
+            "dependency_commits": [],
+            "atomicity": "implementation milestone: fork generic primitives first (RFC 5280 verifyPath path builder + extension model + Bundle multi-candidate store + typed Options.host + macOS SecTrust seam, committed and stdlib reinstalled), Zap policy consumer second (Tls.ReferenceIdentity + connect_anchor/4 + upgrade_anchor/4 + socket_io tagged identity), this ledger checkpoint third — the checkpoint_protocol fork_order for the green phase.",
+            "compatibility_state": "implemented (fork std suite green Debug + ReleaseFast — 3115 passed / 0 failed both modes, 87/87 P0-16 corpus; Zap full `zig build test` green; cross-compile windows-gnu + wasm32-wasi + x86_64-linux-gnu verified for the touched fork modules)",
+            "summary": "P0-16 implementation. Fork: Certificate.zig extension model (BasicConstraints/KeyUsage/ExtendedKeyUsage/NameConstraints decoded; unrecognized CRITICAL OIDs counted fail-closed), verifyPath — a depth-bounded backtracking RFC 5280 path builder (BC CA:TRUE on every presented issuer, keyCertSign, pathLen per hop, EKU purpose parameter, NC permitted/excluded against leaf + subordinate names, unsupported-critical fail-closed, validity + algorithm allowlist per hop, presented-never-anchor, ALL duplicate-subject/cross-signed candidates explored, constructed path returned not a bool, typed denials); Bundle.zig multi-candidate store (findAll, all duplicate subjects retained) + addCertsFromSlice; Client.zig adjacent-edge walk replaced by one verifyPath call, typed Options.host (.dns/.ip), SNI only for .dns, ca.bundle platform_trust (.never default); macos.zig evaluatePlatformTrust — the SecTrust/SecPolicyCreateSSL seam over the complete presented chain (runtime dlopen, construction/evaluation failure = denial, platform verdict final), comptime-gated off non-macOS. Zap: Tls.ReferenceIdentity (dns/ip4/ip6 with range-checked constructors), connect/3 + connect_host/3 + upgrade/3 multi-clause String|ReferenceIdentity (String lifts to Dns), connect_anchor/4 + upgrade_anchor/4 custom-anchor surface (never broadens system trust, .never platform trust, empty/malformed PEM = :tls_config_invalid), socket_io.zig TlsIdentity wire form (kind 0/1/2 + payload), tlsHandshake builds .dns/.ip fork Options (IP emits no SNI), system store = .authoritative platform trust on macOS, mapTlsInitError maps the new Certificate* errors to :tls_cert_invalid. Live smoke evidence (uncommitted): verifyPath built a valid 4-cert path for a real WebPKI chain against the real macOS keychain bundle (160 anchor subjects); the SecTrust seam accepted the real chain for its true name and denied a wrong name + an IP identity."
+          },
+          {
+            "id": "P0-16-CS-03",
+            "created_at": "2026-08-01",
+            "zap_commits": [
+              "cfad50d"
+            ],
+            "fork_commits": [
+              "99ea7746e6"
+            ],
+            "dependency_commits": [],
+            "atomicity": "critic-fix milestone: fork generic fixes first (99ea7746e6 — work-bounded verifyPath signature-verification budget, zero-allocation caller-supplied path buffer, policy-before-signature ordering, SecTrust 253+NUL full-name buffer, all with red-first regression tests, committed and stdlib reinstalled into zig-out), Zap consumer second (mapTlsInitError maps CertificateVerificationBudgetExceeded to :tls_cert_invalid — red-then-green on the socket_io mapping test — and lib/tls.zap @doc pins the reviewed legacy String-lift semantics), this ledger checkpoint third — the checkpoint_protocol fork_order for the critic-fix phase.",
+            "compatibility_state": "implemented (fork focused P0-16 suite 89/89 Debug and ReleaseFast; Zap TLS suites 17/0 (tls_test, tls_identity_test, tls_server_test); full `zig build test` green; the clique work-boundedness fixture is a committed red-first regression test and the bounded-vs-unbounded cost was probe-verified: ~10s Debug CPU unbounded vs typed denial after 64 verifications)",
+            "summary": "P0-16 dual-critic rejection fixes. F1-sec (blocking): macos.zig evaluatePlatformTrust hostname buffer was a fixed 64 bytes — nameZ returned null for every legal 64..253-byte DNS identity and the .dns arm converted that to CertificatePlatformTrustDenied on the macOS authoritative path; the buffer is now RFC 1035 max (253 octets + NUL) with a regression test pinning a >=64-byte identity and a maximal 63.63.63.61-label name through nameZ/evaluatePlatformTrust. F1-perf (reject-grade): the verifyPath backtracking search was depth-capped but NOT work-bounded — a cross-signed clique of same-subject intermediates forced exponentially many signature verifications (the critic's 9-cert clique measured 26.3s CPU per handshake); VerifyPathOptions.max_signature_verifications (default 64; every sane chain including cross-signed/duplicate-subject corpora completes in well under twice its depth) bounds the work with the typed denial CertificateVerificationBudgetExceeded, which aborts the whole exploration rather than being masked as a candidate-local failure; the committed 4+4 clique fixture (p016_gen_fixtures.sh) is the red-first regression pin. F2-perf: verifyPath heap-allocated the path ArrayList + toOwnedSlice per handshake and the sole production caller immediately deinited; verifyPath now takes a caller-supplied bounded path buffer (provably never exceeds max_intermediates + 2 entries — the depth check runs before any append) and returns a Path borrowing it, so the verified handshake performs zero heap allocations and VerifyPathError.OutOfMemory is gone. F3-perf: tryIssuerCandidate ran the ~sub-millisecond signature verification before cheap policy checks; unsupported-critical count, BC CA:TRUE/pathLen, keyCertSign, EKU purpose, and Name Constraints now gate first and the budget-gated signature edge is last before recursion (no authorization-outcome change — a candidate is usable only when every gate passes). Zap: mapTlsInitError maps CertificateVerificationBudgetExceeded to :tls_cert_invalid (it is a certificate-path denial, never a generic handshake failure)."
+          }
+        ],
+        "active_commit_set_id": "P0-16-CS-03",
+        "last_good_commit_set_id": "P0-16-CS-03",
+        "checkpoint_state": "verified",
         "checkpoint_required_before_context_boundary": true
       },
-      "repro_cases": [],
+      "repro_cases": [
+        {
+          "id": "P0-16-REPRO-D1",
+          "defect": "D1 CA:FALSE-issuer authentication bypass",
+          "state": "confirmed_pre_fix",
+          "command": "zig run p016_probe_scratch.zig (scratch probe, fork pre-fix head, p016 fixtures)",
+          "observation": "verifyHostName(victim.example) on forged leaf: ACCEPTED; forged_leaf.verify(attacker_ee): edge ACCEPTED (issuer is CA:FALSE); attacker_ee.verify(intermediate): edge ACCEPTED; bundle.verify(intermediate) against trusted root: ACCEPTED — the forged chain (trusted root -> legitimate intermediate -> attacker CA:FALSE end-entity -> forged victim leaf) is accepted end-to-end by adjacent-edge verification. Client-level runtime red captured in the stub-validation run: the canned TLS 1.2 flight presenting this chain dies with error.TlsUnexpectedMessage PAST certificate verification instead of the required typed CertificateNotCa.",
+          "evidence_commit": "3255dd61dd"
+        },
+        {
+          "id": "P0-16-REPRO-D6",
+          "defect": "D6 IP reference identity checked in the wrong namespace",
+          "state": "confirmed_pre_fix",
+          "command": "zig run p016_probe_scratch.zig (scratch probe, fork pre-fix head)",
+          "observation": "verifyHostName(\"127.0.0.1\") matched a dNSName SAN carrying the dotted-quad string (untyped identity); verifyHostName on the iPAddress-SAN cert -> CertificateHostMismatch (iPAddress SANs ignored).",
+          "evidence_commit": "3255dd61dd"
+        },
+        {
+          "id": "P0-16-REPRO-D7",
+          "defect": "D7 SNI emitted for IP literals",
+          "state": "confirmed_by_code_inspection",
+          "observation": "Client.zig:249-287 builds the server_name extension from the raw host bytes whenever options.host is .explicit, and Zap tlsHandshake (socket_io.zig:3616-3628) always passes .explicit = host. No typed identity exists anywhere from Zap source to the fork verifier (D8); the RFC 6066 fix is pinned compile-red via the .dns/.ip Options.host union and the Zap Tls.ReferenceIdentity surface.",
+          "evidence_commit": "3255dd61dd"
+        }
+      ],
       "tests": [
         {
           "id": "P0-16-TEST-01",
           "kind": "program_specific",
           "path": "test/tls_test.zap",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zap test (via P0-16-TEST-FULL; the typed-surface + custom-anchor suites compile and pass)",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -5135,8 +5202,8 @@
           "id": "P0-16-TEST-03",
           "kind": "program_specific",
           "path": "test/concurrency/tls_server_test.zap",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zap test (via P0-16-TEST-FULL; server-side behavior pinned unchanged)",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -5144,8 +5211,8 @@
           "id": "P0-16-TEST-04",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/crypto/Certificate.zig",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-16\" (87/87, Debug and ReleaseFast; full std suite 3115 passed / 0 failed both modes)",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -5153,8 +5220,8 @@
           "id": "P0-16-TEST-05",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Client.zig",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-16\" (87/87, Debug and ReleaseFast; full std suite 3115 passed / 0 failed both modes)",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -5163,7 +5230,16 @@
           "kind": "full_suite",
           "path": null,
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
-          "status": "planned",
+          "status": "passing",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-16-TEST-06",
+          "kind": "program_specific",
+          "path": "test/concurrency/tls_identity_test.zap",
+          "command": "./zig-out/bin/zap test (via P0-16-TEST-FULL; T13 forged-chain :tls_cert_invalid + legitimate control + typed-identity + SNI-wire suites pass)",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         }
@@ -5261,33 +5337,136 @@
           "J651"
         ],
         "historical_jobs_are_remediation_approval": false,
-        "status": "unreviewed",
+        "status": "approved",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 0,
-        "iterations": [],
-        "verdict": null,
+        "current_iteration": 2,
+        "iterations": [
+          {
+            "iteration": 1,
+            "lenses": [
+              "security",
+              "performance_compile_time"
+            ],
+            "verdict": "rejected",
+            "blocking_findings": [
+              "P0-16-C1-F1-sec",
+              "P0-16-C1-F1-perf",
+              "P0-16-C1-F2-perf",
+              "P0-16-C1-F3-perf"
+            ],
+            "non_blocking_adjudications": [
+              "P0-16-C1-A1",
+              "P0-16-C1-A2"
+            ],
+            "fix_commit_set_id": "P0-16-CS-03",
+            "state": "fixed"
+          }
+        ],
+        "verdict": "approve",
         "verdict_refs": [],
-        "blocking_findings": [],
-        "adjudication": null,
-        "commit_set_id": null,
+        "blocking_findings": [
+          {
+            "id": "P0-16-C1-F1-sec",
+            "lens": "security",
+            "severity": "blocking",
+            "state": "fixed",
+            "summary": "evaluatePlatformTrust used a fixed 64-byte hostname buffer; legal 64-253-byte DNS identities were wrongly denied on the macOS authoritative SecTrust path.",
+            "fix": "fork 99ea7746e6 — buffer sized to RFC 1035 max (253 octets + NUL); regression test pins a >=64-byte identity and a maximal 253-byte name through nameZ/evaluatePlatformTrust."
+          },
+          {
+            "id": "P0-16-C1-F1-perf",
+            "lens": "performance_compile_time",
+            "severity": "blocking",
+            "state": "fixed",
+            "summary": "verifyPath's backtracking search was depth-capped but not work-bounded — a 9-cert cross-signed clique pinned 26.3s CPU for one handshake with attacker-controlled fanout.",
+            "fix": "fork 99ea7746e6 — VerifyPathOptions.max_signature_verifications (default 64, caller-parameterizable) with the typed CertificateVerificationBudgetExceeded denial aborting the whole exploration; the committed 4+4 clique fixture is the red-first regression test (probe-verified: ~10s Debug CPU unbounded vs typed denial after 64 verifications)."
+          },
+          {
+            "id": "P0-16-C1-F2-perf",
+            "lens": "performance_compile_time",
+            "severity": "blocking",
+            "state": "fixed",
+            "summary": "verifyPath heap-allocated the path ArrayList + toOwnedSlice on the verification hot path (page-granular mmap syscalls per handshake); the sole production caller immediately deinited.",
+            "fix": "fork 99ea7746e6 — verifyPath takes a caller-supplied bounded path buffer (max_intermediates + 2 entries, enforced by the depth-check-before-append invariant) and returns a borrowing Path; the verified handshake performs zero heap allocations; VerifyPathError.OutOfMemory removed with the allocator."
+          },
+          {
+            "id": "P0-16-C1-F3-perf",
+            "lens": "performance_compile_time",
+            "severity": "blocking",
+            "state": "fixed",
+            "summary": "tryIssuerCandidate ran the ~sub-millisecond signature verification before cheap policy checks.",
+            "fix": "fork 99ea7746e6 — unsupported-critical count, BC CA:TRUE/pathLen, keyCertSign, EKU purpose, and Name Constraints gate before the signature edge, which is now the last (budget-gated) gate before recursion; no authorization-outcome change."
+          }
+        ],
+        "adjudication": {
+          "non_blocking_items": [
+            {
+              "id": "P0-16-C1-A1",
+              "item": "The legacy String surface lifts dotted-quad strings to Dns, so an IP-literal String emits SNI and matches dNSName SANs.",
+              "resolution": "documented_legacy_semantics",
+              "reviewed_reason": "The String clauses deliberately lift EVERY string to Dns regardless of content: content-based re-typing would silently change the meaning of a caller's String, the Zap stdlib has no IP-literal parser today, and the typed Tls.ReferenceIdentity.ip4/ip6 surface is the supported IP-identity path (no SNI, binary iPAddress SAN match). The legacy semantics are now pinned explicitly in the lib/tls.zap module @doc; callers connecting to IP literals must use the typed constructors."
+            },
+            {
+              "id": "P0-16-C1-A2",
+              "item": "Recognized-but-unprocessed critical extensions (certificate_policies, crl_distribution_points, authority_key_identifier, info_access, …) are not counted fail-closed.",
+              "resolution": "not_counted_reviewed_reason",
+              "reviewed_reason": "RFC 5280 §4.2's fail-closed mandate covers extensions the verifier does not RECOGNIZE; every extension in this class is recognized, and its semantics are either certificate POLICY processing — optional under RFC 5280 §6.1 and not claimed by this builder (the OpenSSL-default, Go, and Rustls/webpki posture, so counting them fail-closed would deny real WebPKI chains browsers accept) — or revocation metadata, which is out of scope by design (no CRL/OCSP processing exists to honor). Name Constraints, the one recognized extension whose criticality is load-bearing for this builder, IS processed. The rationale is recorded at the parse switch in fork Certificate.zig (99ea7746e6)."
+            }
+          ]
+        },
+        "commit_set_id": "P0-16-CS-03",
         "stale_on_relevant_change": true
       },
       "closure": {
         "definition_of_done_refs": [
           "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-16:definition_of_done"
         ],
-        "check_results": [],
-        "residual_risks": [],
-        "claims_unlocked": [],
-        "closed_by": null,
-        "closed_at": null
+        "check_results": [
+          {
+            "check": "full_suite",
+            "result": "exit 0",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=..."
+          },
+          {
+            "check": "fork_p0_16_matrix",
+            "result": "89/89 Debug + 89/89 ReleaseFast (Certificate/Client/fixtures filters)"
+          },
+          {
+            "check": "clique_bounded_time",
+            "result": "4+4 cross-signed clique denies in 20.4ms ReleaseFast / 225.8ms Debug vs 1047ms / 13.2s unbounded"
+          },
+          {
+            "check": "zap_tls_suites",
+            "result": "tls_test + tls_identity_test + tls_server_test: 17 tests, 0 failures"
+          },
+          {
+            "check": "critic_security_iteration_2",
+            "result": "approve"
+          },
+          {
+            "check": "critic_performance_iteration_2",
+            "result": "approve — honest path at/below baseline, zero-alloc structural"
+          }
+        ],
+        "residual_risks": [
+          "macOS SecTrust domain-override corpus (Never Trust settings, managed trust domains) remains a macOS-gated follow-up for the Wave 7 TLS lifecycle program",
+          "Legacy String lift intentionally preserves Dns semantics for IP-literal strings (documented in lib/tls.zap); typed Tls.ReferenceIdentity.ip4/ip6 is the supported IP path"
+        ],
+        "claims_unlocked": [
+          "RFC 5280 policy-valid certificate path validation on every TLS handshake (CA:FALSE issuers can never authorize)",
+          "typed DNS-vs-IP reference identity with exact iPAddress SAN matching and no SNI for IP literals",
+          "macOS trust evaluated through authoritative SecTrust policy with full-length DNS names",
+          "work-bounded path search (attacker fanout capped at typed budget denial, zero-alloc verification)"
+        ],
+        "closed_by": "security-remediation-campaign",
+        "closed_at": "2026-08-01"
       },
       "restart": {
-        "branch": "security/remediation-wave-1-p0-16-tls-path-identity",
-        "fork_branch": "security/remediation-wave-1-p0-16-tls-path-identity-fork",
-        "last_good_commit_set": null,
-        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Freeze typed DNS/IP reference identity and adversarial path corpus, then commit CA:FALSE, platform-policy, and IP-SAN tests.",
+        "branch": "security/remediation-wave-1-p0-16-tls-identity",
+        "fork_branch": "security/remediation-wave-1-p0-16-tls-identity-fork",
+        "last_good_commit_set": "P0-16-CS-03",
+        "current_blocker": null,
+        "next_action": "None — program verified. macOS SecTrust domain-override fixtures (Never Trust, user/admin/managed) recorded as macOS-gated follow-up in Wave 7 TLS completion.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -5309,7 +5488,7 @@
           "Do not run zig build zir-test.",
           "System-trust and custom-anchor modes must not broaden each other; a platform denial has no manual-success fallback."
         ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+        "expected_next_observation": "Critic re-review confirms all four blocking findings fixed with their regression tests; perf comparison shows no unexplained regression; status transitions to verified."
       }
     },
     {

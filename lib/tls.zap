@@ -38,15 +38,41 @@
   ## Mandatory verification (the default, no opt-out on the default path)
 
   `connect`/`connect_host`/`upgrade` verify the server certificate against BOTH
-  the requested `host` (SNI + hostname match) AND the host OS trust store
-  (chain-of-trust). A certificate that is expired, not-yet-valid, issued for the
-  wrong host, or signed by an untrusted issuer is REJECTED — the call returns
-  `Result.Error(%Socket.Error{reason: :tls_cert_invalid})` and the connection is
-  torn down. A non-certificate handshake failure (a fatal alert, a malformed
-  message, a record-layer decrypt failure, or the transport failing
-  mid-handshake) returns `:tls_handshake_failed`; a transport timeout during the
-  handshake surfaces its own `:etimedout`. Verification is NEVER silently
-  downgraded, and there is NO renegotiation.
+  the requested identity AND a trust store (the host OS trust store, or the
+  explicit anchors of `connect_anchor`/`upgrade_anchor` — a custom-anchor mode
+  that NEVER broadens, and is never broadened by, system trust). The identity
+  is a TYPED `Tls.ReferenceIdentity` (a plain `String` host is lifted to
+  `Dns`): a `Dns` identity is matched against dNSName SANs per RFC 6125 (CN
+  fallback only when SAN is absent) and emitted as SNI byte-identically; an
+  `IpV4`/`IpV6` identity emits NO SNI (RFC 6066) and matches ONLY the exact
+  binary iPAddress SAN — never a CN, never a dNSName string, never a wildcard,
+  never the other family.
+
+  LEGACY STRING LIFT SEMANTICS (reviewed P0-16 adjudication): the `String`
+  clauses lift EVERY string to `Dns` — including a string whose content is an
+  IP literal (`"93.184.216.34"`, `"::1"`). A dotted-quad or colon-hex String
+  therefore emits SNI and matches dNSName SANs, exactly like a hostname; it
+  is NOT re-typed to `IpV4`/`IpV6` by content. This is deliberate: content-
+  based re-typing would silently change the meaning of a caller's String,
+  and the TYPED surface is the supported IP-identity path. When connecting
+  to an IP literal, pass `Tls.ReferenceIdentity.ip4(...)` /
+  `Tls.ReferenceIdentity.ip6(...)` explicitly — that emits NO SNI (RFC 6066)
+  and matches ONLY the binary iPAddress SAN. The chain decision is RFC 5280 PATH BUILDING from
+  the peer leaf to a trust anchor — never adjacent signature edges: every
+  issuer carries Basic Constraints CA:TRUE + keyCertSign, pathLenConstraint is
+  enforced per hop, the leaf must satisfy the serverAuth EKU when EKU is
+  present, Name Constraints are honored, unrecognized CRITICAL extensions
+  fail closed, and md5/sha1-class or unrecognized signature algorithms fail.
+  On macOS the OS trust verdict (SecTrust under SecPolicyCreateSSL for the
+  typed identity) is additionally authoritative for the SYSTEM store — a
+  platform denial is final. A certificate that is expired, not-yet-valid,
+  issued for the wrong identity, or signed by an untrusted issuer is REJECTED
+  — the call returns `Result.Error(%Socket.Error{reason: :tls_cert_invalid})`
+  and the connection is torn down. A non-certificate handshake failure (a
+  fatal alert, a malformed message, a record-layer decrypt failure, or the
+  transport failing mid-handshake) returns `:tls_handshake_failed`; a
+  transport timeout during the handshake surfaces its own `:etimedout`.
+  Verification is NEVER silently downgraded, and there is NO renegotiation.
 
   The ONE escape hatch is the loudly-named, DANGEROUS `connect_host_insecure/3`,
   which disables verification entirely — for testing against self-signed / local
@@ -104,8 +130,9 @@ pub struct Tls {
 
   @doc = """
     Connects a stream socket to `address` (an already-resolved endpoint) and
-    performs a MANDATORY-verification TLS handshake using `host` as BOTH the SNI
-    server name and the certificate verification target, waiting at most
+    performs a MANDATORY-verification TLS handshake against the TYPED
+    `identity` (`Tls.ReferenceIdentity` — a plain `String` host is lifted to
+    `Tls.ReferenceIdentity.dns(host)` by this clause), waiting at most
     `timeout_ms` milliseconds per leg (`0` = no deadline). Returns
     `Result.Ok(socket)` — a TLS `Socket` over which `Socket.recv`/`send`
     transparently decrypt/encrypt — or `Result.Error(%Socket.Error{...})`:
@@ -113,10 +140,13 @@ pub struct Tls {
     `:tls_handshake_failed` for a non-certificate handshake failure, or a
     transport reason (`:econnrefused`, `:etimedout`, …) from the connect leg.
 
-    `address` is a single explicit endpoint (nothing is raced); connect by NAME
-    with DNS + Happy Eyeballs is `Tls.connect_host/3`. On ANY failure the
-    underlying fd is closed before returning — a failed TLS connect leaks no
-    socket.
+    The identity drives BOTH the SNI decision and the certificate match: a
+    `Dns` identity emits its name as SNI and matches dNSName SANs (RFC 6125);
+    an `IpV4`/`IpV6` identity emits NO SNI (RFC 6066) and matches ONLY the
+    exact binary iPAddress SAN — the namespaces are disjoint. `address` is a
+    single explicit endpoint (nothing is raced); connect by NAME with DNS +
+    Happy Eyeballs is `Tls.connect_host/3`. On ANY failure the underlying fd
+    is closed before returning — a failed TLS connect leaks no socket.
 
     ## Examples
 
@@ -126,9 +156,15 @@ pub struct Tls {
   @available_on(:network)
 
   pub fn connect(address :: Socket.Address, host :: String, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
+    Tls.connect(address, Tls.ReferenceIdentity.dns(host), timeout_ms)
+  }
+
+  @available_on(:network)
+
+  pub fn connect(address :: Socket.Address, identity :: Tls.ReferenceIdentity, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
     case Socket.connect(address, timeout_ms) {
       Result.Ok(socket) ->
-        case :zig.SocketRuntime.tls_handshake(socket.zap_socket_handle, host, timeout_ms) {
+        case :zig.SocketRuntime.tls_handshake(socket.zap_socket_handle, Tls.ReferenceIdentity.kind_code(identity), Tls.ReferenceIdentity.wire_payload(identity), "", timeout_ms) {
           0 -> Result(Socket, Socket.Error).Ok(socket)
           reason -> {
             _closed = Socket.close(socket)
@@ -142,16 +178,20 @@ pub struct Tls {
   @doc = """
     Connects to `host:port` by NAME — DNS resolution + RFC 8305 Happy Eyeballs
     (the same racing `Socket.connect_host/3` performs) — then performs a
-    MANDATORY-verification TLS handshake using `host` as BOTH the SNI server name
-    and the certificate verification target, waiting at most `timeout_ms`
-    milliseconds per leg (`0` = no deadline). Returns `Result.Ok(socket)` (a TLS
-    `Socket`) or `Result.Error(%Socket.Error{...})`: `:tls_cert_invalid` on a
+    MANDATORY-verification TLS handshake against the TYPED `identity` (a
+    plain `String` is lifted to `Tls.ReferenceIdentity.dns/1` by this
+    clause), waiting at most `timeout_ms` milliseconds per leg (`0` = no
+    deadline). Returns `Result.Ok(socket)` (a TLS `Socket`) or
+    `Result.Error(%Socket.Error{...})`: `:tls_cert_invalid` on a
     certificate-verification failure, `:tls_handshake_failed` on a non-cert
-    handshake failure, `:nxdomain`/`:einval` from the resolve, or a POSIX reason
-    (`:econnrefused`, `:etimedout`, …) from the race.
+    handshake failure, `:nxdomain`/`:einval` from the resolve, or a POSIX
+    reason (`:econnrefused`, `:etimedout`, …) from the race.
 
-    This is the everyday HTTPS entry point. On ANY failure the underlying fd is
-    closed before returning — no socket leak.
+    This is the everyday HTTPS entry point. On ANY failure the underlying fd
+    is closed before returning — no socket leak. A `Dns` identity resolves its
+    name (DNS + Happy Eyeballs); an `IpV4`/`IpV6` identity connects to its
+    literal address DIRECTLY — an IP literal never goes to a resolver and
+    never emits SNI.
 
     ## Examples
 
@@ -164,9 +204,55 @@ pub struct Tls {
   @available_on(:network)
 
   pub fn connect_host(host :: String, port :: i64, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
-    case Socket.connect_host(host, port, timeout_ms) {
+    Tls.connect_host(Tls.ReferenceIdentity.dns(host), port, timeout_ms)
+  }
+
+  @available_on(:network)
+
+  pub fn connect_host(identity :: Tls.ReferenceIdentity, port :: i64, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
+    case identity.kind {
+      :dns ->
+        case Socket.connect_host(identity.dns_name, port, timeout_ms) {
+          Result.Ok(socket) ->
+            case :zig.SocketRuntime.tls_handshake(socket.zap_socket_handle, Tls.ReferenceIdentity.kind_code(identity), Tls.ReferenceIdentity.wire_payload(identity), "", timeout_ms) {
+              0 -> Result(Socket, Socket.Error).Ok(socket)
+              reason -> {
+                _closed = Socket.close(socket)
+                Result(Socket, Socket.Error).Error(%Socket.Error{reason: Socket.Error.reason_from_code(reason)})
+              }
+            }
+          Result.Error(error) -> Result(Socket, Socket.Error).Error(error)
+        }
+      :ip4 ->
+        Tls.connect(Socket.Address.ip4(List.at(identity.octets, 0), List.at(identity.octets, 1), List.at(identity.octets, 2), List.at(identity.octets, 3), port), identity, timeout_ms)
+      :ip6 ->
+        Tls.connect(Socket.Address.ip6(List.at(identity.octets, 0) * 256 + List.at(identity.octets, 1), List.at(identity.octets, 2) * 256 + List.at(identity.octets, 3), List.at(identity.octets, 4) * 256 + List.at(identity.octets, 5), List.at(identity.octets, 6) * 256 + List.at(identity.octets, 7), List.at(identity.octets, 8) * 256 + List.at(identity.octets, 9), List.at(identity.octets, 10) * 256 + List.at(identity.octets, 11), List.at(identity.octets, 12) * 256 + List.at(identity.octets, 13), List.at(identity.octets, 14) * 256 + List.at(identity.octets, 15), 0, port), identity, timeout_ms)
+    }
+  }
+
+  @doc = """
+    Connects a stream socket to `address` and performs a MANDATORY-verification
+    TLS handshake exactly like `connect/3`, but trusts ONLY the anchors in
+    `anchors_pem` (PEM-encoded CA certificates) instead of the OS system trust
+    store. The custom-anchor mode NEVER broadens — and is never broadened by —
+    system trust: a chain that does not terminate at one of the supplied
+    anchors fails with `%Socket.Error{reason: :tls_cert_invalid}`. An empty or
+    malformed `anchors_pem` fails with `:tls_config_invalid` before any
+    handshake bytes are exchanged. This is the entry point for pinning a
+    private CA (and for hermetic tests that must not depend on the host trust
+    store).
+
+    ## Examples
+
+        Tls.connect_anchor(Socket.Address.ip4(10, 0, 0, 8, 443), Tls.ReferenceIdentity.dns("internal.example"), ca_pem, 5000)
+    """
+
+  @available_on(:network)
+
+  pub fn connect_anchor(address :: Socket.Address, identity :: Tls.ReferenceIdentity, anchors_pem :: String, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
+    case Socket.connect(address, timeout_ms) {
       Result.Ok(socket) ->
-        case :zig.SocketRuntime.tls_handshake(socket.zap_socket_handle, host, timeout_ms) {
+        case :zig.SocketRuntime.tls_handshake(socket.zap_socket_handle, Tls.ReferenceIdentity.kind_code(identity), Tls.ReferenceIdentity.wire_payload(identity), anchors_pem, timeout_ms) {
           0 -> Result(Socket, Socket.Error).Ok(socket)
           reason -> {
             _closed = Socket.close(socket)
@@ -222,7 +308,9 @@ pub struct Tls {
     STARTTLS — upgrades an already-connected plaintext `Socket` to TLS in place
     (the opportunistic-encryption pattern SMTP/IMAP/FTP/PostgreSQL negotiate over
     a plaintext channel). Runs a MANDATORY-verification handshake over the SAME
-    fd using `host` as the SNI + verification target, waiting at most
+    fd against the TYPED `identity` (a plain `String` host is lifted to
+    `Tls.ReferenceIdentity.dns/1` by this clause — an `IpV4`/`IpV6` identity
+    emits no SNI and matches only binary iPAddress SANs), waiting at most
     `timeout_ms` milliseconds (`0` = no deadline).
 
     CONSUMES its `socket` argument: on success the runtime bumps the handle's
@@ -250,7 +338,42 @@ pub struct Tls {
   @available_on(:network)
 
   pub fn upgrade(socket :: Socket, host :: String, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
-    case :zig.SocketRuntime.tls_upgrade(socket.zap_socket_handle, host, timeout_ms) {
+    Tls.upgrade(socket, Tls.ReferenceIdentity.dns(host), timeout_ms)
+  }
+
+  @available_on(:network)
+
+  pub fn upgrade(socket :: Socket, identity :: Tls.ReferenceIdentity, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
+    case :zig.SocketRuntime.tls_upgrade(socket.zap_socket_handle, Tls.ReferenceIdentity.kind_code(identity), Tls.ReferenceIdentity.wire_payload(identity), "", timeout_ms) {
+      0 -> {
+        _closed = Socket.close(socket)
+        Result(Socket, Socket.Error).Error(%Socket.Error{reason: Socket.Error.reason_from_code(:zig.SocketRuntime.last_error())})
+      }
+      successor_bits -> Result(Socket, Socket.Error).Ok(%Socket{zap_socket_handle: successor_bits})
+    }
+  }
+
+  @doc = """
+    STARTTLS with custom anchors — `upgrade/3` trusting ONLY the anchors in
+    `anchors_pem` (PEM-encoded CA certificates) instead of the OS system trust
+    store. The custom-anchor mode NEVER broadens — and is never broadened by —
+    system trust. An empty or malformed `anchors_pem` fails with
+    `:tls_config_invalid`; a chain not terminating at a supplied anchor fails
+    with `:tls_cert_invalid`. CONSUMES its `socket` argument exactly like
+    `upgrade/3`.
+
+    ## Examples
+
+        case Tls.upgrade_anchor(socket, Tls.ReferenceIdentity.dns("internal.example"), ca_pem, 5000) {
+          Result.Ok(secure)   -> secure
+          Result.Error(_error) -> :starttls_failed
+        }
+    """
+
+  @available_on(:network)
+
+  pub fn upgrade_anchor(socket :: Socket, identity :: Tls.ReferenceIdentity, anchors_pem :: String, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
+    case :zig.SocketRuntime.tls_upgrade(socket.zap_socket_handle, Tls.ReferenceIdentity.kind_code(identity), Tls.ReferenceIdentity.wire_payload(identity), anchors_pem, timeout_ms) {
       0 -> {
         _closed = Socket.close(socket)
         Result(Socket, Socket.Error).Error(%Socket.Error{reason: Socket.Error.reason_from_code(:zig.SocketRuntime.last_error())})
