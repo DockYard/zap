@@ -3012,9 +3012,12 @@ fn connectHostTwoStage(
     port: u16,
     timeout_ms: i64,
 ) u64 {
-    // Reject an over-long name on-core (the resolver re-validates syntax): it
-    // never fits the fixed slot buffer, so it is a prompt typed failure.
-    if (host.len > concurrency.resolver_pool.host_max_len) return socketConnectFailed(context, .invalid_argument);
+    // Normalize at the seam via the fork's ONE textual contract (253 bytes
+    // excluding at most one trailing root dot): an invalid or over-long name
+    // is a prompt typed failure (`.invalid_argument`), never silently
+    // truncated into the fixed resolver slot; a valid root-dotted name fills
+    // the slot in its dot-stripped form (≤ `host_max_len`).
+    const normalized_host = std.Io.net.HostName.normalize(host) catch return socketConnectFailed(context, .invalid_argument);
 
     // ONE absolute deadline (scheduler-clock ns) spans Stage 1 (the timed park)
     // and Stage 2 (the remaining budget). `timeout_ms == 0` → null (no timeout:
@@ -3028,7 +3031,7 @@ fn connectHostTwoStage(
     // caller gets `:etimedout`, and the storm grows nothing (in-flight ≤ cap,
     // outstanding ≤ slab).
     const slot = resolver_pool.acquire() orelse return socketConnectFailed(context, .timed_out);
-    concurrency.ResolverPool.fillHost(slot, host, port);
+    concurrency.ResolverPool.fillHost(slot, normalized_host.name, port);
     slot.waiter_record = context.record;
     // Publish the slot into the teardown-visible pending-resolve slot BEFORE
     // submit (mirror `socket_pending_fd`): a kill during the Stage-1 park runs

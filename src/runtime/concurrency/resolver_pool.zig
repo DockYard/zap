@@ -52,7 +52,8 @@
 //!
 //! A slot is owned by the SLAB — NOT the fiber's stack (an abandon reuses the
 //! frame) and NOT the process heap (a kill frees it at teardown while a worker
-//! still holds it → UAF). The host bytes are COPIED into the slot (≤ 255). Each
+//! still holds it → UAF). The host bytes are COPIED into the slot (≤
+//! `host_max_len`, the fork's single-sourced textual contract). Each
 //! slot carries a refcount of 2 (fiber + worker); the LAST dropper returns it to
 //! the free-list. On ABANDON (deadline/kill with the resolve still in flight)
 //! the fiber sets `abandoned`, clears the process's `pending_resolve`, and drops
@@ -72,10 +73,13 @@ const futex = @import("futex.zig");
 
 const ProcessRecord = scheduler_module.ProcessRecord;
 
-/// Maximum host-name length copied into a slot (RFC-1123 / the fork's
-/// `HostName.max_len`). The slot owns its own copy so the caller's `String`
-/// bytes need not outlive the (possibly abandoned) resolve.
-pub const host_max_len: usize = 255;
+/// Maximum host-name length copied into a slot — the fork's ONE DNS textual
+/// contract (`std.Io.net.HostName.max_len`, 253 bytes excluding at most one
+/// trailing root dot), IMPORTED, never restated. The abi `connect_host` gate
+/// reads this same constant, so the slot size, the gate, and the fork's
+/// validate/wire bound are ONE number. The slot owns its own copy so the
+/// caller's `String` bytes need not outlive the (possibly abandoned) resolve.
+pub const host_max_len: usize = std.Io.net.HostName.max_len;
 
 /// Default eager-started resolver worker (one live worker guarantees the very
 /// first resolve has somewhere to run without a lazy-start race — the same
@@ -337,8 +341,10 @@ pub const ResolverPool = struct {
         return slot;
     }
 
-    /// Copy `host` (truncated to `host_max_len`; the caller has already
-    /// validated ≤ 255) into the slot and record the connect `port`.
+    /// Copy `host` (at most `host_max_len`; the abi gate has already
+    /// normalized and bounded it to the fork's single-sourced contract, so
+    /// the `@min` never actually truncates) into the slot and record the
+    /// connect `port`.
     pub fn fillHost(slot: *ResolveRequest, host: []const u8, port: u16) void {
         const len = @min(host.len, host_max_len);
         @memcpy(slot.host_buffer[0..len], host[0..len]);

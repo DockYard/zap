@@ -454,10 +454,27 @@ pub const IpAddress = net.IpAddress;
 /// resolver-pool slot sizes its address buffer to match.
 pub const max_addresses: usize = max_connect_attempts;
 
-/// The DNS result queue capacity. The fork guarantees `HostName.lookup` does
-/// not block with a queue of capacity ≥ 16; `HostName.connectMany` uses 32, so
-/// this matches — a second independent bound on how many records are retained.
-const dns_queue_capacity: usize = 32;
+/// The DNS result queue capacity. Derived from the producer contract (the
+/// fork's `HostName.lookup` never blocks when the queue capacity is at least
+/// `max_results + 1` — the canonical-name slot): Zap's `max_results` IS
+/// `max_connect_attempts`, the 8-address policy enforced AT PRODUCTION, so the
+/// queue depth is `max_connect_attempts + 1`. Never a standalone magic
+/// number — 32 was the depth at which a >32-record answer self-deadlocked the
+/// synchronous-lookup-then-drain consumer before the producer bound existed.
+const dns_queue_capacity: usize = max_connect_attempts + 1;
+
+/// The typed outcome of `resolveInterleaved`: how many addresses were
+/// retained (≤ `max_connect_attempts`) and whether the resolver had MORE than
+/// the 8-address policy retained (typed truncation — never a silent discard).
+pub const ResolveSummary = struct {
+    count: usize,
+    truncated: bool,
+};
+
+/// Resolves that produced more addresses than the 8-address policy retained
+/// (typed truncation, I5) — thread-safe observability counter, bumped at the
+/// resolver seam so a truncating DNS answer is observable, never silent.
+pub var truncated_resolve_total: std.atomic.Value(u64) = .init(0);
 
 /// RFC 8305 §5 Connection Attempt Delay: a new attempt is staggered by this
 /// much behind the previous one, so a fast address wins without a thundering
@@ -505,16 +522,16 @@ pub fn connectHost(host: []const u8, port: u16, timeout_ms: i64, kill_flag: ?*st
     }
 
     var addresses: [max_connect_attempts]net.IpAddress = undefined;
-    const attempt_count = resolveInterleaved(host, port, &addresses) catch |lookup_error|
+    const summary = resolveInterleaved(io(), host, port, &addresses) catch |lookup_error|
         return .{ .reason = mapLookupError(lookup_error), .fd = 0 };
-    if (attempt_count == 0) return .{ .reason = .unknown_host, .fd = 0 };
+    if (summary.count == 0) return .{ .reason = .unknown_host, .fd = 0 };
 
     const race_timeout: i64 = if (has_deadline) blk: {
         const remaining = deadline_ms - monotonicMillis();
         if (remaining <= 0) return .{ .reason = .timed_out, .fd = 0 };
         break :blk remaining;
     } else 0;
-    return raceConnectPosix(addresses[0..attempt_count], race_timeout, kill_flag);
+    return raceConnectPosix(addresses[0..summary.count], race_timeout, kill_flag);
 }
 
 /// The resolved-address batch a Stage-1 resolve produces: up to
@@ -547,12 +564,12 @@ pub fn resolveHost(host: []const u8, port: u16, out: *ResolvedAddresses) void {
         };
         return;
     };
-    const count = resolveInterleaved(host, port, &out.addresses) catch |lookup_error| {
+    const summary = resolveInterleaved(io(), host, port, &out.addresses) catch |lookup_error| {
         out.reason = mapLookupError(lookup_error);
         return;
     };
-    out.count = count;
-    out.reason = if (count == 0) .unknown_host else .ok;
+    out.count = summary.count;
+    out.reason = if (summary.count == 0) .unknown_host else .ok;
 }
 
 /// STAGE 2 of the two-stage hostname connect: race the already-resolved
@@ -569,24 +586,32 @@ pub fn raceConnectAddresses(addresses: []const net.IpAddress, timeout_ms: i64, k
 
 /// Resolve `host` and fill `out` with up to `max_connect_attempts` addresses
 /// INTERLEAVED per RFC 8305 (IPv6, IPv4, IPv6, IPv4, …) — preferring IPv6 but
-/// never letting one family starve the other — returning the count written.
-/// Runs the fork's `HostName.lookup` SYNCHRONOUSLY on the `Io.Threaded`
-/// singleton (`netLookup` fills then closes the queue), then drains it.
-/// Unspecified addresses (`0.0.0.0` / `::`) are REJECTED (SECURITY: a resolver
-/// returning the wildcard must not become a connect to "any"); the count is
-/// capped so thousands of records cannot become thousands of sockets.
-fn resolveInterleaved(host: []const u8, port: u16, out: *[max_connect_attempts]net.IpAddress) net.HostName.LookupError!usize {
-    // `host` is already `validate`d by `connectHost`, so the unchecked
-    // construction is sound (the fork asserts `bytes.len <= max_len`).
-    const host_name = net.HostName{ .bytes = host };
-    const the_io = io();
+/// never letting one family starve the other — returning the typed summary.
+/// Runs the fork's `HostName.lookup` SYNCHRONOUSLY on the given `Io` (the
+/// `netLookup` vtable fills then closes the queue), then drains it. The
+/// 8-address policy is enforced AT PRODUCTION (`max_results`), not as a
+/// post-lookup drain discard: the producer stops at the cap, so a >cap DNS
+/// answer can never block on the undrained queue; the drain-side cap remains
+/// only as defense-in-depth. Truncation is a typed outcome (I5) surfaced in
+/// the summary AND counted in `truncated_resolve_total`. Unspecified
+/// addresses (`0.0.0.0` / `::`) are REJECTED (SECURITY: a resolver returning
+/// the wildcard must not become a connect to "any").
+fn resolveInterleaved(the_io: std.Io, host: []const u8, port: u16, out: *[max_connect_attempts]net.IpAddress) net.HostName.LookupError!ResolveSummary {
+    // `host` is already `validate`d by the caller (`connectHost`/`resolveHost`
+    // seam), so the fork's checked constructor cannot fail here.
+    const host_name = net.HostName.init(host) catch unreachable;
     var lookup_buffer: [dns_queue_capacity]net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(net.HostName.LookupResult) = .init(&lookup_buffer);
-    // Fills the queue and CLOSES it before returning, even on error.
-    try host_name.lookup(the_io, &lookup_queue, .{ .port = port });
+    // Fills the queue (at most max_results addresses + the canonical-name
+    // slot) and CLOSES it before returning, even on error.
+    const lookup_summary = try host_name.lookup(the_io, &lookup_queue, .{
+        .port = port,
+        .max_results = max_connect_attempts,
+    });
+    if (lookup_summary.truncated) _ = truncated_resolve_total.fetchAdd(1, .monotonic);
 
     // Split into per-family lists preserving resolver order (bounded by the
-    // queue capacity — the cap is a hard ceiling on retained records).
+    // producer cap — a hard ceiling on retained records).
     var v6: [dns_queue_capacity]net.Ip6Address = undefined;
     var v4: [dns_queue_capacity]net.Ip4Address = undefined;
     var v6_len: usize = 0;
@@ -622,7 +647,7 @@ fn resolveInterleaved(host: []const u8, port: u16, out: *[max_connect_attempts]n
             count += 1;
         }
     }
-    return count;
+    return .{ .count = count, .truncated = lookup_summary.truncated };
 }
 
 /// Whether every byte is zero — the IPv4 `0.0.0.0` / IPv6 `::` unspecified
@@ -774,12 +799,21 @@ fn raceConnectPosix(addresses: []const net.IpAddress, timeout_ms: i64, kill_flag
 /// these targets. Sequential means at most one fd is open at a time, so there
 /// is nothing to clean up on failure.
 fn connectHostBlockingFallback(host: []const u8, port: u16) ConnectOutcome {
-    const host_name = net.HostName{ .bytes = host };
+    // `host` is already `validate`d by `connectHost`, so the fork's checked
+    // constructor cannot fail here.
+    const host_name = net.HostName.init(host) catch unreachable;
     const the_io = io();
     var lookup_buffer: [dns_queue_capacity]net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(net.HostName.LookupResult) = .init(&lookup_buffer);
-    host_name.lookup(the_io, &lookup_queue, .{ .port = port }) catch |lookup_error|
+    // The identical producer contract as the posix path: the 8-address policy
+    // enforced AT PRODUCTION, so the lookup can never block on the undrained
+    // queue; truncation is typed (counted at the seam).
+    const lookup_summary = host_name.lookup(the_io, &lookup_queue, .{
+        .port = port,
+        .max_results = max_connect_attempts,
+    }) catch |lookup_error|
         return .{ .reason = mapLookupError(lookup_error), .fd = 0 };
+    if (lookup_summary.truncated) _ = truncated_resolve_total.fetchAdd(1, .monotonic);
 
     var last_reason: Reason = .unknown_host;
     var tried: usize = 0;
@@ -6478,7 +6512,9 @@ const ResolverStub = struct {
         defer resolved.close(stub.io_value);
         var summary: net.HostName.LookupSummary = .{ .addresses = 0, .truncated = false };
         // Family-fair production (v6, v4, v6, v4 …) so truncation can never
-        // starve one address family (I9).
+        // starve one address family (I9). `putOne`'s `error.Closed` is
+        // impossible here (the caller closes only after return — the fork's
+        // own netLookup discipline), exactly as in the real backends.
         const loopback_v6: [16]u8 = [_]u8{0} ** 15 ++ [_]u8{1};
         var i: usize = 0;
         while (i < 16) : (i += 1) {
@@ -6486,13 +6522,19 @@ const ResolverStub = struct {
                 summary.truncated = true;
                 break;
             }
-            try resolved.putOne(stub.io_value, .{ .address = .{ .ip6 = .{ .bytes = loopback_v6, .port = options.port } } });
+            resolved.putOne(stub.io_value, .{ .address = .{ .ip6 = .{ .bytes = loopback_v6, .port = options.port } } }) catch |put_error| switch (put_error) {
+                error.Closed => unreachable,
+                error.Canceled => |e| return e,
+            };
             summary.addresses += 1;
             if (summary.addresses >= options.max_results) {
                 summary.truncated = true;
                 break;
             }
-            try resolved.putOne(stub.io_value, .{ .address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, @intCast(i + 1) }, .port = options.port } } });
+            resolved.putOne(stub.io_value, .{ .address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, @intCast(i + 1) }, .port = options.port } } }) catch |put_error| switch (put_error) {
+                error.Closed => unreachable,
+                error.Canceled => |e| return e,
+            };
             summary.addresses += 1;
         }
         return summary;
