@@ -4165,15 +4165,19 @@
             "id": "P0-13-CS-02",
             "created_at": "2026-07-31",
             "zap_commits": [
-              "b48501e"
+              "b48501e",
+              "d8a018d",
+              "040e74b"
             ],
             "fork_commits": [
-              "320a37704c"
+              "320a37704c",
+              "b1acc8e284",
+              "848a5084fc"
             ],
             "dependency_commits": [],
             "atomicity": "implementation milestone in checkpoint_protocol fork_order: fork generic resolver primitive first (320a37704c), Zap consumer second (b48501e), this ledger checkpoint third \u2014 sequential-solo builds only, zig build zir-test never run",
-            "compatibility_state": "both repos green: fork HostName/Threaded resolver tests pass in Debug AND ReleaseFast plus x86_64-linux-musl and x86_64-windows-gnu cross-compile checks; full Zap suite green via the prescribed -Dzap-compiler-lib/-Dllvm-lib-path command (the one transient cache_correctness failure on the first run was the pre-existing $HOME/.cache/zap/zig-lib extraction race against a new embedded digest \u2014 warmed serially, rerun green; harness issue, not a resolver defect)",
-            "summary": "P0-13 implementation. Fork (320a37704c): ONE DNS textual contract single-sourced in HostName \u2014 max_len=253 (textual, excl. root dot), max_len_with_root_dot=254, wire_max_len=255 \u2014 with normalize() the single root-dot-stripping validator that validate/init re-implement on; LookupOptions.max_results producer cap threaded through lookup() -> LookupSummary{addresses,truncated} via the generic ResultProducer capped-insert mechanic enforced before every insertion in ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx); pure-DNS production is round-robin across A/AAAA answer sets (AAAA first) so truncation never starves a family (RFC 8305 family-fair, I9); ResolvConf checked parsing (attempts [1,10], timeout [1,60], ndots [0,15] clamps; oversized search/domain directive ignored whole \u2014 attempts:0 division-by-zero and the 300-byte search_buffer stack overwrite eliminated); appendSearchDomain checked suffix builder (canon_buf + query-buffer overflows eliminated by construction); copyCanon length-checks (hostile >253 CNAME yields no canonical_name, never OOB); libc/windows name buffers sized from max_len_with_root_dot; connectMany derives its queue depth from its own max_results. Zap (b48501e): resolveInterleaved takes the Io at the seam and enforces the 8-address policy AT PRODUCTION (max_results = max_connect_attempts, I8) with dns_queue_capacity derived as max_connect_attempts+1; truncation is typed and counted (truncated_resolve_total, I5); both lookup sites (posix + windows/wasi blocking fallback) consume the identical contract; unchecked HostName construction replaced by the fork's checked init/normalize at every seam; resolver_pool.host_max_len imported from std.Io.net.HostName.max_len (never restated); the abi connect_host gate normalizes via the fork contract (254-without-dot and longer fail typed .invalid_argument, never silently truncated into the slot); lib/socket.zap connect_host docs publish the typed outcomes (invalid name, unknown host, truncated-at-8, timeout)."
+            "compatibility_state": "both repos green after the critic-fix addendum: fork HostName/copyCanon/copyCanonWtf16Le/appendSearchDomain filters pass in Debug AND ReleaseFast plus x86_64-linux-musl and x86_64-windows-gnu cross-compile checks (the latter now genuinely re-run and green, fixing the overstated CS-02 claim); Zap P0-13 + socket_io kernel filters pass in Debug AND ReleaseFast (including 'resolveInterleaved enforces the 8-address policy AT PRODUCTION'); the focused Zest file test/concurrency/socket_test.zap passes 12/12 against the rebuilt runtime; full Zap suite re-run green via the prescribed -Dzap-compiler-lib/-Dllvm-lib-path command; zig build zir-test never run (hard rule)",
+            "summary": "P0-13 implementation. Fork (320a37704c): ONE DNS textual contract single-sourced in HostName \u2014 max_len=253 (textual, excl. root dot), max_len_with_root_dot=254, wire_max_len=255 \u2014 with normalize() the single root-dot-stripping validator that validate/init re-implement on; LookupOptions.max_results producer cap threaded through lookup() -> LookupSummary{addresses,truncated} via the generic ResultProducer capped-insert mechanic enforced before every insertion in ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx); pure-DNS production is round-robin across A/AAAA answer sets (AAAA first) so truncation never starves a family (RFC 8305 family-fair, I9); ResolvConf checked parsing (attempts [1,10], timeout [1,60], ndots [0,15] clamps; oversized search/domain directive ignored whole \u2014 attempts:0 division-by-zero and the 300-byte search_buffer stack overwrite eliminated); appendSearchDomain checked suffix builder (canon_buf + query-buffer overflows eliminated by construction); copyCanon length-checks (hostile >253 CNAME yields no canonical_name, never OOB); libc/windows name buffers sized from max_len_with_root_dot; connectMany derives its queue depth from its own max_results. Zap (b48501e): resolveInterleaved takes the Io at the seam and enforces the 8-address policy AT PRODUCTION (max_results = max_connect_attempts, I8) with dns_queue_capacity derived as max_connect_attempts+1; truncation is typed and counted (truncated_resolve_total, I5); both lookup sites (posix + windows/wasi blocking fallback) consume the identical contract; unchecked HostName construction replaced by the fork's checked init/normalize at every seam; resolver_pool.host_max_len imported from std.Io.net.HostName.max_len (never restated); the abi connect_host gate normalizes via the fork contract (254-without-dot and longer fail typed .invalid_argument, never silently truncated into the slot); lib/socket.zap connect_host docs publish the typed outcomes (invalid name, unknown host, truncated-at-8, timeout). CRITIC-FIX ADDENDUM (iteration 1 reject resolved, same commit set). Fork (b1acc8e284): the Windows DnsQueryEx backend now applies the copyCanon policy to the attacker-influenced record pName \u2014 copyCanonWtf16Le pre-computes std.unicode.calcWtf8Len and checks it BEFORE any byte is written, so an over-long pName yields NO canonical name, never an OOB write into the fixed [HostName.max_len]u8 buffer, in any optimize mode; the oversized-pName outcome is pinned by a fork test (Debug + ReleaseFast) and the guard branch is testable off-Windows; the canonical-name length policy now covers ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx) \u2014 the D6 class is closed end to end. The same commit fixes a latent CS-02 windows-gnu compile break the earlier cross-compile claim missed (connectMany's lookup_future cancel discard vs the new LookupSummary return) \u2014 x86_64-windows-gnu and x86_64-linux-musl cross-compile checks re-verified. Fork (848a5084fc): appendSearchDomain guard arithmetic is overflow-safe (budget-compare, never a sum of untrusted lengths); the ResultProducer init assert was audited \u2014 its max_results >= 1 internal precondition already matches the published LookupOptions.max_results spec, unchanged. Zap (d8a018d): single-pass hostname normalization at the resolver seams \u2014 connectHost/resolveHost construct the checked net.HostName VALUE once and thread it down; resolveInterleaved and connectHostBlockingFallback take the value, never bytes (signature-only; no fork change; identical accept/reject set and typed outcomes; the 2-3x re-normalization per connect_host is eliminated). Zap (040e74b): P0-13-TEST-01 landed \u2014 the Zest boundary + typed-outcome suite (spec T11/T12) in test/concurrency/socket_test.zap: 253/254/255/256-byte names \u00b1root dot through connect_host under the live kernel, in-contract boundaries resolver-typed (never :einval), over-contract boundaries typed :einval at the seam, leak-exact (12 tests, 0 failures)."
           }
         ],
         "active_commit_set_id": "P0-13-CS-02",
@@ -4187,11 +4191,11 @@
           "id": "P0-13-TEST-01",
           "kind": "program_specific",
           "path": "test/concurrency/socket_test.zap",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zap test test/concurrency/socket_test.zap",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "Zest boundary + typed-outcome suite (spec T11/T12) deferred to the implementation phase: 253/254/255/256-byte names \u00b1root dot through connect_host, typed invalid-argument outcomes, RFC-8305 interleave preservation under the 8-cap."
+          "notes": "GREEN (critic-fix addendum to P0-13-CS-02, zap 040e74b): the Zest boundary + typed-outcome suite (spec T11/T12) is landed, not deferred \u2014 6 new tests drive connect_host under the live concurrency kernel with 253/254/255/256-byte names \u00b1root dot built by name_of_length (63-byte labels so length is the only contract variable). In-contract (253 textual, 253+root-dot) passes validation and answers typed by the resolver (:nxdomain/:etimedout under one 500ms deadline \u2014 never :einval); over-contract (254, 254+root-dot, 255, 256) fails typed :einval AT THE SEAM before any resolve, never trapping, never silently truncating into the slot; every case is leak-exact against Socket.live_count (12/12 passing). RFC-8305 interleave preservation under the 8-cap and typed truncation stay pinned at the kernel seam (the socket_io ResolverStub P0-13 test) \u2014 Zap cannot inject a stub resolver; documented in the suite."
         },
         {
           "id": "P0-13-TEST-02",
@@ -4241,7 +4245,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig",
-          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): copyCanon returns null for the 300-byte canonname (no write, every optimize mode); the lookupHostsReader 33-line hosts fixture caps at max_results=8 with truncated=true and no insertion past the cap (producer can never block an undrained queue). Cross-compile checks pass for x86_64-linux-musl (the pure-DNS backend path) and x86_64-windows-gnu (the DnsQueryEx backend) \u2014 CELL-2/CELL-10 compile gates."
+          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): copyCanon returns null for the 300-byte canonname (no write, every optimize mode); the lookupHostsReader 33-line hosts fixture caps at max_results=8 with truncated=true and no insertion past the cap (producer can never block an undrained queue). Cross-compile checks pass for x86_64-linux-musl (the pure-DNS backend path) and x86_64-windows-gnu (the DnsQueryEx backend) \u2014 CELL-2/CELL-10 compile gates. CRITIC-FIX ADDENDUM (fork b1acc8e284): the new P0-13 copyCanonWtf16Le test pins the Windows DnsQueryEx oversized-pName outcome off-Windows \u2014 an over-long record pName (300 WTF-8 bytes) yields NO canonical name and not one byte is written out of bounds; the fits and no-buffer cases pass too \u2014 Debug AND ReleaseFast green, and x86_64-windows-gnu cross-compiles (re-verified after the connectMany cancel-discard compile fix in the same commit)."
         }
       ],
       "evidence": [],
@@ -4336,10 +4340,58 @@
           "J510"
         ],
         "historical_jobs_are_remediation_approval": false,
-        "status": "unreviewed",
+        "status": "in-progress",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 0,
-        "iterations": [],
+        "current_iteration": 1,
+        "iterations": [
+          {
+            "iteration": 1,
+            "reviewed_commit_set_id": "P0-13-CS-02",
+            "lenses": [
+              "security",
+              "correctness_ownership_failure_atomicity",
+              "performance_compile_time"
+            ],
+            "verdict": "reject",
+            "blocking_findings": [
+              {
+                "id": "P0-13-C1-F1",
+                "lens": "security",
+                "severity": "blocking",
+                "summary": "LookupDnsWindows.completedFallible converted attacker-influenced record.pName directly into the fixed [HostName.max_len]u8 canonical_name_buffer via wtf16LeToWtf8 with no length guard \u2014 the D6 class left open in the Windows backend.",
+                "resolution": "FIXED (fork b1acc8e284): copyCanonWtf16Le pre-computes calcWtf8Len and applies the copyCanon policy BEFORE any write \u2014 oversized pName yields NO canonical name, never OOB; guard branch factored testable off-Windows; fork test pins the outcome (Debug + ReleaseFast); x86_64-windows-gnu cross-compile re-verified (also fixing a latent CS-02 connectMany cancel-discard compile break); the canonical-name length policy now covers ALL backends."
+              },
+              {
+                "id": "P0-13-C1-R1",
+                "lens": "performance_compile_time",
+                "severity": "blocking",
+                "summary": "Every connect_host path normalized 2-3x (connectHost validate, then resolveInterleaved init->validate->normalize; the pooled path worse) \u2014 366-552ns worst-case measured vs 197ns single.",
+                "resolution": "FIXED (zap d8a018d): the checked net.HostName VALUE is threaded from each seam \u2014 connectHost/resolveHost construct once and pass down; resolveInterleaved and connectHostBlockingFallback take the value, never bytes. Signature-only, no fork change, no semantic change; P0-13 + socket_io kernel filters green in Debug AND ReleaseFast including the 8-address-at-production test."
+              },
+              {
+                "id": "P0-13-C1-F4",
+                "lens": "security",
+                "severity": "required_resolution",
+                "summary": "P0-13-TEST-01 (the Zest boundary + typed-outcome suite, spec T11/T12) was still deferred.",
+                "resolution": "FIXED (zap 040e74b): suite landed in test/concurrency/socket_test.zap \u2014 253/254/255/256-byte names \u00b1root dot through connect_host under the live kernel; in-contract resolver-typed (never :einval), over-contract typed :einval at the seam; leak-exact; 12/12 passing."
+              }
+            ],
+            "non_blocking_findings": [
+              {
+                "id": "P0-13-C1-N1",
+                "summary": "appendSearchDomain guard arithmetic should be overflow-safe.",
+                "resolution": "FIXED (fork 848a5084fc): budget-compare instead of summing untrusted lengths; same accept/reject set (the P0-13 appendSearchDomain test pins it)."
+              },
+              {
+                "id": "P0-13-C1-N2",
+                "summary": "ResultProducer init assert should be documented as an internal precondition.",
+                "resolution": "NO CHANGE NEEDED: the assert's max_results >= 1 internal precondition already matches the published LookupOptions.max_results spec ('Must be at least 1'); audited in fork 848a5084fc's commit message."
+              }
+            ],
+            "outcome": "all findings closed in commit set P0-13-CS-02 (fork b1acc8e284 + 848a5084fc; zap d8a018d + 040e74b); ready for iteration-2 review",
+            "reviewed_at": "2026-07-31"
+          }
+        ],
         "verdict": null,
         "verdict_refs": [],
         "blocking_findings": [],
@@ -4360,9 +4412,9 @@
       "restart": {
         "branch": "security/remediation-wave-1-p0-13-resolver",
         "fork_branch": "security/remediation-wave-1-p0-13-resolver-fork",
-        "last_good_commit_set": "P0-13-CS-01",
-        "current_blocker": "Implementation not started: fork normalize/max_len=253 single-source, LookupSummary + max_results producer cap (ResultProducer) across all four backends, ResolvConf clamp/ignore policy, checked search-suffix and copyCanon builders, then Zap consumers (resolveInterleaved Io seam + max_results at production, single-sourced host_max_len, derived dns_queue_capacity).",
-        "next_action": "Implement the fork generic mechanics to green the P0-13-CS-01 red tests (HostName.zig + Threaded.zig), then the Zap consumers (socket_io.zig + resolver_pool.zig + abi.zig), sequential-solo builds, then the full Zap suite via the P0-13-TEST-FULL command. NOTE: after fork std changes, rsync lib/std into zig-out/lib/zig before kernel tests (stale-installed-stdlib gotcha).",
+        "last_good_commit_set": "P0-13-CS-02",
+        "current_blocker": "Critic iteration 1 findings (F1 Windows canonical-name guard, R1 single-pass normalization, F4 Zest boundary suite) are FIXED and committed in P0-13-CS-02 (fork b1acc8e284 + 848a5084fc; zap d8a018d + 040e74b). Awaiting critic iteration-2 re-review of the amended commit set.",
+        "next_action": "Re-run the dual-critic review (security + performance lenses) over amended P0-13-CS-02; on approval, advance the program toward closure (performance baseline capture vs W0-TLS-RESOLVER remains open \u2014 verdict not_measured). NOTE: after fork std changes, rsync lib/std into zig-out/lib/zig before kernel tests (stale-installed-stdlib gotcha).",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -4384,7 +4436,7 @@
           "Do not run zig build zir-test.",
           "Producer result limits and terminal stream closure must prevent worker deadlock before consumer drain."
         ],
-        "expected_next_observation": "The entry advances to implementing with the fork primitive milestone greening the fork red tests under zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter HostName (and copyCanon), followed by the Zap consumer milestone greening zig build test-kernel -Dtest-filter=P0-13."
+        "expected_next_observation": "The critic iteration-2 verdict on amended P0-13-CS-02 (all lenses approve, or new blocking findings); the entry's checkpoint_state stays critic-review until then."
       }
     },
     {
