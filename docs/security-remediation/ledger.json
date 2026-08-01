@@ -5496,9 +5496,9 @@
       "title": "Make TLS server flight construction capacity-safe",
       "priority": "P0",
       "wave": 1,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
-      "updated_at": "2026-07-31",
+      "updated_at": "2026-08-01",
       "audit_refs": {
         "roadmap_ids": [
           "RM20-10"
@@ -5553,26 +5553,90 @@
       },
       "branch_checkpoint": {
         "protocol_version": 1,
-        "zap_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity",
-        "fork_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity-fork",
+        "zap_branch": "security/remediation-wave-1-p0-17-tls-flight",
+        "fork_branch": "security/remediation-wave-1-p0-17-tls-flight-fork",
         "base_commits": {
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
+        "commit_sets": [
+          {
+            "id": "P0-17-CS-01",
+            "created_at": "2026-08-01",
+            "zap_commits": [
+              "db7f6ad"
+            ],
+            "fork_commits": [
+              "52c2d91390"
+            ],
+            "dependency_commits": [],
+            "atomicity": "test-red milestone: fork red tests committed first (52c2d91390), Zap red tests second (db7f6ad), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo (test-only additions).",
+            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork std test binary and the Zap zig build test do not compile while the compile-red in-file Server.zig tests are present — the accepted red state, same as P0-16; the Zap socket_io and Zest reds are runtime assertion failures captured via focused runs with the compile-red block temporarily stripped from the working tree, never committed)",
+            "summary": "P0-17 red tests. Fork (52c2d91390): hermetic RSA-4096 fixture corpus (p017_gen_fixtures.sh -> Server_test_flight_fixtures.zig, validity 2026-2036 covering the 2027 test clock and the Zap real clock); Server_test.zig exact-fit flights (derived flight EXACTLY 65536 on all three audit axes — no-ALPN/rsa_pss_rsae_sha256 on SHA-256, 255-byte ALPN + rsa_pss_rsae_sha512, SHA-384 suite with 48-byte Finished — full handshake with a multi-record flight observer asserting the reassembled flight measures EXACTLY 65536 and per-certificate entries carry exactly their own DER) and one-byte-over rejections (RED byte-for-byte: Debug panics 'index out of bounds: index 65537, len 65536' in Appender.bytes from the Finished append at Server.zig:479 -> 1263; ReleaseFast crosses silently and init proceeds to error.TlsConnectionTruncated); Server.zig in-file compile-red tests pinning the checked-Appender contract (every op at exact capacity succeeds, capacity+1 error.Overflow with canary intact, guard-page cell) and the requiredFlightCapacity derivation (exact composition across suites/ALPN/signature widths, ALPN>255 and cert>u24-max typed rejections, overflow-checked arithmetic). Exact-fit test logic validated green against a scratch one-line widening patch (reverted pre-commit). Zap (db7f6ad): socket_io.zig ingress reds (trailing-bytes/incomplete/non-leaf-garbage DER accepted, suffix re-point widening leaf entry to the whole chain, missing chain-count/total-size/ALPN caps — 9 red + exact-fit admission guard green); test/tls_test.zap 5 red (one-byte-over, truncated, trailing, exact-fit+255-ALPN, 256-byte ALPN all bind today) + exact-fit bind guard green; test/concurrency/tls_server_test.zap 2 red (Tls.upgrade_server shared-builder rejection of the identical oversized/truncated material). PEM fixtures test/fixtures/tls/p017_rsa4096_*.pem. Newly discovered and pinned: the sendEncryptedFlight @min-narrowing defect (multi-record flights panic 'integer overflow' in safe modes, wrap to an empty record in optimized modes — multi-record server flights never worked), reproduced by the exact-fit tests."
+          }
+        ],
+        "active_commit_set_id": "P0-17-CS-01",
         "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "checkpoint_state": "test-red",
         "checkpoint_required_before_context_boundary": true
       },
-      "repro_cases": [],
+      "repro_cases": [
+        {
+          "id": "P0-17-REPRO-FLIGHT-OOB",
+          "defect": "Fixed 64KiB flight_buf with cert-bytes+512-only precheck; unchecked Appender crosses the buffer (Server.zig:390-394, 1258-1278)",
+          "state": "confirmed_pre_fix",
+          "command": "./zig-out/bin/zig test lib/std/crypto/tls/Server_test.zig --zig-lib-dir lib --test-filter \"P0-17 flight: one byte over\" (Debug; also -OReleaseFast)",
+          "observation": "All three one-byte-over variants (no-ALPN/sha256, 255-ALPN/sha512, SHA-384 suite) panic 'index out of bounds: index 65537, len 65536' in Appender.bytes from the Finished append (Server.zig:479 -> 1263) in Debug; in ReleaseFast the store crosses silently and init proceeds to error.TlsConnectionTruncated — the audit's computed worst-case OOB confirmed byte-exact at the one-byte-over boundary.",
+          "evidence_commit": "52c2d91390"
+        },
+        {
+          "id": "P0-17-REPRO-SEND-U14",
+          "defect": "sendEncryptedFlight computes pt_buf[0 .. chunk_len + 1] with chunk_len @min-narrowed to u14 (Server.zig:1065-1072)",
+          "state": "confirmed_pre_fix",
+          "command": "./zig-out/bin/zig test lib/std/crypto/tls/Server_test.zig --zig-lib-dir lib --test-filter \"P0-17 flight: exact-fit\" (Debug)",
+          "observation": "Any flight larger than one record (chunk_len == fragment_cap == 16383) panics 'integer overflow' at chunk_len + 1 in safe modes; a standalone probe prints chunk_len=16383 type=u14 — the fork's @min result-type narrowing (Sema analyzeMinMax rewrite) makes 16383 + 1 a u14 overflow. In ReleaseFast the add wraps to an empty record (silent protocol corruption). Multi-record server flights never worked; every >16KB server flight is a per-connection crash in safe builds. Fixing this is required for the exact-fit tests to pass.",
+          "evidence_commit": "52c2d91390"
+        },
+        {
+          "id": "P0-17-REPRO-ADMISSION",
+          "defect": "No admission-time worst-flight derivation — over-capacity configurations bind and fail only per-connection (socket_io.zig:4173-4210)",
+          "state": "confirmed_pre_fix",
+          "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests); ./zig-out/bin/zap test test/tls_test.zap",
+          "observation": "tlsServerConfigCreateAlloc with the one-byte-over RSA-4096 chain returns .ok (expected .tls_config_invalid); Tls.listen with the same chain, the exact-fit chain + 255-byte ALPN, or a 256-byte ALPN protocol all bind successfully (:unexpected_ok). The exact-fit chain (worst flight == 65536) binds — the guard that must keep passing.",
+          "evidence_commit": "db7f6ad"
+        },
+        {
+          "id": "P0-17-REPRO-DER-INGRESS",
+          "defect": "DER completeness not enforced at ingress; intermediates unvalidated; trailing bytes shipped (socket_io.zig:4052-4099)",
+          "state": "confirmed_pre_fix",
+          "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests)",
+          "observation": "decodeCertChain accepts a PEM block whose base64 decodes to [leaf DER][2 trailing bytes] (returns the block including the trailing 0x41 0x42); tlsServerConfigCreateAlloc accepts a chain whose non-leaf entry declares a 65536-byte content but ends after 100 bytes (incomplete top-level element) and a non-leaf entry with trailing garbage — all .ok, expected .tls_config_invalid.",
+          "evidence_commit": "db7f6ad"
+        },
+        {
+          "id": "P0-17-REPRO-SUFFIX",
+          "defect": "Buffer re-point after DER-buffer shrink widens every chain entry to the chain suffix (socket_io.zig:4096-4097)",
+          "state": "confirmed_pre_fix",
+          "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests)",
+          "observation": "For a leaf + 1000-byte-pad chain, config.cert_chain[0].buffer[index..] is the WHOLE concatenated chain (leaf + pad), not the 1351-byte leaf DER — the wire Certificate entry for the leaf would carry the entire chain and flight sizing becomes a suffix-sum.",
+          "evidence_commit": "db7f6ad"
+        },
+        {
+          "id": "P0-17-REPRO-CAPS",
+          "defect": "No chain-count, total-chain-size, or ALPN width/count caps (socket_io.zig:4052-4130)",
+          "state": "confirmed_pre_fix",
+          "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests)",
+          "observation": "17-entry chain accepted (.ok), 200 KiB single-entry chain accepted (.ok), 256-byte ALPN entry accepted (.ok), 17 ALPN entries accepted (.ok) — all expected .tls_config_invalid. Pinned caps: 16 entries, 128 KiB total DER, ALPN entries 1..255 bytes at most 16.",
+          "evidence_commit": "db7f6ad"
+        }
+      ],
       "tests": [
         {
           "id": "P0-17-TEST-01",
           "kind": "program_specific",
           "path": "test/tls_test.zap",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zap test test/tls_test.zap (5 red: one-byte-over, truncated DER, trailing-bytes DER, exact-fit+255-ALPN, and 256-byte ALPN all bind with :unexpected_ok instead of failing :tls_config_invalid; the exact-fit bind guard passes)",
+          "status": "failing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -5580,8 +5644,8 @@
           "id": "P0-17-TEST-02",
           "kind": "program_specific",
           "path": "test/concurrency/tls_server_test.zap",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zap test test/concurrency/tls_server_test.zap (2 red: Tls.upgrade_server does not reject the one-byte-over or truncated-DER material with :tls_config_invalid — the shared tlsServerConfigCreate builder has no admission/DER-completeness check)",
+          "status": "failing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -5589,8 +5653,26 @@
           "id": "P0-17-TEST-03",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Server_test.zig",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zig test lib/std/crypto/tls/Server_test.zig --zig-lib-dir lib --test-filter \"P0-17 flight\" (3 one-byte-over variants red: Debug panics 'index out of bounds: index 65537, len 65536' in Appender.bytes from the Finished append; ReleaseFast crosses silently to error.TlsConnectionTruncated; the 3 exact-fit tests are red pre-fix on the sendEncryptedFlight u14-narrowing defect and validated green against a scratch one-line widening patch)",
+          "status": "failing",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zig"
+        },
+        {
+          "id": "P0-17-TEST-05",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zap/src/runtime/concurrency/socket_io.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs -Dtest-filter=\"P0-17\" (9 red: trailing-bytes/incomplete/non-leaf-garbage DER accepted, suffix re-point widening, missing chain-count/total-size/ALPN caps, one-byte-over and ALPN-counted admission accepted; the exact-fit admission guard passes)",
+          "status": "failing",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-17-TEST-06",
+          "kind": "program_specific",
+          "path": "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Server.zig",
+          "command": "./zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-17\" (compile red: 'use of undeclared identifier requiredFlightCapacity' — the checked-Appender API and the shared derivation do not exist yet)",
+          "status": "failing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -5729,8 +5811,8 @@
         "branch": "security/remediation-wave-1-p0-17-tls-flight-capacity",
         "fork_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity-fork",
         "last_good_commit_set": null,
-        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Commit RSA-4096 exact-fit/one-byte-over, ALPN, malformed-DER, and all-mode guarded flight tests before writer changes.",
+        "current_blocker": "Red tests committed on both repos (P0-17-CS-01). Implementation must land the checked Appender, the shared requiredFlightCapacity derivation, init-time capacity check replacing the flat precheck, the sendEncryptedFlight u14-narrowing fix, and the Zap ingress policy (DER completeness, per-entry exact slices, caps, admission).",
+        "next_action": "Implement the fork checked writer + derivation + init-time check + u14 widening, then the Zap ingress policy; green the committed tests.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -5752,7 +5834,7 @@
           "Do not run zig build zir-test.",
           "Every append remains independently fallible even if exact precomputation exists; use the fork source stdlib for fork tests."
         ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+        "expected_next_observation": "The committed red tests compile and pass on both repos; the full Zap suite is green via the mandated build command after fork rebuild + stdlib reinstall."
       }
     }
   ]
