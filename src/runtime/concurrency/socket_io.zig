@@ -498,10 +498,12 @@ const connection_attempt_delay_ms: i64 = 250;
 /// absolute deadline across resolve+race. The real fix (a kill-responsive
 /// pure-Zig resolver) is a tracked follow-up.
 pub fn connectHost(host: []const u8, port: u16, timeout_ms: i64, kill_flag: ?*std.atomic.Value(bool)) ConnectOutcome {
-    // Validate the host name at the seam — an invalid name never reaches the
-    // resolver (SECURITY: no attacker-controlled bytes reach `getaddrinfo`
-    // unvalidated, and a syntactic error is a prompt typed failure).
-    net.HostName.validate(host) catch |validate_error| return .{
+    // Construct the CHECKED host-name value ONCE at the seam — an invalid
+    // name never reaches the resolver (SECURITY: no attacker-controlled
+    // bytes reach `getaddrinfo` unvalidated, and a syntactic error is a
+    // prompt typed failure). The checked VALUE is then threaded through
+    // every downstream path, so no path re-normalizes.
+    const host_name = net.HostName.init(host) catch |validate_error| return .{
         .reason = switch (validate_error) {
             error.NameTooLong, error.InvalidHostName => .invalid_argument,
         },
@@ -518,11 +520,11 @@ pub fn connectHost(host: []const u8, port: u16, timeout_ms: i64, kill_flag: ?*st
         // Poll-less targets (not in v1 run scope): sequential blocking connects
         // over the resolved addresses (no racing poll loop available); the
         // timeout/kill are a documented no-op there, matching `connectIp4`.
-        return connectHostBlockingFallback(host, port);
+        return connectHostBlockingFallback(host_name, port);
     }
 
     var addresses: [max_connect_attempts]net.IpAddress = undefined;
-    const summary = resolveInterleaved(io(), host, port, &addresses) catch |lookup_error|
+    const summary = resolveInterleaved(io(), host_name, port, &addresses) catch |lookup_error|
         return .{ .reason = mapLookupError(lookup_error), .fd = 0 };
     if (summary.count == 0) return .{ .reason = .unknown_host, .fd = 0 };
 
@@ -555,16 +557,18 @@ pub const ResolvedAddresses = struct {
 /// into every resolved address so Stage 2 needs only the batch.
 pub fn resolveHost(host: []const u8, port: u16, out: *ResolvedAddresses) void {
     out.count = 0;
-    // Validate the host name at the seam — an invalid name never reaches the
-    // resolver (SECURITY: no attacker-controlled bytes reach `getaddrinfo`
-    // unvalidated; a syntactic error is a prompt typed failure).
-    net.HostName.validate(host) catch |validate_error| {
+    // Construct the CHECKED host-name value ONCE at the seam — an invalid
+    // name never reaches the resolver (SECURITY: no attacker-controlled
+    // bytes reach `getaddrinfo` unvalidated; a syntactic error is a prompt
+    // typed failure). The checked VALUE is passed down, so the resolve never
+    // re-normalizes what the seam already checked.
+    const host_name = net.HostName.init(host) catch |validate_error| {
         out.reason = switch (validate_error) {
             error.NameTooLong, error.InvalidHostName => .invalid_argument,
         };
         return;
     };
-    const summary = resolveInterleaved(io(), host, port, &out.addresses) catch |lookup_error| {
+    const summary = resolveInterleaved(io(), host_name, port, &out.addresses) catch |lookup_error| {
         out.reason = mapLookupError(lookup_error);
         return;
     };
@@ -584,9 +588,11 @@ pub fn raceConnectAddresses(addresses: []const net.IpAddress, timeout_ms: i64, k
     return raceConnectPosix(addresses, timeout_ms, kill_flag);
 }
 
-/// Resolve `host` and fill `out` with up to `max_connect_attempts` addresses
-/// INTERLEAVED per RFC 8305 (IPv6, IPv4, IPv6, IPv4, …) — preferring IPv6 but
-/// never letting one family starve the other — returning the typed summary.
+/// Resolve `host_name` (the CHECKED value constructed once at the caller's
+/// seam — never re-normalized here) and fill `out` with up to
+/// `max_connect_attempts` addresses INTERLEAVED per RFC 8305 (IPv6, IPv4,
+/// IPv6, IPv4, …) — preferring IPv6 but never letting one family starve the
+/// other — returning the typed summary.
 /// Runs the fork's `HostName.lookup` SYNCHRONOUSLY on the given `Io` (the
 /// `netLookup` vtable fills then closes the queue), then drains it. The
 /// 8-address policy is enforced AT PRODUCTION (`max_results`), not as a
@@ -596,10 +602,7 @@ pub fn raceConnectAddresses(addresses: []const net.IpAddress, timeout_ms: i64, k
 /// the summary AND counted in `truncated_resolve_total`. Unspecified
 /// addresses (`0.0.0.0` / `::`) are REJECTED (SECURITY: a resolver returning
 /// the wildcard must not become a connect to "any").
-fn resolveInterleaved(the_io: std.Io, host: []const u8, port: u16, out: *[max_connect_attempts]net.IpAddress) net.HostName.LookupError!ResolveSummary {
-    // `host` is already `validate`d by the caller (`connectHost`/`resolveHost`
-    // seam), so the fork's checked constructor cannot fail here.
-    const host_name = net.HostName.init(host) catch unreachable;
+fn resolveInterleaved(the_io: std.Io, host_name: net.HostName, port: u16, out: *[max_connect_attempts]net.IpAddress) net.HostName.LookupError!ResolveSummary {
     var lookup_buffer: [dns_queue_capacity]net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(net.HostName.LookupResult) = .init(&lookup_buffer);
     // Fills the queue (at most max_results addresses + the canonical-name
@@ -797,11 +800,9 @@ fn raceConnectPosix(addresses: []const net.IpAddress, timeout_ms: i64, kill_flag
 /// first success. No racing (no poll loop available there) and the timeout/kill
 /// are a documented no-op — the same posture `connectIp4`/`connectIp6` take on
 /// these targets. Sequential means at most one fd is open at a time, so there
-/// is nothing to clean up on failure.
-fn connectHostBlockingFallback(host: []const u8, port: u16) ConnectOutcome {
-    // `host` is already `validate`d by `connectHost`, so the fork's checked
-    // constructor cannot fail here.
-    const host_name = net.HostName.init(host) catch unreachable;
+/// is nothing to clean up on failure. `host_name` is the CHECKED value
+/// constructed once at the `connectHost` seam — never re-normalized here.
+fn connectHostBlockingFallback(host_name: net.HostName, port: u16) ConnectOutcome {
     const the_io = io();
     var lookup_buffer: [dns_queue_capacity]net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(net.HostName.LookupResult) = .init(&lookup_buffer);
@@ -6545,7 +6546,7 @@ test "socket_io: resolveInterleaved enforces the 8-address policy AT PRODUCTION 
     var stub: ResolverStub = undefined;
     stub.init();
     var out: [max_connect_attempts]net.IpAddress = undefined;
-    const summary = try resolveInterleaved(stub.io_value, "example.test", 80, &out);
+    const summary = try resolveInterleaved(stub.io_value, try .init("example.test"), 80, &out);
     // The caller's cap reached the producer (I8) — the 8-address policy is
     // enforced at production, not as a post-lookup drain discard.
     try testing.expectEqual(max_connect_attempts, stub.observed_max_results);
