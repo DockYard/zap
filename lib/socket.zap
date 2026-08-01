@@ -360,11 +360,25 @@ pub struct Socket {
 
     `timeout_ms` (`0` = no deadline) is ONE absolute deadline across BOTH the
     resolve and the race (Decision E — a per-call relative timeout, never
-    `SO_*TIMEO`). Returns `Result.Ok(socket)` on the winning connection, or
-    `Result.Error(%Socket.Error{...})`: `:nxdomain` when the name resolves to no
-    address, `:einval` when the name is not a valid host name (RFC 1123),
-    `:etimedout` when the whole resolve+race exceeds the deadline, or a POSIX
-    reason (e.g. `:econnrefused`) from the last failed attempt.
+    `SO_*TIMEO`). The typed outcomes (public contract — the mechanics live in
+    the runtime/fork resolver seam):
+
+    - `Result.Ok(socket)` — the winning connection.
+    - `Result.Error` `:einval` — the name is not a valid host name: the ONE
+      DNS textual contract is at most 253 bytes excluding at most one
+      trailing root dot (RFC 1035/1123); anything longer or malformed fails
+      typed, never traps and never silently truncates.
+    - `Result.Error` `:nxdomain` — the name resolved to no address.
+    - `Result.Error` `:etimedout` — the whole resolve+race exceeded the
+      deadline.
+    - `Result.Error` with a POSIX reason (e.g. `:econnrefused`) from the last
+      failed attempt.
+
+    Resolution is BOUNDED BY CONSTRUCTION: at most 8 addresses are ever
+    produced for one name (the RFC 8305 attempt cap, enforced at production —
+    a larger DNS answer is a typed, observable truncation at the resolver
+    seam, never a hang and never silent), so thousands of records can become
+    neither thousands of sockets nor a deadlocked resolver.
 
     Works in both concurrent (gate-ON) and plain-script (gate-OFF) programs;
     the resolve step blocks the calling thread (the platform resolver is
