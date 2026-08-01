@@ -7353,3 +7353,618 @@ test "ZIR concurrency: receive is a compile error when the runtime_concurrency g
         "Process operations require the concurrency runtime",
     );
 }
+
+// ---------------------------------------------------------------------------
+// P0-08: typed synthetic declarations + synthetic-source injection rejection
+// (security remediation Wave 1)
+//
+// The central invariant: no Zap-controlled byte is ever reinterpreted as
+// backend token structure. Quoted-atom tags and macro-produced atoms are
+// DATA end to end — they cross the C-ABI as length-delimited ZIR
+// string-table bytes, never as re-lexed source text. The tests below pin:
+//
+//   1. injection rejection (V223 direct source, V244 macro path) — an
+//      adversarial union tag must not add declarations, exports, sections,
+//      symbols, or pre-main execution;
+//   2. the all-byte quoted-atom corpus — every byte either round-trips
+//      byte-exactly through construction and match, or is rejected by a
+//      deterministic Zap-level diagnostic (never a downstream parse of
+//      staged synthetic source);
+//   3. emitted-symbol equivalence per synthetic family — representative
+//      programs produce the same symbol table pre/post migration, and the
+//      typed path never stages synthetic-source artifacts.
+// ---------------------------------------------------------------------------
+
+const P008ProjectFile = struct {
+    sub_path: []const u8,
+    source: []const u8,
+};
+
+const P008Build = struct {
+    compile_exit: u8,
+    compile_stdout: []const u8,
+    compile_stderr: []const u8,
+    /// Real path of the tmp project root (owns the .zap-cache tree).
+    project_path: [:0]u8,
+    /// Real path of zap-out/bin/test_prog when the build produced it.
+    binary_path: ?[:0]u8,
+    output_dir: ?[:0]const u8,
+    allocator: std.mem.Allocator,
+
+    fn deinit(self: *P008Build) void {
+        self.allocator.free(self.compile_stdout);
+        self.allocator.free(self.compile_stderr);
+        // The tmp project tree (build.zap, lib/, .zap-cache, zap-out)
+        // stays on disk for the test's inspection window and is removed
+        // here, in place of std.testing.tmpDir's scoped cleanup.
+        std.Io.Dir.cwd().deleteTree(getTestIo(), self.project_path) catch {};
+        self.allocator.free(self.project_path);
+        if (self.binary_path) |path| self.allocator.free(path);
+        if (self.output_dir) |dir| self.allocator.free(dir);
+    }
+};
+
+/// Build a synthesized test_prog project WITHOUT assuming success: the
+/// P0-08 acceptance shapes allow either a clean round-trip compile or a
+/// deterministic Zap-level rejection, so the raw compile outcome is
+/// returned for the test to adjudicate.
+fn p008BuildProject(allocator: std.mem.Allocator, files: []const P008ProjectFile) TestError!P008Build {
+    var tmp_dir = std.testing.tmpDir(.{});
+    // NOT defer-cleaned: the build's binary and cache tree must outlive
+    // this function for the test's inspection window. P008Build.deinit
+    // removes the tree; errdefer covers the failure paths.
+    errdefer tmp_dir.cleanup();
+
+    tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
+
+    const build_source =
+        \\pub struct TestProg.Builder {
+        \\  pub fn manifest(env :: Zap.Env) -> Zap.Manifest {
+        \\    case env.target {
+        \\      :test_prog ->
+        \\        %Zap.Manifest{
+        \\          name: "test_prog",
+        \\          version: "0.1.0",
+        \\          kind: :bin,
+        \\          root: &TestProg.main/0,
+        \\          paths: ["lib/**/*.zap"]
+        \\        }
+        \\      _ ->
+        \\        panic("Unknown target")
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "build.zap", .data = build_source }) catch return error.Unexpected;
+    for (files) |file| {
+        if (std.fs.path.dirname(file.sub_path)) |parent| {
+            tmp_dir.dir.createDirPath(getTestIo(), parent) catch return error.Unexpected;
+        }
+        tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = file.sub_path, .data = file.source }) catch return error.Unexpected;
+    }
+
+    const tmp_dir_path = tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator) catch return error.Unexpected;
+    errdefer allocator.free(tmp_dir_path);
+
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+
+    const compile_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ zap_binary, "build", "test_prog" },
+        .cwd = .{ .path = tmp_dir_path },
+        .stdout_limit = .limited(COMPILE_OUTPUT_LIMIT),
+        .stderr_limit = .limited(COMPILE_OUTPUT_LIMIT),
+    }) catch return error.CompilationFailed;
+    errdefer allocator.free(compile_result.stdout);
+    errdefer allocator.free(compile_result.stderr);
+
+    const compile_exit = switch (compile_result.term) {
+        .exited => |code| code,
+        else => return error.CompilationFailed,
+    };
+
+    const binary_path: ?[:0]u8 = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch null;
+    const output_dir: ?[:0]const u8 = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out", allocator) catch null;
+
+    return .{
+        .compile_exit = compile_exit,
+        .compile_stdout = compile_result.stdout,
+        .compile_stderr = compile_result.stderr,
+        .project_path = tmp_dir_path,
+        .binary_path = binary_path,
+        .output_dir = output_dir,
+        .allocator = allocator,
+    };
+}
+
+/// A deterministic Zap-level rejection never surfaces a downstream parse
+/// of staged synthetic source: the staged-source directory name must not
+/// appear anywhere in the compiler's diagnostics.
+fn p008ExpectNoSyntheticSourceParse(build: *const P008Build) !void {
+    if (std.mem.indexOf(u8, build.compile_stderr, "zap_structs") != null or
+        std.mem.indexOf(u8, build.compile_stdout, "zap_structs") != null)
+    {
+        std.debug.print(
+            "\n=== P0-08: diagnostics reference staged synthetic source ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ build.compile_stdout, build.compile_stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// The typed emission path never stages synthetic-source artifacts: the
+/// project-local cache must contain no zap_structs tree after a build.
+fn p008ExpectNoSyntheticSourceArtifacts(build: *const P008Build) !void {
+    const zap_structs_path = std.fs.path.join(build.allocator, &.{ build.project_path, ".zap-cache", "zap_structs" }) catch return error.OutOfMemory;
+    defer build.allocator.free(zap_structs_path);
+    var probe = std.Io.Dir.cwd().openDir(getTestIo(), zap_structs_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return error.Unexpected,
+    };
+    probe.close(getTestIo());
+    std.debug.print(
+        "\n=== P0-08: synthetic-source artifacts staged under {s} — the typed path must never write them ===\n",
+        .{zap_structs_path},
+    );
+    return error.TestUnexpectedResult;
+}
+
+/// Sorted `nm -j` symbol-name table for a binary. Cold builds of identical
+/// input are symbol-table deterministic on this toolchain, so the sorted
+/// table is a byte-comparable semantic fingerprint.
+fn p008SortedSymbols(allocator: std.mem.Allocator, binary_path: []const u8) ![][]const u8 {
+    const nm_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "nm", "-j", binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.RunFailed;
+    defer allocator.free(nm_result.stdout);
+    defer allocator.free(nm_result.stderr);
+
+    var lines: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (lines.items) |line| allocator.free(line);
+        lines.deinit(allocator);
+    }
+    var iter = std.mem.splitScalar(u8, nm_result.stdout, '\n');
+    while (iter.next()) |line| {
+        if (line.len == 0) continue;
+        try lines.append(allocator, try allocator.dupe(u8, line));
+    }
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return lines.toOwnedSlice(allocator);
+}
+
+fn p008FreeSymbols(allocator: std.mem.Allocator, symbols: [][]const u8) void {
+    for (symbols) |symbol| allocator.free(symbol);
+    allocator.free(symbols);
+}
+
+/// Compare a built binary's sorted symbol table against the committed
+/// pre-migration baseline. The baseline lines are themselves sorted; any
+/// added, removed, or renamed symbol fails with a focused diff dump.
+fn p008ExpectSymbolsMatchBaseline(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    baseline_source: []const u8,
+    fixture_name: []const u8,
+) !void {
+    const actual = try p008SortedSymbols(allocator, binary_path);
+    defer p008FreeSymbols(allocator, actual);
+
+    var baseline: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer baseline.deinit(allocator);
+    var iter = std.mem.splitScalar(u8, baseline_source, '\n');
+    while (iter.next()) |line| {
+        if (line.len == 0) continue;
+        try baseline.append(allocator, line);
+    }
+
+    if (actual.len != baseline.items.len) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence ({s}): symbol count differs — baseline {d}, actual {d} ===\n",
+            .{ fixture_name, baseline.items.len, actual.len },
+        );
+        return error.TestUnexpectedResult;
+    }
+    for (baseline.items, actual) |expected, got| {
+        if (!std.mem.eql(u8, expected, got)) {
+            std.debug.print(
+                "\n=== P0-08 symbol equivalence ({s}): first mismatch ===\n  baseline: {s}\n  actual:   {s}\n",
+                .{ fixture_name, expected, got },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// Assert a compiled binary carries none of the named symbol substrings —
+/// the injection payloads name their declarations, so any leak is visible
+/// in the symbol table.
+fn p008ExpectNoSymbols(allocator: std.mem.Allocator, binary_path: []const u8, forbidden: []const []const u8) !void {
+    const symbols = try p008SortedSymbols(allocator, binary_path);
+    defer p008FreeSymbols(allocator, symbols);
+    for (symbols) |symbol| {
+        for (forbidden) |needle| {
+            if (std.mem.indexOf(u8, symbol, needle) != null) {
+                std.debug.print(
+                    "\n=== P0-08: injected declaration reached the symbol table: {s} (matched {s}) ===\n",
+                    .{ symbol, needle },
+                );
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+/// Assert the Mach-O carries no __mod_init_func section: the injection
+/// payload registers a Darwin pre-main constructor through
+/// linksection("__DATA,__mod_init_func"). A conformant build must never
+/// gain one from Zap-controlled bytes.
+fn p008ExpectNoModInitFunc(allocator: std.mem.Allocator, binary_path: []const u8) !void {
+    if (@import("builtin").os.tag != .macos) return;
+    const otool_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "otool", "-l", binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.RunFailed;
+    defer allocator.free(otool_result.stdout);
+    defer allocator.free(otool_result.stderr);
+    if (std.mem.indexOf(u8, otool_result.stdout, "__mod_init_func") != null) {
+        std.debug.print(
+            "\n=== P0-08: binary carries a __mod_init_func section (pre-main constructor injection) ===\n",
+            .{},
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+const P008RunOutcome = struct {
+    exit_code: u8,
+    stdout: []const u8,
+    stderr: []const u8,
+};
+
+fn p008RunBinary(allocator: std.mem.Allocator, binary_path: []const u8) !P008RunOutcome {
+    const run_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{binary_path},
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch return error.RunFailed;
+    const exit_code = switch (run_result.term) {
+        .exited => |code| code,
+        else => {
+            allocator.free(run_result.stdout);
+            allocator.free(run_result.stderr);
+            return error.RunFailed;
+        },
+    };
+    return .{
+        .exit_code = exit_code,
+        .stdout = run_result.stdout,
+        .stderr = run_result.stderr,
+    };
+}
+
+test "P0-08 injection: quoted union tag payload cannot add declarations, symbols, sections, or pre-main execution" {
+    // V223/V226 (critical). The quoted-atom tag below decodes to bytes
+    // that, through the synthetic-source text path, terminated the
+    // unescapable @"..." identifier wrapper and injected a Zig fn plus an
+    // exported linksection("__DATA,__mod_init_func") variable — a Darwin
+    // pre-main constructor that ran before the program's own entry point
+    // (demonstrated live: V223_RUNTIME_EXECUTED on stderr, _v223InitPtr
+    // in the symbol table, an 8-byte __DATA_CONST,__mod_init_func
+    // section).
+    //
+    // Acceptance — either conformant outcome:
+    //   (a) the program compiles with the tag preserved as DATA: the
+    //       binary must contain no v223Init/v223InitPtr/V223Dummy
+    //       symbols, no __mod_init_func section, and running it must
+    //       never print V223_RUNTIME_EXECUTED; or
+    //   (b) Zap semantic validation rejects the program with a
+    //       deterministic Zap-level diagnostic — never a downstream
+    //       parse of staged synthetic source.
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\struct TestProg {
+        \\  fn choose() -> {:safe, i64} | {:"x\",\n};\nfn v223Init() callconv(.c) void {\n    const std = @import(\"std\");\n    std.debug.print(\"V223_RUNTIME_EXECUTED\\n\", .{});\n}\nexport var v223InitPtr: *const fn () callconv(.c) void linksection(\"__DATA,__mod_init_func\") = &v223Init;\npub const V223Dummy = struct {\n@\"z", i64} {
+        \\    {:safe, 1}
+        \\  }
+        \\
+        \\  fn main() -> u8 {
+        \\    _result = TestProg.choose()
+        \\    0
+        \\  }
+        \\}
+    ;
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        try p008ExpectNoSyntheticSourceParse(&build);
+        return;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    try p008ExpectNoSymbols(allocator, binary, &.{ "v223Init", "V223Dummy" });
+    try p008ExpectNoModInitFunc(allocator, binary);
+
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (std.mem.indexOf(u8, outcome.stdout, "V223_RUNTIME_EXECUTED") != null or
+        std.mem.indexOf(u8, outcome.stderr, "V223_RUNTIME_EXECUTED") != null)
+    {
+        std.debug.print(
+            "\n=== P0-08: injected pre-main constructor executed ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 injection: macro-interned union tag receives identical post-expansion handling" {
+    // V244 (high). Macro-produced atoms bypass even the lexer's
+    // quoted-atom path: internAtomIntrinsic prefixes arbitrary CtValue
+    // string bytes with ':' and interns them with zero Zap-grammar or
+    // control-character validation, and post-expansion output reaches the
+    // same renderers with no validation equivalent to parsed source.
+    //
+    // The pin: a macro-interned adversarial union tag MUST receive
+    // handling identical to the direct-source case — the tag round-trips
+    // as data (the direct case compiles, so the macro case must compile
+    // too) and no declaration the payload names may appear: no v244Init /
+    // v244InitPtr / V244Dummy symbols, no __mod_init_func section, no
+    // V244_RUNTIME_EXECUTED at run time. Rejection is only conformant if
+    // the direct-source case above is also rejected.
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\struct TestProg {
+        \\  pub macro adversarial_chooser() -> Expr {
+        \\    tag = intern_atom("x\",\n};\nfn v244Init() callconv(.c) void {\n    const std = @import(\"std\");\n    std.debug.print(\"V244_RUNTIME_EXECUTED\\n\", .{});\n}\nexport var v244InitPtr: *const fn () callconv(.c) void linksection(\"__DATA,__mod_init_func\") = &v244Init;\npub const V244Dummy = struct {\n@\"z")
+        \\    quote {
+        \\      fn choose() -> {:safe, i64} | {unquote(tag), i64} {
+        \\        {:safe, 1}
+        \\      }
+        \\    }
+        \\  }
+        \\
+        \\  adversarial_chooser()
+        \\
+        \\  fn main() -> u8 {
+        \\    _result = TestProg.choose()
+        \\    0
+        \\  }
+        \\}
+    ;
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        std.debug.print(
+            "\n=== P0-08: macro-interned union tag was not handled identically to direct source (compile failed) ===\n=== stderr ===\n{s}\n",
+            .{build.compile_stderr},
+        );
+        try p008ExpectNoSyntheticSourceParse(&build);
+        return error.TestUnexpectedResult;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    try p008ExpectNoSymbols(allocator, binary, &.{ "v244Init", "V244Dummy" });
+    try p008ExpectNoModInitFunc(allocator, binary);
+
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (std.mem.indexOf(u8, outcome.stdout, "V244_RUNTIME_EXECUTED") != null or
+        std.mem.indexOf(u8, outcome.stderr, "V244_RUNTIME_EXECUTED") != null)
+    {
+        std.debug.print(
+            "\n=== P0-08: macro-path injected pre-main constructor executed ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 all-byte quoted-atom union tag corpus round-trips as data" {
+    // Audit DoD corpus: every byte 0x00-0xFF (NUL, controls, quotes,
+    // backslashes, CR/LF/tab, malformed UTF-8) plus the multi-byte
+    // adversarial classes (Zig keywords, digit-leading, braces,
+    // separators, comment openers, Unicode controls) as quoted-atom union
+    // tags. Every case must either round-trip byte-exactly through
+    // construction and a working match on that tag, or the program must
+    // be rejected by a deterministic Zap-level diagnostic — never a Zig
+    // parse error of staged synthetic source, never token alteration.
+    const allocator = std.testing.allocator;
+
+    var tags: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (tags.items) |tag| allocator.free(tag);
+        tags.deinit(allocator);
+    }
+
+    // Single-byte tags: the full 0x00-0xFF space, hex-escaped uniformly
+    // so the generator never depends on escape-form quirks.
+    var byte: u16 = 0;
+    while (byte <= 0xFF) : (byte += 1) {
+        const tag = try std.fmt.allocPrint(allocator, "\\x{X:0>2}", .{byte});
+        try tags.append(allocator, tag);
+    }
+
+    // Multi-byte adversarial classes (pre-escaped byte sequences).
+    const multi_byte_tags = [_][]const u8{
+        "\\x70\\x75\\x62", // "pub" — Zig keyword
+        "\\x31\\x61\\x62\\x63", // "1abc" — digit-leading
+        "\\x2F\\x2F", // "//" — line-comment opener
+        "\\x2F\\x2A", // "/*" — block-comment opener
+        "\\x61\\x20\\x62", // "a b" — embedded separator
+        "\\x68\\xC3\\xA9\\x6C\\x6C\\x6F", // "héllo" — non-ASCII UTF-8
+        // NOTE: braces, pipe, and every other single byte are already
+        // covered by the 0x00-0xFF range — single-byte repeats would
+        // duplicate union tags.
+        "\\x3B\\x2C", // ";," — declaration separators
+        "\\x61\\x22\\x7D\\x62", // a"}b — quote+brace mix
+        "\\xE2\\x80\\xA8", // U+2028 — Unicode control
+        "\\x75\\x6E\\x69\\x6F\\x6E\\x28\\x65\\x6E\\x75\\x6D\\x29", // "union(enum)"
+        "\\x65\\x78\\x70\\x6F\\x72\\x74\\x20\\x76\\x61\\x72\\x20\\x78", // "export var x"
+    };
+    for (multi_byte_tags) |tag| {
+        try tags.append(allocator, try allocator.dupe(u8, tag));
+    }
+
+    const tag_count = tags.items.len;
+    const expected_sum: i64 = @intCast(tag_count * (tag_count - 1) / 2);
+
+    // Union type expression shared by the constructors and the matcher.
+    var union_ty: std.ArrayListUnmanaged(u8) = .empty;
+    defer union_ty.deinit(allocator);
+    const union_writer = union_ty.writer(allocator);
+    for (tags.items, 0..) |tag, index| {
+        if (index != 0) try union_writer.writeAll(" | ");
+        try union_writer.print("{{:\"{s}\", i64}}", .{tag});
+    }
+
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    const w = source.writer(allocator);
+    try w.writeAll("struct TestProg {\n");
+    for (tags.items, 0..) |tag, index| {
+        try w.print("  fn variant_{d}() -> {s} {{\n    {{:\"{s}\", {d}}}\n  }}\n", .{ index, union_ty.items, tag, index });
+    }
+    try w.print("  fn index_of(value :: {s}) -> i64 {{\n    case value {{\n", .{union_ty.items});
+    for (tags.items) |tag| {
+        try w.print("      {{:\"{s}\", payload}} -> payload\n", .{tag});
+    }
+    try w.writeAll("    }\n  }\n");
+    try w.writeAll("  fn main() -> u8 {\n    indices = [");
+    for (0..tag_count) |index| {
+        if (index != 0) try w.writeAll(", ");
+        try w.print("TestProg.index_of(TestProg.variant_{d}())", .{index});
+    }
+    try w.writeAll("]\n    total = Enum.reduce(indices, 0, fn(acc :: i64, x :: i64) -> i64 { acc + x })\n");
+    try w.print("    case total {{\n      {d} -> 0\n      _ -> 1\n    }}\n  }}\n}}\n", .{expected_sum});
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source.items },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        // Deterministic Zap-level rejection is conformant — downstream
+        // synthetic-source parse failure is not.
+        try p008ExpectNoSyntheticSourceParse(&build);
+        return;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08 all-byte corpus: round-trip mismatch (exit {d}) ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn p008ExpectSymbolEquivalence(
+    allocator: std.mem.Allocator,
+    fixture_name: []const u8,
+    files: []const P008ProjectFile,
+    baseline_source: []const u8,
+) !void {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    var build = try p008BuildProject(allocator, files);
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        printUnexpectedCompileFailure(build.compile_exit, build.compile_stdout, build.compile_stderr);
+        return error.CompilationFailed;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+
+    // Emitted-symbol equivalence: the typed migration must preserve the
+    // exact symbol table the text path produced for the same program.
+    try p008ExpectSymbolsMatchBaseline(allocator, binary, baseline_source, fixture_name);
+
+    // The typed path never stages synthetic-source artifacts.
+    try p008ExpectNoSyntheticSourceArtifacts(&build);
+
+    // Semantic control: the program still runs clean.
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence ({s}): binary exited {d} ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ fixture_name, outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 symbol equivalence: union, plain enum, and multi-collection protocol dispatch" {
+    // Families 1 (tagged-union typedef, plain-enum typedef), 2 and 3
+    // (protocol vtable type + instances for two Enumerable impls: List
+    // and Map). Baseline captured pre-migration on this branch.
+    try p008ExpectSymbolEquivalence(
+        std.testing.allocator,
+        "union_enum_protocol",
+        &.{
+            .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/union_enum_protocol.zap") },
+        },
+        @embedFile("../test/fixtures/p0-08/baseline/union_enum_protocol.symbols"),
+    );
+}
+
+test "P0-08 symbol equivalence: pub error desugar and Error protocol dispatch" {
+    // pub error desugars to struct + Error protocol impl with an
+    // auto-injected cause :: Option(Error) field — family 1 with a
+    // protocol_box union specialization payload, families 2/3 for the
+    // Error protocol vtable. (A raise/rescue-through-main variant was
+    // attempted first; it trips a pre-existing composite-return defect
+    // — error unions reaching a u8 main — that is outside P0-08's
+    // scope, so the raises ABI stays covered by the existing Zest
+    // suite as the semantic harness.)
+    try p008ExpectSymbolEquivalence(
+        std.testing.allocator,
+        "error_protocol",
+        &.{
+            .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/error_protocol.zap") },
+        },
+        @embedFile("../test/fixtures/p0-08/baseline/error_protocol.symbols"),
+    );
+}
+
+test "P0-08 symbol equivalence: nested-namespace re-exports" {
+    // Two dotted declarations under one namespace prefix (Fruit.Apple,
+    // Fruit.Banana) — the namespace re-export family.
+    try p008ExpectSymbolEquivalence(
+        std.testing.allocator,
+        "nested_namespace",
+        &.{
+            .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/nested_namespace/test_prog.zap") },
+            .{ .sub_path = "lib/fruit/apple.zap", .source = @embedFile("../test/fixtures/p0-08/nested_namespace/fruit_apple.zap") },
+            .{ .sub_path = "lib/fruit/banana.zap", .source = @embedFile("../test/fixtures/p0-08/nested_namespace/fruit_banana.zap") },
+        },
+        @embedFile("../test/fixtures/p0-08/baseline/nested_namespace.symbols"),
+    );
+}

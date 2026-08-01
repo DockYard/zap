@@ -125,6 +125,21 @@ pub fn build(b: *std.Build) void {
     const run_boundary_guard_tests = b.addRunArtifact(boundary_guard_tests);
     test_step.dependOn(&run_boundary_guard_tests.step);
 
+    // P0-08 reintroduction guard + zero-callers gate (security remediation
+    // Wave 1): the synthetic-source text boundary is deleted outright —
+    // this meta-test scans `src/` for the reparsed-source C-ABI entry, the
+    // text renderers, and the synthetic-source debug dump, and fails the
+    // build if any reappears.
+    const synthetic_source_guard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/synthetic_source_guard_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_synthetic_source_guard_tests = b.addRunArtifact(synthetic_source_guard_tests);
+    test_step.dependOn(&run_synthetic_source_guard_tests.step);
+
     // Test-aggregation regression guard. `src/root.zig`'s `test {}` block is
     // the ONLY thing that pulls a `src/*.zig` module's `test {}` blocks into
     // `zig build test` (a top-level `pub const x = @import(...)` does not). A

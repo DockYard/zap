@@ -260,6 +260,51 @@ extern "c" fn zir_builder_inject_struct(builder_handle: ?*ZirBuilderHandle, comp
 extern "c" fn zir_compilation_add_struct(ctx: ?*ZirContext, name: [*:0]const u8, source_path: [*:0]const u8) i32;
 extern "c" fn zir_compilation_add_struct_source(ctx: ?*ZirContext, name: [*:0]const u8, source_ptr: [*]const u8, source_len: u32) i32;
 
+// ---------------------------------------------------------------------------
+// P0-08 typed declaration C-ABI (security remediation Wave 1)
+//
+// The typed declaration surface that replaces every synthetic-source text
+// emission. Declaration and field names cross the C-ABI only as
+// length-delimited byte strings stored in ZIR string_bytes — they are
+// never re-lexed as Zig source, so bytes that would be syntax in source
+// text (quotes, newlines, braces) remain inert data. The calling-convention
+// parameter contract: 0 selects the default (identical to the non-Ex entry
+// points); any other value is
+// `@intFromEnum(std.builtin.CallingConvention) + 1`.
+//
+// RED: these externs pin the fork's typed surface before it exists; the
+// link-surface test below fails until the fork exports land.
+// ---------------------------------------------------------------------------
+
+// Union declaration: `pub const <name> = union(enum) { ... }` as a
+// namespace declaration of the injected module.
+extern "c" fn zir_builder_begin_union_decl(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
+extern "c" fn zir_builder_union_decl_field_static(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32, type_ref: u32) i32;
+extern "c" fn zir_builder_begin_union_decl_field_body(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
+extern "c" fn zir_builder_end_union_decl_field_body(handle: ?*ZirBuilderHandle, final_ref: u32) i32;
+extern "c" fn zir_builder_end_union_decl(handle: ?*ZirBuilderHandle) i32;
+
+// Enum declaration: `pub const <name> = enum { ... }`.
+extern "c" fn zir_builder_begin_enum_decl(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
+extern "c" fn zir_builder_enum_decl_field(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
+extern "c" fn zir_builder_end_enum_decl(handle: ?*ZirBuilderHandle) i32;
+
+// Typed comptime container block declaration: `comptime { ... }`.
+extern "c" fn zir_builder_begin_comptime_decl(handle: ?*ZirBuilderHandle) i32;
+extern "c" fn zir_builder_end_comptime_decl(handle: ?*ZirBuilderHandle) i32;
+
+// Function declaration with an explicit calling convention.
+extern "c" fn zir_builder_begin_func_ex(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32, ret_type: u32, callconv_tag: u32) i32;
+
+// Function-pointer type with an explicit calling convention.
+extern "c" fn zir_builder_emit_func_ptr_type_ex(handle: ?*ZirBuilderHandle, param_type_refs_ptr: [*]const u32, param_type_refs_len: u32, ret_type: u32, callconv_tag: u32) u32;
+
+// Const declaration with an explicit result-type annotation.
+extern "c" fn zir_builder_begin_const_decl_typed(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32, type_ref: u32) i32;
+
+// `@offsetOf(type_ref, field_name)` — the vtable layout guard's probe.
+extern "c" fn zir_builder_emit_offset_of(handle: ?*ZirBuilderHandle, type_ref: u32, field_name: [*:0]const u8) u32;
+
 /// Optional debug-only dump of synthetic Zig source emitted via
 /// `zir_compilation_add_struct_source`. Activated by setting
 /// `ZAP_DUMP_SOURCES=1` (dump everything) or
@@ -14959,4 +15004,178 @@ test "renderSpecializationSourceFileBody omits zap_runtime import for plain inst
     try renderSpecializationSourceFileBody(allocator, &buf, type_def);
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "@import(\"zap_runtime\")") == null);
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "Some: i64") != null);
+}
+
+// ---------------------------------------------------------------------------
+// P0-08 typed synthetic declarations (security remediation Wave 1)
+//
+// Red-first pins for the typed declaration migration. The synthetic
+// families — specialization union/enum typedefs, protocol vtable struct
+// types with the __box_header__ offset-0 comptime guard, and vtable
+// instances with callconv(.c) adapters — are built exclusively through
+// the typed C-ABI. Names cross as length-delimited ZIR string-table
+// bytes and are never re-lexed as Zig source.
+//
+// RED STATE: the typed externs are declared above but not yet exported
+// by libzap_compiler.a, so these tests fail to link until the fork
+// implementation lands.
+// ---------------------------------------------------------------------------
+
+test "P0-08 typed declaration C-ABI surface is linked" {
+    // Referencing every typed entry point forces the linker to resolve
+    // each one from libzap_compiler.a. The migration cannot land while
+    // any is missing, and no text-path substitute may take their place.
+    const surface = .{
+        zir_builder_begin_union_decl,
+        zir_builder_union_decl_field_static,
+        zir_builder_begin_union_decl_field_body,
+        zir_builder_end_union_decl_field_body,
+        zir_builder_end_union_decl,
+        zir_builder_begin_enum_decl,
+        zir_builder_enum_decl_field,
+        zir_builder_end_enum_decl,
+        zir_builder_begin_comptime_decl,
+        zir_builder_end_comptime_decl,
+        zir_builder_begin_func_ex,
+        zir_builder_emit_func_ptr_type_ex,
+        zir_builder_begin_const_decl_typed,
+    };
+    var resolved: usize = 0;
+    inline for (surface) |entry| {
+        resolved |= @intFromPtr(&entry);
+    }
+    try std.testing.expect(resolved != 0);
+}
+
+test "P0-08 typed family emissions: specialization union typedef sequence" {
+    // Family 1 shape: `pub const Option_i64 = union(enum) { Some: i64, None: void }`
+    // plus a compound-payload variant built through a field-type body.
+    const handle = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(handle);
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(handle, "Option_i64".ptr, "Option_i64".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, "Some".ptr, "Some".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, "None".ptr, "None".len, @intFromEnum(Zir.Inst.Ref.void_type)));
+
+    // Compound payload: `Pair: struct { u32, i64 }` — the tagged-union
+    // payload shape — built as a field-type body producing a tuple decl.
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl_field_body(handle, "Pair".ptr, "Pair".len));
+    const pair_element_types = [_]u32{ @intFromEnum(Zir.Inst.Ref.u32_type), @intFromEnum(Zir.Inst.Ref.i64_type) };
+    const pair_type = zir_builder_emit_tuple_decl(handle, &pair_element_types, pair_element_types.len);
+    try std.testing.expect(pair_type != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl_field_body(handle, pair_type));
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl(handle));
+}
+
+test "P0-08 typed family emissions: plain enum typedef sequence" {
+    // Family 1 enum shape: `pub const Shade = enum { red, green, blue }`.
+    const handle = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(handle);
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_enum_decl(handle, "Shade".ptr, "Shade".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_enum_decl_field(handle, "red".ptr, "red".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_enum_decl_field(handle, "green".ptr, "green".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_enum_decl_field(handle, "blue".ptr, "blue".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_enum_decl(handle));
+}
+
+test "P0-08 typed family emissions: protocol vtable struct with offset-0 comptime guard" {
+    // Family 2 shape: the vtable struct type carries the box header at
+    // offset 0 (pinned by a typed comptime container block with the same
+    // compile-time authority as the text `comptime { ... }` guard it
+    // replaces) and fn-pointer slots with explicit calling conventions.
+    const handle = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(handle);
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(handle, "P008VTable".ptr, "P008VTable".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_named_struct_field_static(handle, "__box_header__".ptr, "__box_header__".len, @intFromEnum(Zir.Inst.Ref.u64_type)));
+
+    // `drop: *const fn (?*anyopaque) callconv(.c) void`
+    const callconv_c: u32 = @as(u32, @intFromEnum(std.builtin.CallingConvention.c)) + 1;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(handle, "drop".ptr, "drop".len));
+    const receiver_type = zir_builder_emit_optional_type(handle, @intFromEnum(Zir.Inst.Ref.anyopaque_type));
+    try std.testing.expect(receiver_type != 0xFFFFFFFF);
+    const drop_params = [_]u32{receiver_type};
+    const drop_type = zir_builder_emit_func_ptr_type_ex(handle, &drop_params, drop_params.len, @intFromEnum(Zir.Inst.Ref.void_type), callconv_c);
+    try std.testing.expect(drop_type != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(handle, drop_type));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(handle));
+
+    // comptime { std.debug.assert(@offsetOf(P008VTable, "__box_header__") == 0); }
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_comptime_decl(handle));
+    const vtable_type = zir_builder_emit_decl_val(handle, "P008VTable".ptr, "P008VTable".len);
+    try std.testing.expect(vtable_type != 0xFFFFFFFF);
+    const header_offset = zir_builder_emit_offset_of(handle, vtable_type, "__box_header__");
+    try std.testing.expect(header_offset != 0xFFFFFFFF);
+    const zero = zir_builder_emit_int(handle, 0);
+    try std.testing.expect(zero != 0xFFFFFFFF);
+    const offset_is_zero = zir_builder_emit_binop(handle, @intFromEnum(Zir.Inst.Tag.cmp_eq), header_offset, zero);
+    try std.testing.expect(offset_is_zero != 0xFFFFFFFF);
+    const std_mod = zir_builder_emit_import(handle, "std".ptr, "std".len);
+    try std.testing.expect(std_mod != 0xFFFFFFFF);
+    const debug_ns = zir_builder_emit_field_val(handle, std_mod, "debug".ptr, "debug".len);
+    try std.testing.expect(debug_ns != 0xFFFFFFFF);
+    const assert_fn = zir_builder_emit_field_val(handle, debug_ns, "assert".ptr, "assert".len);
+    try std.testing.expect(assert_fn != 0xFFFFFFFF);
+    const assert_args = [_]u32{offset_is_zero};
+    try std.testing.expect(zir_builder_emit_call_ref(handle, assert_fn, &assert_args, assert_args.len) != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_comptime_decl(handle));
+}
+
+test "P0-08 typed family emissions: vtable instance const with decl_ref slots and callconv(.c) adapters" {
+    // Family 3 shape: callconv(.c) drop/retain adapters plus a typed
+    // vtable-instance constant whose slots are decl_ref (address-of)
+    // references to those adapters.
+    const handle = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(handle);
+
+    const callconv_c: u32 = @as(u32, @intFromEnum(std.builtin.CallingConvention.c)) + 1;
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_decl(handle, "P008InstVTable".ptr, "P008InstVTable".len));
+    inline for (.{ "drop", "retain" }) |slot_name| {
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_named_struct_field_body(handle, slot_name.ptr, slot_name.len));
+        const slot_params = [_]u32{@intFromEnum(Zir.Inst.Ref.anyopaque_type)};
+        const slot_type = zir_builder_emit_func_ptr_type_ex(handle, &slot_params, slot_params.len, @intFromEnum(Zir.Inst.Ref.void_type), callconv_c);
+        try std.testing.expect(slot_type != 0xFFFFFFFF);
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_field_body(handle, slot_type));
+    }
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_named_struct_decl(handle));
+
+    inline for (.{ "p008Drop", "p008Retain" }) |fn_name| {
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_func_ex(handle, fn_name.ptr, fn_name.len, @intFromEnum(Zir.Inst.Ref.void_type), callconv_c));
+        try std.testing.expect(zir_builder_emit_param(handle, "box".ptr, "box".len, @intFromEnum(Zir.Inst.Ref.anyopaque_type)) != 0xFFFFFFFF);
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_emit_ret_void(handle));
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_end_func(handle));
+    }
+
+    const vtable_type = zir_builder_emit_decl_val(handle, "P008InstVTable".ptr, "P008InstVTable".len);
+    try std.testing.expect(vtable_type != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_const_decl_typed(handle, "p008_vtable".ptr, "p008_vtable".len, vtable_type));
+    const slot_names = [_][*]const u8{ "drop".ptr, "retain".ptr };
+    const slot_name_lens = [_]u32{ "drop".len, "retain".len };
+    const slot_values = [_]u32{
+        zir_builder_emit_decl_ref(handle, "p008Drop".ptr, "p008Drop".len),
+        zir_builder_emit_decl_ref(handle, "p008Retain".ptr, "p008Retain".len),
+    };
+    for (slot_values) |slot_value| try std.testing.expect(slot_value != 0xFFFFFFFF);
+    const instance_init = zir_builder_emit_struct_init_typed(handle, vtable_type, &slot_names, &slot_name_lens, &slot_values, slot_values.len);
+    try std.testing.expect(instance_init != 0xFFFFFFFF);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_const_decl(handle, instance_init));
+}
+
+test "P0-08 typed emissions carry adversarial name bytes as data" {
+    // The injection payload class (V223/V226): bytes that terminate the
+    // unescapable @"..." wrapper in the deleted text path. Through the
+    // typed C-ABI the name is a length-delimited string-table entry; the
+    // builder accepts it verbatim with no text involvement of any kind.
+    const adversarial_field_name =
+        "x\",\n};\nfn pwnedDecl() void {}\npub const Pwned = struct {\n@\"z";
+
+    const handle = zir_builder_create() orelse return error.Unexpected;
+    defer zir_builder_destroy(handle);
+
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_union_decl(handle, "Choice".ptr, "Choice".len));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, "safe".ptr, "safe".len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, adversarial_field_name.ptr, adversarial_field_name.len, @intFromEnum(Zir.Inst.Ref.i64_type)));
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl(handle));
 }
