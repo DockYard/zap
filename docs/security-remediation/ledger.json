@@ -2379,9 +2379,9 @@
       "title": "Eliminate Zap-to-Zig synthetic-source injection",
       "priority": "P0",
       "wave": 1,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
-      "updated_at": "2026-07-31",
+      "updated_at": "2026-08-01",
       "audit_refs": {
         "roadmap_ids": [
           "RM09-01"
@@ -2462,20 +2462,52 @@
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
+        "commit_sets": [
+          {
+            "id": "P0-08-CS-01",
+            "created_at": "2026-08-01",
+            "zap_commits": [
+              "28e3420"
+            ],
+            "fork_commits": [
+              "0818cb0bae"
+            ],
+            "dependency_commits": [],
+            "atomicity": "test-red milestone: fork red tests committed first (0818cb0bae), Zap red tests second (28e3420), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo.",
+            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork test-unit target does not compile while the compile-red typed-ABI tests are present, and the Zap test targets do not link while the typed externs are unexported — expected red state)",
+            "summary": "P0-08 red tests. Fork (0818cb0bae): typed declaration and injection-rejection round-trip tests in src/zir_api.zig (union_decl/enum_decl/comptime decl/func_ex/const_decl_typed/func_ptr_type_ex, adversarial name bytes as data, OOM boundary, C-ABI export-absence guard). Zap (28e3420): typed extern surface + link/family pin tests in src/zir_builder.zig; V223 injection, V244 macro, all-byte corpus, and three symbol-equivalence fixtures with pre-migration nm baselines in src/zir_integration_tests.zig + test/fixtures/p0-08/; reintroduction guard + zero-callers gate in tools/synthetic_source_guard_test.zig wired into build.zig."
+          }
+        ],
+        "active_commit_set_id": "P0-08-CS-01",
         "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "checkpoint_state": "test-red",
         "checkpoint_required_before_context_boundary": true
       },
-      "repro_cases": [],
+      "repro_cases": [
+        {
+          "id": "P0-08-REPRO-V223-INJECTION",
+          "defect": "Quoted-atom union tag bytes decoded by parseAtomTokenValue flow through appendZigIdentifier into the unescapable @\"...\" wrapper; a decoded quote/newline terminates the identifier and the remaining bytes are parsed as Zig declarations with full compiler authority (D1/V223/V226).",
+          "state": "reproduced_open",
+          "command": "zap build test_prog on a project whose union tag is the V223 payload (ported into src/zir_integration_tests.zig 'P0-08 injection: quoted union tag payload cannot add declarations, symbols, sections, or pre-main execution')",
+          "observation": "Build succeeds and the injection executes end to end: pre-main stderr prints V223_RUNTIME_EXECUTED, nm shows _v223InitPtr (S) and _ZapTaggedUnion_372.v223Init (t), otool -l shows an 8-byte __DATA_CONST,__mod_init_func section, and .zap-cache/zap_structs/** holds the staged synthetic sources (confirmed on branch head 2026-08-01).",
+          "evidence_commit": "28e3420"
+        },
+        {
+          "id": "P0-08-REPRO-V244-MACRO",
+          "defect": "internAtomIntrinsic prefixes arbitrary CtValue string bytes with ':' and interns them with zero Zap-grammar or control-character validation; macro output reaches the union-tag resolver byte-exact with no validation equivalent to parsed source (D3/V244).",
+          "state": "reproduced_open",
+          "command": "zap build test_prog on a macro that intern_atoms the V244 payload and quote-splices it as a union variant tag (src/zir_integration_tests.zig 'P0-08 injection: macro-interned union tag receives identical post-expansion handling')",
+          "observation": "The macro-interned adversarial atom reaches union type resolution byte-exact (:x\"weird appears verbatim in diagnostics) but handling diverges from direct source today (mis-resolves as a type name while direct source compiles and injects) — the spec's identical-post-expansion-handling requirement is violated in both directions.",
+          "evidence_commit": "28e3420"
+        }
+      ],
       "tests": [
         {
           "id": "P0-08-TEST-01",
           "kind": "program_specific",
           "path": "src/zir_integration_tests.zig",
-          "command": null,
-          "status": "planned",
+          "command": "zap build zir-test --test-filter P0-08 (run by user; never by agents)",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -2483,8 +2515,8 @@
           "id": "P0-08-TEST-02",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/src/zir_api.zig",
-          "command": null,
-          "status": "planned",
+          "command": "zig build test-unit -Dtest-filter=\"P0-08\" (red: 8 compile errors — undeclared typed exports; captured with -Denable-llvm=false)",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -2492,8 +2524,8 @@
           "id": "P0-08-TEST-03",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/src/zir_builder.zig",
-          "command": null,
-          "status": "planned",
+          "command": "zig build test-unit -Dtest-filter=\"P0-08\" (red: no field or member function named beginUnionDecl in zir_builder.Builder)",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -2503,6 +2535,33 @@
           "path": null,
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
           "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-08-TEST-04",
+          "kind": "program_specific",
+          "path": "tools/synthetic_source_guard_test.zig",
+          "command": "zig test tools/synthetic_source_guard_test.zig --zig-lib-dir /Users/bcardarella/.asdf/installs/zig/0.16.0/lib (red: forbidden pattern zir_compilation_add_struct_source at src/zir_builder.zig:261)",
+          "status": "red",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-08-TEST-05",
+          "kind": "program_specific",
+          "path": "src/zir_builder.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dtest-filter=\"P0-08\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs (red: typed externs not yet exported by libzap_compiler.a)",
+          "status": "red",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-08-TEST-06",
+          "kind": "program_specific",
+          "path": "test/fixtures/p0-08/",
+          "command": "pre-migration nm -j symbol baselines captured on this branch (union_enum_protocol, raises_protocol, nested_namespace); compared by the P0-08 symbol-equivalence integration tests",
+          "status": "captured",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         }
@@ -2629,8 +2688,8 @@
         "branch": "security/remediation-wave-1-p0-08-typed-zir-declarations",
         "fork_branch": "security/remediation-wave-1-p0-08-typed-zir-declarations-fork",
         "last_good_commit_set": null,
-        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Design the paired generic typed declaration API and commit source-injection negative tests before removing every synthetic-source path.",
+        "current_blocker": "Typed declaration C-ABI does not exist in the fork and the synthetic-source text families are still live; the committed red tests pin the end state.",
+        "next_action": "Implement the generic typed declaration mechanics in the fork (union_decl/enum_decl triple, comptime decl, func_ex/func_ptr_type_ex callconv support, const_decl_typed), rebuild libzap_compiler.a, then migrate the Zap synthetic families per the P0-08 design's step order, keeping the full suite green at each step.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -2652,7 +2711,7 @@
           "Do not run zig build zir-test.",
           "No generated-Zig or source-text fallback may coexist with the typed path; fork APIs must remain Zap-name agnostic."
         ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+        "expected_next_observation": "Fork test-unit P0-08 tests compile and pass in Debug and ReleaseFast; Zap P0-08 unit tests link; the injection fixtures stop producing injected symbols/sections/pre-main execution; the reintroduction guard stays red until the text boundary is deleted."
       }
     },
     {
