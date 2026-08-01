@@ -46,7 +46,18 @@
   fallback only when SAN is absent) and emitted as SNI byte-identically; an
   `IpV4`/`IpV6` identity emits NO SNI (RFC 6066) and matches ONLY the exact
   binary iPAddress SAN — never a CN, never a dNSName string, never a wildcard,
-  never the other family. The chain decision is RFC 5280 PATH BUILDING from
+  never the other family.
+
+  LEGACY STRING LIFT SEMANTICS (reviewed P0-16 adjudication): the `String`
+  clauses lift EVERY string to `Dns` — including a string whose content is an
+  IP literal (`"93.184.216.34"`, `"::1"`). A dotted-quad or colon-hex String
+  therefore emits SNI and matches dNSName SANs, exactly like a hostname; it
+  is NOT re-typed to `IpV4`/`IpV6` by content. This is deliberate: content-
+  based re-typing would silently change the meaning of a caller's String,
+  and the TYPED surface is the supported IP-identity path. When connecting
+  to an IP literal, pass `Tls.ReferenceIdentity.ip4(...)` /
+  `Tls.ReferenceIdentity.ip6(...)` explicitly — that emits NO SNI (RFC 6066)
+  and matches ONLY the binary iPAddress SAN. The chain decision is RFC 5280 PATH BUILDING from
   the peer leaf to a trust anchor — never adjacent signature edges: every
   issuer carries Basic Constraints CA:TRUE + keyCertSign, pathLenConstraint is
   enforced per hop, the leaf must satisfy the serverAuth EKU when EKU is
