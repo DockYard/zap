@@ -4075,7 +4075,7 @@
       "title": "Unify and bound hostname resolution end to end",
       "priority": "P0",
       "wave": 1,
-      "status": "test-red",
+      "status": "critic-review",
       "owner": null,
       "updated_at": "2026-07-31",
       "audit_refs": {
@@ -4160,11 +4160,25 @@
             "atomicity": "test-red milestone: fork red tests committed first (32ccd023b9), Zap red tests second (f3255ff), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the red phase; no behavior change in either repo",
             "compatibility_state": "test_red_only (both repos compile/run identically to base except the committed failing tests; fork std test binary does not compile while the compile-red new-API tests are present \u2014 expected red state)",
             "summary": "P0-13 red tests. Fork (32ccd023b9): test validate rewritten to the 253 textual contract (254/255 \u00b1root-dot must fail typed NameTooLong \u2014 runtime red, captured Debug + ReleaseFast); ResolvConf options clamp attempts:0/timeout:0 \u2192 1 (runtime red \u2014 division-by-zero input today); oversized search directive ignored whole (runtime red \u2014 Debug index-OOB panic at ResolvConf.parse, ReleaseFast silent 300-byte stack overwrite: mode-dependent memory corruption captured); compile-red new API: max_len/max_len_with_root_dot/wire_max_len constants, normalize(), appendSearchDomain(), LookupOptions.max_results, lookup() -> LookupSummary, ResultProducer capped-insert mechanic; Threaded.zig copyCanon oversize canonname (runtime red \u2014 index-OOB panic at copyCanon captured) and lookupHostsReader 33-line hosts fixture producer cap (compile red). Zap (f3255ff): resolver_pool host_max_len single-sourced 253 pin (runtime red \u2014 255 today, Debug + ReleaseFast kernel); socket_io dns_queue_capacity = max_connect_attempts + 1 pin (runtime red \u2014 magic 32 today, both modes); ResolverStub-backed resolveInterleaved test demanding max_results at production, typed truncation, RFC-8305 family-fair interleave under the cap (compile red \u2014 no fork LookupSummary, no Io-injection seam)."
+          },
+          {
+            "id": "P0-13-CS-02",
+            "created_at": "2026-07-31",
+            "zap_commits": [
+              "b48501e"
+            ],
+            "fork_commits": [
+              "320a37704c"
+            ],
+            "dependency_commits": [],
+            "atomicity": "implementation milestone in checkpoint_protocol fork_order: fork generic resolver primitive first (320a37704c), Zap consumer second (b48501e), this ledger checkpoint third \u2014 sequential-solo builds only, zig build zir-test never run",
+            "compatibility_state": "both repos green: fork HostName/Threaded resolver tests pass in Debug AND ReleaseFast plus x86_64-linux-musl and x86_64-windows-gnu cross-compile checks; full Zap suite green via the prescribed -Dzap-compiler-lib/-Dllvm-lib-path command (the one transient cache_correctness failure on the first run was the pre-existing $HOME/.cache/zap/zig-lib extraction race against a new embedded digest \u2014 warmed serially, rerun green; harness issue, not a resolver defect)",
+            "summary": "P0-13 implementation. Fork (320a37704c): ONE DNS textual contract single-sourced in HostName \u2014 max_len=253 (textual, excl. root dot), max_len_with_root_dot=254, wire_max_len=255 \u2014 with normalize() the single root-dot-stripping validator that validate/init re-implement on; LookupOptions.max_results producer cap threaded through lookup() -> LookupSummary{addresses,truncated} via the generic ResultProducer capped-insert mechanic enforced before every insertion in ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx); pure-DNS production is round-robin across A/AAAA answer sets (AAAA first) so truncation never starves a family (RFC 8305 family-fair, I9); ResolvConf checked parsing (attempts [1,10], timeout [1,60], ndots [0,15] clamps; oversized search/domain directive ignored whole \u2014 attempts:0 division-by-zero and the 300-byte search_buffer stack overwrite eliminated); appendSearchDomain checked suffix builder (canon_buf + query-buffer overflows eliminated by construction); copyCanon length-checks (hostile >253 CNAME yields no canonical_name, never OOB); libc/windows name buffers sized from max_len_with_root_dot; connectMany derives its queue depth from its own max_results. Zap (b48501e): resolveInterleaved takes the Io at the seam and enforces the 8-address policy AT PRODUCTION (max_results = max_connect_attempts, I8) with dns_queue_capacity derived as max_connect_attempts+1; truncation is typed and counted (truncated_resolve_total, I5); both lookup sites (posix + windows/wasi blocking fallback) consume the identical contract; unchecked HostName construction replaced by the fork's checked init/normalize at every seam; resolver_pool.host_max_len imported from std.Io.net.HostName.max_len (never restated); the abi connect_host gate normalizes via the fork contract (254-without-dot and longer fail typed .invalid_argument, never silently truncated into the slot); lib/socket.zap connect_host docs publish the typed outcomes (invalid name, unknown host, truncated-at-8, timeout)."
           }
         ],
-        "active_commit_set_id": "P0-13-CS-01",
-        "last_good_commit_set_id": null,
-        "checkpoint_state": "test-red",
+        "active_commit_set_id": "P0-13-CS-02",
+        "last_good_commit_set_id": "P0-13-CS-02",
+        "checkpoint_state": "critic-review",
         "checkpoint_required_before_context_boundary": true
       },
       "repro_cases": [],
@@ -4184,49 +4198,50 @@
           "kind": "program_specific",
           "path": "src/runtime/concurrency/resolver_pool.zig",
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-13\"",
-          "status": "red",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "RED committed (f3255ff): \"ResolverPool: host_max_len is the fork's single-sourced hostname contract, never restated (P0-13, I1)\" fails in BOTH Debug and ReleaseFast kernel runs \u2014 expected 253, found 255 (the restated literal that silently truncates in fillHost; abi.zig:3017 reads the same constant)."
+          "notes": "GREEN (P0-13-CS-02, zap b48501e): host_max_len is now imported \u2014 `pub const host_max_len: usize = std.Io.net.HostName.max_len` (253) \u2014 and the pin passes in BOTH Debug and ReleaseFast kernel runs. fillHost can no longer silently truncate what the fork's contract rejects: the abi gate normalizes first, so slot-fill input is always \u2264 host_max_len."
         },
         {
           "id": "P0-13-TEST-03",
           "kind": "program_specific",
           "path": "src/runtime/concurrency/socket_io.zig",
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-13\"",
-          "status": "red",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "RED committed (f3255ff). Runtime red (Debug + ReleaseFast kernel): \"dns_queue_capacity derives from max_connect_attempts + the canonical-name slot\" \u2014 expected 9, found 32 (the magic 32 is the self-deadlock depth of D3). Compile red (both kernel modes): the ResolverStub-backed resolveInterleaved test \u2014 fork HostName has no member LookupSummary, and resolveInterleaved has no Io-injection seam (expected 3 arguments, found 4). The stub honors the producer contract (max_results cap, typed LookupSummary, exactly-once close) and demands max_results = max_connect_attempts AT PRODUCTION (I8), typed truncation (I5), and v6-first family-fair interleave of 4 v6 + 4 v4 under the cap (I9)."
+          "notes": "GREEN (P0-13-CS-02, fork 320a37704c + zap b48501e): both pins and the ResolverStub test pass in Debug AND ReleaseFast kernel runs (4/4 P0-13 tests, both modes). dns_queue_capacity = max_connect_attempts + 1 (9, derived \u2014 the D3 self-deadlock depth retired). resolveInterleaved(io, host, port, out) passes max_results = max_connect_attempts AT PRODUCTION (stub observed exactly 8), returns the typed ResolveSummary{count=8, truncated=true}, and preserves the v6-first family-fair interleave (4 v6 + 4 v4) under the cap. One mechanical red-test correction: the stub's putOne error plumbing gained the fork's own netLookup discipline (error.Closed => unreachable) so it compiles against the real vtable \u2014 assertions unchanged."
         },
         {
           "id": "P0-13-TEST-04",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/Io/net/HostName.zig",
           "command": "zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter \"HostName\" (run from /Users/bcardarella/projects/zig)",
-          "status": "red",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig",
-          "notes": "RED committed (32ccd023b9). Runtime red captured in Debug: decltest.validate \u2014 \"expected error.NameTooLong, found void\" for textual-254 names (D1: validate accepts 254/255 today); ResolvConf clamp test \u2014 \"expected 1, found 0\" for attempts:0 (D4 division-by-zero input) and timeout:0; oversized-search test \u2014 thread panic \"index out of bounds: index 300, len 255\" at ResolvConf.parse @memcpy (D5). ReleaseFast parity captured: same clamp failure, and the oversized-search defect flips to SILENT corruption \u2014 \"expected 0, found 300\" (no trap), the mode-dependent UB of I2/I3. Compile red captured for the required new API: max_len_with_root_dot, normalize, appendSearchDomain, ResultProducer undeclared; no field max_results in LookupOptions; lookup() must return LookupSummary. NOTE: the focused fork command requires --zig-lib-dir lib so repo and installed std do not collide."
+          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): all 7 HostName P0-13 tests + the rewritten decltest.validate pass in Debug AND ReleaseFast (identical typed outcomes every mode \u2014 the I2/I3 trap-vs-silent-write divergence is closed): the 253/254/255/256 \u00b1root-dot boundary matrix fails typed NameTooLong exactly as specified; normalize() is the single validator; ResolvConf clamps attempts:0/timeout:0 \u2192 1, 99 \u2192 10/60/15; the oversized search directive is ignored whole (no memcpy, no panic, no silent corruption in any mode); appendSearchDomain skips no-fit candidates; lookup() returns the typed LookupSummary; the ResultProducer caps at 8-of-40 with truncated=true and never over-inserts."
         },
         {
           "id": "P0-13-TEST-FULL",
           "kind": "full_suite",
           "path": null,
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
-          "status": "planned",
+          "status": "passing",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "GREEN (P0-13-CS-02): full Zap suite passes via the prescribed command \u2014 zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... exit 0. First run failed one step (cache_correctness_test: EmbeddedZigLibArchiveExtractFailed) \u2014 the pre-existing $HOME/.cache/zap/zig-lib extraction race when MANY parallel zap subprocesses meet a NEW embedded digest; warmed the extraction serially, rerun fully green. Environmental harness issue, unrelated to the resolver change; zig build zir-test never run (hard rule)."
         },
         {
           "id": "P0-13-TEST-05",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/Io/Threaded.zig",
           "command": "zig-out/bin/zig test --zig-lib-dir lib lib/std/std.zig --test-filter \"copyCanon\" (run from /Users/bcardarella/projects/zig)",
-          "status": "red",
+          "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig",
-          "notes": "RED committed (32ccd023b9). Runtime red captured: copyCanon over-long canonname test panics \"index out of bounds: index 300, len 255\" at copyCanon (D6 \u2014 hostile CNAME >255 bytes smashes the caller canonical_name_buffer). The lookupHostsReader 33-line hosts-fixture producer-cap test (spec T6 anchor) is compile red \u2014 the ResultProducer seam does not exist yet."
+          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): copyCanon returns null for the 300-byte canonname (no write, every optimize mode); the lookupHostsReader 33-line hosts fixture caps at max_results=8 with truncated=true and no insertion past the cap (producer can never block an undrained queue). Cross-compile checks pass for x86_64-linux-musl (the pure-DNS backend path) and x86_64-windows-gnu (the DnsQueryEx backend) \u2014 CELL-2/CELL-10 compile gates."
         }
       ],
       "evidence": [],
