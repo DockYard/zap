@@ -329,11 +329,14 @@ test {
     // traced Zap suite.
     _ = trace;
     _ = @import("teardown_stress.zig");
+    // P1-J6 adversarial storm + the P0-12 (T11) multi-threaded
+    // observability publish/read/reset stress cell.
     _ = @import("adversarial_stress.zig");
     // P0-12: the immutable-generation observability store contract
     // (snapshot handles, retain-before-read, typed stale handles, per-owner
-    // ledger drains, shutdown safety, transactional OOM, concurrent
-    // capture/read/reset coherence).
+    // ledger drains, shutdown safety, transactional OOM, empty-drain fast
+    // path). Its multi-threaded stress cell lives in
+    // `adversarial_stress.zig` (the T11-specified stress home).
     _ = @import("observability_test.zig");
     // P4-J1: the scheduler-local-refcount invariant under REAL M:N scheduling
     // (gate E3's full half by measurement — run under `-fsanitize-thread`).

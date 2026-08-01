@@ -562,16 +562,23 @@ pub fn SnapshotStore(comptime Record: type, comptime kind: SnapshotHandle.Kind) 
         /// records, then free the ledger's own storage — exactly the
         /// dying owner's handles, never another observer's. Resets the
         /// ledger to `empty`.
+        ///
+        /// Fast path (P0-12 R1, mirroring `blob.zig`'s
+        /// `BlobLedger.releaseAllOwned`): an owner that never captured
+        /// has no entries storage, so the drain returns WITHOUT touching
+        /// the store — a process exit must not serialize on the global
+        /// store mutexes when there is nothing to drain.
         pub fn releaseAllOwned(self: *Store, ledger: *SnapshotLedger) void {
-            self.lock();
-            if (ledger.entries) |entries| {
-                for (entries[0..ledger.entry_count]) |handle_bits| {
-                    _ = self.releaseLocked(.fromBits(handle_bits));
-                }
-                if (ledger.allocator) |allocator| allocator.free(entries[0..ledger.capacity]);
-            } else {
+            const entries = ledger.entries orelse {
                 std.debug.assert(ledger.entry_count == 0);
+                ledger.* = .empty;
+                return;
+            };
+            self.lock();
+            for (entries[0..ledger.entry_count]) |handle_bits| {
+                _ = self.releaseLocked(.fromBits(handle_bits));
             }
+            if (ledger.allocator) |allocator| allocator.free(entries[0..ledger.capacity]);
             ledger.* = .empty;
             const due = self.destructionDueLocked();
             self.unlockDestroyingIfDue(due);

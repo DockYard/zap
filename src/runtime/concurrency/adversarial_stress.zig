@@ -94,6 +94,23 @@
 //!   ~/projects/zig/zig-out/bin/zig test -fsanitize-thread \
 //!   src/runtime/concurrency/concurrency.zig
 //! ```
+//!
+//! ## P0-12 cell: the observability generation stores under thread storm
+//!
+//! The P0-12 specification (T11) names this file the home of the
+//! multi-threaded stress rounds for the immutable-generation RuntimeInfo
+//! snapshot stores (`observability.zig`). Unlike the campaign above this
+//! cell needs NO scheduler: the stores are standalone thread-safe
+//! objects, so the cell hammers them directly — three listing workers
+//! and three trace workers publishing/reading/releasing generations
+//! whose every field derives from a per-iteration marker (any torn read,
+//! mixed-generation record, or stale-generation alias increments the
+//! shared failure count), plus a reset worker revoking the trace
+//! publication concurrently. Readers must only ever observe whole,
+//! single-generation records, sequences must be strictly monotone within
+//! one retained trace generation (T5), and the handle/generation
+//! accounting must end leak-exact (I4). The record factories are shared
+//! with the single-threaded contract cells in `observability_test.zig`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -103,6 +120,10 @@ const mailbox_module = @import("mailbox.zig");
 const envelope_pool_module = @import("envelope_pool.zig");
 const scheduler_module = @import("scheduler.zig");
 const crash_report_module = @import("crash_report.zig");
+const observability = @import("observability.zig");
+const observability_test = @import("observability_test.zig");
+const introspection_module = @import("introspection.zig");
+const trace_module = @import("trace.zig");
 
 const testing = std.testing;
 
@@ -841,4 +862,123 @@ test "AdversarialStress: cross-thread send/teardown storms hold every kernel inv
         @as(u64, round_count * (consumer_count_per_round + 1)),
         statistics.normal_exit_total,
     );
+}
+
+// ---------------------------------------------------------------------------
+// P0-12 cell (T11): the observability generation stores under a
+// multi-threaded capture/read/reset storm (module doc, "P0-12 cell").
+// Record factories come from `observability_test.zig` — one shared source
+// for the single-threaded contract cells and this stress cell.
+// ---------------------------------------------------------------------------
+
+const observability_stress_iterations: usize = 200;
+const observability_stress_record_count: usize = 8;
+
+fn listingStressWorker(
+    store: *observability.ProcessListingStore,
+    seed: u64,
+    failures: *std.atomic.Value(u32),
+) void {
+    var marker = seed *% 0x9E37_79B9_7F4A_7C15;
+    var iteration: usize = 0;
+    while (iteration < observability_stress_iterations) : (iteration += 1) {
+        marker +%= 0x9E37_79B9_7F4A_7C15;
+        var buffer: [observability_stress_record_count]introspection_module.ProcessSnapshot = undefined;
+        const records = observability_test.listingRecords(marker, &buffer);
+        const handle = store.publish(records) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        const count = store.recordCount(handle) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        if (count != observability_stress_record_count) _ = failures.fetchAdd(1, .monotonic);
+        for (0..observability_stress_record_count) |index| {
+            const observed = store.recordAt(handle, index) catch {
+                _ = failures.fetchAdd(1, .monotonic);
+                break;
+            } orelse {
+                _ = failures.fetchAdd(1, .monotonic);
+                break;
+            };
+            if (!std.meta.eql(records[index], observed)) _ = failures.fetchAdd(1, .monotonic);
+        }
+        if (store.release(handle) != .released) _ = failures.fetchAdd(1, .monotonic);
+    }
+}
+
+fn traceStressWorker(
+    store: *observability.TraceStore,
+    seed: u64,
+    failures: *std.atomic.Value(u32),
+) void {
+    var marker = seed *% 0xC2B2_AE3D_27D4_EB4F;
+    var iteration: usize = 0;
+    while (iteration < observability_stress_iterations) : (iteration += 1) {
+        marker +%= 0xC2B2_AE3D_27D4_EB4F;
+        var buffer: [observability_stress_record_count]trace_module.TraceEventRecord = undefined;
+        const records = observability_test.traceRecords(marker, &buffer);
+        const handle = store.publish(records) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            continue;
+        };
+        var previous_sequence: u64 = 0;
+        for (0..observability_stress_record_count) |index| {
+            const observed = store.recordAt(handle, index) catch {
+                _ = failures.fetchAdd(1, .monotonic);
+                break;
+            } orelse {
+                _ = failures.fetchAdd(1, .monotonic);
+                break;
+            };
+            if (!std.meta.eql(records[index], observed)) _ = failures.fetchAdd(1, .monotonic);
+            // Sequence numbers are strictly monotone WITHIN one retained
+            // trace generation (the T5 invariant).
+            if (index > 0 and previous_sequence >= observed.sequence) _ = failures.fetchAdd(1, .monotonic);
+            previous_sequence = observed.sequence;
+        }
+        if (store.release(handle) != .released) _ = failures.fetchAdd(1, .monotonic);
+    }
+}
+
+fn traceResetWorker(store: *observability.TraceStore, rounds: usize, failures: *std.atomic.Value(u32)) void {
+    var round: usize = 0;
+    while (round < rounds) : (round += 1) {
+        store.resetPublication() catch {
+            _ = failures.fetchAdd(1, .monotonic);
+        };
+    }
+}
+
+test "AdversarialStress: concurrent observability publish/read/reset — readers observe only whole single-generation records (P0-12 T11)" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    const listing_store = try observability.ProcessListingStore.create(testing.allocator);
+    const trace_store = try observability.TraceStore.create(testing.allocator);
+    var failures = std.atomic.Value(u32).init(0);
+
+    var listing_threads: [3]std.Thread = undefined;
+    for (&listing_threads, 0..) |*thread, index| {
+        thread.* = try std.Thread.spawn(.{}, listingStressWorker, .{ listing_store, 0x10 + index, &failures });
+    }
+    var trace_threads: [3]std.Thread = undefined;
+    for (&trace_threads, 0..) |*thread, index| {
+        thread.* = try std.Thread.spawn(.{}, traceStressWorker, .{ trace_store, 0x20 + index, &failures });
+    }
+    const reset_thread = try std.Thread.spawn(.{}, traceResetWorker, .{ trace_store, 60, &failures });
+
+    for (listing_threads) |thread| thread.join();
+    for (trace_threads) |thread| thread.join();
+    reset_thread.join();
+
+    try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+    // Every handle was released; only the publication slots' generations
+    // remain (reclaim at zero only, I4 — under cross-thread churn).
+    try testing.expectEqual(@as(usize, 0), listing_store.openHandleCount());
+    try testing.expectEqual(@as(usize, 0), trace_store.openHandleCount());
+    try testing.expectEqual(@as(usize, 1), listing_store.liveGenerationCount());
+    try testing.expectEqual(@as(usize, 1), trace_store.liveGenerationCount());
+    listing_store.shutdown();
+    trace_store.shutdown();
 }

@@ -923,7 +923,19 @@ fn readDeadlockAction() concurrency.DeadlockAction {
     return .report_and_continue;
 }
 
-var runtime_state_storage: RuntimeState = undefined;
+/// The observability store slots are the ONLY fields that must be valid
+/// before the first init: `createObservabilityStores` asserts them null —
+/// the cross-cycle leak oracle (a non-null slot at init means a previous
+/// cycle's detached handle was never released). Every later init relies
+/// on the destroy hooks having cleared the slots on clean self-free; no
+/// init path may pre-clear them, or a leaked previous-cycle store is
+/// silently orphaned and the assertion is vacuous.
+var runtime_state_storage: RuntimeState = blk: {
+    var storage: RuntimeState = undefined;
+    storage.observability_listing = null;
+    storage.observability_trace = null;
+    break :blk storage;
+};
 var runtime_initialized: bool = false;
 
 /// Alias so kernel-internal code reads through one name. The scheduler
@@ -940,6 +952,26 @@ pub fn payloadLedgerLiveBlockCount() usize {
 /// Test/observability hook: whether the runtime is currently live.
 pub fn runtimeIsInitialized() bool {
     return runtime_initialized;
+}
+
+/// Test/observability hooks: the runtime lifecycle + detached-capture
+/// surface for cross-file guard scenarios (`panic_guards.zig`'s P0-12
+/// cross-init leak-oracle child — `export fn`s are not cross-file
+/// visible without `pub`).
+pub fn runtimeInitForTest() i32 {
+    return zap_proc_runtime_init();
+}
+
+/// See `runtimeInitForTest`.
+pub fn runtimeDeinitForTest() void {
+    zap_proc_runtime_deinit();
+}
+
+/// See `runtimeInitForTest` — a driver-thread (detached, null-process)
+/// introspection capture: no owner ledger, so nothing releases the
+/// retain at deinit.
+pub fn introspectCaptureDetachedForTest() u64 {
+    return zap_introspect_capture(null);
 }
 
 fn contextFromHandle(process: *anyopaque) *concurrency.ProcessContext {
@@ -1061,11 +1093,10 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
 
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
-    // P0-12: no store survives from a previous cycle unless a detached
-    // handle is still retaining it (the destroy hooks clear these on
-    // self-free) — `createObservabilityStores` asserts exactly that.
-    runtime_state.observability_listing = null;
-    runtime_state.observability_trace = null;
+    // P0-12: the observability store slots are NEVER pre-cleared here —
+    // a non-null slot at `createObservabilityStores` means a previous
+    // cycle's detached handle leaked, and the assertion there must fire
+    // (the destroy hooks clear the slots on clean self-free).
     runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
     runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
@@ -1203,11 +1234,9 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
-    // P0-12: no store survives from a previous cycle unless a detached
-    // handle is still retaining it (the destroy hooks clear these on
-    // self-free) — `createObservabilityStores` asserts exactly that.
-    runtime_state.observability_listing = null;
-    runtime_state.observability_trace = null;
+    // P0-12: the observability store slots are NEVER pre-cleared (see
+    // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
+    // cross-cycle leak oracle.
     runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
     runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch
@@ -1276,11 +1305,9 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
     if (runtime_initialized) return ZapProcStatus.already_initialized;
     runtime_state.ledger = .{};
     runtime_state.manager_registry = @splat(null);
-    // P0-12: no store survives from a previous cycle unless a detached
-    // handle is still retaining it (the destroy hooks clear these on
-    // self-free) — `createObservabilityStores` asserts exactly that.
-    runtime_state.observability_listing = null;
-    runtime_state.observability_trace = null;
+    // P0-12: the observability store slots are NEVER pre-cleared (see
+    // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
+    // cross-cycle leak oracle.
     runtime_state.dead_letter_sink_bits = std.atomic.Value(u64).init(0);
     runtime_state.dead_letter_reason_atoms = @splat(0);
     runtime_state.pid_table = concurrency.PidTable.init(backing_allocator, .{}) catch

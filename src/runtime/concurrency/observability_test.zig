@@ -38,7 +38,10 @@
 //! per-owner ledgers (I6), shutdown safety (I7), typed stale handles (I8),
 //! permanently-empty disabled behavior (I9), gate-off identical path (I10 —
 //! these same tests run the code uncontended), transactional OOM (I11), and
-//! TSan-clean concurrent capture/read/reset (I12).
+//! the empty-drain no-store-contact fast path (R1). TSan-clean concurrent
+//! capture/read/reset (I12) is pinned by the multi-threaded stress cell in
+//! `adversarial_stress.zig` (the T11-specified stress home), which drives
+//! this file's record factories cross-thread.
 //!
 //! Aggregated into `src/runtime/concurrency/concurrency.zig`'s `test {}`
 //! block per the test-aggregation guard
@@ -51,7 +54,6 @@ const testing = std.testing;
 const introspection = @import("introspection.zig");
 const trace_module = @import("trace.zig");
 const process_module = @import("process.zig");
-const pid_table_module = @import("pid_table.zig");
 
 const observability = @import("observability.zig");
 const ProcessListingStore = observability.ProcessListingStore;
@@ -62,14 +64,16 @@ const SnapshotLedger = observability.SnapshotLedger;
 // ---------------------------------------------------------------------------
 // Record factories — every field of a record derives from (marker, index),
 // so a read that strays into ANOTHER generation (or tears two records) is
-// detected by a plain whole-record equality check.
+// detected by a plain whole-record equality check. `pub` for the P0-12
+// multi-threaded stress cell in `adversarial_stress.zig` (the T11-specified
+// stress home), which drives the same factories cross-thread.
 // ---------------------------------------------------------------------------
 
 const states = [_]process_module.ProcessState{
     .embryo, .runnable, .running, .waiting, .blocking, .exiting,
 };
 
-fn listingRecord(marker: u64, index: usize) introspection.ProcessSnapshot {
+pub fn listingRecord(marker: u64, index: usize) introspection.ProcessSnapshot {
     return .{
         .pid = .{
             .slot = @truncate(marker +% index),
@@ -84,7 +88,7 @@ fn listingRecord(marker: u64, index: usize) introspection.ProcessSnapshot {
     };
 }
 
-fn traceRecord(marker: u64, index: usize) trace_module.TraceEventRecord {
+pub fn traceRecord(marker: u64, index: usize) trace_module.TraceEventRecord {
     return .{
         .sequence = marker *% 8 +% index,
         .timestamp_nanoseconds = marker +% index,
@@ -95,12 +99,12 @@ fn traceRecord(marker: u64, index: usize) trace_module.TraceEventRecord {
     };
 }
 
-fn listingRecords(marker: u64, buffer: []introspection.ProcessSnapshot) []const introspection.ProcessSnapshot {
+pub fn listingRecords(marker: u64, buffer: []introspection.ProcessSnapshot) []const introspection.ProcessSnapshot {
     for (buffer, 0..) |*record, index| record.* = listingRecord(marker, index);
     return buffer;
 }
 
-fn traceRecords(marker: u64, buffer: []trace_module.TraceEventRecord) []const trace_module.TraceEventRecord {
+pub fn traceRecords(marker: u64, buffer: []trace_module.TraceEventRecord) []const trace_module.TraceEventRecord {
     for (buffer, 0..) |*record, index| record.* = traceRecord(marker, index);
     return buffer;
 }
@@ -424,112 +428,27 @@ test "trace reset installs an empty generation; retained readers keep their old 
 }
 
 // ---------------------------------------------------------------------------
-// I2/I5/I12 — concurrent capture/read/reset stress (TSan cell): readers
-// must only ever observe whole, single-generation records. Each worker
-// publishes generations whose every field derives from a per-iteration
-// marker, then reads its own handle back and asserts whole-record equality
-// with EXACTLY what it published — any torn read, mixed-generation record,
-// or stale-generation alias increments the shared failure count.
+// R1 (P0-12 critic fix): the empty-ledger teardown drain must not touch
+// the store AT ALL — a process that never captured has no work to drain,
+// so its exit must not serialize on the global store mutex. Probed with
+// a WILD store pointer into unmapped page-zero memory: any store contact
+// (the pre-fix code led with the store mutex acquisition) faults.
 // ---------------------------------------------------------------------------
 
-const stress_iterations: usize = 200;
-const stress_record_count: usize = 8;
-
-fn listingStressWorker(store: *ProcessListingStore, seed: u64, failures: *std.atomic.Value(u32)) void {
-    var marker = seed *% 0x9E37_79B9_7F4A_7C15;
-    var iteration: usize = 0;
-    while (iteration < stress_iterations) : (iteration += 1) {
-        marker +%= 0x9E37_79B9_7F4A_7C15;
-        var buffer: [stress_record_count]introspection.ProcessSnapshot = undefined;
-        const records = listingRecords(marker, &buffer);
-        const handle = store.publish(records) catch {
-            _ = failures.fetchAdd(1, .monotonic);
-            continue;
-        };
-        const count = store.recordCount(handle) catch {
-            _ = failures.fetchAdd(1, .monotonic);
-            continue;
-        };
-        if (count != stress_record_count) _ = failures.fetchAdd(1, .monotonic);
-        for (0..stress_record_count) |index| {
-            const observed = store.recordAt(handle, index) catch {
-                _ = failures.fetchAdd(1, .monotonic);
-                break;
-            } orelse {
-                _ = failures.fetchAdd(1, .monotonic);
-                break;
-            };
-            if (!std.meta.eql(records[index], observed)) _ = failures.fetchAdd(1, .monotonic);
-        }
-        if (store.release(handle) != .released) _ = failures.fetchAdd(1, .monotonic);
-    }
+test "releaseAllOwned on an empty ledger never touches the store — wild-pointer probe (R1)" {
+    var listing_ledger: SnapshotLedger = .empty;
+    var trace_ledger: SnapshotLedger = .empty;
+    const wild_listing: *ProcessListingStore =
+        @ptrFromInt(std.mem.alignForward(usize, 8, @alignOf(ProcessListingStore)));
+    const wild_trace: *TraceStore =
+        @ptrFromInt(std.mem.alignForward(usize, 8, @alignOf(TraceStore)));
+    wild_listing.releaseAllOwned(&listing_ledger);
+    wild_trace.releaseAllOwned(&trace_ledger);
+    try testing.expectEqual(@as(u32, 0), listing_ledger.ownedCount());
+    try testing.expectEqual(@as(u32, 0), trace_ledger.ownedCount());
 }
 
-fn traceStressWorker(store: *TraceStore, seed: u64, failures: *std.atomic.Value(u32)) void {
-    var marker = seed *% 0xC2B2_AE3D_27D4_EB4F;
-    var iteration: usize = 0;
-    while (iteration < stress_iterations) : (iteration += 1) {
-        marker +%= 0xC2B2_AE3D_27D4_EB4F;
-        var buffer: [stress_record_count]trace_module.TraceEventRecord = undefined;
-        const records = traceRecords(marker, &buffer);
-        const handle = store.publish(records) catch {
-            _ = failures.fetchAdd(1, .monotonic);
-            continue;
-        };
-        var previous_sequence: u64 = 0;
-        for (0..stress_record_count) |index| {
-            const observed = store.recordAt(handle, index) catch {
-                _ = failures.fetchAdd(1, .monotonic);
-                break;
-            } orelse {
-                _ = failures.fetchAdd(1, .monotonic);
-                break;
-            };
-            if (!std.meta.eql(records[index], observed)) _ = failures.fetchAdd(1, .monotonic);
-            // Sequence numbers are strictly monotone WITHIN one retained
-            // trace generation (the T5 invariant).
-            if (index > 0 and previous_sequence >= observed.sequence) _ = failures.fetchAdd(1, .monotonic);
-            previous_sequence = observed.sequence;
-        }
-        if (store.release(handle) != .released) _ = failures.fetchAdd(1, .monotonic);
-    }
-}
-
-fn traceResetWorker(store: *TraceStore, rounds: usize, failures: *std.atomic.Value(u32)) void {
-    var round: usize = 0;
-    while (round < rounds) : (round += 1) {
-        store.resetPublication() catch {
-            _ = failures.fetchAdd(1, .monotonic);
-        };
-    }
-}
-
-test "concurrent publish/read/reset stress: readers observe only whole single-generation records" {
-    const listing_store = try ProcessListingStore.create(testing.allocator);
-    const trace_store = try TraceStore.create(testing.allocator);
-    var failures = std.atomic.Value(u32).init(0);
-
-    var listing_threads: [3]std.Thread = undefined;
-    for (&listing_threads, 0..) |*thread, index| {
-        thread.* = try std.Thread.spawn(.{}, listingStressWorker, .{ listing_store, 0x10 + index, &failures });
-    }
-    var trace_threads: [3]std.Thread = undefined;
-    for (&trace_threads, 0..) |*thread, index| {
-        thread.* = try std.Thread.spawn(.{}, traceStressWorker, .{ trace_store, 0x20 + index, &failures });
-    }
-    const reset_thread = try std.Thread.spawn(.{}, traceResetWorker, .{ trace_store, 60, &failures });
-
-    for (listing_threads) |thread| thread.join();
-    for (trace_threads) |thread| thread.join();
-    reset_thread.join();
-
-    try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
-    // Every handle was released; only the publication slots' generations
-    // remain (reclaim at zero only, I4 — under cross-thread churn).
-    try testing.expectEqual(@as(usize, 0), listing_store.openHandleCount());
-    try testing.expectEqual(@as(usize, 0), trace_store.openHandleCount());
-    try testing.expectEqual(@as(usize, 1), listing_store.liveGenerationCount());
-    try testing.expectEqual(@as(usize, 1), trace_store.liveGenerationCount());
-    listing_store.shutdown();
-    trace_store.shutdown();
-}
+// NOTE: the I2/I5/I12 multi-threaded concurrent publish/read/reset stress
+// cell lives in `adversarial_stress.zig` — the stress home the P0-12
+// specification (T11) names — driving these same record factories
+// cross-thread.
