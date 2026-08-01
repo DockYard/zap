@@ -3195,12 +3195,21 @@ pub fn mapTlsInitError(err: tls.Client.InitError) Reason {
         error.CertificateSignatureInvalidLength,
         error.CertificateSignatureNamedCurveUnsupported,
         error.CertificateSignatureUnsupportedBitCount,
+        error.CertificateNotCa,
+        error.CertificateKeyUsageViolation,
+        error.CertificatePathLenExceeded,
+        error.CertificateNameConstraintViolation,
+        error.CertificateUnsupportedCriticalExtension,
+        error.CertificatePurposeMismatch,
+        error.CertificateIssuerNotFound,
+        error.CertificatePlatformTrustDenied,
         error.TlsCertificateNotVerified,
         error.UnsupportedCertificateVersion,
         error.CertificateTimeInvalid,
         error.CertificateHasUnrecognizedObjectId,
         error.CertificateHasInvalidBitString,
         => .tls_cert_invalid,
+        error.OutOfMemory => .out_of_memory,
         else => .tls_handshake_failed,
     };
 }
@@ -3246,6 +3255,12 @@ pub const TrustBundle = struct {
     lock: *std.Io.RwLock,
     gpa: std.mem.Allocator,
     io: std.Io,
+    /// The platform-trust policy for this store: the OS system store is
+    /// `.authoritative` (on macOS the SecTrust verdict over the complete
+    /// presented chain is final — a platform denial is never overridden by
+    /// manual cryptographic success); a custom-anchor store is `.never`, so
+    /// the two modes never broaden each other.
+    platform_trust: tls.Client.Options.PlatformTrust,
 };
 
 /// The result of `trustStore`: the shared CA bundle, or the rescan `Reason`.
@@ -3280,7 +3295,63 @@ pub fn trustStore() TrustOutcome {
         .lock = &trust_rwlock,
         .gpa = std.heap.page_allocator,
         .io = the_io,
+        .platform_trust = .authoritative,
     } };
+}
+
+/// A caller-supplied custom-anchor trust store (`Tls.connect_anchor` /
+/// `Tls.upgrade_anchor`): a per-handshake `Certificate.Bundle` built from the
+/// caller's PEM anchors. Custom anchors NEVER broaden (and are never
+/// broadened by) the system trust store — a separate bundle, a separate lock,
+/// and `.never` platform trust. Freed when the handshake completes (the
+/// bundle is only borrowed by `Client.init`).
+pub const TlsCustomTrust = struct {
+    bundle: Certificate.Bundle,
+    lock: std.Io.RwLock,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+
+    pub fn trustBundle(ct: *TlsCustomTrust) TrustBundle {
+        return .{
+            .bundle = &ct.bundle,
+            .lock = &ct.lock,
+            .gpa = ct.gpa,
+            .io = ct.io,
+            .platform_trust = .never,
+        };
+    }
+
+    pub fn deinit(ct: *TlsCustomTrust) void {
+        ct.bundle.deinit(ct.gpa);
+        ct.gpa.destroy(ct);
+    }
+};
+
+pub const CustomTrustError = error{ OutOfMemory, InvalidAnchors };
+
+/// Build a custom-anchor trust store from PEM bytes: every certificate in
+/// the PEM is an anchor (expired or unparseable entries are skipped by the
+/// bundle's own policy). An empty or malformed PEM — or one whose every
+/// certificate is unusable — is `error.InvalidAnchors` (fail closed: the
+/// caller asked to trust a specific set and there is nothing to trust).
+pub fn tlsCustomTrustCreate(anchors_pem: []const u8, the_io: std.Io) CustomTrustError!*TlsCustomTrust {
+    const gpa = std.heap.page_allocator;
+    const custom_trust = try gpa.create(TlsCustomTrust);
+    errdefer gpa.destroy(custom_trust);
+    custom_trust.* = .{
+        .bundle = .empty,
+        .lock = .init,
+        .gpa = gpa,
+        .io = the_io,
+    };
+    errdefer custom_trust.bundle.deinit(gpa);
+    const now_sec = std.Io.Clock.now(.real, the_io).toSeconds();
+    custom_trust.bundle.addCertsFromSlice(gpa, anchors_pem, now_sec) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAnchors,
+    };
+    if (custom_trust.bundle.map.count() == 0) return error.InvalidAnchors;
+    return custom_trust;
 }
 
 /// Map a `Certificate.Bundle.rescan` failure to a stable `Reason`. Allocation
@@ -3307,12 +3378,12 @@ fn mapRescanError(err: Certificate.Bundle.RescanError) Reason {
 // stays a one-directional module dependency at container-analysis time.
 //
 // SECURITY POSTURE: verification is MANDATORY and wired ON here — the
-// handshake always passes the OS trust bundle as `ca.bundle` and the server
-// host as `host.explicit` (NEVER a `no_verification` variant; the loud
-// insecure opt-in is a Job-4 surface concern). Handshake entropy comes from
-// the OS CSPRNG (`secureRandomBytes`) and is scrubbed after use; a session
-// with no secure entropy source FAILS CLOSED. Every teardown scrubs + frees
-// the session (`tlsFreeSession`).
+// handshake always passes the OS trust bundle as `ca.bundle` and the TYPED
+// reference identity (`.dns` / `.ip`, NEVER a `no_verification` variant; the
+// loud insecure opt-in is a Job-4 surface concern). Handshake entropy comes
+// from the OS CSPRNG (`secureRandomBytes`) and is scrubbed after use; a
+// session with no secure entropy source FAILS CLOSED. Every teardown scrubs
+// + frees the session (`tlsFreeSession`).
 // ---------------------------------------------------------------------------
 
 /// Fill `buffer` with cryptographically-secure random bytes from the OS
@@ -3574,16 +3645,45 @@ pub fn tlsSessionCreate(fd: Fd, timeout_ms: i64, kill_flag: ?*std.atomic.Value(b
     return @ptrCast(session);
 }
 
+/// The TYPED TLS reference identity crossing the ABI (P0-16): the
+/// verification target is a DNS name OR an IP literal, never an untyped
+/// string used for both. A `dns` identity is verified against dNSName SANs
+/// (RFC 6125) and emitted as SNI byte-identically; an `ip4`/`ip6` identity
+/// is verified ONLY against the exact same-length binary iPAddress SAN and
+/// emits NO server_name extension (RFC 6066). The wire encoding across the C
+/// ABI is a `kind` tag + payload bytes (`0` = dns/name, `1` = ip4/4 bytes,
+/// `2` = ip6/16 bytes) — see `tlsIdentityFromWire`.
+pub const TlsIdentity = union(enum) {
+    dns: []const u8,
+    ip4: [4]u8,
+    ip6: [16]u8,
+};
+
+/// Decode the ABI wire form of a `TlsIdentity` (`0` = dns, `1` = ip4,
+/// `2` = ip6), validating payload lengths. Any other tag or a wrong-length
+/// IP payload is null — the caller denies with `invalid_argument`, never
+/// guessing an identity.
+pub fn tlsIdentityFromWire(kind: u8, payload: []const u8) ?TlsIdentity {
+    return switch (kind) {
+        0 => .{ .dns = payload },
+        1 => if (payload.len == 4) .{ .ip4 = payload[0..4].* } else null,
+        2 => if (payload.len == 16) .{ .ip6 = payload[0..16].* } else null,
+        else => null,
+    };
+}
+
 /// Run the SYNCHRONOUS TLS client handshake over `session_opaque`'s adapter
-/// with verification MANDATORY (`host.explicit` + the OS `ca.bundle`), bounded
-/// by ONE absolute deadline (`timeout_ms`, re-armed here) and the owning
-/// process's `kill_flag` — a slowloris handshake times out and stays killable
-/// (§8 DoS). On success the session's `Client` is populated,
+/// with verification MANDATORY (the typed `identity` + the OS `ca.bundle`,
+/// or the caller's custom-anchor PEM — never broadened by system trust),
+/// bounded by ONE absolute deadline (`timeout_ms`, re-armed here) and the
+/// owning process's `kill_flag` — a slowloris handshake times out and stays
+/// killable (§8 DoS). On success the session's `Client` is populated,
 /// `handshake_complete` is set, and `.ok` is returned. On failure returns a
 /// mapped `Reason`: a certificate-verification failure → `tls_cert_invalid`
-/// (NEVER folded into a generic error), a transport timeout/kill → the stashed
-/// transport reason, everything else TLS → `tls_handshake_failed`; the session
-/// is NOT freed here (the caller frees it — it still holds the fd). The 240
+/// (NEVER folded into a generic error), a malformed custom-anchor PEM →
+/// `tls_config_invalid`, a transport timeout/kill → the stashed transport
+/// reason, everything else TLS → `tls_handshake_failed`; the session is NOT
+/// freed here (the caller frees it — it still holds the fd). The 240
 /// entropy bytes come from the OS CSPRNG and are scrubbed on the way out.
 ///
 /// `insecure` (⚠ testing-only): when `true`, BOTH hostname and CA verification
@@ -3594,7 +3694,8 @@ pub fn tlsSessionCreate(fd: Fd, timeout_ms: i64, kill_flag: ?*std.atomic.Value(b
 /// so the default `false` is byte-for-byte the mandatory-verified handshake.
 pub fn tlsHandshake(
     session_opaque: *anyopaque,
-    host: []const u8,
+    identity: TlsIdentity,
+    anchors_pem: ?[]const u8,
     timeout_ms: i64,
     kill_flag: ?*std.atomic.Value(bool),
     insecure: bool,
@@ -3636,20 +3737,39 @@ pub fn tlsHandshake(
         return .ok;
     }
 
-    const trust = switch (trustStore()) {
+    // The trust store: the caller's custom anchors (NEVER broadened by the
+    // system store, `.never` platform trust) or the OS system store
+    // (`.authoritative` — on macOS the SecTrust verdict is final).
+    var custom_trust: ?*TlsCustomTrust = null;
+    defer if (custom_trust) |ct| ct.deinit();
+    const trust: TrustBundle = if (anchors_pem) |pem| blk: {
+        const ct = tlsCustomTrustCreate(pem, io()) catch |err| switch (err) {
+            error.OutOfMemory => return .out_of_memory,
+            error.InvalidAnchors => return .tls_config_invalid,
+        };
+        custom_trust = ct;
+        break :blk ct.trustBundle();
+    } else switch (trustStore()) {
         .ready => |bundle| bundle,
         .failed => |reason| return reason,
     };
 
     const now = std.Io.Clock.now(.real, trust.io);
     const client = tls.Client.init(session.stream.inputReader(), session.stream.outputWriter(), .{
-        // MANDATORY host + CA verification — the whole point of a TLS client.
-        .host = .{ .explicit = host },
+        // MANDATORY identity + CA verification — the whole point of a TLS
+        // client. The typed identity drives BOTH the SNI decision (DNS only)
+        // and the disjoint-namespace SAN match (RFC 6125 / binary iPAddress).
+        .host = switch (identity) {
+            .dns => |name| .{ .dns = name },
+            .ip4 => |octets| .{ .ip = .{ .v4 = octets } },
+            .ip6 => |octets| .{ .ip = .{ .v6 = octets } },
+        },
         .ca = .{ .bundle = .{
             .gpa = trust.gpa,
             .io = trust.io,
             .lock = trust.lock,
             .bundle = trust.bundle,
+            .platform_trust = trust.platform_trust,
         } },
         .write_buffer = session.plaintext_out,
         .read_buffer = session.plaintext_in,
@@ -4299,7 +4419,7 @@ test "socket_io/tls: SERVER handshake completes against an in-process insecure c
         session: *TlsSession,
         reason: Reason = .other,
         fn run(ctx: *@This()) void {
-            ctx.reason = tlsHandshake(ctx.session, "localhost", 5000, null, true);
+            ctx.reason = tlsHandshake(ctx.session, .{ .dns = "localhost" }, null, 5000, null, true);
         }
     };
     var server_ctx = ServerCtx{ .session = server_session, .config = config };
@@ -6121,7 +6241,7 @@ test "socket_io/tls: tlsHandshake against a SILENT peer is DoS-bounded — times
     defer session.deinit();
 
     const before = monotonicMillis();
-    const reason = tlsHandshake(@ptrCast(session), "example.com", 200, null, false);
+    const reason = tlsHandshake(@ptrCast(session), .{ .dns = "example.com" }, null, 200, null, false);
     const elapsed = monotonicMillis() - before;
 
     // Bounded: the silent peer stalls the ServerHello read, so the single
@@ -6160,7 +6280,7 @@ test "socket_io/tls: tlsHandshake yields PROMPTLY to a kill mid-handshake and fr
     defer thread.join();
 
     const before = monotonicMillis();
-    const reason = tlsHandshake(@ptrCast(session), "example.com", 0, &kill_flag, false);
+    const reason = tlsHandshake(@ptrCast(session), .{ .dns = "example.com" }, null, 0, &kill_flag, false);
     const elapsed = monotonicMillis() - before;
 
     // A kill classifies as `other` (the connect/recv kill posture) and returns
@@ -6186,7 +6306,7 @@ test "socket_io/tls: tlsFreeSession scrubs + frees a failed-handshake session on
     // trampoline frees via `tlsFreeSession`. The testing allocator proves the
     // whole box + four buffers are reclaimed exactly once, no residue leaked.
     const session = try TlsSession.create(testing.allocator, pair.a, 150, null);
-    const reason = tlsHandshake(@ptrCast(session), "example.com", 150, null, false);
+    const reason = tlsHandshake(@ptrCast(session), .{ .dns = "example.com" }, null, 150, null, false);
     try testing.expect(reason != .ok);
     tlsFreeSession(@ptrCast(session)); // scrub + free (no close_notify — not complete)
     // No `defer deinit` — `tlsFreeSession` already freed it; a double free would
@@ -6369,7 +6489,7 @@ test "socket_io/tls: an over-the-wire wrong-hostname certificate is REJECTED —
         // SAME options as the production `tlsHandshake`: explicit host + the OS
         // trust bundle, NO `no_verification` — verification is mandatory.
         const result = tls.Client.init(stream.inputReader(), stream.outputWriter(), .{
-            .host = .{ .explicit = s4_mismatch_host },
+            .host = .{ .dns = s4_mismatch_host },
             .ca = .{ .bundle = .{
                 .gpa = trust.gpa,
                 .io = trust.io,
@@ -6412,7 +6532,7 @@ test "socket_io/tls: an over-the-wire wrong-hostname certificate is REJECTED —
         const session = try TlsSession.create(testing.allocator, pair.a, 5000, null);
         defer session.deinit(); // testing allocator asserts no leak / no key residue
 
-        const reason = tlsHandshake(@ptrCast(session), s4_mismatch_host, 5000, null, false);
+        const reason = tlsHandshake(@ptrCast(session), .{ .dns = s4_mismatch_host }, null, 5000, null, false);
         try testing.expectEqual(Reason.tls_cert_invalid, reason);
         // A rejected handshake never completes — no session keys, no close_notify.
         try testing.expect(!session.handshake_complete);
@@ -6439,7 +6559,7 @@ test "socket_io/tls: the INSECURE handshake genuinely SKIPS verification — the
         try tlsTestWriteFlightToPeer(pair.b, &s4_bad_cert_server_flight);
         const session = try TlsSession.create(testing.allocator, pair.a, 5000, null);
         defer session.deinit();
-        const reason = tlsHandshake(@ptrCast(session), s4_mismatch_host, 5000, null, false);
+        const reason = tlsHandshake(@ptrCast(session), .{ .dns = s4_mismatch_host }, null, 5000, null, false);
         try testing.expectEqual(Reason.tls_cert_invalid, reason);
         try testing.expect(!session.handshake_complete);
     }
@@ -6460,7 +6580,7 @@ test "socket_io/tls: the INSECURE handshake genuinely SKIPS verification — the
         try tlsTestWriteFlightToPeer(pair.b, &s4_bad_cert_server_flight);
         const session = try TlsSession.create(testing.allocator, pair.a, 300, null);
         defer session.deinit();
-        const reason = tlsHandshake(@ptrCast(session), s4_mismatch_host, 300, null, true);
+        const reason = tlsHandshake(@ptrCast(session), .{ .dns = s4_mismatch_host }, null, 300, null, true);
         try testing.expect(reason != .tls_cert_invalid);
         try testing.expect(!session.handshake_complete);
     }

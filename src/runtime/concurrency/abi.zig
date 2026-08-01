@@ -3710,13 +3710,16 @@ export fn zap_socket_shutdown(process: *anyopaque, handle_bits: u64, how: i32) c
 // on the pool thread and the caller keeps its (still plaintext) fd.
 // ---------------------------------------------------------------------------
 
-/// A TLS handshake's blocking request: the raw fd, the server host name (for
-/// certificate verification), the single absolute-deadline budget, and the
-/// captured kill flag. The pool thread allocates + populates the session box
-/// off-core into `session` (opaque) or records the failure `reason`.
+/// A TLS handshake's blocking request: the raw fd, the TYPED reference
+/// identity (DNS name or IP literal — P0-16), the optional custom-anchor PEM
+/// (null = the OS system trust store), the single absolute-deadline budget,
+/// and the captured kill flag. The pool thread allocates + populates the
+/// session box off-core into `session` (opaque) or records the failure
+/// `reason`.
 const SocketTlsHandshakeRequest = struct {
     fd: concurrency.socket_io.Fd,
-    host: []const u8,
+    identity: concurrency.socket_io.TlsIdentity,
+    anchors_pem: ?[]const u8,
     timeout_ms: i64,
     kill_flag: ?*std.atomic.Value(bool),
     // ⚠ Verification-disabled (testing-only) when true — set ONLY by the
@@ -3735,7 +3738,7 @@ fn socketTlsHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) callcon
         request.reason = .out_of_memory;
         return null;
     };
-    const reason = concurrency.socket_io.tlsHandshake(session, request.host, request.timeout_ms, request.kill_flag, request.insecure);
+    const reason = concurrency.socket_io.tlsHandshake(session, request.identity, request.anchors_pem, request.timeout_ms, request.kill_flag, request.insecure);
     if (reason != .ok) {
         // Handshake failed (bad cert, timeout, kill, protocol error): scrub +
         // free the session here (no key residue). The fd is untouched — it is
@@ -3756,7 +3759,8 @@ fn socketTlsHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) callcon
 fn runTlsHandshake(
     context: *concurrency.ProcessContext,
     handle: concurrency.SocketHandle,
-    host: []const u8,
+    identity: concurrency.socket_io.TlsIdentity,
+    anchors_pem: ?[]const u8,
     timeout_ms: i64,
     insecure: bool,
     request: *SocketTlsHandshakeRequest,
@@ -3764,7 +3768,8 @@ fn runTlsHandshake(
     const fd = runtime_state.socket_domain.fd(handle) orelse return false;
     request.* = .{
         .fd = fd,
-        .host = host,
+        .identity = identity,
+        .anchors_pem = anchors_pem,
         .timeout_ms = timeout_ms,
         // Captured on-core so the poll-quantum handshake stays kill-responsive.
         .kill_flag = context.pendingKillFlag(),
@@ -3783,16 +3788,31 @@ fn runTlsHandshake(
 /// TLS socket, same bits), a positive `Reason` code on handshake failure (also
 /// recorded in the process last-error), or `-1` when the caller does not own a
 /// live handle (a use-after-close / foreign-handle bug → panic at the surface).
+///
+/// The reference identity is the TYPED wire form (P0-16): `identity_kind`
+/// `0` = DNS (`identity_payload` is the name), `1` = IPv4 (4 payload bytes),
+/// `2` = IPv6 (16 payload bytes). An unknown tag or wrong-length IP payload
+/// is `invalid_argument` — never a guessed identity. `anchors_*` carries the
+/// caller's custom-anchor PEM (empty = the OS system trust store); custom
+/// anchors never broaden system trust.
 export fn zap_socket_tls_handshake(
     process: *anyopaque,
     handle_bits: u64,
-    host_ptr: [*]const u8,
-    host_len: usize,
+    identity_kind: u8,
+    identity_payload_ptr: [*]const u8,
+    identity_payload_len: usize,
+    anchors_ptr: [*]const u8,
+    anchors_len: usize,
     timeout_ms: i64,
 ) callconv(.c) i32 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return -1;
-    return tlsHandshakeBind(process, handle_bits, host_ptr, host_len, timeout_ms, false);
+    const identity = concurrency.socket_io.tlsIdentityFromWire(identity_kind, identity_payload_ptr[0..identity_payload_len]) orelse {
+        context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+        return @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+    };
+    const anchors_pem: ?[]const u8 = if (anchors_len == 0) null else anchors_ptr[0..anchors_len];
+    return tlsHandshakeBind(process, handle_bits, identity, anchors_pem, timeout_ms, false);
 }
 
 /// ⚠ The INSECURE (verification-disabled, testing-only) twin of
@@ -3810,7 +3830,9 @@ export fn zap_socket_tls_handshake_insecure(
 ) callconv(.c) i32 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return -1;
-    return tlsHandshakeBind(process, handle_bits, host_ptr, host_len, timeout_ms, true);
+    // The host is only a label here (verification is OFF) — the insecure
+    // branch inside `tlsHandshake` ignores the identity entirely.
+    return tlsHandshakeBind(process, handle_bits, .{ .dns = host_ptr[0..host_len] }, null, timeout_ms, true);
 }
 
 /// The shared body of the fresh-connect handshake exports: run the offloaded
@@ -3822,15 +3844,15 @@ export fn zap_socket_tls_handshake_insecure(
 fn tlsHandshakeBind(
     process: *anyopaque,
     handle_bits: u64,
-    host_ptr: [*]const u8,
-    host_len: usize,
+    identity: concurrency.socket_io.TlsIdentity,
+    anchors_pem: ?[]const u8,
     timeout_ms: i64,
     insecure: bool,
 ) i32 {
     const context = contextFromHandle(process);
     const handle = concurrency.SocketHandle.fromBits(handle_bits);
     var request: SocketTlsHandshakeRequest = undefined;
-    if (!runTlsHandshake(context, handle, host_ptr[0..host_len], timeout_ms, insecure, &request)) return -1;
+    if (!runTlsHandshake(context, handle, identity, anchors_pem, timeout_ms, insecure, &request)) return -1;
     if (request.reason != .ok) {
         context.socketLedger().last_error = @intFromEnum(request.reason);
         return @intFromEnum(request.reason);
@@ -3856,18 +3878,25 @@ fn tlsHandshakeBind(
 /// handle bits (never `0`) on success, or `0` on failure with the reason in the
 /// process last-error; returns the invalid handle (`0`) likewise when the
 /// caller does not own the handle. The fd is preserved across the upgrade.
+/// The identity wire form is identical to `zap_socket_tls_handshake`.
 export fn zap_socket_tls_upgrade(
     process: *anyopaque,
     handle_bits: u64,
-    host_ptr: [*]const u8,
-    host_len: usize,
+    identity_kind: u8,
+    identity_payload_ptr: [*]const u8,
+    identity_payload_len: usize,
+    anchors_ptr: [*]const u8,
+    anchors_len: usize,
     timeout_ms: i64,
 ) callconv(.c) u64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return socketConnectFailed(context, .invalid_argument);
+    const identity = concurrency.socket_io.tlsIdentityFromWire(identity_kind, identity_payload_ptr[0..identity_payload_len]) orelse
+        return socketConnectFailed(context, .invalid_argument);
+    const anchors_pem: ?[]const u8 = if (anchors_len == 0) null else anchors_ptr[0..anchors_len];
     const handle = concurrency.SocketHandle.fromBits(handle_bits);
     var request: SocketTlsHandshakeRequest = undefined;
-    if (!runTlsHandshake(context, handle, host_ptr[0..host_len], timeout_ms, false, &request))
+    if (!runTlsHandshake(context, handle, identity, anchors_pem, timeout_ms, false, &request))
         return socketConnectFailed(context, .invalid_argument);
     if (request.reason != .ok) return socketConnectFailed(context, request.reason);
     const session = request.session.?;
