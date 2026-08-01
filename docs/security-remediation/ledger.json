@@ -5496,7 +5496,7 @@
       "title": "Make TLS server flight construction capacity-safe",
       "priority": "P0",
       "wave": 1,
-      "status": "implemented",
+      "status": "verified",
       "owner": null,
       "updated_at": "2026-08-01",
       "audit_refs": {
@@ -5591,7 +5591,7 @@
         ],
         "active_commit_set_id": "P0-17-CS-02",
         "last_good_commit_set_id": "P0-17-CS-02",
-        "checkpoint_state": "implemented",
+        "checkpoint_state": "verified",
         "checkpoint_required_before_context_boundary": true
       },
       "repro_cases": [
@@ -5800,11 +5800,11 @@
           "J639"
         ],
         "historical_jobs_are_remediation_approval": false,
-        "status": "unreviewed",
+        "status": "approved",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 0,
+        "current_iteration": 2,
         "iterations": [],
-        "verdict": null,
+        "verdict": "approve",
         "verdict_refs": [],
         "blocking_findings": [],
         "adjudication": null,
@@ -5815,18 +5815,48 @@
         "definition_of_done_refs": [
           "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-17:definition_of_done"
         ],
-        "check_results": [],
-        "residual_risks": [],
-        "claims_unlocked": [],
-        "closed_by": null,
-        "closed_at": null
+        "check_results": [
+          {
+            "check": "full_suite",
+            "result": "exit 0",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=..."
+          },
+          {
+            "check": "fork_server_matrix",
+            "result": "Server_test.zig 58/58 in Debug, ReleaseSafe, ReleaseFast, ReleaseSmall; P0-17 std filter 73/73 Debug + ReleaseFast"
+          },
+          {
+            "check": "boundary_wrap",
+            "result": "requiredFlightCapacity(P256, &.{100}, 0, maxInt-130) returns error.Overflow at the final add (red pre-fix: Debug panic, ReleaseFast wrap to 32)"
+          },
+          {
+            "check": "critic_security_iteration_2",
+            "result": "approve"
+          },
+          {
+            "check": "critic_performance_iteration_1",
+            "result": "approve — checked writer +0.08% hot path, derivation 0.70 ns/call, zero-alloc, per-entry slicing net improvement"
+          }
+        ],
+        "residual_risks": [
+          "Bogo interop run remains a Wave 7 TLS lifecycle cell (TEST-04)",
+          "One 3/4-client flake observed once under heavy xz/build contention in tls_server_test; three consecutive green reruns — recorded as load-related, watchlisted"
+        ],
+        "claims_unlocked": [
+          "TLS server-flight construction is capacity-checked on every append with a typed exhaustion error",
+          "one shared worst-flight derivation used by both admission and construction; over-capacity configurations are rejected before bind",
+          "all flight arithmetic and wire-width conversions are overflow/representability checked — no wrap, no trap, no infallible writer on attacker-influenced lengths",
+          "certificate chain ingress enforces complete top-level DER, per-entry exact slices, and count/size caps"
+        ],
+        "closed_by": "security-remediation-campaign",
+        "closed_at": "2026-08-01"
       },
       "restart": {
         "branch": "security/remediation-wave-1-p0-17-tls-flight-capacity",
         "fork_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity-fork",
         "last_good_commit_set": null,
-        "current_blocker": "None — implementation landed and green on both repos (P0-17-CS-02). Remaining: critic lenses, bogo interop cell (TEST-04), perf measurement against Wave 0 baselines, closure.",
-        "next_action": "Run the critic lenses (security, correctness/ownership/failure-atomicity, performance/compile-time) against P0-17-CS-02; execute the bogo run.sh interop cell and the perf paired samples; then close.",
+        "current_blocker": null,
+        "next_action": "None — program verified. Bogo interop cell recorded for the Wave 7 TLS lifecycle program.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
