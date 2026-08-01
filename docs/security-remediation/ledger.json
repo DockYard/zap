@@ -5028,9 +5028,9 @@
       "title": "Build authoritative TLS path and reference-identity validation",
       "priority": "P0",
       "wave": 1,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
-      "updated_at": "2026-07-31",
+      "updated_at": "2026-08-01",
       "audit_refs": {
         "roadmap_ids": [
           "RM20-04"
@@ -5099,26 +5099,65 @@
       },
       "branch_checkpoint": {
         "protocol_version": 1,
-        "zap_branch": "security/remediation-wave-1-p0-16-tls-path-identity",
-        "fork_branch": "security/remediation-wave-1-p0-16-tls-path-identity-fork",
+        "zap_branch": "security/remediation-wave-1-p0-16-tls-identity",
+        "fork_branch": "security/remediation-wave-1-p0-16-tls-identity-fork",
         "base_commits": {
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
+        "commit_sets": [
+          {
+            "id": "P0-16-CS-01",
+            "created_at": "2026-08-01",
+            "zap_commits": [
+              "48c94a5"
+            ],
+            "fork_commits": [
+              "3255dd61dd"
+            ],
+            "dependency_commits": [],
+            "atomicity": "test-red milestone: fork red tests committed first (3255dd61dd), Zap red tests second (48c94a5), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo.",
+            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork std test binary and the Zap Zest suite do not compile while the compile-red new-API tests are present — expected red state)",
+            "summary": "P0-16 red tests. Fork (3255dd61dd): hermetic 28-cert corpus (p016_gen_fixtures.sh -> p016_test_fixtures.zig) encoding the audited attack chain + BC/KU/pathLen/EKU/NC/critical-extension/duplicate-subject/typed-identity corpus; 16 Certificate.zig tests (extension parse model D2/D3, verifyPath path-builder corpus T1-T9 incl. forged-chain CertificateNotCa + legitimate control, findAll multi-candidate T7/D4, typed verifyReferenceIdentity T10/D6), 4 Client.zig tests (canned forged-flight typed rejection T1/D1 with legitimate control, SNI wire tests T11/D7: .dns emits byte-identical server_name, .ip emits none), 1 Bundle/macos.zig test (T12/D5 evaluatePlatformTrust SecTrust seam, construction/evaluation failure = denial). Red corpus type-validated against a throwaway stub of the pinned API (73 passed/14 failed; stub reverted pre-commit); pre-fix probe confirmed D1 end-to-end acceptance and D6 both directions. Zap (48c94a5): test/tls_test.zap typed-identity + connect_anchor/4 surface (compile red: 'I cannot find a type named `Tls.ReferenceIdentity`'); test/concurrency/tls_identity_test.zap T13 forged-chain e2e (:tls_cert_invalid before app data), legitimate-chain control, IpV4 iPAddress-SAN accept + dNSName-quad reject, SNI wire capture (Dns emits, IpV4 does not), upgrade_anchor/4 forged rejection; PEM fixtures test/fixtures/tls/p016_*.pem."
+          }
+        ],
+        "active_commit_set_id": "P0-16-CS-01",
         "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "checkpoint_state": "test-red",
         "checkpoint_required_before_context_boundary": true
       },
-      "repro_cases": [],
+      "repro_cases": [
+        {
+          "id": "P0-16-REPRO-D1",
+          "defect": "D1 CA:FALSE-issuer authentication bypass",
+          "state": "confirmed_pre_fix",
+          "command": "zig run p016_probe_scratch.zig (scratch probe, fork pre-fix head, p016 fixtures)",
+          "observation": "verifyHostName(victim.example) on forged leaf: ACCEPTED; forged_leaf.verify(attacker_ee): edge ACCEPTED (issuer is CA:FALSE); attacker_ee.verify(intermediate): edge ACCEPTED; bundle.verify(intermediate) against trusted root: ACCEPTED — the forged chain (trusted root -> legitimate intermediate -> attacker CA:FALSE end-entity -> forged victim leaf) is accepted end-to-end by adjacent-edge verification. Client-level runtime red captured in the stub-validation run: the canned TLS 1.2 flight presenting this chain dies with error.TlsUnexpectedMessage PAST certificate verification instead of the required typed CertificateNotCa.",
+          "evidence_commit": "3255dd61dd"
+        },
+        {
+          "id": "P0-16-REPRO-D6",
+          "defect": "D6 IP reference identity checked in the wrong namespace",
+          "state": "confirmed_pre_fix",
+          "command": "zig run p016_probe_scratch.zig (scratch probe, fork pre-fix head)",
+          "observation": "verifyHostName(\"127.0.0.1\") matched a dNSName SAN carrying the dotted-quad string (untyped identity); verifyHostName on the iPAddress-SAN cert -> CertificateHostMismatch (iPAddress SANs ignored).",
+          "evidence_commit": "3255dd61dd"
+        },
+        {
+          "id": "P0-16-REPRO-D7",
+          "defect": "D7 SNI emitted for IP literals",
+          "state": "confirmed_by_code_inspection",
+          "observation": "Client.zig:249-287 builds the server_name extension from the raw host bytes whenever options.host is .explicit, and Zap tlsHandshake (socket_io.zig:3616-3628) always passes .explicit = host. No typed identity exists anywhere from Zap source to the fork verifier (D8); the RFC 6066 fix is pinned compile-red via the .dns/.ip Options.host union and the Zap Tls.ReferenceIdentity surface.",
+          "evidence_commit": "3255dd61dd"
+        }
+      ],
       "tests": [
         {
           "id": "P0-16-TEST-01",
           "kind": "program_specific",
           "path": "test/tls_test.zap",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zap test (compile red: 'I cannot find a type named `Tls.ReferenceIdentity`')",
+          "status": "failing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -5144,8 +5183,8 @@
           "id": "P0-16-TEST-04",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/crypto/Certificate.zig",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-16\"",
+          "status": "failing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -5153,8 +5192,8 @@
           "id": "P0-16-TEST-05",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Client.zig",
-          "command": null,
-          "status": "planned",
+          "command": "./zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-16\"",
+          "status": "failing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -5164,6 +5203,15 @@
           "path": null,
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
           "status": "planned",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-16-TEST-06",
+          "kind": "program_specific",
+          "path": "test/concurrency/tls_identity_test.zap",
+          "command": "./zig-out/bin/zap test (compile red: 'I cannot find a type named `Tls.ReferenceIdentity`')",
+          "status": "failing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         }
@@ -5283,11 +5331,11 @@
         "closed_at": null
       },
       "restart": {
-        "branch": "security/remediation-wave-1-p0-16-tls-path-identity",
-        "fork_branch": "security/remediation-wave-1-p0-16-tls-path-identity-fork",
+        "branch": "security/remediation-wave-1-p0-16-tls-identity",
+        "fork_branch": "security/remediation-wave-1-p0-16-tls-identity-fork",
         "last_good_commit_set": null,
-        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Freeze typed DNS/IP reference identity and adversarial path corpus, then commit CA:FALSE, platform-policy, and IP-SAN tests.",
+        "current_blocker": "Red tests committed (P0-16-CS-01). Implementation has not started: the fork extension model + verifyPath path builder + Bundle.findAll + typed Options.host + macOS SecTrust seam, then the Zap Tls.ReferenceIdentity / connect_anchor policy layer, and the W0-TLS-RESOLVER / W0-COMPILE-GENERATIONS baseline captures are still outstanding.",
+        "next_action": "Implement the fork generic primitives to green the committed red tests (Certificate extension model -> verifyPath -> Bundle multi-candidate store -> Client typed host + verifyPath wiring -> macOS SecTrust seam), rebuild AND reinstall the fork stdlib into zig-out, then implement the Zap policy layer (Tls.ReferenceIdentity, connect_anchor/4, upgrade_anchor/4, socket_io tagged identity) to green the Zest suites, then update this entry.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -5309,7 +5357,7 @@
           "Do not run zig build zir-test.",
           "System-trust and custom-anchor modes must not broaden each other; a platform denial has no manual-success fallback."
         ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+        "expected_next_observation": "Fork focused run './zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-16\"' transitions from compile red to green, then the Zap Zest suites compile and the T13/T11 assertions pass."
       }
     },
     {
