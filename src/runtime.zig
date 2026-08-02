@@ -33262,6 +33262,166 @@ test "String.repeatStringSize reports overflow instead of wrapping the multiply"
     try std.testing.expectError(error.Overflow, String.repeatStringSize(3, @intCast(overflows)));
 }
 
+// ---------------------------------------------------------------------------
+// P0-03 original-domain collection index validation (security remediation
+// Wave 5, audit runtime D1-D8)
+//
+// Every public integer index/length/count/offset crossing the List runtime
+// seams (get, set, set_owned_unchecked, sliceFrom, slice_owned_unchecked,
+// take, drop) is validated in its ORIGINAL signed i64 domain against the
+// receiver length BEFORE any narrowing to u32. Pre-fix each seam narrowed
+// first (`const slot: u32 = @intCast(index);`) and range-checked the
+// truncated value. Observed pre-fix on branch HEAD (aarch64-macos): in
+// Debug/ReleaseSafe an index of 2^32 aborts with the generic cast-trap
+// message `** (index_error) integer index out of bounds` — never the
+// canonical `List.get:`/`List.set:` library-check message; in
+// ReleaseFast/ReleaseSmall the truncating cast is UB and folds into a
+// miscompiled call (observed: `** (runtime_error) List.get: null list`
+// for get/set, `** (trap) trace/breakpoint trap` for take) — different
+// observable behaviors for one input depending on optimize mode, with
+// the audit's silent wrong-element/wrong-slot-store flavor being the
+// same UB under different codegen.
+//
+// The fix generalizes the existing `checkedSlotCount` pattern into one
+// pure checked-conversion helper per seam class. These tests pin the pure
+// helpers directly (the same pattern as `String.repeatStringSize` above):
+// the helpers are the single decision point every public seam consults, so
+// proving the full i64 boundary matrix here proves the narrowing can never
+// observe an unvalidated value. The abort/shape contract that the call
+// sites layer on top (`Kernel.raise_with_kind("index_error", ...)` before
+// any load, store, clone, retain, release, or allocation) is proven by the
+// subprocess cells in `src/zir_integration_tests.zig` — a hard abort
+// cannot be observed from an in-process unit test.
+// ---------------------------------------------------------------------------
+
+test "P0-03: List.checkedSlotIndex accepts exactly the in-range indices" {
+    const L = List(i64);
+    try std.testing.expectEqual(@as(u32, 0), try L.checkedSlotIndex(0, 3));
+    try std.testing.expectEqual(@as(u32, 1), try L.checkedSlotIndex(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), try L.checkedSlotIndex(2, 3));
+    // The u32-boundary list: length == maxInt(u32) admits index len - 1
+    // (representable) and rejects index len (not a valid slot even though
+    // it fits a u32).
+    try std.testing.expectEqual(@as(u32, 4294967294), try L.checkedSlotIndex(4294967294, 4294967295));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967295, 4294967295));
+}
+
+test "P0-03: List.checkedSlotIndex rejects the full out-of-range i64 boundary matrix" {
+    const L = List(i64);
+    // Empty list: even index 0 is out of range.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(0, 0));
+    // One past the end.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(3, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4, 3));
+    // Negative indices reject in the original domain — never wrap through
+    // a u32 cast into a wild slot.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(-1, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(-4294967296, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(std.math.minInt(i64), 3));
+    // Indices at and beyond 2^32: pre-fix these took the UB-truncation
+    // path in ReleaseFast/ReleaseSmall (silent wrong element/slot under
+    // some codegen, a miscompiled call in this build) and aborted with
+    // the generic cast-trap message in Debug/ReleaseSafe. The helper
+    // must reject every one of them in the signed domain.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967295, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967296, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967297, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(std.math.maxInt(i64), 3));
+}
+
+test "P0-03: List.saturatingTakeCount clamps any i64 count into 0..len without modulo artifacts" {
+    const L = List(i64);
+    // Non-positive counts yield zero elements.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(0, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(-1, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(-4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(std.math.minInt(i64), 3));
+    // In-range counts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 1), L.saturatingTakeCount(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), L.saturatingTakeCount(2, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(3, 3));
+    // Every count >= len saturates to len — including 2^32 and above.
+    // Pre-fix the unvalidated `@intCast(count)` destroyed this: a
+    // truncating narrowing maps 2^32 -> 0 (empty result instead of the
+    // whole list) and 2^32+1 -> 1, while in this build the safe modes
+    // abort with the generic cast-trap message and ReleaseFast dies
+    // with `** (trap) trace/breakpoint trap`.
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967295, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967297, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(std.math.maxInt(i64), 3));
+    // The empty receiver saturates to zero for any count.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(5, 0));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(std.math.maxInt(i64), 0));
+}
+
+test "P0-03: List.saturatingDropCount clamps any i64 count into 0..len without modulo artifacts" {
+    const L = List(i64);
+    // Non-positive counts drop zero elements (the whole list remains).
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(0, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(-1, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(-4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(std.math.minInt(i64), 3));
+    // In-range counts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 1), L.saturatingDropCount(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), L.saturatingDropCount(2, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(3, 3));
+    // Every count >= len saturates to len (empty result) — including
+    // 2^32 and above. Pre-fix a truncating narrowing dropped 0 (whole
+    // list instead of empty) for 2^32 and 1 for 2^32+1, while in this
+    // build the safe modes abort with the generic cast-trap message and
+    // ReleaseFast traps.
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967295, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967297, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(std.math.maxInt(i64), 3));
+    // The empty receiver saturates to zero for any count.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(5, 0));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(std.math.maxInt(i64), 0));
+}
+
+test "P0-03: List.saturatingSliceStart interprets start in the original i64 domain" {
+    const L = List(i64);
+    // In-range starts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 0), (try L.saturatingSliceStart(0, 3)).?);
+    try std.testing.expectEqual(@as(u32, 1), (try L.saturatingSliceStart(1, 3)).?);
+    try std.testing.expectEqual(@as(u32, 2), (try L.saturatingSliceStart(2, 3)).?);
+    // start == len is the empty suffix, not an error.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(3, 3));
+    // Every start > len — including 2^32 and above — is the empty suffix.
+    // Pre-fix sliceFrom's unvalidated narrowing maps start = 2^32 to 0
+    // under truncation (the WHOLE list instead of the documented empty
+    // suffix) and aborts with the generic cast-trap message in the safe
+    // modes.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967295, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967296, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967297, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(std.math.maxInt(i64), 3));
+    // The empty receiver yields the empty suffix for any non-negative
+    // start.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(0, 0));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967296, 0));
+}
+
+test "P0-03: List.saturatingSliceStart rejects negative starts in the original domain" {
+    const L = List(i64);
+    // The slice seams keep the documented negative-start rejection policy
+    // (the call site maps this error to the canonical argument_error
+    // raise). The rejection decision is made on the original i64 value —
+    // never on a truncated u32.
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-1, 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-4294967296, 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(std.math.minInt(i64), 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-1, 0));
+}
+
 test "Integer.pow uses fast exponentiation with correct values" {
     try std.testing.expectEqual(@as(i64, 1), Integer.pow_i64(7, 0));
     try std.testing.expectEqual(@as(i64, 7), Integer.pow_i64(7, 1));

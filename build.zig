@@ -172,6 +172,23 @@ pub fn build(b: *std.Build) void {
     const run_atom_interner_guard_tests = b.addRunArtifact(atom_interner_guard_tests);
     test_step.dependOn(&run_atom_interner_guard_tests.step);
 
+    // P0-03 narrowing gate (security remediation Wave 5): every caller-
+    // supplied i64 index/count/start in `src/runtime.zig`'s List seams is
+    // validated in its original signed domain before any narrowing. This
+    // meta-test fails the build if any of the seven pre-fix per-site
+    // `@intCast` narrowing patterns reappears outside the four approved
+    // checked-conversion helpers, or if the uniqueness-rewritten
+    // `set_owned_unchecked` path regains its divergent `@panic` shape.
+    const collection_index_narrowing_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/collection_index_narrowing_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_collection_index_narrowing_gate_tests = b.addRunArtifact(collection_index_narrowing_gate_tests);
+    test_step.dependOn(&run_collection_index_narrowing_gate_tests.step);
+
     // Cross-check that the byte-keyed slab pool's layout constants in
     // `src/runtime.zig`'s `TestOnlyArcSlabPool` block agree byte-for-
     // byte with the production manager (`src/memory/arc/manager.zig`).
