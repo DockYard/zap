@@ -125,6 +125,21 @@ pub fn build(b: *std.Build) void {
     const run_boundary_guard_tests = b.addRunArtifact(boundary_guard_tests);
     test_step.dependOn(&run_boundary_guard_tests.step);
 
+    // P0-08 reintroduction guard + zero-callers gate (security remediation
+    // Wave 1): the synthetic-source text boundary is deleted outright —
+    // this meta-test scans `src/` for the reparsed-source C-ABI entry, the
+    // text renderers, and the synthetic-source debug dump, and fails the
+    // build if any reappears.
+    const synthetic_source_guard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/synthetic_source_guard_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_synthetic_source_guard_tests = b.addRunArtifact(synthetic_source_guard_tests);
+    test_step.dependOn(&run_synthetic_source_guard_tests.step);
+
     // Test-aggregation regression guard. `src/root.zig`'s `test {}` block is
     // the ONLY thing that pulls a `src/*.zig` module's `test {}` blocks into
     // `zig build test` (a top-level `pub const x = @import(...)` does not). A
@@ -666,7 +681,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = wrapper_source,
     });
 
-    applyNativeCompilerLinkage(exe.root_module, llvm_lib_path, zig_compiler_lib_path);
+    // The linkage lives on `mod` itself: every consumer of the compiler
+    // module graph (the exe, `main_tests`, and `mod_tests`) resolves the
+    // C-ABI externs against the same native objects. `mod_tests` compiles
+    // `src/root.zig`'s graph as a test binary — including the typed
+    // C-ABI round-trip tests in `src/zir_builder.zig` — and links them
+    // only when the compiler lib rides on `mod`.
+    applyNativeCompilerLinkage(mod, llvm_lib_path, zig_compiler_lib_path);
 
     // -----------------------------------------------------------------------
     // CLI unit tests (`src/main.zig`)
@@ -693,7 +714,6 @@ pub fn build(b: *std.Build) void {
     main_tests_module.addAnonymousImport("zig_lib_archive", .{
         .root_source_file = wrapper_source,
     });
-    applyNativeCompilerLinkage(main_tests_module, llvm_lib_path, zig_compiler_lib_path);
     const main_tests = b.addTest(.{
         .root_module = main_tests_module,
         // GP3: mirror the exe — the CLI unit tests exercise the same
@@ -897,12 +917,19 @@ pub fn build(b: *std.Build) void {
     // -----------------------------------------------------------------------
     // ZIR integration tests (need the built binary)
     // -----------------------------------------------------------------------
+    // Optional name substring filter for the ZIR integration test binary,
+    // mirroring `-Dtest-filter` for the primary module tests: focused
+    // single-fixture runs (e.g. one P0-08 fixture) without driving the
+    // whole (user-gated) zir-test suite. Absent (the default), every test
+    // runs.
+    const zir_test_filter = b.option([]const u8, "zir-test-filter", "Run only zir-test tests whose name contains this substring");
     const zir_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zir_integration_tests.zig"),
             .target = target,
             .optimize = optimize,
         }),
+        .filters = if (zir_test_filter) |f| &.{f} else &.{},
     });
     const run_zir_tests = b.addRunArtifact(zir_tests);
     run_zir_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));

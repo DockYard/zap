@@ -4575,7 +4575,17 @@ pub fn typeExprToCtValue(
         .literal => |l| switch (l.value) {
             .int => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .int = v }, try emptyList(alloc, store), .nil),
             .string => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .string = interner.get(v) }, try emptyList(alloc, store), .nil),
-            .atom => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = interner.get(v) }, try emptyList(alloc, store), .nil),
+            .atom => |v| blk: {
+                // Prefix with ":" exactly like atom-literal EXPRS and
+                // atom-literal PATTERNS — the bare encoding collided
+                // with named types, and the decoder's named-type
+                // fallback turned a quoted `{:safe, i64}` return
+                // annotation into the type literally named `safe`
+                // after any macro round-trip (the V244 macro/parser
+                // parity gap).
+                const prefixed = try prefixedAtomLiteralName(alloc, interner, interner.get(v));
+                break :blk makeTuple3WithTemporaryChildren(alloc, store, .{ .atom = prefixed }, try emptyList(alloc, store), .nil);
+            },
             .bool_val => |v| makeTuple3WithTemporaryChildren(alloc, store, .{ .bool_val = v }, try emptyList(alloc, store), .nil),
             .nil => makeTuple3WithTemporaryChildren(alloc, store, .nil, try emptyList(alloc, store), .nil),
         },
@@ -4589,7 +4599,15 @@ pub fn typeExprToCtValue(
 }
 
 /// Convert a CtValue back to a TypeExpr.
-/// Atoms become simple named types: :i64 → TypeNameExpr("i64")
+/// Atoms become simple named types: :i64 → TypeNameExpr("i64").
+/// The exceptions are the literal encodings: a bare ':'-prefixed atom
+/// (what `intern_atom` produces and what a macro splices into a tag
+/// slot) decodes as a literal atom type, and the wrapped
+/// `{value, meta, nil}` literal forms (int, string, bool, nil,
+/// ':'-prefixed atom) decode as `TypeLiteralExpr` — the same
+/// convention the expression and pattern codecs use, so a macro
+/// round-trip preserves the parser-produced `{:safe, i64}` shape
+/// exactly (macro/direct parity).
 pub fn ctValueToTypeExpr(
     alloc: Allocator,
     interner: *ast.StringInterner,
@@ -4611,6 +4629,16 @@ fn ctValueToTypeExprBudgeted(
     const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
 
     if (value == .atom) {
+        // A ':'-prefixed bare atom is a literal atom in type position —
+        // the encoding `intern_atom` produces and the one the encoder
+        // emits for `TypeLiteralExpr` atoms. Strip the prefix and decode
+        // as `TypeLiteralExpr`; anything else is a named type.
+        if (value.atom.len > 0 and value.atom[0] == ':') {
+            const atom_name = try interner.intern(value.atom[1..]);
+            const te = try alloc.create(ast.TypeExpr);
+            te.* = .{ .literal = .{ .meta = meta, .value = .{ .atom = atom_name } } };
+            return te;
+        }
         const type_name = try interner.intern(value.atom);
         const te = try alloc.create(ast.TypeExpr);
         te.* = .{ .name = .{ .meta = meta, .name = type_name, .args = &.{} } };
@@ -4620,6 +4648,43 @@ fn ctValueToTypeExprBudgeted(
     if (value == .tuple and value.tuple.elems.len == 3) {
         const form = value.tuple.elems[0];
         const args = value.tuple.elems[2];
+
+        // Wrapped literals: {value, meta, nil} — the type-position
+        // counterpart of the expression codec's literal encoding.
+        if (args == .nil) {
+            switch (form) {
+                .int => |v| {
+                    const te = try alloc.create(ast.TypeExpr);
+                    te.* = .{ .literal = .{ .meta = meta, .value = .{ .int = v } } };
+                    return te;
+                },
+                .string => |v| {
+                    const string_value = try interner.intern(v);
+                    const te = try alloc.create(ast.TypeExpr);
+                    te.* = .{ .literal = .{ .meta = meta, .value = .{ .string = string_value } } };
+                    return te;
+                },
+                .bool_val => |v| {
+                    const te = try alloc.create(ast.TypeExpr);
+                    te.* = .{ .literal = .{ .meta = meta, .value = .{ .bool_val = v } } };
+                    return te;
+                },
+                .nil => {
+                    const te = try alloc.create(ast.TypeExpr);
+                    te.* = .{ .literal = .{ .meta = meta, .value = .nil } };
+                    return te;
+                },
+                .atom => |name| {
+                    if (name.len > 0 and name[0] == ':') {
+                        const atom_name = try interner.intern(name[1..]);
+                        const te = try alloc.create(ast.TypeExpr);
+                        te.* = .{ .literal = .{ .meta = meta, .value = .{ .atom = atom_name } } };
+                        return te;
+                    }
+                },
+                else => {},
+            }
+        }
 
         if (form == .atom) {
             // An UNSUBSTITUTED `unquote(...)` reaching type decode means
@@ -6813,6 +6878,167 @@ test "type-position unquote encodes as the shared unquote node and rejects escap
     try std.testing.expectEqualStrings("unquote", ct.tuple.elems[0].atom);
 
     try std.testing.expectError(error.InvalidCtValueShape, ctValueToTypeExpr(alloc, &interner, ct));
+}
+
+test "type literal atom encodes with the ':' prefix and round-trips as a literal, not a named type" {
+    // Macro/direct parity (spec invariant #6): the parser produces a
+    // `TypeLiteralExpr` atom for the tag slot of `{:safe, i64}`, and a
+    // macro round-trip through the CtValue codec MUST preserve that
+    // shape. The expression and pattern codecs already prefix literal
+    // atoms with ':' so the decoder can distinguish them from
+    // identifiers (see `exprToCtValue` .atom_literal and the
+    // `{:continue, n}` arm-pattern fix in `patternToCtValue`); the type
+    // codec follows the same convention. Without it, a quoted
+    // `fn choose() -> {:safe, i64}` return annotation decodes as the
+    // NAMED type `safe` — the V244 macro/parser parity gap.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const literal_atom_type = try alloc.create(ast.TypeExpr);
+    literal_atom_type.* = .{ .literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .value = .{ .atom = try interner.intern("safe") },
+    } };
+
+    const ct = try typeExprToCtValue(alloc, &interner, &store, literal_atom_type);
+    try std.testing.expect(ct == .tuple);
+    try std.testing.expect(ct.tuple.elems.len == 3);
+    try std.testing.expect(ct.tuple.elems[0] == .atom);
+    try std.testing.expectEqualStrings(":safe", ct.tuple.elems[0].atom);
+
+    const decoded = try ctValueToTypeExpr(alloc, &interner, ct);
+    try std.testing.expect(decoded.* == .literal);
+    try std.testing.expect(decoded.literal.value == .atom);
+    try std.testing.expectEqualStrings("safe", interner.get(decoded.literal.value.atom));
+}
+
+test "type literal int, string, bool, and nil round-trip as literals" {
+    // Every `TypeLiteralExpr` variant the parser can produce must
+    // survive the macro codec round-trip — quote bodies containing
+    // `{1, i64}`-style literal-tagged tuple types must not hit
+    // InvalidCtValueShape or silently become named types.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const int_type = try alloc.create(ast.TypeExpr);
+    int_type.* = .{ .literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .value = .{ .int = 42 },
+    } };
+    const decoded_int = try ctValueToTypeExpr(alloc, &interner, try typeExprToCtValue(alloc, &interner, &store, int_type));
+    try std.testing.expect(decoded_int.* == .literal);
+    try std.testing.expect(decoded_int.literal.value == .int);
+    try std.testing.expectEqual(@as(i64, 42), decoded_int.literal.value.int);
+
+    const string_type = try alloc.create(ast.TypeExpr);
+    string_type.* = .{ .literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .value = .{ .string = try interner.intern("tag") },
+    } };
+    const decoded_string = try ctValueToTypeExpr(alloc, &interner, try typeExprToCtValue(alloc, &interner, &store, string_type));
+    try std.testing.expect(decoded_string.* == .literal);
+    try std.testing.expect(decoded_string.literal.value == .string);
+    try std.testing.expectEqualStrings("tag", interner.get(decoded_string.literal.value.string));
+
+    const bool_type = try alloc.create(ast.TypeExpr);
+    bool_type.* = .{ .literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .value = .{ .bool_val = true },
+    } };
+    const decoded_bool = try ctValueToTypeExpr(alloc, &interner, try typeExprToCtValue(alloc, &interner, &store, bool_type));
+    try std.testing.expect(decoded_bool.* == .literal);
+    try std.testing.expect(decoded_bool.literal.value == .bool_val);
+    try std.testing.expect(decoded_bool.literal.value.bool_val);
+
+    const nil_type = try alloc.create(ast.TypeExpr);
+    nil_type.* = .{ .literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .value = .nil,
+    } };
+    const decoded_nil = try ctValueToTypeExpr(alloc, &interner, try typeExprToCtValue(alloc, &interner, &store, nil_type));
+    try std.testing.expect(decoded_nil.* == .literal);
+    try std.testing.expect(decoded_nil.literal.value == .nil);
+}
+
+test "macro-spliced ':'-prefixed atom in type position decodes as a literal atom" {
+    // `intern_atom("hostile")` produces the bare atom `:hostile`
+    // (colon-prefixed, exactly like an atom literal in expression
+    // position). When a macro splices that value into a union member
+    // tag slot — `quote { fn choose() -> {unquote(tag), i64} }` — the
+    // substituted encoding carries the bare ':'-prefixed atom. The
+    // decoder MUST read it as the literal atom type, with parity to the
+    // parser-produced `{:hostile, i64}` — never as a named type whose
+    // name retains the ':' prefix.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+
+    const decoded = try ctValueToTypeExpr(alloc, &interner, .{ .atom = ":hostile" });
+    try std.testing.expect(decoded.* == .literal);
+    try std.testing.expect(decoded.literal.value == .atom);
+    try std.testing.expectEqualStrings("hostile", interner.get(decoded.literal.value.atom));
+}
+
+test "quoted union member tuple with a literal atom tag round-trips through the macro codec" {
+    // The full V244 shape: `{:safe, i64} | {:hostile, i64}` as the
+    // parser builds it, encoded and decoded as a quote body would be.
+    // Both member tags must remain literal atoms and `i64` must remain
+    // a named type — the union the resolver sees after macro expansion
+    // must be identical to the direct-source parse.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+
+    const make_member = struct {
+        fn build(a: std.mem.Allocator, interner_mut: *ast.StringInterner, tag: []const u8) !*const ast.TypeExpr {
+            const tag_type = try a.create(ast.TypeExpr);
+            tag_type.* = .{ .literal = .{ .meta = meta, .value = .{ .atom = try interner_mut.intern(tag) } } };
+            const payload_type = try a.create(ast.TypeExpr);
+            payload_type.* = .{ .name = .{ .meta = meta, .name = try interner_mut.intern("i64"), .args = &.{} } };
+            const elements = try a.alloc(*const ast.TypeExpr, 2);
+            elements[0] = tag_type;
+            elements[1] = payload_type;
+            const member = try a.create(ast.TypeExpr);
+            member.* = .{ .tuple = .{ .meta = meta, .elements = elements } };
+            return member;
+        }
+    }.build;
+
+    const members = try alloc.alloc(*const ast.TypeExpr, 2);
+    members[0] = try make_member(alloc, &interner, "safe");
+    members[1] = try make_member(alloc, &interner, "hostile");
+    const union_type_expr = try alloc.create(ast.TypeExpr);
+    union_type_expr.* = .{ .union_type = .{ .meta = meta, .members = members } };
+
+    const decoded = try ctValueToTypeExpr(alloc, &interner, try typeExprToCtValue(alloc, &interner, &store, union_type_expr));
+    try std.testing.expect(decoded.* == .union_type);
+    try std.testing.expectEqual(@as(usize, 2), decoded.union_type.members.len);
+    for (decoded.union_type.members, [_][]const u8{ "safe", "hostile" }) |member, expected_tag| {
+        try std.testing.expect(member.* == .tuple);
+        try std.testing.expectEqual(@as(usize, 2), member.tuple.elements.len);
+        const tag_type = member.tuple.elements[0];
+        try std.testing.expect(tag_type.* == .literal);
+        try std.testing.expect(tag_type.literal.value == .atom);
+        try std.testing.expectEqualStrings(expected_tag, interner.get(tag_type.literal.value.atom));
+        const payload_type = member.tuple.elements[1];
+        try std.testing.expect(payload_type.* == .name);
+        try std.testing.expectEqualStrings("i64", interner.get(payload_type.name.name));
+    }
 }
 
 test "ctValueToExpr rejects negative span metadata integers" {

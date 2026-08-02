@@ -55,6 +55,17 @@ pub struct MacroTest {
     quote { "supported" }
   }
 
+  pub macro quoted_union_chooser() -> Expr {
+    hostile_tag = intern_atom("hostile")
+    quote {
+      fn choose_tagged() -> {:safe, i64} | {unquote(hostile_tag), i64} {
+        {:safe, 1}
+      }
+    }
+  }
+
+  quoted_union_chooser()
+
   make_generated_function("generated") {
     "ran"
   }
@@ -122,6 +133,19 @@ pub struct MacroTest {
     test("dispatches macro clauses with not in guards") {
       assert(classify_guarded_lane(4) == "supported")
       assert(classify_guarded_lane(5) == "unsupported")
+    }
+  }
+
+  describe("quote union type tags") {
+    test("macro-interned union tag splices as a literal with parser parity") {
+      assert(choose_tagged() == {:safe, 1})
+    }
+
+    test("quoted union member tags resolve for case dispatch") {
+      case choose_tagged() {
+        {:safe, value} -> assert(value == 1)
+        {:hostile, _value} -> panic("wrong arm")
+      }
     }
   }
 

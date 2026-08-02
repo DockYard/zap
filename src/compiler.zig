@@ -7513,7 +7513,7 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             if (left_union.variants.len != right_union.variants.len) break :blk false;
             for (left_union.variants, right_union.variants) |left_variant, right_variant| {
                 if (!std.mem.eql(u8, left_variant.name, right_variant.name)) break :blk false;
-                if (!optionalStringEql(left_variant.type_name, right_variant.type_name)) break :blk false;
+                if (!ir.zigTypeOptionalEql(left_variant.payload_type, right_variant.payload_type)) break :blk false;
             }
             break :blk true;
         },

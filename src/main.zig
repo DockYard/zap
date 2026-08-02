@@ -9286,7 +9286,10 @@ const SCRIPT_CONTENT_KEY_MAGIC: u32 = 0x5a_53_43_31; // "ZSC1"
 /// `runtime_concurrency` gate and the concurrency kernel object key so
 /// a `-Druntime-concurrency=` flip (or a kernel-source edit under a
 /// gated-on script) invalidates the cached artifact.
-const SCRIPT_CONTENT_KEY_VERSION: u16 = 4;
+// v5 (P0-08): the synthetic-source boundary was removed; script
+// artifacts produced through the removed `zap_structs` reparsed-source
+// path must never be reused.
+const SCRIPT_CONTENT_KEY_VERSION: u16 = 5;
 
 fn hashUpdateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
     const len: u64 = bytes.len;
