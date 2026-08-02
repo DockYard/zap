@@ -25490,17 +25490,17 @@ test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
     var saw_string_payload = false;
     for (maybe_i64.kind.union_def.variants) |v| {
         if (std.mem.eql(u8, v.name, "Some")) {
-            if (v.type_name) |tn| if (std.mem.eql(u8, tn, "i64")) {
+            if (v.payload_type) |payload| if (payload == .i64) {
                 saw_i64_payload = true;
             };
         }
     }
     for (maybe_string.kind.union_def.variants) |v| {
         if (std.mem.eql(u8, v.name, "Some")) {
-            // String values render as `[]const u8` per `ZigType.string`
-            // through `typeIdToZigTypeStrWithStore` — the same rendering
-            // used by every other String-typed slot in the IR.
-            if (v.type_name) |tn| if (std.mem.eql(u8, tn, "[]const u8")) {
+            // String values lower to the `.string` ZigType (the runtime
+            // `[]const u8` shape) — the same lowering every other
+            // String-typed slot in the IR uses.
+            if (v.payload_type) |payload| if (payload == .string) {
                 saw_string_payload = true;
             };
         }
