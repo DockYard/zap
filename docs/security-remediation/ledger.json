@@ -2498,10 +2498,24 @@
             "atomicity": "implementation milestone: fork typed declaration builders committed first (661e9024fd union/enum/comptime/callconv/typed-const builders + boundary deletion, 7f579e35a1 untracked import/field emission + func_fancy custom returns, bee27c6914 payload-less union variants + generic fn-ptr shapes + body tracking), Zap typed migration second (7b49a5f \u2014 all synthetic families migrated, text path deleted, trusted staging, cache-generation bump), the ledger checkpoint third (f3123ab), the two follow-up fixes last (4dae15a \u2014 ir.zig Maybe payload test moved to structured payload_type; 861e746 \u2014 mod_tests gains the native compiler linkage via mod so the typed round-trip pins link; 84de499 \u2014 the V10 arc-verifier catalogue registers the typed vtable-adapter consuming-receiver disposal as canonical site 7) \u2014 the checkpoint_protocol fork_order for the implementation phase.",
             "compatibility_state": "implemented (fork test-unit -Dtest-filter=P0-08 18/18 in Debug and ReleaseFast, -Dtest-filter=zir_api green Debug + ReleaseFast on the LLVM backend; libzap_compiler.a rebuilt after every fork change; union_enum_protocol and nested_namespace fixtures byte-identical symbol tables pre/post (2044/2007 symbols, cold builds, run clean); error_protocol demangled-identical (2000 = 2000 \u2014 the typed migration permutes one InternPool anon-decl index for that shape; the baseline was re-captured cold from the pre-migration compiler after the original capture proved warm-daemon contaminated and non-reproducible even by the old pipeline; per-file DWARF decl inventory identical; binaries run clean). zap_structs tree is gone (zero synthetic artifacts in every fixture build); trusted runtime sources stage under the new zap_trusted tree; reintroduction guard + zero-callers gate green; V223 payload verified dead end-to-end (no v223Init/V223Dummy symbols, no __mod_init_func section, no pre-main execution). Full Zap suite 3453/3458 \u2014 the 4 failures (zap_addr2line x3, cache_correctness x1) reproduce identically against the pre-migration compiler at base 6ff2166 (a pre-existing callable-conformance defect: `Process.spawn_link(&f/0)` yields `got Function`, unrelated to this migration). mod_tests now links the native compiler backend via mod (861e746) so the typed round-trip pins run in the suite; the V10 arc-verifier catalogue registers the typed vtable-adapter disposal as canonical site 7 (84de499); fork P0-08 tests green in Debug and ReleaseFast; `zig build zir-test` never run by agents (user-run gate).",
             "summary": "P0-08 implementation. Fork: generic typed ZIR declaration C-ABI (union_decl/enum_decl triples with length-delimited names as string-table data, container comptime-kind declarations, begin_func_ex + func_fancy with the AstGen callconv(.c) cc_body, begin_const_decl_typed with pub_const_typed type bodies, payload-less (no-type-body) union variants, param_anytype/generic-return fn-ptr shapes, untracked decl/import/field emission drained into typed const type bodies, track_body_inst, func_fancy custom return types) and the full deletion of zir_compilation_add_struct_source + addStructSourceImpl (fork-internal trusted staging renamed stageTrustedStructSource, path-based registration only). Zap: IR UnionVariant carries structured ZigType payloads (zigTypeToImportableStr deleted; zigTypeEql for sidecar equality); family 1 specialization union/enum typedefs, family 2 protocol vtable struct + __box_header__ offset-0 comptime guard + drop/retain/clone/share/dispatch_* helpers, family 3 callconv(.c) adapters + typed instance const with decl_ref slots + vtable_eq/unbox/vtable_addr \u2014 all emitted through typed declarations; namespace re-exports via const decl + emit_import; comptime {} stub families replaced by inject_struct self-registration plus a typed empty comptime-kind declaration; trusted runtime sources driver-staged under zap_trusted/ and registered by path; appendZigIdentifier, the text renderers, and dumpSyntheticSourceIfRequested/ZAP_DUMP_SOURCES deleted; ZID2/ZSC1 cache generations bumped v4 -> v5 so no pre-migration zap_structs artifact can be reused."
+          },
+          {
+            "id": "P0-08-CS-03",
+            "created_at": "2026-08-02",
+            "zap_commits": [
+              "939087e"
+            ],
+            "fork_commits": [
+              "588911b857"
+            ],
+            "dependency_commits": [],
+            "atomicity": "critic-fix round: fork test-sink change committed first (588911b857 \u2014 diagnostic_stderr_enabled gate mirrors the Zap diagnostic-sink pattern; libzap_compiler.a rebuilt ReleaseSafe after the change), Zap macro/parser parity + guard recursion second (939087e \u2014 ast_data type codec ':'-prefix convention + recursive synthetic-source guard + Zest/fixture coverage), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the critic-fix phase.",
+            "compatibility_state": "implemented (fork test-unit -Dtest-filter=\"P0-08\" 19/19 Debug and ReleaseFast on the LLVM backend \u2014 the F3 expected-error dump no longer reaches stderr under builtin.is_test, the spurious --listen=- 'failed command' artifact is gone, and the new gate unit test pins the default; the six P0-08 typed tests crash under a non-LLVM (have_llvm=false) test binary in the self-hosted aarch64 backend, a pre-existing backend gap outside this program \u2014 the suite runs these on the LLVM backend). F1: the committed V244 fixture failed before (macro-produced union type expressions resolved member tags as named types \u2014 'I cannot find a type named `safe`' and '`:hostile`') and passes after: the exact adversarial macro compiles, the binary runs clean, no v244Init/V244Dummy symbols, no __mod_init_func section, no V244_RUNTIME_EXECUTED; the new plain safe-tag parity fixture compiles and dispatches on the tag; the V223 direct-source fixture still passes (3/3 injection fixtures green via the direct filtered harness \u2014 zig build zir-test remains the user-run gate). 4 red-first codec unit tests in ast_data.zig + 2 Zest cases in test/macro_test.zap cover the ':'-prefix round-trip, the spliced-atom decode, the full union member round-trip, and case dispatch. F2: the reintroduction guard walks src/ recursively \u2014 green against the tree, and a planted appendZigIdentifier violation in src/memory/ fails it with the nested path in the message. Full Zap suite 3457/3462 (4 skipped, 1 failed) \u2014 the single failure is cache_correctness_test 'manifest cache invalidates dependency edits consistently with clean test builds', a documented pre-existing failure on this branch: it reproduces byte-identically (fork Sema 'index out of bounds: index 9, len 9' panic in zirCondbr while compiling the minimal Zest fixture through the daemon path) against the branch-tip compiler BOTH with the ast_data codec fix reverted and with it applied (A/B verified 2026-08-02), so it is independent of this critic-fix round; the four zap_addr2line failures recorded at 1bd1f72 no longer occur.",
+            "summary": "P0-08 security-critic rejection fix round. F1 (gate-blocking, macro/parser parity): the ast_data type codec round-tripped type literal atoms through the macro quote pipeline as NAMED types \u2014 the encoder emitted '{atom, meta, nil}' unprefixed (decoded by the named-type fallback) and bare ':'-prefixed spliced atoms decoded as named types retaining the prefix. Fixed at the codec boundary following the established expression/pattern convention: typeExprToCtValue encodes literal atom types via prefixedAtomLiteralName; ctValueToTypeExpr decodes wrapped ':'-prefixed atoms AND bare ':'-prefixed spliced atoms as TypeLiteralExpr atoms, and the wrapped int/string/bool/nil literal forms (previously InvalidCtValueShape). Unprefixed '{atom, meta, nil}' keeps the named-type fallback for hand-authored shapes; the hygiene walker now correctly skips type literal atoms instead of scope-tagging them as identifiers. F2: the synthetic-source reintroduction guard scanned only top-level src/*.zig \u2014 now walks src/ recursively (src/memory, src/runtime, src/runtime_os, src/test_reductions, any future nesting) with the exact-name policy documented. F3: the fork's automatic error-bundle dumps in zirCompilationUpdateImpl fired unconditionally, so tests exercising EXPECTED compilation failures wrote the anticipated bundle to stderr and the --listen=- runner reported a spurious 'failed command' \u2014 both dump sites are gated behind diagnostic_stderr_enabled (!builtin.is_test), production stderr behavior unchanged, the ZapForkDiag buffer and zir_compilation_print_errors remain the capturable channels."
           }
         ],
-        "active_commit_set_id": "P0-08-CS-02",
-        "last_good_commit_set_id": "P0-08-CS-02",
+        "active_commit_set_id": "P0-08-CS-03",
+        "last_good_commit_set_id": "P0-08-CS-03",
         "checkpoint_state": "implementation-checkpoint",
         "checkpoint_required_before_context_boundary": true
       },
@@ -2685,10 +2699,33 @@
           "J697"
         ],
         "historical_jobs_are_remediation_approval": false,
-        "status": "unreviewed",
+        "status": "in_review",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 0,
-        "iterations": [],
+        "current_iteration": 1,
+        "iterations": [
+          {
+            "iteration": 1,
+            "commit_set_id": "P0-08-CS-03",
+            "zap_commits": [
+              "939087e"
+            ],
+            "fork_commits": [
+              "588911b857"
+            ],
+            "lenses": {
+              "security": "fix round \u2014 F1/F2/F3 closed, re-review pending"
+            },
+            "findings_closed": [
+              "F1 macro/parser parity: macro-produced union type expressions resolved member tags as named types \u2014 ast_data type codec now uses the ':'-prefix literal convention end to end; committed V244 fixture fails before, passes after; plain safe-tag parity fixture added",
+              "F2 guard coverage: synthetic-source reintroduction guard now walks src/ recursively with the exact-name policy documented",
+              "F3 fork expected-error dump: automatic error-bundle dumps in zirCompilationUpdateImpl gated behind diagnostic_stderr_enabled (!builtin.is_test) \u2014 the --listen=- 'failed command' artifact on passing expected-failure tests is gone"
+            ],
+            "non_blocking_residuals": [
+              "The six P0-08 typed fork tests crash under a non-LLVM (have_llvm=false) test-unit binary in the self-hosted aarch64 backend (Select.zig setParts parts_len==1 assert) \u2014 a pre-existing self-hosted backend gap; the fork suite runs these on the LLVM backend.",
+              "The narrowed single-file Zest harness (use Zest.Runner over a one-file glob) panics the fork Sema condbr path identically with and without the new macro_test.zap cases \u2014 a pre-existing harness limitation; the full corpus covers the new cases."
+            ]
+          }
+        ],
         "verdict": null,
         "verdict_refs": [],
         "blocking_findings": [],
