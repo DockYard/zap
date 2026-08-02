@@ -7974,31 +7974,29 @@ test "P0-08 all-byte quoted-atom union tag corpus round-trips as data" {
     // Union type expression shared by the constructors and the matcher.
     var union_ty: std.ArrayListUnmanaged(u8) = .empty;
     defer union_ty.deinit(allocator);
-    const union_writer = union_ty.writer(allocator);
     for (tags.items, 0..) |tag, index| {
-        if (index != 0) try union_writer.writeAll(" | ");
-        try union_writer.print("{{:\"{s}\", i64}}", .{tag});
+        if (index != 0) try union_ty.appendSlice(allocator, " | ");
+        try union_ty.print(allocator, "{{:\"{s}\", i64}}", .{tag});
     }
 
     var source: std.ArrayListUnmanaged(u8) = .empty;
     defer source.deinit(allocator);
-    const w = source.writer(allocator);
-    try w.writeAll("struct TestProg {\n");
+    try source.appendSlice(allocator, "struct TestProg {\n");
     for (tags.items, 0..) |tag, index| {
-        try w.print("  fn variant_{d}() -> {s} {{\n    {{:\"{s}\", {d}}}\n  }}\n", .{ index, union_ty.items, tag, index });
+        try source.print(allocator, "  fn variant_{d}() -> {s} {{\n    {{:\"{s}\", {d}}}\n  }}\n", .{ index, union_ty.items, tag, index });
     }
-    try w.print("  fn index_of(value :: {s}) -> i64 {{\n    case value {{\n", .{union_ty.items});
+    try source.print(allocator, "  fn index_of(value :: {s}) -> i64 {{\n    case value {{\n", .{union_ty.items});
     for (tags.items) |tag| {
-        try w.print("      {{:\"{s}\", payload}} -> payload\n", .{tag});
+        try source.print(allocator, "      {{:\"{s}\", payload}} -> payload\n", .{tag});
     }
-    try w.writeAll("    }\n  }\n");
-    try w.writeAll("  fn main() -> u8 {\n    indices = [");
+    try source.appendSlice(allocator, "    }\n  }\n");
+    try source.appendSlice(allocator, "  fn main() -> u8 {\n    indices = [");
     for (0..tag_count) |index| {
-        if (index != 0) try w.writeAll(", ");
-        try w.print("TestProg.index_of(TestProg.variant_{d}())", .{index});
+        if (index != 0) try source.appendSlice(allocator, ", ");
+        try source.print(allocator, "TestProg.index_of(TestProg.variant_{d}())", .{index});
     }
-    try w.writeAll("]\n    total = Enum.reduce(indices, 0, fn(acc :: i64, x :: i64) -> i64 { acc + x })\n");
-    try w.print("    case total {{\n      {d} -> 0\n      _ -> 1\n    }}\n  }}\n}}\n", .{expected_sum});
+    try source.appendSlice(allocator, "]\n    total = Enum.reduce(indices, 0, fn(acc :: i64, x :: i64) -> i64 { acc + x })\n");
+    try source.print(allocator, "    case total {{\n      {d} -> 0\n      _ -> 1\n    }}\n  }}\n}}\n", .{expected_sum});
 
     var build = try p008BuildProject(allocator, &.{
         .{ .sub_path = "lib/test_prog.zap", .source = source.items },
