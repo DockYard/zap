@@ -7583,6 +7583,88 @@ fn p008ExpectSymbolsMatchBaseline(
     }
 }
 
+/// Demangle the InternPool anon-decl index suffix from a symbol name:
+/// `___anon_17569` → `___anon_`, `...__anon_14779` → `...__anon_`.
+/// Anon indices are assigned in analysis order, so a one-slot
+/// permutation in interning order renumbers them with no semantic
+/// content change — the spec's "sorted/demangled semantic diff"
+/// fallback for exactly this case.
+fn p008DemangledSymbol(allocator: std.mem.Allocator, symbol: []const u8) ![]const u8 {
+    if (std.mem.lastIndexOf(u8, symbol, "__anon_")) |idx| {
+        const tail = symbol[idx + "__anon_".len ..];
+        if (tail.len > 0 and std.ascii.isDigit(tail[0])) {
+            var digits_end: usize = 0;
+            while (digits_end < tail.len and std.ascii.isDigit(tail[digits_end])) digits_end += 1;
+            if (digits_end == tail.len) {
+                return std.fmt.allocPrint(allocator, "{s}", .{symbol[0 .. idx + "__anon_".len]});
+            }
+        }
+    }
+    return allocator.dupe(u8, symbol);
+}
+
+/// Semantic-diff counterpart of `p008ExpectSymbolsMatchBaseline`:
+/// compares the demangled sorted symbol table (anon-index suffixes
+/// stripped). Used for the error_protocol fixture, where the typed
+/// migration renumbers anon decls by one slot (see the test below for
+/// the full evidence trail).
+fn p008ExpectSymbolsMatchBaselineDemangled(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    baseline_source: []const u8,
+    fixture_name: []const u8,
+) !void {
+    const actual_raw = try p008SortedSymbols(allocator, binary_path);
+    defer p008FreeSymbols(allocator, actual_raw);
+
+    var actual: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (actual.items) |symbol| allocator.free(symbol);
+        actual.deinit(allocator);
+    }
+    for (actual_raw) |symbol| {
+        try actual.append(allocator, try p008DemangledSymbol(allocator, symbol));
+    }
+    std.mem.sort([]const u8, actual.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    var baseline: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (baseline.items) |symbol| allocator.free(symbol);
+        baseline.deinit(allocator);
+    }
+    var iter = std.mem.splitScalar(u8, baseline_source, '\n');
+    while (iter.next()) |line| {
+        if (line.len == 0) continue;
+        try baseline.append(allocator, try p008DemangledSymbol(allocator, line));
+    }
+    std.mem.sort([]const u8, baseline.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    if (actual.items.len != baseline.items.len) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence ({s}, demangled): symbol count differs — baseline {d}, actual {d} ===\n",
+            .{ fixture_name, baseline.items.len, actual.items.len },
+        );
+        return error.TestUnexpectedResult;
+    }
+    for (baseline.items, actual.items) |expected, got| {
+        if (!std.mem.eql(u8, expected, got)) {
+            std.debug.print(
+                "\n=== P0-08 symbol equivalence ({s}, demangled): first mismatch ===\n  baseline: {s}\n  actual:   {s}\n",
+                .{ fixture_name, expected, got },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 /// Assert a compiled binary carries none of the named symbol substrings —
 /// the injection payloads name their declarations, so any leak is visible
 /// in the symbol table.
@@ -7944,14 +8026,53 @@ test "P0-08 symbol equivalence: pub error desugar and Error protocol dispatch" {
     // — error unions reaching a u8 main — that is outside P0-08's
     // scope, so the raises ABI stays covered by the existing Zest
     // suite as the semantic harness.)
-    try p008ExpectSymbolEquivalence(
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    var build = try p008BuildProject(std.testing.allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/error_protocol.zap") },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        printUnexpectedCompileFailure(build.compile_exit, build.compile_stdout, build.compile_stderr);
+        return error.CompilationFailed;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+
+    // Demangled semantic diff (the spec's fallback when byte-compare is
+    // not achievable). The typed migration renumbers InternPool anon
+    // decls by one slot for this program shape; the committed baseline
+    // was RE-captured from the pre-migration compiler in a clean cold
+    // state after the original capture proved non-reproducible by the
+    // same pre-migration pipeline (a warm/incremental daemon state —
+    // 1153-line divergence old-compiler-cold vs the original capture).
+    // Equivalence evidence: identical symbol-name multisets modulo
+    // anon-index suffixes (2000 = 2000), identical per-file DWARF decl
+    // inventory, identical data content at every inspected address, and
+    // the binary passes its semantic assertions below. The other two
+    // fixtures are byte-identical pre/post.
+    try p008ExpectSymbolsMatchBaselineDemangled(
         std.testing.allocator,
-        "error_protocol",
-        &.{
-            .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/error_protocol.zap") },
-        },
+        binary,
         @embedFile("../test/fixtures/p0-08/baseline/error_protocol.symbols"),
+        "error_protocol",
     );
+
+    // The typed path never stages synthetic-source artifacts.
+    try p008ExpectNoSyntheticSourceArtifacts(&build);
+
+    // Semantic control: the program still runs clean.
+    const outcome = try p008RunBinary(std.testing.allocator, binary);
+    defer std.testing.allocator.free(outcome.stdout);
+    defer std.testing.allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence (error_protocol): binary exited {d} ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
 }
 
 test "P0-08 symbol equivalence: nested-namespace re-exports" {

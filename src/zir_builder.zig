@@ -258,7 +258,6 @@ extern "c" fn zir_builder_inject_struct(builder_handle: ?*ZirBuilderHandle, comp
 
 // Struct management
 extern "c" fn zir_compilation_add_struct(ctx: ?*ZirContext, name: [*:0]const u8, source_path: [*:0]const u8) i32;
-extern "c" fn zir_compilation_add_struct_source(ctx: ?*ZirContext, name: [*:0]const u8, source_ptr: [*]const u8, source_len: u32) i32;
 
 // ---------------------------------------------------------------------------
 // P0-08 typed declaration C-ABI (security remediation Wave 1)
@@ -280,6 +279,9 @@ extern "c" fn zir_compilation_add_struct_source(ctx: ?*ZirContext, name: [*:0]co
 // namespace declaration of the injected module.
 extern "c" fn zir_builder_begin_union_decl(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
 extern "c" fn zir_builder_union_decl_field_static(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32, type_ref: u32) i32;
+// A payload-less variant (`Name,`) — no type body at all; Sema defaults
+// the payload type to `void` (the exact AstGen shape for unit variants).
+extern "c" fn zir_builder_union_decl_field_untyped(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
 extern "c" fn zir_builder_begin_union_decl_field_body(handle: ?*ZirBuilderHandle, name_ptr: [*]const u8, name_len: u32) i32;
 extern "c" fn zir_builder_end_union_decl_field_body(handle: ?*ZirBuilderHandle, final_ref: u32) i32;
 extern "c" fn zir_builder_end_union_decl(handle: ?*ZirBuilderHandle) i32;
@@ -305,38 +307,29 @@ extern "c" fn zir_builder_begin_const_decl_typed(handle: ?*ZirBuilderHandle, nam
 // `@offsetOf(type_ref, field_name)` — the vtable layout guard's probe.
 extern "c" fn zir_builder_emit_offset_of(handle: ?*ZirBuilderHandle, type_ref: u32, field_name: [*:0]const u8) u32;
 
-/// Optional debug-only dump of synthetic Zig source emitted via
-/// `zir_compilation_add_struct_source`. Activated by setting
-/// `ZAP_DUMP_SOURCES=1` (dump everything) or
-/// `ZAP_DUMP_SOURCES=Option:MyError` (colon-separated name substrings).
-/// Production builds never set the env var; the helper is a debug aid for
-/// synthetic-source emission gaps.
-fn dumpSyntheticSourceIfRequested(
-    name: [*:0]const u8,
-    source_ptr: [*]const u8,
-    source_len: u32,
-) void {
-    const raw = std.c.getenv("ZAP_DUMP_SOURCES") orelse return;
-    const filter_z: [*:0]const u8 = @ptrCast(raw);
-    const filter = std.mem.span(filter_z);
-    const name_slice = std.mem.span(name);
-    const should_dump = std.mem.eql(u8, filter, "1") or blk: {
-        var iter = std.mem.tokenizeScalar(u8, filter, ':');
-        while (iter.next()) |needle| {
-            if (std.mem.indexOf(u8, name_slice, needle) != null) break :blk true;
-        }
-        break :blk false;
-    };
-    if (should_dump) {
-        const source_slice = source_ptr[0..source_len];
-        std.debug.print("=== synthetic source: {s} (len={d}) ===\n{s}\n=== end ===\n", .{ name_slice, source_len, source_slice });
-    }
-}
+// Append an already-emitted instruction to the active body's recorded
+// instruction list. Used to drain tuple_decl instructions (emitted
+// untracked by `mapTupleElementType` into `pending_ret_ty_untracked`)
+// into the synthetic type body that must carry them — a union variant's
+// payload body, a named-struct field's type body.
+extern "c" fn zir_builder_track_body_inst(handle: ?*ZirBuilderHandle, inst_index: u32) i32;
+
 extern "c" fn zir_compilation_set_root_debug_source(ctx: ?*ZirContext, source_path_ptr: [*]const u8, source_path_len: u32) i32;
 extern "c" fn zir_compilation_set_struct_debug_source(ctx: ?*ZirContext, name_ptr: [*]const u8, name_len: u32, source_path_ptr: [*]const u8, source_path_len: u32) i32;
 
 // Pointer casting
 extern "c" fn zir_builder_emit_ptr_cast(handle: ?*ZirBuilderHandle, dest_type: u32, operand: u32) u32;
+
+// `@ptrCast(@alignCast(operand))` in one instruction — `flags_bits` is the
+// Zir.Inst.FullPtrCastFlags bitset (ptr_cast = 1, align_cast = 2, so the
+// vtable-adapter recovery cast is 3).
+extern "c" fn zir_builder_emit_ptr_cast_full(handle: ?*ZirBuilderHandle, flags_bits: u8, dest_type: u32, operand: u32) u32;
+
+// `*T` / `*const T` — a single-element pointer with caller-selected
+// mutability (`is_mutable != 0` for `*T`). Required for the type-erased
+// vtable receiver `?*anyopaque`: `?anyopaque` is not a legal type, so the
+// pointer layer must be explicit before `zir_builder_emit_optional_type`.
+extern "c" fn zir_builder_emit_single_ptr_type(handle: ?*ZirBuilderHandle, pointee: u32, is_mutable: u32) u32;
 
 // ---------------------------------------------------------------------------
 // Error sentinel
@@ -573,6 +566,38 @@ const StructEmissionScope = struct {
     }
 };
 
+/// In-place dot-sanitize of a freshly-composed synthetic module name.
+/// IR value sites carry ORIGINAL (dotted) protocol/type names
+/// (`Socket.Stream`); synthetic modules are registered under the
+/// dot-sanitized form (`Socket_StreamVTable`, `..._for_Socket`), so
+/// every `@import` composed from an IR-carried name must be sanitized
+/// before emission.
+fn dotSanitizeModuleNameInPlace(name: []u8) void {
+    for (name) |*name_char| {
+        if (name_char.* == '.') name_char.* = '_';
+    }
+}
+
+/// Inject an empty-namespace typed module — the P0-08 replacement for
+/// the deleted `comptime {}` stub sources. `zir_builder_inject_struct`
+/// self-registers the module on first injection. The single unnamed
+/// comptime-kind declaration mirrors the stub file byte-for-byte in
+/// ANALYZED-UNIT terms (the stub's `comptime {}` produced one
+/// comptime-kind declaration with an empty body), so the analysis
+/// inventory and downstream ordering match the pre-migration pipeline
+/// exactly — no synthetic source staged to disk, no reparse of
+/// caller-influenced bytes.
+fn injectEmptyTypedModule(c: *ZirContext, mod_name_z: [*:0]const u8) error{ ZirCreateFailed, ZirInjectionFailed }!void {
+    const empty_handle = zir_builder_create() orelse return error.ZirCreateFailed;
+    if (zir_builder_begin_comptime_decl(empty_handle) != 0)
+        return error.ZirInjectionFailed;
+    if (zir_builder_end_comptime_decl(empty_handle) != 0)
+        return error.ZirInjectionFailed;
+    if (zir_builder_inject_struct(empty_handle, c, mod_name_z) != 0) {
+        return error.ZirInjectionFailed;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Return type mapping (ir.ZigType -> ZIR Ref u32 value)
 // ---------------------------------------------------------------------------
@@ -638,354 +663,6 @@ fn mapMainReturnType(zig_type: ir.ZigType) BuildError!u32 {
     };
 }
 
-/// ZIR type Ref for a concrete integer scalar Zap type, else 0.
-/// Used to decide whether an otherwise-untyped integer literal should
-/// be emitted typed to the enclosing function's integer return type.
-/// Render the synthetic Zig source body for a `union_def` or
-/// `enum_def` per-instantiation TypeDef. Extracted from
-/// `ZirDriver.emitSpecializationSourceFile` so the formatting
-/// invariants (most importantly: when to inject
-/// `const zap_runtime = @import("zap_runtime");`) can be unit-
-/// tested without spinning up a full ZIR builder context.
-///
-/// The caller-owned `buf` receives the complete source body. The
-/// function is a no-op for type_def kinds outside the supported
-/// `union_def`/`enum_def` set so callers can guard exhaustiveness
-/// at their own level.
-/// Append `name` with every `.` replaced by `_` — a namespaced (dotted)
-/// declaration's Zig-identifier form, matching its standalone module name
-/// (see `structToImportName`).
-fn appendDotSanitizedName(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    name: []const u8,
-) !void {
-    for (name) |ch| {
-        try buf.append(allocator, if (ch == '.') '_' else ch);
-    }
-}
-
-/// In-place dot-sanitize of a freshly-composed synthetic module name.
-/// IR value sites carry ORIGINAL (dotted) protocol/type names
-/// (`Socket.Stream`); synthetic modules are registered under the
-/// dot-sanitized form (`Socket_StreamVTable`, `..._for_Socket`), so
-/// every `@import` composed from an IR-carried name must be sanitized
-/// before emission.
-fn dotSanitizeModuleNameInPlace(name: []u8) void {
-    for (name) |*name_char| {
-        if (name_char.* == '.') name_char.* = '_';
-    }
-}
-
-fn renderSpecializationSourceFileBody(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    type_def: ir.TypeDef,
-) !void {
-    switch (type_def.kind) {
-        .union_def => |def| {
-            // When any variant's payload type references the
-            // `zap_runtime` namespace (e.g. a `protocol_box(P)`
-            // payload renders as `zap_runtime.ProtocolBox` via
-            // `ir.zigTypeToStr`), the synthetic file must bring
-            // that namespace into scope so Sema can resolve the
-            // identifier. Without this import the variant payload
-            // type stays unresolved through to LLVM emission,
-            // surfacing as an "attempt to use null value" panic
-            // in `Builder.toBitcode` when an `Option(<Protocol>)`
-            // value is constructed at a call site (see Phase
-            // 1.2.5 Gap 1).
-            //
-            // We emit the import only when a variant actually
-            // references `zap_runtime` so unparametrized
-            // specializations like `Option_i64` stay free of
-            // unused-namespace noise.
-            var needs_runtime_import = false;
-            for (def.variants) |variant| {
-                if (variant.type_name) |tn| {
-                    if (std.mem.indexOf(u8, tn, "zap_runtime") != null) {
-                        needs_runtime_import = true;
-                        break;
-                    }
-                }
-            }
-            if (needs_runtime_import) {
-                try buf.appendSlice(
-                    allocator,
-                    "const zap_runtime = @import(\"zap_runtime\");\n\n",
-                );
-            }
-
-            try buf.appendSlice(allocator, "pub const ");
-            try appendDotSanitizedName(allocator, buf, type_def.name);
-            try buf.appendSlice(allocator, " = union(enum) {\n");
-            for (def.variants) |variant| {
-                try buf.appendSlice(allocator, "    ");
-                try appendZigIdentifier(allocator, buf, variant.name);
-                if (variant.type_name) |tn| {
-                    if (std.mem.eql(u8, tn, "void")) {
-                        try buf.appendSlice(allocator, ",\n");
-                    } else {
-                        try buf.appendSlice(allocator, ": ");
-                        try buf.appendSlice(allocator, tn);
-                        try buf.appendSlice(allocator, ",\n");
-                    }
-                } else {
-                    try buf.appendSlice(allocator, ",\n");
-                }
-            }
-            try buf.appendSlice(allocator, "};\n");
-        },
-        .enum_def => |def| {
-            try buf.appendSlice(allocator, "pub const ");
-            try appendDotSanitizedName(allocator, buf, type_def.name);
-            try buf.appendSlice(allocator, " = enum {\n");
-            for (def.variants) |variant_name| {
-                try buf.appendSlice(allocator, "    ");
-                try appendZigIdentifier(allocator, buf, variant_name);
-                try buf.appendSlice(allocator, ",\n");
-            }
-            try buf.appendSlice(allocator, "};\n");
-        },
-        else => {},
-    }
-}
-
-/// Append a Zig identifier, quoting it with `@"..."` when the
-/// raw text contains characters Zig's tokenizer would reject.
-/// Used by the protocol-vtable synthetic-source emission to
-/// produce field names that survive any unusual method names a
-/// `pub protocol` declaration carries (e.g. operator-spelled
-/// methods that the mangler hasn't yet had a chance to rewrite).
-fn appendZigIdentifier(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    text: []const u8,
-) !void {
-    // Conservative test: an identifier is "plain" if every char is
-    // [A-Za-z0-9_] and the first char is not a digit. Anything else
-    // gets `@"..."` quoting so the synthetic source stays valid
-    // Zig regardless of source-level Zap method-name choices.
-    var needs_quote: bool = text.len == 0 or std.ascii.isDigit(text[0]);
-    if (!needs_quote) {
-        for (text) |ch| {
-            const is_ident_char = std.ascii.isAlphanumeric(ch) or ch == '_';
-            if (!is_ident_char) {
-                needs_quote = true;
-                break;
-            }
-        }
-    }
-    // A Zig KEYWORD is lexically plain but still needs quoting —
-    // tagged-tuple-union variants are named by their Zap tags, and tags
-    // like `:continue` / `:error` collide with Zig's keyword set.
-    if (!needs_quote and std.zig.Token.keywords.get(text) != null) {
-        needs_quote = true;
-    }
-    if (!needs_quote) {
-        try buf.appendSlice(allocator, text);
-        return;
-    }
-    try buf.appendSlice(allocator, "@\"");
-    try buf.appendSlice(allocator, text);
-    try buf.appendSlice(allocator, "\"");
-}
-
-/// Emit the Zig source form of an IR `ZigType` for use inside a
-/// vtable function-pointer signature. The set of supported shapes
-/// matches Phase 1.2.5.a's resolver (`astTypeExprToZigTypeForProtocol`
-/// in `src/ir.zig`): primitives lower to their canonical Zig
-/// spelling (`i64`, `[]const u8`, `bool`, `void`); nominal struct
-/// references emit an `@import("<Name>").<Name>` form so Sema
-/// resolves the type to its file-IS-the-struct canonical identity;
-/// anything else falls back to `anytype` (the dispatch site only
-/// passes opaque pointers through here, so a partially-typed
-/// signature still compiles).
-fn appendZigTypeForVTable(
-    driver: *const ZirDriver,
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    zig_type: ir.ZigType,
-) std.mem.Allocator.Error!void {
-    switch (zig_type) {
-        .void => try buf.appendSlice(allocator, "void"),
-        .never => try buf.appendSlice(allocator, "noreturn"),
-        .bool_type => try buf.appendSlice(allocator, "bool"),
-        .i8 => try buf.appendSlice(allocator, "i8"),
-        .i16 => try buf.appendSlice(allocator, "i16"),
-        .i32 => try buf.appendSlice(allocator, "i32"),
-        .i64 => try buf.appendSlice(allocator, "i64"),
-        .i128 => try buf.appendSlice(allocator, "i128"),
-        .u8 => try buf.appendSlice(allocator, "u8"),
-        .u16 => try buf.appendSlice(allocator, "u16"),
-        .u32 => try buf.appendSlice(allocator, "u32"),
-        .u64 => try buf.appendSlice(allocator, "u64"),
-        .u128 => try buf.appendSlice(allocator, "u128"),
-        .f16 => try buf.appendSlice(allocator, "f16"),
-        .f32 => try buf.appendSlice(allocator, "f32"),
-        .f64 => try buf.appendSlice(allocator, "f64"),
-        .f80 => try buf.appendSlice(allocator, "f80"),
-        .f128 => try buf.appendSlice(allocator, "f128"),
-        .usize => try buf.appendSlice(allocator, "usize"),
-        .isize => try buf.appendSlice(allocator, "isize"),
-        // `String` lowers to Zig's `[]const u8` slice. `Atom`, in
-        // contrast, is an interned `u32` ID at runtime (see the `.atom`
-        // arms in `mapParamType`/`mapReturnType`/`emitImportedTypeRef`
-        // and the `const_atom` lowering). A vtable method slot whose
-        // protocol return type is `Atom` (e.g. `Error.kind`) MUST render
-        // as `u32` so it matches the impl method's actual `u32` return —
-        // rendering it as `[]const u8` makes Sema reject the per-impl
-        // adapter with `expected type '[]const u8', found 'u32'`.
-        .string => try buf.appendSlice(allocator, "[]const u8"),
-        .atom => try buf.appendSlice(allocator, "u32"),
-        .nil => try buf.appendSlice(allocator, "?void"),
-        .term => try buf.appendSlice(allocator, "zap_runtime.Term"),
-        // Protocol existential — the runtime fat-pointer carrier.
-        // Phase 1.2.5.b lowers every `protocol_constraint` TypeId
-        // through `typeIdToZigTypeWithStore` to this `.protocol_box`
-        // shape; the ZIR backend renders it as the runtime
-        // `ProtocolBox` extern struct regardless of which protocol
-        // the box is statically typed as (the dispatch-time cast to
-        // a concrete `<Protocol>VTable` is the consumption-site
-        // concern, handled by Phase 1.2.5.d).
-        .protocol_box => try buf.appendSlice(allocator, "zap_runtime.ProtocolBox"),
-        .struct_ref => |name| {
-            // The file-IS-the-struct emission lets us reach a nominal
-            // type by importing its name. A parametric UNION
-            // specialization (`Result_i64_String`, `Option_i64`),
-            // however, lives as `pub const <Name> = union(enum) {...};`
-            // INSIDE that file-struct, so the union type is one field
-            // deeper: `@import(name).name` — the same form the
-            // `.tagged_union` arm below, `emitStructTypeRef`, and the
-            // container-element path (`emitContainerElementTypeRef`)
-            // all use for the value + type-ref sides. A union spec can
-            // arrive here (rather than as `.tagged_union`) when it is
-            // bound to a generic type parameter — e.g. `EmptyStage(input,
-            // output)` instantiated with `output = Result(i64, String)`.
-            // Rendering it bare would name the WRAPPING file-struct,
-            // whose `List(FileStruct)` is a type DISTINCT from the value
-            // side's `List(Union)` — a mismatch that stays latent until
-            // generic-union list literals actually emit (a `Stage` whose
-            // `output` is a `Result`). Concrete (dotted) unions and
-            // plain structs keep the bare file import.
-            // Namespaced (dotted) names import their standalone
-            // dot-sanitized module — same layout rules as flat names.
-            const is_union_specialization = driver.findUnionDef(name) != null;
-            try buf.appendSlice(allocator, "@import(\"");
-            try appendDotSanitizedName(allocator, buf, name);
-            try buf.appendSlice(allocator, "\")");
-            if (is_union_specialization) {
-                try buf.appendSlice(allocator, ".");
-                try appendDotSanitizedName(allocator, buf, name);
-            }
-        },
-        .tagged_union => |name| {
-            try buf.appendSlice(allocator, "@import(\"");
-            try appendDotSanitizedName(allocator, buf, name);
-            try buf.appendSlice(allocator, "\").");
-            try appendDotSanitizedName(allocator, buf, name);
-        },
-        // A closure type renders as a Zig function-pointer type
-        // `*const fn(P...) Ret` — the runtime representation of a
-        // non-capturing closure value.
-        .function => |fn_type| {
-            try buf.appendSlice(allocator, "*const fn (");
-            for (fn_type.params, 0..) |param_type, i| {
-                if (i > 0) try buf.appendSlice(allocator, ", ");
-                try appendZigTypeForVTable(driver, allocator, buf, param_type);
-            }
-            try buf.appendSlice(allocator, ") ");
-            // Phase 4 — a raising devirtualized closure's bare-fn-ptr type
-            // carries the recoverable-raise error union on its return.
-            try appendVTableReturnType(driver, allocator, buf, fn_type.return_type.*, fn_type.raises);
-        },
-        // A Zap tuple renders as a Zig anonymous tuple type
-        // `struct { T0, T1, ... }`. This is the representation of a
-        // `Callable` method's `args` parameter (arity-as-tuple): a
-        // one-arg `{i64}` becomes `struct { i64 }`, a two-arg
-        // `{i64, String}` becomes `struct { i64, []const u8 }`, etc.
-        // Rendering it here lets a tuple-typed protocol method slot (the
-        // `call` slot of `Callable`) type-check against the per-impl
-        // adapter — a non-empty tuple value unifies with such a slot via
-        // Zig's structural positional-tuple coercion.
-        //
-        // The ZERO-element tuple `{}` (a zero-argument closure's `args`)
-        // is special: a separately written `struct {}` gets a distinct
-        // nominal identity at every emission site and the empty literal
-        // `.{}` will not coerce into it. Render it as the single canonical
-        // `zap_runtime.EmptyTuple` named type so the vtable slot, the
-        // dispatch helper, the per-impl adapter, the impl's `args :: {}`
-        // parameter, and the construction-site value all reference one
-        // shared nominal type and unify. (`zap_runtime` is imported at the
-        // top of every synthetic vtable source file.)
-        .tuple => |elements| {
-            if (elements.len == 0) {
-                try buf.appendSlice(allocator, "zap_runtime.EmptyTuple");
-            } else {
-                try buf.appendSlice(allocator, "struct { ");
-                for (elements, 0..) |elem, i| {
-                    if (i > 0) try buf.appendSlice(allocator, ", ");
-                    try appendZigTypeForVTable(driver, allocator, buf, elem);
-                }
-                try buf.appendSlice(allocator, " }");
-            }
-        },
-        // A Zap list value is the runtime flat-buffer cell pointer
-        // `?*const zap_runtime.List(T)` — the same value shape
-        // `emitContainerElementTypeRef` resolves via `List(T).empty()`.
-        // Rendering it here lets a `[element]`-typed protocol method
-        // slot type-check against the impl method's actual list
-        // return/param instead of degrading to `anytype` (invalid
-        // inside a vtable's fn-pointer field type).
-        .list => |element_type| {
-            try buf.appendSlice(allocator, "?*const zap_runtime.List(");
-            try appendZigTypeForVTable(driver, allocator, buf, element_type.*);
-            try buf.appendSlice(allocator, ")");
-        },
-        // A Zap map value is `?*const zap_runtime.Map(K, V)` — the
-        // map counterpart of the `.list` arm above.
-        .map => |map_type| {
-            try buf.appendSlice(allocator, "?*const zap_runtime.Map(");
-            try appendZigTypeForVTable(driver, allocator, buf, map_type.key.*);
-            try buf.appendSlice(allocator, ", ");
-            try appendZigTypeForVTable(driver, allocator, buf, map_type.value.*);
-            try buf.appendSlice(allocator, ")");
-        },
-        .optional => |inner| {
-            try buf.appendSlice(allocator, "?");
-            try appendZigTypeForVTable(driver, allocator, buf, inner.*);
-        },
-        .ptr => |pointee| {
-            try buf.appendSlice(allocator, "*const ");
-            try appendZigTypeForVTable(driver, allocator, buf, pointee.*);
-        },
-        else => try buf.appendSlice(allocator, "anytype"),
-    }
-}
-
-/// Render a protocol-method vtable slot's RETURN type, surfacing the
-/// recoverable-raise error union when the (joined) method effect is raising.
-/// Phase 4 (effect by inference): a boxed `Callable` whose instantiation
-/// ADMITS a raiser dispatches through a `call` slot typed
-/// `error{ZapRaise}!T`. The recoverable-raise plumbing models that union as
-/// `anyerror!T` everywhere else (the fork's `set_error_union_return_type`
-/// builds `error_union_type{anyerror, payload}`; `unwrap_error_union` at the
-/// dispatch site unwraps an `anyerror` payload), so the vtable slot, the
-/// dispatch helper, and every per-impl adapter render `anyerror!` + the
-/// payload to stay ABI-compatible with the impl method's actual return and
-/// with the call-site unwrap. A pure (`raises == false`) slot renders the
-/// payload type unchanged — no spurious error union.
-fn appendVTableReturnType(
-    driver: *const ZirDriver,
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    zig_type: ir.ZigType,
-    raises: bool,
-) std.mem.Allocator.Error!void {
-    if (raises) try buf.appendSlice(allocator, "anyerror!");
-    try appendZigTypeForVTable(driver, allocator, buf, zig_type);
-}
-
 /// Compare two Zap module names treating `.` and `_` as equivalent
 /// separators. `ir.Function.struct_name` carries the underscore-mangled
 /// form (`Zest_Runner`) while protocol-vtable instance defs carry the
@@ -1012,84 +689,6 @@ fn vtableReturnGlueReusesCell(glue: ir.VTableReturnGlue) bool {
             if (vtableReturnGlueReusesCell(element_glue)) break true;
         } else false,
     };
-}
-
-/// Emit the cell write-back statements for every reuse position in the
-/// glue plan: `inner.* = impl_result[i];`. Runs BEFORE the return
-/// expression so the re-wrapped receiver cell already holds the
-/// returned next state.
-fn appendVTableGlueWriteBacks(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    glue: ir.VTableReturnGlue,
-    source_expr: []const u8,
-) std.mem.Allocator.Error!void {
-    switch (glue) {
-        .direct => {},
-        .box => |box_glue| if (box_glue.reuse_receiver_cell) {
-            try buf.appendSlice(allocator, "    inner.* = ");
-            try buf.appendSlice(allocator, source_expr);
-            try buf.appendSlice(allocator, ";\n");
-        },
-        .tuple => |element_glues| for (element_glues, 0..) |element_glue, index| {
-            const element_expr = try std.fmt.allocPrint(allocator, "{s}[{d}]", .{ source_expr, index });
-            defer allocator.free(element_expr);
-            try appendVTableGlueWriteBacks(allocator, buf, element_glue, element_expr);
-        },
-    }
-}
-
-/// Emit the adapter's return expression for a glue plan, transforming
-/// the impl result (`source_expr`) into the slot's boxed shape:
-///   * `.direct` — the source expression verbatim.
-///   * `.box` with cell reuse — re-wrap the receiver's own cell (the
-///     write-back already stored the next state there) with this
-///     instance's vtable.
-///   * `.box` fresh — heap-allocate an inner cell for the returned
-///     concrete value and wrap it with the position's impl vtable
-///     (`boxAsProtocol(allocAny(...), vtable_addr())` — the same
-///     construction the IR-level `box_as_protocol` lowering emits).
-///   * `.tuple` — a positional tuple literal of recursively-glued
-///     elements, coercing into the slot's tuple return type.
-fn appendVTableGlueExpr(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    glue: ir.VTableReturnGlue,
-    source_expr: []const u8,
-    self_instance_name: []const u8,
-) std.mem.Allocator.Error!void {
-    switch (glue) {
-        .direct => try buf.appendSlice(allocator, source_expr),
-        .box => |box_glue| {
-            if (box_glue.reuse_receiver_cell) {
-                try buf.appendSlice(allocator, "zap_runtime.ProtocolBox{ .data_ptr = data_ptr, .vtable = vtable_addr() }");
-                return;
-            }
-            try buf.appendSlice(allocator, "zap_runtime.ArcRuntime.boxAsProtocol(zap_runtime.ArcRuntime.allocAny(@TypeOf(");
-            try buf.appendSlice(allocator, source_expr);
-            try buf.appendSlice(allocator, "), std.heap.page_allocator, ");
-            try buf.appendSlice(allocator, source_expr);
-            try buf.appendSlice(allocator, "), ");
-            if (std.mem.eql(u8, box_glue.vtable_instance_name, self_instance_name)) {
-                try buf.appendSlice(allocator, "vtable_addr()");
-            } else {
-                try buf.appendSlice(allocator, "@import(\"");
-                try buf.appendSlice(allocator, box_glue.vtable_instance_name);
-                try buf.appendSlice(allocator, "\").vtable_addr()");
-            }
-            try buf.appendSlice(allocator, ")");
-        },
-        .tuple => |element_glues| {
-            try buf.appendSlice(allocator, ".{ ");
-            for (element_glues, 0..) |element_glue, index| {
-                if (index > 0) try buf.appendSlice(allocator, ", ");
-                const element_expr = try std.fmt.allocPrint(allocator, "{s}[{d}]", .{ source_expr, index });
-                defer allocator.free(element_expr);
-                try appendVTableGlueExpr(allocator, buf, element_glue, element_expr, self_instance_name);
-            }
-            try buf.appendSlice(allocator, " }");
-        },
-    }
 }
 
 /// Map a primitive Zap type to a well-known ZIR type Ref.
@@ -2384,8 +1983,14 @@ pub const ZirDriver = struct {
             .function => |fn_type| return try self.emitFuncPtrTypeRef(fn_type),
             // void/nil/never should not appear as tuple elements
             .void, .nil, .never => return error.EmitFailed,
+            // A nominal union/enum type (parametric specialization or
+            // namespaced declaration): `emitStructTypeRef` resolves the
+            // one-deeper `@import("<Name>").<Name>` form — used by the
+            // typed specialization emission (P0-08) for nested-union
+            // variant payloads.
+            .tagged_union => |name| return try self.emitStructTypeRef(name),
             // Types that don't have runtime representations as tuple elements yet
-            .tagged_union, .any => return error.EmitFailed,
+            .any => return error.EmitFailed,
             // Primitives are handled above by mapReturnType — they never reach here
             .bool_type,
             .i8,
@@ -2878,67 +2483,692 @@ pub const ZirDriver = struct {
         return .foreign;
     }
 
-    /// Emit a synthetic top-level Zig source file for a per-instantiation
-    /// `union_def` or `enum_def` TypeDef whose name is a top-level
-    /// mangled form (e.g. `Option_i64`, `Color_Foo`). The file content
-    /// is a single `pub const <Name> = union(enum) { ... };` or
-    /// `pub const <Name> = enum { ... };` declaration so consumers can
-    /// reach the type via `@import("<Name>").<Name>`.
+    /// Emit a per-instantiation `union_def` or `enum_def` TypeDef as a
+    /// typed ZIR module: `pub const <Name> = union(enum) { ... };` or
+    /// `pub const <Name> = enum { ... };` built entirely through the
+    /// typed declaration C-ABI, so consumers resolve
+    /// `@import("<Name>").<Name>` to one nominal type (see Step 3.6 in
+    /// `buildProgram`).
     ///
-    /// This complements Step 3.5 (`struct_def` synthetic files) — the
-    /// IR layer already emits `union_def`/`enum_def` TypeDefs for every
-    /// `.applied { base, args }` parametric specialization in
-    /// `populateAppliedSpecializations`, but the ZIR layer would
-    /// otherwise drop them. With this step in place, the consistent
-    /// threading rule for `union_init` becomes "always use
-    /// `emitStructTypeRef(ui.union_type)` — the type exists at ZIR".
-    fn emitSpecializationSourceFile(
+    /// P0-08: this REPLACES the synthetic-source text emission. Variant
+    /// names cross the C-ABI as length-delimited byte strings stored in
+    /// ZIR string_bytes — arbitrary bytes (quotes, newlines, braces from
+    /// quoted-atom tags or macro-interned atoms) are DATA end to end,
+    /// never reinterpreted as backend token structure.
+    fn emitSpecializationDeclarations(
         self: *ZirDriver,
         c: *ZirContext,
         type_def: ir.TypeDef,
     ) !void {
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer buf.deinit(self.allocator);
-
-        try renderSpecializationSourceFileBody(self.allocator, &buf, type_def);
-        if (buf.items.len == 0) return; // type_def kind not handled
-
-        // Module names are the dot-sanitized form of the type name — a
-        // namespaced declaration (`Socket.Recv`) registers its standalone
-        // module as `Socket_Recv` (see `structToImportName`).
-        const name_z = try self.allocator.dupeZ(u8, type_def.name);
-        for (name_z) |*name_ch| {
-            if (name_ch.* == '.') name_ch.* = '_';
+        switch (type_def.kind) {
+            .union_def, .enum_def => {},
+            else => return, // type_def kind not handled
         }
-        defer self.allocator.free(name_z);
 
-        dumpSyntheticSourceIfRequested(name_z, buf.items.ptr, @intCast(buf.items.len));
-        if (zir_compilation_add_struct_source(
-            c,
-            name_z,
-            buf.items.ptr,
-            @intCast(buf.items.len),
-        ) != 0) {
+        // The declaration name inside the module is the dot-sanitized
+        // form of the type name — the same string the module registers
+        // under (`Socket.Recv` → module + const `Socket_Recv`).
+        var module_name_buf: [256]u8 = undefined;
+        const module_name = structToImportName(type_def.name, &module_name_buf);
+
+        const module_handle = zir_builder_create() orelse return error.ZirCreateFailed;
+        var struct_scope = StructEmissionScope.enter(self, module_handle, module_name);
+        defer struct_scope.deinit();
+
+        // The `zap_runtime` namespace alias declaration, carried when any
+        // variant's payload references the runtime namespace — the same
+        // condition (and declaration) the deleted text emission produced.
+        if (type_def.kind == .union_def) {
+            for (type_def.kind.union_def.variants) |variant| {
+                if (variant.payload_type) |payload_type| {
+                    if (zigTypeReferencesRuntime(payload_type)) {
+                        try self.emitZapRuntimeAliasDecl();
+                        break;
+                    }
+                }
+            }
+        }
+
+        switch (type_def.kind) {
+            .union_def => |def| {
+                if (zir_builder_begin_union_decl(module_handle, module_name.ptr, @intCast(module_name.len)) != 0)
+                    return error.EmitFailed;
+                for (def.variants) |variant| {
+                    const payload_type = variant.payload_type orelse {
+                        // Unit variant — the payload-less `Name,` shape:
+                        // no type body at all (Sema defaults the payload
+                        // type to `void`), matching AstGen exactly.
+                        if (zir_builder_union_decl_field_untyped(module_handle, variant.name.ptr, @intCast(variant.name.len)) != 0)
+                            return error.EmitFailed;
+                        continue;
+                    };
+                    if (payload_type == .void) {
+                        if (zir_builder_union_decl_field_untyped(module_handle, variant.name.ptr, @intCast(variant.name.len)) != 0)
+                            return error.EmitFailed;
+                        continue;
+                    }
+                    const simple = mapReturnType(payload_type);
+                    if (simple != 0) {
+                        if (zir_builder_union_decl_field_static(module_handle, variant.name.ptr, @intCast(variant.name.len), simple) != 0)
+                            return error.EmitFailed;
+                        continue;
+                    }
+                    // Compound payload (nominal struct, nested union,
+                    // tuple, list, map, optional, fn-ptr, protocol box):
+                    // build the payload type through type instructions in
+                    // a transient field-type body.
+                    self.pending_ret_ty_untracked.clearRetainingCapacity();
+                    if (zir_builder_begin_union_decl_field_body(module_handle, variant.name.ptr, @intCast(variant.name.len)) != 0)
+                        return error.EmitFailed;
+                    const payload_ref = self.emitImportedTypeRef(payload_type) catch |err| {
+                        _ = zir_builder_end_union_decl_field_body(module_handle, @intFromEnum(Zir.Inst.Ref.void_value));
+                        return err;
+                    };
+                    try self.trackPendingUntrackedIntoActiveBody();
+                    if (zir_builder_end_union_decl_field_body(module_handle, payload_ref) != 0)
+                        return error.EmitFailed;
+                }
+                if (zir_builder_end_union_decl(module_handle) != 0)
+                    return error.EmitFailed;
+            },
+            .enum_def => |def| {
+                if (zir_builder_begin_enum_decl(module_handle, module_name.ptr, @intCast(module_name.len)) != 0)
+                    return error.EmitFailed;
+                for (def.variants) |variant_name| {
+                    if (zir_builder_enum_decl_field(module_handle, variant_name.ptr, @intCast(variant_name.len)) != 0)
+                        return error.EmitFailed;
+                }
+                if (zir_builder_end_enum_decl(module_handle) != 0)
+                    return error.EmitFailed;
+            },
+            else => unreachable,
+        }
+
+        const module_name_z = try self.allocator.dupeZ(u8, module_name);
+        defer self.allocator.free(module_name_z);
+        if (zir_builder_inject_struct(module_handle, c, module_name_z) != 0)
             return error.ZirInjectionFailed;
+        struct_scope.markConsumedByInjection();
+    }
+
+    // -------------------------------------------------------------------
+    // P0-08 typed protocol vtable emission (families 2 and 3)
+    //
+    // Every per-protocol vtable type and per-impl vtable instance is built
+    // exclusively through the typed declaration C-ABI — no synthetic Zig
+    // source is ever rendered, staged, or re-parsed. Names cross the
+    // C-ABI only as length-delimited byte strings stored in ZIR
+    // string_bytes; types cross only as type instructions.
+    // -------------------------------------------------------------------
+
+    /// Track every untracked type-construction instruction recorded by
+    /// `mapTupleElementType` into `pending_ret_ty_untracked` (tuple_decl
+    /// instructions, emitted untracked by design) into the
+    /// currently-active synthetic body, then clear the pending list.
+    /// Required wherever a synthetic type body's terminating break
+    /// transitively references those instructions — a union variant's
+    /// payload body or a named-struct field's type body — or Sema's
+    /// per-body `inst_map` cannot resolve them.
+    fn trackPendingUntrackedIntoActiveBody(self: *ZirDriver) BuildError!void {
+        for (self.pending_ret_ty_untracked.items) |idx| {
+            if (zir_builder_track_body_inst(self.handle, idx) != 0)
+                return error.EmitFailed;
+        }
+        self.pending_ret_ty_untracked.clearRetainingCapacity();
+    }
+
+    /// Append the pending untracked indices to an explicit support list
+    /// (param-type bodies and custom ret_ty bodies hand the fork an
+    /// explicit instruction list rather than tracking into the active
+    /// body), then clear the pending list.
+    fn appendPendingUntrackedTo(self: *ZirDriver, support: *std.ArrayListUnmanaged(u32)) BuildError!void {
+        try support.appendSlice(self.allocator, self.pending_ret_ty_untracked.items);
+        self.pending_ret_ty_untracked.clearRetainingCapacity();
+    }
+
+    /// Declare a compound (instruction-computed) return type on the
+    /// active function: emit the type, harvest its instructions plus any
+    /// pending untracked tuple_decls into the ret_ty body, and route
+    /// through `set_custom_return_type`.
+    fn setSyntheticCustomReturnType(self: *ZirDriver, zig_type: ir.ZigType) BuildError!void {
+        var support: std.ArrayListUnmanaged(u32) = .empty;
+        defer support.deinit(self.allocator);
+        self.pending_ret_ty_untracked.clearRetainingCapacity();
+        const before = zir_builder_get_body_inst_count(self.handle);
+        const type_ref = try self.emitImportedTypeRef(zig_type);
+        try self.captureBodyInsts(before, &support);
+        try self.appendPendingUntrackedTo(&support);
+        const result_inst = zir_builder_ref_to_inst_index(self.handle, type_ref);
+        if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
+        if (zir_builder_set_custom_return_type(
+            self.handle,
+            support.items.ptr,
+            @intCast(support.items.len),
+            result_inst,
+        ) != 0) return error.EmitFailed;
+    }
+
+    /// The C-ABI calling-convention selector for `callconv(.c)`:
+    /// `@intFromEnum(std.builtin.CallingConvention.c) + 1` (0 would mean
+    /// the default convention).
+    const callconv_c_abi: u32 = @as(u32, @intFromEnum(std.builtin.CallingConvention.c)) + 1;
+
+    /// `?*anyopaque` — the type-erased vtable receiver. The mutable
+    /// pointer layer must be explicit: `?anyopaque` is not a legal type.
+    fn emitErasedReceiverType(self: *ZirDriver) BuildError!u32 {
+        const ptr_ref = zir_builder_emit_single_ptr_type(self.handle, @intFromEnum(Zir.Inst.Ref.anyopaque_type), 1);
+        if (ptr_ref == error_ref) return error.EmitFailed;
+        const opt_ref = zir_builder_emit_optional_type(self.handle, ptr_ref);
+        if (opt_ref == error_ref) return error.EmitFailed;
+        return opt_ref;
+    }
+
+    /// `?*const anyopaque` — the erased vtable-pointer carrier type
+    /// (`vtable_addr`'s return and the `vtable_eq` comparison shape).
+    fn emitErasedConstPtrType(self: *ZirDriver) BuildError!u32 {
+        const ptr_ref = zir_builder_emit_single_ptr_type(self.handle, @intFromEnum(Zir.Inst.Ref.anyopaque_type), 0);
+        if (ptr_ref == error_ref) return error.EmitFailed;
+        const opt_ref = zir_builder_emit_optional_type(self.handle, ptr_ref);
+        if (opt_ref == error_ref) return error.EmitFailed;
+        return opt_ref;
+    }
+
+    /// `@import("zap_runtime")` as a value/type namespace reference.
+    fn emitZapRuntimeImport(self: *ZirDriver) BuildError!u32 {
+        const ref = zir_builder_emit_import(self.handle, "zap_runtime", 11);
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// `zap_runtime.<field>` — one field access on the runtime namespace.
+    fn emitZapRuntimeField(self: *ZirDriver, field_name: []const u8) BuildError!u32 {
+        const runtime_import = try self.emitZapRuntimeImport();
+        return self.emitFieldValOf(runtime_import, field_name);
+    }
+
+    /// `std.heap.page_allocator`.
+    fn emitStdPageAllocator(self: *ZirDriver) BuildError!u32 {
+        const std_mod = zir_builder_emit_import(self.handle, "std".ptr, 3);
+        if (std_mod == error_ref) return error.EmitFailed;
+        const heap_ns = try self.emitFieldValOf(std_mod, "heap");
+        return self.emitFieldValOf(heap_ns, "page_allocator");
+    }
+
+    /// `object.<name>` as a ZIR field-val instruction.
+    fn emitFieldValOf(self: *ZirDriver, object: u32, name: []const u8) BuildError!u32 {
+        const ref = zir_builder_emit_field_val(self.handle, object, name.ptr, @intCast(name.len));
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// `callee(args...)` as a ZIR call instruction.
+    fn emitCallRefOf(self: *ZirDriver, callee: u32, args: []const u32) BuildError!u32 {
+        const ref = zir_builder_emit_call_ref(self.handle, callee, args.ptr, @intCast(args.len));
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// `*const <decl_name>` — a const single pointer to a declaration in
+    /// the current module (the recovered vtable type of the
+    /// `@ptrCast(@alignCast(...))` casts).
+    fn emitConstPtrToDeclType(self: *ZirDriver, decl_name: []const u8) BuildError!u32 {
+        const decl_type = zir_builder_emit_decl_val(self.handle, decl_name.ptr, @intCast(decl_name.len));
+        if (decl_type == error_ref) return error.EmitFailed;
+        const ptr_ref = zir_builder_emit_single_ptr_type(self.handle, decl_type, 0);
+        if (ptr_ref == error_ref) return error.EmitFailed;
+        return ptr_ref;
+    }
+
+    /// `@ptrCast(@alignCast(operand))` — the erased-pointer recovery cast
+    /// every vtable helper and adapter performs.
+    fn emitPtrAlignCast(self: *ZirDriver, dest_type: u32, operand: u32) BuildError!u32 {
+        const ref = zir_builder_emit_ptr_cast_full(self.handle, 0b00011, dest_type, operand);
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// A type ref usable at vtable slot/return/param positions. Handles
+    /// the shapes `emitImportedTypeRef` rejects (void / nil / noreturn)
+    /// with the same spellings the deleted text renderer used; `any`
+    /// lowers to the generic `anytype` ref (`.none`) — at fn-pointer
+    /// positions the fork emits an untyped (`param_anytype`) parameter
+    /// or a generic (`-> anytype`) return for it.
+    fn emitVTableTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
+        switch (zig_type) {
+            .void => return @intFromEnum(Zir.Inst.Ref.void_type),
+            .never => return @intFromEnum(Zir.Inst.Ref.noreturn_type),
+            .any => return @intFromEnum(Zir.Inst.Ref.none),
+            .nil => {
+                const opt_ref = zir_builder_emit_optional_type(self.handle, @intFromEnum(Zir.Inst.Ref.void_type));
+                if (opt_ref == error_ref) return error.EmitFailed;
+                return opt_ref;
+            },
+            else => return self.emitImportedTypeRef(zig_type),
         }
     }
 
-    /// Emit a synthetic top-level Zig source file for a
-    /// `protocol_vtable_def` TypeDef. The file declares the
-    /// per-protocol vtable struct type as the file's main
-    /// (root-named) constant, so consumers reach it via
-    /// `@import("<Protocol>VTable").<Protocol>VTable`. The
-    /// receiver is type-erased to `?*anyopaque`; other params
-    /// and return types use the IR-side ZigType-to-string
-    /// lowering so primitives like `String`/`i64`/`Atom` round-
-    /// trip to their canonical Zig forms (`[]const u8`,
-    /// `i64`, `[]const u8`).
-    ///
-    /// Phase 1.2.5.a emits only the type — Phase 1.2.5.d will
-    /// teach the consumption-site lowering to cast
-    /// `ProtocolBox.vtable` back to `*const <Protocol>VTable`
-    /// and dispatch through the named slots.
-    fn emitProtocolVTableSourceFile(
+    /// Emit a function parameter whose type may be instruction-computed.
+    /// Compound type instructions are harvested into the param's own
+    /// (self-contained) type body so Nav analysis resolves them before
+    /// the runtime body exists — the same contract `emitTypedParam`
+    /// follows.
+    fn emitParamOfZigType(self: *ZirDriver, name: []const u8, zig_type: ir.ZigType) BuildError!u32 {
+        // `any` — an untyped (`anytype`) parameter: the fork's `addParam`
+        // treats `.none` as anytype directly, no type body needed.
+        if (zig_type == .any) {
+            const ref = zir_builder_emit_param(self.handle, name.ptr, @intCast(name.len), @intFromEnum(Zir.Inst.Ref.none));
+            if (ref == error_ref) return error.EmitFailed;
+            return ref;
+        }
+        const simple = mapReturnType(zig_type);
+        if (simple != 0) {
+            const ref = zir_builder_emit_param(self.handle, name.ptr, @intCast(name.len), simple);
+            if (ref == error_ref) return error.EmitFailed;
+            return ref;
+        }
+        var support: std.ArrayListUnmanaged(u32) = .empty;
+        defer support.deinit(self.allocator);
+        self.pending_ret_ty_untracked.clearRetainingCapacity();
+        const before = zir_builder_get_body_inst_count(self.handle);
+        const type_ref = try self.emitVTableTypeRef(zig_type);
+        try self.captureBodyInsts(before, &support);
+        try self.appendPendingUntrackedTo(&support);
+        const ref = zir_builder_emit_param_type_body(
+            self.handle,
+            name.ptr,
+            @intCast(name.len),
+            support.items.ptr,
+            @intCast(support.items.len),
+            type_ref,
+        );
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// `box: zap_runtime.ProtocolBox` as a synthetic helper parameter.
+    fn emitVTableBoxParam(self: *ZirDriver, name: []const u8) BuildError!u32 {
+        const ref = zir_builder_emit_param_imported_type(self.handle, name.ptr, @intCast(name.len), "zap_runtime".ptr, 11, "ProtocolBox".ptr, 11);
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// `data_ptr: ?*anyopaque` as a parameter (self-contained type body).
+    fn emitErasedDataPtrParam(self: *ZirDriver) BuildError!u32 {
+        var support: std.ArrayListUnmanaged(u32) = .empty;
+        defer support.deinit(self.allocator);
+        const before = zir_builder_get_body_inst_count(self.handle);
+        const type_ref = try self.emitErasedReceiverType();
+        try self.captureBodyInsts(before, &support);
+        const ref = zir_builder_emit_param_type_body(
+            self.handle,
+            "data_ptr".ptr,
+            8,
+            support.items.ptr,
+            @intCast(support.items.len),
+            type_ref,
+        );
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
+    }
+
+    /// Declare the return type of a synthetic vtable helper/adapter:
+    /// primitives ride the scalar ref passed to `begin_func`; compound
+    /// types are captured into the ret_ty body via
+    /// `set_custom_return_type`; `raises` wraps the established payload
+    /// in the recoverable-raise error union (`anyerror!T` at the ZIR
+    /// level) exactly as the deleted text renderer spelled it.
+    fn setSyntheticReturnType(self: *ZirDriver, zig_type: ir.ZigType, raises: bool) BuildError!void {
+        if (zig_type == .any) {
+            // `-> anytype` — a generic (inferred) return, the legal typed
+            // shape for the generic protocol slots the text renderer
+            // spelled as `anytype` (Concatenable.concat). The fn-ptr
+            // slots carry the same genericity through `.none` refs; an
+            // inferred-error-union wrap over a generic payload has no
+            // consumer (no raising generic-return protocol method
+            // exists), so `raises` composes nothing here.
+            if (zir_builder_set_generic_return_type(self.handle) != 0)
+                return error.EmitFailed;
+            return;
+        }
+        if (zig_type == .nil) {
+            // `?void` — the text renderer's spelling of a nil return.
+            if (zir_builder_set_optional_return_type(self.handle) != 0)
+                return error.EmitFailed;
+        } else if (zig_type != .void and mapReturnType(zig_type) == 0) {
+            try self.setSyntheticCustomReturnType(zig_type);
+        }
+        if (raises) {
+            const err_name = "ZapRaise";
+            if (zir_builder_set_error_union_return_type(self.handle, err_name.ptr, @intCast(err_name.len)) != 0)
+                return error.EmitFailed;
+        }
+    }
+
+    /// Open a synthetic vtable function with its return type declared.
+    fn beginSyntheticFunc(self: *ZirDriver, name: []const u8, ret: ir.ZigType, raises: bool) BuildError!void {
+        if (zir_builder_begin_func(self.handle, name.ptr, @intCast(name.len), mapReturnType(ret)) != 0)
+            return error.EmitFailed;
+        try self.setSyntheticReturnType(ret, raises);
+    }
+
+    /// Emit the `const zap_runtime = @import("zap_runtime");` namespace
+    /// alias declaration the deleted text emissions carried, preserving
+    /// the module's declaration inventory (a payload's type body still
+    /// carries its own import instruction — the alias is declaration
+    /// parity, not a resolution dependency).
+    fn emitZapRuntimeAliasDecl(self: *ZirDriver) BuildError!void {
+        if (zir_builder_begin_const_decl(self.handle, "zap_runtime".ptr, 11) != 0)
+            return error.EmitFailed;
+        const runtime_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
+        if (runtime_import == error_ref) return error.EmitFailed;
+        if (zir_builder_end_const_decl(self.handle, runtime_import) != 0)
+            return error.EmitFailed;
+    }
+
+    /// Emit a `const <alias> = @import("<module>");` namespace alias
+    /// declaration (the VTableMod / TargetMod / ImplMod / std aliases of
+    /// the deleted instance-module text emission).
+    fn emitImportAliasDecl(self: *ZirDriver, alias: []const u8, module_name: []const u8) BuildError!void {
+        if (zir_builder_begin_const_decl(self.handle, alias.ptr, @intCast(alias.len)) != 0)
+            return error.EmitFailed;
+        const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
+        if (import_ref == error_ref) return error.EmitFailed;
+        if (zir_builder_end_const_decl(self.handle, import_ref) != 0)
+            return error.EmitFailed;
+    }
+
+    /// True when a payload type references the `zap_runtime` namespace
+    /// (protocol box, Term, runtime containers, or any composite
+    /// containing one) — the condition under which the deleted text
+    /// emission carried the `zap_runtime` alias declaration.
+    fn zigTypeReferencesRuntime(zig_type: ir.ZigType) bool {
+        return switch (zig_type) {
+            .protocol_box, .term, .list, .map => true,
+            .optional, .ptr => |inner| zigTypeReferencesRuntime(inner.*),
+            .tuple => |elements| blk: {
+                for (elements) |element| {
+                    if (zigTypeReferencesRuntime(element)) break :blk true;
+                }
+                break :blk false;
+            },
+            .function => |fn_type| blk: {
+                if (zigTypeReferencesRuntime(fn_type.return_type.*)) break :blk true;
+                for (fn_type.params) |param| {
+                    if (zigTypeReferencesRuntime(param)) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    /// `*const fn (data_ptr: ?*anyopaque, arg0: T0, ...) RT` — one
+    /// vtable method-slot type (default calling convention; see the
+    /// plain-struct rationale in `emitProtocolVTableDeclaration`).
+    fn emitVTableSlotFnPtrType(self: *ZirDriver, method: ir.ProtocolVTableMethod) BuildError!u32 {
+        var param_refs: std.ArrayListUnmanaged(u32) = .empty;
+        defer param_refs.deinit(self.allocator);
+        try param_refs.append(self.allocator, try self.emitErasedReceiverType());
+        for (method.extra_param_types) |param_zt| {
+            try param_refs.append(self.allocator, try self.emitVTableTypeRef(param_zt));
+        }
+        var return_ref = try self.emitVTableTypeRef(method.return_type);
+        if (method.raises) {
+            return_ref = zir_builder_emit_error_union_type(self.handle, @intFromEnum(Zir.Inst.Ref.anyerror_type), return_ref);
+            if (return_ref == error_ref) return error.EmitFailed;
+        }
+        const slot_type = zir_builder_emit_func_ptr_type(self.handle, param_refs.items.ptr, @intCast(param_refs.items.len), return_ref);
+        if (slot_type == error_ref) return error.EmitFailed;
+        try self.trackPendingUntrackedIntoActiveBody();
+        return slot_type;
+    }
+
+    /// The typed layout guard: semantics identical to the source form
+    /// `comptime { std.debug.assert(@offsetOf(<Name>, "__box_header__") == 0); }`
+    /// — a comptime-known-false offset fails the compilation with the
+    /// same authority.
+    fn emitVTableLayoutGuard(self: *ZirDriver, module_name: []const u8) BuildError!void {
+        if (zir_builder_begin_comptime_decl(self.handle) != 0)
+            return error.EmitFailed;
+        const vtable_type = zir_builder_emit_decl_val(self.handle, module_name.ptr, @intCast(module_name.len));
+        if (vtable_type == error_ref) return error.EmitFailed;
+        const header_offset = zir_builder_emit_offset_of(self.handle, vtable_type, "__box_header__");
+        if (header_offset == error_ref) return error.EmitFailed;
+        const zero = zir_builder_emit_int(self.handle, 0);
+        if (zero == error_ref) return error.EmitFailed;
+        const offset_is_zero = zir_builder_emit_binop(self.handle, @intFromEnum(Zir.Inst.Tag.cmp_eq), header_offset, zero);
+        if (offset_is_zero == error_ref) return error.EmitFailed;
+        const std_mod = zir_builder_emit_import(self.handle, "std".ptr, 3);
+        if (std_mod == error_ref) return error.EmitFailed;
+        const debug_ns = try self.emitFieldValOf(std_mod, "debug");
+        const assert_fn = try self.emitFieldValOf(debug_ns, "assert");
+        const assert_args = [_]u32{offset_is_zero};
+        _ = try self.emitCallRefOf(assert_fn, &assert_args);
+        if (zir_builder_end_comptime_decl(self.handle) != 0)
+            return error.EmitFailed;
+    }
+
+    /// Copy the most recent capture into driver-owned memory and close
+    /// the capture. Mirrors `emitGuardBlock`'s handling of the reused
+    /// capture buffer.
+    fn endCaptureOwned(self: *ZirDriver, out: *std.ArrayListUnmanaged(u32)) BuildError!void {
+        var capture_len: u32 = 0;
+        const capture_ptr = self.endCapture(&capture_len);
+        try out.appendSlice(self.allocator, capture_ptr[0..capture_len]);
+    }
+
+    /// `drop(box)` / `retain(box)` — the type-erased box release/retain
+    /// helpers. `None` boxes (data_ptr=null, vtable=null) are no-ops.
+    fn emitVTableDropRetainHelper(self: *ZirDriver, module_name: []const u8, comptime slot_name: [:0]const u8) BuildError!void {
+        // pub fn <slot>(box: zap_runtime.ProtocolBox) void {
+        //     if (box.vtable) |vt_erased| {
+        //         const vt: *const <Name> = @ptrCast(@alignCast(vt_erased));
+        //         vt.__box_header__.<slot>(box.data_ptr);
+        //     }
+        // }
+        if (zir_builder_begin_func(self.handle, slot_name.ptr, slot_name.len, 0) != 0)
+            return error.EmitFailed;
+        const box_ref = try self.emitVTableBoxParam("box");
+
+        const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
+        const vtable_non_null = zir_builder_emit_is_non_null(self.handle, box_vtable);
+        if (vtable_non_null == error_ref) return error.EmitFailed;
+
+        self.beginCapture();
+        var capture_open = true;
+        errdefer if (capture_open) self.discardCapture();
+
+        const vt_erased = zir_builder_emit_optional_payload(self.handle, box_vtable);
+        if (vt_erased == error_ref) return error.EmitFailed;
+        const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
+        const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
+        const header = try self.emitFieldValOf(vt, "__box_header__");
+        const slot_fn = try self.emitFieldValOf(header, slot_name);
+        const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
+        _ = try self.emitCallRefOf(slot_fn, &.{data_ptr});
+
+        var then_insts: std.ArrayListUnmanaged(u32) = .empty;
+        defer then_insts.deinit(self.allocator);
+        try self.endCaptureOwned(&then_insts);
+        capture_open = false;
+
+        const empty = [_]u32{};
+        if (zir_builder_emit_cond_branch_with_bodies(self.handle, vtable_non_null, then_insts.items.ptr, @intCast(then_insts.items.len), &empty, 0) != 0)
+            return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// `clone(box)` — deep-clone the box's inner value into a NEW box
+    /// that owns the independent inner and reuses the same (static
+    /// `.rodata`) vtable pointer. `None` boxes clone to themselves.
+    fn emitVTableCloneHelper(self: *ZirDriver, module_name: []const u8) BuildError!void {
+        // pub fn clone(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {
+        //     if (box.data_ptr == null) return box;
+        //     if (box.vtable) |vt_erased| {
+        //         const vt: *const <Name> = @ptrCast(@alignCast(vt_erased));
+        //         return .{ .data_ptr = vt.__box_header__.clone(box.data_ptr), .vtable = box.vtable };
+        //     }
+        //     return box;
+        // }
+        if (zir_builder_begin_func(self.handle, "clone".ptr, 5, 0) != 0)
+            return error.EmitFailed;
+        if (zir_builder_set_imported_return_type(self.handle, "zap_runtime".ptr, 11, "ProtocolBox".ptr, 11) != 0)
+            return error.EmitFailed;
+        const box_ref = try self.emitVTableBoxParam("box");
+
+        // if (box.data_ptr == null) return box;
+        const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
+        const data_is_null = zir_builder_emit_binop(self.handle, @intFromEnum(Zir.Inst.Tag.cmp_eq), data_ptr, @intFromEnum(Zir.Inst.Ref.null_value));
+        if (data_is_null == error_ref) return error.EmitFailed;
+        if (zir_builder_emit_cond_return(self.handle, data_is_null, box_ref) != 0)
+            return error.EmitFailed;
+
+        // if (box.vtable) |vt_erased| { return .{ ... }; }
+        const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
+        const vtable_non_null = zir_builder_emit_is_non_null(self.handle, box_vtable);
+        if (vtable_non_null == error_ref) return error.EmitFailed;
+
+        self.beginCapture();
+        var capture_open = true;
+        errdefer if (capture_open) self.discardCapture();
+
+        const vt_erased = zir_builder_emit_optional_payload(self.handle, box_vtable);
+        if (vt_erased == error_ref) return error.EmitFailed;
+        const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
+        const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
+        const header = try self.emitFieldValOf(vt, "__box_header__");
+        const clone_fn = try self.emitFieldValOf(header, "clone");
+        const cloned_inner = try self.emitCallRefOf(clone_fn, &.{data_ptr});
+        const vtable_again = try self.emitFieldValOf(box_ref, "vtable");
+        const init_names = [_][*]const u8{ "data_ptr".ptr, "vtable".ptr };
+        const init_lens = [_]u32{ 8, 6 };
+        const init_values = [_]u32{ cloned_inner, vtable_again };
+        const new_box = zir_builder_emit_struct_init_anon(self.handle, &init_names, &init_lens, &init_values, 2);
+        if (new_box == error_ref) return error.EmitFailed;
+        if (zir_builder_emit_ret(self.handle, new_box) != 0) return error.EmitFailed;
+
+        var then_insts: std.ArrayListUnmanaged(u32) = .empty;
+        defer then_insts.deinit(self.allocator);
+        try self.endCaptureOwned(&then_insts);
+        capture_open = false;
+
+        const empty = [_]u32{};
+        if (zir_builder_emit_cond_branch_with_bodies(self.handle, vtable_non_null, then_insts.items.ptr, @intCast(then_insts.items.len), &empty, 0) != 0)
+            return error.EmitFailed;
+
+        // return box;
+        if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// `share(box)` — the clone-on-share chokepoint: under an
+    /// individually-reclaiming memory model return an independent deep
+    /// clone; under bulk/traced reclamation return the same box.
+    fn emitVTableShareHelper(self: *ZirDriver, module_name: []const u8) BuildError!void {
+        // pub fn share(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {
+        //     if (comptime zap_runtime.refcount_v1_active or zap_runtime.eager_individual_free) {
+        //         return clone(box);
+        //     } else {
+        //         return box;
+        //     }
+        // }
+        _ = module_name;
+        if (zir_builder_begin_func(self.handle, "share".ptr, 5, 0) != 0)
+            return error.EmitFailed;
+        if (zir_builder_set_imported_return_type(self.handle, "zap_runtime".ptr, 11, "ProtocolBox".ptr, 11) != 0)
+            return error.EmitFailed;
+        const box_ref = try self.emitVTableBoxParam("box");
+
+        const runtime_import = try self.emitZapRuntimeImport();
+        const refcount_active = try self.emitFieldValOf(runtime_import, "refcount_v1_active");
+        // `refcount_v1_active or eager_individual_free` — a short-circuit
+        // bool_br_or whose rhs is the second comptime-known decl val.
+        self.beginCapture();
+        var rhs_open = true;
+        errdefer if (rhs_open) self.discardCapture();
+        const eager_free = try self.emitFieldValOf(runtime_import, "eager_individual_free");
+        var rhs_insts: std.ArrayListUnmanaged(u32) = .empty;
+        defer rhs_insts.deinit(self.allocator);
+        try self.endCaptureOwned(&rhs_insts);
+        rhs_open = false;
+        const policy_clone = zir_builder_emit_bool_br_or(self.handle, refcount_active, rhs_insts.items.ptr, @intCast(rhs_insts.items.len), eager_free);
+        if (policy_clone == error_ref) return error.EmitFailed;
+
+        // then: return clone(box);
+        self.beginCapture();
+        var then_open = true;
+        errdefer if (then_open) self.discardCapture();
+        const clone_decl = zir_builder_emit_decl_val(self.handle, "clone".ptr, 5);
+        if (clone_decl == error_ref) return error.EmitFailed;
+        const cloned = try self.emitCallRefOf(clone_decl, &.{box_ref});
+        if (zir_builder_emit_ret(self.handle, cloned) != 0) return error.EmitFailed;
+        var then_insts: std.ArrayListUnmanaged(u32) = .empty;
+        defer then_insts.deinit(self.allocator);
+        try self.endCaptureOwned(&then_insts);
+        then_open = false;
+
+        // else: return box;
+        self.beginCapture();
+        var else_open = true;
+        errdefer if (else_open) self.discardCapture();
+        if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
+        var else_insts: std.ArrayListUnmanaged(u32) = .empty;
+        defer else_insts.deinit(self.allocator);
+        try self.endCaptureOwned(&else_insts);
+        else_open = false;
+
+        if (zir_builder_emit_cond_branch_with_bodies(self.handle, policy_clone, then_insts.items.ptr, @intCast(then_insts.items.len), else_insts.items.ptr, @intCast(else_insts.items.len)) != 0)
+            return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// `dispatch_<method>(box, args...)` — one consumption-site helper
+    /// per protocol method: recover the typed vtable and invoke the
+    /// indirect slot with `box.data_ptr` as the implicit receiver.
+    fn emitVTableDispatchHelper(self: *ZirDriver, module_name: []const u8, method: ir.ProtocolVTableMethod) BuildError!void {
+        // pub fn dispatch_<m>(box: zap_runtime.ProtocolBox, arg0: T0, ...) RT {
+        //     const vt: *const <Name> = @ptrCast(@alignCast(box.vtable.?));
+        //     return vt.<m>(box.data_ptr, arg0, ...);
+        // }
+        const helper_name = try std.fmt.allocPrint(self.allocator, "dispatch_{s}", .{method.name});
+        defer self.allocator.free(helper_name);
+
+        try self.beginSyntheticFunc(helper_name, method.return_type, method.raises);
+
+        const box_ref = try self.emitVTableBoxParam("box");
+        var arg_refs: std.ArrayListUnmanaged(u32) = .empty;
+        defer arg_refs.deinit(self.allocator);
+        for (method.extra_param_types, 0..) |param_zt, param_index| {
+            const arg_name = try std.fmt.allocPrint(self.allocator, "arg{d}", .{param_index});
+            defer self.allocator.free(arg_name);
+            try arg_refs.append(self.allocator, try self.emitParamOfZigType(arg_name, param_zt));
+        }
+
+        const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
+        const vt_erased = zir_builder_emit_optional_payload_unsafe(self.handle, box_vtable);
+        if (vt_erased == error_ref) return error.EmitFailed;
+        const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
+        const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
+        const slot_fn = try self.emitFieldValOf(vt, method.name);
+        const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
+
+        var call_args: std.ArrayListUnmanaged(u32) = .empty;
+        defer call_args.deinit(self.allocator);
+        try call_args.append(self.allocator, data_ptr);
+        try call_args.appendSlice(self.allocator, arg_refs.items);
+        const result = try self.emitCallRefOf(slot_fn, call_args.items);
+        if (zir_builder_emit_ret(self.handle, result) != 0) return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// Emit a per-protocol vtable module as typed ZIR: the vtable struct
+    /// type (with the `__box_header__` fixed header at offset 0, guarded
+    /// by a typed comptime assertion), the type-erased box helpers
+    /// (`drop` / `retain` / `clone` / `share`), and one
+    /// `dispatch_<method>` helper per protocol method. Consumers reach
+    /// the type via `@import("<Protocol>VTable").<Protocol>VTable` — the
+    /// same nominal identity the deleted text emission produced.
+    fn emitProtocolVTableDeclaration(
         self: *ZirDriver,
         c: *ZirContext,
         type_def: ir.TypeDef,
@@ -2948,227 +3178,72 @@ pub const ZirDriver = struct {
             else => return, // guarded by caller
         };
 
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer buf.deinit(self.allocator);
+        var module_name_buf: [256]u8 = undefined;
+        const module_name = structToImportName(type_def.name, &module_name_buf);
 
-        // The synthetic source declares one `extern struct` whose
-        // fields are method-slot function pointers. The fields'
-        // signatures bake in the protocol's declared param/return
-        // types but erase the receiver — the dispatch site at the
-        // ProtocolBox always carries the inner value as
-        // `?*anyopaque`.
-        // A PLAIN Zig `struct`, NOT `extern struct`. The vtable is never
-        // passed across a C-ABI boundary — `ProtocolBox.vtable` is a
-        // type-erased `?*const anyopaque` recovered via
-        // `@ptrCast(@alignCast(...))` back to this synthetic struct type
-        // and accessed only by named field, so its in-memory layout is a
-        // private contract between the synthetic emissions. Using a plain
-        // struct (default `.auto` calling convention for the fn-pointer
-        // fields) is required: an `extern struct` forces every fn-pointer
-        // field to specify a calling convention, and a C-ABI convention
-        // cannot return a slice (`[]const u8` for `message`/`kind`) or a
-        // bare Zig union (`Option_Error`/`Option_Atom` for
-        // `source`/`code`) — "return type not allowed in function with
-        // calling convention 'aarch64_aapcs_darwin'". The default
-        // convention has no such restriction.
-        try buf.appendSlice(self.allocator, "const zap_runtime = @import(\"zap_runtime\");\n");
-        try buf.appendSlice(self.allocator, "pub const ");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, " = struct {\n");
-        // G-box ABI (round 2): the fixed `ProtocolBoxVTableHeader` is the
-        // FIRST field of every vtable, so its `retain`/`drop` fn-pointers
-        // sit at vtable offset 0 and `@sizeOf(*anyopaque)`. The runtime's
-        // generic ARC deep-walk (`releaseProtocolBoxValue` /
-        // `retainProtocolBoxValue`) recovers a box's type-erased vtable by
-        // casting `box.vtable` to `*const ProtocolBoxVTableHeader` and
-        // invoking these slots — it cannot read the per-protocol method
-        // slots (each protocol's layout differs), but the header is a
-        // shared, fixed `extern struct` contract. The header is embedded
-        // BY VALUE (not as two bare fn-pointer fields) so the whole header
-        // is a contiguous offset-0 block; a `comptime` assertion below
-        // fails the build loudly if a future Zig reorders `.auto` fields.
-        try buf.appendSlice(self.allocator, "    __box_header__: zap_runtime.ProtocolBoxVTableHeader,\n");
-        for (vt_def.methods) |method| {
-            try buf.appendSlice(self.allocator, "    ");
-            try appendZigIdentifier(self.allocator, &buf, method.name);
-            try buf.appendSlice(self.allocator, ": *const fn (data_ptr: ?*anyopaque");
-            for (method.extra_param_types, 0..) |param_zt, param_index| {
-                try buf.appendSlice(self.allocator, ", ");
-                const arg_prefix = try std.fmt.allocPrint(self.allocator, "arg{d}: ", .{param_index});
-                defer self.allocator.free(arg_prefix);
-                try buf.appendSlice(self.allocator, arg_prefix);
-                try appendZigTypeForVTable(self, self.allocator, &buf, param_zt);
-            }
-            try buf.appendSlice(self.allocator, ") ");
-            try appendVTableReturnType(self, self.allocator, &buf, method.return_type, method.raises);
-            try buf.appendSlice(self.allocator, ",\n");
+        const module_handle = zir_builder_create() orelse return error.ZirCreateFailed;
+        var struct_scope = StructEmissionScope.enter(self, module_handle, module_name);
+        defer struct_scope.deinit();
+
+        // The `zap_runtime` alias declaration — the deleted vtable text
+        // emission carried it unconditionally at the top of the module.
+        try self.emitZapRuntimeAliasDecl();
+
+        // pub const <Name> = struct { __box_header__: zap_runtime.ProtocolBoxVTableHeader, <method slots> };
+        //
+        // A PLAIN Zig struct, NOT `extern struct`: the vtable never
+        // crosses a C-ABI boundary (the box's erased vtable pointer is
+        // recovered via `@ptrCast(@alignCast(...))` and accessed by named
+        // field), and the fn-pointer slots must stay default-convention
+        // because a C convention cannot return a slice (`[]const u8`) or
+        // a bare union (`Option_Error`).
+        if (zir_builder_begin_named_struct_decl(module_handle, module_name.ptr, @intCast(module_name.len)) != 0)
+            return error.EmitFailed;
+
+        // The fixed `ProtocolBoxVTableHeader` is the FIRST field of every
+        // vtable so the runtime's generic ARC deep-walk recovers
+        // retain/drop/clone from offset 0; the typed comptime guard
+        // below bakes the invariant in.
+        if (zir_builder_begin_named_struct_field_body(module_handle, "__box_header__".ptr, "__box_header__".len) != 0)
+            return error.EmitFailed;
+        {
+            const runtime_import = try self.emitZapRuntimeImport();
+            const header_type = try self.emitFieldValOf(runtime_import, "ProtocolBoxVTableHeader");
+            if (zir_builder_end_named_struct_field_body(module_handle, header_type) != 0)
+                return error.EmitFailed;
         }
-        try buf.appendSlice(self.allocator, "};\n\n");
+
+        for (vt_def.methods) |method| {
+            if (zir_builder_begin_named_struct_field_body(module_handle, method.name.ptr, @intCast(method.name.len)) != 0)
+                return error.EmitFailed;
+            const slot_type = try self.emitVTableSlotFnPtrType(method);
+            if (zir_builder_end_named_struct_field_body(module_handle, slot_type) != 0)
+                return error.EmitFailed;
+        }
+
+        if (zir_builder_end_named_struct_decl(module_handle) != 0)
+            return error.EmitFailed;
 
         // Layout guard: a plain (`.auto`) struct gives no field-order
-        // guarantee, but the runtime deep-walk's `@ptrCast` of the box's
-        // vtable to `*const ProtocolBoxVTableHeader` reads from offset 0.
-        // Bake the invariant into the synthetic source so a reordering
-        // Zig (or an accidental edit that moves `__box_header__` off the
-        // front) fails the per-vtable build rather than miscompiling every
-        // box-in-container retain/drop.
-        try buf.appendSlice(self.allocator, "comptime {\n");
-        try buf.appendSlice(self.allocator, "    const std = @import(\"std\");\n");
-        try buf.appendSlice(self.allocator, "    std.debug.assert(@offsetOf(");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, ", \"__box_header__\") == 0);\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
+        // guarantee, but the runtime deep-walk reads the header from
+        // offset 0. A comptime-known-false assertion fails the build
+        // rather than miscompiling every box-in-container retain/drop.
+        try self.emitVTableLayoutGuard(module_name);
 
         // Phase 1.2.5.d consumption-site helpers.
-        //
-        // `drop(box)` — type-erased release of the box's inner value.
-        // The IR-level scope-exit drop pass calls this whenever a
-        // `.protocol_box(<Protocol>)` local goes out of scope (or any
-        // other release point). The helper recovers the vtable cast
-        // and invokes the synthetic `__drop__` slot. `None` boxes
-        // (data_ptr=null,vtable=null) are no-ops — the IR avoids
-        // emitting a drop for proven-none boxes but the runtime guard
-        // here keeps the contract honest if the optimizer changes
-        // its mind later.
-        //
-        // `dispatch_<method>(box, args...)` — one helper per protocol
-        // method, performs the vtable cast and invokes the indirect
-        // function pointer with `box.data_ptr` as the implicit
-        // receiver. The IR's `protocol_dispatch` lowering reaches
-        // these helpers by name.
-        //
-        // Keeping the dispatch/drop logic in the synthetic Zig source
-        // — rather than encoded directly through low-level ZIR
-        // primitives — lets every consumption site round-trip through
-        // ordinary `call_ref` shape, matches `boxAsProtocol`'s
-        // construction pattern, and centralises the
-        // `@ptrCast(@alignCast(...))` recovery in one inspectable
-        // place per protocol. (`zap_runtime` is already imported at the
-        // top of this synthetic file for the `__box_header__` field type.)
-
-        // `drop(box) void`
-        try buf.appendSlice(self.allocator, "pub fn drop(box: zap_runtime.ProtocolBox) void {\n");
-        try buf.appendSlice(self.allocator, "    if (box.vtable) |vt_erased| {\n");
-        try buf.appendSlice(self.allocator, "        const vt: *const ");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(vt_erased));\n");
-        try buf.appendSlice(self.allocator, "        vt.__box_header__.drop(box.data_ptr);\n");
-        try buf.appendSlice(self.allocator, "    }\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        // `retain(box) void` — type-erased retain of the box's inner
-        // value, the share/borrow counterpart of `drop`. The IR-level
-        // `.retain { kind = .protocol_box_retain }` (stamped by
-        // `rewriteProtocolBoxRetains`) lowers to this helper whenever a
-        // `.protocol_box(<Protocol>)` local is shared. It recovers the
-        // vtable cast and invokes the synthetic `__retain__` slot. `None`
-        // boxes (data_ptr=null, vtable=null) are no-ops.
-        try buf.appendSlice(self.allocator, "pub fn retain(box: zap_runtime.ProtocolBox) void {\n");
-        try buf.appendSlice(self.allocator, "    if (box.vtable) |vt_erased| {\n");
-        try buf.appendSlice(self.allocator, "        const vt: *const ");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(vt_erased));\n");
-        try buf.appendSlice(self.allocator, "        vt.__box_header__.retain(box.data_ptr);\n");
-        try buf.appendSlice(self.allocator, "    }\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        // `clone(box) zap_runtime.ProtocolBox` — FCC Phase 2 clone-on-share.
-        // Deep-clones the box's inner value and returns a NEW box that owns
-        // the independent inner and reuses the SAME (static `.rodata`) vtable
-        // pointer. Recovers the vtable cast and invokes the synthetic
-        // `__clone__` slot. `None` boxes clone to themselves.
-        try buf.appendSlice(self.allocator, "pub fn clone(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {\n");
-        try buf.appendSlice(self.allocator, "    if (box.data_ptr == null) return box;\n");
-        try buf.appendSlice(self.allocator, "    if (box.vtable) |vt_erased| {\n");
-        try buf.appendSlice(self.allocator, "        const vt: *const ");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(vt_erased));\n");
-        try buf.appendSlice(self.allocator, "        return .{ .data_ptr = vt.__box_header__.clone(box.data_ptr), .vtable = box.vtable };\n");
-        try buf.appendSlice(self.allocator, "    }\n");
-        try buf.appendSlice(self.allocator, "    return box;\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        // `share(box) zap_runtime.ProtocolBox` — the single chokepoint the
-        // box-local `.protocol_box_share` share lowering calls when a box
-        // gains a second owner. Comptime-specialized on the active manager's
-        // reclamation model (capability-driven — never a manager name):
-        //   * REFCOUNTED / INDIVIDUAL_NO_REFCOUNT — return an independent
-        //     deep CLONE so each owner owns its inner (and the inner's ARC
-        //     children) exactly once. Cloning — not a cell refcount bump —
-        //     is required for CONSUMING protocol methods (`state :: unique
-        //     Enumerable(element)`): a consuming dispatch moves the inner
-        //     value's interior ownership through the impl (`List.next`
-        //     consumes the list), so a second owner aliasing the same cell
-        //     would observe a consumed interior (use-after-free) or a
-        //     mutated-in-place state (state-transfer cell reuse). A deep
-        //     clone makes every alias's iteration state independent — the
-        //     value-semantics contract of clone-on-share. The box vtable's
-        //     `retain` slot remains the container deep-walk's refcount
-        //     primitive; share-of-a-box-LOCAL is the clone seam.
-        //   * BULK_OR_NEVER / TRACED (Arena/NoOp/Leak/GC) — there is no
-        //     individual free at all (the manager reclaims in bulk at exit,
-        //     never, or via tracing), so a second owner aliasing the same
-        //     inner is SAFE and cloning would be a pointless allocation.
-        //     Return the SAME box — pure elision, zero overhead.
-        // Keeping the policy inside this comptime-specialized helper lets the
-        // `.protocol_box_share` ZIR handler stay uniform: it always rebinds
-        // the new owner local to `share(box)`.
-        try buf.appendSlice(self.allocator, "pub fn share(box: zap_runtime.ProtocolBox) zap_runtime.ProtocolBox {\n");
-        try buf.appendSlice(self.allocator, "    if (comptime zap_runtime.refcount_v1_active or zap_runtime.eager_individual_free) {\n");
-        try buf.appendSlice(self.allocator, "        return clone(box);\n");
-        try buf.appendSlice(self.allocator, "    } else {\n");
-        try buf.appendSlice(self.allocator, "        return box;\n");
-        try buf.appendSlice(self.allocator, "    }\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        // `dispatch_<method>(box, args...) RT`
+        try self.emitVTableDropRetainHelper(module_name, "drop");
+        try self.emitVTableDropRetainHelper(module_name, "retain");
+        try self.emitVTableCloneHelper(module_name);
+        try self.emitVTableShareHelper(module_name);
         for (vt_def.methods) |method| {
-            try buf.appendSlice(self.allocator, "pub fn dispatch_");
-            try appendZigIdentifier(self.allocator, &buf, method.name);
-            try buf.appendSlice(self.allocator, "(box: zap_runtime.ProtocolBox");
-            for (method.extra_param_types, 0..) |param_zt, param_index| {
-                try buf.appendSlice(self.allocator, ", ");
-                const arg_prefix = try std.fmt.allocPrint(self.allocator, "arg{d}: ", .{param_index});
-                defer self.allocator.free(arg_prefix);
-                try buf.appendSlice(self.allocator, arg_prefix);
-                try appendZigTypeForVTable(self, self.allocator, &buf, param_zt);
-            }
-            try buf.appendSlice(self.allocator, ") ");
-            try appendVTableReturnType(self, self.allocator, &buf, method.return_type, method.raises);
-            try buf.appendSlice(self.allocator, " {\n");
-            try buf.appendSlice(self.allocator, "    const vt: *const ");
-            try buf.appendSlice(self.allocator, type_def.name);
-            try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(box.vtable.?));\n");
-            try buf.appendSlice(self.allocator, "    return vt.");
-            try appendZigIdentifier(self.allocator, &buf, method.name);
-            try buf.appendSlice(self.allocator, "(box.data_ptr");
-            for (method.extra_param_types, 0..) |_, param_index| {
-                try buf.appendSlice(self.allocator, ", ");
-                const arg_ref = try std.fmt.allocPrint(self.allocator, "arg{d}", .{param_index});
-                defer self.allocator.free(arg_ref);
-                try buf.appendSlice(self.allocator, arg_ref);
-            }
-            try buf.appendSlice(self.allocator, ");\n}\n\n");
+            try self.emitVTableDispatchHelper(module_name, method);
         }
 
-        // Module names are the dot-sanitized form of the type name — a
-        // namespaced declaration (`Socket.Recv`) registers its standalone
-        // module as `Socket_Recv` (see `structToImportName`).
-        const name_z = try self.allocator.dupeZ(u8, type_def.name);
-        for (name_z) |*name_ch| {
-            if (name_ch.* == '.') name_ch.* = '_';
-        }
-        defer self.allocator.free(name_z);
-
-        dumpSyntheticSourceIfRequested(name_z, buf.items.ptr, @intCast(buf.items.len));
-        if (zir_compilation_add_struct_source(
-            c,
-            name_z,
-            buf.items.ptr,
-            @intCast(buf.items.len),
-        ) != 0) {
+        const module_name_z = try self.allocator.dupeZ(u8, module_name);
+        defer self.allocator.free(module_name_z);
+        if (zir_builder_inject_struct(module_handle, c, module_name_z) != 0)
             return error.ZirInjectionFailed;
-        }
+        struct_scope.markConsumedByInjection();
     }
 
     /// True when the impl function behind one vtable-instance method slot
@@ -3215,24 +3290,496 @@ pub const ZirDriver = struct {
         return false;
     }
 
-    /// Emit a synthetic top-level Zig source file for a
-    /// `protocol_vtable_instance_def` TypeDef. The file declares
-    /// a constant of the corresponding vtable struct type whose
-    /// method-pointer slots are left as `undefined` — Phase
-    /// 1.2.5.c populates the slots with ABI-bridge adapter
-    /// functions once construction-site lowering knows how to
-    /// reach the inner type's monomorphized impl method symbols.
-    ///
-    /// The constant is named `<Protocol>VTable_for_<Target>`
-    /// (matching the TypeDef name); construction-site lowering
-    /// (Phase 1.2.5.c) takes the address of this constant and
-    /// writes it into `ProtocolBox.vtable` at every site where a
-    /// concrete `<Target>` value is auto-boxed as the protocol.
-    /// The `undefined` slot population is intentional in 1.2.5.a:
-    /// the construction-site lowering will own the adapter-
-    /// generation so the impl-symbol references resolve through
-    /// the same import path the construction site already uses.
-    fn emitProtocolVTableInstanceSourceFile(
+    /// Emit a reference to the module that publishes the impl's method
+    /// symbols: the impl's defining module for parametric-target impls,
+    /// the target's own module for concrete impls.
+    fn emitVTableImplModuleRef(self: *ZirDriver, inst_def: ir.ProtocolVTableInstanceDef) BuildError!u32 {
+        const module_name = inst_def.impl_module orelse inst_def.target_type_name;
+        var module_buf: [256]u8 = undefined;
+        const sanitized = structToImportName(module_name, &module_buf);
+        const import_ref = zir_builder_emit_import(self.handle, sanitized.ptr, @intCast(sanitized.len));
+        if (import_ref == error_ref) return error.EmitFailed;
+        return import_ref;
+    }
+
+    /// Emit a reference to the impl method inside its publishing module —
+    /// the monomorphized local symbol for parametric-target impls, the
+    /// `<method>__<arity>` convention for concrete impls.
+    fn emitVTableImplMethodRef(self: *ZirDriver, impl_mod_ref: u32, method: ir.ProtocolVTableInstanceMethod) BuildError!u32 {
+        if (method.impl_local_symbol) |impl_local_symbol| {
+            return self.emitFieldValOf(impl_mod_ref, impl_local_symbol);
+        }
+        const local_name = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ method.method_name, method.arity });
+        defer self.allocator.free(local_name);
+        return self.emitFieldValOf(impl_mod_ref, local_name);
+    }
+
+    /// Emit the impl target's CONCRETE TYPE as a type ref. A
+    /// runtime-native container target carries its value shape in
+    /// `target_zig_type`; a nominal target resolves through its
+    /// file-IS-the-struct module (a dotted, namespaced target resolves
+    /// one field deeper in its standalone sanitized module).
+    fn emitVTableTargetTypeRef(self: *ZirDriver, inst_def: ir.ProtocolVTableInstanceDef) BuildError!u32 {
+        if (inst_def.target_zig_type) |target_zig_type| {
+            return self.emitImportedTypeRef(target_zig_type);
+        }
+        var module_buf: [256]u8 = undefined;
+        const target_module = structToImportName(inst_def.target_type_name, &module_buf);
+        const import_ref = zir_builder_emit_import(self.handle, target_module.ptr, @intCast(target_module.len));
+        if (import_ref == error_ref) return error.EmitFailed;
+        if (std.mem.lastIndexOfScalar(u8, inst_def.target_type_name, '.')) |dot_idx| {
+            return self.emitFieldValOf(import_ref, inst_def.target_type_name[dot_idx + 1 ..]);
+        }
+        return import_ref;
+    }
+
+    /// Emit the cell write-back statements for every reuse position in
+    /// the glue plan (`inner.* = <source>`), running before the return
+    /// expression so the re-wrapped receiver cell already holds the
+    /// returned next state.
+    fn emitVTableGlueWriteBacks(self: *ZirDriver, glue: ir.VTableReturnGlue, source_ref: u32, inner: u32) BuildError!void {
+        switch (glue) {
+            .direct => {},
+            .box => |box_glue| if (box_glue.reuse_receiver_cell) {
+                if (zir_builder_emit_store(self.handle, inner, source_ref) != 0)
+                    return error.EmitFailed;
+            },
+            .tuple => |element_glues| for (element_glues, 0..) |element_glue, index| {
+                const element_ref = zir_builder_emit_elem_val_imm(self.handle, source_ref, @intCast(index));
+                if (element_ref == error_ref) return error.EmitFailed;
+                try self.emitVTableGlueWriteBacks(element_glue, element_ref, inner);
+            },
+        }
+    }
+
+    /// `vtable_addr()` — a call to the instance module's own address
+    /// helper (the `.rodata` address of the instance constant).
+    fn emitSelfVTableAddrCall(self: *ZirDriver) BuildError!u32 {
+        const addr_fn = zir_builder_emit_decl_val(self.handle, "vtable_addr".ptr, 11);
+        if (addr_fn == error_ref) return error.EmitFailed;
+        return self.emitCallRefOf(addr_fn, &.{});
+    }
+
+    /// `@import("<InstanceMod>").vtable_addr()` — the address helper of a
+    /// DIFFERENT per-impl instance module (cross-impl glue positions).
+    fn emitForeignVTableAddrCall(self: *ZirDriver, instance_name: []const u8) BuildError!u32 {
+        var module_buf: [256]u8 = undefined;
+        const module_name = structToImportName(instance_name, &module_buf);
+        const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
+        if (import_ref == error_ref) return error.EmitFailed;
+        const addr_fn = try self.emitFieldValOf(import_ref, "vtable_addr");
+        return self.emitCallRefOf(addr_fn, &.{});
+    }
+
+    /// Emit the adapter's return expression for a glue plan, transforming
+    /// the impl result into the slot's boxed shape — the typed
+    /// counterpart of the deleted `appendVTableGlueExpr`:
+    ///   * `.direct` — the impl result verbatim.
+    ///   * `.box` with cell reuse — re-wrap the receiver's own cell with
+    ///     this instance's vtable.
+    ///   * `.box` fresh — heap-allocate an inner cell and wrap it with
+    ///     the position's impl vtable.
+    ///   * `.tuple` — a positional tuple literal of recursively-glued
+    ///     elements, coercing into the slot's tuple return type.
+    fn emitVTableGlueExpr(
+        self: *ZirDriver,
+        glue: ir.VTableReturnGlue,
+        source_ref: u32,
+        data_ptr_ref: u32,
+        self_instance_name: []const u8,
+    ) BuildError!u32 {
+        switch (glue) {
+            .direct => return source_ref,
+            .box => |box_glue| {
+                if (box_glue.reuse_receiver_cell) {
+                    // zap_runtime.ProtocolBox{ .data_ptr = data_ptr, .vtable = vtable_addr() }
+                    const addr = try self.emitSelfVTableAddrCall();
+                    const init_names = [_][*]const u8{ "data_ptr".ptr, "vtable".ptr };
+                    const init_lens = [_]u32{ 8, 6 };
+                    const init_values = [_]u32{ data_ptr_ref, addr };
+                    const ref = zir_builder_emit_struct_init_anon(self.handle, &init_names, &init_lens, &init_values, 2);
+                    if (ref == error_ref) return error.EmitFailed;
+                    return ref;
+                }
+                // zap_runtime.ArcRuntime.boxAsProtocol(
+                //     zap_runtime.ArcRuntime.allocAny(@TypeOf(<src>), std.heap.page_allocator, <src>),
+                //     <vtable addr>)
+                const arc_runtime = try self.emitZapRuntimeField("ArcRuntime");
+                const alloc_fn = try self.emitFieldValOf(arc_runtime, "allocAny");
+                const typeof_ref = zir_builder_emit_typeof(self.handle, source_ref);
+                if (typeof_ref == error_ref) return error.EmitFailed;
+                const page_allocator = try self.emitStdPageAllocator();
+                const alloc_args = [_]u32{ typeof_ref, page_allocator, source_ref };
+                const cell = try self.emitCallRefOf(alloc_fn, &alloc_args);
+                const addr = if (std.mem.eql(u8, box_glue.vtable_instance_name, self_instance_name))
+                    try self.emitSelfVTableAddrCall()
+                else
+                    try self.emitForeignVTableAddrCall(box_glue.vtable_instance_name);
+                const box_fn = try self.emitFieldValOf(arc_runtime, "boxAsProtocol");
+                const box_args = [_]u32{ cell, addr };
+                return self.emitCallRefOf(box_fn, &box_args);
+            },
+            .tuple => |element_glues| {
+                var values: std.ArrayListUnmanaged(u32) = .empty;
+                defer values.deinit(self.allocator);
+                for (element_glues, 0..) |element_glue, index| {
+                    const element_ref = zir_builder_emit_elem_val_imm(self.handle, source_ref, @intCast(index));
+                    if (element_ref == error_ref) return error.EmitFailed;
+                    try values.append(self.allocator, try self.emitVTableGlueExpr(element_glue, element_ref, data_ptr_ref, self_instance_name));
+                }
+                const ref = zir_builder_emit_array_init_anon(self.handle, values.items.ptr, @intCast(values.items.len));
+                if (ref == error_ref) return error.EmitFailed;
+                return ref;
+            },
+        }
+    }
+
+    /// Emit one per-impl ABI-bridge method adapter: recover the inner
+    /// value from the box's erased `data_ptr` and dispatch to the
+    /// impl's published method symbol. Fast path (direct glue,
+    /// non-consuming receiver) returns the impl call directly; the
+    /// bridging body binds the result, applies reuse write-backs and
+    /// consuming-receiver disposal, then returns the glued shape.
+    fn emitVTableMethodAdapter(
+        self: *ZirDriver,
+        inst_def: ir.ProtocolVTableInstanceDef,
+        method: ir.ProtocolVTableInstanceMethod,
+        instance_name: []const u8,
+    ) BuildError!void {
+        const adapter_name = try std.fmt.allocPrint(
+            self.allocator,
+            "__vtable_adapter__{s}__{s}__{d}",
+            .{ inst_def.target_type_name, method.method_name, method.arity },
+        );
+        defer self.allocator.free(adapter_name);
+
+        try self.beginSyntheticFunc(adapter_name, method.return_type, method.raises);
+
+        const data_ptr_ref = try self.emitErasedDataPtrParam();
+        var arg_refs: std.ArrayListUnmanaged(u32) = .empty;
+        defer arg_refs.deinit(self.allocator);
+        for (method.extra_param_types, 0..) |param_zt, param_index| {
+            const arg_name = try std.fmt.allocPrint(self.allocator, "arg{d}", .{param_index});
+            defer self.allocator.free(arg_name);
+            try arg_refs.append(self.allocator, try self.emitParamOfZigType(arg_name, param_zt));
+        }
+
+        // `const inner: *<const> <T> = @ptrCast(@alignCast(data_ptr.?));`
+        // — MUTABLE when the return glue reuses the receiver's cell.
+        const glue_reuses_cell = vtableReturnGlueReusesCell(method.return_glue);
+        const data_payload = zir_builder_emit_optional_payload_unsafe(self.handle, data_ptr_ref);
+        if (data_payload == error_ref) return error.EmitFailed;
+        const target_type = try self.emitVTableTargetTypeRef(inst_def);
+        const inner_ptr_type = zir_builder_emit_single_ptr_type(self.handle, target_type, @intFromBool(glue_reuses_cell));
+        if (inner_ptr_type == error_ref) return error.EmitFailed;
+        const inner = try self.emitPtrAlignCast(inner_ptr_type, data_payload);
+
+        const impl_mod_ref = try self.emitVTableImplModuleRef(inst_def);
+        const method_ref = try self.emitVTableImplMethodRef(impl_mod_ref, method);
+
+        const inner_value = zir_builder_emit_load(self.handle, inner);
+        if (inner_value == error_ref) return error.EmitFailed;
+        var call_args: std.ArrayListUnmanaged(u32) = .empty;
+        defer call_args.deinit(self.allocator);
+        try call_args.append(self.allocator, inner_value);
+        try call_args.appendSlice(self.allocator, arg_refs.items);
+        const impl_result = try self.emitCallRefOf(method_ref, call_args.items);
+
+        if (method.return_glue == .direct and !method.receiver_consuming) {
+            if (zir_builder_emit_ret(self.handle, impl_result) != 0) return error.EmitFailed;
+            if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+            return;
+        }
+
+        // Bridging body: bind the impl result (unwrapping the error union
+        // when the method raises), write back reuse positions, dispose a
+        // consumed receiver's cell per the impl's inferred convention,
+        // and return the glued shape.
+        const bound_result = if (method.raises) blk: {
+            const unwrapped = zir_builder_emit_try(self.handle, impl_result);
+            if (unwrapped == error_ref) return error.EmitFailed;
+            break :blk unwrapped;
+        } else impl_result;
+
+        try self.emitVTableGlueWriteBacks(method.return_glue, bound_result, inner);
+
+        if (method.receiver_consuming and !glue_reuses_cell) {
+            const arc_runtime = try self.emitZapRuntimeField("ArcRuntime");
+            const page_allocator = try self.emitStdPageAllocator();
+            if (self.implMethodReceiverConventionIsOwned(inst_def, method)) {
+                const free_fn = try self.emitFieldValOf(arc_runtime, "freeAnyConsumedCell");
+                const free_args = [_]u32{ page_allocator, inner };
+                _ = try self.emitCallRefOf(free_fn, &free_args);
+            } else {
+                const free_fn = try self.emitFieldValOf(arc_runtime, "freeAny");
+                const free_args = [_]u32{ page_allocator, inner };
+                _ = try self.emitCallRefOf(free_fn, &free_args);
+            }
+        }
+
+        const return_expr = try self.emitVTableGlueExpr(method.return_glue, bound_result, data_ptr_ref, instance_name);
+        if (zir_builder_emit_ret(self.handle, return_expr) != 0) return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// Emit one `callconv(.c)` box-header adapter (`__drop__`,
+    /// `__retain__`, or `__clone__`). The header slots have type
+    /// `*const fn (?*anyopaque) callconv(.c) …`, so these adapters carry
+    /// the C calling convention explicitly.
+    fn emitVTableCallconvAdapter(
+        self: *ZirDriver,
+        inst_def: ir.ProtocolVTableInstanceDef,
+        comptime kind: enum { drop, retain, clone },
+    ) BuildError!void {
+        const slot_suffix = switch (kind) {
+            .drop => "____drop__",
+            .retain => "____retain__",
+            .clone => "____clone__",
+        };
+        const adapter_name = try std.fmt.allocPrint(self.allocator, "__vtable_adapter__{s}{s}", .{ inst_def.target_type_name, slot_suffix });
+        defer self.allocator.free(adapter_name);
+
+        if (zir_builder_begin_func_ex(self.handle, adapter_name.ptr, @intCast(adapter_name.len), 0, callconv_c_abi) != 0)
+            return error.EmitFailed;
+        if (kind == .clone) {
+            // `?*anyopaque` return — a custom (instruction-computed)
+            // ret_ty body on the func_fancy.
+            var support: std.ArrayListUnmanaged(u32) = .empty;
+            defer support.deinit(self.allocator);
+            const before = zir_builder_get_body_inst_count(self.handle);
+            const erased = try self.emitErasedReceiverType();
+            try self.captureBodyInsts(before, &support);
+            const result_inst = zir_builder_ref_to_inst_index(self.handle, erased);
+            if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
+            if (zir_builder_set_custom_return_type(
+                self.handle,
+                support.items.ptr,
+                @intCast(support.items.len),
+                result_inst,
+            ) != 0) return error.EmitFailed;
+        }
+        const data_ptr_ref = try self.emitErasedDataPtrParam();
+
+        const data_payload = zir_builder_emit_optional_payload_unsafe(self.handle, data_ptr_ref);
+        if (data_payload == error_ref) return error.EmitFailed;
+        const target_type = try self.emitVTableTargetTypeRef(inst_def);
+        const inner_ptr_type = zir_builder_emit_single_ptr_type(self.handle, target_type, 1);
+        if (inner_ptr_type == error_ref) return error.EmitFailed;
+        const inner = try self.emitPtrAlignCast(inner_ptr_type, data_payload);
+
+        const arc_runtime = try self.emitZapRuntimeField("ArcRuntime");
+        switch (kind) {
+            .drop => {
+                const release_fn = try self.emitFieldValOf(arc_runtime, "releaseProtocolBoxInner");
+                const page_allocator = try self.emitStdPageAllocator();
+                const call_args = [_]u32{ target_type, page_allocator, inner };
+                _ = try self.emitCallRefOf(release_fn, &call_args);
+                if (zir_builder_emit_ret_void(self.handle) != 0) return error.EmitFailed;
+            },
+            .retain => {
+                const retain_fn = try self.emitFieldValOf(arc_runtime, "retainProtocolBoxInner");
+                const call_args = [_]u32{ target_type, inner };
+                _ = try self.emitCallRefOf(retain_fn, &call_args);
+                if (zir_builder_emit_ret_void(self.handle) != 0) return error.EmitFailed;
+            },
+            .clone => {
+                const clone_fn = try self.emitFieldValOf(arc_runtime, "cloneProtocolBoxInner");
+                const page_allocator = try self.emitStdPageAllocator();
+                const call_args = [_]u32{ target_type, page_allocator, inner };
+                const cloned = try self.emitCallRefOf(clone_fn, &call_args);
+                // return @ptrCast(cloned);
+                const erased_dest = try self.emitErasedReceiverType();
+                const casted = zir_builder_emit_ptr_cast(self.handle, erased_dest, cloned);
+                if (casted == error_ref) return error.EmitFailed;
+                if (zir_builder_emit_ret(self.handle, casted) != 0) return error.EmitFailed;
+            },
+        }
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// The per-impl vtable instance constant:
+    /// `pub const <Instance>: <Protocol>VTable = .{ .<method> = &adapter, ..., .__box_header__ = .{ ... } };`
+    /// The annotated type resolves through the protocol's vtable module;
+    /// the slot initializers are `decl_ref` (address-of) references to
+    /// the adapter functions declared in the same module.
+    fn emitVTableInstanceConst(
+        self: *ZirDriver,
+        inst_def: ir.ProtocolVTableInstanceDef,
+        instance_name: []const u8,
+    ) BuildError!void {
+        // The annotated type: `@import("<Protocol>VTable").<Protocol>VTable`
+        // — emitted while NO body is active so
+        // `zir_builder_begin_const_decl_typed` drains the instructions
+        // into the declaration's type body (and replays them at the head
+        // of the value body so the typed struct-init resolves).
+        const vtable_type_name = try std.fmt.allocPrint(self.allocator, "{s}VTable", .{inst_def.protocol_name});
+        defer self.allocator.free(vtable_type_name);
+        var vtable_module_buf: [256]u8 = undefined;
+        const vtable_module_name = structToImportName(vtable_type_name, &vtable_module_buf);
+
+        const vtable_import = zir_builder_emit_import(self.handle, vtable_module_name.ptr, @intCast(vtable_module_name.len));
+        if (vtable_import == error_ref) return error.EmitFailed;
+        const vtable_type = try self.emitFieldValOf(vtable_import, vtable_module_name);
+
+        if (zir_builder_begin_const_decl_typed(self.handle, instance_name.ptr, @intCast(instance_name.len), vtable_type) != 0)
+            return error.EmitFailed;
+
+        var slot_names: std.ArrayListUnmanaged([*]const u8) = .empty;
+        defer slot_names.deinit(self.allocator);
+        var slot_lens: std.ArrayListUnmanaged(u32) = .empty;
+        defer slot_lens.deinit(self.allocator);
+        var slot_values: std.ArrayListUnmanaged(u32) = .empty;
+        defer slot_values.deinit(self.allocator);
+
+        for (inst_def.methods) |method| {
+            const adapter_name = try std.fmt.allocPrint(
+                self.allocator,
+                "__vtable_adapter__{s}__{s}__{d}",
+                .{ inst_def.target_type_name, method.method_name, method.arity },
+            );
+            defer self.allocator.free(adapter_name);
+            const adapter_ref = zir_builder_emit_decl_ref(self.handle, adapter_name.ptr, @intCast(adapter_name.len));
+            if (adapter_ref == error_ref) return error.EmitFailed;
+            try slot_names.append(self.allocator, method.method_name.ptr);
+            try slot_lens.append(self.allocator, @intCast(method.method_name.len));
+            try slot_values.append(self.allocator, adapter_ref);
+        }
+
+        // The embedded header: retain/drop/clone adapter addresses.
+        {
+            const header_names = [_][*]const u8{ "retain".ptr, "drop".ptr, "clone".ptr };
+            const header_lens = [_]u32{ 6, 4, 5 };
+            var header_values: [3]u32 = undefined;
+            inline for (.{ "retain", "drop", "clone" }, 0..) |slot, i| {
+                const adapter_name = std.fmt.allocPrint(self.allocator, "__vtable_adapter__{s}____{s}__", .{ inst_def.target_type_name, slot }) catch return error.OutOfMemory;
+                defer self.allocator.free(adapter_name);
+                const adapter_ref = zir_builder_emit_decl_ref(self.handle, adapter_name.ptr, @intCast(adapter_name.len));
+                if (adapter_ref == error_ref) return error.EmitFailed;
+                header_values[i] = adapter_ref;
+            }
+            const header_init = zir_builder_emit_struct_init_anon(self.handle, &header_names, &header_lens, &header_values, 3);
+            if (header_init == error_ref) return error.EmitFailed;
+            try slot_names.append(self.allocator, "__box_header__".ptr);
+            try slot_lens.append(self.allocator, "__box_header__".len);
+            try slot_values.append(self.allocator, header_init);
+        }
+
+        const instance_init = zir_builder_emit_struct_init_typed(
+            self.handle,
+            vtable_type,
+            slot_names.items.ptr,
+            slot_lens.items.ptr,
+            slot_values.items.ptr,
+            @intCast(slot_values.items.len),
+        );
+        if (instance_init == error_ref) return error.EmitFailed;
+        if (zir_builder_end_const_decl(self.handle, instance_init) != 0)
+            return error.EmitFailed;
+    }
+
+    /// `vtable_eq(box) bool` — pointer-compare the box's vtable against
+    /// the address of this per-impl instance constant (the pattern-match
+    /// downcast guard).
+    fn emitVTableEqHelper(self: *ZirDriver, instance_name: []const u8) BuildError!void {
+        // pub fn vtable_eq(box: zap_runtime.ProtocolBox) bool {
+        //     return box.vtable == @as(?*const anyopaque, @ptrCast(&<Instance>));
+        // }
+        if (zir_builder_begin_func(self.handle, "vtable_eq".ptr, 10, @intFromEnum(Zir.Inst.Ref.bool_type)) != 0)
+            return error.EmitFailed;
+        const box_ref = try self.emitVTableBoxParam("box");
+        const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
+        const instance_addr = zir_builder_emit_decl_ref(self.handle, instance_name.ptr, @intCast(instance_name.len));
+        if (instance_addr == error_ref) return error.EmitFailed;
+        const erased_type = try self.emitErasedConstPtrType();
+        const casted = zir_builder_emit_ptr_cast(self.handle, erased_type, instance_addr);
+        if (casted == error_ref) return error.EmitFailed;
+        const matches = zir_builder_emit_binop(self.handle, @intFromEnum(Zir.Inst.Tag.cmp_eq), box_vtable, casted);
+        if (matches == error_ref) return error.EmitFailed;
+        if (zir_builder_emit_ret(self.handle, matches) != 0) return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// `unbox(box) <Target>` — recover the concrete inner value from a
+    /// box whose vtable already matched this impl (the caller gates
+    /// through `vtable_eq` first).
+    fn emitVTableUnboxHelper(self: *ZirDriver, inst_def: ir.ProtocolVTableInstanceDef) BuildError!void {
+        // pub fn unbox(box: zap_runtime.ProtocolBox) <T> {
+        //     const inner: *const <T> = @ptrCast(@alignCast(box.data_ptr.?));
+        //     return inner.*;
+        // }
+        if (zir_builder_begin_func(self.handle, "unbox".ptr, 5, 0) != 0)
+            return error.EmitFailed;
+        {
+            var support: std.ArrayListUnmanaged(u32) = .empty;
+            defer support.deinit(self.allocator);
+            self.pending_ret_ty_untracked.clearRetainingCapacity();
+            const before = zir_builder_get_body_inst_count(self.handle);
+            const target_type = try self.emitVTableTargetTypeRef(inst_def);
+            try self.captureBodyInsts(before, &support);
+            try self.appendPendingUntrackedTo(&support);
+            const result_inst = zir_builder_ref_to_inst_index(self.handle, target_type);
+            if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
+            if (zir_builder_set_custom_return_type(
+                self.handle,
+                support.items.ptr,
+                @intCast(support.items.len),
+                result_inst,
+            ) != 0) return error.EmitFailed;
+        }
+        const box_ref = try self.emitVTableBoxParam("box");
+        const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
+        const data_payload = zir_builder_emit_optional_payload_unsafe(self.handle, data_ptr);
+        if (data_payload == error_ref) return error.EmitFailed;
+        const target_type = try self.emitVTableTargetTypeRef(inst_def);
+        const inner_ptr_type = zir_builder_emit_single_ptr_type(self.handle, target_type, 0);
+        if (inner_ptr_type == error_ref) return error.EmitFailed;
+        const inner = try self.emitPtrAlignCast(inner_ptr_type, data_payload);
+        const value = zir_builder_emit_load(self.handle, inner);
+        if (value == error_ref) return error.EmitFailed;
+        if (zir_builder_emit_ret(self.handle, value) != 0) return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// `vtable_addr() ?*const anyopaque` — the canonical way for the
+    /// construction-site lowering (`box_as_protocol`) to obtain the
+    /// `.rodata` address of this per-impl vtable instance constant.
+    fn emitVTableAddrHelper(self: *ZirDriver, instance_name: []const u8) BuildError!void {
+        // pub fn vtable_addr() ?*const anyopaque {
+        //     return @ptrCast(&<Instance>);
+        // }
+        if (zir_builder_begin_func(self.handle, "vtable_addr".ptr, 11, 0) != 0)
+            return error.EmitFailed;
+        {
+            var support: std.ArrayListUnmanaged(u32) = .empty;
+            defer support.deinit(self.allocator);
+            const before = zir_builder_get_body_inst_count(self.handle);
+            const erased = try self.emitErasedConstPtrType();
+            try self.captureBodyInsts(before, &support);
+            const result_inst = zir_builder_ref_to_inst_index(self.handle, erased);
+            if (result_inst == 0xFFFFFFFF) return error.EmitFailed;
+            if (zir_builder_set_custom_return_type(
+                self.handle,
+                support.items.ptr,
+                @intCast(support.items.len),
+                result_inst,
+            ) != 0) return error.EmitFailed;
+        }
+        const instance_addr = zir_builder_emit_decl_ref(self.handle, instance_name.ptr, @intCast(instance_name.len));
+        if (instance_addr == error_ref) return error.EmitFailed;
+        const erased_type = try self.emitErasedConstPtrType();
+        const casted = zir_builder_emit_ptr_cast(self.handle, erased_type, instance_addr);
+        if (casted == error_ref) return error.EmitFailed;
+        if (zir_builder_emit_ret(self.handle, casted) != 0) return error.EmitFailed;
+        if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// Emit a per-impl vtable instance module as typed ZIR: the ABI-bridge
+    /// method adapters, the `callconv(.c)` box-header adapters, the typed
+    /// instance constant (decl_ref slot initializers), and the
+    /// consumption-site helpers (`vtable_eq` / `unbox` / `vtable_addr`).
+    /// Consumers reach it via `@import("<Protocol>VTable_for_<Target>")`
+    /// — the same nominal identity the deleted text emission produced.
+    fn emitProtocolVTableInstanceDeclaration(
         self: *ZirDriver,
         c: *ZirContext,
         type_def: ir.TypeDef,
@@ -3242,408 +3789,56 @@ pub const ZirDriver = struct {
             else => return, // guarded by caller
         };
 
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer buf.deinit(self.allocator);
+        var module_name_buf: [256]u8 = undefined;
+        const module_name = structToImportName(type_def.name, &module_name_buf);
 
-        // Bring the vtable type into scope under a stable local
-        // name. The `.<Protocol>VTable` field on the imported
-        // namespace resolves to the canonical InternPool.Index for
-        // the protocol's vtable type (the file-IS-the-struct
-        // emission guarantees one nominal identity per Zap struct,
-        // see `File-IS-Struct Emission Model` engram).
-        const import_line = try std.fmt.allocPrint(
-            self.allocator,
-            "const VTableMod = @import(\"{s}VTable\");\n",
-            .{inst_def.protocol_name},
-        );
-        defer self.allocator.free(import_line);
-        try buf.appendSlice(self.allocator, import_line);
+        const module_handle = zir_builder_create() orelse return error.ZirCreateFailed;
+        var struct_scope = StructEmissionScope.enter(self, module_handle, module_name);
+        defer struct_scope.deinit();
 
-        // Phase 1.2.5.c: bring the impl target's namespace and the
-        // Zap runtime into scope so the adapter functions can call
-        // through to the monomorphized impl methods and to
-        // `releaseProtocolBoxInner` for the `__drop__` adapter.
-        // `@import("<Target>")` resolves to the target's file-IS-the-
-        // struct emission (concrete `MyError` -> `MyError`'s source
-        // file; parametric specialization `Box_i64` -> the per-
-        // instantiation TypeDef synthetic source file).
-        const target_import_line = try std.fmt.allocPrint(
-            self.allocator,
-            "const TargetMod = @import(\"{s}\");\n",
-            .{inst_def.target_type_name},
-        );
-        defer self.allocator.free(target_import_line);
-        try buf.appendSlice(self.allocator, target_import_line);
-        try buf.appendSlice(self.allocator, "const zap_runtime = @import(\"zap_runtime\");\n");
-        try buf.appendSlice(self.allocator, "const std = @import(\"std\");\n");
-        try buf.appendSlice(self.allocator, "\n");
+        // The namespace alias declarations the deleted instance text
+        // emission carried at the top of the module (VTableMod, TargetMod,
+        // zap_runtime, std, and ImplMod for parametric-target impls), in
+        // its original declaration order.
+        {
+            const vtable_type_name = try std.fmt.allocPrint(self.allocator, "{s}VTable", .{inst_def.protocol_name});
+            defer self.allocator.free(vtable_type_name);
+            var vtable_module_buf: [256]u8 = undefined;
+            try self.emitImportAliasDecl("VTableMod", structToImportName(vtable_type_name, &vtable_module_buf));
 
-        // How to refer to the target's CONCRETE TYPE from this adapter
-        // file. Every Zap struct emits file-IS-the-struct (its fields
-        // live at the imported file's root struct_decl — see
-        // `emitStructTypeDecls`/`emitRootFields`), so for a top-level
-        // target `@import("Outer")` IS the `Outer` type: the reference is
-        // `TargetMod`, NOT `TargetMod.Outer` (the file has no nested
-        // member named `Outer`). A NESTED target (dotted name) lives as a
-        // `pub const <leaf> = struct {...}` inside its parent's emission,
-        // reached as `TargetMod.<leaf>`. The target's METHODS are always
-        // published at the target file's root (`emitFunction` selects
-        // `func.local_name` under `current_emit_struct`), so method calls
-        // stay `TargetMod.<method>` in both cases.
-        // A runtime-native container target (`List(i64)`, `Map(Atom, i64)`)
-        // has no file-IS-the-struct type of its own — the boxed inner is
-        // the container's VALUE shape (`?*const zap_runtime.List(i64)`),
-        // rendered from the instance's `target_zig_type`.
-        const target_type_ref = if (inst_def.target_zig_type) |target_zig_type| blk: {
-            var type_buf: std.ArrayListUnmanaged(u8) = .empty;
-            errdefer type_buf.deinit(self.allocator);
-            try appendZigTypeForVTable(self, self.allocator, &type_buf, target_zig_type);
-            break :blk try type_buf.toOwnedSlice(self.allocator);
-        } else if (std.mem.lastIndexOfScalar(u8, inst_def.target_type_name, '.')) |dot_idx| blk: {
-            const leaf = inst_def.target_type_name[dot_idx + 1 ..];
-            break :blk try std.fmt.allocPrint(self.allocator, "TargetMod.{s}", .{leaf});
-        } else try self.allocator.dupe(u8, "TargetMod");
-        defer self.allocator.free(target_type_ref);
+            var target_module_buf: [256]u8 = undefined;
+            try self.emitImportAliasDecl("TargetMod", structToImportName(inst_def.target_type_name, &target_module_buf));
 
-        // Module that publishes the impl's method symbols. Concrete impls
-        // publish in the target's own file (`TargetMod`); parametric-target
-        // impls publish their monomorphized methods in the impl's defining
-        // struct module (`impl_module`).
-        if (inst_def.impl_module) |impl_module| {
-            const impl_import_line = try std.fmt.allocPrint(
-                self.allocator,
-                "const ImplMod = @import(\"{s}\");\n\n",
-                .{impl_module},
-            );
-            defer self.allocator.free(impl_import_line);
-            try buf.appendSlice(self.allocator, impl_import_line);
+            try self.emitZapRuntimeAliasDecl();
+            try self.emitImportAliasDecl("std", "std");
+
+            if (inst_def.impl_module) |impl_module| {
+                var impl_module_buf: [256]u8 = undefined;
+                try self.emitImportAliasDecl("ImplMod", structToImportName(impl_module, &impl_module_buf));
+            }
         }
-        const impl_module_ref: []const u8 = if (inst_def.impl_module != null) "ImplMod" else "TargetMod";
 
-        // Phase 1.2.5.c: per-impl ABI-bridge adapter functions.
-        // Each adapter recovers the inner value from the box's
-        // erased `data_ptr` via `@ptrCast(@alignCast(data_ptr.?))`
-        // and dispatches to the monomorphized impl function. The
-        // user-declared methods take the inner BY VALUE (the impl
-        // method's receiver is a value param, not a pointer); the
-        // `__drop__` adapter takes a mutable pointer because
-        // `releaseProtocolBoxInner` needs to free the heap cell.
-        //
-        // The adapter naming `__vtable_adapter__<Target>__<method>__<arity>`
-        // is unique per (impl, method, arity) tuple — parametric
-        // specializations (e.g. `Box_i64__label__1`) embed the
-        // mangled target so each instantiation has distinct
-        // adapters without collisions.
+        // Phase 1.2.5.c: per-impl ABI-bridge adapter functions, then the
+        // callconv(.c) box-header adapters.
         for (inst_def.methods) |method| {
-            // `fn __vtable_adapter__<Target>__<method>__<arity>(`
-            try buf.appendSlice(self.allocator, "fn __vtable_adapter__");
-            try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-            try buf.appendSlice(self.allocator, "__");
-            try appendZigIdentifier(self.allocator, &buf, method.method_name);
-            const arity_str = try std.fmt.allocPrint(self.allocator, "__{d}", .{method.arity});
-            defer self.allocator.free(arity_str);
-            try buf.appendSlice(self.allocator, arity_str);
-            try buf.appendSlice(self.allocator, "(data_ptr: ?*anyopaque");
-            for (method.extra_param_types, 0..) |param_zt, param_index| {
-                try buf.appendSlice(self.allocator, ", ");
-                const arg_prefix = try std.fmt.allocPrint(self.allocator, "arg{d}: ", .{param_index});
-                defer self.allocator.free(arg_prefix);
-                try buf.appendSlice(self.allocator, arg_prefix);
-                try appendZigTypeForVTable(self, self.allocator, &buf, param_zt);
-            }
-            try buf.appendSlice(self.allocator, ") ");
-            try appendVTableReturnType(self, self.allocator, &buf, method.return_type, method.raises);
-            try buf.appendSlice(self.allocator, " {\n");
-            // `    const inner: *<const> <target_type_ref> = @ptrCast(@alignCast(data_ptr.?));`
-            // The pointer is MUTABLE when the return glue reuses the
-            // receiver's inner cell (the adapter writes the returned
-            // next state back into the same cell).
-            const glue_reuses_cell = vtableReturnGlueReusesCell(method.return_glue);
-            try buf.appendSlice(self.allocator, if (glue_reuses_cell) "    const inner: *" else "    const inner: *const ");
-            try buf.appendSlice(self.allocator, target_type_ref);
-            try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(data_ptr.?));\n");
-            // `    return TargetMod.<method_name>(inner.*[, arg0, ...]);`
-            //
-            // The target struct's file (file-IS-the-struct emission)
-            // publishes the impl method under its *local* name (just
-            // `message`, not `MyError__message__1`) because
-            // `emitFunction` selects `func.local_name` when
-            // `current_emit_struct != null`. Cross-struct references
-            // elsewhere in the compiler (see `emitCrossStructCall`)
-            // follow the same convention. The IR's
-            // `impl_function_name = "<Target>__<method>__<arity>"`
-            // is the GLOBAL qualified name used by call-site
-            // resolution against top-level functions, but inside a
-            // struct file the symbol is published unqualified — so
-            // the vtable adapter must call `TargetMod.<method_name>`,
-            // not `TargetMod.<impl_function_name>`.
-            // The impl method is published inside the target struct's
-            // ZIR file under its `func.local_name`, which carries the
-            // arity suffix (`message__1`, not `message`) — see
-            // `emitFunction`'s `emit_name = func.local_name` selection
-            // when `current_emit_struct != null`. The adapter therefore
-            // calls `TargetMod.<method>__<arity>`, matching the published
-            // declaration name. (The earlier assumption that methods were
-            // published bare was wrong; `@import("Target").message` has
-            // no such member — only `message__1`.) A monomorphized
-            // parametric-target impl instead publishes under its
-            // specialization-mangled local symbol in the impl module
-            // (`ImplMod.List_next__i64__1`), carried whole in
-            // `impl_local_symbol`.
-            var call_expr: std.ArrayListUnmanaged(u8) = .empty;
-            defer call_expr.deinit(self.allocator);
-            try call_expr.appendSlice(self.allocator, impl_module_ref);
-            try call_expr.appendSlice(self.allocator, ".");
-            if (method.impl_local_symbol) |impl_local_symbol| {
-                try appendZigIdentifier(self.allocator, &call_expr, impl_local_symbol);
-            } else {
-                try appendZigIdentifier(self.allocator, &call_expr, method.method_name);
-                const method_arity_suffix = try std.fmt.allocPrint(self.allocator, "__{d}", .{method.arity});
-                defer self.allocator.free(method_arity_suffix);
-                try call_expr.appendSlice(self.allocator, method_arity_suffix);
-            }
-            try call_expr.appendSlice(self.allocator, "(inner.*");
-            for (method.extra_param_types, 0..) |_, param_index| {
-                try call_expr.appendSlice(self.allocator, ", ");
-                const arg_ref = try std.fmt.allocPrint(self.allocator, "arg{d}", .{param_index});
-                defer self.allocator.free(arg_ref);
-                try call_expr.appendSlice(self.allocator, arg_ref);
-            }
-            try call_expr.appendSlice(self.allocator, ")");
-
-            if (method.return_glue == .direct and !method.receiver_consuming) {
-                // Fast path — the impl return coerces directly into the
-                // slot and the receiver cell stays owned by the box: the
-                // pre-existing single-expression adapter body (bare-formal
-                // `Callable` protocols keep byte-identical adapters).
-                try buf.appendSlice(self.allocator, "    return ");
-                try buf.appendSlice(self.allocator, call_expr.items);
-                try buf.appendSlice(self.allocator, ";\n}\n\n");
-                continue;
-            }
-
-            // Bridging body. The impl result binds first; reuse positions
-            // write the returned next state back into the receiver's cell
-            // BEFORE the return expression re-wraps that same cell; a
-            // consumed receiver whose cell was NOT reused is disposed
-            // according to the impl function's INFERRED receiver
-            // convention — the single source of truth for whether the
-            // impl call took the inner VALUE's ownership:
-            //
-            //   * `.owned` (`List.dispose` consuming its list through
-            //     `:zig.List.release`; a struct impl with ARC children
-            //     that releases-or-moves them internally) — the value's
-            //     ownership went INTO the call, so only the CELL
-            //     allocation remains this adapter's to reclaim.
-            //     `freeAnyConsumedCell` frees it with NO child walk;
-            //     the previous unconditional `freeAny` deep-walked the
-            //     stale cell copy and double-released the consumed
-            //     children (use-after-free under `Memory.Tracking`).
-            //   * `.trivial` / `.borrowed` (a child-free or
-            //     string-only struct state) — the impl only borrowed
-            //     the value, so the adapter still owns it: `freeAny`'s
-            //     model-routed disposal (deep under
-            //     INDIVIDUAL_NO_REFCOUNT, where the cell free is the
-            //     last chance to reclaim the value) remains correct.
-            try buf.appendSlice(self.allocator, "    const impl_result = ");
-            if (method.raises) try buf.appendSlice(self.allocator, "try ");
-            try buf.appendSlice(self.allocator, call_expr.items);
-            try buf.appendSlice(self.allocator, ";\n");
-            try appendVTableGlueWriteBacks(self.allocator, &buf, method.return_glue, "impl_result");
-            if (method.receiver_consuming and !glue_reuses_cell) {
-                if (self.implMethodReceiverConventionIsOwned(inst_def, method)) {
-                    try buf.appendSlice(self.allocator, "    zap_runtime.ArcRuntime.freeAnyConsumedCell(std.heap.page_allocator, inner);\n");
-                } else {
-                    try buf.appendSlice(self.allocator, "    zap_runtime.ArcRuntime.freeAny(std.heap.page_allocator, inner);\n");
-                }
-            }
-            try buf.appendSlice(self.allocator, "    return ");
-            try appendVTableGlueExpr(self.allocator, &buf, method.return_glue, "impl_result", type_def.name);
-            try buf.appendSlice(self.allocator, ";\n}\n\n");
+            try self.emitVTableMethodAdapter(inst_def, method, module_name);
         }
+        try self.emitVTableCallconvAdapter(inst_def, .drop);
+        try self.emitVTableCallconvAdapter(inst_def, .retain);
+        try self.emitVTableCallconvAdapter(inst_def, .clone);
 
-        // Synthetic `__drop__` adapter. Casts the box's erased
-        // `data_ptr` back to a mutable `*<Target>` and routes
-        // through `zap_runtime.ArcRuntime.releaseProtocolBoxInner`,
-        // which runs the inner's full ARC deep-walk + slab return.
-        // `std.heap.page_allocator` is the canonical default here
-        // because the inner was allocated through `allocAny`'s
-        // active memory-manager dispatcher (the allocator argument
-        // is vestigial in the manager-routed path — see the
-        // `allocAny` header — and `releaseAny` ignores it
-        // symmetrically).
-        // `callconv(.c)`: the `__box_header__` slots have type
-        // `*const fn (?*anyopaque) callconv(.c) void` (an `extern struct`
-        // field cannot hold a default-convention fn-pointer), so the
-        // adapter assigned to the slot must match.
-        try buf.appendSlice(self.allocator, "fn __vtable_adapter__");
-        try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-        try buf.appendSlice(self.allocator, "____drop__(data_ptr: ?*anyopaque) callconv(.c) void {\n");
-        try buf.appendSlice(self.allocator, "    const inner: *");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(data_ptr.?));\n");
-        try buf.appendSlice(self.allocator, "    zap_runtime.ArcRuntime.releaseProtocolBoxInner(");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, ", std.heap.page_allocator, inner);\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
+        // The instance constant, then the consumption-site helpers that
+        // reference it by name.
+        try self.emitVTableInstanceConst(inst_def, module_name);
+        try self.emitVTableEqHelper(module_name);
+        try self.emitVTableUnboxHelper(inst_def);
+        try self.emitVTableAddrHelper(module_name);
 
-        // Synthetic `__retain__` adapter — the share/borrow counterpart
-        // of `__drop__`. Casts the box's erased `data_ptr` back to a
-        // mutable `*<Target>` and routes through
-        // `zap_runtime.ArcRuntime.retainProtocolBoxInner`, which bumps
-        // the inner's refcount via the standard `retainAny` path. Keeps
-        // box construction/share/drop refcount-balanced.
-        try buf.appendSlice(self.allocator, "fn __vtable_adapter__");
-        try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-        try buf.appendSlice(self.allocator, "____retain__(data_ptr: ?*anyopaque) callconv(.c) void {\n");
-        try buf.appendSlice(self.allocator, "    const inner: *");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(data_ptr.?));\n");
-        try buf.appendSlice(self.allocator, "    zap_runtime.ArcRuntime.retainProtocolBoxInner(");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, ", inner);\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        // Synthetic `__clone__` adapter — FCC Phase 2 clone-on-share. Casts
-        // the box's erased `data_ptr` back to a mutable `*<Target>` and
-        // routes through `zap_runtime.ArcRuntime.cloneProtocolBoxInner`,
-        // which allocates an independent inner cell and deep-clones its ARC
-        // children. Returns the fresh inner as an erased pointer; the box's
-        // `clone`/`share` helper wraps it with the same vtable. The
-        // `std.heap.page_allocator` argument is vestigial in the
-        // manager-routed `allocAny` path (see the `allocAny` header), exactly
-        // as for `__drop__`'s `releaseProtocolBoxInner` call.
-        try buf.appendSlice(self.allocator, "fn __vtable_adapter__");
-        try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-        try buf.appendSlice(self.allocator, "____clone__(data_ptr: ?*anyopaque) callconv(.c) ?*anyopaque {\n");
-        try buf.appendSlice(self.allocator, "    const inner: *");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(data_ptr.?));\n");
-        try buf.appendSlice(self.allocator, "    const cloned = zap_runtime.ArcRuntime.cloneProtocolBoxInner(");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, ", std.heap.page_allocator, inner);\n");
-        try buf.appendSlice(self.allocator, "    return @ptrCast(cloned);\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        // Declare the per-impl vtable instance constant. Phase
-        // 1.2.5.c populates each slot with the address of the
-        // corresponding adapter function so the box's runtime
-        // dispatch finds a valid pointer at every slot. The
-        // synthetic `__drop__` slot enables the box's release path
-        // to run the inner's drop glue without statically knowing
-        // the concrete type.
-        try buf.appendSlice(self.allocator, "pub const ");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, ": VTableMod.");
-        try buf.appendSlice(self.allocator, inst_def.protocol_name);
-        try buf.appendSlice(self.allocator, "VTable = .{\n");
-        for (inst_def.methods) |method| {
-            try buf.appendSlice(self.allocator, "    .");
-            try appendZigIdentifier(self.allocator, &buf, method.method_name);
-            try buf.appendSlice(self.allocator, " = &__vtable_adapter__");
-            try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-            try buf.appendSlice(self.allocator, "__");
-            try appendZigIdentifier(self.allocator, &buf, method.method_name);
-            const slot_arity = try std.fmt.allocPrint(self.allocator, "__{d}", .{method.arity});
-            defer self.allocator.free(slot_arity);
-            try buf.appendSlice(self.allocator, slot_arity);
-            try buf.appendSlice(self.allocator, ",\n");
-        }
-        // Fixed `ProtocolBoxVTableHeader` (G-box ABI): the box's runtime
-        // deep-walk recovers `retain`/`drop` from the FIRST vtable field
-        // by casting `box.vtable` to `*const ProtocolBoxVTableHeader`.
-        // Initialise the embedded header struct with the per-impl
-        // retain/drop adapter addresses.
-        try buf.appendSlice(self.allocator, "    .__box_header__ = .{\n");
-        try buf.appendSlice(self.allocator, "        .retain = &__vtable_adapter__");
-        try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-        try buf.appendSlice(self.allocator, "____retain__,\n");
-        try buf.appendSlice(self.allocator, "        .drop = &__vtable_adapter__");
-        try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-        try buf.appendSlice(self.allocator, "____drop__,\n");
-        try buf.appendSlice(self.allocator, "        .clone = &__vtable_adapter__");
-        try appendZigIdentifier(self.allocator, &buf, inst_def.target_type_name);
-        try buf.appendSlice(self.allocator, "____clone__,\n");
-        try buf.appendSlice(self.allocator, "    },\n");
-        try buf.appendSlice(self.allocator, "};\n\n");
-
-        // Phase 1.2.5.d consumption-site helpers.
-        //
-        // `vtable_eq(box) bool` — pointer-compare the box's vtable
-        // slot against the address of this per-impl instance
-        // constant. The IR's pattern-match downcast emits a
-        // `guard_block` whose condition routes through this helper;
-        // when true, control flow falls into the arm body and the
-        // `protocol_box_unbox` lowering recovers the typed concrete
-        // value through `unbox(box)`.
-        //
-        // `unbox(box) TargetMod.<Target>` — recover the concrete
-        // inner value from a box whose vtable already matches this
-        // impl. The helper does the `@ptrCast(@alignCast(...)).*`
-        // recovery; the caller is responsible for having gated the
-        // call through `vtable_eq(box)` first (otherwise the cast
-        // would interpret the wrong concrete type as the named
-        // target — Undefined Behavior).
-        //
-        // Both helpers reach the vtable instance constant by name —
-        // it is declared in the same synthetic source file above —
-        // so they share its `.rodata` address. The IR pattern-match
-        // arm compilation guarantees `vtable_eq` is the guard for
-        // every `unbox` call.
-        try buf.appendSlice(self.allocator, "pub fn vtable_eq(box: zap_runtime.ProtocolBox) bool {\n");
-        try buf.appendSlice(self.allocator, "    return box.vtable == @as(?*const anyopaque, @ptrCast(&");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, "));\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        try buf.appendSlice(self.allocator, "pub fn unbox(box: zap_runtime.ProtocolBox) ");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, " {\n");
-        try buf.appendSlice(self.allocator, "    const inner: *const ");
-        try buf.appendSlice(self.allocator, target_type_ref);
-        try buf.appendSlice(self.allocator, " = @ptrCast(@alignCast(box.data_ptr.?));\n");
-        try buf.appendSlice(self.allocator, "    return inner.*;\n");
-        try buf.appendSlice(self.allocator, "}\n\n");
-
-        // `vtable_addr() ?*const anyopaque` — the canonical way for the
-        // construction-site lowering (`box_as_protocol`) to obtain the
-        // `.rodata` address of this per-impl vtable instance constant.
-        //
-        // Taking `&<InstanceConst>` MUST happen inside this synthetic Zig
-        // source (where the constant is a value in scope), not from the
-        // root module via a `field_ptr` ZIR primitive: the ZIR `field_ptr`
-        // op expects a *pointer* object operand, but `@import("<file>")`
-        // yields a `type` (the file's namespace). Emitting
-        // `field_ptr(@import(...), <const>)` therefore makes Sema reject
-        // the construction site with `expected pointer, found 'type'`. By
-        // returning the erased pointer from a helper here, the call site
-        // round-trips through an ordinary `call_ref` — the same pattern
-        // `drop`/`dispatch_*`/`unbox` already use — and the address-of is
-        // resolved in real Zig source where it is well-formed.
-        try buf.appendSlice(self.allocator, "pub fn vtable_addr() ?*const anyopaque {\n");
-        try buf.appendSlice(self.allocator, "    return @ptrCast(&");
-        try buf.appendSlice(self.allocator, type_def.name);
-        try buf.appendSlice(self.allocator, ");\n");
-        try buf.appendSlice(self.allocator, "}\n");
-
-        // Module names are the dot-sanitized form of the type name — a
-        // namespaced declaration (`Socket.Recv`) registers its standalone
-        // module as `Socket_Recv` (see `structToImportName`).
-        const name_z = try self.allocator.dupeZ(u8, type_def.name);
-        for (name_z) |*name_ch| {
-            if (name_ch.* == '.') name_ch.* = '_';
-        }
-        defer self.allocator.free(name_z);
-
-        dumpSyntheticSourceIfRequested(name_z, buf.items.ptr, @intCast(buf.items.len));
-        if (zir_compilation_add_struct_source(
-            c,
-            name_z,
-            buf.items.ptr,
-            @intCast(buf.items.len),
-        ) != 0) {
+        const module_name_z = try self.allocator.dupeZ(u8, module_name);
+        defer self.allocator.free(module_name_z);
+        if (zir_builder_inject_struct(module_handle, c, module_name_z) != 0)
             return error.ZirInjectionFailed;
-        }
+        struct_scope.markConsumedByInjection();
     }
 
     /// Emit the primary struct's fields onto the file's root
@@ -4378,14 +4573,19 @@ pub const ZirDriver = struct {
             }
         }
 
-        // Register empty stub structs for any namespace name we've seen but
-        // that has no functions in this program (typically namespace parents
-        // whose only purpose is to host children via re-export). This lets
-        // `@import("...")` resolve them later. Namespaced (dotted) structs
-        // get their stub EVEN under selective emission: a function-less
-        // marker struct (`Memory.ARC`) can still be an impl TARGET whose
-        // vtable module imports `@import("Memory_ARC")` — the standalone
-        // module must exist whenever the reference does.
+        // Register empty typed modules for any namespace name we've seen
+        // but that has no functions in this program (typically namespace
+        // parents whose only purpose is to host children via re-export).
+        // This lets `@import("...")` resolve them later. Namespaced
+        // (dotted) structs get their module EVEN under selective
+        // emission: a function-less marker struct (`Memory.ARC`) can
+        // still be an impl TARGET whose vtable module imports
+        // `@import("Memory_ARC")` — the standalone module must exist
+        // whenever the reference does. The empty typed injection is the
+        // P0-08 replacement for the deleted `comptime {}` stub sources:
+        // `zir_builder_inject_struct` self-registers the module, so an
+        // empty builder yields exactly the import-resolvable namespace
+        // the stub provided, with no synthetic source and no reparse.
         if (self.progress) |progress| progress.stage("ZIR: registering modules", .{});
         {
             const selective = self.selectiveEmissionEnabled();
@@ -4405,11 +4605,7 @@ pub const ZirDriver = struct {
                         for (mod_name_z) |*name_ch| {
                             if (name_ch.* == '.') name_ch.* = '_';
                         }
-                        const stub = "comptime {}\n";
-                        dumpSyntheticSourceIfRequested(mod_name_z, stub.ptr, @intCast(stub.len));
-                        if (zir_compilation_add_struct_source(c, mod_name_z, stub.ptr, @intCast(stub.len)) != 0) {
-                            return error.EmitFailed;
-                        }
+                        try injectEmptyTypedModule(c, mod_name_z);
                     }
                 }
             }
@@ -4430,16 +4626,6 @@ pub const ZirDriver = struct {
 
                 const mod_name_z = try self.allocator.dupeZ(u8, mod_name);
                 defer self.allocator.free(mod_name_z);
-                const stub = "comptime {}\n";
-                dumpSyntheticSourceIfRequested(mod_name_z, stub.ptr, @intCast(stub.len));
-                if (zir_compilation_add_struct_source(c, mod_name_z, stub.ptr, @intCast(stub.len)) != 0) {
-                    return error.ZirInjectionFailed;
-                }
-                if (debugSourcePathForFunctions(funcs)) |debug_source_path| {
-                    if (zir_compilation_set_struct_debug_source(c, mod_name.ptr, @intCast(mod_name.len), debug_source_path.ptr, @intCast(debug_source_path.len)) != 0) {
-                        return error.ZirInjectionFailed;
-                    }
-                }
 
                 const mod_handle = zir_builder_create() orelse return error.ZirCreateFailed;
                 {
@@ -4460,8 +4646,17 @@ pub const ZirDriver = struct {
                         };
                     }
 
+                    // `zir_builder_inject_struct` self-registers the module
+                    // on first injection (P0-08: the `comptime {}` stub is
+                    // gone); the debug-source mapping is attached AFTER
+                    // registration since it resolves the module by name.
                     if (zir_builder_inject_struct(struct_scope.handle(), c, mod_name_z) != 0) {
                         return error.ZirInjectionFailed;
+                    }
+                    if (debugSourcePathForFunctions(funcs)) |debug_source_path| {
+                        if (zir_compilation_set_struct_debug_source(c, mod_name.ptr, @intCast(mod_name.len), debug_source_path.ptr, @intCast(debug_source_path.len)) != 0) {
+                            return error.ZirInjectionFailed;
+                        }
                     }
                     struct_scope.markConsumedByInjection();
                 }
@@ -4516,11 +4711,6 @@ pub const ZirDriver = struct {
 
                 const struct_name_z = try self.allocator.dupeZ(u8, module_name);
                 defer self.allocator.free(struct_name_z);
-                const stub = "comptime {}\n";
-                dumpSyntheticSourceIfRequested(struct_name_z, stub.ptr, @intCast(stub.len));
-                if (zir_compilation_add_struct_source(c, struct_name_z, stub.ptr, @intCast(stub.len)) != 0) {
-                    return error.ZirInjectionFailed;
-                }
 
                 const struct_handle = zir_builder_create() orelse return error.ZirCreateFailed;
                 {
@@ -4585,7 +4775,7 @@ pub const ZirDriver = struct {
                 // same rule (and reason) as Step 3.5 above.
                 if (std.mem.indexOfScalar(u8, type_def.name, '.') == null and
                     !self.shouldEmitStruct(type_def.name)) continue;
-                try self.emitSpecializationSourceFile(c, type_def);
+                try self.emitSpecializationDeclarations(c, type_def);
             }
 
             // ── Step 3.7: Emit per-protocol vtable types ──────────────
@@ -4608,7 +4798,7 @@ pub const ZirDriver = struct {
             for (self.program.?.type_defs) |type_def| {
                 if (type_def.kind != .protocol_vtable_def) continue;
                 if (!self.shouldEmitStruct(type_def.name)) continue;
-                try self.emitProtocolVTableSourceFile(c, type_def);
+                try self.emitProtocolVTableDeclaration(c, type_def);
             }
 
             // ── Step 3.7 continued: per-impl vtable instance constants ──
@@ -4631,7 +4821,7 @@ pub const ZirDriver = struct {
             for (self.program.?.type_defs) |type_def| {
                 if (type_def.kind != .protocol_vtable_instance_def) continue;
                 if (!self.shouldEmitStruct(type_def.name)) continue;
-                try self.emitProtocolVTableInstanceSourceFile(c, type_def);
+                try self.emitProtocolVTableInstanceDeclaration(c, type_def);
             }
 
             // ── Step 4: Generate namespace re-export structs ─────────
@@ -4644,33 +4834,34 @@ pub const ZirDriver = struct {
                     // If parent is a leaf struct with ZIR functions, skip re-export
                     // (can't overwrite its ZIR with source text)
                     if (struct_funcs.contains(parent_name)) continue;
-                    // If parent is a namespace-only struct already registered as
-                    // an empty stub above, the re-export source below will replace
-                    // it — no extra work needed here.
-                    if (all_struct_names.contains(parent_name) and !struct_funcs.contains(parent_name)) {
-                        // Replace the empty stub with the re-export source
-                    }
 
-                    const children = entry.value_ptr.items;
-                    var source_buf: std.ArrayListUnmanaged(u8) = .empty;
-                    defer source_buf.deinit(self.allocator);
-                    for (children) |child| {
-                        const line = try std.fmt.allocPrint(self.allocator, "pub const {s} = @import(\"{s}\");\n", .{ child.name, child.full_struct });
-                        defer self.allocator.free(line);
-                        try source_buf.appendSlice(self.allocator, line);
-                    }
-                    const source = try source_buf.toOwnedSlice(self.allocator);
-                    defer self.allocator.free(source);
-
+                    // Typed re-export: `pub const <child> = @import("<child module>");`
+                    // per child, injected into the parent's module. When the
+                    // parent was registered as an empty typed module above,
+                    // this injection REPLACES its ZIR (inject_struct
+                    // re-attaches and overwrites), preserving the
+                    // stub-then-overwrite ordering the source-text flow
+                    // relied on.
                     const parent_z = try self.allocator.dupeZ(u8, parent_name);
                     defer self.allocator.free(parent_z);
-                    // This will overwrite the empty stub if already registered
-                    dumpSyntheticSourceIfRequested(parent_z, source.ptr, @intCast(source.len));
-                    // The Zig fork copies the bytes synchronously by writing
-                    // them to the compilation cache before returning.
-                    const registration_status = zir_compilation_add_struct_source(c, parent_z, source.ptr, @intCast(source.len));
-                    if (registration_status != 0) {
-                        return error.EmitFailed;
+
+                    const parent_handle = zir_builder_create() orelse return error.ZirCreateFailed;
+                    {
+                        var struct_scope = StructEmissionScope.enter(self, parent_handle, parent_name);
+                        defer struct_scope.deinit();
+
+                        for (entry.value_ptr.items) |child| {
+                            if (zir_builder_begin_const_decl(parent_handle, child.name.ptr, @intCast(child.name.len)) != 0)
+                                return error.EmitFailed;
+                            const child_import = zir_builder_emit_import(parent_handle, child.full_struct.ptr, @intCast(child.full_struct.len));
+                            if (child_import == error_ref) return error.EmitFailed;
+                            if (zir_builder_end_const_decl(parent_handle, child_import) != 0)
+                                return error.EmitFailed;
+                        }
+
+                        if (zir_builder_inject_struct(parent_handle, c, parent_z) != 0)
+                            return error.ZirInjectionFailed;
+                        struct_scope.markConsumedByInjection();
                     }
                 }
             }
@@ -8954,7 +9145,7 @@ pub const ZirDriver = struct {
                 // construction-site half of the empty-tuple
                 // canonicalization (the type positions are handled in
                 // `emitTupleParam` / `mapTupleElementType` /
-                // `appendZigTypeForVTable`). A zero-element tuple holds no
+                // `emitImportedTypeRef`). A zero-element tuple holds no
                 // values, so it never participates in Perceus reuse.
                 if (ti.elements.len == 0) {
                     const empty_ty = try self.emitEmptyTupleTypeRef();
@@ -9649,19 +9840,17 @@ pub const ZirDriver = struct {
                 // `?void` — using `null_value` here would force a
                 // `null` → `void` coercion failure. Detect the void-
                 // payload case via the IR-emitted `union_def` variant
-                // type_name and substitute `void_value` so
+                // payload type and substitute `void_value` so
                 // `@unionInit(Option_i64, "None", {})` lowers cleanly.
-                const variant_type_name: ?[]const u8 = blk: {
+                const variant_is_void = blk: {
                     if (self.findUnionDef(ui.union_type)) |udef| {
                         for (udef.variants) |variant| {
-                            if (std.mem.eql(u8, variant.name, ui.variant_name)) {
-                                break :blk variant.type_name;
-                            }
+                            if (!std.mem.eql(u8, variant.name, ui.variant_name)) continue;
+                            break :blk variant.payload_type == null or variant.payload_type.? == .void;
                         }
                     }
-                    break :blk null;
+                    break :blk false;
                 };
-                const variant_is_void = variant_type_name != null and std.mem.eql(u8, variant_type_name.?, "void");
                 const val_ref = if (variant_is_void)
                     @intFromEnum(Zir.Inst.Ref.void_value)
                 else
@@ -9803,7 +9992,7 @@ pub const ZirDriver = struct {
                 // The helper resolves the address-of inside real Zig
                 // source where it is well-formed and returns the erased
                 // `?*const anyopaque` the runtime `boxAsProtocol` expects.
-                // See `emitProtocolVTableInstanceSourceFile`.
+                // See `emitProtocolVTableInstanceDeclaration`.
                 const vtable_addr_fn = zir_builder_emit_field_val(
                     self.handle,
                     vtable_file_import,
@@ -9850,7 +10039,7 @@ pub const ZirDriver = struct {
             //                                                 arg0, ..., argN)
             //
             // The dispatcher's body (in
-            // `emitProtocolVTableSourceFile`) performs the
+            // `emitProtocolVTableDeclaration`) performs the
             // `@ptrCast(@alignCast(box.vtable.?))` recovery, reads the
             // `<method>` slot, and calls the indirect function pointer
             // with `box.data_ptr` as the implicit receiver. Keeping
@@ -9927,7 +10116,7 @@ pub const ZirDriver = struct {
             //                      .unbox(box);
             //
             // The helper is emitted in
-            // `emitProtocolVTableInstanceSourceFile` alongside the
+            // `emitProtocolVTableInstanceDeclaration` alongside the
             // adapter functions. Its body does the
             // `@ptrCast(@alignCast(box.data_ptr.?)).*` recovery and
             // returns the typed concrete value. The IR-level guard
@@ -9984,7 +10173,7 @@ pub const ZirDriver = struct {
             //
             // which pointer-compares `box.vtable` against this impl's vtable
             // instance constant (emitted in
-            // `emitProtocolVTableInstanceSourceFile`) and returns `bool`. The
+            // `emitProtocolVTableInstanceDeclaration`) and returns `bool`. The
             // `rescue`-arm dispatch (`lowerRescueDispatch`) uses the result as
             // the condition of the arm's `if`, so a boxed `Error` is matched
             // against a specific concrete error type at runtime.
@@ -14455,39 +14644,6 @@ test "ZirDriver P4J2 side-effect emissions propagate backend failures at source 
     try std.testing.expect(std.mem.indexOf(u8, source, "if (guard_ref == error_ref) return error.EmitFailed;") != null);
 }
 
-test "ZirDriver P4J2 synthetic namespace stubs propagate registration failures at source level" {
-    const source = @embedFile("zir_builder.zig");
-
-    const registration_start = std.mem.indexOf(u8, source, "// Register empty stub structs for any namespace name") orelse return error.TestUnexpectedResult;
-    const registration_end = std.mem.indexOfPos(u8, source, registration_start, "// ── Step 3: Emit each leaf struct as its own ZIR struct") orelse return error.TestUnexpectedResult;
-    const registration_source = source[registration_start..registration_end];
-
-    const discarded_struct_source_registration = "_ = " ++ "zir_compilation_add_struct_source";
-    try std.testing.expect(std.mem.indexOf(u8, registration_source, discarded_struct_source_registration) == null);
-
-    try std.testing.expect(std.mem.indexOf(u8, registration_source, "if (zir_compilation_add_struct_source(c, mod_name_z, stub.ptr, @intCast(stub.len)) != 0) {\n                            return error.EmitFailed;\n                        }") != null);
-}
-
-test "ZirDriver P4J2 namespace re-export source ownership is balanced at source level" {
-    const source = @embedFile("zir_builder.zig");
-
-    const reexport_start = std.mem.indexOf(u8, source, "// ── Step 4: Generate namespace re-export structs") orelse return error.TestUnexpectedResult;
-    const reexport_end = std.mem.indexOfPos(u8, source, reexport_start, "// ── Step 5: Emit root struct functions") orelse return error.TestUnexpectedResult;
-    const reexport_source = source[reexport_start..reexport_end];
-
-    const source_buf_decl = std.mem.indexOf(u8, reexport_source, "var source_buf: std.ArrayListUnmanaged(u8) = .empty;") orelse return error.TestUnexpectedResult;
-    _ = std.mem.indexOfPos(u8, reexport_source, source_buf_decl, "defer source_buf.deinit(self.allocator);") orelse return error.TestUnexpectedResult;
-
-    const line_alloc = std.mem.indexOf(u8, reexport_source, "const line = try std.fmt.allocPrint(self.allocator") orelse return error.TestUnexpectedResult;
-    const line_free = std.mem.indexOfPos(u8, reexport_source, line_alloc, "defer self.allocator.free(line);") orelse return error.TestUnexpectedResult;
-    _ = std.mem.indexOfPos(u8, reexport_source, line_free, "try source_buf.appendSlice(self.allocator, line);") orelse return error.TestUnexpectedResult;
-
-    const source_owned = std.mem.indexOf(u8, reexport_source, "const source = try source_buf.toOwnedSlice(self.allocator);") orelse return error.TestUnexpectedResult;
-    const source_free = std.mem.indexOfPos(u8, reexport_source, source_owned, "defer self.allocator.free(source);") orelse return error.TestUnexpectedResult;
-    _ = std.mem.indexOfPos(u8, reexport_source, source_free, "The Zig fork copies the bytes synchronously") orelse return error.TestUnexpectedResult;
-    const registration = std.mem.indexOfPos(u8, reexport_source, source_free, "const registration_status = zir_compilation_add_struct_source(c, parent_z, source.ptr, @intCast(source.len));") orelse return error.TestUnexpectedResult;
-    _ = std.mem.indexOfPos(u8, reexport_source, registration, "if (registration_status != 0) {\n                        return error.EmitFailed;\n                    }") orelse return error.TestUnexpectedResult;
-}
 
 // Runtime function routing is handled by `:zig.Struct.function(args)` calls
 // in Zap library files (lib/*.zap). The compiler's HIR builder lowers those
@@ -14948,63 +15104,6 @@ test "StructEmissionScope transfers consumed temporary handle and restores drive
     try std.testing.expectEqual(@as(usize, 0), FakeDestroy.call_count);
 }
 
-test "renderSpecializationSourceFileBody injects zap_runtime import for protocol_box variant payloads" {
-    // Phase 1.2.5 Gap 1 root-cause pin. A parametric union
-    // specialization like `Option_Error` whose `Some` variant payload
-    // is `zap_runtime.ProtocolBox` MUST carry an explicit
-    // `@import("zap_runtime")` in its synthetic source file —
-    // otherwise the variant payload's namespace stays unresolved
-    // through Sema and LLVM emits a constant referencing a never-
-    // registered global, panicking in `Builder.toBitcode` with
-    // "attempt to use null value" the moment a downstream call site
-    // materializes the type (e.g. a `pub error MyError {}` whose
-    // auto-injected `cause :: Option(Error)` field's default expr
-    // builds an `Option_Error.None` value).
-    const allocator = std.testing.allocator;
-    const variants = [_]ir.UnionVariant{
-        .{ .name = "Some", .type_name = "zap_runtime.ProtocolBox" },
-        .{ .name = "None", .type_name = null },
-    };
-    const type_def: ir.TypeDef = .{
-        .name = "Option_Error",
-        .kind = .{ .union_def = .{ .variants = &variants } },
-    };
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    try renderSpecializationSourceFileBody(allocator, &buf, type_def);
-
-    // The import line MUST come before the union declaration so the
-    // variant payload resolves correctly at every Sema reference.
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "const zap_runtime = @import(\"zap_runtime\");") != null);
-    const import_pos = std.mem.indexOf(u8, buf.items, "@import(\"zap_runtime\")").?;
-    const union_pos = std.mem.indexOf(u8, buf.items, "= union(enum)").?;
-    try std.testing.expect(import_pos < union_pos);
-    // Variant payload still references the runtime namespace through
-    // the freshly-imported alias.
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "Some: zap_runtime.ProtocolBox") != null);
-}
-
-test "renderSpecializationSourceFileBody omits zap_runtime import for plain instantiations" {
-    // `Option_i64` carries an `i64` payload — no `zap_runtime`
-    // reference, so the import line is dead weight (and would draw
-    // an unused-namespace warning under stricter Zig modes). The
-    // emitter must skip the import when no variant payload references
-    // the runtime namespace.
-    const allocator = std.testing.allocator;
-    const variants = [_]ir.UnionVariant{
-        .{ .name = "Some", .type_name = "i64" },
-        .{ .name = "None", .type_name = null },
-    };
-    const type_def: ir.TypeDef = .{
-        .name = "Option_i64",
-        .kind = .{ .union_def = .{ .variants = &variants } },
-    };
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    try renderSpecializationSourceFileBody(allocator, &buf, type_def);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "@import(\"zap_runtime\")") == null);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items, "Some: i64") != null);
-}
 
 // ---------------------------------------------------------------------------
 // P0-08 typed synthetic declarations (security remediation Wave 1)

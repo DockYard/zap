@@ -1558,7 +1558,7 @@ comptime {
 /// ## The contract
 ///
 /// Every synthetic `<Protocol>VTable` (emitted by
-/// `zir_builder.emitProtocolVTableSourceFile`) embeds a
+/// `zir_builder.emitProtocolVTableDeclaration`) embeds a
 /// `ProtocolBoxVTableHeader` **as its first field** (`__box_header__`),
 /// so `retain` lives at vtable offset 0 and `drop` at offset
 /// `@sizeOf(*anyopaque)`. The vtable itself stays a *plain* struct

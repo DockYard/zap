@@ -129,7 +129,12 @@ pub const UnionDef = struct {
 
 pub const UnionVariant = struct {
     name: []const u8,
-    type_name: ?[]const u8 = null, // null = unit variant (void)
+    /// Structured payload type — `null` for a unit (void) variant.
+    /// Carried as a `ZigType` (never a rendered source string) so the
+    /// typed ZIR emission builds the payload type through type
+    /// instructions: no Zap-controlled bytes ever reach a backend
+    /// token stream (P0-08).
+    payload_type: ?ZigType = null,
 };
 
 /// Shape of a single method slot in a per-protocol vtable type.
@@ -843,10 +848,60 @@ fn cloneUnionVariants(allocator: std.mem.Allocator, variants: []const UnionVaria
     for (variants, 0..) |variant, index| {
         cloned[index] = .{
             .name = try cloneBytes(allocator, variant.name),
-            .type_name = try cloneOptionalBytes(allocator, variant.type_name),
+            .payload_type = if (variant.payload_type) |payload_type|
+                try cloneZigType(allocator, payload_type)
+            else
+                null,
         };
     }
     return cloned;
+}
+
+/// Structural equality for `ZigType` — the typed counterpart of the
+/// string comparison the sidecar-adoption path used when `UnionVariant`
+/// payloads were rendered source strings (P0-08: payloads are now
+/// structured types, and cache-adoption equality must compare the same
+/// semantic content).
+pub fn zigTypeEql(left: ZigType, right: ZigType) bool {
+    const left_tag = std.meta.activeTag(left);
+    const right_tag = std.meta.activeTag(right);
+    if (left_tag != right_tag) return false;
+    return switch (left) {
+        .tuple => |left_items| blk: {
+            const right_items = right.tuple;
+            if (left_items.len != right_items.len) break :blk false;
+            for (left_items, right_items) |left_item, right_item| {
+                if (!zigTypeEql(left_item, right_item)) break :blk false;
+            }
+            break :blk true;
+        },
+        .list => |left_item| zigTypeEql(left_item.*, right.list.*),
+        .map => |left_map| zigTypeEql(left_map.key.*, right.map.key.*) and
+            zigTypeEql(left_map.value.*, right.map.value.*),
+        .struct_ref => |left_name| std.mem.eql(u8, left_name, right.struct_ref),
+        .function => |left_fn| blk: {
+            const right_fn = right.function;
+            if (left_fn.raises != right_fn.raises) break :blk false;
+            if (!zigTypeEql(left_fn.return_type.*, right_fn.return_type.*)) break :blk false;
+            if (left_fn.params.len != right_fn.params.len) break :blk false;
+            for (left_fn.params, right_fn.params) |left_param, right_param| {
+                if (!zigTypeEql(left_param, right_param)) break :blk false;
+            }
+            break :blk true;
+        },
+        .tagged_union => |left_name| std.mem.eql(u8, left_name, right.tagged_union),
+        .optional => |left_item| zigTypeEql(left_item.*, right.optional.*),
+        .ptr => |left_item| zigTypeEql(left_item.*, right.ptr.*),
+        .protocol_box => |left_name| std.mem.eql(u8, left_name, right.protocol_box),
+        else => true,
+    };
+}
+
+/// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
+pub fn zigTypeOptionalEql(left: ?ZigType, right: ?ZigType) bool {
+    if (left == null and right == null) return true;
+    if (left == null or right == null) return false;
+    return zigTypeEql(left.?, right.?);
 }
 
 /// Per-value ownership classification at IR sites that produce or
@@ -2236,7 +2291,7 @@ pub const ProtocolDispatch = struct {
 ///      arm before consulting the unbox dest. Both synthetic
 ///      helpers (`vtable_eq`, `unbox`) are emitted alongside the
 ///      per-impl vtable instance constant in
-///      `emitProtocolVTableInstanceSourceFile`.
+///      `emitProtocolVTableInstanceDeclaration`.
 ///
 /// **Exhaustiveness rule.** Pattern matching against a
 /// `protocol_box(P)` scrutinee is fundamentally OPEN: any impl
@@ -2291,7 +2346,7 @@ pub const ProtocolBoxUnbox = struct {
 /// The runtime type-test guard that gates a `protocol_box_unbox`
 /// downcast. Lowers to a call of the synthetic per-impl helper
 /// `@import("<Protocol>VTable_for_<Target>").vtable_eq(box)` (emitted in
-/// `emitProtocolVTableInstanceSourceFile` alongside `unbox`/`drop`),
+/// `emitProtocolVTableInstanceDeclaration` alongside `unbox`/`drop`),
 /// which pointer-compares `box.vtable` against the address of this
 /// impl's vtable instance constant and returns `bool`.
 ///
@@ -7377,18 +7432,13 @@ pub const IrBuilder = struct {
                 if (has_data) {
                     var variants: std.ArrayList(UnionVariant) = .empty;
                     for (tu.variants, 0..) |variant, i| {
-                        const type_str = if (spec.variant_payload_type_ids[i]) |tid| blk: {
-                            if (tid == types_mod.TypeStore.ATOM) break :blk @as([]const u8, "u32");
-                            // Nominal payloads must resolve inside the
-                            // specialization's own synthetic module —
-                            // render them as `@import` expressions
-                            // (see `zigTypeToImportableStr`).
-                            const payload_zig_type = try typeIdToZigTypeWithStore(tid, type_store);
-                            break :blk try zigTypeToImportableStr(self.allocator, payload_zig_type);
-                        } else "void";
+                        const payload_type: ?ZigType = if (spec.variant_payload_type_ids[i]) |tid| blk: {
+                            if (tid == types_mod.TypeStore.ATOM) break :blk .atom;
+                            break :blk try typeIdToZigTypeWithStore(tid, type_store);
+                        } else null;
                         try variants.append(self.allocator, .{
                             .name = self.interner.get(variant.name),
-                            .type_name = type_str,
+                            .payload_type = payload_type,
                         });
                     }
                     try type_defs.append(self.allocator, .{
@@ -7433,19 +7483,13 @@ pub const IrBuilder = struct {
         if (has_data) {
             var union_variants: std.ArrayList(UnionVariant) = .empty;
             for (variants_in) |v| {
-                const type_str = if (v.type_id) |tid| blk: {
-                    if (tid == types_mod.TypeStore.ATOM) break :blk @as([]const u8, "u32");
-                    // Nominal payloads must resolve inside the union's
-                    // synthetic module when this def is a dotless
-                    // top-level union rendered by Step 3.6 — render
-                    // them as `@import` expressions (see
-                    // `zigTypeToImportableStr`).
-                    const payload_zig_type = try typeIdToZigTypeWithStore(tid, self.type_store);
-                    break :blk try zigTypeToImportableStr(self.allocator, payload_zig_type);
-                } else "void";
+                const payload_type: ?ZigType = if (v.type_id) |tid| blk: {
+                    if (tid == types_mod.TypeStore.ATOM) break :blk .atom;
+                    break :blk try typeIdToZigTypeWithStore(tid, self.type_store);
+                } else null;
                 try union_variants.append(self.allocator, .{
                     .name = self.interner.get(v.name),
-                    .type_name = type_str,
+                    .payload_type = payload_type,
                 });
             }
             try type_defs.append(self.allocator, .{
@@ -7661,7 +7705,7 @@ pub const IrBuilder = struct {
                             };
                             try union_variants.append(self.allocator, .{
                                 .name = self.interner.get(member.tuple.tag.?),
-                                .type_name = try zigTypeToImportableStr(self.allocator, payload_zig_type),
+                                .payload_type = payload_zig_type,
                             });
                         }
                         if (!member_types_ok) continue;
@@ -10451,16 +10495,17 @@ pub const IrBuilder = struct {
         const union_name = try std.fmt.allocPrint(self.allocator, "{s}_Union", .{func_name});
 
         // Synthesize the union type definition. The variant NAME stays
-        // the bare struct name (it doubles as the dispatch tag), but
-        // the payload TYPE must be an `@import` expression so it
-        // resolves inside the union's own synthetic module (see
-        // `zigTypeToImportableStr` — every payload here is a struct,
-        // guarded by the `.struct_type` checks above).
+        // the bare struct name (it doubles as the dispatch tag); the
+        // payload is the nominal struct itself, which the typed ZIR
+        // emission resolves inside the union's own synthetic module via
+        // an `@import` instruction (P0-08 — payloads are structured
+        // types, never rendered source strings; every payload here is a
+        // struct, guarded by the `.struct_type` checks above).
         var variants: std.ArrayList(UnionVariant) = .empty;
         for (type_names.items) |tn| {
             try variants.append(self.allocator, .{
                 .name = tn,
-                .type_name = try nominalNameToImportExpr(self.allocator, tn, false),
+                .payload_type = .{ .struct_ref = tn },
             });
         }
 
@@ -16359,7 +16404,7 @@ pub const IrBuilder = struct {
                 // every parametric type currently exposed at the Zap
                 // surface that flows through a protocol signature is
                 // a tagged union (`Option(T)`, `Result(T, E)` in
-                // Phase 1.3). `appendZigTypeForVTable` renders
+                // Phase 1.3). `emitVTableTypeRef` emits
                 // `.tagged_union` as `@import("X").X` — the type
                 // expression Sema actually accepts in signatures —
                 // whereas `.struct_ref` renders as `@import("X")`,
@@ -16387,7 +16432,7 @@ pub const IrBuilder = struct {
             // the arity-as-tuple `args` parameter of a `Callable` method
             // or a composite return (`{Atom, element, Enumerable(element)}`).
             // Lower each element recursively into a `.tuple` ZigType so
-            // `appendZigTypeForVTable` renders it as a Zig anonymous tuple
+            // `emitVTableTypeRef` emits it as a Zig anonymous tuple
             // `struct { ... }` in the vtable slot signature.
             .tuple => |tuple_expr| blk: {
                 const elems = try self.allocator.alloc(ZigType, tuple_expr.elements.len);
@@ -21248,148 +21293,6 @@ fn zigTypeToStr(zig_type: ZigType) []const u8 {
 fn typeIdToZigTypeStrWithStore(type_id: types_mod.TypeId, type_store: ?*const types_mod.TypeStore) TypeWalkError![]const u8 {
     const zig_type = try typeIdToZigTypeWithStore(type_id, type_store);
     return zigTypeToStr(zig_type);
-}
-
-/// Render a nominal type name as the `@import` expression that
-/// resolves it from a FOREIGN Zig module. Mirrors
-/// `emitStructTypeRef`'s foreign cases in the ZIR backend and
-/// `appendZigTypeForVTable`'s nominal arms:
-///
-///   * dotless + `decl_lives_inside_file == false` → `@import("Name")`
-///     (the file-IS-struct convention — the import itself is the type)
-///   * dotless + `decl_lives_inside_file == true` → `@import("Name").Name`
-///     (Step 3.6 layout: the union/enum is a `pub const` INSIDE the file)
-///   * dotted `Owner.Leaf` → `@import("Owner").Leaf`, with dots in the
-///     owner prefix converted to underscores (`A.B.C` → `@import("A_B").C`,
-///     matching the ZIR backend's `dottedPrefixToImportName`)
-///
-/// The returned string is allocated on `allocator` (same ownership
-/// convention as the specialization table's `mangled_name`).
-fn nominalNameToImportExpr(
-    allocator: std.mem.Allocator,
-    name: []const u8,
-    decl_lives_inside_file: bool,
-) std.mem.Allocator.Error![]const u8 {
-    // A namespaced (dotted) declaration lives in its own STANDALONE module
-    // under the fully dot-sanitized name — the same layout rules as a flat
-    // name (`decl_lives_inside_file` distinguishes file-IS-struct from the
-    // Step 3.6 `pub const`-inside layout), so sanitize once and fall through
-    // to the uniform rendering. The namespace prefix is NEVER a module
-    // member owner (it may be a protocol — `Stage` — with no module at all).
-    const sanitized = try dotSanitizedName(allocator, name);
-    if (decl_lives_inside_file) {
-        return std.fmt.allocPrint(allocator, "@import(\"{s}\").{s}", .{ sanitized, sanitized });
-    }
-    return std.fmt.allocPrint(allocator, "@import(\"{s}\")", .{sanitized});
-}
-
-/// Render a Zig type string for a `union_def`/`enum_def` variant
-/// payload. Unlike `zigTypeToStr`, nominal type references (user
-/// structs, tagged unions, other parametric specializations) are
-/// rendered as `@import` expressions: the union_def's synthetic
-/// source file (`renderSpecializationSourceFileBody` in the ZIR
-/// backend) is its own Zig module with NO lexical access to any
-/// other Zap emission, so a bare identifier like `Marker` fails
-/// AstGen with "use of undeclared identifier". The `@import` form
-/// resolves in any synthetic module because the fork's
-/// `addStructImpl` wires every Zap struct module as a bidirectional
-/// dep of every other. Non-nominal SCALAR types pass through
-/// `zigTypeToStr` unchanged (root-cause fix for the `Option(<user
-/// struct>)` miscompile/ICE — concurrency plan item 6.2 follow-on).
-///
-/// COMPOSITE payloads (tuple / list / map / optional, and any
-/// nesting thereof) are rendered recursively as concrete Zig type
-/// expressions rather than collapsing to `zigTypeToStr`'s `anytype`
-/// catch-all — an `anytype` field is invalid inside a synthetic
-/// `union(enum)` (`error: expected type expression, found
-/// 'anytype'`). This mirrors the ZIR backend's
-/// `appendZigTypeForVTable` composite arms so a parametric union
-/// instantiated over a tuple/composite payload (`Option({i64,i64})`,
-/// `Result({a,b}, e)`) lowers to a well-typed tagged union whose
-/// variant payload matches the value the construction site stores
-/// into it. Every element/key/value recurses through this same
-/// function so nested nominals keep their `@import` form at any
-/// depth.
-fn zigTypeToImportableStr(
-    allocator: std.mem.Allocator,
-    zig_type: ZigType,
-) std.mem.Allocator.Error![]const u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    try appendImportableZigType(allocator, &buf, zig_type);
-    return buf.toOwnedSlice(allocator);
-}
-
-/// Recursive worker for `zigTypeToImportableStr`. Appends the Zig
-/// type expression for `zig_type` into `buf`. Nominal references
-/// render as `@import` expressions; runtime-native containers render
-/// as their `zap_runtime` value shapes; tuples render as anonymous
-/// Zig tuple structs; scalars fall through to `zigTypeToStr`.
-fn appendImportableZigType(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    zig_type: ZigType,
-) std.mem.Allocator.Error!void {
-    switch (zig_type) {
-        .struct_ref => |name| {
-            const rendered = try nominalNameToImportExpr(allocator, name, false);
-            defer allocator.free(rendered);
-            try buf.appendSlice(allocator, rendered);
-        },
-        .tagged_union => |name| {
-            const rendered = try nominalNameToImportExpr(allocator, name, true);
-            defer allocator.free(rendered);
-            try buf.appendSlice(allocator, rendered);
-        },
-        // A tuple payload renders as an anonymous Zig tuple struct
-        // `struct { T0, T1, ... }`, matching the runtime shape of a
-        // Zap tuple value and the ZIR backend's `.tuple` vtable arm.
-        // The empty tuple maps to the shared `zap_runtime.EmptyTuple`
-        // nominal so distinct emission sites unify (a fresh `struct
-        // {}` gets a distinct identity each time and will not coerce).
-        .tuple => |elements| {
-            if (elements.len == 0) {
-                try buf.appendSlice(allocator, "zap_runtime.EmptyTuple");
-            } else {
-                try buf.appendSlice(allocator, "struct { ");
-                for (elements, 0..) |elem, i| {
-                    if (i > 0) try buf.appendSlice(allocator, ", ");
-                    try appendImportableZigType(allocator, buf, elem);
-                }
-                try buf.appendSlice(allocator, " }");
-            }
-        },
-        // A Zap list value is the runtime flat-buffer cell pointer
-        // `?*const zap_runtime.List(T)`. Recursing on the element (vs
-        // `zigTypeToStr`'s i64/f64-only special cases) makes a list
-        // of ANY element type — including nominal and nested-composite
-        // elements — render correctly instead of degrading to `anytype`.
-        .list => |element_type| {
-            try buf.appendSlice(allocator, "?*const zap_runtime.List(");
-            try appendImportableZigType(allocator, buf, element_type.*);
-            try buf.appendSlice(allocator, ")");
-        },
-        // A Zap map value is `?*const zap_runtime.Map(K, V)`.
-        .map => |map_type| {
-            try buf.appendSlice(allocator, "?*const zap_runtime.Map(");
-            try appendImportableZigType(allocator, buf, map_type.key.*);
-            try buf.appendSlice(allocator, ", ");
-            try appendImportableZigType(allocator, buf, map_type.value.*);
-            try buf.appendSlice(allocator, ")");
-        },
-        // A Zig optional payload renders as `?<inner>`.
-        .optional => |inner| {
-            try buf.appendSlice(allocator, "?");
-            try appendImportableZigType(allocator, buf, inner.*);
-        },
-        // An `Atom` value is an interned `u32` ID at runtime (the
-        // top-level payload path special-cases this before reaching
-        // here; the arm exists so a NESTED atom — e.g. `{Atom, i64}`
-        // — matches the runtime representation rather than falling to
-        // `zigTypeToStr`'s `[]const u8`).
-        .atom => try buf.appendSlice(allocator, "u32"),
-        else => try buf.appendSlice(allocator, zigTypeToStr(zig_type)),
-    }
 }
 
 // ============================================================
@@ -26407,9 +26310,9 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
         if (std.mem.eql(u8, variant.name, "Some")) some_index = idx;
     }
     const some_idx = some_index orelse return error.MissingSomeVariant;
-    const some_type_name = option_foo_def.variants[some_idx].type_name orelse
+    const some_payload_type = option_foo_def.variants[some_idx].payload_type orelse
         return error.MissingSomePayloadType;
-    try std.testing.expectEqualStrings("zap_runtime.ProtocolBox", some_type_name);
+    try std.testing.expect(some_payload_type == .protocol_box);
 }
 
 test "IR renders importable payload type for Option over a plain user struct" {
@@ -26459,62 +26362,16 @@ test "IR renders importable payload type for Option over a plain user struct" {
         if (std.mem.eql(u8, variant.name, "Some")) some_index = idx;
     }
     const some_idx = some_index orelse return error.MissingSomeVariant;
-    const some_type_name = option_marker_def.variants[some_idx].type_name orelse
+    const some_payload_type = option_marker_def.variants[some_idx].payload_type orelse
         return error.MissingSomePayloadType;
-    // The payload MUST be the module-import expression, not the bare
-    // identifier: the synthetic `Option_Marker.zig` file cannot
-    // resolve `Marker` lexically (file-IS-struct convention — the
+    // The payload MUST be the nominal struct reference: the typed ZIR
+    // emission resolves it inside the synthetic `Option_Marker` module
+    // via an `@import` instruction (file-IS-struct convention — the
     // import itself is the struct type).
-    try std.testing.expectEqualStrings("@import(\"Marker\")", some_type_name);
+    try std.testing.expect(some_payload_type == .struct_ref);
+    try std.testing.expectEqualStrings("Marker", some_payload_type.struct_ref);
 }
 
-test "zigTypeToImportableStr renders nominal payloads as import expressions" {
-    // Direct unit coverage for the specialization-payload renderer.
-    // The import shapes mirror `emitStructTypeRef`'s foreign cases —
-    // a synthetic specialization file is always a foreign module
-    // relative to the payload's defining emission. A namespaced
-    // (dotted) declaration lives in its own STANDALONE module under
-    // the fully dot-sanitized name — same layout rules as flat names:
-    //
-    //   * plain struct `Bar`      → `@import("Bar")`   (file IS the type)
-    //   * dotted struct `IO.Mode` → `@import("IO_Mode")` (standalone module)
-    //   * union/enum `Color`      → `@import("Color").Color`
-    //     (Step 3.6 declares the type INSIDE the file)
-    //   * dotted union `A.B.C`    → `@import("A_B_C").A_B_C`
-    //   * primitives pass through `zigTypeToStr` unchanged
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    try std.testing.expectEqualStrings(
-        "@import(\"Bar\")",
-        try zigTypeToImportableStr(alloc, .{ .struct_ref = "Bar" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"IO_Mode\")",
-        try zigTypeToImportableStr(alloc, .{ .struct_ref = "IO.Mode" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"Color\").Color",
-        try zigTypeToImportableStr(alloc, .{ .tagged_union = "Color" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"Option_i64\").Option_i64",
-        try zigTypeToImportableStr(alloc, .{ .tagged_union = "Option_i64" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"A_B_C\").A_B_C",
-        try zigTypeToImportableStr(alloc, .{ .tagged_union = "A.B.C" }),
-    );
-    try std.testing.expectEqualStrings(
-        "i64",
-        try zigTypeToImportableStr(alloc, .i64),
-    );
-    try std.testing.expectEqualStrings(
-        "zap_runtime.ProtocolBox",
-        try zigTypeToImportableStr(alloc, .{ .protocol_box = "Error" }),
-    );
-}
 
 test "IR emits per-instantiation vtables for parametric impls" {
     // The 1.2.5.a populator skipped any impl with type params. 1.2.5.b

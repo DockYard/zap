@@ -222,18 +222,54 @@ extern "c" fn zir_compilation_copy_output_path(ctx: *ZirContext, out: ?[*]u8, ou
 
 extern "c" fn zir_compilation_destroy(ctx: *ZirContext) void;
 
-extern "c" fn zir_compilation_add_struct_source(
-    ctx: *ZirContext,
-    name: [*:0]const u8,
-    source_ptr: [*]const u8,
-    source_len: u32,
-) i32;
-
 extern "c" fn zir_compilation_add_struct(
     ctx: *ZirContext,
     name: [*:0]const u8,
     source_path: [*:0]const u8,
 ) i32;
+
+/// Stage trusted, compiler-generated module bytes to the per-context
+/// `<local_cache>/zap_trusted/<scope>/<name>.zig` location and register
+/// the module through the path-based `zir_compilation_add_struct` — the
+/// sole registration entry after the P0-08 boundary deletion. The
+/// `zap_trusted` tree is deliberately DISTINCT from the retired
+/// `zap_structs` tree: no synthetic module (Zap-controlled bytes) is
+/// ever staged anywhere, so the presence of a `zap_structs` directory
+/// after this migration is itself a defect signal. The staged bytes are
+/// compiler-trusted (the runtime, the atom interner, the socket seam,
+/// the manager registry): never influenced by Zap source, macro
+/// expansion, or package input. Synthetic modules carry no staged
+/// source at all — they are injected as typed ZIR through
+/// `zir_builder_inject_struct`.
+fn stageTrustedModule(
+    allocator: std.mem.Allocator,
+    ctx: *ZirContext,
+    cache_dir: []const u8,
+    scope: []const u8,
+    name: []const u8,
+    source: []const u8,
+) CompileError!void {
+    const io = std.Options.debug_io;
+    const sub_dir = std.fmt.allocPrint(allocator, "{s}/zap_trusted/{s}", .{ cache_dir, scope }) catch return error.OutOfMemory;
+    defer allocator.free(sub_dir);
+    std.Io.Dir.cwd().createDirPath(io, sub_dir) catch return error.CompilationFailed;
+
+    const file_path = std.fmt.allocPrint(allocator, "{s}/{s}.zig", .{ sub_dir, name }) catch return error.OutOfMemory;
+    defer allocator.free(file_path);
+    {
+        var file = std.Io.Dir.cwd().createFile(io, file_path, .{}) catch return error.CompilationFailed;
+        defer file.close(io);
+        file.writeStreamingAll(io, source) catch return error.CompilationFailed;
+    }
+
+    const path_z = allocator.dupeZ(u8, file_path) catch return error.OutOfMemory;
+    defer allocator.free(path_z);
+    const name_z = allocator.dupeZ(u8, name) catch return error.OutOfMemory;
+    defer allocator.free(name_z);
+    if (zir_compilation_add_struct(ctx, name_z, path_z) != 0) {
+        return error.CompilationFailed;
+    }
+}
 
 extern "c" fn zir_compilation_print_errors(ctx: *ZirContext) void;
 
@@ -344,7 +380,7 @@ pub const CompileOptions = struct {
     /// Name of the compilation unit (e.g., the program name).
     name: []const u8,
     /// Optional embedded runtime source. If provided, registered via
-    /// zir_compilation_add_struct_source instead of file path.
+    /// typed ZIR injection (synthetic modules) or path-based registration (trusted staged sources).
     runtime_source: ?[]const u8 = null,
     /// Output mode: 0=Exe, 1=Lib, 2=Obj.
     output_mode: u8 = 0,
@@ -715,26 +751,28 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
         }
     }
 
-    // Register embedded runtime source if provided.
+    // Register embedded runtime source if provided. Trusted module bytes
+    // are staged to the per-context `zap_trusted/<scope>` directory and
+    // registered by path (the random per-context scope mirrors the fork's
+    // `struct_sources_scope`, so sibling compilation contexts sharing
+    // this local cache can never clobber each other's same-name sources).
+    var trusted_scope_entropy: [8]u8 = undefined;
+    std.Options.debug_io.random(&trusted_scope_entropy);
+    const trusted_scope = std.fmt.bytesToHex(trusted_scope_entropy, .lower);
     if (options.runtime_source) |source| {
-        if (zir_compilation_add_struct_source(ctx, "zap_runtime", source.ptr, @intCast(source.len)) != 0) {
+        stageTrustedModule(allocator, ctx, options.cache_dir, &trusted_scope, "zap_runtime", source) catch |err| {
             zir_compilation_destroy(ctx);
-            return error.CompilationFailed;
-        }
+            return err;
+        };
         // P0-11: the authoritative atom interner as a sibling struct-source
         // module (`@import("zap_atom_interner")` from the runtime's atom
         // section). Always-linked alongside `zap_runtime`: the entry
         // prologue's bootstrap freeze barrier references it in every
         // generated executable.
-        if (zir_compilation_add_struct_source(
-            ctx,
-            "zap_atom_interner",
-            atom_interner_source.ptr,
-            @intCast(atom_interner_source.len),
-        ) != 0) {
+        stageTrustedModule(allocator, ctx, options.cache_dir, &trusted_scope, "zap_atom_interner", atom_interner_source) catch |err| {
             zir_compilation_destroy(ctx);
-            return error.CompilationFailed;
-        }
+            return err;
+        };
         // Phase S0: the socket domain + I/O seam as sibling struct-source
         // modules the runtime's `Socket` namespace imports by NAME
         // (`@import("zap_socket_table")` / `@import("zap_socket_io")`). Both
@@ -743,24 +781,14 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
         // nothing unless a program references `Socket` (byte-identity for
         // non-socket binaries). Gate-ON the kernel object owns the
         // authoritative copies; these serve the gate-OFF inline path.
-        if (zir_compilation_add_struct_source(
-            ctx,
-            "zap_socket_table",
-            socket_table_source.ptr,
-            @intCast(socket_table_source.len),
-        ) != 0) {
+        stageTrustedModule(allocator, ctx, options.cache_dir, &trusted_scope, "zap_socket_table", socket_table_source) catch |err| {
             zir_compilation_destroy(ctx);
-            return error.CompilationFailed;
-        }
-        if (zir_compilation_add_struct_source(
-            ctx,
-            "zap_socket_io",
-            socket_io_source.ptr,
-            @intCast(socket_io_source.len),
-        ) != 0) {
+            return err;
+        };
+        stageTrustedModule(allocator, ctx, options.cache_dir, &trusted_scope, "zap_socket_io", socket_io_source) catch |err| {
             zir_compilation_destroy(ctx);
-            return error.CompilationFailed;
-        }
+            return err;
+        };
     }
 
     // Register the selected adapter's backend source as the
@@ -798,14 +826,14 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
             }
         }
 
-        // The generated module is written to disk by `add_struct_source` during
-        // this call (it copies the bytes), so the buffer is safe to free after.
+        // The generated module's trusted bytes are staged to disk by the
+        // driver, so the buffer is safe to free after registration.
         const registry_source = generateManagerRegistrySource(allocator, options.spawn_managers) catch return error.OutOfMemory;
         defer allocator.free(registry_source);
-        if (zir_compilation_add_struct_source(ctx, "zap_manager_registry", registry_source.ptr, @intCast(registry_source.len)) != 0) {
+        stageTrustedModule(allocator, ctx, options.cache_dir, &trusted_scope, "zap_manager_registry", registry_source) catch |err| {
             zir_compilation_destroy(ctx);
-            return error.CompilationFailed;
-        }
+            return err;
+        };
     }
 
     // P2-J1 concurrency gate: splice the per-target kernel object into
