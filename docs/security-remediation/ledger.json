@@ -977,9 +977,9 @@
       "title": "Validate collection indices in their original integer domain",
       "priority": "P0",
       "wave": 5,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
-      "updated_at": "2026-07-31",
+      "updated_at": "2026-08-02",
       "audit_refs": {
         "roadmap_ids": [
           "RM02-01"
@@ -1037,29 +1037,83 @@
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
+        "commit_sets": [
+          {
+            "id": "P0-03-CS-01",
+            "created_at": "2026-08-02",
+            "zap_commits": [
+              "dc40c9d"
+            ],
+            "fork_commits": [],
+            "dependency_commits": [],
+            "atomicity": "test-red milestone: Zap red tests committed first, this ledger checkpoint second; no fork change (fork_change_policy not_expected); no behavior change in either repo.",
+            "compatibility_state": "test_red_only (the repo behaves identically to base except the committed failing tests; `zig build test` does not compile while the compile-red helper tests reference the four not-yet-existing seam helpers in src/runtime.zig, the committed narrowing-gate meta test fails 5/5 against the seven defect sites, and the Zest boundary-matrix suite cannot run red in this environment because of the pre-existing Zest-codegen Sema crash recorded in P0-03-REPRO-ZEST-COMPILE-CRASH — expected red state)",
+            "summary": "P0-03 red tests. src/runtime.zig: pure-helper contract tests for the four not-yet-existing original-domain seam helpers (checkedSlotIndex, saturatingSliceStart, saturatingTakeCount, saturatingDropCount) covering the full boundary matrix {-1, 0, len-1, len, 2^32-1, 2^32, -2^32, 2^32+1, 3*2^32, maxInt(i64), minInt(i64)} (compile-fail red, repeatStringSize pattern). tools/collection_index_narrowing_gate_test.zig wired into build.zig: repo-wide narrowing grep-gate pinning zero per-site `@intCast(index|start|count)` narrowing outside the four approved helpers plus the set_owned_unchecked canonical-shape pin (red 5/5). src/zir_integration_tests.zig: 17 subprocess cells (get/set at 2^32, 2^32+1, -1, maxInt(i64); ARC String victim; aliased-observer unchanged-state; uniqueness-rewrite fresh-literal seam; take/drop saturation at 2^32, 2^32+1, maxInt(i64); get-at-length / negative take-drop negative controls) compiled at Debug+ReleaseFast (Debug+ReleaseSafe+ReleaseFast+ReleaseSmall for the four primary cells) asserting the canonical `** (index_error) List.<fn>: index out of bounds` message, non-zero exit, and zero stdout — red pre-fix in every mode; runZapBuild gained an extra_build_flags parameter (all existing call sites pass &.{}). test/zap/list_index_contract_test.zap: 23-case Zest boundary/s saturation suite (valid-half negative controls, take/drop original-domain saturation, ARC String + nested List shapes under assert_no_memory_faults) — red by construction; execution blocked by the pre-existing Zest-codegen crash (see repro P0-03-REPRO-ZEST-COMPILE-CRASH)."
+          }
+        ],
+        "active_commit_set_id": "P0-03-CS-01",
         "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "checkpoint_state": "test-red",
         "checkpoint_required_before_context_boundary": true
       },
-      "repro_cases": [],
+      "repro_cases": [
+        {
+          "id": "P0-03-REPRO-GET-SAFE-MODE-WRONG-SHAPE",
+          "defect": "D1/D8: List.get narrows the caller i64 index to u32 (`const slot: u32 = @intCast(index);` runtime.zig:14144) before the bounds check; in Debug/ReleaseSafe an index of 2^32 traps with the generic cast message instead of the canonical library check.",
+          "state": "reproduced_open",
+          "command": "zap run on `IO.puts(Integer.to_string(List.get([10, 20, 30], 4294967296)))` at -Doptimize=Debug",
+          "observation": "Aborts `** (index_error) integer index out of bounds` at zap_runtime.List(i64).get (exit 1) — the right tag but the generic cast-trap message, raised at the narrowing site; the canonical contract is `** (index_error) List.get: index out of bounds` (confirmed 2026-08-02, aarch64-macos).",
+          "evidence_commit": "dc40c9d"
+        },
+        {
+          "id": "P0-03-REPRO-GET-FAST-MODE-UB",
+          "defect": "D1/D8: the same narrowing is UB in ReleaseFast/ReleaseSmall; in this build LLVM folds it into a miscompiled call, so get at 2^32 (comptime-constant or runtime-opaque) aborts with the wrong kind entirely instead of reading a truncated slot.",
+          "state": "reproduced_open",
+          "command": "zap run -Doptimize=ReleaseFast on `IO.puts(Integer.to_string(List.get([10, 20, 30], 4294967296)))` (and the runtime-opaque variant `index = (System.arg_count() + 1) * 4294967296`)",
+          "observation": "Aborts `** (runtime_error) List.get: null list` at zap_runtime.List(i64).get (exit 1, zero stdout) — wrong kind, wrong message, and observationally divergent from the Debug shape for the same input; representable out-of-range (3) and 2^32-1 correctly produce `** (index_error) List.get: index out of bounds` in the same mode, proving the divergence is the unvalidated narrowing (confirmed 2026-08-02).",
+          "evidence_commit": "dc40c9d"
+        },
+        {
+          "id": "P0-03-REPRO-SET-OWNED-UNCHECKED-DIVERGENCE",
+          "defect": "D2/D3: List.set narrows before validating (runtime.zig:14203) and the uniqueness-rewritten set_owned_unchecked entry (runtime.zig:14817) narrows the same way and rejects with a generic @panic instead of the canonical index_error, so proven-unique sites are observationally divergent from the shared path.",
+          "state": "reproduced_open",
+          "command": "zap run -Doptimize=ReleaseFast on `values = [1, 2, 3]; updated = List.set(values, 4294967296, 57005); IO.puts(Integer.to_string(List.get(updated, 0)))`",
+          "observation": "Aborts `** (runtime_error) List.set_owned_unchecked: null list` (exit 1, zero stdout) — the uniqueness rewrite fired (set -> set_owned_unchecked) and the UB-truncating narrowing miscompiled the call; with an aliased observer (rc>1, shared set path) the same input aborts `** (runtime_error) List.set: null list`; Debug aborts `** (index_error) integer index out of bounds` at zap_runtime.List(i64).set. No mode produces the canonical `** (index_error) List.set: index out of bounds` (confirmed 2026-08-02).",
+          "evidence_commit": "dc40c9d"
+        },
+        {
+          "id": "P0-03-REPRO-TAKE-DROP-SATURATION-DESTROYED",
+          "defect": "D5/D6/D8: List.take/drop narrow count before the saturation logic (runtime.zig:14533/14543); counts >= 2^32 trap in safe modes and take the UB path in fast modes instead of saturating at the list boundaries.",
+          "state": "reproduced_open",
+          "command": "zap run -Doptimize=ReleaseFast on `taken = List.take([1, 2, 3], 4294967296); IO.puts(Integer.to_string(List.length(taken)))`",
+          "observation": "ReleaseFast dies with `** (trap) trace/breakpoint trap` (exit 1, zero stdout); Debug aborts `** (index_error) integer index out of bounds`. Documented: take saturates to the whole list (exit 0 printing 3); drop saturates to empty. Negative counts already behave (original-domain `count <= 0` guard dominates) — confirmed as the passing negative control (2026-08-02).",
+          "evidence_commit": "dc40c9d"
+        },
+        {
+          "id": "P0-03-REPRO-ZEST-COMPILE-CRASH",
+          "defect": "PRE-EXISTING branch-state blocker (not a P0-03 defect): compiling ANY Zest selected-case machinery (`use Zest.Runner` or a direct `Struct.zest_run_selected_case(0)` call — even a single `assert(true)` case) crashes the fork compiler deterministically: Sema.zig:1153 analyzeBodyInner `index out of bounds: index 9, len 9` via Sema.zirCondbr, in zir_compilation_update. Plain bin targets and Zest.Case structs (without running cases) compile fine. Blocks executing the committed test/zap/list_index_contract_test.zap red in this environment.",
+          "state": "reproduced_open",
+          "command": "zap test on a minimal project (build.zap :test target + test/test_runner.zap + one assert(true) case), or zap build of a bin target whose main calls Zap.ListIndexContractTest.zest_run_selected_case(0)",
+          "observation": "Deterministic compiler panic at Sema.zig:1153 (zap binary 2026-08-02T08:23, libzap_compiler.a 2026-08-02T08:22, three fresh XDG_CACHE_HOMEs). First suspected as a P0-08-merge regression in ZIR emission for the Zest macro-generated selected-case code; needs its own root-cause. The P0-03 saturation and rejection contracts are instead proven executable via the manifest-mode subprocess cells in src/zir_integration_tests.zig (same zap build + run flow the Zest suite would use).",
+          "evidence_commit": "dc40c9d"
+        }
+      ],
       "tests": [
         {
           "id": "P0-03-TEST-01",
           "kind": "program_specific",
-          "path": "test/zap/list_test.zap",
-          "command": null,
-          "status": "planned",
+          "path": "test/zap/list_index_contract_test.zap",
+          "command": "zap test (Debug) and zap test -Doptimize=ReleaseFast — red by construction; execution currently blocked by the pre-existing Zest-codegen Sema crash (P0-03-REPRO-ZEST-COMPILE-CRASH); the same contract is proven executable by P0-03-TEST-03",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
         {
           "id": "P0-03-TEST-02",
           "kind": "program_specific",
-          "path": "test/generic_list_test.zap",
-          "command": null,
-          "status": "planned",
+          "path": "src/runtime.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs -Dtest-filter=\"P0-03\" (compile-fail red: no member named checkedSlotIndex/saturatingSliceStart/saturatingTakeCount/saturatingDropCount in runtime.List(i64))",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -1067,8 +1121,17 @@
           "id": "P0-03-TEST-03",
           "kind": "program_specific",
           "path": "src/zir_integration_tests.zig",
-          "command": null,
-          "status": "planned",
+          "command": "zig build zir-test -Dzir-test-filter=\"P0-03\" (run by user; never by agents). Red proven in this environment by the manifest-mode mirror harness over the identical 18 case sources at Debug and ReleaseFast",
+          "status": "red",
+          "evidence_ids": [],
+          "cwd": "/Users/bcardarella/projects/zap"
+        },
+        {
+          "id": "P0-03-TEST-04",
+          "kind": "program_specific",
+          "path": "tools/collection_index_narrowing_gate_test.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig test tools/collection_index_narrowing_gate_test.zig --zig-lib-dir /Users/bcardarella/projects/zig/lib (red: 5 failed of 5 — helpers missing, 3 slot-index + 2 slice-start + 2 take/drop-count narrowing sites present, set_owned_unchecked @panic shape present)",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -1076,8 +1139,8 @@
           "id": "P0-03-TEST-FULL",
           "kind": "full_suite",
           "path": null,
-          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
-          "status": "planned",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs (expected red state: does not compile while the four seam helpers are unimplemented; every other step must pass)",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         }
@@ -1198,8 +1261,8 @@
         "branch": "security/remediation-wave-5-p0-03-collection-indices",
         "fork_branch": null,
         "last_good_commit_set": null,
-        "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Commit failing original-i64-domain get/set/slice/take/drop tests across all optimization modes before changing conversions.",
+        "current_blocker": "Zest harness execution is blocked by the pre-existing Zest-codegen fork Sema crash (P0-03-REPRO-ZEST-COMPILE-CRASH) — root-cause and fix it (likely P0-08-adjacent ZIR emission) so test/zap/list_index_contract_test.zap can run; the runtime/zir-integration red is fully captured.",
+        "next_action": "Implement the four original-domain seam helpers in src/runtime.zig List(T) with the signatures the red tests pin — checkedSlotIndex(index: i64, len: u32) error{OutOfRange}!u32; saturatingSliceStart(start: i64, len: u32) error{NegativeStart}!?u32 (negative start maps to the documented argument_error rejection at the call site; start >= len is the empty suffix); saturatingTakeCount(count: i64, len: u32) u32; saturatingDropCount(count: i64, len: u32) u32 — rewire get/set/set_owned_unchecked/sliceFrom/slice_owned_unchecked/take/drop to validate before narrowing with the canonical `** (index_error) List.get:/List.set: index out of bounds` raises (the set_owned_unchecked message names the public List.set seam so the uniqueness rewrite stays observationally identical), document the contract in lib/list.zap @doc heredocs, then turn P0-03-TEST-01..04 green.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
