@@ -11,12 +11,21 @@ const std = @import("std");
 // fallback, and no coexistence.
 //
 // This guard fails the build if any identifier of the deleted text
-// boundary reappears in `src/*.zig`: the reparsed-source C-ABI entry, the
-// text renderers whose output was fed to `std.zig.Ast.parse` with full
-// compiler authority, and the synthetic-source debug dump. The patterns
-// are load-bearing — each one names a function, extern, or mechanism that
-// the migration deletes. This file lives in `tools/` precisely so the
-// scan of `src/` never matches the guard's own pattern table.
+// boundary reappears anywhere under `src/` (recursively — `src/memory`,
+// `src/runtime`, `src/runtime_os`, `src/test_reductions`, and any
+// future nesting): the reparsed-source C-ABI entry, the text renderers
+// whose output was fed to `std.zig.Ast.parse` with full compiler
+// authority, and the synthetic-source debug dump.
+//
+// Exact-name policy: every pattern is the exact, complete identifier of
+// a deleted function, extern, or mechanism — never a substring of a
+// living name (e.g. the path-based `zir_compilation_add_struct` entry
+// stays, and no forbidden pattern is a prefix or suffix of it), so a
+// plain byte-substring scan is precise: a match can only mean the
+// deleted boundary itself reappeared, never a false positive on an
+// adjacent living identifier. New patterns MUST preserve that property.
+// This file lives in `tools/` precisely so the scan of `src/` never
+// matches the guard's own pattern table.
 
 const ForbiddenPattern = struct {
     value: []const u8,
@@ -81,12 +90,18 @@ test "P0-08: no synthetic-source text boundary identifier appears in src/" {
     var src_dir = try std.Io.Dir.cwd().openDir(std.Options.debug_io, "src", .{ .iterate = true });
     defer src_dir.close(std.Options.debug_io);
 
-    var iterator = src_dir.iterate();
-    while (try iterator.next(std.Options.debug_io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+    // Recursive walk: the guard covers every `*.zig` under `src/` at any
+    // depth (`src/memory/**`, `src/runtime/**`, `src/runtime_os/**`,
+    // `src/test_reductions/**`, and any future nesting) — a top-level-only
+    // scan would let the deleted boundary hide in a subdirectory.
+    var walker = try src_dir.walk(allocator);
+    defer walker.deinit();
 
-        const source = try src_dir.readFileAlloc(std.Options.debug_io, entry.name, allocator, .limited(64 * 1024 * 1024));
+    while (try walker.next(std.Options.debug_io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
+
+        const source = try entry.dir.readFileAlloc(std.Options.debug_io, entry.basename, allocator, .limited(64 * 1024 * 1024));
         defer allocator.free(source);
 
         for (forbidden_patterns) |forbidden| {
@@ -94,7 +109,7 @@ test "P0-08: no synthetic-source text boundary identifier appears in src/" {
                 const location = lineAndColumn(source, index);
                 std.debug.print(
                     "P0-08 reintroduction guard: forbidden synthetic-source pattern in src/{s}:{d}:{d}: \"{s}\" ({s})\n",
-                    .{ entry.name, location.line, location.column, forbidden.value, forbidden.reason },
+                    .{ entry.path, location.line, location.column, forbidden.value, forbidden.reason },
                 );
                 return GuardFailure.ForbiddenSyntheticSourcePattern;
             }

@@ -7862,6 +7862,66 @@ test "P0-08 injection: macro-interned union tag receives identical post-expansio
     }
 }
 
+test "P0-08 injection: plain macro-interned safe tag compiles and dispatches (macro/direct parity)" {
+    // The non-adversarial half of the V244 parity pin: a macro that
+    // intern_atoms a PLAIN tag and splices it into a quoted union member
+    // must compile and behave exactly like the direct-source
+    // `{:safe, i64} | {:other, i64}` — the quoted `{:safe, i64}` arm is
+    // a literal-atom type after expansion (never the named type `safe`),
+    // the spliced `:other` arm is a literal-atom type, and a case on the
+    // constructed value dispatches on the tag. This is the acceptance
+    // floor for spec invariant #6: the adversarial fixture above may
+    // only differ from this one in its tag bytes.
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\struct TestProg {
+        \\  pub macro safe_chooser() -> Expr {
+        \\    tag = intern_atom("other")
+        \\    quote {
+        \\      fn choose() -> {:safe, i64} | {unquote(tag), i64} {
+        \\        {:safe, 1}
+        \\      }
+        \\    }
+        \\  }
+        \\
+        \\  safe_chooser()
+        \\
+        \\  fn main() -> u8 {
+        \\    case TestProg.choose() {
+        \\      {:safe, _value} -> 0
+        \\      {:other, _value} -> 1
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        std.debug.print(
+            "\n=== P0-08: plain macro-interned safe tag failed to compile (macro/direct parity broken) ===\n=== stderr ===\n{s}\n",
+            .{build.compile_stderr},
+        );
+        return error.TestUnexpectedResult;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08: plain safe-tag case dispatch took the wrong arm (exit {d}, expected 0) ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "P0-08 all-byte quoted-atom union tag corpus round-trips as data" {
     // Audit DoD corpus: every byte 0x00-0xFF (NUL, controls, quotes,
     // backslashes, CR/LF/tab, malformed UTF-8) plus the multi-byte
