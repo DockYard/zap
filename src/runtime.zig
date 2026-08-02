@@ -14094,6 +14094,67 @@ pub fn List(comptime T: type) type {
             return std.math.cast(u32, value) orelse error.OutOfRange;
         }
 
+        // -------------------------------------------------------------------
+        // Original-domain caller-index validation (P0-03)
+        //
+        // One checked-conversion helper per public seam class. Every
+        // caller-supplied i64 index/count/start is range-compared in its
+        // ORIGINAL signed domain against the receiver length (losslessly
+        // widened to i64) BEFORE any narrowing to u32 — the decision is
+        // made on the value the caller actually passed, never on a
+        // truncated residue. The narrowing itself is a `std.math.cast`
+        // dominated by that comparison, so it is provably infallible in
+        // every optimize mode: Debug/ReleaseSafe cannot trap, and
+        // ReleaseFast/ReleaseSmall have no UB to fold. Identical
+        // observable behavior in all four modes is therefore a property
+        // of the source, not of the codegen.
+        // -------------------------------------------------------------------
+
+        /// Validate a caller-supplied element index against the receiver
+        /// length in the original signed domain. Returns the proven u32
+        /// slot on success; `error.OutOfRange` when `index` is negative
+        /// or `>= len` — including every value at or beyond 2^32, which
+        /// a truncating cast would silently map onto a valid slot.
+        fn checkedSlotIndex(index: i64, len: u32) error{OutOfRange}!u32 {
+            if (index < 0 or index >= @as(i64, len)) return error.OutOfRange;
+            return std.math.cast(u32, index).?;
+        }
+
+        /// Validate a caller-supplied slice start in the original signed
+        /// domain. Three outcomes: `error.NegativeStart` for a negative
+        /// start (the call site maps this to the documented rejection),
+        /// `null` for any start >= len (the empty suffix — including
+        /// starts at or beyond 2^32, which a truncating cast would wrap
+        /// to 0 and return the WHOLE list), and the proven u32 start
+        /// otherwise.
+        fn saturatingSliceStart(start: i64, len: u32) error{NegativeStart}!?u32 {
+            if (start < 0) return error.NegativeStart;
+            if (start >= @as(i64, len)) return null;
+            return std.math.cast(u32, start).?;
+        }
+
+        /// Clamp a caller-supplied take count into 0..len in the
+        /// original signed domain: count <= 0 yields 0, count >= len
+        /// yields len (saturation for any positive count however large —
+        /// no modulo-2^32 artifact), and an in-range count passes
+        /// through via a dominated cast.
+        fn saturatingTakeCount(count: i64, len: u32) u32 {
+            if (count <= 0) return 0;
+            if (count >= @as(i64, len)) return len;
+            return std.math.cast(u32, count).?;
+        }
+
+        /// Clamp a caller-supplied drop count into 0..len in the
+        /// original signed domain: count <= 0 drops nothing, count >=
+        /// len drops everything (saturation for any positive count
+        /// however large — no modulo-2^32 artifact), and an in-range
+        /// count passes through via a dominated cast.
+        fn saturatingDropCount(count: i64, len: u32) u32 {
+            if (count <= 0) return 0;
+            if (count >= @as(i64, len)) return len;
+            return std.math.cast(u32, count).?;
+        }
+
         /// Allocate a list of exactly `size` elements, each set to
         /// `init`.
         ///
@@ -14141,14 +14202,19 @@ pub fn List(comptime T: type) type {
         pub fn get(vec: ?*const Self, index: i64) T {
             const v = vec orelse @panic("List.get: null list");
             const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            // Phase 1.5 bounds policy: an out-of-range list index aborts
-            // with the canonical `** (index_error) ...` shape — the same
-            // observable behavior as `raise %IndexError{...}` and as the
-            // compiler-emitted slice-bounds trap. This is a library check
-            // (not a compiler-elided one), so it is enforced in every
-            // optimize mode.
-            if (slot >= view.len) Kernel.raise_with_kind("index_error", "List.get: index out of bounds");
+            // Original-domain validation dominates the narrowing and the
+            // load: the range decision is made on the caller's signed i64
+            // index, so every out-of-range value — negative, at/past the
+            // end, or at/beyond 2^32 — aborts identically in every
+            // optimize mode. Phase 1.5 bounds policy: an out-of-range
+            // list index aborts with the canonical
+            // `** (index_error) ...` shape — the same observable behavior
+            // as `raise %IndexError{...}` and as the compiler-emitted
+            // slice-bounds trap. This is a library check (not a
+            // compiler-elided one), so it is enforced in every optimize
+            // mode.
+            const slot = checkedSlotIndex(index, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.get: index out of bounds");
             const value = view.slotAtConst(slot).*;
             return ownElement(value);
         }
@@ -14171,12 +14237,18 @@ pub fn List(comptime T: type) type {
 
         /// Return a freshly-owned list containing elements starting at
         /// `start`. The source list remains valid and unchanged.
+        ///
+        /// `start` is interpreted in the original signed i64 domain: a
+        /// negative start aborts with the canonical `argument_error`
+        /// rejection, and any start >= length — including 2^32 and
+        /// above — yields the empty list (never wraps to the whole
+        /// list).
         pub fn sliceFrom(vec: ?*const Self, start: i64) ?*const Self {
-            if (start < 0) @panic("List.sliceFrom: negative start");
             const view = View.fromOptional(vec);
-            const first: u32 = @intCast(start);
-            if (first >= view.len) return null;
-            return cloneViewRangeRetainingChildren(view, first, view.len - first);
+            const first = saturatingSliceStart(start, view.len) catch
+                Kernel.raise_with_kind("argument_error", "List.sliceFrom: negative start");
+            const f = first orelse return null;
+            return cloneViewRangeRetainingChildren(view, f, view.len - f);
         }
 
         /// Return the last element, or the element type's default for
@@ -14200,10 +14272,14 @@ pub fn List(comptime T: type) type {
         pub fn set(vec: ?*const Self, index: i64, value: T) ?*const Self {
             const v = vec orelse @panic("List.set: null list");
             const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            // Phase 1.5 bounds policy — see `List.get`. Out-of-range
-            // index aborts with `** (index_error) ...`.
-            if (slot >= view.len) Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+            // Original-domain validation dominates the narrowing and
+            // every mutation side effect: an out-of-range index aborts
+            // with the canonical `** (index_error) ...` shape (Phase 1.5
+            // bounds policy — see `List.get`) BEFORE any load, slotAt,
+            // cloneBufferRetainingChildren, materialize, releaseElement,
+            // allocation, or store, identically in every optimize mode.
+            const slot = checkedSlotIndex(index, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             if (v.isIterCell()) {
@@ -14526,23 +14602,28 @@ pub fn List(comptime T: type) type {
             return fresh;
         }
 
-        /// Return the first `count` elements as a fresh list.
+        /// Return the first `count` elements as a fresh list. `count`
+        /// saturates in the original signed i64 domain: any count <= 0
+        /// yields the empty list and any count >= length — including
+        /// 2^32 and above — yields the whole list, with no modulo-2^32
+        /// artifact in any optimize mode.
         pub fn take(vec: ?*const Self, count: i64) ?*const Self {
-            if (count <= 0) return null;
             const view = View.fromOptional(vec);
-            const requested: u32 = @intCast(count);
-            const take_len = @min(requested, view.len);
+            const take_len = saturatingTakeCount(count, view.len);
             if (take_len == 0) return null;
             return cloneViewRangeRetainingChildren(view, 0, take_len);
         }
 
         /// Return the list after dropping the first `count` elements.
+        /// `count` saturates in the original signed i64 domain: any
+        /// count <= 0 yields the whole list and any count >= length —
+        /// including 2^32 and above — yields the empty list, with no
+        /// modulo-2^32 artifact in any optimize mode.
         pub fn drop(vec: ?*const Self, count: i64) ?*const Self {
             const view = View.fromOptional(vec);
-            if (count <= 0) return cloneViewRangeRetainingChildren(view, 0, view.len);
-            const requested: u32 = @intCast(count);
-            if (requested >= view.len) return null;
-            return cloneViewRangeRetainingChildren(view, requested, view.len - requested);
+            const drop_count = saturatingDropCount(count, view.len);
+            if (drop_count == view.len) return null;
+            return cloneViewRangeRetainingChildren(view, drop_count, view.len - drop_count);
         }
 
         /// True when any element equals `value`.
@@ -14811,11 +14892,21 @@ pub fn List(comptime T: type) type {
 
         /// Like `set`, but skips the rc==1 check. Caller must have
         /// proven uniqueness via uniqueness. See safety contract above.
+        ///
+        /// Uniqueness decides only WHERE a valid mutation lands (in
+        /// place), never WHETHER validation runs: the bounds proof is
+        /// the identical original-domain check `set` performs, and an
+        /// out-of-range index aborts with the identical canonical
+        /// `** (index_error) List.set: ...` shape BEFORE any load,
+        /// materialize, releaseElement, or store — the compile-time
+        /// rewriteUncheckedUniquenessSites name swap (List.set ->
+        /// set_owned_unchecked at proven-unique sites) stays
+        /// observationally identical to the shared path.
         pub fn set_owned_unchecked(vec: ?*const Self, index: i64, value: T) ?*const Self {
             const v = vec orelse @panic("List.set_owned_unchecked: null list");
             const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            if (slot >= view.len) @panic("List.set_owned_unchecked: index out of bounds");
+            const slot = checkedSlotIndex(index, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
@@ -14859,27 +14950,34 @@ pub fn List(comptime T: type) type {
         /// same allocation by moving elements down; an empty suffix
         /// releases all remaining elements, frees the buffer, and
         /// returns the null empty-list sentinel.
+        ///
+        /// `start` is interpreted in the original signed i64 domain —
+        /// the same proof `sliceFrom` performs: a negative start aborts
+        /// with the canonical `argument_error` rejection and any start
+        /// >= length (including 2^32 and above) yields the empty suffix.
+        /// Uniqueness decides only WHERE the valid slice lands, never
+        /// WHETHER validation runs.
         pub fn slice_owned_unchecked(vec: ?*const Self, start: i64) ?*const Self {
-            if (start < 0) @panic("List.slice_owned_unchecked: negative start");
+            const view = View.fromOptional(vec);
+            const first = saturatingSliceStart(start, view.len) catch
+                Kernel.raise_with_kind("argument_error", "List.slice_owned_unchecked: negative start");
             const v = vec orelse return null;
-            const view = View.fromListPtr(v);
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
 
-            const first: u32 = @intCast(start);
             if (v.isIterCell()) {
-                const result = if (first >= view.len)
-                    null
+                const result = if (first) |f|
+                    cloneViewRangeRetainingChildren(view, f, view.len - f)
                 else
-                    cloneViewRangeRetainingChildren(view, first, view.len - first);
+                    null;
                 release(vec);
                 return result;
             }
             const mut: *Self = @constCast(v);
             const data = mut.dataPtr();
 
-            if (first >= mut.len) {
+            const f = first orelse {
                 var index: u32 = 0;
                 while (index < mut.len) : (index += 1) {
                     releaseElement(data[index], std.heap.c_allocator);
@@ -14887,19 +14985,19 @@ pub fn List(comptime T: type) type {
                 mut.len = 0;
                 mut.bufferFreeShallow();
                 return null;
-            }
+            };
 
-            if (first == 0) return mut;
+            if (f == 0) return mut;
 
             var dropped_index: u32 = 0;
-            while (dropped_index < first) : (dropped_index += 1) {
+            while (dropped_index < f) : (dropped_index += 1) {
                 releaseElement(data[dropped_index], std.heap.c_allocator);
             }
 
-            const next_len = mut.len - first;
+            const next_len = mut.len - f;
             var move_index: u32 = 0;
             while (move_index < next_len) : (move_index += 1) {
-                data[move_index] = data[first + move_index];
+                data[move_index] = data[f + move_index];
             }
             mut.len = next_len;
             return mut;
@@ -15864,10 +15962,16 @@ pub const String = struct {
     }
 
     pub fn slice(s: []const u8, start: i64, end: i64) []const u8 {
-        const safe_start: usize = if (start >= 0) @intCast(start) else 0;
-        const safe_end: usize = if (end >= 0) @intCast(end) else 0;
-        const s_end = @min(safe_end, s.len);
-        const s_start = @min(safe_start, s_end);
+        // Clamp in the ORIGINAL signed i64 domain first: the i64 -> usize
+        // narrowing below is then dominated by `0 <= value <= s.len`, so it
+        // cannot trap (safe modes) or truncate (fast modes) on any target —
+        // including 32-bit, where `usize` cannot represent every
+        // non-negative i64.
+        const len: i64 = @intCast(s.len);
+        const clamped_end = std.math.clamp(end, 0, len);
+        const clamped_start = std.math.clamp(start, 0, clamped_end);
+        const s_end: usize = @intCast(clamped_end);
+        const s_start: usize = @intCast(clamped_start);
         return s[s_start..s_end];
     }
 
@@ -15889,8 +15993,12 @@ pub const String = struct {
 
     /// Get byte at index as a single-character string.
     pub fn byte_at(s: []const u8, index: i64) []const u8 {
-        const i: usize = if (index >= 0) @intCast(index) else return "";
-        if (i >= s.len) return "";
+        // Validate in the ORIGINAL signed i64 domain before narrowing:
+        // `index >= s.len` covers every value at or beyond 2^32 on 32-bit
+        // targets, where a bare `@intCast` to `usize` would trap (safe
+        // modes) or truncate (fast modes) instead of returning "".
+        if (index < 0 or index >= @as(i64, @intCast(s.len))) return "";
+        const i: usize = @intCast(index);
         // Return a slice into the process-lifetime interned table so
         // walking a string byte-by-byte does not pin one bump-arena
         // page per byte. The slice is byte-identical to a fresh
@@ -16067,7 +16175,12 @@ pub const String = struct {
     /// takes on the error — the same pattern as `Kernel.intDivFault`.
     pub fn repeatStringSize(s_len: usize, count: i64) error{Overflow}!usize {
         if (count <= 0 or s_len == 0) return 0;
-        const n: usize = @intCast(count);
+        // std.math.cast on the original i64 (the checkedSlotCount
+        // pattern): on 32-bit targets a positive count beyond usize is
+        // reported as Overflow — the same canonical argument_error the
+        // wrapping-multiply check produces — instead of trapping at a
+        // bare @intCast (safe modes) or truncating (fast modes).
+        const n = std.math.cast(usize, count) orelse return error.Overflow;
         return std.math.mul(usize, s_len, n);
     }
 
@@ -28026,10 +28139,16 @@ pub const System = struct {
 
     pub fn arg_at(index: i64) []const u8 {
         const argv = getArgv();
+        // Validate in the ORIGINAL signed i64 domain before narrowing:
+        // the result is a valid argv slot exactly when
+        // `0 <= index < argv.len - 1`. On 32-bit targets an index at or
+        // beyond 2^32 falls through to "" instead of trapping (safe
+        // modes) or truncating onto a live slot (fast modes).
         if (index < 0) return "";
+        const argv_len: i64 = @intCast(argv.len);
+        if (index >= argv_len - 1) return "";
         const idx: usize = @intCast(index);
-        if (idx + 1 < argv.len) return std.mem.sliceTo(argv[idx + 1], 0);
-        return "";
+        return std.mem.sliceTo(argv[idx + 1], 0);
     }
 };
 
@@ -33270,8 +33389,9 @@ test "String.repeatStringSize reports overflow instead of wrapping the multiply"
 // seams (get, set, set_owned_unchecked, sliceFrom, slice_owned_unchecked,
 // take, drop) is validated in its ORIGINAL signed i64 domain against the
 // receiver length BEFORE any narrowing to u32. Pre-fix each seam narrowed
-// first (`const slot: u32 = @intCast(index);`) and range-checked the
-// truncated value. Observed pre-fix on branch HEAD (aarch64-macos): in
+// first (a per-site `@intCast` of the caller's i64 into a u32 slot) and
+// range-checked the truncated value. Observed pre-fix on branch HEAD
+// (aarch64-macos): in
 // Debug/ReleaseSafe an index of 2^32 aborts with the generic cast-trap
 // message `** (index_error) integer index out of bounds` — never the
 // canonical `List.get:`/`List.set:` library-check message; in

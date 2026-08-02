@@ -9019,6 +9019,97 @@ test "arc_ownership: rewriteUncheckedUniquenessSites swaps List.set, List.push, 
     try expectCallBuiltinName(function.body[0].instructions, 11, "List.append_owned_unchecked");
 }
 
+test "arc_ownership: rewriteUncheckedUniquenessSites keeps the caller's original index and value args at a List.set site (P0-03)" {
+    // P0-03 (security remediation Wave 5): the uniqueness rewrite is a
+    // pure NAME swap governing rc bookkeeping only — it must deliver the
+    // caller's ORIGINAL receiver/index/value locals to the unchecked
+    // runtime entry untouched, so the original-domain bounds validation
+    // both `List.set` and `List.set_owned_unchecked` perform observes
+    // exactly the index the caller passed. Uniqueness decides only WHERE
+    // a valid mutation lands (in place vs clone); it never decides
+    // WHETHER validation runs. Pin that the rewrite does not rewrite,
+    // reorder, narrow, drop, or constant-fold the argument list.
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    //   [0] call_builtin "List.new_filled" -> %0      -- fresh allocator: unique
+    //   [1] move_value %1 <- %0
+    //   [2] const_int %2 = 4294967296                 -- the caller's index
+    //   [3] const_int %3 = 57005                      -- the caller's value
+    //   [4] call_builtin "List.set" args=[%1, %2, %3] dest=%4
+    const ctor_args = try arena.alloc(ir.LocalId, 0);
+    const ctor_modes = try arena.alloc(ir.ValueMode, 0);
+    const set_args = try arena.alloc(ir.LocalId, 3);
+    set_args[0] = 1;
+    set_args[1] = 2;
+    set_args[2] = 3;
+    const set_modes = try arena.alloc(ir.ValueMode, 3);
+    set_modes[0] = .move;
+    set_modes[1] = .borrow;
+    set_modes[2] = .borrow;
+    const instrs = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
+        .{ .call_builtin = .{
+            .dest = 0,
+            .name = "List.new_filled",
+            .args = ctor_args,
+            .arg_modes = ctor_modes,
+        } },
+        .{ .move_value = .{ .dest = 1, .source = 0 } },
+        .{ .const_int = .{ .dest = 2, .value = 4294967296 } },
+        .{ .const_int = .{ .dest = 3, .value = 57005 } },
+        .{ .call_builtin = .{
+            .dest = 4,
+            .name = "List.set",
+            .args = set_args,
+            .arg_modes = set_modes,
+        } },
+    });
+    const blocks = try arena.alloc(ir.Block, 1);
+    blocks[0] = .{ .label = 0, .instructions = instrs };
+    const local_ownership = try arena.dupe(ir.OwnershipClass, &[_]ir.OwnershipClass{
+        .owned, .owned, .trivial, .trivial, .owned,
+    });
+    var function = ir.Function{
+        .id = 303,
+        .name = "Mod__caller__0",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .void,
+        .body = blocks,
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 5,
+        .param_conventions = &.{},
+        .local_ownership = local_ownership,
+        .result_convention = .trivial,
+    };
+
+    var uniqueness = try uniqueness_analysis.analyzeUniqueness(arena, &function, null);
+    defer uniqueness.deinit(arena);
+    try std.testing.expect(uniqueness.isUnique(4));
+
+    try rewriteUncheckedUniquenessSites(arena, &function, &uniqueness);
+
+    const rewritten = function.body[0].instructions[4];
+    try std.testing.expect(rewritten == .call_builtin);
+    try std.testing.expectEqualStrings("List.set_owned_unchecked", rewritten.call_builtin.name);
+    // The receiver, index, and value locals — and their value modes —
+    // pass through byte-identically: the runtime entry still receives
+    // the caller's original i64 index and validates it in the original
+    // signed domain before any narrowing.
+    try std.testing.expectEqual(@as(usize, 3), rewritten.call_builtin.args.len);
+    try std.testing.expectEqual(@as(ir.LocalId, 1), rewritten.call_builtin.args[0]);
+    try std.testing.expectEqual(@as(ir.LocalId, 2), rewritten.call_builtin.args[1]);
+    try std.testing.expectEqual(@as(ir.LocalId, 3), rewritten.call_builtin.args[2]);
+    try std.testing.expectEqual(@as(usize, 3), rewritten.call_builtin.arg_modes.len);
+    try std.testing.expectEqual(ir.ValueMode.move, rewritten.call_builtin.arg_modes[0]);
+    try std.testing.expectEqual(ir.ValueMode.borrow, rewritten.call_builtin.arg_modes[1]);
+    try std.testing.expectEqual(ir.ValueMode.borrow, rewritten.call_builtin.arg_modes[2]);
+    try std.testing.expectEqual(@as(ir.LocalId, 4), rewritten.call_builtin.dest);
+}
+
 test "arc_ownership: rewriteUncheckedUniquenessSites handles Map.delete and Map.merge" {
     var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_obj.deinit();
