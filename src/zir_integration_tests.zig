@@ -927,6 +927,19 @@ fn readCustomManagerBackend(relative_path: []const u8) TestError![]u8 {
     ) catch return error.Unexpected;
 }
 
+/// Read a repo-relative P0-08 fixture file at run time. `src/` is the
+/// compiler module's `@embedFile` package root, so the `test/fixtures/`
+/// tree (outside `src/`) is read from the repo-relative path — the same
+/// cwd == repo root assumption `resolveZapBinary` relies on.
+fn readP008Fixture(allocator: std.mem.Allocator, relative_path: []const u8) TestError![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(
+        getTestIo(),
+        relative_path,
+        allocator,
+        .limited(4 * 1024 * 1024),
+    ) catch return error.Unexpected;
+}
+
 fn customManagerBuildSource(manager_type_name: []const u8) []const u8 {
     // The manifest selects the custom manager by Type. The adapter `.zap`
     // (an empty `impl Memory.Manager for X {}` marker) lives under
@@ -7546,8 +7559,11 @@ fn p008FreeSymbols(allocator: std.mem.Allocator, symbols: [][]const u8) void {
 }
 
 /// Compare a built binary's sorted symbol table against the committed
-/// pre-migration baseline. The baseline lines are themselves sorted; any
-/// added, removed, or renamed symbol fails with a focused diff dump.
+/// pre-migration baseline. The baseline files were captured under a
+/// locale-collated `sort`, so — exactly like the demangled helper below —
+/// the baseline lines are byte-sorted here before the element-wise
+/// compare against the byte-sorted actual side; any added, removed, or
+/// renamed symbol fails with a focused diff dump.
 fn p008ExpectSymbolsMatchBaseline(
     allocator: std.mem.Allocator,
     binary_path: []const u8,
@@ -7564,6 +7580,11 @@ fn p008ExpectSymbolsMatchBaseline(
         if (line.len == 0) continue;
         try baseline.append(allocator, line);
     }
+    std.mem.sort([]const u8, baseline.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
 
     if (actual.len != baseline.items.len) {
         std.debug.print(
@@ -8065,13 +8086,18 @@ test "P0-08 symbol equivalence: union, plain enum, and multi-collection protocol
     // Families 1 (tagged-union typedef, plain-enum typedef), 2 and 3
     // (protocol vtable type + instances for two Enumerable impls: List
     // and Map). Baseline captured pre-migration on this branch.
+    const allocator = std.testing.allocator;
+    const source = try readP008Fixture(allocator, "test/fixtures/p0-08/union_enum_protocol.zap");
+    defer allocator.free(source);
+    const baseline = try readP008Fixture(allocator, "test/fixtures/p0-08/baseline/union_enum_protocol.symbols");
+    defer allocator.free(baseline);
     try p008ExpectSymbolEquivalence(
-        std.testing.allocator,
+        allocator,
         "union_enum_protocol",
         &.{
-            .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/union_enum_protocol.zap") },
+            .{ .sub_path = "lib/test_prog.zap", .source = source },
         },
-        @embedFile("../test/fixtures/p0-08/baseline/union_enum_protocol.symbols"),
+        baseline,
     );
 }
 
@@ -8086,8 +8112,14 @@ test "P0-08 symbol equivalence: pub error desugar and Error protocol dispatch" {
     // suite as the semantic harness.)
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
 
-    var build = try p008BuildProject(std.testing.allocator, &.{
-        .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/error_protocol.zap") },
+    const allocator = std.testing.allocator;
+    const source = try readP008Fixture(allocator, "test/fixtures/p0-08/error_protocol.zap");
+    defer allocator.free(source);
+    const baseline = try readP008Fixture(allocator, "test/fixtures/p0-08/baseline/error_protocol.symbols");
+    defer allocator.free(baseline);
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
     });
     defer build.deinit();
 
@@ -8111,9 +8143,9 @@ test "P0-08 symbol equivalence: pub error desugar and Error protocol dispatch" {
     // the binary passes its semantic assertions below. The other two
     // fixtures are byte-identical pre/post.
     try p008ExpectSymbolsMatchBaselineDemangled(
-        std.testing.allocator,
+        allocator,
         binary,
-        @embedFile("../test/fixtures/p0-08/baseline/error_protocol.symbols"),
+        baseline,
         "error_protocol",
     );
 
@@ -8136,14 +8168,23 @@ test "P0-08 symbol equivalence: pub error desugar and Error protocol dispatch" {
 test "P0-08 symbol equivalence: nested-namespace re-exports" {
     // Two dotted declarations under one namespace prefix (Fruit.Apple,
     // Fruit.Banana) — the namespace re-export family.
+    const allocator = std.testing.allocator;
+    const main_source = try readP008Fixture(allocator, "test/fixtures/p0-08/nested_namespace/test_prog.zap");
+    defer allocator.free(main_source);
+    const apple_source = try readP008Fixture(allocator, "test/fixtures/p0-08/nested_namespace/fruit_apple.zap");
+    defer allocator.free(apple_source);
+    const banana_source = try readP008Fixture(allocator, "test/fixtures/p0-08/nested_namespace/fruit_banana.zap");
+    defer allocator.free(banana_source);
+    const baseline = try readP008Fixture(allocator, "test/fixtures/p0-08/baseline/nested_namespace.symbols");
+    defer allocator.free(baseline);
     try p008ExpectSymbolEquivalence(
-        std.testing.allocator,
+        allocator,
         "nested_namespace",
         &.{
-            .{ .sub_path = "lib/test_prog.zap", .source = @embedFile("../test/fixtures/p0-08/nested_namespace/test_prog.zap") },
-            .{ .sub_path = "lib/fruit/apple.zap", .source = @embedFile("../test/fixtures/p0-08/nested_namespace/fruit_apple.zap") },
-            .{ .sub_path = "lib/fruit/banana.zap", .source = @embedFile("../test/fixtures/p0-08/nested_namespace/fruit_banana.zap") },
+            .{ .sub_path = "lib/test_prog.zap", .source = main_source },
+            .{ .sub_path = "lib/fruit/apple.zap", .source = apple_source },
+            .{ .sub_path = "lib/fruit/banana.zap", .source = banana_source },
         },
-        @embedFile("../test/fixtures/p0-08/baseline/nested_namespace.symbols"),
+        baseline,
     );
 }

@@ -917,12 +917,19 @@ pub fn build(b: *std.Build) void {
     // -----------------------------------------------------------------------
     // ZIR integration tests (need the built binary)
     // -----------------------------------------------------------------------
+    // Optional name substring filter for the ZIR integration test binary,
+    // mirroring `-Dtest-filter` for the primary module tests: focused
+    // single-fixture runs (e.g. one P0-08 fixture) without driving the
+    // whole (user-gated) zir-test suite. Absent (the default), every test
+    // runs.
+    const zir_test_filter = b.option([]const u8, "zir-test-filter", "Run only zir-test tests whose name contains this substring");
     const zir_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zir_integration_tests.zig"),
             .target = target,
             .optimize = optimize,
         }),
+        .filters = if (zir_test_filter) |f| &.{f} else &.{},
     });
     const run_zir_tests = b.addRunArtifact(zir_tests);
     run_zir_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));
