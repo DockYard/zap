@@ -681,7 +681,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = wrapper_source,
     });
 
-    applyNativeCompilerLinkage(exe.root_module, llvm_lib_path, zig_compiler_lib_path);
+    // The linkage lives on `mod` itself: every consumer of the compiler
+    // module graph (the exe, `main_tests`, and `mod_tests`) resolves the
+    // C-ABI externs against the same native objects. `mod_tests` compiles
+    // `src/root.zig`'s graph as a test binary — including the typed
+    // C-ABI round-trip tests in `src/zir_builder.zig` — and links them
+    // only when the compiler lib rides on `mod`.
+    applyNativeCompilerLinkage(mod, llvm_lib_path, zig_compiler_lib_path);
 
     // -----------------------------------------------------------------------
     // CLI unit tests (`src/main.zig`)
@@ -708,7 +714,6 @@ pub fn build(b: *std.Build) void {
     main_tests_module.addAnonymousImport("zig_lib_archive", .{
         .root_source_file = wrapper_source,
     });
-    applyNativeCompilerLinkage(main_tests_module, llvm_lib_path, zig_compiler_lib_path);
     const main_tests = b.addTest(.{
         .root_module = main_tests_module,
         // GP3: mirror the exe — the CLI unit tests exercise the same
