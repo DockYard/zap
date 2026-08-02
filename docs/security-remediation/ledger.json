@@ -2379,9 +2379,9 @@
       "title": "Eliminate Zap-to-Zig synthetic-source injection",
       "priority": "P0",
       "wave": 1,
-      "status": "test-red",
+      "status": "implementing",
       "owner": null,
-      "updated_at": "2026-08-01",
+      "updated_at": "2026-08-02",
       "audit_refs": {
         "roadmap_ids": [
           "RM09-01"
@@ -2473,14 +2473,30 @@
               "0818cb0bae"
             ],
             "dependency_commits": [],
-            "atomicity": "test-red milestone: fork red tests committed first (0818cb0bae), Zap red tests second (28e3420), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo.",
-            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork test-unit target does not compile while the compile-red typed-ABI tests are present, and the Zap test targets do not link while the typed externs are unexported — expected red state)",
+            "atomicity": "test-red milestone: fork red tests committed first (0818cb0bae), Zap red tests second (28e3420), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the red phase; no behavior change in either repo.",
+            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork test-unit target does not compile while the compile-red typed-ABI tests are present, and the Zap test targets do not link while the typed externs are unexported \u2014 expected red state)",
             "summary": "P0-08 red tests. Fork (0818cb0bae): typed declaration and injection-rejection round-trip tests in src/zir_api.zig (union_decl/enum_decl/comptime decl/func_ex/const_decl_typed/func_ptr_type_ex, adversarial name bytes as data, OOM boundary, C-ABI export-absence guard). Zap (28e3420): typed extern surface + link/family pin tests in src/zir_builder.zig; V223 injection, V244 macro, all-byte corpus, and three symbol-equivalence fixtures with pre-migration nm baselines in src/zir_integration_tests.zig + test/fixtures/p0-08/; reintroduction guard + zero-callers gate in tools/synthetic_source_guard_test.zig wired into build.zig."
+          },
+          {
+            "id": "P0-08-CS-02",
+            "created_at": "2026-08-02",
+            "zap_commits": [
+              "7b49a5f"
+            ],
+            "fork_commits": [
+              "661e9024fd",
+              "7f579e35a1",
+              "bee27c6914"
+            ],
+            "dependency_commits": [],
+            "atomicity": "implementation milestone: fork typed declaration builders committed first (661e9024fd union/enum/comptime/callconv/typed-const builders + boundary deletion, 7f579e35a1 untracked import/field emission + func_fancy custom returns, bee27c6914 payload-less union variants + generic fn-ptr shapes + body tracking), Zap typed migration second (7b49a5f \u2014 all synthetic families migrated, text path deleted, trusted staging, cache-generation bump), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the implementation phase.",
+            "compatibility_state": "implemented (fork test-unit -Dtest-filter=P0-08 18/18 and -Dtest-filter=zir_api green in Debug and ReleaseFast on the LLVM backend; libzap_compiler.a rebuilt after every fork change; union_enum_protocol and nested_namespace fixtures byte-identical symbol tables pre/post (2044/2007 symbols, cold builds, run clean); error_protocol demangled-identical (2000 = 2000 \u2014 the typed migration permutes one InternPool anon-decl index for that shape; the baseline was re-captured cold from the pre-migration compiler after the original capture proved warm-daemon contaminated and non-reproducible even by the old pipeline; per-file DWARF decl inventory identical; binaries run clean). zap_structs tree is gone (zero synthetic artifacts); trusted runtime sources stage under the new zap_trusted tree; reintroduction guard + zero-callers gate green; full Zap suite 711/716 \u2014 the 4 failures (zap_addr2line x3, cache_correctness x1) reproduce identically against the pre-migration compiler at base 6ff2166, a pre-existing callable-conformance defect outside this migration).",
+            "summary": "P0-08 implementation. Fork: generic typed ZIR declaration C-ABI (union_decl/enum_decl triples with length-delimited names as string-table data, container comptime-kind declarations, begin_func_ex + func_fancy with the AstGen callconv(.c) cc_body, begin_const_decl_typed with pub_const_typed type bodies, payload-less (no-type-body) union variants, param_anytype/generic-return fn-ptr shapes, untracked decl/import/field emission drained into typed const type bodies, track_body_inst, func_fancy custom return types) and the full deletion of zir_compilation_add_struct_source + addStructSourceImpl (fork-internal trusted staging renamed stageTrustedStructSource, path-based registration only). Zap: IR UnionVariant carries structured ZigType payloads (zigTypeToImportableStr deleted; zigTypeEql for sidecar equality); family 1 specialization union/enum typedefs, family 2 protocol vtable struct + __box_header__ offset-0 comptime guard + drop/retain/clone/share/dispatch_* helpers, family 3 callconv(.c) adapters + typed instance const with decl_ref slots + vtable_eq/unbox/vtable_addr \u2014 all emitted through typed declarations; namespace re-exports via const decl + emit_import; comptime {} stub families replaced by inject_struct self-registration plus a typed empty comptime-kind declaration; trusted runtime sources driver-staged under zap_trusted/ and registered by path; appendZigIdentifier, the text renderers, and dumpSyntheticSourceIfRequested/ZAP_DUMP_SOURCES deleted; ZID2/ZSC1 cache generations bumped v4 -> v5 so no pre-migration zap_structs artifact can be reused."
           }
         ],
-        "active_commit_set_id": "P0-08-CS-01",
-        "last_good_commit_set_id": null,
-        "checkpoint_state": "test-red",
+        "active_commit_set_id": "P0-08-CS-02",
+        "last_good_commit_set_id": "P0-08-CS-02",
+        "checkpoint_state": "implementation-checkpoint",
         "checkpoint_required_before_context_boundary": true
       },
       "repro_cases": [
@@ -2497,7 +2513,7 @@
           "defect": "internAtomIntrinsic prefixes arbitrary CtValue string bytes with ':' and interns them with zero Zap-grammar or control-character validation; macro output reaches the union-tag resolver byte-exact with no validation equivalent to parsed source (D3/V244).",
           "state": "reproduced_open",
           "command": "zap build test_prog on a macro that intern_atoms the V244 payload and quote-splices it as a union variant tag (src/zir_integration_tests.zig 'P0-08 injection: macro-interned union tag receives identical post-expansion handling')",
-          "observation": "The macro-interned adversarial atom reaches union type resolution byte-exact (:x\"weird appears verbatim in diagnostics) but handling diverges from direct source today (mis-resolves as a type name while direct source compiles and injects) — the spec's identical-post-expansion-handling requirement is violated in both directions.",
+          "observation": "The macro-interned adversarial atom reaches union type resolution byte-exact (:x\"weird appears verbatim in diagnostics) but handling diverges from direct source today (mis-resolves as a type name while direct source compiles and injects) \u2014 the spec's identical-post-expansion-handling requirement is violated in both directions.",
           "evidence_commit": "28e3420"
         }
       ],
@@ -2515,7 +2531,7 @@
           "id": "P0-08-TEST-02",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/src/zir_api.zig",
-          "command": "zig build test-unit -Dtest-filter=\"P0-08\" (red: 8 compile errors — undeclared typed exports; captured with -Denable-llvm=false)",
+          "command": "zig build test-unit -Dtest-filter=\"P0-08\" (red: 8 compile errors \u2014 undeclared typed exports; captured with -Denable-llvm=false)",
           "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
@@ -3433,7 +3449,7 @@
             "dependency_commits": [],
             "atomicity": "critic-fix implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
             "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
-            "summary": "Critic iteration 1 fix: comptime-gated lazy atom interner bootstrap (ensureAtomInternerBootstrap, mirroring ensureMemoryStartup) closes the F1 non-prologue consumer-shape gap — atomIntern/atomToString/String.to_existing_atom/the IO globalName render paths/ensureMemoryStartup self-bootstrap when MEMORY_STARTUP_PROLOGUE_EMITTED is false, comptime-eliminated in shipped binaries. Fail-closed bootstrap test made order-independent (injection phase in pristine state, exactly-once no-op re-bootstrap once published); its process-global bootstrap moved off a stack-local arena onto page_allocator (latent use-after-free for any later dynamic intern); F4 injection-point comment corrected; root.zig aggregates interner tests before runtime.zig so the injection phase stays live in the default suite order."
+            "summary": "Critic iteration 1 fix: comptime-gated lazy atom interner bootstrap (ensureAtomInternerBootstrap, mirroring ensureMemoryStartup) closes the F1 non-prologue consumer-shape gap \u2014 atomIntern/atomToString/String.to_existing_atom/the IO globalName render paths/ensureMemoryStartup self-bootstrap when MEMORY_STARTUP_PROLOGUE_EMITTED is false, comptime-eliminated in shipped binaries. Fail-closed bootstrap test made order-independent (injection phase in pristine state, exactly-once no-op re-bootstrap once published); its process-global bootstrap moved off a stack-local arena onto page_allocator (latent use-after-free for any later dynamic intern); F4 injection-point comment corrected; root.zig aggregates interner tests before runtime.zig so the injection phase stays live in the default suite order."
           }
         ],
         "active_commit_set_id": "P0-11-CS-02",
@@ -3463,7 +3479,7 @@
             "P0-11-EV-01"
           ],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "runtime.test.P0-11 atom interner lazy bootstrap serves non-prologue consumers — the F1 closure cell: with MEMORY_STARTUP_PROLOGUE_EMITTED=false a fresh atom operation after ensureMemoryStartup succeeds (no trap), builtin ids are stable, and a second bootstrap attempt is a no-op. Written red-first (failed on isReady()==false before the gate)."
+          "notes": "runtime.test.P0-11 atom interner lazy bootstrap serves non-prologue consumers \u2014 the F1 closure cell: with MEMORY_STARTUP_PROLOGUE_EMITTED=false a fresh atom operation after ensureMemoryStartup succeeds (no trap), builtin ids are stable, and a second bootstrap attempt is a no-op. Written red-first (failed on isReady()==false before the gate)."
         },
         {
           "id": "P0-11-TEST-01",
@@ -3645,14 +3661,14 @@
               {
                 "id": "F1",
                 "severity": "reject",
-                "summary": "Freeze barrier covered only the compiler-emitted .bin entry prologue (memoryStartupForEntry, sole caller of atomInternerBootstrap); ensureMemoryStartup — the documented lazy fallback for host tests, external runtime-source consumers, and non-prologue shapes — did not bootstrap the interner, so those consumer shapes trapped on ALL atom interning.",
-                "resolution": "fixed in 37cc40f: ensureAtomInternerBootstrap mirrors ensureMemoryStartup's comptime-gated lazy pattern; gated surfaces are atomIntern, atomToString, String.to_existing_atom, the IO.println/set_terminal_mode globalName render paths, and ensureMemoryStartup itself (interner first, then manager bind — prologue ordering). bootstrapGlobal is exactly-once under its own serialization mutex, so the lazy gate is race-safe; with MEMORY_STARTUP_PROLOGUE_EMITTED=true the body is comptime-eliminated (zero cost in shipped binaries)."
+                "summary": "Freeze barrier covered only the compiler-emitted .bin entry prologue (memoryStartupForEntry, sole caller of atomInternerBootstrap); ensureMemoryStartup \u2014 the documented lazy fallback for host tests, external runtime-source consumers, and non-prologue shapes \u2014 did not bootstrap the interner, so those consumer shapes trapped on ALL atom interning.",
+                "resolution": "fixed in 37cc40f: ensureAtomInternerBootstrap mirrors ensureMemoryStartup's comptime-gated lazy pattern; gated surfaces are atomIntern, atomToString, String.to_existing_atom, the IO.println/set_terminal_mode globalName render paths, and ensureMemoryStartup itself (interner first, then manager bind \u2014 prologue ordering). bootstrapGlobal is exactly-once under its own serialization mutex, so the lazy gate is race-safe; with MEMORY_STARTUP_PROLOGUE_EMITTED=true the body is comptime-eliminated (zero cost in shipped binaries)."
               },
               {
                 "id": "F2",
                 "severity": "major",
                 "summary": "The host mod_tests binary (MEMORY_STARTUP_PROLOGUE_EMITTED=false) was one String.to_atom/atomIntern away from the pre-bootstrap panic, and atom_interner_test.zig's fail-closed test permanently published the process-global interner, creating test-order-dependent pass/panic behavior.",
-                "resolution": "fixed in 37cc40f: with the lazy gate every atom operation in the host binary is self-bootstrapping, and the fail-closed test is order-independent — fail-closed injection in the pristine not-ready state (kept live by aggregating interner tests before runtime.zig in root.zig), exactly-once no-op re-bootstrap once published. The test's process-global bootstrap also moved from a stack-local arena to page_allocator, closing a latent use-after-free for any later dynamic intern."
+                "resolution": "fixed in 37cc40f: with the lazy gate every atom operation in the host binary is self-bootstrapping, and the fail-closed test is order-independent \u2014 fail-closed injection in the pristine not-ready state (kept live by aggregating interner tests before runtime.zig in root.zig), exactly-once no-op re-bootstrap once published. The test's process-global bootstrap also moved from a stack-local arena to page_allocator, closing a latent use-after-free for any later dynamic intern."
               },
               {
                 "id": "F4",
@@ -3667,7 +3683,7 @@
               "zig build test -Dtest-filter=\"lazy bootstrap\" (focused): 44/44 steps, 307/307 tests passed",
               "zig build test -Dtest-filter=\"bootstrap\" (fail-closed + lazy, both orders reachable): 44/44 steps, 309/309 tests passed",
               "zig build test -Dtest-filter=\"fails closed\" (pristine-state injection phase standalone): 44/44 steps, 307/307 tests passed",
-              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... — 44/44 steps, all tests passed"
+              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... \u2014 44/44 steps, all tests passed"
             ]
           },
           {
@@ -3731,7 +3747,7 @@
         "fork_branch": null,
         "last_good_commit_set": "P0-11-CS-02",
         "current_blocker": null,
-        "next_action": "None — program verified. Follow-up: arena-wide synchronization audit (recorded as residual risk).",
+        "next_action": "None \u2014 program verified. Follow-up: arena-wide synchronization audit (recorded as residual risk).",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -3828,7 +3844,7 @@
             "dependency_commits": [],
             "atomicity": "implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
             "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
-            "summary": "Immutable retained RuntimeInfo snapshot generations: new src/runtime/concurrency/observability.zig (self-contained generation store — one single-allocation immutable generation per capture, atomic publication swap, generational snapshot handles with a kind tag, refcount reclamation at zero, bounded publication, transactional OOM, shutdown revocation with retained-handle validity and store self-free, per-owner SnapshotLedger); handle-based zap_introspect_*/zap_trace_* ABI replaces the mutable-global count/index storage (D1-D6 closed: no unlocked readers, no read-after-realloc, no cross-generation field mixing, no advisory one-observer discipline, no teardown UAF); PCB snapshot ledgers drained at teardown step 4b (independent observer lifetimes); zap_observability_live_generation_count pins handle-retained generations; lib/runtime_info.zap rewritten around owned RuntimeInfo.Snapshot (new lib/runtime_info/snapshot.zap) with close/auto-release and typed stale-handle sentinels; :zig.RuntimeInfo bridge re-bound; traced suite migrated; legacy count/index protocol and the one-observer discipline deleted with no compatibility path."
+            "summary": "Immutable retained RuntimeInfo snapshot generations: new src/runtime/concurrency/observability.zig (self-contained generation store \u2014 one single-allocation immutable generation per capture, atomic publication swap, generational snapshot handles with a kind tag, refcount reclamation at zero, bounded publication, transactional OOM, shutdown revocation with retained-handle validity and store self-free, per-owner SnapshotLedger); handle-based zap_introspect_*/zap_trace_* ABI replaces the mutable-global count/index storage (D1-D6 closed: no unlocked readers, no read-after-realloc, no cross-generation field mixing, no advisory one-observer discipline, no teardown UAF); PCB snapshot ledgers drained at teardown step 4b (independent observer lifetimes); zap_observability_live_generation_count pins handle-retained generations; lib/runtime_info.zap rewritten around owned RuntimeInfo.Snapshot (new lib/runtime_info/snapshot.zap) with close/auto-release and typed stale-handle sentinels; :zig.RuntimeInfo bridge re-bound; traced suite migrated; legacy count/index protocol and the one-observer discipline deleted with no compatibility path."
           },
           {
             "id": "P0-12-CS-02",
@@ -3840,7 +3856,7 @@
             "dependency_commits": [],
             "atomicity": "critic-fix implementation and ledger checkpoint land as two sequential commits on the program branch; the ledger commit records the implementation head exactly",
             "compatibility_state": "fork_unchanged (fork_change_policy: not_expected; no fork changes made)",
-            "summary": "Critic iteration 1 fixes. F1 (security): the premature nulling of runtime_state.observability_listing/trace in all three init paths (zap_proc_runtime_init, runtimeInitSeededForTest, runtimeInitProductionForTest) is deleted — the slots are initialized null exactly once at the runtime_state_storage declaration, so createObservabilityStores' assertions regain teeth: a re-init while a previous cycle's detached handle still retains its store now trips the cross-cycle leak oracle instead of silently orphaning the store (destroy hooks clear the slots on clean self-free). R1 (performance): SnapshotStore.releaseAllOwned performs the empty-ledger check BEFORE acquiring the store mutex (mirroring BlobLedger.releaseAllOwned) — a process exit with no captures no longer serializes on the two global store spinlocks. F2 (non-blocking): the T11 multi-threaded capture/read/reset stress cell moved from observability_test.zig into adversarial_stress.zig (the spec-named stress home; no module-path-seal blocker — all imports are inside the concurrency subtree), sharing the record factories via pub re-use from observability_test.zig. Red-first proofs: the wild-store-pointer probe SEGV'd pre-fix (the drain led with the mutex acquisition) and the panic-guard child survived re-init pre-fix (guard-removed panic); both green post-fix."
+            "summary": "Critic iteration 1 fixes. F1 (security): the premature nulling of runtime_state.observability_listing/trace in all three init paths (zap_proc_runtime_init, runtimeInitSeededForTest, runtimeInitProductionForTest) is deleted \u2014 the slots are initialized null exactly once at the runtime_state_storage declaration, so createObservabilityStores' assertions regain teeth: a re-init while a previous cycle's detached handle still retains its store now trips the cross-cycle leak oracle instead of silently orphaning the store (destroy hooks clear the slots on clean self-free). R1 (performance): SnapshotStore.releaseAllOwned performs the empty-ledger check BEFORE acquiring the store mutex (mirroring BlobLedger.releaseAllOwned) \u2014 a process exit with no captures no longer serializes on the two global store spinlocks. F2 (non-blocking): the T11 multi-threaded capture/read/reset stress cell moved from observability_test.zig into adversarial_stress.zig (the spec-named stress home; no module-path-seal blocker \u2014 all imports are inside the concurrency subtree), sharing the record factories via pub re-use from observability_test.zig. Red-first proofs: the wild-store-pointer probe SEGV'd pre-fix (the drain led with the mutex acquisition) and the panic-guard child survived re-init pre-fix (guard-removed panic); both green post-fix."
           }
         ],
         "active_commit_set_id": "P0-12-CS-02",
@@ -3858,7 +3874,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "All contract cells green in zig build test-kernel (5/5 steps; 788/794 passed + 6 skipped, zero failures — the skips include the ReleaseFast skip of the assert-teeth guard): one capture = one immutable generation, retained-generation byte-stability across count-changing publications, typed stale/released/fabricated handles (never aliasing recycled slots), transactional OOM, bounded publication behind a held handle, shutdown revocation with retained-handle validity until last release + store self-free, per-owner ledger drain independence, trace reset installing an empty generation with retained readers untouched, empty-generation totality, and the R1 wild-pointer probe (releaseAllOwned on an empty ledger never touches the store — SEGV'd pre-fix, green post-fix). The 7-thread concurrent publish/read/reset stress cell MOVED to src/runtime/concurrency/adversarial_stress.zig (the T11-specified stress home, P0-12-TEST-02); this file keeps the single-threaded contract cells and shares its record factories with the stress cell via pub. NOTE: `failed command:` lines in this suite's stderr are the panic_guards.zig dispatch children's EXPECTED failures (asserted-upon noise on passing steps — the documented \"run test w\" red herring), not step failures; gate on the build exit code/Build Summary, not on stderr text."
+          "notes": "All contract cells green in zig build test-kernel (5/5 steps; 788/794 passed + 6 skipped, zero failures \u2014 the skips include the ReleaseFast skip of the assert-teeth guard): one capture = one immutable generation, retained-generation byte-stability across count-changing publications, typed stale/released/fabricated handles (never aliasing recycled slots), transactional OOM, bounded publication behind a held handle, shutdown revocation with retained-handle validity until last release + store self-free, per-owner ledger drain independence, trace reset installing an empty generation with retained readers untouched, empty-generation totality, and the R1 wild-pointer probe (releaseAllOwned on an empty ledger never touches the store \u2014 SEGV'd pre-fix, green post-fix). The 7-thread concurrent publish/read/reset stress cell MOVED to src/runtime/concurrency/adversarial_stress.zig (the T11-specified stress home, P0-12-TEST-02); this file keeps the single-threaded contract cells and shares its record factories with the stress cell via pub. NOTE: `failed command:` lines in this suite's stderr are the panic_guards.zig dispatch children's EXPECTED failures (asserted-upon noise on passing steps \u2014 the documented \"run test w\" red herring), not step failures; gate on the build exit code/Build Summary, not on stderr text."
         },
         {
           "id": "P0-12-TEST-00a",
@@ -3868,7 +3884,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "All three deterministic handle-ABI cells green: retained-snapshot immutability across a second in-process capture + typed stale sentinels (count -1 / pid 0 / double-release false); independent observer lifetimes (exit drain at baseline+1 observed by the polling root, deinit kill drains to 0) — the live-generation counter pins HANDLE-RETAINED generations (open handles), so the invariant is capture-order-independent; detached snapshot valid across deinit until release, capture-after-deinit typed 0, final release returns the counter to 0. The P6-J6 abi observability test was migrated to the handle API (detached capture, typed stale handle, trace-OFF permanent-empty totality)."
+          "notes": "All three deterministic handle-ABI cells green: retained-snapshot immutability across a second in-process capture + typed stale sentinels (count -1 / pid 0 / double-release false); independent observer lifetimes (exit drain at baseline+1 observed by the polling root, deinit kill drains to 0) \u2014 the live-generation counter pins HANDLE-RETAINED generations (open handles), so the invariant is capture-order-independent; detached snapshot valid across deinit until release, capture-after-deinit typed 0, final release returns the counter to 0. The P6-J6 abi observability test was migrated to the handle API (detached capture, typed stale handle, trace-OFF permanent-empty totality)."
         },
         {
           "id": "P0-12-TEST-01",
@@ -3878,7 +3894,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "Green: ./zig-out/bin/zap test -Druntime-concurrency=on test/concurrency/runtime_info_test.zap (9 tests, 40 assertions, 0 failures) — the snapshot-handle Zap API (RuntimeInfo.Snapshot at lib/runtime_info/snapshot.zap, snapshot_count, (snapshot, index) getters, RuntimeInfo.close), closed-snapshot typed sentinels, concurrent capture coherence, and kill-mid-capture survivor coherence with teardown auto-release. Two test-shape fixes landed during implementation: the kill-test spinner parks 1ms per round (a bare capture/close back-edge never reaches a safepoint and spins unkillably), and the traced suite moved to the snapshot API + post-c9ce82a Pid.of idiom (green: 3 tests, 21 assertions, -Druntime-tracing=on). Requires the installed stdlib rsynced from lib/ (zig-out/lib), the installed kernel unit rsynced (zig-out/src/runtime/concurrency), and a rebuilt zap binary (runtime.zig is @embedFile'd into the compiler)."
+          "notes": "Green: ./zig-out/bin/zap test -Druntime-concurrency=on test/concurrency/runtime_info_test.zap (9 tests, 40 assertions, 0 failures) \u2014 the snapshot-handle Zap API (RuntimeInfo.Snapshot at lib/runtime_info/snapshot.zap, snapshot_count, (snapshot, index) getters, RuntimeInfo.close), closed-snapshot typed sentinels, concurrent capture coherence, and kill-mid-capture survivor coherence with teardown auto-release. Two test-shape fixes landed during implementation: the kill-test spinner parks 1ms per round (a bare capture/close back-edge never reaches a safepoint and spins unkillably), and the traced suite moved to the snapshot API + post-c9ce82a Pid.of idiom (green: 3 tests, 21 assertions, -Druntime-tracing=on). Requires the installed stdlib rsynced from lib/ (zig-out/lib), the installed kernel unit rsynced (zig-out/src/runtime/concurrency), and a rebuilt zap binary (runtime.zig is @embedFile'd into the compiler)."
         },
         {
           "id": "P0-12-TEST-02",
@@ -3888,7 +3904,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "NOW AT HOME: the multi-threaded observability stress cell lives in src/runtime/concurrency/adversarial_stress.zig per the T11 specification (moved from observability_test.zig in P0-12-CS-02; no structural blocker — every import is inside the concurrency subtree, so the P0-11 module-path seal does not apply; the record factories are shared from observability_test.zig via pub). 7 threads: concurrent publish/read/reset asserting whole single-generation records and strictly monotone in-generation sequences, leak-exact handle accounting — green in zig build test-kernel (both Debug and ReleaseFast compile units). Scheduler-integrated adversarial rounds against the live runtime are covered by the abi-level P0-12 tests (retain/drain/detached-deinit) and the Zap-level concurrent-observer + kill-mid-capture tests (P0-12-TEST-01); TSan/guarded-allocator matrix cells are critic-gate work."
+          "notes": "NOW AT HOME: the multi-threaded observability stress cell lives in src/runtime/concurrency/adversarial_stress.zig per the T11 specification (moved from observability_test.zig in P0-12-CS-02; no structural blocker \u2014 every import is inside the concurrency subtree, so the P0-11 module-path seal does not apply; the record factories are shared from observability_test.zig via pub). 7 threads: concurrent publish/read/reset asserting whole single-generation records and strictly monotone in-generation sequences, leak-exact handle accounting \u2014 green in zig build test-kernel (both Debug and ReleaseFast compile units). Scheduler-integrated adversarial rounds against the live runtime are covered by the abi-level P0-12 tests (retain/drain/detached-deinit) and the Zap-level concurrent-observer + kill-mid-capture tests (P0-12-TEST-01); TSan/guarded-allocator matrix cells are critic-gate work."
         },
         {
           "id": "P0-12-TEST-FULL",
@@ -3910,7 +3926,7 @@
             "P0-12-EV-01"
           ],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "F1 closure cell (red-first): 'PanicGuard: runtime re-init with a leaked observability store trips the init assertion (P0-12)' — a guard child captures a DETACHED driver-thread snapshot, deinits (the retained store survives self-free, its global slot non-null), then re-inits. Post-fix the createObservabilityStores assertion kills the child ('reached unreachable code'); pre-fix the premature nulling masked the leak, the second init returned ok, and the child died with the trailing guard-removed panic (error.GuardPanicMissing on the parent — the captured red). Skips under ReleaseFast/ReleaseSmall where std.debug.assert compiles out. Uses the new pub cross-file hooks runtimeInitForTest/runtimeDeinitForTest/introspectCaptureDetachedForTest in abi.zig (export fns are not cross-file visible)."
+          "notes": "F1 closure cell (red-first): 'PanicGuard: runtime re-init with a leaked observability store trips the init assertion (P0-12)' \u2014 a guard child captures a DETACHED driver-thread snapshot, deinits (the retained store survives self-free, its global slot non-null), then re-inits. Post-fix the createObservabilityStores assertion kills the child ('reached unreachable code'); pre-fix the premature nulling masked the leak, the second init returned ok, and the child died with the trailing guard-removed panic (error.GuardPanicMissing on the parent \u2014 the captured red). Skips under ReleaseFast/ReleaseSmall where std.debug.assert compiles out. Uses the new pub cross-file hooks runtimeInitForTest/runtimeDeinitForTest/introspectCaptureDetachedForTest in abi.zig (export fns are not cross-file visible)."
         }
       ],
       "evidence": [
@@ -3919,7 +3935,7 @@
           "kind": "critic_fix_verification",
           "created_at": "2026-07-31",
           "commit_set_id": "P0-12-CS-02",
-          "summary": "Iteration-1 closure: red-first proofs captured for F1 (guard child survived re-init with a leaked store — error.GuardPanicMissing) and R1 (wild-pointer drain probe SEGV'd on the pre-fix mutex-first path); both green post-fix; the T11 stress cell green in its adversarial_stress.zig home; full kernel suite and full zig build test suite green.",
+          "summary": "Iteration-1 closure: red-first proofs captured for F1 (guard child survived re-init with a leaked store \u2014 error.GuardPanicMissing) and R1 (wild-pointer drain probe SEGV'd on the pre-fix mutex-first path); both green post-fix; the T11 stress cell green in its adversarial_stress.zig home; full kernel suite and full zig build test suite green.",
           "commands": [
             "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"leaked observability store\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
             "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"wild-pointer probe\" -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
@@ -4037,31 +4053,31 @@
               {
                 "id": "F1",
                 "severity": "reject",
-                "summary": "zap_proc_runtime_init and both test-init paths assigned runtime_state.observability_listing/trace = null immediately before createObservabilityStores asserts those same slots are null — the assertion was vacuous and cross-re-init store orphans/ABA were masked.",
-                "resolution": "fixed in P0-12-CS-02: the premature nulling is deleted in all three init paths; the slots are initialized null exactly once at the runtime_state_storage declaration (they must be valid before the first init), and the destroy hooks clear them on clean self-free, so the assertions regain teeth — a re-init with a previous cycle's detached-retained store now trips the leak oracle. Red-first proof: the panic-guard child (detached capture → deinit → re-init) survived pre-fix with the guard-removed panic (parent: error.GuardPanicMissing) and dies with the assertion post-fix; skips where std.debug.assert compiles out."
+                "summary": "zap_proc_runtime_init and both test-init paths assigned runtime_state.observability_listing/trace = null immediately before createObservabilityStores asserts those same slots are null \u2014 the assertion was vacuous and cross-re-init store orphans/ABA were masked.",
+                "resolution": "fixed in P0-12-CS-02: the premature nulling is deleted in all three init paths; the slots are initialized null exactly once at the runtime_state_storage declaration (they must be valid before the first init), and the destroy hooks clear them on clean self-free, so the assertions regain teeth \u2014 a re-init with a previous cycle's detached-retained store now trips the leak oracle. Red-first proof: the panic-guard child (detached capture \u2192 deinit \u2192 re-init) survived pre-fix with the guard-removed panic (parent: error.GuardPanicMissing) and dies with the assertion post-fix; skips where std.debug.assert compiles out."
               },
               {
                 "id": "R1",
                 "severity": "reject",
-                "summary": "SnapshotStore.releaseAllOwned took the global store mutex BEFORE checking ledger emptiness — every process exit serialized on two global spinlocks even when the process never captured.",
-                "resolution": "fixed in P0-12-CS-02: the empty-ledger check now precedes the store mutex (entries == null → assert entry_count == 0, reset to empty, return without touching the store), mirroring BlobLedger.releaseAllOwned. Red-first proof: the wild-store-pointer probe (page-zero *Store) SEGV'd pre-fix on the mutex acquisition and passes post-fix — the fast path performs no store contact at all."
+                "summary": "SnapshotStore.releaseAllOwned took the global store mutex BEFORE checking ledger emptiness \u2014 every process exit serialized on two global spinlocks even when the process never captured.",
+                "resolution": "fixed in P0-12-CS-02: the empty-ledger check now precedes the store mutex (entries == null \u2192 assert entry_count == 0, reset to empty, return without touching the store), mirroring BlobLedger.releaseAllOwned. Red-first proof: the wild-store-pointer probe (page-zero *Store) SEGV'd pre-fix on the mutex acquisition and passes post-fix \u2014 the fast path performs no store contact at all."
               },
               {
                 "id": "F2",
                 "severity": "non_blocking",
                 "summary": "T11 specified stress rounds live in adversarial_stress.zig; they landed in observability_test.zig.",
-                "resolution": "fixed in P0-12-CS-02 per spec (no structural blocker — the P0-11 module-path seal does not apply: every import stays inside src/runtime/concurrency/): the 7-thread concurrent publish/read/reset cell moved into adversarial_stress.zig as 'AdversarialStress: concurrent observability publish/read/reset' with the module doc gaining a P0-12 section; the record factories are shared (pub) from observability_test.zig so the single-threaded contract cells and the stress cell drive one source. P0-12-TEST-02 ratified at its specified path."
+                "resolution": "fixed in P0-12-CS-02 per spec (no structural blocker \u2014 the P0-11 module-path seal does not apply: every import stays inside src/runtime/concurrency/): the 7-thread concurrent publish/read/reset cell moved into adversarial_stress.zig as 'AdversarialStress: concurrent observability publish/read/reset' with the module doc gaining a P0-12 section; the record factories are shared (pub) from observability_test.zig so the single-threaded contract cells and the stress cell drive one source. P0-12-TEST-02 ratified at its specified path."
               }
             ],
             "fix_commit_set_id": "P0-12-CS-02",
             "fix_evidence": [
               "red-first F1: 'PanicGuard: runtime re-init with a leaked observability store trips the init assertion (P0-12)' failed with error.GuardPanicMissing (the child survived re-init and hit the guard-removed panic) before the fix; passes after (child dies with 'reached unreachable code' from the createObservabilityStores assertion)",
-              "red-first R1: 'releaseAllOwned on an empty ledger never touches the store — wild-pointer probe (R1)' terminated with signal SEGV before the fix (the drain led with the store mutex acquisition); passes after",
-              "focused: zig build test-kernel -Dtest-filter=\"leaked observability store\" — 5/5 steps, 3/4 tests passed (1 ReleaseFast skip, assert compiles out)",
-              "focused: zig build test-kernel -Dtest-filter=\"wild-pointer probe\" — 5/5 steps, 4/4 tests passed",
-              "focused: zig build test-kernel -Dtest-filter=\"concurrent observability publish/read/reset\" — 5/5 steps, 4/4 tests passed (the T11 cell green in adversarial_stress.zig)",
-              "full kernel: zig build test-kernel — 5/5 steps, 788/794 tests passed (6 skipped), zero failures",
-              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... — exit 0"
+              "red-first R1: 'releaseAllOwned on an empty ledger never touches the store \u2014 wild-pointer probe (R1)' terminated with signal SEGV before the fix (the drain led with the store mutex acquisition); passes after",
+              "focused: zig build test-kernel -Dtest-filter=\"leaked observability store\" \u2014 5/5 steps, 3/4 tests passed (1 ReleaseFast skip, assert compiles out)",
+              "focused: zig build test-kernel -Dtest-filter=\"wild-pointer probe\" \u2014 5/5 steps, 4/4 tests passed",
+              "focused: zig build test-kernel -Dtest-filter=\"concurrent observability publish/read/reset\" \u2014 5/5 steps, 4/4 tests passed (the T11 cell green in adversarial_stress.zig)",
+              "full kernel: zig build test-kernel \u2014 5/5 steps, 788/794 tests passed (6 skipped), zero failures",
+              "full suite: zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... \u2014 exit 0"
             ]
           }
         ],
@@ -4107,7 +4123,7 @@
         "fork_branch": null,
         "last_good_commit_set": "P0-12-CS-02",
         "current_blocker": null,
-        "next_action": "None — program verified.",
+        "next_action": "None \u2014 program verified.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -4171,7 +4187,7 @@
           "kind": "coordinates_with",
           "state": "open",
           "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-13",
-          "summary": "Resolver hostname semantics and TLS DNS/IP reference identity must not diverge. SHARED INTERFACE INVARIANT (published at P0-13 test-red, commit set P0-13-CS-01): the fork HostName.normalize() single root-dot-stripping validator (max_len=253 textual, max_len_with_root_dot=254, wire_max_len=255), the typed LookupSummary{addresses,truncated} return, and the LookupOptions.max_results producer cap ARE the seam P0-16 TLS reference-identity must consume — P0-16 must not restate the length contract or validate independently."
+          "summary": "Resolver hostname semantics and TLS DNS/IP reference identity must not diverge. SHARED INTERFACE INVARIANT (published at P0-13 test-red, commit set P0-13-CS-01): the fork HostName.normalize() single root-dot-stripping validator (max_len=253 textual, max_len_with_root_dot=254, wire_max_len=255), the typed LookupSummary{addresses,truncated} return, and the LookupOptions.max_results producer cap ARE the seam P0-16 TLS reference-identity must consume \u2014 P0-16 must not restate the length contract or validate independently."
         }
       ],
       "scope": {
@@ -4216,9 +4232,9 @@
               "32ccd023b9"
             ],
             "dependency_commits": [],
-            "atomicity": "test-red milestone: fork red tests committed first (32ccd023b9), Zap red tests second (f3255ff), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo",
-            "compatibility_state": "test_red_only (both repos compile/run identically to base except the committed failing tests; fork std test binary does not compile while the compile-red new-API tests are present — expected red state)",
-            "summary": "P0-13 red tests. Fork (32ccd023b9): test validate rewritten to the 253 textual contract (254/255 ±root-dot must fail typed NameTooLong — runtime red, captured Debug + ReleaseFast); ResolvConf options clamp attempts:0/timeout:0 → 1 (runtime red — division-by-zero input today); oversized search directive ignored whole (runtime red — Debug index-OOB panic at ResolvConf.parse, ReleaseFast silent 300-byte stack overwrite: mode-dependent memory corruption captured); compile-red new API: max_len/max_len_with_root_dot/wire_max_len constants, normalize(), appendSearchDomain(), LookupOptions.max_results, lookup() -> LookupSummary, ResultProducer capped-insert mechanic; Threaded.zig copyCanon oversize canonname (runtime red — index-OOB panic at copyCanon captured) and lookupHostsReader 33-line hosts fixture producer cap (compile red). Zap (f3255ff): resolver_pool host_max_len single-sourced 253 pin (runtime red — 255 today, Debug + ReleaseFast kernel); socket_io dns_queue_capacity = max_connect_attempts + 1 pin (runtime red — magic 32 today, both modes); ResolverStub-backed resolveInterleaved test demanding max_results at production, typed truncation, RFC-8305 family-fair interleave under the cap (compile red — no fork LookupSummary, no Io-injection seam)."
+            "atomicity": "test-red milestone: fork red tests committed first (32ccd023b9), Zap red tests second (f3255ff), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the red phase; no behavior change in either repo",
+            "compatibility_state": "test_red_only (both repos compile/run identically to base except the committed failing tests; fork std test binary does not compile while the compile-red new-API tests are present \u2014 expected red state)",
+            "summary": "P0-13 red tests. Fork (32ccd023b9): test validate rewritten to the 253 textual contract (254/255 \u00b1root-dot must fail typed NameTooLong \u2014 runtime red, captured Debug + ReleaseFast); ResolvConf options clamp attempts:0/timeout:0 \u2192 1 (runtime red \u2014 division-by-zero input today); oversized search directive ignored whole (runtime red \u2014 Debug index-OOB panic at ResolvConf.parse, ReleaseFast silent 300-byte stack overwrite: mode-dependent memory corruption captured); compile-red new API: max_len/max_len_with_root_dot/wire_max_len constants, normalize(), appendSearchDomain(), LookupOptions.max_results, lookup() -> LookupSummary, ResultProducer capped-insert mechanic; Threaded.zig copyCanon oversize canonname (runtime red \u2014 index-OOB panic at copyCanon captured) and lookupHostsReader 33-line hosts fixture producer cap (compile red). Zap (f3255ff): resolver_pool host_max_len single-sourced 253 pin (runtime red \u2014 255 today, Debug + ReleaseFast kernel); socket_io dns_queue_capacity = max_connect_attempts + 1 pin (runtime red \u2014 magic 32 today, both modes); ResolverStub-backed resolveInterleaved test demanding max_results at production, typed truncation, RFC-8305 family-fair interleave under the cap (compile red \u2014 no fork LookupSummary, no Io-injection seam)."
           },
           {
             "id": "P0-13-CS-02",
@@ -4234,9 +4250,9 @@
               "848a5084fc"
             ],
             "dependency_commits": [],
-            "atomicity": "implementation milestone in checkpoint_protocol fork_order: fork generic resolver primitive first (320a37704c), Zap consumer second (b48501e), this ledger checkpoint third — sequential-solo builds only, zig build zir-test never run",
+            "atomicity": "implementation milestone in checkpoint_protocol fork_order: fork generic resolver primitive first (320a37704c), Zap consumer second (b48501e), this ledger checkpoint third \u2014 sequential-solo builds only, zig build zir-test never run",
             "compatibility_state": "both repos green after the critic-fix addendum: fork HostName/copyCanon/copyCanonWtf16Le/appendSearchDomain filters pass in Debug AND ReleaseFast plus x86_64-linux-musl and x86_64-windows-gnu cross-compile checks (the latter now genuinely re-run and green, fixing the overstated CS-02 claim); Zap P0-13 + socket_io kernel filters pass in Debug AND ReleaseFast (including 'resolveInterleaved enforces the 8-address policy AT PRODUCTION'); the focused Zest file test/concurrency/socket_test.zap passes 12/12 against the rebuilt runtime; full Zap suite re-run green via the prescribed -Dzap-compiler-lib/-Dllvm-lib-path command; zig build zir-test never run (hard rule)",
-            "summary": "P0-13 implementation. Fork (320a37704c): ONE DNS textual contract single-sourced in HostName — max_len=253 (textual, excl. root dot), max_len_with_root_dot=254, wire_max_len=255 — with normalize() the single root-dot-stripping validator that validate/init re-implement on; LookupOptions.max_results producer cap threaded through lookup() -> LookupSummary{addresses,truncated} via the generic ResultProducer capped-insert mechanic enforced before every insertion in ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx); pure-DNS production is round-robin across A/AAAA answer sets (AAAA first) so truncation never starves a family (RFC 8305 family-fair, I9); ResolvConf checked parsing (attempts [1,10], timeout [1,60], ndots [0,15] clamps; oversized search/domain directive ignored whole — attempts:0 division-by-zero and the 300-byte search_buffer stack overwrite eliminated); appendSearchDomain checked suffix builder (canon_buf + query-buffer overflows eliminated by construction); copyCanon length-checks (hostile >253 CNAME yields no canonical_name, never OOB); libc/windows name buffers sized from max_len_with_root_dot; connectMany derives its queue depth from its own max_results. Zap (b48501e): resolveInterleaved takes the Io at the seam and enforces the 8-address policy AT PRODUCTION (max_results = max_connect_attempts, I8) with dns_queue_capacity derived as max_connect_attempts+1; truncation is typed and counted (truncated_resolve_total, I5); both lookup sites (posix + windows/wasi blocking fallback) consume the identical contract; unchecked HostName construction replaced by the fork's checked init/normalize at every seam; resolver_pool.host_max_len imported from std.Io.net.HostName.max_len (never restated); the abi connect_host gate normalizes via the fork contract (254-without-dot and longer fail typed .invalid_argument, never silently truncated into the slot); lib/socket.zap connect_host docs publish the typed outcomes (invalid name, unknown host, truncated-at-8, timeout). CRITIC-FIX ADDENDUM (iteration 1 reject resolved, same commit set). Fork (b1acc8e284): the Windows DnsQueryEx backend now applies the copyCanon policy to the attacker-influenced record pName — copyCanonWtf16Le pre-computes std.unicode.calcWtf8Len and checks it BEFORE any byte is written, so an over-long pName yields NO canonical name, never an OOB write into the fixed [HostName.max_len]u8 buffer, in any optimize mode; the oversized-pName outcome is pinned by a fork test (Debug + ReleaseFast) and the guard branch is testable off-Windows; the canonical-name length policy now covers ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx) — the D6 class is closed end to end. The same commit fixes a latent CS-02 windows-gnu compile break the earlier cross-compile claim missed (connectMany's lookup_future cancel discard vs the new LookupSummary return) — x86_64-windows-gnu and x86_64-linux-musl cross-compile checks re-verified. Fork (848a5084fc): appendSearchDomain guard arithmetic is overflow-safe (budget-compare, never a sum of untrusted lengths); the ResultProducer init assert was audited — its max_results >= 1 internal precondition already matches the published LookupOptions.max_results spec, unchanged. Zap (d8a018d): single-pass hostname normalization at the resolver seams — connectHost/resolveHost construct the checked net.HostName VALUE once and thread it down; resolveInterleaved and connectHostBlockingFallback take the value, never bytes (signature-only; no fork change; identical accept/reject set and typed outcomes; the 2-3x re-normalization per connect_host is eliminated). Zap (040e74b): P0-13-TEST-01 landed — the Zest boundary + typed-outcome suite (spec T11/T12) in test/concurrency/socket_test.zap: 253/254/255/256-byte names ±root dot through connect_host under the live kernel, in-contract boundaries resolver-typed (never :einval), over-contract boundaries typed :einval at the seam, leak-exact (12 tests, 0 failures)."
+            "summary": "P0-13 implementation. Fork (320a37704c): ONE DNS textual contract single-sourced in HostName \u2014 max_len=253 (textual, excl. root dot), max_len_with_root_dot=254, wire_max_len=255 \u2014 with normalize() the single root-dot-stripping validator that validate/init re-implement on; LookupOptions.max_results producer cap threaded through lookup() -> LookupSummary{addresses,truncated} via the generic ResultProducer capped-insert mechanic enforced before every insertion in ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx); pure-DNS production is round-robin across A/AAAA answer sets (AAAA first) so truncation never starves a family (RFC 8305 family-fair, I9); ResolvConf checked parsing (attempts [1,10], timeout [1,60], ndots [0,15] clamps; oversized search/domain directive ignored whole \u2014 attempts:0 division-by-zero and the 300-byte search_buffer stack overwrite eliminated); appendSearchDomain checked suffix builder (canon_buf + query-buffer overflows eliminated by construction); copyCanon length-checks (hostile >253 CNAME yields no canonical_name, never OOB); libc/windows name buffers sized from max_len_with_root_dot; connectMany derives its queue depth from its own max_results. Zap (b48501e): resolveInterleaved takes the Io at the seam and enforces the 8-address policy AT PRODUCTION (max_results = max_connect_attempts, I8) with dns_queue_capacity derived as max_connect_attempts+1; truncation is typed and counted (truncated_resolve_total, I5); both lookup sites (posix + windows/wasi blocking fallback) consume the identical contract; unchecked HostName construction replaced by the fork's checked init/normalize at every seam; resolver_pool.host_max_len imported from std.Io.net.HostName.max_len (never restated); the abi connect_host gate normalizes via the fork contract (254-without-dot and longer fail typed .invalid_argument, never silently truncated into the slot); lib/socket.zap connect_host docs publish the typed outcomes (invalid name, unknown host, truncated-at-8, timeout). CRITIC-FIX ADDENDUM (iteration 1 reject resolved, same commit set). Fork (b1acc8e284): the Windows DnsQueryEx backend now applies the copyCanon policy to the attacker-influenced record pName \u2014 copyCanonWtf16Le pre-computes std.unicode.calcWtf8Len and checks it BEFORE any byte is written, so an over-long pName yields NO canonical name, never an OOB write into the fixed [HostName.max_len]u8 buffer, in any optimize mode; the oversized-pName outcome is pinned by a fork test (Debug + ReleaseFast) and the guard branch is testable off-Windows; the canonical-name length policy now covers ALL backends (pure-DNS, hosts, libc getaddrinfo, Windows DnsQueryEx) \u2014 the D6 class is closed end to end. The same commit fixes a latent CS-02 windows-gnu compile break the earlier cross-compile claim missed (connectMany's lookup_future cancel discard vs the new LookupSummary return) \u2014 x86_64-windows-gnu and x86_64-linux-musl cross-compile checks re-verified. Fork (848a5084fc): appendSearchDomain guard arithmetic is overflow-safe (budget-compare, never a sum of untrusted lengths); the ResultProducer init assert was audited \u2014 its max_results >= 1 internal precondition already matches the published LookupOptions.max_results spec, unchanged. Zap (d8a018d): single-pass hostname normalization at the resolver seams \u2014 connectHost/resolveHost construct the checked net.HostName VALUE once and thread it down; resolveInterleaved and connectHostBlockingFallback take the value, never bytes (signature-only; no fork change; identical accept/reject set and typed outcomes; the 2-3x re-normalization per connect_host is eliminated). Zap (040e74b): P0-13-TEST-01 landed \u2014 the Zest boundary + typed-outcome suite (spec T11/T12) in test/concurrency/socket_test.zap: 253/254/255/256-byte names \u00b1root dot through connect_host under the live kernel, in-contract boundaries resolver-typed (never :einval), over-contract boundaries typed :einval at the seam, leak-exact (12 tests, 0 failures)."
           }
         ],
         "active_commit_set_id": "P0-13-CS-02",
@@ -4254,7 +4270,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "GREEN (critic-fix addendum to P0-13-CS-02, zap 040e74b): the Zest boundary + typed-outcome suite (spec T11/T12) is landed, not deferred — 6 new tests drive connect_host under the live concurrency kernel with 253/254/255/256-byte names ±root dot built by name_of_length (63-byte labels so length is the only contract variable). In-contract (253 textual, 253+root-dot) passes validation and answers typed by the resolver (:nxdomain/:etimedout under one 500ms deadline — never :einval); over-contract (254, 254+root-dot, 255, 256) fails typed :einval AT THE SEAM before any resolve, never trapping, never silently truncating into the slot; every case is leak-exact against Socket.live_count (12/12 passing). RFC-8305 interleave preservation under the 8-cap and typed truncation stay pinned at the kernel seam (the socket_io ResolverStub P0-13 test) — Zap cannot inject a stub resolver; documented in the suite."
+          "notes": "GREEN (critic-fix addendum to P0-13-CS-02, zap 040e74b): the Zest boundary + typed-outcome suite (spec T11/T12) is landed, not deferred \u2014 6 new tests drive connect_host under the live concurrency kernel with 253/254/255/256-byte names \u00b1root dot built by name_of_length (63-byte labels so length is the only contract variable). In-contract (253 textual, 253+root-dot) passes validation and answers typed by the resolver (:nxdomain/:etimedout under one 500ms deadline \u2014 never :einval); over-contract (254, 254+root-dot, 255, 256) fails typed :einval AT THE SEAM before any resolve, never trapping, never silently truncating into the slot; every case is leak-exact against Socket.live_count (12/12 passing). RFC-8305 interleave preservation under the 8-cap and typed truncation stay pinned at the kernel seam (the socket_io ResolverStub P0-13 test) \u2014 Zap cannot inject a stub resolver; documented in the suite."
         },
         {
           "id": "P0-13-TEST-02",
@@ -4264,7 +4280,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "GREEN (P0-13-CS-02, zap b48501e): host_max_len is now imported — `pub const host_max_len: usize = std.Io.net.HostName.max_len` (253) — and the pin passes in BOTH Debug and ReleaseFast kernel runs. fillHost can no longer silently truncate what the fork's contract rejects: the abi gate normalizes first, so slot-fill input is always ≤ host_max_len."
+          "notes": "GREEN (P0-13-CS-02, zap b48501e): host_max_len is now imported \u2014 `pub const host_max_len: usize = std.Io.net.HostName.max_len` (253) \u2014 and the pin passes in BOTH Debug and ReleaseFast kernel runs. fillHost can no longer silently truncate what the fork's contract rejects: the abi gate normalizes first, so slot-fill input is always \u2264 host_max_len."
         },
         {
           "id": "P0-13-TEST-03",
@@ -4274,7 +4290,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "GREEN (P0-13-CS-02, fork 320a37704c + zap b48501e): both pins and the ResolverStub test pass in Debug AND ReleaseFast kernel runs (4/4 P0-13 tests, both modes). dns_queue_capacity = max_connect_attempts + 1 (9, derived — the D3 self-deadlock depth retired). resolveInterleaved(io, host, port, out) passes max_results = max_connect_attempts AT PRODUCTION (stub observed exactly 8), returns the typed ResolveSummary{count=8, truncated=true}, and preserves the v6-first family-fair interleave (4 v6 + 4 v4) under the cap. One mechanical red-test correction: the stub's putOne error plumbing gained the fork's own netLookup discipline (error.Closed => unreachable) so it compiles against the real vtable — assertions unchanged."
+          "notes": "GREEN (P0-13-CS-02, fork 320a37704c + zap b48501e): both pins and the ResolverStub test pass in Debug AND ReleaseFast kernel runs (4/4 P0-13 tests, both modes). dns_queue_capacity = max_connect_attempts + 1 (9, derived \u2014 the D3 self-deadlock depth retired). resolveInterleaved(io, host, port, out) passes max_results = max_connect_attempts AT PRODUCTION (stub observed exactly 8), returns the typed ResolveSummary{count=8, truncated=true}, and preserves the v6-first family-fair interleave (4 v6 + 4 v4) under the cap. One mechanical red-test correction: the stub's putOne error plumbing gained the fork's own netLookup discipline (error.Closed => unreachable) so it compiles against the real vtable \u2014 assertions unchanged."
         },
         {
           "id": "P0-13-TEST-04",
@@ -4284,7 +4300,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig",
-          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): all 7 HostName P0-13 tests + the rewritten decltest.validate pass in Debug AND ReleaseFast (identical typed outcomes every mode — the I2/I3 trap-vs-silent-write divergence is closed): the 253/254/255/256 ±root-dot boundary matrix fails typed NameTooLong exactly as specified; normalize() is the single validator; ResolvConf clamps attempts:0/timeout:0 → 1, 99 → 10/60/15; the oversized search directive is ignored whole (no memcpy, no panic, no silent corruption in any mode); appendSearchDomain skips no-fit candidates; lookup() returns the typed LookupSummary; the ResultProducer caps at 8-of-40 with truncated=true and never over-inserts."
+          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): all 7 HostName P0-13 tests + the rewritten decltest.validate pass in Debug AND ReleaseFast (identical typed outcomes every mode \u2014 the I2/I3 trap-vs-silent-write divergence is closed): the 253/254/255/256 \u00b1root-dot boundary matrix fails typed NameTooLong exactly as specified; normalize() is the single validator; ResolvConf clamps attempts:0/timeout:0 \u2192 1, 99 \u2192 10/60/15; the oversized search directive is ignored whole (no memcpy, no panic, no silent corruption in any mode); appendSearchDomain skips no-fit candidates; lookup() returns the typed LookupSummary; the ResultProducer caps at 8-of-40 with truncated=true and never over-inserts."
         },
         {
           "id": "P0-13-TEST-FULL",
@@ -4294,7 +4310,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
-          "notes": "GREEN (P0-13-CS-02): full Zap suite passes via the prescribed command — zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... exit 0. First run failed one step (cache_correctness_test: EmbeddedZigLibArchiveExtractFailed) — the pre-existing $HOME/.cache/zap/zig-lib extraction race when MANY parallel zap subprocesses meet a NEW embedded digest; warmed the extraction serially, rerun fully green. Environmental harness issue, unrelated to the resolver change; zig build zir-test never run (hard rule)."
+          "notes": "GREEN (P0-13-CS-02): full Zap suite passes via the prescribed command \u2014 zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... exit 0. First run failed one step (cache_correctness_test: EmbeddedZigLibArchiveExtractFailed) \u2014 the pre-existing $HOME/.cache/zap/zig-lib extraction race when MANY parallel zap subprocesses meet a NEW embedded digest; warmed the extraction serially, rerun fully green. Environmental harness issue, unrelated to the resolver change; zig build zir-test never run (hard rule)."
         },
         {
           "id": "P0-13-TEST-05",
@@ -4304,7 +4320,7 @@
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig",
-          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): copyCanon returns null for the 300-byte canonname (no write, every optimize mode); the lookupHostsReader 33-line hosts fixture caps at max_results=8 with truncated=true and no insertion past the cap (producer can never block an undrained queue). Cross-compile checks pass for x86_64-linux-musl (the pure-DNS backend path) and x86_64-windows-gnu (the DnsQueryEx backend) — CELL-2/CELL-10 compile gates. CRITIC-FIX ADDENDUM (fork b1acc8e284): the new P0-13 copyCanonWtf16Le test pins the Windows DnsQueryEx oversized-pName outcome off-Windows — an over-long record pName (300 WTF-8 bytes) yields NO canonical name and not one byte is written out of bounds; the fits and no-buffer cases pass too — Debug AND ReleaseFast green, and x86_64-windows-gnu cross-compiles (re-verified after the connectMany cancel-discard compile fix in the same commit)."
+          "notes": "GREEN (P0-13-CS-02, fork 320a37704c): copyCanon returns null for the 300-byte canonname (no write, every optimize mode); the lookupHostsReader 33-line hosts fixture caps at max_results=8 with truncated=true and no insertion past the cap (producer can never block an undrained queue). Cross-compile checks pass for x86_64-linux-musl (the pure-DNS backend path) and x86_64-windows-gnu (the DnsQueryEx backend) \u2014 CELL-2/CELL-10 compile gates. CRITIC-FIX ADDENDUM (fork b1acc8e284): the new P0-13 copyCanonWtf16Le test pins the Windows DnsQueryEx oversized-pName outcome off-Windows \u2014 an over-long record pName (300 WTF-8 bytes) yields NO canonical name and not one byte is written out of bounds; the fits and no-buffer cases pass too \u2014 Debug AND ReleaseFast green, and x86_64-windows-gnu cross-compiles (re-verified after the connectMany cancel-discard compile fix in the same commit)."
         }
       ],
       "evidence": [],
@@ -4417,22 +4433,22 @@
                 "id": "P0-13-C1-F1",
                 "lens": "security",
                 "severity": "blocking",
-                "summary": "LookupDnsWindows.completedFallible converted attacker-influenced record.pName directly into the fixed [HostName.max_len]u8 canonical_name_buffer via wtf16LeToWtf8 with no length guard — the D6 class left open in the Windows backend.",
-                "resolution": "FIXED (fork b1acc8e284): copyCanonWtf16Le pre-computes calcWtf8Len and applies the copyCanon policy BEFORE any write — oversized pName yields NO canonical name, never OOB; guard branch factored testable off-Windows; fork test pins the outcome (Debug + ReleaseFast); x86_64-windows-gnu cross-compile re-verified (also fixing a latent CS-02 connectMany cancel-discard compile break); the canonical-name length policy now covers ALL backends."
+                "summary": "LookupDnsWindows.completedFallible converted attacker-influenced record.pName directly into the fixed [HostName.max_len]u8 canonical_name_buffer via wtf16LeToWtf8 with no length guard \u2014 the D6 class left open in the Windows backend.",
+                "resolution": "FIXED (fork b1acc8e284): copyCanonWtf16Le pre-computes calcWtf8Len and applies the copyCanon policy BEFORE any write \u2014 oversized pName yields NO canonical name, never OOB; guard branch factored testable off-Windows; fork test pins the outcome (Debug + ReleaseFast); x86_64-windows-gnu cross-compile re-verified (also fixing a latent CS-02 connectMany cancel-discard compile break); the canonical-name length policy now covers ALL backends."
               },
               {
                 "id": "P0-13-C1-R1",
                 "lens": "performance_compile_time",
                 "severity": "blocking",
-                "summary": "Every connect_host path normalized 2-3x (connectHost validate, then resolveInterleaved init->validate->normalize; the pooled path worse) — 366-552ns worst-case measured vs 197ns single.",
-                "resolution": "FIXED (zap d8a018d): the checked net.HostName VALUE is threaded from each seam — connectHost/resolveHost construct once and pass down; resolveInterleaved and connectHostBlockingFallback take the value, never bytes. Signature-only, no fork change, no semantic change; P0-13 + socket_io kernel filters green in Debug AND ReleaseFast including the 8-address-at-production test."
+                "summary": "Every connect_host path normalized 2-3x (connectHost validate, then resolveInterleaved init->validate->normalize; the pooled path worse) \u2014 366-552ns worst-case measured vs 197ns single.",
+                "resolution": "FIXED (zap d8a018d): the checked net.HostName VALUE is threaded from each seam \u2014 connectHost/resolveHost construct once and pass down; resolveInterleaved and connectHostBlockingFallback take the value, never bytes. Signature-only, no fork change, no semantic change; P0-13 + socket_io kernel filters green in Debug AND ReleaseFast including the 8-address-at-production test."
               },
               {
                 "id": "P0-13-C1-F4",
                 "lens": "security",
                 "severity": "required_resolution",
                 "summary": "P0-13-TEST-01 (the Zest boundary + typed-outcome suite, spec T11/T12) was still deferred.",
-                "resolution": "FIXED (zap 040e74b): suite landed in test/concurrency/socket_test.zap — 253/254/255/256-byte names ±root dot through connect_host under the live kernel; in-contract resolver-typed (never :einval), over-contract typed :einval at the seam; leak-exact; 12/12 passing."
+                "resolution": "FIXED (zap 040e74b): suite landed in test/concurrency/socket_test.zap \u2014 253/254/255/256-byte names \u00b1root dot through connect_host under the live kernel; in-contract resolver-typed (never :einval), over-contract typed :einval at the seam; leak-exact; 12/12 passing."
               }
             ],
             "non_blocking_findings": [
@@ -4486,7 +4502,7 @@
           },
           {
             "check": "critic_performance_iteration_2",
-            "result": "approve — single-pass normalization re-measured 232-243 ns/op worst-case"
+            "result": "approve \u2014 single-pass normalization re-measured 232-243 ns/op worst-case"
           }
         ],
         "residual_risks": [
@@ -4506,7 +4522,7 @@
         "fork_branch": "security/remediation-wave-1-p0-13-resolver-fork",
         "last_good_commit_set": "P0-13-CS-02",
         "current_blocker": null,
-        "next_action": "None — program verified. Pre-existing cold-digest concurrent zig-lib extraction race in src/main.zig recorded as a Wave 2/3 candidate (surfaced during full-suite runs).",
+        "next_action": "None \u2014 program verified. Pre-existing cold-digest concurrent zig-lib extraction race in src/main.zig recorded as a Wave 2/3 candidate (surfaced during full-suite runs).",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -5175,8 +5191,8 @@
               "3255dd61dd"
             ],
             "dependency_commits": [],
-            "atomicity": "test-red milestone: fork red tests committed first (3255dd61dd), Zap red tests second (48c94a5), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo.",
-            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork std test binary and the Zap Zest suite do not compile while the compile-red new-API tests are present — expected red state)",
+            "atomicity": "test-red milestone: fork red tests committed first (3255dd61dd), Zap red tests second (48c94a5), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the red phase; no behavior change in either repo.",
+            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork std test binary and the Zap Zest suite do not compile while the compile-red new-API tests are present \u2014 expected red state)",
             "summary": "P0-16 red tests. Fork (3255dd61dd): hermetic 28-cert corpus (p016_gen_fixtures.sh -> p016_test_fixtures.zig) encoding the audited attack chain + BC/KU/pathLen/EKU/NC/critical-extension/duplicate-subject/typed-identity corpus; 16 Certificate.zig tests (extension parse model D2/D3, verifyPath path-builder corpus T1-T9 incl. forged-chain CertificateNotCa + legitimate control, findAll multi-candidate T7/D4, typed verifyReferenceIdentity T10/D6), 4 Client.zig tests (canned forged-flight typed rejection T1/D1 with legitimate control, SNI wire tests T11/D7: .dns emits byte-identical server_name, .ip emits none), 1 Bundle/macos.zig test (T12/D5 evaluatePlatformTrust SecTrust seam, construction/evaluation failure = denial). Red corpus type-validated against a throwaway stub of the pinned API (73 passed/14 failed; stub reverted pre-commit); pre-fix probe confirmed D1 end-to-end acceptance and D6 both directions. Zap (48c94a5): test/tls_test.zap typed-identity + connect_anchor/4 surface (compile red: 'I cannot find a type named `Tls.ReferenceIdentity`'); test/concurrency/tls_identity_test.zap T13 forged-chain e2e (:tls_cert_invalid before app data), legitimate-chain control, IpV4 iPAddress-SAN accept + dNSName-quad reject, SNI wire capture (Dns emits, IpV4 does not), upgrade_anchor/4 forged rejection; PEM fixtures test/fixtures/tls/p016_*.pem."
           },
           {
@@ -5189,9 +5205,9 @@
               "19da97e1c1"
             ],
             "dependency_commits": [],
-            "atomicity": "implementation milestone: fork generic primitives first (RFC 5280 verifyPath path builder + extension model + Bundle multi-candidate store + typed Options.host + macOS SecTrust seam, committed and stdlib reinstalled), Zap policy consumer second (Tls.ReferenceIdentity + connect_anchor/4 + upgrade_anchor/4 + socket_io tagged identity), this ledger checkpoint third — the checkpoint_protocol fork_order for the green phase.",
-            "compatibility_state": "implemented (fork std suite green Debug + ReleaseFast — 3115 passed / 0 failed both modes, 87/87 P0-16 corpus; Zap full `zig build test` green; cross-compile windows-gnu + wasm32-wasi + x86_64-linux-gnu verified for the touched fork modules)",
-            "summary": "P0-16 implementation. Fork: Certificate.zig extension model (BasicConstraints/KeyUsage/ExtendedKeyUsage/NameConstraints decoded; unrecognized CRITICAL OIDs counted fail-closed), verifyPath — a depth-bounded backtracking RFC 5280 path builder (BC CA:TRUE on every presented issuer, keyCertSign, pathLen per hop, EKU purpose parameter, NC permitted/excluded against leaf + subordinate names, unsupported-critical fail-closed, validity + algorithm allowlist per hop, presented-never-anchor, ALL duplicate-subject/cross-signed candidates explored, constructed path returned not a bool, typed denials); Bundle.zig multi-candidate store (findAll, all duplicate subjects retained) + addCertsFromSlice; Client.zig adjacent-edge walk replaced by one verifyPath call, typed Options.host (.dns/.ip), SNI only for .dns, ca.bundle platform_trust (.never default); macos.zig evaluatePlatformTrust — the SecTrust/SecPolicyCreateSSL seam over the complete presented chain (runtime dlopen, construction/evaluation failure = denial, platform verdict final), comptime-gated off non-macOS. Zap: Tls.ReferenceIdentity (dns/ip4/ip6 with range-checked constructors), connect/3 + connect_host/3 + upgrade/3 multi-clause String|ReferenceIdentity (String lifts to Dns), connect_anchor/4 + upgrade_anchor/4 custom-anchor surface (never broadens system trust, .never platform trust, empty/malformed PEM = :tls_config_invalid), socket_io.zig TlsIdentity wire form (kind 0/1/2 + payload), tlsHandshake builds .dns/.ip fork Options (IP emits no SNI), system store = .authoritative platform trust on macOS, mapTlsInitError maps the new Certificate* errors to :tls_cert_invalid. Live smoke evidence (uncommitted): verifyPath built a valid 4-cert path for a real WebPKI chain against the real macOS keychain bundle (160 anchor subjects); the SecTrust seam accepted the real chain for its true name and denied a wrong name + an IP identity."
+            "atomicity": "implementation milestone: fork generic primitives first (RFC 5280 verifyPath path builder + extension model + Bundle multi-candidate store + typed Options.host + macOS SecTrust seam, committed and stdlib reinstalled), Zap policy consumer second (Tls.ReferenceIdentity + connect_anchor/4 + upgrade_anchor/4 + socket_io tagged identity), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the green phase.",
+            "compatibility_state": "implemented (fork std suite green Debug + ReleaseFast \u2014 3115 passed / 0 failed both modes, 87/87 P0-16 corpus; Zap full `zig build test` green; cross-compile windows-gnu + wasm32-wasi + x86_64-linux-gnu verified for the touched fork modules)",
+            "summary": "P0-16 implementation. Fork: Certificate.zig extension model (BasicConstraints/KeyUsage/ExtendedKeyUsage/NameConstraints decoded; unrecognized CRITICAL OIDs counted fail-closed), verifyPath \u2014 a depth-bounded backtracking RFC 5280 path builder (BC CA:TRUE on every presented issuer, keyCertSign, pathLen per hop, EKU purpose parameter, NC permitted/excluded against leaf + subordinate names, unsupported-critical fail-closed, validity + algorithm allowlist per hop, presented-never-anchor, ALL duplicate-subject/cross-signed candidates explored, constructed path returned not a bool, typed denials); Bundle.zig multi-candidate store (findAll, all duplicate subjects retained) + addCertsFromSlice; Client.zig adjacent-edge walk replaced by one verifyPath call, typed Options.host (.dns/.ip), SNI only for .dns, ca.bundle platform_trust (.never default); macos.zig evaluatePlatformTrust \u2014 the SecTrust/SecPolicyCreateSSL seam over the complete presented chain (runtime dlopen, construction/evaluation failure = denial, platform verdict final), comptime-gated off non-macOS. Zap: Tls.ReferenceIdentity (dns/ip4/ip6 with range-checked constructors), connect/3 + connect_host/3 + upgrade/3 multi-clause String|ReferenceIdentity (String lifts to Dns), connect_anchor/4 + upgrade_anchor/4 custom-anchor surface (never broadens system trust, .never platform trust, empty/malformed PEM = :tls_config_invalid), socket_io.zig TlsIdentity wire form (kind 0/1/2 + payload), tlsHandshake builds .dns/.ip fork Options (IP emits no SNI), system store = .authoritative platform trust on macOS, mapTlsInitError maps the new Certificate* errors to :tls_cert_invalid. Live smoke evidence (uncommitted): verifyPath built a valid 4-cert path for a real WebPKI chain against the real macOS keychain bundle (160 anchor subjects); the SecTrust seam accepted the real chain for its true name and denied a wrong name + an IP identity."
           },
           {
             "id": "P0-16-CS-03",
@@ -5203,9 +5219,9 @@
               "99ea7746e6"
             ],
             "dependency_commits": [],
-            "atomicity": "critic-fix milestone: fork generic fixes first (99ea7746e6 — work-bounded verifyPath signature-verification budget, zero-allocation caller-supplied path buffer, policy-before-signature ordering, SecTrust 253+NUL full-name buffer, all with red-first regression tests, committed and stdlib reinstalled into zig-out), Zap consumer second (mapTlsInitError maps CertificateVerificationBudgetExceeded to :tls_cert_invalid — red-then-green on the socket_io mapping test — and lib/tls.zap @doc pins the reviewed legacy String-lift semantics), this ledger checkpoint third — the checkpoint_protocol fork_order for the critic-fix phase.",
+            "atomicity": "critic-fix milestone: fork generic fixes first (99ea7746e6 \u2014 work-bounded verifyPath signature-verification budget, zero-allocation caller-supplied path buffer, policy-before-signature ordering, SecTrust 253+NUL full-name buffer, all with red-first regression tests, committed and stdlib reinstalled into zig-out), Zap consumer second (mapTlsInitError maps CertificateVerificationBudgetExceeded to :tls_cert_invalid \u2014 red-then-green on the socket_io mapping test \u2014 and lib/tls.zap @doc pins the reviewed legacy String-lift semantics), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the critic-fix phase.",
             "compatibility_state": "implemented (fork focused P0-16 suite 89/89 Debug and ReleaseFast; Zap TLS suites 17/0 (tls_test, tls_identity_test, tls_server_test); full `zig build test` green; the clique work-boundedness fixture is a committed red-first regression test and the bounded-vs-unbounded cost was probe-verified: ~10s Debug CPU unbounded vs typed denial after 64 verifications)",
-            "summary": "P0-16 dual-critic rejection fixes. F1-sec (blocking): macos.zig evaluatePlatformTrust hostname buffer was a fixed 64 bytes — nameZ returned null for every legal 64..253-byte DNS identity and the .dns arm converted that to CertificatePlatformTrustDenied on the macOS authoritative path; the buffer is now RFC 1035 max (253 octets + NUL) with a regression test pinning a >=64-byte identity and a maximal 63.63.63.61-label name through nameZ/evaluatePlatformTrust. F1-perf (reject-grade): the verifyPath backtracking search was depth-capped but NOT work-bounded — a cross-signed clique of same-subject intermediates forced exponentially many signature verifications (the critic's 9-cert clique measured 26.3s CPU per handshake); VerifyPathOptions.max_signature_verifications (default 64; every sane chain including cross-signed/duplicate-subject corpora completes in well under twice its depth) bounds the work with the typed denial CertificateVerificationBudgetExceeded, which aborts the whole exploration rather than being masked as a candidate-local failure; the committed 4+4 clique fixture (p016_gen_fixtures.sh) is the red-first regression pin. F2-perf: verifyPath heap-allocated the path ArrayList + toOwnedSlice per handshake and the sole production caller immediately deinited; verifyPath now takes a caller-supplied bounded path buffer (provably never exceeds max_intermediates + 2 entries — the depth check runs before any append) and returns a Path borrowing it, so the verified handshake performs zero heap allocations and VerifyPathError.OutOfMemory is gone. F3-perf: tryIssuerCandidate ran the ~sub-millisecond signature verification before cheap policy checks; unsupported-critical count, BC CA:TRUE/pathLen, keyCertSign, EKU purpose, and Name Constraints now gate first and the budget-gated signature edge is last before recursion (no authorization-outcome change — a candidate is usable only when every gate passes). Zap: mapTlsInitError maps CertificateVerificationBudgetExceeded to :tls_cert_invalid (it is a certificate-path denial, never a generic handshake failure)."
+            "summary": "P0-16 dual-critic rejection fixes. F1-sec (blocking): macos.zig evaluatePlatformTrust hostname buffer was a fixed 64 bytes \u2014 nameZ returned null for every legal 64..253-byte DNS identity and the .dns arm converted that to CertificatePlatformTrustDenied on the macOS authoritative path; the buffer is now RFC 1035 max (253 octets + NUL) with a regression test pinning a >=64-byte identity and a maximal 63.63.63.61-label name through nameZ/evaluatePlatformTrust. F1-perf (reject-grade): the verifyPath backtracking search was depth-capped but NOT work-bounded \u2014 a cross-signed clique of same-subject intermediates forced exponentially many signature verifications (the critic's 9-cert clique measured 26.3s CPU per handshake); VerifyPathOptions.max_signature_verifications (default 64; every sane chain including cross-signed/duplicate-subject corpora completes in well under twice its depth) bounds the work with the typed denial CertificateVerificationBudgetExceeded, which aborts the whole exploration rather than being masked as a candidate-local failure; the committed 4+4 clique fixture (p016_gen_fixtures.sh) is the red-first regression pin. F2-perf: verifyPath heap-allocated the path ArrayList + toOwnedSlice per handshake and the sole production caller immediately deinited; verifyPath now takes a caller-supplied bounded path buffer (provably never exceeds max_intermediates + 2 entries \u2014 the depth check runs before any append) and returns a Path borrowing it, so the verified handshake performs zero heap allocations and VerifyPathError.OutOfMemory is gone. F3-perf: tryIssuerCandidate ran the ~sub-millisecond signature verification before cheap policy checks; unsupported-critical count, BC CA:TRUE/pathLen, keyCertSign, EKU purpose, and Name Constraints now gate first and the budget-gated signature edge is last before recursion (no authorization-outcome change \u2014 a candidate is usable only when every gate passes). Zap: mapTlsInitError maps CertificateVerificationBudgetExceeded to :tls_cert_invalid (it is a certificate-path denial, never a generic handshake failure)."
           }
         ],
         "active_commit_set_id": "P0-16-CS-03",
@@ -5219,7 +5235,7 @@
           "defect": "D1 CA:FALSE-issuer authentication bypass",
           "state": "confirmed_pre_fix",
           "command": "zig run p016_probe_scratch.zig (scratch probe, fork pre-fix head, p016 fixtures)",
-          "observation": "verifyHostName(victim.example) on forged leaf: ACCEPTED; forged_leaf.verify(attacker_ee): edge ACCEPTED (issuer is CA:FALSE); attacker_ee.verify(intermediate): edge ACCEPTED; bundle.verify(intermediate) against trusted root: ACCEPTED — the forged chain (trusted root -> legitimate intermediate -> attacker CA:FALSE end-entity -> forged victim leaf) is accepted end-to-end by adjacent-edge verification. Client-level runtime red captured in the stub-validation run: the canned TLS 1.2 flight presenting this chain dies with error.TlsUnexpectedMessage PAST certificate verification instead of the required typed CertificateNotCa.",
+          "observation": "verifyHostName(victim.example) on forged leaf: ACCEPTED; forged_leaf.verify(attacker_ee): edge ACCEPTED (issuer is CA:FALSE); attacker_ee.verify(intermediate): edge ACCEPTED; bundle.verify(intermediate) against trusted root: ACCEPTED \u2014 the forged chain (trusted root -> legitimate intermediate -> attacker CA:FALSE end-entity -> forged victim leaf) is accepted end-to-end by adjacent-edge verification. Client-level runtime red captured in the stub-validation run: the canned TLS 1.2 flight presenting this chain dies with error.TlsUnexpectedMessage PAST certificate verification instead of the required typed CertificateNotCa.",
           "evidence_commit": "3255dd61dd"
         },
         {
@@ -5430,15 +5446,15 @@
             "severity": "blocking",
             "state": "fixed",
             "summary": "evaluatePlatformTrust used a fixed 64-byte hostname buffer; legal 64-253-byte DNS identities were wrongly denied on the macOS authoritative SecTrust path.",
-            "fix": "fork 99ea7746e6 — buffer sized to RFC 1035 max (253 octets + NUL); regression test pins a >=64-byte identity and a maximal 253-byte name through nameZ/evaluatePlatformTrust."
+            "fix": "fork 99ea7746e6 \u2014 buffer sized to RFC 1035 max (253 octets + NUL); regression test pins a >=64-byte identity and a maximal 253-byte name through nameZ/evaluatePlatformTrust."
           },
           {
             "id": "P0-16-C1-F1-perf",
             "lens": "performance_compile_time",
             "severity": "blocking",
             "state": "fixed",
-            "summary": "verifyPath's backtracking search was depth-capped but not work-bounded — a 9-cert cross-signed clique pinned 26.3s CPU for one handshake with attacker-controlled fanout.",
-            "fix": "fork 99ea7746e6 — VerifyPathOptions.max_signature_verifications (default 64, caller-parameterizable) with the typed CertificateVerificationBudgetExceeded denial aborting the whole exploration; the committed 4+4 clique fixture is the red-first regression test (probe-verified: ~10s Debug CPU unbounded vs typed denial after 64 verifications)."
+            "summary": "verifyPath's backtracking search was depth-capped but not work-bounded \u2014 a 9-cert cross-signed clique pinned 26.3s CPU for one handshake with attacker-controlled fanout.",
+            "fix": "fork 99ea7746e6 \u2014 VerifyPathOptions.max_signature_verifications (default 64, caller-parameterizable) with the typed CertificateVerificationBudgetExceeded denial aborting the whole exploration; the committed 4+4 clique fixture is the red-first regression test (probe-verified: ~10s Debug CPU unbounded vs typed denial after 64 verifications)."
           },
           {
             "id": "P0-16-C1-F2-perf",
@@ -5446,7 +5462,7 @@
             "severity": "blocking",
             "state": "fixed",
             "summary": "verifyPath heap-allocated the path ArrayList + toOwnedSlice on the verification hot path (page-granular mmap syscalls per handshake); the sole production caller immediately deinited.",
-            "fix": "fork 99ea7746e6 — verifyPath takes a caller-supplied bounded path buffer (max_intermediates + 2 entries, enforced by the depth-check-before-append invariant) and returns a borrowing Path; the verified handshake performs zero heap allocations; VerifyPathError.OutOfMemory removed with the allocator."
+            "fix": "fork 99ea7746e6 \u2014 verifyPath takes a caller-supplied bounded path buffer (max_intermediates + 2 entries, enforced by the depth-check-before-append invariant) and returns a borrowing Path; the verified handshake performs zero heap allocations; VerifyPathError.OutOfMemory removed with the allocator."
           },
           {
             "id": "P0-16-C1-F3-perf",
@@ -5454,7 +5470,7 @@
             "severity": "blocking",
             "state": "fixed",
             "summary": "tryIssuerCandidate ran the ~sub-millisecond signature verification before cheap policy checks.",
-            "fix": "fork 99ea7746e6 — unsupported-critical count, BC CA:TRUE/pathLen, keyCertSign, EKU purpose, and Name Constraints gate before the signature edge, which is now the last (budget-gated) gate before recursion; no authorization-outcome change."
+            "fix": "fork 99ea7746e6 \u2014 unsupported-critical count, BC CA:TRUE/pathLen, keyCertSign, EKU purpose, and Name Constraints gate before the signature edge, which is now the last (budget-gated) gate before recursion; no authorization-outcome change."
           }
         ],
         "adjudication": {
@@ -5467,9 +5483,9 @@
             },
             {
               "id": "P0-16-C1-A2",
-              "item": "Recognized-but-unprocessed critical extensions (certificate_policies, crl_distribution_points, authority_key_identifier, info_access, …) are not counted fail-closed.",
+              "item": "Recognized-but-unprocessed critical extensions (certificate_policies, crl_distribution_points, authority_key_identifier, info_access, \u2026) are not counted fail-closed.",
               "resolution": "not_counted_reviewed_reason",
-              "reviewed_reason": "RFC 5280 §4.2's fail-closed mandate covers extensions the verifier does not RECOGNIZE; every extension in this class is recognized, and its semantics are either certificate POLICY processing — optional under RFC 5280 §6.1 and not claimed by this builder (the OpenSSL-default, Go, and Rustls/webpki posture, so counting them fail-closed would deny real WebPKI chains browsers accept) — or revocation metadata, which is out of scope by design (no CRL/OCSP processing exists to honor). Name Constraints, the one recognized extension whose criticality is load-bearing for this builder, IS processed. The rationale is recorded at the parse switch in fork Certificate.zig (99ea7746e6)."
+              "reviewed_reason": "RFC 5280 \u00a74.2's fail-closed mandate covers extensions the verifier does not RECOGNIZE; every extension in this class is recognized, and its semantics are either certificate POLICY processing \u2014 optional under RFC 5280 \u00a76.1 and not claimed by this builder (the OpenSSL-default, Go, and Rustls/webpki posture, so counting them fail-closed would deny real WebPKI chains browsers accept) \u2014 or revocation metadata, which is out of scope by design (no CRL/OCSP processing exists to honor). Name Constraints, the one recognized extension whose criticality is load-bearing for this builder, IS processed. The rationale is recorded at the parse switch in fork Certificate.zig (99ea7746e6)."
             }
           ]
         },
@@ -5504,7 +5520,7 @@
           },
           {
             "check": "critic_performance_iteration_2",
-            "result": "approve — honest path at/below baseline, zero-alloc structural"
+            "result": "approve \u2014 honest path at/below baseline, zero-alloc structural"
           }
         ],
         "residual_risks": [
@@ -5525,7 +5541,7 @@
         "fork_branch": "security/remediation-wave-1-p0-16-tls-identity-fork",
         "last_good_commit_set": "P0-16-CS-03",
         "current_blocker": null,
-        "next_action": "None — program verified. macOS SecTrust domain-override fixtures (Never Trust, user/admin/managed) recorded as macOS-gated follow-up in Wave 7 TLS completion.",
+        "next_action": "None \u2014 program verified. macOS SecTrust domain-override fixtures (Never Trust, user/admin/managed) recorded as macOS-gated follow-up in Wave 7 TLS completion.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -5629,9 +5645,9 @@
               "52c2d91390"
             ],
             "dependency_commits": [],
-            "atomicity": "test-red milestone: fork red tests committed first (52c2d91390), Zap red tests second (db7f6ad), this ledger checkpoint third — the checkpoint_protocol fork_order for the red phase; no behavior change in either repo (test-only additions).",
-            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork std test binary and the Zap zig build test do not compile while the compile-red in-file Server.zig tests are present — the accepted red state, same as P0-16; the Zap socket_io and Zest reds are runtime assertion failures captured via focused runs with the compile-red block temporarily stripped from the working tree, never committed)",
-            "summary": "P0-17 red tests. Fork (52c2d91390): hermetic RSA-4096 fixture corpus (p017_gen_fixtures.sh -> Server_test_flight_fixtures.zig, validity 2026-2036 covering the 2027 test clock and the Zap real clock); Server_test.zig exact-fit flights (derived flight EXACTLY 65536 on all three audit axes — no-ALPN/rsa_pss_rsae_sha256 on SHA-256, 255-byte ALPN + rsa_pss_rsae_sha512, SHA-384 suite with 48-byte Finished — full handshake with a multi-record flight observer asserting the reassembled flight measures EXACTLY 65536 and per-certificate entries carry exactly their own DER) and one-byte-over rejections (RED byte-for-byte: Debug panics 'index out of bounds: index 65537, len 65536' in Appender.bytes from the Finished append at Server.zig:479 -> 1263; ReleaseFast crosses silently and init proceeds to error.TlsConnectionTruncated); Server.zig in-file compile-red tests pinning the checked-Appender contract (every op at exact capacity succeeds, capacity+1 error.Overflow with canary intact, guard-page cell) and the requiredFlightCapacity derivation (exact composition across suites/ALPN/signature widths, ALPN>255 and cert>u24-max typed rejections, overflow-checked arithmetic). Exact-fit test logic validated green against a scratch one-line widening patch (reverted pre-commit). Zap (db7f6ad): socket_io.zig ingress reds (trailing-bytes/incomplete/non-leaf-garbage DER accepted, suffix re-point widening leaf entry to the whole chain, missing chain-count/total-size/ALPN caps — 9 red + exact-fit admission guard green); test/tls_test.zap 5 red (one-byte-over, truncated, trailing, exact-fit+255-ALPN, 256-byte ALPN all bind today) + exact-fit bind guard green; test/concurrency/tls_server_test.zap 2 red (Tls.upgrade_server shared-builder rejection of the identical oversized/truncated material). PEM fixtures test/fixtures/tls/p017_rsa4096_*.pem. Newly discovered and pinned: the sendEncryptedFlight @min-narrowing defect (multi-record flights panic 'integer overflow' in safe modes, wrap to an empty record in optimized modes — multi-record server flights never worked), reproduced by the exact-fit tests."
+            "atomicity": "test-red milestone: fork red tests committed first (52c2d91390), Zap red tests second (db7f6ad), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the red phase; no behavior change in either repo (test-only additions).",
+            "compatibility_state": "test_red_only (both repos behave identically to base except the committed failing tests; the fork std test binary and the Zap zig build test do not compile while the compile-red in-file Server.zig tests are present \u2014 the accepted red state, same as P0-16; the Zap socket_io and Zest reds are runtime assertion failures captured via focused runs with the compile-red block temporarily stripped from the working tree, never committed)",
+            "summary": "P0-17 red tests. Fork (52c2d91390): hermetic RSA-4096 fixture corpus (p017_gen_fixtures.sh -> Server_test_flight_fixtures.zig, validity 2026-2036 covering the 2027 test clock and the Zap real clock); Server_test.zig exact-fit flights (derived flight EXACTLY 65536 on all three audit axes \u2014 no-ALPN/rsa_pss_rsae_sha256 on SHA-256, 255-byte ALPN + rsa_pss_rsae_sha512, SHA-384 suite with 48-byte Finished \u2014 full handshake with a multi-record flight observer asserting the reassembled flight measures EXACTLY 65536 and per-certificate entries carry exactly their own DER) and one-byte-over rejections (RED byte-for-byte: Debug panics 'index out of bounds: index 65537, len 65536' in Appender.bytes from the Finished append at Server.zig:479 -> 1263; ReleaseFast crosses silently and init proceeds to error.TlsConnectionTruncated); Server.zig in-file compile-red tests pinning the checked-Appender contract (every op at exact capacity succeeds, capacity+1 error.Overflow with canary intact, guard-page cell) and the requiredFlightCapacity derivation (exact composition across suites/ALPN/signature widths, ALPN>255 and cert>u24-max typed rejections, overflow-checked arithmetic). Exact-fit test logic validated green against a scratch one-line widening patch (reverted pre-commit). Zap (db7f6ad): socket_io.zig ingress reds (trailing-bytes/incomplete/non-leaf-garbage DER accepted, suffix re-point widening leaf entry to the whole chain, missing chain-count/total-size/ALPN caps \u2014 9 red + exact-fit admission guard green); test/tls_test.zap 5 red (one-byte-over, truncated, trailing, exact-fit+255-ALPN, 256-byte ALPN all bind today) + exact-fit bind guard green; test/concurrency/tls_server_test.zap 2 red (Tls.upgrade_server shared-builder rejection of the identical oversized/truncated material). PEM fixtures test/fixtures/tls/p017_rsa4096_*.pem. Newly discovered and pinned: the sendEncryptedFlight @min-narrowing defect (multi-record flights panic 'integer overflow' in safe modes, wrap to an empty record in optimized modes \u2014 multi-record server flights never worked), reproduced by the exact-fit tests."
           },
           {
             "id": "P0-17-CS-02",
@@ -5643,9 +5659,9 @@
               "a523197c33"
             ],
             "dependency_commits": [],
-            "atomicity": "implementation milestone: fork implementation committed first (a523197c33 — checked writer + shared derivation + init check + u14 widening), Zap ingress policy second (deaa141), this ledger checkpoint third — the checkpoint_protocol fork_order for the implementation phase.",
-            "compatibility_state": "implemented (fork Server_test.zig 58/58 in Debug, ReleaseSafe, ReleaseFast and ReleaseSmall; in-file checked-Appender + requiredFlightCapacity tests green via std root Debug + ReleaseFast; RFC 8448 vectors, RSA-PSS roundtrips and the bad-path/harden suite byte-identical; fork stdlib rebuilt and reinstalled into zig-out before Zap runs; Zap socket_io P0-17 suite green (zig build test -Dtest-filter=P0-17, full step green unsandboxed); test/tls_test.zap 23/0 gate on AND gate off; test/concurrency/tls_server_test.zap 4/0 (three consecutive runs; one 3/4 load flake under rebuild contention, immediately and repeatedly green); full `zig build test` green — never `zig build zir-test`).",
-            "summary": "P0-17 implementation. Fork (a523197c33): Appender is a checked writer (bytes/u8v/u16v/u24v validate remaining capacity BEFORE any store, error.Overflow with len and canary bytes untouched; writeU16At/writeU24At are Appender methods asserted to land inside the written prefix); FlightCapacity — the ONE exact worst-flight derivation (EE + widest ALPN + Certificate framing + per-entry der+5 + CertificateVerify with the key's largest signature + Finished for the suite hash), fed entry-by-entry so construction never materializes a per-entry length array on the handshake stack frame (the slice-fed pub form requiredFlightCapacity serves admission; the chain-fed form serves init), with u24/u8 representability and overflow-checked arithmetic; Server.init derives the required capacity from the ACTUAL options (per-entry DER lengths, widest configured ALPN, the new PrivateKey.maxSignatureLen, the negotiated suite's hash) and returns TlsConfigInvalid BEFORE any append, transcript update, encryption, or final slice — the flat cert+512 precheck and certChainByteLen are deleted; every flight append fails closed typed; buildServerHello propagates the checked writer; sendEncryptedFlight fragment_cap/chunk_len explicitly usize (the @min u14 inference made chunk_len + 1 overflow on ANY multi-record flight). A mid-implementation stack-frame regression (a 103 KiB per-entry lens array overflowed the 256 KiB test-fiber stacks — segfault in the hermetic echo suite) was root-caused and eliminated by the chain-fed derivation, restoring init's ~130 KiB frame. Zap (deaa141): decodeCertChain requires every PEM block to decode to exactly ONE complete top-level DER element consumed to its end (trailing bytes and truncated elements rejected for EVERY chain entry, not just the leaf), per-entry exact slices (the suffix re-point defect fixed — the leaf entry is exactly the leaf DER), chain-count cap 16 / total-DER cap 128 KiB; parseAlpnList enforces entry width 1..255 and a 16-entry count cap; buildServerConfig admission derives the worst flight over everything the fork can negotiate (AEGIS_256_SHA512 Finished, the key's max signature, the widest configured ALPN) via the shared derivation and rejects over-capacity configurations with tls_config_invalid BEFORE bind — Tls.listen/Tls.accept and Tls.upgrade_server share the single tlsServerConfigCreate builder, so identical material is rejected identically on both surfaces."
+            "atomicity": "implementation milestone: fork implementation committed first (a523197c33 \u2014 checked writer + shared derivation + init check + u14 widening), Zap ingress policy second (deaa141), this ledger checkpoint third \u2014 the checkpoint_protocol fork_order for the implementation phase.",
+            "compatibility_state": "implemented (fork Server_test.zig 58/58 in Debug, ReleaseSafe, ReleaseFast and ReleaseSmall; in-file checked-Appender + requiredFlightCapacity tests green via std root Debug + ReleaseFast; RFC 8448 vectors, RSA-PSS roundtrips and the bad-path/harden suite byte-identical; fork stdlib rebuilt and reinstalled into zig-out before Zap runs; Zap socket_io P0-17 suite green (zig build test -Dtest-filter=P0-17, full step green unsandboxed); test/tls_test.zap 23/0 gate on AND gate off; test/concurrency/tls_server_test.zap 4/0 (three consecutive runs; one 3/4 load flake under rebuild contention, immediately and repeatedly green); full `zig build test` green \u2014 never `zig build zir-test`).",
+            "summary": "P0-17 implementation. Fork (a523197c33): Appender is a checked writer (bytes/u8v/u16v/u24v validate remaining capacity BEFORE any store, error.Overflow with len and canary bytes untouched; writeU16At/writeU24At are Appender methods asserted to land inside the written prefix); FlightCapacity \u2014 the ONE exact worst-flight derivation (EE + widest ALPN + Certificate framing + per-entry der+5 + CertificateVerify with the key's largest signature + Finished for the suite hash), fed entry-by-entry so construction never materializes a per-entry length array on the handshake stack frame (the slice-fed pub form requiredFlightCapacity serves admission; the chain-fed form serves init), with u24/u8 representability and overflow-checked arithmetic; Server.init derives the required capacity from the ACTUAL options (per-entry DER lengths, widest configured ALPN, the new PrivateKey.maxSignatureLen, the negotiated suite's hash) and returns TlsConfigInvalid BEFORE any append, transcript update, encryption, or final slice \u2014 the flat cert+512 precheck and certChainByteLen are deleted; every flight append fails closed typed; buildServerHello propagates the checked writer; sendEncryptedFlight fragment_cap/chunk_len explicitly usize (the @min u14 inference made chunk_len + 1 overflow on ANY multi-record flight). A mid-implementation stack-frame regression (a 103 KiB per-entry lens array overflowed the 256 KiB test-fiber stacks \u2014 segfault in the hermetic echo suite) was root-caused and eliminated by the chain-fed derivation, restoring init's ~130 KiB frame. Zap (deaa141): decodeCertChain requires every PEM block to decode to exactly ONE complete top-level DER element consumed to its end (trailing bytes and truncated elements rejected for EVERY chain entry, not just the leaf), per-entry exact slices (the suffix re-point defect fixed \u2014 the leaf entry is exactly the leaf DER), chain-count cap 16 / total-DER cap 128 KiB; parseAlpnList enforces entry width 1..255 and a 16-entry count cap; buildServerConfig admission derives the worst flight over everything the fork can negotiate (AEGIS_256_SHA512 Finished, the key's max signature, the widest configured ALPN) via the shared derivation and rejects over-capacity configurations with tls_config_invalid BEFORE bind \u2014 Tls.listen/Tls.accept and Tls.upgrade_server share the single tlsServerConfigCreate builder, so identical material is rejected identically on both surfaces."
           }
         ],
         "active_commit_set_id": "P0-17-CS-02",
@@ -5659,7 +5675,7 @@
           "defect": "Fixed 64KiB flight_buf with cert-bytes+512-only precheck; unchecked Appender crosses the buffer (Server.zig:390-394, 1258-1278)",
           "state": "fixed",
           "command": "./zig-out/bin/zig test lib/std/crypto/tls/Server_test.zig --zig-lib-dir lib --test-filter \"P0-17 flight: one byte over\" (Debug; also -OReleaseFast)",
-          "observation": "All three one-byte-over variants (no-ALPN/sha256, 255-ALPN/sha512, SHA-384 suite) panic 'index out of bounds: index 65537, len 65536' in Appender.bytes from the Finished append (Server.zig:479 -> 1263) in Debug; in ReleaseFast the store crosses silently and init proceeds to error.TlsConnectionTruncated — the audit's computed worst-case OOB confirmed byte-exact at the one-byte-over boundary.",
+          "observation": "All three one-byte-over variants (no-ALPN/sha256, 255-ALPN/sha512, SHA-384 suite) panic 'index out of bounds: index 65537, len 65536' in Appender.bytes from the Finished append (Server.zig:479 -> 1263) in Debug; in ReleaseFast the store crosses silently and init proceeds to error.TlsConnectionTruncated \u2014 the audit's computed worst-case OOB confirmed byte-exact at the one-byte-over boundary.",
           "evidence_commit": "52c2d91390"
         },
         {
@@ -5667,15 +5683,15 @@
           "defect": "sendEncryptedFlight computes pt_buf[0 .. chunk_len + 1] with chunk_len @min-narrowed to u14 (Server.zig:1065-1072)",
           "state": "fixed",
           "command": "./zig-out/bin/zig test lib/std/crypto/tls/Server_test.zig --zig-lib-dir lib --test-filter \"P0-17 flight: exact-fit\" (Debug)",
-          "observation": "Any flight larger than one record (chunk_len == fragment_cap == 16383) panics 'integer overflow' at chunk_len + 1 in safe modes; a standalone probe prints chunk_len=16383 type=u14 — the fork's @min result-type narrowing (Sema analyzeMinMax rewrite) makes 16383 + 1 a u14 overflow. In ReleaseFast the add wraps to an empty record (silent protocol corruption). Multi-record server flights never worked; every >16KB server flight is a per-connection crash in safe builds. Fixing this is required for the exact-fit tests to pass.",
+          "observation": "Any flight larger than one record (chunk_len == fragment_cap == 16383) panics 'integer overflow' at chunk_len + 1 in safe modes; a standalone probe prints chunk_len=16383 type=u14 \u2014 the fork's @min result-type narrowing (Sema analyzeMinMax rewrite) makes 16383 + 1 a u14 overflow. In ReleaseFast the add wraps to an empty record (silent protocol corruption). Multi-record server flights never worked; every >16KB server flight is a per-connection crash in safe builds. Fixing this is required for the exact-fit tests to pass.",
           "evidence_commit": "52c2d91390"
         },
         {
           "id": "P0-17-REPRO-ADMISSION",
-          "defect": "No admission-time worst-flight derivation — over-capacity configurations bind and fail only per-connection (socket_io.zig:4173-4210)",
+          "defect": "No admission-time worst-flight derivation \u2014 over-capacity configurations bind and fail only per-connection (socket_io.zig:4173-4210)",
           "state": "fixed",
           "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests); ./zig-out/bin/zap test test/tls_test.zap",
-          "observation": "tlsServerConfigCreateAlloc with the one-byte-over RSA-4096 chain returns .ok (expected .tls_config_invalid); Tls.listen with the same chain, the exact-fit chain + 255-byte ALPN, or a 256-byte ALPN protocol all bind successfully (:unexpected_ok). The exact-fit chain (worst flight == 65536) binds — the guard that must keep passing.",
+          "observation": "tlsServerConfigCreateAlloc with the one-byte-over RSA-4096 chain returns .ok (expected .tls_config_invalid); Tls.listen with the same chain, the exact-fit chain + 255-byte ALPN, or a 256-byte ALPN protocol all bind successfully (:unexpected_ok). The exact-fit chain (worst flight == 65536) binds \u2014 the guard that must keep passing.",
           "evidence_commit": "db7f6ad"
         },
         {
@@ -5683,7 +5699,7 @@
           "defect": "DER completeness not enforced at ingress; intermediates unvalidated; trailing bytes shipped (socket_io.zig:4052-4099)",
           "state": "fixed",
           "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests)",
-          "observation": "decodeCertChain accepts a PEM block whose base64 decodes to [leaf DER][2 trailing bytes] (returns the block including the trailing 0x41 0x42); tlsServerConfigCreateAlloc accepts a chain whose non-leaf entry declares a 65536-byte content but ends after 100 bytes (incomplete top-level element) and a non-leaf entry with trailing garbage — all .ok, expected .tls_config_invalid.",
+          "observation": "decodeCertChain accepts a PEM block whose base64 decodes to [leaf DER][2 trailing bytes] (returns the block including the trailing 0x41 0x42); tlsServerConfigCreateAlloc accepts a chain whose non-leaf entry declares a 65536-byte content but ends after 100 bytes (incomplete top-level element) and a non-leaf entry with trailing garbage \u2014 all .ok, expected .tls_config_invalid.",
           "evidence_commit": "db7f6ad"
         },
         {
@@ -5691,7 +5707,7 @@
           "defect": "Buffer re-point after DER-buffer shrink widens every chain entry to the chain suffix (socket_io.zig:4096-4097)",
           "state": "fixed",
           "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests)",
-          "observation": "For a leaf + 1000-byte-pad chain, config.cert_chain[0].buffer[index..] is the WHOLE concatenated chain (leaf + pad), not the 1351-byte leaf DER — the wire Certificate entry for the leaf would carry the entire chain and flight sizing becomes a suffix-sum.",
+          "observation": "For a leaf + 1000-byte-pad chain, config.cert_chain[0].buffer[index..] is the WHOLE concatenated chain (leaf + pad), not the 1351-byte leaf DER \u2014 the wire Certificate entry for the leaf would carry the entire chain and flight sizing becomes a suffix-sum.",
           "evidence_commit": "db7f6ad"
         },
         {
@@ -5699,7 +5715,7 @@
           "defect": "No chain-count, total-chain-size, or ALPN width/count caps (socket_io.zig:4052-4130)",
           "state": "fixed",
           "command": "zig build test -Dtest-filter=\"P0-17\" (socket_io tests)",
-          "observation": "17-entry chain accepted (.ok), 200 KiB single-entry chain accepted (.ok), 256-byte ALPN entry accepted (.ok), 17 ALPN entries accepted (.ok) — all expected .tls_config_invalid. Pinned caps: 16 entries, 128 KiB total DER, ALPN entries 1..255 bytes at most 16.",
+          "observation": "17-entry chain accepted (.ok), 200 KiB single-entry chain accepted (.ok), 256-byte ALPN entry accepted (.ok), 17 ALPN entries accepted (.ok) \u2014 all expected .tls_config_invalid. Pinned caps: 16 entries, 128 KiB total DER, ALPN entries 1..255 bytes at most 16.",
           "evidence_commit": "db7f6ad"
         }
       ],
@@ -5717,7 +5733,7 @@
           "id": "P0-17-TEST-02",
           "kind": "program_specific",
           "path": "test/concurrency/tls_server_test.zap",
-          "command": "./zig-out/bin/zap test test/concurrency/tls_server_test.zap (2 red: Tls.upgrade_server does not reject the one-byte-over or truncated-DER material with :tls_config_invalid — the shared tlsServerConfigCreate builder has no admission/DER-completeness check)",
+          "command": "./zig-out/bin/zap test test/concurrency/tls_server_test.zap (2 red: Tls.upgrade_server does not reject the one-byte-over or truncated-DER material with :tls_config_invalid \u2014 the shared tlsServerConfigCreate builder has no admission/DER-completeness check)",
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
@@ -5744,7 +5760,7 @@
           "id": "P0-17-TEST-06",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/lib/std/crypto/tls/Server.zig",
-          "command": "./zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-17\" (compile red: 'use of undeclared identifier requiredFlightCapacity' — the checked-Appender API and the shared derivation do not exist yet)",
+          "command": "./zig-out/bin/zig test lib/std/std.zig --zig-lib-dir lib --test-filter \"P0-17\" (compile red: 'use of undeclared identifier requiredFlightCapacity' \u2014 the checked-Appender API and the shared derivation do not exist yet)",
           "status": "passing",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
@@ -5894,17 +5910,17 @@
           },
           {
             "check": "critic_performance_iteration_1",
-            "result": "approve — checked writer +0.08% hot path, derivation 0.70 ns/call, zero-alloc, per-entry slicing net improvement"
+            "result": "approve \u2014 checked writer +0.08% hot path, derivation 0.70 ns/call, zero-alloc, per-entry slicing net improvement"
           }
         ],
         "residual_risks": [
           "Bogo interop run remains a Wave 7 TLS lifecycle cell (TEST-04)",
-          "One 3/4-client flake observed once under heavy xz/build contention in tls_server_test; three consecutive green reruns — recorded as load-related, watchlisted"
+          "One 3/4-client flake observed once under heavy xz/build contention in tls_server_test; three consecutive green reruns \u2014 recorded as load-related, watchlisted"
         ],
         "claims_unlocked": [
           "TLS server-flight construction is capacity-checked on every append with a typed exhaustion error",
           "one shared worst-flight derivation used by both admission and construction; over-capacity configurations are rejected before bind",
-          "all flight arithmetic and wire-width conversions are overflow/representability checked — no wrap, no trap, no infallible writer on attacker-influenced lengths",
+          "all flight arithmetic and wire-width conversions are overflow/representability checked \u2014 no wrap, no trap, no infallible writer on attacker-influenced lengths",
           "certificate chain ingress enforces complete top-level DER, per-entry exact slices, and count/size caps"
         ],
         "closed_by": "security-remediation-campaign",
@@ -5915,7 +5931,7 @@
         "fork_branch": "security/remediation-wave-1-p0-17-tls-flight-capacity-fork",
         "last_good_commit_set": null,
         "current_blocker": null,
-        "next_action": "None — program verified. Bogo interop cell recorded for the Wave 7 TLS lifecycle program.",
+        "next_action": "None \u2014 program verified. Bogo interop cell recorded for the Wave 7 TLS lifecycle program.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
