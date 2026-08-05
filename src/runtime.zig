@@ -14197,11 +14197,16 @@ pub fn List(comptime T: type) type {
         // Get / set
         // -------------------------------------------------------------------
 
-        /// Bounds-checked element read. Panics on null list or
-        /// out-of-range index.
+        /// Bounds-checked element read. An out-of-range index — on ANY
+        /// receiver, including the empty list — aborts with the canonical
+        /// `** (index_error) ...` shape.
         pub fn get(vec: ?*const Self, index: i64) T {
-            const v = vec orelse @panic("List.get: null list");
-            const view = View.fromListPtr(v);
+            // The null sentinel IS the empty list: `View.fromOptional`
+            // maps it to the length-0 view, so every index — 0 included —
+            // fails the original-domain proof below and raises the
+            // canonical index_error. There is no separate null-receiver
+            // failure shape.
+            const view = View.fromOptional(vec);
             // Original-domain validation dominates the narrowing and the
             // load: the range decision is made on the caller's signed i64
             // index, so every out-of-range value — negative, at/past the
@@ -14269,17 +14274,42 @@ pub fn List(comptime T: type) type {
         /// consumed incoming reference is released (see
         /// `releaseConsumedMutationReceiver`). A caller that needs to
         /// keep its own reference must `retain` before calling.
+        ///
+        /// An out-of-range index — on ANY receiver, including the empty
+        /// list (the null sentinel maps to the length-0 view, so index 0
+        /// on `[]` is an ordinary out-of-range index) — aborts with the
+        /// canonical `** (index_error) ...` shape BEFORE any load,
+        /// slotAt, clone, materialize, releaseElement, allocation, or
+        /// store, identically in every optimize mode. There is no
+        /// separate null-receiver failure shape.
         pub fn set(vec: ?*const Self, index: i64, value: T) ?*const Self {
-            const v = vec orelse @panic("List.set: null list");
-            const view = View.fromListPtr(v);
-            // Original-domain validation dominates the narrowing and
-            // every mutation side effect: an out-of-range index aborts
-            // with the canonical `** (index_error) ...` shape (Phase 1.5
-            // bounds policy — see `List.get`) BEFORE any load, slotAt,
-            // cloneBufferRetainingChildren, materialize, releaseElement,
-            // allocation, or store, identically in every optimize mode.
-            const slot = checkedSlotIndex(index, view.len) catch
+            return setValidatingIndex(vec, index, value) catch
                 Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+        }
+
+        /// Error-returning core of `set`: identical original-domain
+        /// validation and identical mutation paths, but the out-of-range
+        /// decision is RETURNED as `error.OutOfRange` instead of driven
+        /// into the diverging `raise_with_kind` abort — the same
+        /// pure-decision-extraction pattern as `String.repeatStringSize`
+        /// and `saturatingSliceStart`. This makes the
+        /// unchanged-state-on-rejection invariant (zero allocations, zero
+        /// releases, untouched bytes/length/refcount) observable from an
+        /// in-process unit test; the abort shape layered on top is proven
+        /// by the subprocess cells in `src/zir_integration_tests.zig`.
+        /// On the error path `value` remains the caller's owner.
+        fn setValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            const view = View.fromOptional(vec);
+            // Original-domain validation dominates the narrowing and
+            // every mutation side effect: an out-of-range index rejects
+            // (Phase 1.5 bounds policy — see `List.get`) BEFORE any load,
+            // slotAt, cloneBufferRetainingChildren, materialize,
+            // releaseElement, allocation, or store, identically in every
+            // optimize mode.
+            const slot = try checkedSlotIndex(index, view.len);
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             if (v.isIterCell()) {
@@ -14376,11 +14406,26 @@ pub fn List(comptime T: type) type {
         /// existing buffer is mutated in place; on rc>1 a deep-retain
         /// clone is made and pop'd. Returns the resulting list
         /// (NOT the popped value — mirrors the Roc-style `Dict.delete`
-        /// in the dense Map). On an empty list this panics.
+        /// in the dense Map).
+        ///
+        /// The empty receiver takes the SAME canonical shape as `get`
+        /// and `set`: the null sentinel IS the length-0 view
+        /// (`View.fromOptional`), so a pop of `[]` and a pop of a null
+        /// receiver are one case, not two, and both abort with the
+        /// canonical `** (index_error) ...` rather than a raw `@panic`.
+        /// Popping the last element of an empty list is exactly the
+        /// "no such element" condition `get` reports for index 0 on the
+        /// same receiver, so it carries the same error kind.
         pub fn pop(vec: ?*const Self) ?*const Self {
-            const v = vec orelse @panic("List.pop: null list");
-            const view = View.fromListPtr(v);
-            if (view.len == 0) @panic("List.pop: empty list");
+            const view = View.fromOptional(vec);
+            // Original-domain validation of the implicit index `len - 1`:
+            // on a length-0 receiver there is no such element, and the
+            // rejection precedes every side effect.
+            _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.pop: empty list");
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             if (v.isIterCell()) {
@@ -14896,17 +14941,29 @@ pub fn List(comptime T: type) type {
         /// Uniqueness decides only WHERE a valid mutation lands (in
         /// place), never WHETHER validation runs: the bounds proof is
         /// the identical original-domain check `set` performs, and an
-        /// out-of-range index aborts with the identical canonical
-        /// `** (index_error) List.set: ...` shape BEFORE any load,
-        /// materialize, releaseElement, or store — the compile-time
+        /// out-of-range index — on ANY receiver, including the empty
+        /// list — aborts with the identical canonical `** (index_error)
+        /// List.set: ...` shape BEFORE any load, materialize,
+        /// releaseElement, or store — the compile-time
         /// rewriteUncheckedUniquenessSites name swap (List.set ->
         /// set_owned_unchecked at proven-unique sites) stays
         /// observationally identical to the shared path.
         pub fn set_owned_unchecked(vec: ?*const Self, index: i64, value: T) ?*const Self {
-            const v = vec orelse @panic("List.set_owned_unchecked: null list");
-            const view = View.fromListPtr(v);
-            const slot = checkedSlotIndex(index, view.len) catch
+            return setOwnedUncheckedValidatingIndex(vec, index, value) catch
                 Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+        }
+
+        /// Error-returning core of `set_owned_unchecked` — the same
+        /// pure-decision-extraction pattern as `setValidatingIndex`, so
+        /// the unchanged-state-on-rejection invariant is observable from
+        /// an in-process unit test on the uniqueness-rewritten path too.
+        /// On the error path `value` remains the caller's owner.
+        fn setOwnedUncheckedValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            const view = View.fromOptional(vec);
+            const slot = try checkedSlotIndex(index, view.len);
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
@@ -15046,12 +15103,22 @@ pub fn List(comptime T: type) type {
         }
 
         /// Like `pop`, but skips the rc==1 check. Caller must have
-        /// proven uniqueness via uniqueness. Panics on empty list. See
-        /// safety contract above.
+        /// proven uniqueness via uniqueness. See safety contract above.
+        ///
+        /// Uniqueness decides only WHERE a valid mutation lands, never
+        /// WHETHER validation runs: the empty-receiver proof and its
+        /// canonical `** (index_error) List.pop: ...` abort are identical
+        /// to the shared `pop` path, so the compile-time
+        /// `rewriteUncheckedUniquenessSites` name swap stays
+        /// observationally invisible — the same discipline
+        /// `set_owned_unchecked` follows.
         pub fn pop_owned_unchecked(vec: ?*const Self) ?*const Self {
-            const v = vec orelse @panic("List.pop_owned_unchecked: null list");
-            const view = View.fromListPtr(v);
-            if (view.len == 0) @panic("List.pop_owned_unchecked: empty list");
+            const view = View.fromOptional(vec);
+            _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.pop: empty list");
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
@@ -16138,9 +16205,32 @@ pub const String = struct {
         return -1;
     }
 
+    /// Pure size classifier for `pad_leading`/`pad_trailing` (P0-03
+    /// sibling-seam audit, same discipline as `repeatStringSize`).
+    /// Interprets the caller's i64 `total_len` in its ORIGINAL signed
+    /// domain: a non-positive `total_len`, or one already covered by
+    /// `s_len`, needs no allocation and yields `0` (the call sites return
+    /// the source unchanged). Otherwise the target length is narrowed
+    /// via `std.math.cast` — never a bare `@intCast` — so on 32-bit
+    /// targets a positive `total_len` beyond `usize` is reported as
+    /// `error.Overflow` (the call sites map it to the canonical
+    /// `argument_error`) instead of trapping in the safe modes or
+    /// truncating in the fast modes. On 64-bit targets every positive
+    /// i64 fits `usize` and the cast is provably infallible.
+    /// Isolated as a pure function so the overflow decision is
+    /// unit-testable without driving the diverging `raise_with_kind`
+    /// abort the call sites take on the error.
+    pub fn padTargetLength(s_len: usize, total_len: i64) error{Overflow}!usize {
+        if (total_len <= 0) return 0;
+        const target = std.math.cast(usize, total_len) orelse return error.Overflow;
+        if (s_len >= target) return 0;
+        return target;
+    }
+
     pub fn pad_leading(s: []const u8, total_len: i64, pad_char: []const u8) []const u8 {
-        const target: usize = if (total_len > 0) @intCast(total_len) else return s;
-        if (s.len >= target) return s;
+        const target = padTargetLength(s.len, total_len) catch
+            Kernel.raise_with_kind("argument_error", "String.pad_leading: total length overflows usize");
+        if (target == 0) return s;
         const pad_count = target - s.len;
         const result = bumpAllocAt(.string_pad_leading, target);
         if (result.len == 0) return s;
@@ -16151,8 +16241,9 @@ pub const String = struct {
     }
 
     pub fn pad_trailing(s: []const u8, total_len: i64, pad_char: []const u8) []const u8 {
-        const target: usize = if (total_len > 0) @intCast(total_len) else return s;
-        if (s.len >= target) return s;
+        const target = padTargetLength(s.len, total_len) catch
+            Kernel.raise_with_kind("argument_error", "String.pad_trailing: total length overflows usize");
+        if (target == 0) return s;
         const result = bumpAllocAt(.string_pad_trailing, target);
         if (result.len == 0) return s;
         @memcpy(result[0..s.len], s);
@@ -33540,6 +33631,217 @@ test "P0-03: List.saturatingSliceStart rejects negative starts in the original d
     try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-4294967296, 3));
     try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(std.math.minInt(i64), 3));
     try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-1, 0));
+}
+
+// ---------------------------------------------------------------------------
+// P0-03 critic fix (Wave 5): unchanged-state-on-rejection proof cells.
+//
+// `setValidatingIndex` / `setOwnedUncheckedValidatingIndex` are the
+// error-returning cores of `set` / `set_owned_unchecked` — identical
+// original-domain validation, identical mutation paths, but the
+// out-of-range decision is RETURNED instead of driven into the diverging
+// `raise_with_kind` abort (the `String.repeatStringSize` extraction
+// pattern). That makes the rejection-path invariant observable
+// in-process: an invalid index commits ZERO allocations
+// (`list_retaining_clone_total`/`_bytes` never move — the only
+// allocation site on either mutation path is the clone/materialize
+// buffer), ZERO retains/releases (`arc_retains_total`/
+// `arc_releases_total` never move — no victim release, no clone child
+// retain, no consumed-receiver release), ZERO mutation-path entries
+// (`list_mut_calls_total`/`list_unchecked_total` never move), and the
+// receiver's bytes, length, capacity, and refcount are untouched. The
+// byte snapshots are taken through `std.testing.allocator` — it fails
+// the test on any leak of its own bookkeeping memory.
+// ---------------------------------------------------------------------------
+
+test "P0-03: a rejected List.set commits zero allocations, zero releases, and untouched receiver state" {
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(3, 7) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(vec);
+
+    const before_view = ListI64.View.fromOptional(vec);
+    const before_bytes = try std.testing.allocator.alloc(i64, before_view.len);
+    defer std.testing.allocator.free(before_bytes);
+    for (before_bytes, 0..) |*snapshot_slot, i|
+        snapshot_slot.* = before_view.slotAtConst(@intCast(i)).*;
+    const before_len = before_view.len;
+    const before_cap = before_view.cap;
+    const before_rc = vec.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_clone_bytes = list_retaining_clone_bytes;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+    const before_mut_calls = list_mut_calls_total;
+    const before_unchecked = list_unchecked_total;
+
+    // The full out-of-range matrix — at length, negative, at/beyond
+    // 2^32, and the i64 extreme — plus the empty receiver (the null
+    // sentinel IS the empty list; index 0 on `[]` is an ordinary
+    // out-of-range index, critic fix R2).
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, 3, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, -1, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, 4294967296, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, std.math.maxInt(i64), 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(null, 0, 99));
+
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_clone_bytes, list_retaining_clone_bytes);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_mut_calls, list_mut_calls_total);
+    try std.testing.expectEqual(before_unchecked, list_unchecked_total);
+    const after_view = ListI64.View.fromOptional(vec);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(before_cap, after_view.cap);
+    try std.testing.expectEqual(before_rc, vec.header.count());
+    for (before_bytes, 0..) |expected, i|
+        try std.testing.expectEqual(expected, after_view.slotAtConst(@intCast(i)).*);
+}
+
+test "P0-03: a rejected List.set_owned_unchecked commits zero allocations, zero releases, and untouched receiver state" {
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(3, 7) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(vec);
+
+    const before_view = ListI64.View.fromOptional(vec);
+    const before_bytes = try std.testing.allocator.alloc(i64, before_view.len);
+    defer std.testing.allocator.free(before_bytes);
+    for (before_bytes, 0..) |*snapshot_slot, i|
+        snapshot_slot.* = before_view.slotAtConst(@intCast(i)).*;
+    const before_len = before_view.len;
+    const before_cap = before_view.cap;
+    const before_rc = vec.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_clone_bytes = list_retaining_clone_bytes;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+    const before_mut_calls = list_mut_calls_total;
+    const before_unchecked = list_unchecked_total;
+
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, 3, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, -1, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, 4294967296, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, std.math.maxInt(i64), 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(null, 0, 99));
+
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_clone_bytes, list_retaining_clone_bytes);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_mut_calls, list_mut_calls_total);
+    try std.testing.expectEqual(before_unchecked, list_unchecked_total);
+    const after_view = ListI64.View.fromOptional(vec);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(before_cap, after_view.cap);
+    try std.testing.expectEqual(before_rc, vec.header.count());
+    for (before_bytes, 0..) |expected, i|
+        try std.testing.expectEqual(expected, after_view.slotAtConst(@intCast(i)).*);
+}
+
+test "P0-03: a rejected List.set on an ARC-element list releases no victim and retains no child" {
+    // The i64 cells above pin the buffer-level effects; with trivially-
+    // copied elements a victim release or clone-child retain would be
+    // INVISIBLE to the element bytes. With ARC-managed `?*const Map`
+    // elements every one of those effects moves a counter or a refcount:
+    // a clone retains each child (`arc_retains_total` + child rc), the
+    // victim store releases the old element (`arc_releases_total` +
+    // victim rc), and the consumed-receiver release drops the list.
+    const MapI64 = Map(i64, i64);
+    const ListMap = List(?*const MapI64);
+
+    const victim = MapI64.put_owned_unchecked(null, 1, 10) orelse @panic("test map allocation failed");
+    const poison = MapI64.put_owned_unchecked(null, 9, 90) orelse @panic("test map allocation failed");
+    var values: ?*const ListMap = ListMap.new_empty(1) orelse @panic("test list allocation failed");
+    values = ListMap.push_owned_unchecked(values, victim) orelse @panic("test list push failed");
+    defer ListMap.release(values);
+    defer MapI64.release(poison);
+
+    const before_view = ListMap.View.fromOptional(values);
+    const before_len = before_view.len;
+    const before_victim_rc = victim.header.count();
+    const before_poison_rc = poison.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+
+    try std.testing.expectError(error.OutOfRange, ListMap.setValidatingIndex(values, 4294967296, poison));
+    try std.testing.expectError(error.OutOfRange, ListMap.setOwnedUncheckedValidatingIndex(values, 1, poison));
+
+    // Zero allocations, zero retains, zero releases; the victim's and
+    // the unconsumed poison's refcounts are untouched; the slot still
+    // holds the victim.
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_victim_rc, victim.header.count());
+    try std.testing.expectEqual(before_poison_rc, poison.header.count());
+    const after_view = ListMap.View.fromOptional(values);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(@intFromPtr(victim), @intFromPtr(after_view.slotAtConst(0).*.?));
+}
+
+test "P0-03: String.padTargetLength interprets total_len in the original i64 domain" {
+    // Non-positive lengths and already-covered targets need no
+    // allocation (the call sites return the source unchanged).
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, 0));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, -1));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(5, 5));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(5, 3));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(0, 0));
+    // In-range pad targets pass through exactly.
+    try std.testing.expectEqual(@as(usize, 5), try String.padTargetLength(2, 5));
+    try std.testing.expectEqual(@as(usize, 3), try String.padTargetLength(0, 3));
+    // The usize-width boundary is decided in the ORIGINAL signed domain
+    // via std.math.cast — never a bare @intCast guarded only by `> 0`:
+    // on 64-bit every positive i64 (maxInt included) is a valid target;
+    // on 32-bit a positive total_len beyond usize is error.Overflow
+    // (mapped to the canonical argument_error) instead of a safe-mode
+    // trap or a fast-mode truncation.
+    if (@bitSizeOf(usize) == 64) {
+        try std.testing.expectEqual(@as(usize, @intCast(std.math.maxInt(i64))), try String.padTargetLength(2, std.math.maxInt(i64)));
+    } else {
+        try std.testing.expectError(error.Overflow, String.padTargetLength(2, std.math.maxInt(i64)));
+        try std.testing.expectError(error.Overflow, String.padTargetLength(2, @as(i64, std.math.maxInt(u32)) + 1));
+    }
+}
+
+test "P0-03: List.pop shares the canonical empty-receiver contract with get and set" {
+    // Critic fix R6 (pop sibling adjudication). `pop` and
+    // `pop_owned_unchecked` used to begin
+    // a null-receiver panic and then a separate empty-list panic, so the
+    // empty receiver had a divergent failure shape from `get`/`set` AND
+    // the two entry points disagreed with one another — exactly the R2
+    // defect, surviving in a sibling seam. Both now take
+    // `View.fromOptional` + `checkedSlotIndex`.
+    //
+    // The STRUCTURAL half — that the four @panic shapes are gone and both
+    // entry points raise the identical canonical message — is asserted by
+    // the standing source gate in
+    // tools/collection_index_narrowing_gate_test.zig, which already reads
+    // runtime.zig from disk (embedding this file into its own test binary
+    // is what a first attempt did, and it exhausted the test allocator).
+    // The abort's observable `** (index_error) ...` shape is proven by the
+    // subprocess cells. What remains here is the behavioral half: a
+    // NON-empty pop must still work, so the added validation did not
+    // break the ordinary path.
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(2, 5) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    const popped = ListI64.pop(vec) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(popped);
+    try std.testing.expectEqual(@as(u32, 1), ListI64.View.fromOptional(popped).len);
 }
 
 test "Integer.pow uses fast exponentiation with correct values" {

@@ -295,10 +295,17 @@ pub struct String {
     Pads the string on the left to reach the target length using
     the given padding character.
 
+    `total_length` is interpreted as a signed 64-bit integer: a
+    non-positive target, or one the string already meets, returns the
+    string unchanged. A positive target too large to address on the
+    running target aborts with `** (argument_error) String.pad_leading:
+    total length overflows usize` — never a truncated result.
+
     ## Examples
 
         String.pad_leading("42", 5, "0")   # => "00042"
         String.pad_leading("hello", 3, " ") # => "hello"
+        String.pad_leading("hello", -1, " ") # => "hello"
     """
 
   pub fn pad_leading(s :: String, total_length :: i64, pad_char :: String) -> String {
@@ -309,10 +316,17 @@ pub struct String {
     Pads the string on the right to reach the target length using
     the given padding character.
 
+    `total_length` is interpreted as a signed 64-bit integer: a
+    non-positive target, or one the string already meets, returns the
+    string unchanged. A positive target too large to address on the
+    running target aborts with `** (argument_error) String.pad_trailing:
+    total length overflows usize` — never a truncated result.
+
     ## Examples
 
         String.pad_trailing("hi", 5, ".")   # => "hi..."
         String.pad_trailing("hello", 3, " ") # => "hello"
+        String.pad_trailing("hello", -1, " ") # => "hello"
     """
 
   pub fn pad_trailing(s :: String, total_length :: i64, pad_char :: String) -> String {

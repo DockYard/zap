@@ -57,6 +57,10 @@ pub struct List {
     aborts with `** (index_error) List.get: index out of bounds`,
     identically in every optimize mode (Debug, ReleaseSafe, ReleaseFast,
     ReleaseSmall).
+
+    The empty list is no exception: it has no index in `0..length-1`, so
+    EVERY index on `[]` — `0` included — raises that same index_error.
+    There is no separate empty-list failure.
     """
 
   pub fn get(list :: List(t), index :: i64) -> t {
@@ -83,6 +87,10 @@ pub struct List {
     bounds`, identically in every optimize mode, and the abort commits no
     side effects: no element is released, retained, cloned, allocated, or
     written, and the receiver is left unchanged.
+
+    The empty list is no exception: it has no index in `0..length-1`, so
+    EVERY index on `[]` — `0` included — raises that same index_error.
+    There is no separate empty-list failure.
     """
 
   pub fn set(list :: List(t), index :: i64, value :: t) -> List(t) {
@@ -99,6 +107,11 @@ pub struct List {
 
   @doc = """
     Removes the last element and returns `{list, value}`.
+
+    An empty list has no last element, so popping `[]` aborts with
+    `** (index_error) List.pop: empty list`, identically in every
+    optimize mode — the same canonical shape `get` and `set` raise for an
+    out-of-range index, not a separate failure mode.
     """
 
   pub fn pop(list :: List(t)) -> {List(t), t} {
