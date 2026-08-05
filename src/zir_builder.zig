@@ -2992,8 +2992,19 @@ pub const ZirDriver = struct {
         try self.endCaptureOwned(&then_insts);
         capture_open = false;
 
+        // A plain statement-level `if (box.vtable) |vt| { ... }` with no
+        // else: emit block + condbr + per-branch breaks via
+        // `emit_if_else_bodies`, whose builder appends the terminating
+        // `break` to each branch. The `cond_branch_with_bodies` API is
+        // NOT correct here — its contract requires the then body to end
+        // with a `ret` (early-return/dispatch shapes only); this body
+        // falls through, so through that API the fork's Sema ran off the
+        // end of the unterminated then body (`index out of bounds` in
+        // zirCondbr) the first time a protocol-box drop/retain helper
+        // was analyzed (P0-03-REPRO-ZEST-COMPILE-CRASH).
+        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
         const empty = [_]u32{};
-        if (zir_builder_emit_cond_branch_with_bodies(self.handle, vtable_non_null, then_insts.items.ptr, @intCast(then_insts.items.len), &empty, 0) != 0)
+        if (zir_builder_emit_if_else_bodies(self.handle, vtable_non_null, then_insts.items.ptr, @intCast(then_insts.items.len), void_ref, &empty, 0, void_ref, 0, 0) == error_ref)
             return error.EmitFailed;
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }

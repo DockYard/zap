@@ -14094,6 +14094,67 @@ pub fn List(comptime T: type) type {
             return std.math.cast(u32, value) orelse error.OutOfRange;
         }
 
+        // -------------------------------------------------------------------
+        // Original-domain caller-index validation (P0-03)
+        //
+        // One checked-conversion helper per public seam class. Every
+        // caller-supplied i64 index/count/start is range-compared in its
+        // ORIGINAL signed domain against the receiver length (losslessly
+        // widened to i64) BEFORE any narrowing to u32 — the decision is
+        // made on the value the caller actually passed, never on a
+        // truncated residue. The narrowing itself is a `std.math.cast`
+        // dominated by that comparison, so it is provably infallible in
+        // every optimize mode: Debug/ReleaseSafe cannot trap, and
+        // ReleaseFast/ReleaseSmall have no UB to fold. Identical
+        // observable behavior in all four modes is therefore a property
+        // of the source, not of the codegen.
+        // -------------------------------------------------------------------
+
+        /// Validate a caller-supplied element index against the receiver
+        /// length in the original signed domain. Returns the proven u32
+        /// slot on success; `error.OutOfRange` when `index` is negative
+        /// or `>= len` — including every value at or beyond 2^32, which
+        /// a truncating cast would silently map onto a valid slot.
+        fn checkedSlotIndex(index: i64, len: u32) error{OutOfRange}!u32 {
+            if (index < 0 or index >= @as(i64, len)) return error.OutOfRange;
+            return std.math.cast(u32, index).?;
+        }
+
+        /// Validate a caller-supplied slice start in the original signed
+        /// domain. Three outcomes: `error.NegativeStart` for a negative
+        /// start (the call site maps this to the documented rejection),
+        /// `null` for any start >= len (the empty suffix — including
+        /// starts at or beyond 2^32, which a truncating cast would wrap
+        /// to 0 and return the WHOLE list), and the proven u32 start
+        /// otherwise.
+        fn saturatingSliceStart(start: i64, len: u32) error{NegativeStart}!?u32 {
+            if (start < 0) return error.NegativeStart;
+            if (start >= @as(i64, len)) return null;
+            return std.math.cast(u32, start).?;
+        }
+
+        /// Clamp a caller-supplied take count into 0..len in the
+        /// original signed domain: count <= 0 yields 0, count >= len
+        /// yields len (saturation for any positive count however large —
+        /// no modulo-2^32 artifact), and an in-range count passes
+        /// through via a dominated cast.
+        fn saturatingTakeCount(count: i64, len: u32) u32 {
+            if (count <= 0) return 0;
+            if (count >= @as(i64, len)) return len;
+            return std.math.cast(u32, count).?;
+        }
+
+        /// Clamp a caller-supplied drop count into 0..len in the
+        /// original signed domain: count <= 0 drops nothing, count >=
+        /// len drops everything (saturation for any positive count
+        /// however large — no modulo-2^32 artifact), and an in-range
+        /// count passes through via a dominated cast.
+        fn saturatingDropCount(count: i64, len: u32) u32 {
+            if (count <= 0) return 0;
+            if (count >= @as(i64, len)) return len;
+            return std.math.cast(u32, count).?;
+        }
+
         /// Allocate a list of exactly `size` elements, each set to
         /// `init`.
         ///
@@ -14136,19 +14197,29 @@ pub fn List(comptime T: type) type {
         // Get / set
         // -------------------------------------------------------------------
 
-        /// Bounds-checked element read. Panics on null list or
-        /// out-of-range index.
+        /// Bounds-checked element read. An out-of-range index — on ANY
+        /// receiver, including the empty list — aborts with the canonical
+        /// `** (index_error) ...` shape.
         pub fn get(vec: ?*const Self, index: i64) T {
-            const v = vec orelse @panic("List.get: null list");
-            const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            // Phase 1.5 bounds policy: an out-of-range list index aborts
-            // with the canonical `** (index_error) ...` shape — the same
-            // observable behavior as `raise %IndexError{...}` and as the
-            // compiler-emitted slice-bounds trap. This is a library check
-            // (not a compiler-elided one), so it is enforced in every
-            // optimize mode.
-            if (slot >= view.len) Kernel.raise_with_kind("index_error", "List.get: index out of bounds");
+            // The null sentinel IS the empty list: `View.fromOptional`
+            // maps it to the length-0 view, so every index — 0 included —
+            // fails the original-domain proof below and raises the
+            // canonical index_error. There is no separate null-receiver
+            // failure shape.
+            const view = View.fromOptional(vec);
+            // Original-domain validation dominates the narrowing and the
+            // load: the range decision is made on the caller's signed i64
+            // index, so every out-of-range value — negative, at/past the
+            // end, or at/beyond 2^32 — aborts identically in every
+            // optimize mode. Phase 1.5 bounds policy: an out-of-range
+            // list index aborts with the canonical
+            // `** (index_error) ...` shape — the same observable behavior
+            // as `raise %IndexError{...}` and as the compiler-emitted
+            // slice-bounds trap. This is a library check (not a
+            // compiler-elided one), so it is enforced in every optimize
+            // mode.
+            const slot = checkedSlotIndex(index, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.get: index out of bounds");
             const value = view.slotAtConst(slot).*;
             return ownElement(value);
         }
@@ -14171,12 +14242,18 @@ pub fn List(comptime T: type) type {
 
         /// Return a freshly-owned list containing elements starting at
         /// `start`. The source list remains valid and unchanged.
+        ///
+        /// `start` is interpreted in the original signed i64 domain: a
+        /// negative start aborts with the canonical `argument_error`
+        /// rejection, and any start >= length — including 2^32 and
+        /// above — yields the empty list (never wraps to the whole
+        /// list).
         pub fn sliceFrom(vec: ?*const Self, start: i64) ?*const Self {
-            if (start < 0) @panic("List.sliceFrom: negative start");
             const view = View.fromOptional(vec);
-            const first: u32 = @intCast(start);
-            if (first >= view.len) return null;
-            return cloneViewRangeRetainingChildren(view, first, view.len - first);
+            const first = saturatingSliceStart(start, view.len) catch
+                Kernel.raise_with_kind("argument_error", "List.sliceFrom: negative start");
+            const f = first orelse return null;
+            return cloneViewRangeRetainingChildren(view, f, view.len - f);
         }
 
         /// Return the last element, or the element type's default for
@@ -14197,13 +14274,42 @@ pub fn List(comptime T: type) type {
         /// consumed incoming reference is released (see
         /// `releaseConsumedMutationReceiver`). A caller that needs to
         /// keep its own reference must `retain` before calling.
+        ///
+        /// An out-of-range index — on ANY receiver, including the empty
+        /// list (the null sentinel maps to the length-0 view, so index 0
+        /// on `[]` is an ordinary out-of-range index) — aborts with the
+        /// canonical `** (index_error) ...` shape BEFORE any load,
+        /// slotAt, clone, materialize, releaseElement, allocation, or
+        /// store, identically in every optimize mode. There is no
+        /// separate null-receiver failure shape.
         pub fn set(vec: ?*const Self, index: i64, value: T) ?*const Self {
-            const v = vec orelse @panic("List.set: null list");
-            const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            // Phase 1.5 bounds policy — see `List.get`. Out-of-range
-            // index aborts with `** (index_error) ...`.
-            if (slot >= view.len) Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+            return setValidatingIndex(vec, index, value) catch
+                Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+        }
+
+        /// Error-returning core of `set`: identical original-domain
+        /// validation and identical mutation paths, but the out-of-range
+        /// decision is RETURNED as `error.OutOfRange` instead of driven
+        /// into the diverging `raise_with_kind` abort — the same
+        /// pure-decision-extraction pattern as `String.repeatStringSize`
+        /// and `saturatingSliceStart`. This makes the
+        /// unchanged-state-on-rejection invariant (zero allocations, zero
+        /// releases, untouched bytes/length/refcount) observable from an
+        /// in-process unit test; the abort shape layered on top is proven
+        /// by the subprocess cells in `src/zir_integration_tests.zig`.
+        /// On the error path `value` remains the caller's owner.
+        fn setValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            const view = View.fromOptional(vec);
+            // Original-domain validation dominates the narrowing and
+            // every mutation side effect: an out-of-range index rejects
+            // (Phase 1.5 bounds policy — see `List.get`) BEFORE any load,
+            // slotAt, cloneBufferRetainingChildren, materialize,
+            // releaseElement, allocation, or store, identically in every
+            // optimize mode.
+            const slot = try checkedSlotIndex(index, view.len);
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             if (v.isIterCell()) {
@@ -14300,11 +14406,26 @@ pub fn List(comptime T: type) type {
         /// existing buffer is mutated in place; on rc>1 a deep-retain
         /// clone is made and pop'd. Returns the resulting list
         /// (NOT the popped value — mirrors the Roc-style `Dict.delete`
-        /// in the dense Map). On an empty list this panics.
+        /// in the dense Map).
+        ///
+        /// The empty receiver takes the SAME canonical shape as `get`
+        /// and `set`: the null sentinel IS the length-0 view
+        /// (`View.fromOptional`), so a pop of `[]` and a pop of a null
+        /// receiver are one case, not two, and both abort with the
+        /// canonical `** (index_error) ...` rather than a raw `@panic`.
+        /// Popping the last element of an empty list is exactly the
+        /// "no such element" condition `get` reports for index 0 on the
+        /// same receiver, so it carries the same error kind.
         pub fn pop(vec: ?*const Self) ?*const Self {
-            const v = vec orelse @panic("List.pop: null list");
-            const view = View.fromListPtr(v);
-            if (view.len == 0) @panic("List.pop: empty list");
+            const view = View.fromOptional(vec);
+            // Original-domain validation of the implicit index `len - 1`:
+            // on a length-0 receiver there is no such element, and the
+            // rejection precedes every side effect.
+            _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.pop: empty list");
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             if (v.isIterCell()) {
@@ -14526,23 +14647,28 @@ pub fn List(comptime T: type) type {
             return fresh;
         }
 
-        /// Return the first `count` elements as a fresh list.
+        /// Return the first `count` elements as a fresh list. `count`
+        /// saturates in the original signed i64 domain: any count <= 0
+        /// yields the empty list and any count >= length — including
+        /// 2^32 and above — yields the whole list, with no modulo-2^32
+        /// artifact in any optimize mode.
         pub fn take(vec: ?*const Self, count: i64) ?*const Self {
-            if (count <= 0) return null;
             const view = View.fromOptional(vec);
-            const requested: u32 = @intCast(count);
-            const take_len = @min(requested, view.len);
+            const take_len = saturatingTakeCount(count, view.len);
             if (take_len == 0) return null;
             return cloneViewRangeRetainingChildren(view, 0, take_len);
         }
 
         /// Return the list after dropping the first `count` elements.
+        /// `count` saturates in the original signed i64 domain: any
+        /// count <= 0 yields the whole list and any count >= length —
+        /// including 2^32 and above — yields the empty list, with no
+        /// modulo-2^32 artifact in any optimize mode.
         pub fn drop(vec: ?*const Self, count: i64) ?*const Self {
             const view = View.fromOptional(vec);
-            if (count <= 0) return cloneViewRangeRetainingChildren(view, 0, view.len);
-            const requested: u32 = @intCast(count);
-            if (requested >= view.len) return null;
-            return cloneViewRangeRetainingChildren(view, requested, view.len - requested);
+            const drop_count = saturatingDropCount(count, view.len);
+            if (drop_count == view.len) return null;
+            return cloneViewRangeRetainingChildren(view, drop_count, view.len - drop_count);
         }
 
         /// True when any element equals `value`.
@@ -14811,11 +14937,33 @@ pub fn List(comptime T: type) type {
 
         /// Like `set`, but skips the rc==1 check. Caller must have
         /// proven uniqueness via uniqueness. See safety contract above.
+        ///
+        /// Uniqueness decides only WHERE a valid mutation lands (in
+        /// place), never WHETHER validation runs: the bounds proof is
+        /// the identical original-domain check `set` performs, and an
+        /// out-of-range index — on ANY receiver, including the empty
+        /// list — aborts with the identical canonical `** (index_error)
+        /// List.set: ...` shape BEFORE any load, materialize,
+        /// releaseElement, or store — the compile-time
+        /// rewriteUncheckedUniquenessSites name swap (List.set ->
+        /// set_owned_unchecked at proven-unique sites) stays
+        /// observationally identical to the shared path.
         pub fn set_owned_unchecked(vec: ?*const Self, index: i64, value: T) ?*const Self {
-            const v = vec orelse @panic("List.set_owned_unchecked: null list");
-            const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            if (slot >= view.len) @panic("List.set_owned_unchecked: index out of bounds");
+            return setOwnedUncheckedValidatingIndex(vec, index, value) catch
+                Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+        }
+
+        /// Error-returning core of `set_owned_unchecked` — the same
+        /// pure-decision-extraction pattern as `setValidatingIndex`, so
+        /// the unchanged-state-on-rejection invariant is observable from
+        /// an in-process unit test on the uniqueness-rewritten path too.
+        /// On the error path `value` remains the caller's owner.
+        fn setOwnedUncheckedValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            const view = View.fromOptional(vec);
+            const slot = try checkedSlotIndex(index, view.len);
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
@@ -14859,27 +15007,34 @@ pub fn List(comptime T: type) type {
         /// same allocation by moving elements down; an empty suffix
         /// releases all remaining elements, frees the buffer, and
         /// returns the null empty-list sentinel.
+        ///
+        /// `start` is interpreted in the original signed i64 domain —
+        /// the same proof `sliceFrom` performs: a negative start aborts
+        /// with the canonical `argument_error` rejection and any start
+        /// >= length (including 2^32 and above) yields the empty suffix.
+        /// Uniqueness decides only WHERE the valid slice lands, never
+        /// WHETHER validation runs.
         pub fn slice_owned_unchecked(vec: ?*const Self, start: i64) ?*const Self {
-            if (start < 0) @panic("List.slice_owned_unchecked: negative start");
+            const view = View.fromOptional(vec);
+            const first = saturatingSliceStart(start, view.len) catch
+                Kernel.raise_with_kind("argument_error", "List.slice_owned_unchecked: negative start");
             const v = vec orelse return null;
-            const view = View.fromListPtr(v);
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
 
-            const first: u32 = @intCast(start);
             if (v.isIterCell()) {
-                const result = if (first >= view.len)
-                    null
+                const result = if (first) |f|
+                    cloneViewRangeRetainingChildren(view, f, view.len - f)
                 else
-                    cloneViewRangeRetainingChildren(view, first, view.len - first);
+                    null;
                 release(vec);
                 return result;
             }
             const mut: *Self = @constCast(v);
             const data = mut.dataPtr();
 
-            if (first >= mut.len) {
+            const f = first orelse {
                 var index: u32 = 0;
                 while (index < mut.len) : (index += 1) {
                     releaseElement(data[index], std.heap.c_allocator);
@@ -14887,19 +15042,19 @@ pub fn List(comptime T: type) type {
                 mut.len = 0;
                 mut.bufferFreeShallow();
                 return null;
-            }
+            };
 
-            if (first == 0) return mut;
+            if (f == 0) return mut;
 
             var dropped_index: u32 = 0;
-            while (dropped_index < first) : (dropped_index += 1) {
+            while (dropped_index < f) : (dropped_index += 1) {
                 releaseElement(data[dropped_index], std.heap.c_allocator);
             }
 
-            const next_len = mut.len - first;
+            const next_len = mut.len - f;
             var move_index: u32 = 0;
             while (move_index < next_len) : (move_index += 1) {
-                data[move_index] = data[first + move_index];
+                data[move_index] = data[f + move_index];
             }
             mut.len = next_len;
             return mut;
@@ -14948,12 +15103,22 @@ pub fn List(comptime T: type) type {
         }
 
         /// Like `pop`, but skips the rc==1 check. Caller must have
-        /// proven uniqueness via uniqueness. Panics on empty list. See
-        /// safety contract above.
+        /// proven uniqueness via uniqueness. See safety contract above.
+        ///
+        /// Uniqueness decides only WHERE a valid mutation lands, never
+        /// WHETHER validation runs: the empty-receiver proof and its
+        /// canonical `** (index_error) List.pop: ...` abort are identical
+        /// to the shared `pop` path, so the compile-time
+        /// `rewriteUncheckedUniquenessSites` name swap stays
+        /// observationally invisible — the same discipline
+        /// `set_owned_unchecked` follows.
         pub fn pop_owned_unchecked(vec: ?*const Self) ?*const Self {
-            const v = vec orelse @panic("List.pop_owned_unchecked: null list");
-            const view = View.fromListPtr(v);
-            if (view.len == 0) @panic("List.pop_owned_unchecked: empty list");
+            const view = View.fromOptional(vec);
+            _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.pop: empty list");
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
@@ -15864,10 +16029,16 @@ pub const String = struct {
     }
 
     pub fn slice(s: []const u8, start: i64, end: i64) []const u8 {
-        const safe_start: usize = if (start >= 0) @intCast(start) else 0;
-        const safe_end: usize = if (end >= 0) @intCast(end) else 0;
-        const s_end = @min(safe_end, s.len);
-        const s_start = @min(safe_start, s_end);
+        // Clamp in the ORIGINAL signed i64 domain first: the i64 -> usize
+        // narrowing below is then dominated by `0 <= value <= s.len`, so it
+        // cannot trap (safe modes) or truncate (fast modes) on any target —
+        // including 32-bit, where `usize` cannot represent every
+        // non-negative i64.
+        const len: i64 = @intCast(s.len);
+        const clamped_end = std.math.clamp(end, 0, len);
+        const clamped_start = std.math.clamp(start, 0, clamped_end);
+        const s_end: usize = @intCast(clamped_end);
+        const s_start: usize = @intCast(clamped_start);
         return s[s_start..s_end];
     }
 
@@ -15889,8 +16060,12 @@ pub const String = struct {
 
     /// Get byte at index as a single-character string.
     pub fn byte_at(s: []const u8, index: i64) []const u8 {
-        const i: usize = if (index >= 0) @intCast(index) else return "";
-        if (i >= s.len) return "";
+        // Validate in the ORIGINAL signed i64 domain before narrowing:
+        // `index >= s.len` covers every value at or beyond 2^32 on 32-bit
+        // targets, where a bare `@intCast` to `usize` would trap (safe
+        // modes) or truncate (fast modes) instead of returning "".
+        if (index < 0 or index >= @as(i64, @intCast(s.len))) return "";
+        const i: usize = @intCast(index);
         // Return a slice into the process-lifetime interned table so
         // walking a string byte-by-byte does not pin one bump-arena
         // page per byte. The slice is byte-identical to a fresh
@@ -16030,9 +16205,32 @@ pub const String = struct {
         return -1;
     }
 
+    /// Pure size classifier for `pad_leading`/`pad_trailing` (P0-03
+    /// sibling-seam audit, same discipline as `repeatStringSize`).
+    /// Interprets the caller's i64 `total_len` in its ORIGINAL signed
+    /// domain: a non-positive `total_len`, or one already covered by
+    /// `s_len`, needs no allocation and yields `0` (the call sites return
+    /// the source unchanged). Otherwise the target length is narrowed
+    /// via `std.math.cast` — never a bare `@intCast` — so on 32-bit
+    /// targets a positive `total_len` beyond `usize` is reported as
+    /// `error.Overflow` (the call sites map it to the canonical
+    /// `argument_error`) instead of trapping in the safe modes or
+    /// truncating in the fast modes. On 64-bit targets every positive
+    /// i64 fits `usize` and the cast is provably infallible.
+    /// Isolated as a pure function so the overflow decision is
+    /// unit-testable without driving the diverging `raise_with_kind`
+    /// abort the call sites take on the error.
+    pub fn padTargetLength(s_len: usize, total_len: i64) error{Overflow}!usize {
+        if (total_len <= 0) return 0;
+        const target = std.math.cast(usize, total_len) orelse return error.Overflow;
+        if (s_len >= target) return 0;
+        return target;
+    }
+
     pub fn pad_leading(s: []const u8, total_len: i64, pad_char: []const u8) []const u8 {
-        const target: usize = if (total_len > 0) @intCast(total_len) else return s;
-        if (s.len >= target) return s;
+        const target = padTargetLength(s.len, total_len) catch
+            Kernel.raise_with_kind("argument_error", "String.pad_leading: total length overflows usize");
+        if (target == 0) return s;
         const pad_count = target - s.len;
         const result = bumpAllocAt(.string_pad_leading, target);
         if (result.len == 0) return s;
@@ -16043,8 +16241,9 @@ pub const String = struct {
     }
 
     pub fn pad_trailing(s: []const u8, total_len: i64, pad_char: []const u8) []const u8 {
-        const target: usize = if (total_len > 0) @intCast(total_len) else return s;
-        if (s.len >= target) return s;
+        const target = padTargetLength(s.len, total_len) catch
+            Kernel.raise_with_kind("argument_error", "String.pad_trailing: total length overflows usize");
+        if (target == 0) return s;
         const result = bumpAllocAt(.string_pad_trailing, target);
         if (result.len == 0) return s;
         @memcpy(result[0..s.len], s);
@@ -16067,7 +16266,12 @@ pub const String = struct {
     /// takes on the error — the same pattern as `Kernel.intDivFault`.
     pub fn repeatStringSize(s_len: usize, count: i64) error{Overflow}!usize {
         if (count <= 0 or s_len == 0) return 0;
-        const n: usize = @intCast(count);
+        // std.math.cast on the original i64 (the checkedSlotCount
+        // pattern): on 32-bit targets a positive count beyond usize is
+        // reported as Overflow — the same canonical argument_error the
+        // wrapping-multiply check produces — instead of trapping at a
+        // bare @intCast (safe modes) or truncating (fast modes).
+        const n = std.math.cast(usize, count) orelse return error.Overflow;
         return std.math.mul(usize, s_len, n);
     }
 
@@ -28026,10 +28230,16 @@ pub const System = struct {
 
     pub fn arg_at(index: i64) []const u8 {
         const argv = getArgv();
+        // Validate in the ORIGINAL signed i64 domain before narrowing:
+        // the result is a valid argv slot exactly when
+        // `0 <= index < argv.len - 1`. On 32-bit targets an index at or
+        // beyond 2^32 falls through to "" instead of trapping (safe
+        // modes) or truncating onto a live slot (fast modes).
         if (index < 0) return "";
+        const argv_len: i64 = @intCast(argv.len);
+        if (index >= argv_len - 1) return "";
         const idx: usize = @intCast(index);
-        if (idx + 1 < argv.len) return std.mem.sliceTo(argv[idx + 1], 0);
-        return "";
+        return std.mem.sliceTo(argv[idx + 1], 0);
     }
 };
 
@@ -33260,6 +33470,378 @@ test "String.repeatStringSize reports overflow instead of wrapping the multiply"
     const overflows: usize = just_fits + 1;
     try std.testing.expectEqual(just_fits * 3, try String.repeatStringSize(3, @intCast(just_fits)));
     try std.testing.expectError(error.Overflow, String.repeatStringSize(3, @intCast(overflows)));
+}
+
+// ---------------------------------------------------------------------------
+// P0-03 original-domain collection index validation (security remediation
+// Wave 5, audit runtime D1-D8)
+//
+// Every public integer index/length/count/offset crossing the List runtime
+// seams (get, set, set_owned_unchecked, sliceFrom, slice_owned_unchecked,
+// take, drop) is validated in its ORIGINAL signed i64 domain against the
+// receiver length BEFORE any narrowing to u32. Pre-fix each seam narrowed
+// first (a per-site `@intCast` of the caller's i64 into a u32 slot) and
+// range-checked the truncated value. Observed pre-fix on branch HEAD
+// (aarch64-macos): in
+// Debug/ReleaseSafe an index of 2^32 aborts with the generic cast-trap
+// message `** (index_error) integer index out of bounds` — never the
+// canonical `List.get:`/`List.set:` library-check message; in
+// ReleaseFast/ReleaseSmall the truncating cast is UB and folds into a
+// miscompiled call (observed: `** (runtime_error) List.get: null list`
+// for get/set, `** (trap) trace/breakpoint trap` for take) — different
+// observable behaviors for one input depending on optimize mode, with
+// the audit's silent wrong-element/wrong-slot-store flavor being the
+// same UB under different codegen.
+//
+// The fix generalizes the existing `checkedSlotCount` pattern into one
+// pure checked-conversion helper per seam class. These tests pin the pure
+// helpers directly (the same pattern as `String.repeatStringSize` above):
+// the helpers are the single decision point every public seam consults, so
+// proving the full i64 boundary matrix here proves the narrowing can never
+// observe an unvalidated value. The abort/shape contract that the call
+// sites layer on top (`Kernel.raise_with_kind("index_error", ...)` before
+// any load, store, clone, retain, release, or allocation) is proven by the
+// subprocess cells in `src/zir_integration_tests.zig` — a hard abort
+// cannot be observed from an in-process unit test.
+// ---------------------------------------------------------------------------
+
+test "P0-03: List.checkedSlotIndex accepts exactly the in-range indices" {
+    const L = List(i64);
+    try std.testing.expectEqual(@as(u32, 0), try L.checkedSlotIndex(0, 3));
+    try std.testing.expectEqual(@as(u32, 1), try L.checkedSlotIndex(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), try L.checkedSlotIndex(2, 3));
+    // The u32-boundary list: length == maxInt(u32) admits index len - 1
+    // (representable) and rejects index len (not a valid slot even though
+    // it fits a u32).
+    try std.testing.expectEqual(@as(u32, 4294967294), try L.checkedSlotIndex(4294967294, 4294967295));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967295, 4294967295));
+}
+
+test "P0-03: List.checkedSlotIndex rejects the full out-of-range i64 boundary matrix" {
+    const L = List(i64);
+    // Empty list: even index 0 is out of range.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(0, 0));
+    // One past the end.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(3, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4, 3));
+    // Negative indices reject in the original domain — never wrap through
+    // a u32 cast into a wild slot.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(-1, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(-4294967296, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(std.math.minInt(i64), 3));
+    // Indices at and beyond 2^32: pre-fix these took the UB-truncation
+    // path in ReleaseFast/ReleaseSmall (silent wrong element/slot under
+    // some codegen, a miscompiled call in this build) and aborted with
+    // the generic cast-trap message in Debug/ReleaseSafe. The helper
+    // must reject every one of them in the signed domain.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967295, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967296, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967297, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(std.math.maxInt(i64), 3));
+}
+
+test "P0-03: List.saturatingTakeCount clamps any i64 count into 0..len without modulo artifacts" {
+    const L = List(i64);
+    // Non-positive counts yield zero elements.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(0, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(-1, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(-4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(std.math.minInt(i64), 3));
+    // In-range counts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 1), L.saturatingTakeCount(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), L.saturatingTakeCount(2, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(3, 3));
+    // Every count >= len saturates to len — including 2^32 and above.
+    // Pre-fix the unvalidated `@intCast(count)` destroyed this: a
+    // truncating narrowing maps 2^32 -> 0 (empty result instead of the
+    // whole list) and 2^32+1 -> 1, while in this build the safe modes
+    // abort with the generic cast-trap message and ReleaseFast dies
+    // with `** (trap) trace/breakpoint trap`.
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967295, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967297, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(std.math.maxInt(i64), 3));
+    // The empty receiver saturates to zero for any count.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(5, 0));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(std.math.maxInt(i64), 0));
+}
+
+test "P0-03: List.saturatingDropCount clamps any i64 count into 0..len without modulo artifacts" {
+    const L = List(i64);
+    // Non-positive counts drop zero elements (the whole list remains).
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(0, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(-1, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(-4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(std.math.minInt(i64), 3));
+    // In-range counts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 1), L.saturatingDropCount(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), L.saturatingDropCount(2, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(3, 3));
+    // Every count >= len saturates to len (empty result) — including
+    // 2^32 and above. Pre-fix a truncating narrowing dropped 0 (whole
+    // list instead of empty) for 2^32 and 1 for 2^32+1, while in this
+    // build the safe modes abort with the generic cast-trap message and
+    // ReleaseFast traps.
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967295, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967297, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(std.math.maxInt(i64), 3));
+    // The empty receiver saturates to zero for any count.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(5, 0));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(std.math.maxInt(i64), 0));
+}
+
+test "P0-03: List.saturatingSliceStart interprets start in the original i64 domain" {
+    const L = List(i64);
+    // In-range starts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 0), (try L.saturatingSliceStart(0, 3)).?);
+    try std.testing.expectEqual(@as(u32, 1), (try L.saturatingSliceStart(1, 3)).?);
+    try std.testing.expectEqual(@as(u32, 2), (try L.saturatingSliceStart(2, 3)).?);
+    // start == len is the empty suffix, not an error.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(3, 3));
+    // Every start > len — including 2^32 and above — is the empty suffix.
+    // Pre-fix sliceFrom's unvalidated narrowing maps start = 2^32 to 0
+    // under truncation (the WHOLE list instead of the documented empty
+    // suffix) and aborts with the generic cast-trap message in the safe
+    // modes.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967295, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967296, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967297, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(std.math.maxInt(i64), 3));
+    // The empty receiver yields the empty suffix for any non-negative
+    // start.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(0, 0));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967296, 0));
+}
+
+test "P0-03: List.saturatingSliceStart rejects negative starts in the original domain" {
+    const L = List(i64);
+    // The slice seams keep the documented negative-start rejection policy
+    // (the call site maps this error to the canonical argument_error
+    // raise). The rejection decision is made on the original i64 value —
+    // never on a truncated u32.
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-1, 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-4294967296, 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(std.math.minInt(i64), 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-1, 0));
+}
+
+// ---------------------------------------------------------------------------
+// P0-03 critic fix (Wave 5): unchanged-state-on-rejection proof cells.
+//
+// `setValidatingIndex` / `setOwnedUncheckedValidatingIndex` are the
+// error-returning cores of `set` / `set_owned_unchecked` — identical
+// original-domain validation, identical mutation paths, but the
+// out-of-range decision is RETURNED instead of driven into the diverging
+// `raise_with_kind` abort (the `String.repeatStringSize` extraction
+// pattern). That makes the rejection-path invariant observable
+// in-process: an invalid index commits ZERO allocations
+// (`list_retaining_clone_total`/`_bytes` never move — the only
+// allocation site on either mutation path is the clone/materialize
+// buffer), ZERO retains/releases (`arc_retains_total`/
+// `arc_releases_total` never move — no victim release, no clone child
+// retain, no consumed-receiver release), ZERO mutation-path entries
+// (`list_mut_calls_total`/`list_unchecked_total` never move), and the
+// receiver's bytes, length, capacity, and refcount are untouched. The
+// byte snapshots are taken through `std.testing.allocator` — it fails
+// the test on any leak of its own bookkeeping memory.
+// ---------------------------------------------------------------------------
+
+test "P0-03: a rejected List.set commits zero allocations, zero releases, and untouched receiver state" {
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(3, 7) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(vec);
+
+    const before_view = ListI64.View.fromOptional(vec);
+    const before_bytes = try std.testing.allocator.alloc(i64, before_view.len);
+    defer std.testing.allocator.free(before_bytes);
+    for (before_bytes, 0..) |*snapshot_slot, i|
+        snapshot_slot.* = before_view.slotAtConst(@intCast(i)).*;
+    const before_len = before_view.len;
+    const before_cap = before_view.cap;
+    const before_rc = vec.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_clone_bytes = list_retaining_clone_bytes;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+    const before_mut_calls = list_mut_calls_total;
+    const before_unchecked = list_unchecked_total;
+
+    // The full out-of-range matrix — at length, negative, at/beyond
+    // 2^32, and the i64 extreme — plus the empty receiver (the null
+    // sentinel IS the empty list; index 0 on `[]` is an ordinary
+    // out-of-range index, critic fix R2).
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, 3, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, -1, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, 4294967296, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, std.math.maxInt(i64), 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(null, 0, 99));
+
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_clone_bytes, list_retaining_clone_bytes);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_mut_calls, list_mut_calls_total);
+    try std.testing.expectEqual(before_unchecked, list_unchecked_total);
+    const after_view = ListI64.View.fromOptional(vec);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(before_cap, after_view.cap);
+    try std.testing.expectEqual(before_rc, vec.header.count());
+    for (before_bytes, 0..) |expected, i|
+        try std.testing.expectEqual(expected, after_view.slotAtConst(@intCast(i)).*);
+}
+
+test "P0-03: a rejected List.set_owned_unchecked commits zero allocations, zero releases, and untouched receiver state" {
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(3, 7) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(vec);
+
+    const before_view = ListI64.View.fromOptional(vec);
+    const before_bytes = try std.testing.allocator.alloc(i64, before_view.len);
+    defer std.testing.allocator.free(before_bytes);
+    for (before_bytes, 0..) |*snapshot_slot, i|
+        snapshot_slot.* = before_view.slotAtConst(@intCast(i)).*;
+    const before_len = before_view.len;
+    const before_cap = before_view.cap;
+    const before_rc = vec.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_clone_bytes = list_retaining_clone_bytes;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+    const before_mut_calls = list_mut_calls_total;
+    const before_unchecked = list_unchecked_total;
+
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, 3, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, -1, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, 4294967296, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, std.math.maxInt(i64), 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(null, 0, 99));
+
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_clone_bytes, list_retaining_clone_bytes);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_mut_calls, list_mut_calls_total);
+    try std.testing.expectEqual(before_unchecked, list_unchecked_total);
+    const after_view = ListI64.View.fromOptional(vec);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(before_cap, after_view.cap);
+    try std.testing.expectEqual(before_rc, vec.header.count());
+    for (before_bytes, 0..) |expected, i|
+        try std.testing.expectEqual(expected, after_view.slotAtConst(@intCast(i)).*);
+}
+
+test "P0-03: a rejected List.set on an ARC-element list releases no victim and retains no child" {
+    // The i64 cells above pin the buffer-level effects; with trivially-
+    // copied elements a victim release or clone-child retain would be
+    // INVISIBLE to the element bytes. With ARC-managed `?*const Map`
+    // elements every one of those effects moves a counter or a refcount:
+    // a clone retains each child (`arc_retains_total` + child rc), the
+    // victim store releases the old element (`arc_releases_total` +
+    // victim rc), and the consumed-receiver release drops the list.
+    const MapI64 = Map(i64, i64);
+    const ListMap = List(?*const MapI64);
+
+    const victim = MapI64.put_owned_unchecked(null, 1, 10) orelse @panic("test map allocation failed");
+    const poison = MapI64.put_owned_unchecked(null, 9, 90) orelse @panic("test map allocation failed");
+    var values: ?*const ListMap = ListMap.new_empty(1) orelse @panic("test list allocation failed");
+    values = ListMap.push_owned_unchecked(values, victim) orelse @panic("test list push failed");
+    defer ListMap.release(values);
+    defer MapI64.release(poison);
+
+    const before_view = ListMap.View.fromOptional(values);
+    const before_len = before_view.len;
+    const before_victim_rc = victim.header.count();
+    const before_poison_rc = poison.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+
+    try std.testing.expectError(error.OutOfRange, ListMap.setValidatingIndex(values, 4294967296, poison));
+    try std.testing.expectError(error.OutOfRange, ListMap.setOwnedUncheckedValidatingIndex(values, 1, poison));
+
+    // Zero allocations, zero retains, zero releases; the victim's and
+    // the unconsumed poison's refcounts are untouched; the slot still
+    // holds the victim.
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_victim_rc, victim.header.count());
+    try std.testing.expectEqual(before_poison_rc, poison.header.count());
+    const after_view = ListMap.View.fromOptional(values);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(@intFromPtr(victim), @intFromPtr(after_view.slotAtConst(0).*.?));
+}
+
+test "P0-03: String.padTargetLength interprets total_len in the original i64 domain" {
+    // Non-positive lengths and already-covered targets need no
+    // allocation (the call sites return the source unchanged).
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, 0));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, -1));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(5, 5));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(5, 3));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(0, 0));
+    // In-range pad targets pass through exactly.
+    try std.testing.expectEqual(@as(usize, 5), try String.padTargetLength(2, 5));
+    try std.testing.expectEqual(@as(usize, 3), try String.padTargetLength(0, 3));
+    // The usize-width boundary is decided in the ORIGINAL signed domain
+    // via std.math.cast — never a bare @intCast guarded only by `> 0`:
+    // on 64-bit every positive i64 (maxInt included) is a valid target;
+    // on 32-bit a positive total_len beyond usize is error.Overflow
+    // (mapped to the canonical argument_error) instead of a safe-mode
+    // trap or a fast-mode truncation.
+    if (@bitSizeOf(usize) == 64) {
+        try std.testing.expectEqual(@as(usize, @intCast(std.math.maxInt(i64))), try String.padTargetLength(2, std.math.maxInt(i64)));
+    } else {
+        try std.testing.expectError(error.Overflow, String.padTargetLength(2, std.math.maxInt(i64)));
+        try std.testing.expectError(error.Overflow, String.padTargetLength(2, @as(i64, std.math.maxInt(u32)) + 1));
+    }
+}
+
+test "P0-03: List.pop shares the canonical empty-receiver contract with get and set" {
+    // Critic fix R6 (pop sibling adjudication). `pop` and
+    // `pop_owned_unchecked` used to begin
+    // a null-receiver panic and then a separate empty-list panic, so the
+    // empty receiver had a divergent failure shape from `get`/`set` AND
+    // the two entry points disagreed with one another — exactly the R2
+    // defect, surviving in a sibling seam. Both now take
+    // `View.fromOptional` + `checkedSlotIndex`.
+    //
+    // The STRUCTURAL half — that the four @panic shapes are gone and both
+    // entry points raise the identical canonical message — is asserted by
+    // the standing source gate in
+    // tools/collection_index_narrowing_gate_test.zig, which already reads
+    // runtime.zig from disk (embedding this file into its own test binary
+    // is what a first attempt did, and it exhausted the test allocator).
+    // The abort's observable `** (index_error) ...` shape is proven by the
+    // subprocess cells. What remains here is the behavioral half: a
+    // NON-empty pop must still work, so the added validation did not
+    // break the ordinary path.
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(2, 5) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    const popped = ListI64.pop(vec) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(popped);
+    try std.testing.expectEqual(@as(u32, 1), ListI64.View.fromOptional(popped).len);
 }
 
 test "Integer.pow uses fast exponentiation with correct values" {

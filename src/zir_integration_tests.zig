@@ -1,5 +1,10 @@
 const std = @import("std");
 
+/// Machine-code control-flow analysis over `otool -tv` listings, used by
+/// the P0-03 guarded-indexing proof cells to discharge a structural
+/// property of the EMITTED code that no behavioral cell can sample.
+const aarch64_cfg = @import("aarch64_cfg.zig");
+
 /// Wraps std.c.getenv to return a Zig-native slice (?[]const u8).
 fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
     const ptr = std.c.getenv(name) orelse return null;
@@ -125,11 +130,15 @@ fn runZapBuild(
     tmp_dir_path: []const u8,
     collect_arc_stats: bool,
     diagnostics: CompileFailureDiagnostics,
+    extra_build_flags: []const []const u8,
 ) TestError!void {
-    const compile_argv: []const []const u8 = if (collect_arc_stats)
+    const base_argv: []const []const u8 = if (collect_arc_stats)
         &.{ zap_binary, "build", "test_prog", "--collect-arc-stats" }
     else
         &.{ zap_binary, "build", "test_prog" };
+    const compile_argv = std.mem.concat(allocator, []const u8, &.{ base_argv, extra_build_flags }) catch
+        return error.OutOfMemory;
+    defer allocator.free(compile_argv);
 
     const compile_result = std.process.run(allocator, getTestIo(), .{
         .argv = compile_argv,
@@ -194,7 +203,7 @@ fn compileOnlyWithDiagnostics(source: []const u8, diagnostics: CompileFailureDia
     const zap_binary = try resolveZapBinary(allocator);
     defer allocator.free(zap_binary);
 
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, diagnostics);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, diagnostics, &.{});
 }
 
 fn compileOnly(source: []const u8) TestError!void {
@@ -338,6 +347,37 @@ fn expectCompileFailsWithDiagnosticGated(
 
 /// Compile a Zap source string and run the resulting binary, returning stdout.
 fn compileAndRun(source: []const u8) TestError!TestResult {
+    return compileAndRunWithBuildFlags(source, &.{});
+}
+
+/// Compile a Zap source string with extra `zap build` flags (e.g. an
+/// explicit `-Doptimize=...` for the P0-03 mode-parity cells) and run the
+/// resulting binary, returning stdout.
+fn compileAndRunWithBuildFlags(source: []const u8, extra_build_flags: []const []const u8) TestError!TestResult {
+    return compileWithBuildFlagsInspectingBinary(source, extra_build_flags, void, null, {});
+}
+
+/// Compile a Zap source string with extra `zap build` flags, OPTIONALLY
+/// hand the produced binary to `inspect_binary` before it is run, then
+/// run it and return the captured stdout/stderr/exit.
+///
+/// The inspection hook is the single seam through which a test may
+/// observe the COMPILED ARTIFACT itself (rather than only its runtime
+/// behavior) while still going through the one canonical temp-project
+/// build flow — `compileAndRunWithBuildFlags` delegates here with a null
+/// hook, so there is exactly one implementation of the project synthesis,
+/// `zap build` spawn, and binary-run sequence. The P0-03 machine-code
+/// dominance cell (R3) uses it to disassemble the ReleaseFast/ReleaseSmall
+/// binary at the exact path the harness built, with the compiled artifact
+/// still on disk. `inspect_context` is forwarded verbatim so the hook can
+/// carry per-call state without a global.
+fn compileWithBuildFlagsInspectingBinary(
+    source: []const u8,
+    extra_build_flags: []const []const u8,
+    comptime InspectContext: type,
+    comptime inspect_binary: ?*const fn (allocator: std.mem.Allocator, binary_path: []const u8, context: InspectContext) anyerror!void,
+    inspect_context: InspectContext,
+) TestError!TestResult {
     const allocator = std.testing.allocator;
 
     // Create a temp project directory.
@@ -383,7 +423,7 @@ fn compileAndRun(source: []const u8) TestError!TestResult {
     // The child process runs with `cwd` set to the temp project so it
     // discovers the test's synthesized build.zap (with `:test_prog` target)
     // instead of the parent's project-root build.zap.
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report, extra_build_flags);
 
     // The zap binary outputs to zap-out/bin/test_prog (relative to cwd)
     const compiled_binary = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch {
@@ -391,6 +431,16 @@ fn compileAndRun(source: []const u8) TestError!TestResult {
         return error.CompilationFailed;
     };
     defer allocator.free(compiled_binary);
+
+    // Observe the compiled artifact before running it, if the caller asked
+    // to. Any inspection failure is the test's failure: it must not be
+    // swallowed into a "the program ran fine" result.
+    if (inspect_binary) |inspect| {
+        inspect(allocator, compiled_binary, inspect_context) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unexpected,
+        };
+    }
 
     // Run the compiled binary
     const run_result = std.process.run(allocator, getTestIo(), .{
@@ -476,7 +526,7 @@ fn compileAndRunWithEnvOptions(
     const zap_binary = try resolveZapBinary(allocator);
     defer allocator.free(zap_binary);
 
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, options.collect_arc_stats, .report);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, options.collect_arc_stats, .report, &.{});
 
     const compiled_binary = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch {
         std.debug.print("\n=== COMPILED BINARY NOT FOUND ===\n", .{});
@@ -630,7 +680,7 @@ fn compileAndRunCustomProject(
     const zap_binary = try resolveZapBinary(allocator);
     defer allocator.free(zap_binary);
 
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report, &.{});
 
     const compiled_binary = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch {
         return error.CompilationFailed;
@@ -8187,4 +8237,678 @@ test "P0-08 symbol equivalence: nested-namespace re-exports" {
         },
         baseline,
     );
+}
+
+// ============================================================
+// P0-03 original-domain collection index validation
+// (security remediation Wave 5, audit D1-D8)
+//
+// Every caller-supplied i64 index/count crossing the List runtime seams
+// is validated in its ORIGINAL signed domain before any narrowing. The
+// rejection contract is a hard abort (`Kernel.raise_with_kind(
+// "index_error", ...)` -> crashReport -> _exit), so it can only be
+// observed subprocess: each cell compiles a per-case Zap binary and
+// asserts (a) non-zero exit, (b) the canonical `** (index_error)
+// List.<fn>: index out of bounds` stderr message, and (c) ZERO stdout
+// bytes — the rejection must precede any load, store, clone, retain,
+// release, allocation, or print.
+//
+// Pre-fix red map (observed on branch HEAD, aarch64-macos):
+//   * Debug / ReleaseSafe: the per-site `@intCast(index)` safety trap
+//     aborts with the GENERIC cast-trap message `** (index_error)
+//     integer index out of bounds` — the right tag but never the
+//     canonical `List.get:`/`List.set:` library-check message, raised
+//     from the narrowing site instead of a dominating original-domain
+//     validation (D8 wrong failure shape).
+//   * ReleaseFast / ReleaseSmall: the unvalidated truncating cast is
+//     UB, and in this build LLVM folds it into a miscompiled call —
+//     get/set at 2^32 abort with `** (runtime_error) List.get: null
+//     list` / `List.set_owned_unchecked: null list` (exit 1, zero
+//     stdout) instead of the canonical index_error; take/drop at 2^32
+//     die with `** (trap) trace/breakpoint trap` instead of saturating.
+//     (The audit's alternative fast-mode flavor — silently returning
+//     element 0 or storing into slot 0 and exiting 0 — is the same UB
+//     under different codegen; both flavors violate the contract, and
+//     either is red against these assertions.)
+//   * Boundary values -1 and maxInt(i64): the fast modes accidentally
+//     land on the canonical check (truncation yields 4294967295 >= len)
+//     while the safe modes still trap with the generic message — one
+//     input, two observable behaviors (D8 cross-mode divergence).
+//   * Representable out-of-range indices (e.g. 3 on a length-3 list)
+//     reach the existing bounds check and already abort with the
+//     canonical message in every mode — the negative-control cells pin
+//     that the harness asserts the right thing against a path that is
+//     already correct.
+// ============================================================
+
+const P0_03_ALL_OPTIMIZE_MODES = [_][]const u8{ "Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall" };
+const P0_03_PRIMARY_OPTIMIZE_MODES = [_][]const u8{ "Debug", "ReleaseFast" };
+
+fn p003CompileAndRunInMode(allocator: std.mem.Allocator, source: []const u8, optimize: []const u8) TestError!TestResult {
+    const optimize_flag = std.fmt.allocPrint(allocator, "-Doptimize={s}", .{optimize}) catch return error.OutOfMemory;
+    defer allocator.free(optimize_flag);
+    return compileAndRunWithBuildFlags(source, &.{optimize_flag});
+}
+
+/// Assert the canonical P0-03 rejection outcome for one compiled case in
+/// one optimize mode: non-zero exit, zero stdout bytes (the abort
+/// precedes every side effect), and the canonical `** (index_error)
+/// List.<fn>: index out of bounds` stderr message — never the generic
+/// cast-trap message, never a runtime_error, never a silent result.
+fn p003ExpectIndexErrorAbortInMode(allocator: std.mem.Allocator, source: []const u8, canonical_message: []const u8, optimize: []const u8) !void {
+    var result = try p003CompileAndRunInMode(allocator, source, optimize);
+    defer result.deinit();
+
+    if (result.exit_code == 0 or result.stdout.len != 0 or
+        std.mem.indexOf(u8, result.stderr, canonical_message) == null)
+    {
+        std.debug.print("\n=== P0-03 CONTRACT VIOLATION ({s}) ===\nexpected stderr substring: {s}\nexit={d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n", .{ optimize, canonical_message, result.exit_code, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
+}
+
+fn p003ExpectIndexErrorAbort(source: []const u8, canonical_message: []const u8, optimize_modes: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    for (optimize_modes) |mode| {
+        try p003ExpectIndexErrorAbortInMode(allocator, source, canonical_message, mode);
+    }
+}
+
+/// Assert the documented P0-03 saturating outcome for one compiled case
+/// in one optimize mode: clean exit 0 with the exact expected stdout —
+/// take/drop saturate at the list boundaries for any positive count
+/// however large, with no modulo-2^32 artifact and no cast trap.
+fn p003ExpectSaturatedOutputInMode(allocator: std.mem.Allocator, source: []const u8, expected_stdout: []const u8, optimize: []const u8) !void {
+    var result = try p003CompileAndRunInMode(allocator, source, optimize);
+    defer result.deinit();
+
+    if (result.exit_code != 0 or !std.mem.eql(u8, result.stdout, expected_stdout)) {
+        std.debug.print("\n=== P0-03 SATURATION VIOLATION ({s}) ===\nexpected stdout: {s}exit={d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n", .{ optimize, expected_stdout, result.exit_code, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
+}
+
+fn p003ExpectSaturatedOutput(source: []const u8, expected_stdout: []const u8, optimize_modes: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    for (optimize_modes) |mode| {
+        try p003ExpectSaturatedOutputInMode(allocator, source, expected_stdout, mode);
+    }
+}
+
+test "P0-03: List.get at index 2^32 aborts with the canonical index_error in every optimize mode" {
+    // D1/D8: pre-fix Debug/ReleaseSafe abort with the generic cast-trap
+    // message `** (index_error) integer index out of bounds`; pre-fix
+    // ReleaseFast/ReleaseSmall miscompile the call through the UB trunc
+    // (observed: `** (runtime_error) List.get: null list`, exit 1).
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 4294967296)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at index 2^32+1 aborts with the canonical index_error" {
+    // D1: pre-fix the safe modes trap with the generic message and the
+    // fast modes take the UB path (truncation to slot 1 or worse).
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 4294967297)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at index -1 aborts with the canonical index_error identically in every mode" {
+    // D8: pre-fix the fast modes reach the canonical raise only by
+    // truncation accident (-1 -> 4294967295 >= len) while the safe modes
+    // trap with the generic cast-trap message — one input, two
+    // observable behaviors.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], -1)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at maxInt(i64) aborts with the canonical index_error identically in every mode" {
+    // D8: same cross-mode divergence as -1 — the fast modes accidentally
+    // raise (truncation lands on 4294967295), the safe modes trap with
+    // the generic message.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 9223372036854775807)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at length (representable out-of-range) aborts with index_error — negative control" {
+    // Control: index 3 on a length-3 list is representable in u32, so it
+    // reaches the EXISTING bounds check and raises the canonical
+    // index_error both pre- and post-fix. Proves the harness asserts the
+    // canonical shape against a path that already behaves correctly.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 3)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index 2^32 aborts with the canonical index_error and stores nothing in every optimize mode" {
+    // D2/D8: pre-fix the safe modes trap with the generic cast-trap
+    // message at the narrowing site; the fast modes take the UB trunc
+    // path (observed: `** (runtime_error) List.set_owned_unchecked:
+    // null list`). Post-fix the original-domain rejection precedes any
+    // load, releaseElement, clone, allocation, or store — the poisoned
+    // canary 57005 (0xDEAD) never reaches an observable state, so
+    // stdout stays empty.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = [1, 2, 3]
+        \\    updated = List.set(values, 4294967296, 57005)
+        \\    IO.puts(Integer.to_string(List.get(updated, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index -1 aborts with the canonical index_error identically in every mode" {
+    // D8 cross-mode divergence on the mutation seam.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = [1, 2, 3]
+        \\    updated = List.set(values, -1, 57005)
+        \\    IO.puts(Integer.to_string(List.get(updated, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index 2^32 on a String list aborts before releasing the victim element" {
+    // D2 ARC shape: the rc==1 in-place path releases the victim slot's
+    // element before storing the replacement. Post-fix the original-
+    // domain rejection precedes the releaseElement/store, so the
+    // poisoned canary never reaches an observable state (zero stdout)
+    // and the victim String's ARC count is untouched at the abort
+    // point. Pre-fix the safe modes trap with the generic message and
+    // the fast modes take the UB path.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = ["alpha", "beta", "gamma"]
+        \\    updated = List.set(values, 4294967296, "POISON")
+        \\    IO.puts(List.get(updated, 0))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index 2^32 with an aliased observer aborts before any clone, release, or store" {
+    // D2 unchanged-state-on-rejection proof: with `observer` aliasing
+    // `values` (rc > 1), the mutation path would deep-retain clone,
+    // release the clone's slot-0 victim, store the poison, and release
+    // the consumed receiver — a full allocation + release + store dance
+    // for an index wildly outside the allocation. Post-fix the
+    // original-domain rejection precedes every one of those effects:
+    // zero allocations, zero releases, zero stores, zero stdout.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = ["alpha", "beta", "gamma"]
+        \\    observer = values
+        \\    updated = List.set(values, 4294967296, "POISON")
+        \\    IO.puts(List.get(observer, 0))
+        \\    IO.puts(List.get(updated, 0))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: a fresh-literal List.set at index 2^32 (uniqueness-proven seam) aborts with the identical index_error" {
+    // D3: a fresh literal list is a proven-unique receiver — the exact
+    // shape arc_ownership.zig's rewriteUncheckedUniquenessSites rewrites
+    // from List.set to set_owned_unchecked. Whether or not the rewrite
+    // fires for this cell, the outcome must be the same canonical
+    // index_error as the shared path — pre-fix the unchecked entry
+    // either UB-miscompiles (fast modes) or dies with the generic cast
+    // trap / `@panic("List.set_owned_unchecked: index out of bounds")`
+    // (safe modes) — all observationally divergent from the shared set
+    // path.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    updated = List.set([1, 2, 3], 4294967296, 9)
+        \\    IO.puts(Integer.to_string(List.get(updated, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get on the empty list aborts with the canonical index_error in every optimize mode" {
+    // Empty-receiver contract (critic fix R2): the null sentinel IS the
+    // empty list, so index 0 on `[]` is an ordinary out-of-range index
+    // and must raise the identical canonical index_error as every other
+    // out-of-range read — never the divergent `** (runtime_error)
+    // List.get: null list` @panic shape (pre-fix red, observed
+    // 2026-08-02 in Debug AND ReleaseFast, aarch64-macos).
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([], 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: a fresh-literal List.set on the empty list (uniqueness-proven seam) aborts with the canonical index_error" {
+    // Empty-receiver contract (critic fix R2) at the uniqueness seam: a
+    // fresh `[]` literal is a proven-unique receiver, so
+    // rewriteUncheckedUniquenessSites routes this to set_owned_unchecked
+    // (observed in ReleaseFast) while Debug routes to the shared set —
+    // both entry points must raise the identical canonical index_error.
+    // Pre-fix red: `** (runtime_error) List.set: null list` (Debug) and
+    // `** (runtime_error) List.set_owned_unchecked: null list`
+    // (ReleaseFast) — observed 2026-08-02, aarch64-macos.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    updated = List.set([], 0, 57005)
+        \\    IO.puts(Integer.to_string(List.length(updated)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set on an aliased empty list aborts with the canonical index_error and stores nothing" {
+    // Empty-receiver contract (critic fix R2) on the shared mutation
+    // path: `observer` aliases the (runtime-produced) empty list, so the
+    // uniqueness rewrite cannot fire and the call reaches the shared
+    // `set` entry in every optimize mode. The original-domain rejection
+    // must precede every side effect — zero stdout, canonical shape.
+    // Pre-fix red: `** (runtime_error) List.set: null list` in Debug AND
+    // ReleaseFast (observed 2026-08-02, aarch64-macos). (A `[]` literal
+    // receiver in this aliased shape is rejected by the arc_verifier V7
+    // producer rule — the empty literal is the comptime null sentinel,
+    // not a movable producer — so the empty list is produced at runtime
+    // via List.take.)
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = List.take([1, 2, 3], 0)
+        \\    observer = values
+        \\    updated = List.set(values, 0, 57005)
+        \\    IO.puts(Integer.to_string(List.length(observer)))
+        \\    IO.puts(Integer.to_string(List.length(updated)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.take of 2^32 saturates to the whole list in every optimize mode" {
+    // D5: pre-fix Debug/ReleaseSafe abort with the generic cast-trap
+    // message (`** (index_error) integer index out of bounds`);
+    // pre-fix ReleaseFast dies with `** (trap) trace/breakpoint trap`.
+    // Documented: take yields min(count, length) elements for any
+    // positive count however large — exit 0 printing 3.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], 4294967296)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "3\n", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.take of 2^32+1 saturates to the whole list" {
+    // D5: modulo artifact — pre-fix a truncating narrowing would take 1
+    // element; the observed fast-mode behavior is the trap. Documented:
+    // the whole list.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], 4294967297)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "3\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.take of maxInt(i64) saturates to the whole list" {
+    // D5: the largest representable count must behave exactly as
+    // count == length — zero modulo artifacts.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], 9223372036854775807)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "3\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.drop of 2^32 saturates to the empty list in every optimize mode" {
+    // D6: pre-fix the safe modes abort with the generic cast-trap
+    // message and the fast modes trap; a truncating narrowing would
+    // drop 0 and return the whole list. Documented: empty — exit 0
+    // printing 0.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    remaining = List.drop([1, 2, 3], 4294967296)
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.drop of 2^32+1 saturates to the empty list" {
+    // D6: modulo artifact — a truncating narrowing would drop 1 and
+    // return [2, 3]. Documented: empty.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    remaining = List.drop([1, 2, 3], 4294967297)
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.drop of maxInt(i64) saturates to the empty list" {
+    // D6: the largest representable count must behave exactly as
+    // count == length.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    remaining = List.drop([1, 2, 3], 9223372036854775807)
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: take and drop of a negative count keep the documented empty/whole outcomes — negative control" {
+    // Control: count <= 0 is decided in the original signed domain both
+    // pre- and post-fix (the `count <= 0` checks already dominate the
+    // narrowing), so this cell passes pre-fix and guards the
+    // implementation against regressing the negative branch.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], -4294967296)
+        \\    remaining = List.drop([1, 2, 3], -4294967296)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n3\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+// ===========================================================================
+// P0-03 critic fix R3 — machine-code dominance proof.
+//
+// The behavioral cells above prove the CONTRACT (canonical index_error,
+// zero stdout, non-zero exit) for the inputs they name. They cannot prove
+// the STRUCTURAL property the program is actually about: that in the
+// optimized build the 64-bit original-domain range decision DOMINATES the
+// index-scaled element address on EVERY path — i.e. that no reachable path
+// computes `base + index*sizeof(T)` without first having passed both the
+// signed lower-bound and the 64-bit upper-bound test, with the failing edge
+// leading to the abort and never back to the element address.
+//
+// A behavioral cell can only ever sample inputs. This cell reads the
+// emitted aarch64 machine code of a real optimized binary, reconstructs the
+// control-flow graph and its dominator tree, and mechanically discharges
+// the dominance obligation for every index-scaled address site — the
+// property, not a sample of it.
+// ===========================================================================
+
+/// Disassemble ONE function of a Mach-O binary with `otool -tv -p
+/// <symbol>`. Returns the raw listing text; the caller decodes it through
+/// `aarch64_cfg.parseListing` (whose instructions borrow this text) and
+/// owns the returned bytes.
+fn aarch64DisassembleFunction(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    symbol_name: []const u8,
+) ![]u8 {
+    const result = try std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "otool", "-tv", "-p", symbol_name, binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    allocator.free(result.stderr);
+    return result.stdout;
+}
+
+/// The binary-inspection hook: disassemble the ONE Zap user function of
+/// the compiled program and discharge the guarded-indexing obligation over
+/// it (see `src/aarch64_cfg.zig` for the obligation and its unit tests).
+///
+/// The Zap program's `main` is inlined into the root-process trampoline in
+/// the release modes, so the function under analysis is located from the
+/// symbol table by that structural role rather than by a hardcoded
+/// user-symbol name.
+fn p003ProveIndexBoundsDominanceInBinary(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    optimize_mode: []const u8,
+) anyerror!void {
+    const nm_result = try std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "nm", binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    defer allocator.free(nm_result.stdout);
+    defer allocator.free(nm_result.stderr);
+
+    const trampoline_marker = "_zap_runtime.RootProcessTrampoline";
+    var symbol_name: ?[]const u8 = null;
+    var symbol_iter = std.mem.splitScalar(u8, nm_result.stdout, '\n');
+    while (symbol_iter.next()) |line| {
+        const start = std.mem.indexOf(u8, line, trampoline_marker) orelse continue;
+        symbol_name = std.mem.trimEnd(u8, line[start..], " \t\r");
+        break;
+    }
+    if (symbol_name == null) {
+        std.debug.print("\n=== P0-03 R3 ({s}): no root-process trampoline symbol in {s} ===\n", .{ optimize_mode, binary_path });
+        return error.TestUnexpectedResult;
+    }
+
+    const listing = try aarch64DisassembleFunction(allocator, binary_path, symbol_name.?);
+    defer allocator.free(listing);
+
+    const instructions = try aarch64_cfg.parseListing(allocator, listing, symbol_name.?);
+    defer allocator.free(instructions);
+    if (instructions.len == 0) {
+        std.debug.print("\n=== P0-03 R3 ({s}): empty disassembly for {s} ===\n", .{ optimize_mode, symbol_name.? });
+        return error.TestUnexpectedResult;
+    }
+
+    var graph = try aarch64_cfg.buildControlFlowGraph(allocator, instructions);
+    defer graph.deinit();
+
+    // Every P0-03 rejection funnels through the canonical raise.
+    const proof = aarch64_cfg.proveFullWidthGuardDominatesScaledIndexSites(&graph, "Kernel.raise_with_kind") catch |err| switch (err) {
+        error.NoAbortCall => {
+            std.debug.print(
+                "\n=== P0-03 R3 ({s}): no canonical abort call in {s} — the rejection path was optimized away ===\n",
+                .{ optimize_mode, symbol_name.? },
+            );
+            return error.TestUnexpectedResult;
+        },
+        else => return err,
+    };
+
+    if (proof.unproven_site) |site| {
+        std.debug.print(
+            "\n=== P0-03 R3 DOMINANCE VIOLATION ({s}) ===\nelement-address site 0x{x}: {s} {s}\nis reachable without a full-width original-domain bounds decision whose failing edge leads to the canonical abort.\n",
+            .{ optimize_mode, site.address, site.mnemonic, site.operands },
+        );
+        return error.TestUnexpectedResult;
+    }
+    if (proof.proven_sites == 0) {
+        std.debug.print(
+            "\n=== P0-03 R3 ({s}): VACUOUS — no index-scaled element-address site found in {s}; the probe matched nothing ===\n",
+            .{ optimize_mode, symbol_name.? },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Compile `source` at `optimize`, prove the guarded-indexing obligation
+/// on the EMITTED MACHINE CODE, then additionally require that the program
+/// still behaves — it must exit 0 with `expected_stdout`, so the analyzed
+/// binary is a working one and not a degenerate build that happens to
+/// satisfy the structural probe.
+fn p003ExpectIndexBoundsDominance(source: []const u8, expected_stdout: []const u8, optimize: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const optimize_flag = try std.fmt.allocPrint(allocator, "-Doptimize={s}", .{optimize});
+    defer allocator.free(optimize_flag);
+
+    var result = try compileWithBuildFlagsInspectingBinary(
+        source,
+        &.{optimize_flag},
+        []const u8,
+        &p003ProveIndexBoundsDominanceInBinary,
+        optimize,
+    );
+    defer result.deinit();
+
+    if (result.exit_code != 0 or !std.mem.eql(u8, result.stdout, expected_stdout)) {
+        std.debug.print("\n=== P0-03 R3 ({s}): the analyzed binary did not behave ===\nexpected stdout: {s}exit={d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n", .{ optimize, expected_stdout, result.exit_code, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
+}
+
+/// The Zap program under machine-code analysis.
+///
+/// The index is `1 - System.arg_count()`, chosen so it is opaque in BOTH
+/// directions. A bare `System.arg_count()` is not good enough: the
+/// optimizer can prove a count is non-negative and legitimately delete the
+/// lower-bound test, after which the emitted code has no sign-bit decision
+/// to find and the cell fails for a reason that is not a defect. Negating
+/// an unknown count leaves the value unprovable on both ends, so BOTH
+/// original-domain decisions must survive into the emitted code — which is
+/// exactly what the obligation is about.
+///
+/// `System.arg_count()` excludes argv[0], so under the harness's
+/// no-argument run the index is 1: in range, so the behavioral half
+/// exercises the very path whose structure the proof constrains, and the
+/// element read is `values[1]`.
+const P0_03_DOMINANCE_PROOF_SOURCE =
+    \\pub struct TestProg {
+    \\  pub fn main() -> u8 {
+    \\    values = [10, 20, 30]
+    \\    index = 1 - System.arg_count()
+    \\    IO.puts(Integer.to_string(List.get(values, index)))
+    \\    0
+    \\  }
+    \\}
+;
+
+test "P0-03: the 64-bit original-domain bounds decision dominates every element access in ReleaseFast machine code" {
+    // Critic fix R3. This is the STRUCTURAL half of the P0-03 proof, and
+    // the only cell that constrains paths the behavioral cells never
+    // sample: it reconstructs the emitted aarch64 CFG and its dominator
+    // tree and requires, for EVERY index-scaled element-address site,
+    // a dominating pair of 64-bit original-domain decisions (sign-bit
+    // test + full-width compare on the same register) whose failing edges
+    // reach the canonical `Kernel.raise_with_kind` abort and cannot reach
+    // the element address.
+    //
+    // ReleaseFast is the mode where the pre-fix defect was UB-miscompiled
+    // (P0-03-REPRO-GET-FAST-MODE-UB): the narrowing was folded and the
+    // 64-bit decision did not exist in the emitted code at all, so this
+    // cell is red pre-fix by construction — there is no dominating
+    // 64-bit compare to find.
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    try p003ExpectIndexBoundsDominance(P0_03_DOMINANCE_PROOF_SOURCE, "20\n", "ReleaseFast");
+}
+
+test "P0-03: the 64-bit original-domain bounds decision dominates every element access in ReleaseSmall machine code" {
+    // The size-optimized mode makes different inlining and block-layout
+    // choices than ReleaseFast, so it is an independent witness that the
+    // dominance property is a property of the LOWERING and not of one
+    // optimization pipeline's incidental block order.
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    try p003ExpectIndexBoundsDominance(P0_03_DOMINANCE_PROOF_SOURCE, "20\n", "ReleaseSmall");
+}
+
+test "P0-03: the mutation seam's bounds decision dominates every element access in ReleaseFast machine code" {
+    // The same structural obligation on the MUTATION path, where the
+    // element address feeds a STORE (and, on the shared path, a victim
+    // release and a retaining clone) rather than a load — the sites whose
+    // unchanged-state-on-rejection invariant the in-process counter cells
+    // pin behaviorally. The read-back uses the SAME opaque caller index,
+    // because a literal index adjusted by `view.start` is outside the
+    // caller-supplied-index obligation and the analyzer reports that
+    // shape fail-closed (see the SCOPE note in src/aarch64_cfg.zig).
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = [10, 20, 30]
+        \\    index = 1 - System.arg_count()
+        \\    updated = List.set(values, index, 57005)
+        \\    IO.puts(Integer.to_string(List.get(updated, index)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexBoundsDominance(source, "57005\n", "ReleaseFast");
 }
