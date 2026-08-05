@@ -349,6 +349,7 @@ fn scaledIndexIsCompileTimeConstant(
         while (scan > block_start) {
             scan -= 1;
             const instruction = graph.instructions[scan];
+            if (isCall(instruction.mnemonic) and query.register <= highest_call_clobbered_register) return false;
             if (definedRegisters(instruction.mnemonic, instruction.operands).isSet(query.register)) {
                 definition_index = scan;
                 break;
@@ -474,15 +475,31 @@ fn collectScaledIndexOriginRegisters(
         while (block_start > 0 and graph.block_of_instruction[block_start - 1] == block_leader_address) block_start -= 1;
 
         // The nearest in-block definition before the query point, if any.
+        // A CALL between the definition and the query point CLOBBERS
+        // every caller-saved register (x0–x18): a definition before the
+        // call does not reach the query, because the callee may have
+        // written the register. The chain is cut here — the value at the
+        // query came from the callee, which no in-function derivation
+        // explains, so the register is tainted.
         var scan = query.at_instruction;
         var definition_index: ?usize = null;
+        var clobbered_by_call = false;
         while (scan > block_start) {
             scan -= 1;
             const instruction = graph.instructions[scan];
+            if (isCall(instruction.mnemonic) and query.register <= highest_call_clobbered_register) {
+                clobbered_by_call = true;
+                break;
+            }
             if (definedRegisters(instruction.mnemonic, instruction.operands).isSet(query.register)) {
                 definition_index = scan;
                 break;
             }
+        }
+        if (clobbered_by_call) {
+            tainted.set(query.register);
+            origins.unset(query.register);
+            continue;
         }
 
         if (definition_index) |defined_at| {
@@ -1415,6 +1432,66 @@ test "aarch64_cfg: provenance follows the real view-start adjustment" {
     const proof = try proveFullWidthGuardDominatesScaledIndexSites(&graph, "Kernel.raise_with_kind");
     try std.testing.expect(proof.holds());
     try std.testing.expectEqual(@as(usize, 1), proof.proven_sites);
+}
+
+test "aarch64_cfg: a guard does not vouch for a value copied across a clobbering call" {
+    // PERMANENT NEGATIVE CONTROL (self-review finding, call-clobber cut).
+    //
+    // Mechanism: the guard tests x9 — a CALLER-SAVED register — before a
+    // call, and the site's scaled register w12 is copied from w9 AFTER
+    // the call. The callee may have written x9, so the pre-call `mov
+    // w9, w21` does not reach the copy: the value at the site is not the
+    // guarded value. A provenance walk that follows transparent copies
+    // across a call for x0–x18 links the site to the guarded chain and
+    // manufactures a pass. The call-clobber cut severs it.
+    const allocator = std.testing.allocator;
+    const listing =
+        "_prog.main:\n" ++
+        "0000000100000000\tmov\tw9, w21\n" ++
+        "0000000100000004\ttbnz\tx9, #0x3f, 0x100000030\n" ++
+        "0000000100000008\tcmp\tx9, x10\n" ++
+        "000000010000000c\tb.ge\t0x100000030\n" ++
+        "0000000100000010\tbl\t_zap_runtime.Kernel.process_title\n" ++
+        "0000000100000014\tmov\tw12, w9\n" ++
+        "0000000100000018\tadd\tx8, x11, w12, uxtw #3\n" ++
+        "000000010000001c\tldr\tx1, [x8, #0x10]\n" ++
+        "0000000100000020\tret\n" ++
+        "0000000100000030\tbl\t_zap_runtime.Kernel.raise_with_kind\n";
+
+    const instructions = try parseListing(allocator, listing, "_prog.main");
+    defer allocator.free(instructions);
+    var graph = try buildControlFlowGraph(allocator, instructions);
+    defer graph.deinit();
+
+    const proof = try proveFullWidthGuardDominatesScaledIndexSites(&graph, "Kernel.raise_with_kind");
+    try std.testing.expect(!proof.holds());
+    try std.testing.expect(proof.unproven_site != null);
+    try std.testing.expectEqualStrings("x8, x11, w12, uxtw #3", proof.unproven_site.?.operands);
+
+    // The honest side: the same shape with the guard AFTER the call (or
+    // the index in a callee-saved register x19+) keeps its proof. Here
+    // the copy target w12 is defined between the call and the site from
+    // a callee-saved source whose reaching definition is the guarded
+    // transparent chain — the call never sits between the guard and the
+    // copy.
+    const surviving_listing =
+        "_prog.main:\n" ++
+        "0000000100000000\tmov\tw19, w21\n" ++
+        "0000000100000004\ttbnz\tx19, #0x3f, 0x100000030\n" ++
+        "0000000100000008\tcmp\tx19, x10\n" ++
+        "000000010000000c\tb.ge\t0x100000030\n" ++
+        "0000000100000010\tbl\t_zap_runtime.Kernel.process_title\n" ++
+        "0000000100000014\tmov\tw12, w19\n" ++
+        "0000000100000018\tadd\tx8, x11, w12, uxtw #3\n" ++
+        "000000010000001c\tldr\tx1, [x8, #0x10]\n" ++
+        "0000000100000020\tret\n" ++
+        "0000000100000030\tbl\t_zap_runtime.Kernel.raise_with_kind\n";
+    const surviving_instructions = try parseListing(allocator, surviving_listing, "_prog.main");
+    defer allocator.free(surviving_instructions);
+    var surviving_graph = try buildControlFlowGraph(allocator, surviving_instructions);
+    defer surviving_graph.deinit();
+    const surviving_proof = try proveFullWidthGuardDominatesScaledIndexSites(&surviving_graph, "Kernel.raise_with_kind");
+    try std.testing.expect(surviving_proof.holds());
 }
 
 test "aarch64_cfg: a compile-time constant index is vacuously proven; a mixed constant/load path is not" {
