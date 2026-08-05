@@ -13,10 +13,15 @@
 //! revision located the decisions by scanning the whole function for ANY
 //! register carrying a dominating sign-bit test, so a guard on `x8`
 //! vouched for an access scaled on an unrelated `w20`. Dominance of a
-//! decision that decides a DIFFERENT value proves nothing. The obligation
-//! now ties the two together through `collectScaledIndexOriginRegisters`
-//! (below), and the two adversarial listings that exposed the hole are
-//! kept as permanent negative controls at the bottom of this file.
+//! decision that decides a DIFFERENT value proves nothing. A SECOND
+//! critic iteration then demonstrated that a provenance walk over the
+//! LINEAR INSTRUCTION STREAM is unsound in the same way, because the
+//! nearest textually preceding definition of a register need not be a
+//! definition that reaches the site at all. The obligation now ties the
+//! decision to the value through `scaledIndexDerivesFromDecisionValue`
+//! (below), which reasons over REACHING DEFINITIONS on the CFG, and all
+//! four adversarial listings that exposed the two holes are kept as
+//! permanent negative controls at the bottom of this file.
 //!
 //! This exists because a behavioral test can only ever SAMPLE inputs. A
 //! security contract of the form "the bounds check dominates the element
@@ -246,94 +251,158 @@ fn sourceRegisters(mnemonic: []const u8, operands: []const u8) std.StaticBitSet(
 
 /// True when the instruction produces its result by reading memory. A
 /// loaded value has no provenance from any register in this function, so
-/// such a definition TERMINATES a backward provenance walk rather than
-/// continuing through the address registers.
+/// such a definition KILLS its destination rather than carrying derivation
+/// through the address registers.
 fn loadsFromMemory(mnemonic: []const u8) bool {
     return std.mem.startsWith(u8, mnemonic, "ld");
 }
 
+/// A direct or indirect call. Its RESULT (and every caller-saved register)
+/// is a fresh value that no in-function derivation explains.
+fn isCall(mnemonic: []const u8) bool {
+    return std.mem.eql(u8, mnemonic, "bl") or std.mem.eql(u8, mnemonic, "blr");
+}
+
+/// The highest register number a call may clobber. Under AAPCS64 x0-x17
+/// are caller-saved (x0-x7 arguments/results, x8 the indirect-result
+/// register, x9-x15 temporaries, x16/x17 the intra-procedure-call
+/// scratch registers) and x18 is platform-reserved; x19-x28 are
+/// callee-saved and survive. A derivation chain running through a
+/// caller-saved register is therefore CUT at a call, which is the "call
+/// result" arm of the kill rule.
+const highest_call_clobbered_register: usize = 18;
+
 /// The set of registers whose value the scaled index at
-/// `site_instruction_index` provably DERIVES FROM, computed as a backward
-/// walk over the instruction stream.
+/// `site_instruction_index` provably DERIVES FROM, computed as a
+/// reaching-definitions walk over the CFG.
 ///
-/// This is the fix for the demonstrated unsoundness. Requiring the guard
-/// to be literally ON the site's scaled-index register is too strong to be
-/// correct — in every real optimized Zap binary examined, the emitted site
-/// is `add x8, x11, w8, uxtw #3` where `w8` was just REDEFINED by
-/// `add w8, w9, w8` (ReleaseFast) or `add w8, w9, w21` (ReleaseSmall),
-/// the view-start adjustment `view.start + index`. The guarded value
-/// reaches the site through arithmetic, not through a bare copy, so a
-/// copy-only alias set would report a false violation on correct code.
+/// Requiring the guard to be literally ON the site's scaled-index
+/// register is too strong to be correct — in every real optimized Zap
+/// binary examined, the emitted site is `add x8, x11, w8, uxtw #3` where
+/// `w8` was just REDEFINED by the view-start adjustment
+/// `add w8, w9, w8` / `add w8, w9, w21`. The guarded value reaches the
+/// site through arithmetic, not through a bare copy, so a copy-only
+/// alias set would report a false violation on correct code.
 ///
-/// What is both sound and sufficient is PROVENANCE: walk backward from the
-/// site's scaled register and collect every register that feeds it,
-/// through copies (`mov`), widenings (`sxtw`/`uxtw`), and register
-/// arithmetic (`add`/`sub`) alike. A guard then counts only if it tests a
-/// register in this set. The two chain-terminating rules are what keep it
-/// honest:
-///   * a definition that LOADS from memory contributes nothing — a value
-///     read from the receiver is not the caller's index, so a bounds test
-///     on it cannot vouch for the index, and
-///   * a register whose definition is an immediate (`mov w9, #0x0`) or a
-///     call result contributes nothing.
-/// An unrelated register therefore never enters the set, which is exactly
-/// the adversarial case the negative controls below pin.
+/// What is both sound and sufficient is REACHING-DEFINITION provenance:
+/// for the site's scaled register, find every definition that may carry
+/// its value to the site ALONG THE CFG — the nearest in-block definition
+/// before the site, or, when none exists, the definitions at the ends of
+/// all predecessor blocks (recursively). A register joins the origin set
+/// only through a TRANSPARENT definition (copy, widening, register
+/// arithmetic), and its sources join in turn. A register is tainted —
+/// and can never vouch for the site — when ANY of its reaching
+/// definitions is a kill:
+///   * a LOAD from memory (the value is fresh, not the caller's index),
+///   * a CALL result, or
+///   * an IMMEDIATE (`mov w9, #0x0` — no register sources at all).
 ///
-/// The walk is over the linear instruction stream rather than the CFG,
-/// scanning backward from the site for the nearest preceding definition of
-/// each register of interest. That is a CONSERVATIVE over-approximation of
-/// the registers that may feed the site (it can only add candidate origin
-/// registers, never remove one), and every candidate it yields still has
-/// to clear the full dominance-and-rejecting-edge obligation before it
-/// proves anything — so over-approximation here cannot manufacture a pass.
+/// SOUNDNESS CONDITION: for a guard on register R to vouch for the
+/// site's scaled index, every value R may carry to the site along any
+/// CFG path must descend from the value R held at the guard. The walk
+/// establishes exactly this: R enters the origin set only when every
+/// reaching definition of R is transparent, and tainting removes R from
+/// candidacy entirely. A decoy definition on a non-reaching branch is
+/// never visited, because the walk follows actual predecessor edges —
+/// the linear-scan defect this replaces pulled decoys into the origin
+/// set from blocks that could not reach the site at all.
 fn collectScaledIndexOriginRegisters(
     graph: *const ControlFlowGraph,
     site_instruction_index: usize,
-) std.StaticBitSet(32) {
+    allocator: std.mem.Allocator,
+) error{OutOfMemory}!std.StaticBitSet(32) {
     var origins = std.StaticBitSet(32).initEmpty();
+    var tainted = std.StaticBitSet(32).initEmpty();
     const site = graph.instructions[site_instruction_index];
     const scaled = scaledIndexAddressRegister(site.mnemonic, site.operands) orelse return origins;
     origins.set(scaled);
 
-    // Iterate to a fixpoint over the prefix before the site. Each pass
-    // walks backward, expanding any register in the set through the
-    // nearest preceding definition that is neither a load nor an
-    // immediate. Bounded by the register count, so it always terminates.
-    var changed = true;
-    while (changed) {
-        changed = false;
-        var resolved = std.StaticBitSet(32).initEmpty();
-        var scan = site_instruction_index;
-        while (scan > 0) {
+    // Predecessors: the graph stores successors only, so invert once.
+    const block_count = graph.block_leaders.len;
+    var predecessors = try allocator.alloc(std.ArrayListUnmanaged(usize), block_count);
+    defer {
+        for (predecessors) |*list| list.deinit(allocator);
+        allocator.free(predecessors);
+    }
+    for (predecessors) |*list| list.* = .empty;
+    for (graph.successors, 0..) |edges, from| {
+        var edge_iter = edges.iterator(.{});
+        while (edge_iter.next()) |to| try predecessors[to].append(allocator, from);
+    }
+
+    // Per-register visited-block sets keep the walk finite: a (register,
+    // block) pair is examined at most once even in loops.
+    var visited: [32]std.DynamicBitSetUnmanaged = undefined;
+    for (&visited) |*set| set.* = try std.DynamicBitSetUnmanaged.initEmpty(allocator, block_count);
+    defer for (&visited) |*set| set.deinit(allocator);
+
+    const Query = struct { register: u8, at_instruction: usize };
+    var worklist: std.ArrayListUnmanaged(Query) = .empty;
+    defer worklist.deinit(allocator);
+    try worklist.append(allocator, .{ .register = scaled, .at_instruction = site_instruction_index });
+
+    while (worklist.pop()) |query| {
+        if (tainted.isSet(query.register)) continue;
+        const block = graph.blockOfInstruction(query.at_instruction);
+        if (visited[query.register].isSet(block)) continue;
+        visited[query.register].set(block);
+
+        const block_leader_address = graph.block_leaders[block];
+        var block_start = query.at_instruction;
+        while (block_start > 0 and graph.block_of_instruction[block_start - 1] == block_leader_address) block_start -= 1;
+
+        // The nearest in-block definition before the query point, if any.
+        var scan = query.at_instruction;
+        var definition_index: ?usize = null;
+        while (scan > block_start) {
             scan -= 1;
             const instruction = graph.instructions[scan];
-            const destinations = definedRegisters(instruction.mnemonic, instruction.operands);
-            if (destinations.count() == 0) continue;
-
-            // Only the NEAREST preceding definition of a register
-            // explains the value the site sees. A register already
-            // resolved by a later definition is not explained by this
-            // one, so it must not expand through it.
-            var explains_an_origin = false;
-            var destination_iter = destinations.iterator(.{});
-            while (destination_iter.next()) |destination| {
-                if (resolved.isSet(destination)) continue;
-                resolved.set(destination);
-                if (origins.isSet(destination)) explains_an_origin = true;
-            }
-            if (!explains_an_origin) continue;
-            // A loaded value is a fresh value: its provenance does not
-            // run through the address registers.
-            if (loadsFromMemory(instruction.mnemonic)) continue;
-            const sources = sourceRegisters(instruction.mnemonic, instruction.operands);
-            var source_iter = sources.iterator(.{});
-            while (source_iter.next()) |source| {
-                if (origins.isSet(source)) continue;
-                origins.set(@intCast(source));
-                changed = true;
+            if (definedRegisters(instruction.mnemonic, instruction.operands).isSet(query.register)) {
+                definition_index = scan;
+                break;
             }
         }
+
+        if (definition_index) |defined_at| {
+            const instruction = graph.instructions[defined_at];
+            const sources = sourceRegisters(instruction.mnemonic, instruction.operands);
+            // A load, a call result, or a source-less (immediate)
+            // definition is a fresh value: the guard's register cannot
+            // vouch for it, so this register is tainted.
+            if (loadsFromMemory(instruction.mnemonic) or
+                isCall(instruction.mnemonic) or
+                sources.count() == 0)
+            {
+                tainted.set(query.register);
+                origins.unset(query.register);
+                continue;
+            }
+            // Transparent definition: its sources are provenance too.
+            var source_iter = sources.iterator(.{});
+            while (source_iter.next()) |source| {
+                const source_register: u8 = @intCast(source);
+                if (origins.isSet(source_register) or tainted.isSet(source_register)) continue;
+                origins.set(source_register);
+                try worklist.append(allocator, .{ .register = source_register, .at_instruction = defined_at });
+            }
+            continue;
+        }
+
+        // No in-block definition: the reaching definitions live at the
+        // ends of the predecessor blocks. Query each predecessor's tail.
+        for (predecessors[block].items) |predecessor| {
+            if (visited[query.register].isSet(predecessor)) continue;
+            const predecessor_leader = graph.block_leaders[predecessor];
+            var predecessor_end = graph.instructions.len;
+            while (predecessor_end > 0 and graph.block_of_instruction[predecessor_end - 1] != predecessor_leader) predecessor_end -= 1;
+            try worklist.append(allocator, .{ .register = query.register, .at_instruction = predecessor_end });
+        }
     }
+
+    // A tainted register can never vouch for the site, no matter how
+    // many transparent paths it also has.
+    var taint_iter = tainted.iterator(.{});
+    while (taint_iter.next()) |tainted_register| origins.unset(tainted_register);
     return origins;
 }
 
@@ -668,7 +737,7 @@ fn siteIsGuarded(
     // derives from. Without this restriction a dominating test of an
     // unrelated register would "prove" the site, which is the demonstrated
     // unsoundness the negative controls below pin.
-    const origin_registers = collectScaledIndexOriginRegisters(graph, site_instruction_index);
+    const origin_registers = try collectScaledIndexOriginRegisters(graph, site_instruction_index, graph.allocator);
 
     var tried_registers = std.StaticBitSet(32).initEmpty();
     for (graph.instructions) |instruction| {
@@ -1027,7 +1096,7 @@ test "aarch64_cfg: a guard on an UNRELATED register does not prove the site" {
     // the decisions are missing or non-dominating, but that they decide a
     // DIFFERENT value than the one being indexed.
     const site_index = 4;
-    const origins = collectScaledIndexOriginRegisters(&graph, site_index);
+    const origins = try collectScaledIndexOriginRegisters(&graph, site_index, std.testing.allocator);
     try std.testing.expect(origins.isSet(20));
     try std.testing.expect(!origins.isSet(8));
 
@@ -1079,6 +1148,93 @@ test "aarch64_cfg: a guarded site does not vouch for a narrowed sibling site" {
     try std.testing.expectEqualStrings("x9, x11, w21, uxtw #3", proof.unproven_site.?.operands);
 }
 
+test "aarch64_cfg: a decoy definition on a non-reaching path does not pull its source into the origin set" {
+    // PERMANENT NEGATIVE CONTROL (critic-demonstrated unsoundness #3a).
+    //
+    // Mechanism: a provenance walk over the LINEAR INSTRUCTION STREAM has
+    // no notion of which definitions REACH the site. Here the site's
+    // scaled register w8 has its reaching definition at the head
+    // (`ldr w8, [x19, #0x20]` — unguarded caller data). A decoy
+    // `add w8, w9, w21` sits textually between the load and the site but
+    // on a block that BRANCHES AWAY (0x14 -> 0x28, never reaching 0x20).
+    // The linear walk stopped at the decoy and pulled the guarded x21
+    // into the origin set, certifying the unguarded load. The CFG-aware
+    // walk follows real predecessor edges, so the decoy is never visited
+    // and the load kills w8's provenance.
+    const allocator = std.testing.allocator;
+    const listing =
+        "_prog.main:\n" ++
+        "0000000100000000\tldr\tw8, [x19, #0x20]\n" ++
+        "0000000100000004\ttbnz\tx21, #0x3f, 0x100000030\n" ++
+        "0000000100000008\tcmp\tx21, x10\n" ++
+        "000000010000000c\tb.ge\t0x100000030\n" ++
+        "0000000100000010\tcbz\tx11, 0x100000020\n" ++
+        "0000000100000014\tadd\tw8, w9, w21\n" ++
+        "0000000100000018\tb\t0x100000028\n" ++
+        "000000010000001c\tnop\n" ++
+        "0000000100000020\tadd\tx8, x12, w8, uxtw #3\n" ++
+        "0000000100000024\tret\n" ++
+        "0000000100000028\tret\n" ++
+        "0000000100000030\tbl\t_zap_runtime.Kernel.raise_with_kind\n";
+
+    const instructions = try parseListing(allocator, listing, "_prog.main");
+    defer allocator.free(instructions);
+    var graph = try buildControlFlowGraph(allocator, instructions);
+    defer graph.deinit();
+
+    // The decoy block (0x14) genuinely does NOT reach the site block
+    // (0x20) — the precondition that makes the linear scan wrong.
+    const decoy_block = graph.blockIndexOfAddress(0x100000014).?;
+    const site_block = graph.blockIndexOfAddress(0x100000020).?;
+    try std.testing.expect(!try graph.reaches(decoy_block, site_block));
+
+    const proof = try proveFullWidthGuardDominatesScaledIndexSites(&graph, "Kernel.raise_with_kind");
+    try std.testing.expect(!proof.holds());
+    try std.testing.expect(proof.unproven_site != null);
+    try std.testing.expectEqualStrings("x8, x12, w8, uxtw #3", proof.unproven_site.?.operands);
+}
+
+test "aarch64_cfg: a guard derived on one path only does not vouch for the shared site's other path" {
+    // PERMANENT NEGATIVE CONTROL (critic-demonstrated unsoundness #3b).
+    //
+    // Mechanism: the same linear-scan defect generalized one step. The
+    // shared site's scaled register w8 is defined on BOTH diamond arms:
+    // arm B (0x20) with a bare unguarded LOAD, arm A (0x28) with
+    // `add w8, w9, w21` — a transparent chain to the guarded x21. A guard
+    // on x21 vouches only for the value w8 carries on arm A; on arm B the
+    // site sees raw caller data. Because one reaching definition of w8 is
+    // a load, w8 is tainted and no guard on its transparent-path sources
+    // can prove the site.
+    const allocator = std.testing.allocator;
+    const listing =
+        "_prog.main:\n" ++
+        "0000000100000000\ttbnz\tx21, #0x3f, 0x100000040\n" ++
+        "0000000100000004\tcmp\tx21, x10\n" ++
+        "0000000100000008\tb.ge\t0x100000040\n" ++
+        "000000010000000c\tcbz\tx11, 0x100000020\n" ++
+        "0000000100000010\tb\t0x100000028\n" ++
+        "0000000100000014\tnop\n" ++
+        "0000000100000018\tnop\n" ++
+        "000000010000001c\tnop\n" ++
+        "0000000100000020\tldr\tw8, [x19, #0x20]\n" ++
+        "0000000100000024\tb\t0x10000002c\n" ++
+        "0000000100000028\tadd\tw8, w9, w21\n" ++
+        "000000010000002c\tadd\tx8, x12, w8, uxtw #3\n" ++
+        "0000000100000030\tldr\tx1, [x8, #0x10]\n" ++
+        "0000000100000034\tret\n" ++
+        "0000000100000040\tbl\t_zap_runtime.Kernel.raise_with_kind\n";
+
+    const instructions = try parseListing(allocator, listing, "_prog.main");
+    defer allocator.free(instructions);
+    var graph = try buildControlFlowGraph(allocator, instructions);
+    defer graph.deinit();
+
+    const proof = try proveFullWidthGuardDominatesScaledIndexSites(&graph, "Kernel.raise_with_kind");
+    try std.testing.expect(!proof.holds());
+    try std.testing.expect(proof.unproven_site != null);
+    try std.testing.expectEqualStrings("x8, x12, w8, uxtw #3", proof.unproven_site.?.operands);
+}
+
 test "aarch64_cfg: provenance follows the real view-start adjustment" {
     // The register flow of an ACTUAL optimized Zap binary (trimmed from
     // the ReleaseSmall `RootProcessTrampoline` listing of the R3 proof
@@ -1122,7 +1278,7 @@ test "aarch64_cfg: provenance follows the real view-start adjustment" {
     // `add w8, w9, w21` adjustment, so it IS a legitimate origin.
     const site_index = 13;
     try std.testing.expectEqualStrings("x8, x10, w8, uxtw #3", graph.instructions[site_index].operands);
-    const origins = collectScaledIndexOriginRegisters(&graph, site_index);
+    const origins = try collectScaledIndexOriginRegisters(&graph, site_index, std.testing.allocator);
     try std.testing.expect(origins.isSet(8));
     try std.testing.expect(origins.isSet(21));
 

@@ -83,19 +83,105 @@ fn identifierAt(source: []const u8, position: usize) []const u8 {
 /// signed domain, which is precisely what makes a subsequent narrowing
 /// legitimate under the P0-03 contract.
 ///
-/// `std.math.clamp(value, 0, len)` yields a result provably within
+/// True when the tainted `name` is the VALUE argument of a range-deciding
+/// sanitizer call inside `initializer`.
+///
+/// `std.math.clamp(name, 0, len)` yields a result provably within
 /// `0..len` — the decision is made on the caller's full i64 and the
-/// narrowing that follows is dominated by it, so the binding is no longer
-/// an unvalidated caller value. `std.math.cast` is the checked narrowing
-/// itself. Treating these as sanitizers is not a loophole: it is the
-/// same "range decided in the original domain, then a dominated cast"
-/// discipline the four approved seam helpers implement, just spelled with
-/// a clamp instead of an early return — which is the correct shape for a
-/// saturating seam like `String.slice`.
-fn establishesRangeInOriginalDomain(initializer: []const u8) bool {
-    const sanitizers = [_][]const u8{ "std.math.clamp(", "std.math.cast(" };
-    for (sanitizers) |sanitizer| {
-        if (std.mem.indexOf(u8, initializer, sanitizer) != null) return true;
+/// narrowing that follows is dominated by it. `std.math.cast(T, name)` is
+/// the checked narrowing itself. The check is OPERAND-AWARE: the tainted
+/// identifier must BE the clamped/cast value. An initializer that merely
+/// MENTIONS the call text while the tainted value flows elsewhere —
+/// `std.math.clamp(view_start, 0, len) + index` — leaves `index`
+/// unvalidated and is the planted defect shape this guard exists to
+/// catch.
+fn establishesRangeInOriginalDomain(initializer: []const u8, name: []const u8) bool {
+    // clamp(value, ...) — the value is the FIRST argument.
+    var clamp_from: usize = 0;
+    while (std.mem.indexOfPos(u8, initializer, clamp_from, "std.math.clamp(")) |call_start| {
+        const argument_start = call_start + "std.math.clamp(".len;
+        if (std.mem.indexOfScalarPos(u8, initializer, argument_start, ',')) |comma| {
+            const first_argument = std.mem.trim(u8, initializer[argument_start..comma], " \t\n");
+            if (std.mem.eql(u8, first_argument, name)) return true;
+        }
+        clamp_from = argument_start;
+    }
+    // cast(T, value) — the value is the SECOND argument.
+    var cast_from: usize = 0;
+    while (std.mem.indexOfPos(u8, initializer, cast_from, "std.math.cast(")) |call_start| {
+        const argument_start = call_start + "std.math.cast(".len;
+        if (std.mem.indexOfScalarPos(u8, initializer, argument_start, ',')) |comma| {
+            if (std.mem.indexOfScalarPos(u8, initializer, comma + 1, ')')) |close| {
+                const value_argument = std.mem.trim(u8, initializer[comma + 1 .. close], " \t\n");
+                if (std.mem.eql(u8, value_argument, name)) return true;
+            }
+        }
+        cast_from = argument_start;
+    }
+    // The four approved seam helpers — checkedSlotIndex(value, len),
+    // saturatingSliceStart(value, len), saturatingTakeCount(value, len),
+    // saturatingDropCount(value, len) — ARE the original-domain
+    // discipline; their result is range-decided by construction. The
+    // tainted token must be the helper's FIRST argument.
+    const helpers = [_][]const u8{ "checkedSlotIndex(", "saturatingSliceStart(", "saturatingTakeCount(", "saturatingDropCount(" };
+    for (helpers) |helper| {
+        var helper_from: usize = 0;
+        while (std.mem.indexOfPos(u8, initializer, helper_from, helper)) |call_start| {
+            const argument_start = call_start + helper.len;
+            if (std.mem.indexOfScalarPos(u8, initializer, argument_start, ',')) |comma| {
+                const first_argument = std.mem.trim(u8, initializer[argument_start..comma], " \t\n");
+                if (std.mem.eql(u8, first_argument, name)) return true;
+            }
+            helper_from = argument_start;
+        }
+    }
+    return false;
+}
+
+/// `region` with `//` line comments and `/* */` block comments replaced by
+/// spaces (byte count preserved, so positions stay meaningful). A bound
+/// test that exists only inside a comment never counts as a guard.
+fn stripCommentsInto(region: []const u8, buffer: []u8) []const u8 {
+    const length = @min(region.len, buffer.len);
+    @memcpy(buffer[0..length], region[0..length]);
+    var i: usize = 0;
+    while (i < length) {
+        if (i + 1 < length and buffer[i] == '/' and buffer[i + 1] == '/') {
+            while (i < length and buffer[i] != '\n') : (i += 1) buffer[i] = ' ';
+        } else if (i + 1 < length and buffer[i] == '/' and buffer[i + 1] == '*') {
+            buffer[i] = ' ';
+            buffer[i + 1] = ' ';
+            i += 2;
+            while (i + 1 < length and !(buffer[i] == '*' and buffer[i + 1] == '/')) : (i += 1) buffer[i] = ' ';
+            if (i + 1 < length) {
+                buffer[i] = ' ';
+                buffer[i + 1] = ' ';
+                i += 2;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    return buffer[0..length];
+}
+
+/// True when `name` appears as a WHOLE token immediately followed by
+/// `suffix` in `region` (so `indexed < 0` never counts as `index < 0`,
+/// and the token inside `total_len >= 0` is matched on `total_len`, never
+/// on a suffix of it).
+fn containsWholeTokenWithSuffix(region: []const u8, name: []const u8, suffix: []const u8) bool {
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, region, search_from, name)) |hit| {
+        const preceded = hit == 0 or !isIdentifierByte(region[hit - 1]);
+        var after = hit + name.len;
+        while (after < region.len and (region[after] == ' ' or region[after] == '\t' or region[after] == '\n')) after += 1;
+        if (preceded and after + suffix.len <= region.len and
+            std.mem.eql(u8, region[after .. after + suffix.len], suffix))
+        {
+            const followed = after + suffix.len == region.len or !isIdentifierByte(region[after + suffix.len]);
+            if (followed or suffix.len == 0) return true;
+        }
+        search_from = hit + name.len;
     }
     return false;
 }
@@ -113,6 +199,8 @@ fn establishesRangeInOriginalDomain(initializer: []const u8) bool {
 /// Requiring BOTH bounds is what keeps this from being a loophole: a
 /// lone `> 0` test (the exact R4 `pad_leading` defect) does not satisfy
 /// it, because it leaves the upper end of the caller's range unproven.
+/// Comments are stripped first — a bound test that only exists inside a
+/// comment never counts.
 fn precededByOriginalDomainRangeGuard(source: []const u8, name: []const u8, narrow_position: usize) bool {
     // Scope the search to the enclosing function so a guard in a
     // neighbouring function cannot vouch for this narrowing.
@@ -120,15 +208,12 @@ fn precededByOriginalDomainRangeGuard(source: []const u8, name: []const u8, narr
         position
     else
         0;
-    const region = source[function_start..narrow_position];
+    const raw_region = source[function_start..narrow_position];
+    var comment_buffer: [65536]u8 = undefined;
+    const region = stripCommentsInto(raw_region, &comment_buffer);
 
-    var buffer: [128]u8 = undefined;
-    const lower = std.fmt.bufPrint(&buffer, "{s} < 0", .{name}) catch return false;
-    if (std.mem.indexOf(u8, region, lower) == null) return false;
-
-    var upper_buffer: [128]u8 = undefined;
-    const upper = std.fmt.bufPrint(&upper_buffer, "{s} >=", .{name}) catch return false;
-    return std.mem.indexOf(u8, region, upper) != null;
+    return containsWholeTokenWithSuffix(region, name, "< 0") and
+        containsWholeTokenWithSuffix(region, name, ">=");
 }
 
 fn derivesFromCallerIndex(source: []const u8, name: []const u8) bool {
@@ -161,6 +246,23 @@ fn derivesFromCallerIndex(source: []const u8, name: []const u8) bool {
             if (std.mem.indexOfPos(u8, source[0..assign], search_from, ";") != null) continue;
             const initializer = source[assign + 1 .. terminator];
 
+            // A type declaration is not a value binding: `const View =
+            // struct { start: u32 }` contains the token `start` as a
+            // FIELD NAME, not as a value flowing from the caller. Reading
+            // it as a derivation would taint every use of the type name —
+            // the false positive that flagged `View.fromOptional(vec)`.
+            const trimmed_initializer = std.mem.trimStart(u8, initializer, " \t\n");
+            const type_keywords = [_][]const u8{ "struct", "enum", "union", "opaque", "error", "packed", "extern" };
+            var is_type_declaration = false;
+            for (type_keywords) |keyword| {
+                if (std.mem.startsWith(u8, trimmed_initializer, keyword) and
+                    (trimmed_initializer.len == keyword.len or !isIdentifierByte(trimmed_initializer[keyword.len])))
+                {
+                    is_type_declaration = true;
+                }
+            }
+            if (is_type_declaration) continue;
+
             var already_tainted = false;
             for (tainted_storage[0..tainted_count]) |existing| {
                 if (std.mem.eql(u8, existing, bound_name)) already_tainted = true;
@@ -169,7 +271,7 @@ fn derivesFromCallerIndex(source: []const u8, name: []const u8) bool {
 
             // Does the initializer mention a tainted identifier as a
             // WHOLE token (so `indexed` never counts as `index`)?
-            var mentions_tainted = false;
+            var tainted_token: ?[]const u8 = null;
             var scan: usize = 0;
             while (scan < initializer.len) {
                 if (!isIdentifierByte(initializer[scan])) {
@@ -179,15 +281,22 @@ fn derivesFromCallerIndex(source: []const u8, name: []const u8) bool {
                 const token = identifierAt(initializer, scan);
                 scan += token.len;
                 for (tainted_storage[0..tainted_count]) |existing| {
-                    if (std.mem.eql(u8, token, existing)) mentions_tainted = true;
+                    if (std.mem.eql(u8, token, existing)) {
+                        if (tainted_token == null) tainted_token = token;
+                    }
                 }
             }
-            if (!mentions_tainted) continue;
-            // A binding whose initializer decides the range in the
-            // original signed domain is no longer an unvalidated caller
-            // value — the taint stops here, and narrowing it is exactly
-            // the approved discipline rather than a violation.
-            if (establishesRangeInOriginalDomain(initializer)) continue;
+            const mentioned = tainted_token orelse continue;
+            // A binding whose initializer decides the range of the
+            // tainted value ITSELF in the original signed domain is no
+            // longer an unvalidated caller value — the taint stops here,
+            // and narrowing it is exactly the approved discipline rather
+            // than a violation. The sanitizer must take the tainted token
+            // as its VALUE argument: an initializer that mentions
+            // std.math.clamp while the tainted value flows elsewhere
+            // (`std.math.clamp(view_start, 0, len) + index`) leaves the
+            // tainted value unvalidated.
+            if (establishesRangeInOriginalDomain(initializer, mentioned)) continue;
 
             if (tainted_count == tainted_storage.len) continue;
             tainted_storage[tainted_count] = bound_name;
@@ -232,9 +341,36 @@ fn findUnvalidatedNarrowing(source: []const u8) ?usize {
                 // a longer expression.
                 var close_pos = paren_pos + argument.len;
                 while (close_pos < source.len and (source[close_pos] == ' ' or source[close_pos] == '\n' or source[close_pos] == '\t')) close_pos += 1;
-                if (close_pos < source.len and source[close_pos] == ')' and
-                    derivesFromCallerIndex(source, argument) and
-                    !precededByOriginalDomainRangeGuard(source, argument, narrow_pos)) return narrow_pos;
+                if (close_pos < source.len and source[close_pos] == ')') {
+                    if (derivesFromCallerIndex(source, argument) and
+                        !precededByOriginalDomainRangeGuard(source, argument, narrow_pos)) return narrow_pos;
+                    search_from = paren_pos;
+                    continue;
+                }
+            }
+            // The argument is an EXPRESSION. A caller-derived value inside
+            // it carries the unvalidated magnitude into the narrowing
+            // exactly as a laundered local would (`@intCast(index + 1)`) —
+            // arithmetic does not decide the range. Scan the expression's
+            // tokens for a caller-derived identifier; if any is present
+            // and unguarded, the narrowing is a violation.
+            var depth: usize = 1;
+            var expression_end = paren_pos;
+            while (expression_end < source.len and depth != 0) : (expression_end += 1) {
+                if (source[expression_end] == '(') depth += 1;
+                if (source[expression_end] == ')') depth -= 1;
+            }
+            const expression = source[paren_pos .. @min(expression_end, source.len)];
+            var token_scan: usize = 0;
+            while (token_scan < expression.len) {
+                if (!isIdentifierByte(expression[token_scan])) {
+                    token_scan += 1;
+                    continue;
+                }
+                const token = identifierAt(expression, token_scan);
+                token_scan += token.len;
+                if (derivesFromCallerIndex(source, token) and
+                    !precededByOriginalDomainRangeGuard(source, token, narrow_pos)) return narrow_pos;
             }
             search_from = paren_pos;
         }
@@ -339,6 +475,24 @@ test "P0-03: the structural gate trips on a planted renamed narrowing site" {
         // narrowing can still truncate. A one-sided guard must NOT
         // satisfy the range-guard recognizer.
         " fn pad(total_len: i64) void {\n  if (total_len > 0) {\n    const target: usize = @intCast(total_len);\n  }\n}",
+        // CLAMP-LAUNDERING: the sanitizer call text appears, but the
+        // tainted value is NOT its argument — `index` flows past the
+        // clamp unvalidated into the narrowing. An operand-blind
+        // recognizer sees std.math.clamp and lets this through.
+        " fn f(view_start: i64, len: usize, index: i64) void {\n  const absolute = std.math.clamp(view_start, 0, len) + index;\n  const slot: u32 = @intCast(absolute);\n}",
+        // ...and the same laundering through cast: the tainted value is
+        // not the cast's value argument.
+        " fn g(other: usize, index: i64) void {\n  const mixed = std.math.cast(u32, other).? + index;\n  const slot: u32 = @intCast(mixed);\n}",
+        // COMMENT-ONLY GUARD: the bound tests exist only inside a
+        // comment. A guard recognizer that does not strip comments lets
+        // the unvalidated narrowing through.
+        " fn h(index: i64) void {\n  // if (index < 0 or index >= len) return;\n  const slot: u32 = @intCast(index);\n}",
+        // ...and inside a block comment.
+        " fn k(index: i64) void {\n  /* if (index < 0 or index >= len) return; */\n  const slot: u32 = @intCast(index);\n}",
+        // EXPRESSION narrowing: the caller's unvalidated magnitude flows
+        // into the cast through arithmetic without any range decision —
+        // the laundered-local defect without the local.
+        " fn m(index: i64) void {\n  const slot: u32 = @intCast(index + 1);\n}",
     };
     for (planted_samples) |sample| {
         try std.testing.expect(findUnvalidatedNarrowing(sample) != null);
@@ -350,7 +504,6 @@ test "P0-03: the structural gate trips on a planted renamed narrowing site" {
         "const slot = std.math.cast(u32, index) orelse return error.OutOfRange;",
         "const other: u32 = @intCast(len);",
         "const wide: i64 = @intCast(countdown);",
-        "const slot: u32 = @intCast(index + 1);",
         "const named: u32 = @intCast(indexed);",
         // A local derived from something OTHER than a caller index is
         // still freely narrowable — taint must not leak to every binding.
