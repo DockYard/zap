@@ -23,6 +23,30 @@
 //! four adversarial listings that exposed the two holes are kept as
 //! permanent negative controls at the bottom of this file.
 //!
+//! SCOPE (deliberate, fail-closed): the obligation exists to prove that
+//! CALLER-SUPPLIED indices are validated in their original domain before
+//! every element access. Two access shapes sit outside it by design:
+//!   * COMPILE-TIME CONSTANT indices (`List.get(updated, 1)`): no caller
+//!     value exists to validate; the static bounds proof belongs to the
+//!     compiler's own compile-time checking. These are accepted when
+//!     every reaching definition of the scaled register is an immediate
+//!     (possibly through transparent arithmetic), and every path
+//!     terminates at one.
+//!   * CONSTANT-PLUS-RECEIVER-ARITHMETIC sites (the same literal index
+//!     adjusted by a `view.start` field load, e.g. `add w9, w9, #0x1`
+//!     after `ldr w9, [view, #0x18]`): the index is still not
+//!     caller-supplied, but the chain includes a receiver-state load
+//!     whose relationship to the access is the runtime's structural
+//!     invariant (`view.start <= len`), and the dominating decision is
+//!     emitted in an arithmetic formulation (`subs len,start` followed by
+//!     `cmp derived, #index+1`) rather than the direct sign-test +
+//!     full-width compare this analyzer recognizes. Modelling that
+//!     formulation soundly would require value analysis beyond this
+//!     module's scope, so these sites are reported UNPROVEN rather than
+//!     risk unsound acceptance — a fail-closed choice. Proof-cell
+//!     fixtures must therefore exercise get/set paths with the opaque
+//!     caller index, not literal indices through view-adjusted paths.
+//!
 //! This exists because a behavioral test can only ever SAMPLE inputs. A
 //! security contract of the form "the bounds check dominates the element
 //! access in every optimize mode" is a statement about the emitted code on
@@ -271,6 +295,104 @@ fn isCall(mnemonic: []const u8) bool {
 /// caller-saved register is therefore CUT at a call, which is the "call
 /// result" arm of the kill rule.
 const highest_call_clobbered_register: usize = 18;
+
+/// True when the site's scaled register is provably COMPILE-TIME
+/// CONSTANT: following the same reaching-definitions walk as the
+/// provenance analysis, every terminal definition in the chain is an
+/// immediate (`mov w9, #0x1`), and no definition is a load, a call
+/// result, or an unknown (a function parameter — no definition found at
+/// the entry boundary). Transparent definitions (copies, widenings,
+/// register arithmetic) are followed through. A constant index is not
+/// caller-supplied, so the runtime-validation obligation does not apply
+/// to it.
+fn scaledIndexIsCompileTimeConstant(
+    graph: *const ControlFlowGraph,
+    site_instruction_index: usize,
+) error{OutOfMemory}!bool {
+    const site = graph.instructions[site_instruction_index];
+    const scaled = scaledIndexAddressRegister(site.mnemonic, site.operands) orelse return false;
+    const allocator = graph.allocator;
+
+    const block_count = graph.block_leaders.len;
+    var predecessors = try allocator.alloc(std.ArrayListUnmanaged(usize), block_count);
+    defer {
+        for (predecessors) |*list| list.deinit(allocator);
+        allocator.free(predecessors);
+    }
+    for (predecessors) |*list| list.* = .empty;
+    for (graph.successors, 0..) |edges, from| {
+        var edge_iter = edges.iterator(.{});
+        while (edge_iter.next()) |to| try predecessors[to].append(allocator, from);
+    }
+
+    var visited: [32]std.DynamicBitSetUnmanaged = undefined;
+    for (&visited) |*set| set.* = try std.DynamicBitSetUnmanaged.initEmpty(allocator, block_count);
+    defer for (&visited) |*set| set.deinit(allocator);
+
+    const Query = struct { register: u8, at_instruction: usize };
+    var worklist: std.ArrayListUnmanaged(Query) = .empty;
+    defer worklist.deinit(allocator);
+    try worklist.append(allocator, .{ .register = scaled, .at_instruction = site_instruction_index });
+
+    var found_any_terminal = false;
+    while (worklist.pop()) |query| {
+        const block = graph.blockOfInstruction(query.at_instruction);
+        if (visited[query.register].isSet(block)) continue;
+        visited[query.register].set(block);
+
+        const block_leader_address = graph.block_leaders[block];
+        var block_start = query.at_instruction;
+        while (block_start > 0 and graph.block_of_instruction[block_start - 1] == block_leader_address) block_start -= 1;
+
+        var scan = query.at_instruction;
+        var definition_index: ?usize = null;
+        while (scan > block_start) {
+            scan -= 1;
+            const instruction = graph.instructions[scan];
+            if (definedRegisters(instruction.mnemonic, instruction.operands).isSet(query.register)) {
+                definition_index = scan;
+                break;
+            }
+        }
+
+        if (definition_index) |defined_at| {
+            const instruction = graph.instructions[defined_at];
+            const sources = sourceRegisters(instruction.mnemonic, instruction.operands);
+            if (loadsFromMemory(instruction.mnemonic) or isCall(instruction.mnemonic)) return false;
+            if (sources.count() == 0) {
+                // An immediate terminal: constant on this path.
+                found_any_terminal = true;
+                continue;
+            }
+            var source_iter = sources.iterator(.{});
+            while (source_iter.next()) |source| {
+                try worklist.append(allocator, .{ .register = @intCast(source), .at_instruction = defined_at });
+            }
+            continue;
+        }
+
+        if (predecessors[block].items.len == 0) {
+            // No definition and no predecessors: the register is a
+            // function parameter — an unknown runtime value, never a
+            // compile-time constant.
+            return false;
+        }
+        var pushed_any = false;
+        for (predecessors[block].items) |predecessor| {
+            if (visited[query.register].isSet(predecessor)) continue;
+            pushed_any = true;
+            const predecessor_leader = graph.block_leaders[predecessor];
+            var predecessor_end = graph.instructions.len;
+            while (predecessor_end > 0 and graph.block_of_instruction[predecessor_end - 1] != predecessor_leader) predecessor_end -= 1;
+            try worklist.append(allocator, .{ .register = query.register, .at_instruction = predecessor_end });
+        }
+        // A query that finds no definition and has nowhere left to look
+        // (a loop-carried value or a cycle with no terminal) is an
+        // unknown, not a constant.
+        if (!pushed_any) return false;
+    }
+    return found_any_terminal;
+}
 
 /// The set of registers whose value the scaled index at
 /// `site_instruction_index` provably DERIVES FROM, computed as a
@@ -731,6 +853,14 @@ fn siteIsGuarded(
     abort_blocks: []const usize,
 ) error{OutOfMemory}!bool {
     const site_block = graph.blockOfInstruction(site_instruction_index);
+    // A site whose scaled register is provably COMPILE-TIME CONSTANT is
+    // vacuously guarded: the value is not caller-supplied, so there is no
+    // original domain to validate at runtime — the static bounds proof is
+    // the compiler's own (a literal out-of-bounds index fails at compile
+    // time upstream). Example: `List.get(updated, 1)` lowers to
+    // `mov w9, #0x1` feeding the element address; requiring a runtime
+    // decision for it would report a violation on correct code.
+    if (try scaledIndexIsCompileTimeConstant(graph, site_instruction_index)) return true;
     // The guard is not required to name the site's own scaled register —
     // the value typically arrives through the `view.start + index`
     // adjustment — but it MUST name a register the scaled index provably
@@ -1285,6 +1415,53 @@ test "aarch64_cfg: provenance follows the real view-start adjustment" {
     const proof = try proveFullWidthGuardDominatesScaledIndexSites(&graph, "Kernel.raise_with_kind");
     try std.testing.expect(proof.holds());
     try std.testing.expectEqual(@as(usize, 1), proof.proven_sites);
+}
+
+test "aarch64_cfg: a compile-time constant index is vacuously proven; a mixed constant/load path is not" {
+    // The obligation validates CALLER-SUPPLIED indices. A literal index
+    // (`List.get(updated, 1)` lowering to `mov w9, #0x1`) has no caller
+    // domain to validate at runtime — the static bounds proof belongs to
+    // the compiler's own compile-time checking, not to a runtime decision
+    // the optimizer correctly elided. The first listing pins the constant
+    // case as PROVEN. The second keeps the honest side: one path defines
+    // the index by an immediate, the other by an unguarded load — the
+    // load path is caller data and must still be reported.
+    const allocator = std.testing.allocator;
+    const constant_listing =
+        "_prog.main:\n" ++
+        "0000000100000000\tmov\tw9, #0x1\n" ++
+        "0000000100000004\tmov\tx21, x20\n" ++
+        "0000000100000008\tadd\tx8, x21, w9, uxtw #3\n" ++
+        "000000010000000c\tldr\tx1, [x8, #0x10]\n" ++
+        "0000000100000010\tret\n" ++
+        "0000000100000014\tbl\t_zap_runtime.Kernel.raise_with_kind\n";
+    const mixed_listing =
+        "_prog.main:\n" ++
+        "0000000100000000\tcbz\tx11, 0x100000010\n" ++
+        "0000000100000004\tmov\tw9, #0x1\n" ++
+        "0000000100000008\tb\t0x100000014\n" ++
+        "000000010000000c\tnop\n" ++
+        "0000000100000010\tldr\tw9, [x19, #0x20]\n" ++
+        "0000000100000014\tmov\tx21, x20\n" ++
+        "0000000100000018\tadd\tx8, x21, w9, uxtw #3\n" ++
+        "000000010000001c\tldr\tx1, [x8, #0x10]\n" ++
+        "0000000100000020\tret\n" ++
+        "0000000100000024\tbl\t_zap_runtime.Kernel.raise_with_kind\n";
+
+    const constant_instructions = try parseListing(allocator, constant_listing, "_prog.main");
+    defer allocator.free(constant_instructions);
+    var constant_graph = try buildControlFlowGraph(allocator, constant_instructions);
+    defer constant_graph.deinit();
+    const constant_proof = try proveFullWidthGuardDominatesScaledIndexSites(&constant_graph, "Kernel.raise_with_kind");
+    try std.testing.expect(constant_proof.holds());
+
+    const mixed_instructions = try parseListing(allocator, mixed_listing, "_prog.main");
+    defer allocator.free(mixed_instructions);
+    var mixed_graph = try buildControlFlowGraph(allocator, mixed_instructions);
+    defer mixed_graph.deinit();
+    const mixed_proof = try proveFullWidthGuardDominatesScaledIndexSites(&mixed_graph, "Kernel.raise_with_kind");
+    try std.testing.expect(!mixed_proof.holds());
+    try std.testing.expect(mixed_proof.unproven_site != null);
 }
 
 test "aarch64_cfg: definition and source operands are classified per instruction family" {

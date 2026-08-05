@@ -8893,7 +8893,10 @@ test "P0-03: the mutation seam's bounds decision dominates every element access 
     // element address feeds a STORE (and, on the shared path, a victim
     // release and a retaining clone) rather than a load — the sites whose
     // unchanged-state-on-rejection invariant the in-process counter cells
-    // pin behaviorally.
+    // pin behaviorally. The read-back uses the SAME opaque caller index,
+    // because a literal index adjusted by `view.start` is outside the
+    // caller-supplied-index obligation and the analyzer reports that
+    // shape fail-closed (see the SCOPE note in src/aarch64_cfg.zig).
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const source =
@@ -8902,7 +8905,7 @@ test "P0-03: the mutation seam's bounds decision dominates every element access 
         \\    values = [10, 20, 30]
         \\    index = 1 - System.arg_count()
         \\    updated = List.set(values, index, 57005)
-        \\    IO.puts(Integer.to_string(List.get(updated, 1)))
+        \\    IO.puts(Integer.to_string(List.get(updated, index)))
         \\    0
         \\  }
         \\}
