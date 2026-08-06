@@ -6416,8 +6416,12 @@
           "evidence": "red at types.zig (258→2, 256→0 truncation proven); exact u32 arity against the registry key; test green"
         },
         "declaration_seizure": {
-          "state": "open",
-          "notes": "transactional declaration-namespace registry: reserve every same-kind claim before scope/type/default/import/backend mutation, in pre-expansion and final collection"
+          "state": "partial",
+          "commits": [
+            "1f9be86"
+          ],
+          "evidence": "empty-marker shadowing red-then-green (marker can no longer shadow an admitted owner by shape)",
+          "remaining": "same-kind claims across the full pipeline (pre-expansion vs final collection, macro-generated structs, dotted-name flattening) — the transactional registry must reserve claims atomically at both stages"
         },
         "alias_capture": {
           "state": "open",
@@ -6456,7 +6460,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: transactional declaration-namespace registry (declaration_seizure) with seizure/collision red fixtures.",
+        "next_action": "Continue declaration_seizure: audit pre-expansion and macro-generated collection paths for claims that bypass collectStruct, plus dotted-name flatten collisions.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
