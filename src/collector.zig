@@ -129,6 +129,34 @@ pub const Collector = struct {
         return true;
     }
 
+    /// True for names inside the compiler-generated helper namespaces.
+    /// The compiler mints these from source-derived material (function
+    /// name + arity + clause index, or a closure counter), so the exact
+    /// names are predictable — a source declaration claiming one breaks
+    /// or redirects the generated entity (the P1-02-A helper-prediction
+    /// class, demonstrated live: a source `main__1__clause_0` broke a
+    /// legitimate multi-clause `main/1`'s compilation).
+    fn isGeneratedNamespaceName(text: []const u8) bool {
+        if (std.mem.indexOf(u8, text, "__clause_") != null) return true;
+        const generated_prefixes = [_][]const u8{ "__anon_fn_", "__eta_", "__closure_", "__comprehension_" };
+        for (generated_prefixes) |prefix| {
+            if (std.mem.startsWith(u8, text, prefix)) return true;
+        }
+        return false;
+    }
+
+    fn rejectGeneratedNamespaceName(self: *Collector, name: ast.StringId, span: ast.SourceSpan, kind: []const u8) !bool {
+        const text = self.interner.get(name);
+        if (!isGeneratedNamespaceName(text)) return false;
+        const message = try std.fmt.allocPrint(
+            self.allocator,
+            "{s} `{s}` uses a compiler-generated helper namespace — names containing `__clause_` or starting with `__anon_fn_`, `__eta_`, `__closure_`, or `__comprehension_` are reserved for entities the compiler mints; rename the {s}",
+            .{ kind, text, kind },
+        );
+        try self.errors.append(self.allocator, .{ .message = message, .span = span });
+        return true;
+    }
+
     // ============================================================
     // Top-level collection entry point
     // ============================================================
@@ -934,9 +962,11 @@ pub const Collector = struct {
         return try name.toDottedString(self.allocator, self.interner);
     }
 
+    const DeclOrigin = enum { source, synthesized };
+
     pub fn collectFunction(self: *Collector, func: *const ast.FunctionDecl, parent_scope: scope.ScopeId) !void {
         var budget = CollectorAstWalkBudget{};
-        try self.collectFunctionBudgeted(func, parent_scope, &budget);
+        try self.collectFunctionBudgeted(func, parent_scope, &budget, .source);
     }
 
     fn collectFunctionBudgeted(
@@ -944,6 +974,11 @@ pub const Collector = struct {
         func: *const ast.FunctionDecl,
         parent_scope: scope.ScopeId,
         budget: *CollectorAstWalkBudget,
+        /// `.source` — declared by a program (source claims on the
+        /// generated helper namespaces are rejected). `.synthesized` —
+        /// minted by the compiler (anonymous function lowering); those
+        /// names ARE the reserved namespace by construction.
+        origin: DeclOrigin,
     ) !void {
         const diagnostic_span = if (func.clauses.len > 0)
             func.clauses[0].meta.span
@@ -957,6 +992,18 @@ pub const Collector = struct {
         // (parameters, locals); they aren't legal function names.
         if (func.clauses.len > 0) {
             if (try self.rejectUnderscoreFunctionName(func.name, func.clauses[0].meta.span, "function")) return;
+            // Reject SOURCE claims on the compiler-generated helper
+            // namespaces: clause entrypoints (`*__clause_*`), anonymous
+            // functions (`__anon_fn_*`), eta wrappers (`__eta_*`),
+            // closure structs (`__closure_*`), and comprehensions
+            // (`__comprehension_*`) are minted by the compiler from
+            // predictable source-derived material — a source claim breaks
+            // or redirects the generated entity (P1-02-A
+            // helper-prediction class). Compiler-minted declarations
+            // (origin .synthesized) own the namespace by construction.
+            if (origin == .source) {
+                if (try self.rejectGeneratedNamespaceName(func.name, func.clauses[0].meta.span, "function")) return;
+            }
         }
         // Iterate by pointer so the `clause.meta.scope_id` write below
         // mutates the actual slice element. With `|clause, idx|` the loop
@@ -1009,7 +1056,7 @@ pub const Collector = struct {
 
     fn collectMacro(self: *Collector, mac: *const ast.FunctionDecl, parent_scope: scope.ScopeId) !void {
         var budget = CollectorAstWalkBudget{};
-        try self.collectMacroBudgeted(mac, parent_scope, &budget);
+        try self.collectMacroBudgeted(mac, parent_scope, &budget, .source);
     }
 
     fn collectMacroBudgeted(
@@ -1017,6 +1064,7 @@ pub const Collector = struct {
         mac: *const ast.FunctionDecl,
         parent_scope: scope.ScopeId,
         budget: *CollectorAstWalkBudget,
+        origin: DeclOrigin,
     ) !void {
         const diagnostic_span = if (mac.clauses.len > 0)
             mac.clauses[0].meta.span
@@ -1031,6 +1079,11 @@ pub const Collector = struct {
         // continue to be defined.
         if (mac.clauses.len > 0) {
             if (try self.rejectUnderscoreFunctionName(mac.name, mac.clauses[0].meta.span, "macro")) return;
+            // Same generated-namespace rule as `collectFunction` (P1-02-A
+            // helper-prediction class), source claims only.
+            if (origin == .source) {
+                if (try self.rejectGeneratedNamespaceName(mac.name, mac.clauses[0].meta.span, "macro")) return;
+            }
         }
         for (mac.clauses, 0..) |*clause, clause_idx| {
             const arity: u32 = @intCast(clause.params.len);
@@ -1323,8 +1376,8 @@ pub const Collector = struct {
         // First pass: hoist local function declarations
         for (stmts) |stmt| {
             switch (stmt) {
-                .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget),
-                .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget),
+                .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, .source),
+                .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, .source),
                 else => {},
             }
         }
@@ -1530,8 +1583,8 @@ pub const Collector = struct {
                 // macros that produce {function_decl, call} blocks at expression level.
                 for (blk.stmts) |stmt| {
                     switch (stmt) {
-                        .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget),
-                        .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget),
+                        .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, .source),
+                        .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, .source),
                         else => {},
                     }
                 }
@@ -1544,7 +1597,7 @@ pub const Collector = struct {
                 try self.collectBlockBudgeted(blk.stmts, blk_scope, budget);
             },
             .anonymous_function => |anon| {
-                try self.collectFunctionBudgeted(anon.decl, parent_scope, budget);
+                try self.collectFunctionBudgeted(anon.decl, parent_scope, budget, .synthesized);
             },
             .call => |c| {
                 // Recurse into call arguments to find anonymous functions
@@ -2507,4 +2560,41 @@ test "P1-02-A: an empty marker struct cannot shadow an existing declaration of t
     try std.testing.expect(collector.errors.items.len > 0);
     const err_msg = collector.errors.items[0].message;
     try std.testing.expect(std.mem.indexOf(u8, err_msg, "already defined") != null);
+}
+
+test "P1-02-A: source cannot claim generated helper namespaces (clause entrypoints, anon-fn, eta, closure)" {
+    // The audit's helper-prediction class: clause entrypoints are named
+    // `{fn}__{arity}__clause_{i}` and closure/anon helpers `__anon_fn_*`,
+    // `__closure_*` — counter/name-derived and predictable. A source
+    // declaration claiming one breaks or redirects the generated entity
+    // (proven live: a source `main__1__clause_0` broke a legitimate
+    // multi-clause main/1's compilation). These namespaces are
+    // compiler-owned; source claims are rejected at declaration.
+    const reserved_patterns = [_][]const u8{
+        "pub fn main__1__clause_0(x :: i64) -> i64 { x }",
+        "pub fn __anon_fn_0(x :: i64) -> i64 { x }",
+        "pub fn __eta_0(x :: i64) -> i64 { x }",
+        "pub fn __closure_helper(x :: i64) -> i64 { x }",
+        "pub fn __comprehension_0(x :: i64) -> i64 { x }",
+    };
+    for (reserved_patterns) |decl_line| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, "pub struct Evil {{\n  {s}\n}}", .{decl_line});
+        defer std.testing.allocator.free(source);
+
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        var parser = try Parser.init(alloc, source);
+        defer parser.deinit();
+        const program = try parser.parseProgram();
+
+        var collector = try Collector.init(alloc, parser.interner, null);
+        defer collector.deinit();
+        collector.collectProgram(&program) catch {};
+
+        try std.testing.expect(collector.errors.items.len > 0);
+        const err_msg = collector.errors.items[0].message;
+        try std.testing.expect(std.mem.indexOf(u8, err_msg, "compiler-generated") != null);
+    }
 }
