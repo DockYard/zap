@@ -494,14 +494,16 @@ pub fn compilerIdentityDigestForPath(
 pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationInputs) !InvocationIdentity {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const identity_magic: u32 = 0x5a_49_44_32; // "ZID2"
-    // v5 (P0-08): the synthetic-source boundary was removed — synthetic
-    // modules are now injected as typed ZIR. The bump retires every
-    // snapshot whose artifacts were produced through the removed
-    // `zap_structs` reparsed-source path, so no pre-migration artifact
-    // written through that boundary can be reused. v4 (P2-R1/D6)
-    // folded the `-Ddebug-info=` and `-Dframe-pointers=` tags; v3
-    // (P2-J1) added the `-Druntime-concurrency=` override tri-state.
-    const identity_version: u16 = 5;
+    // v6 (P1-02-A): dotted struct-name symbol prefixes became injective
+    // (`Foo.Bar` joins with ".", never "_") — every artifact whose
+    // native symbols were produced through the underscore-flattened
+    // path is retired, so a pre-migration artifact with the colliding
+    // form can never be reused as authoritative. v5 (P0-08): the
+    // synthetic-source boundary was removed — synthetic modules are now
+    // injected as typed ZIR. v4 (P2-R1/D6) folded the `-Ddebug-info=`
+    // and `-Dframe-pointers=` tags; v3 (P2-J1) added the
+    // `-Druntime-concurrency=` override tri-state.
+    const identity_version: u16 = 6;
     hashBytes(&hasher, std.mem.asBytes(&identity_magic));
     hashBytes(&hasher, std.mem.asBytes(&identity_version));
     hashBytes(&hasher, inputs.build_source);
