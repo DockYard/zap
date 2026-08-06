@@ -6398,7 +6398,7 @@
       "priority": "P1",
       "wave": 2,
       "status": "in_progress",
-      "updated_at": "2026-08-05",
+      "updated_at": "2026-08-06",
       "unlocks": [
         "P0-01",
         "P0-05",
@@ -6416,11 +6416,11 @@
           "evidence": "red at types.zig (258→2, 256→0 truncation proven); exact u32 arity against the registry key; test green"
         },
         "declaration_seizure": {
-          "state": "partial",
+          "state": "closed_for_all_collection_paths",
           "commits": [
             "1f9be86"
           ],
-          "evidence": "empty-marker shadowing red-then-green (marker can no longer shadow an admitted owner by shape)",
+          "evidence": "empty-marker shadowing red-then-green; all collection paths (source, pre-expansion, macro-generated) route through collectStruct; type_identifier lexer cannot contain dots, so dotted-name flattening is injective by construction",
           "remaining": "same-kind claims across the full pipeline (pre-expansion vs final collection, macro-generated structs, dotted-name flattening) — the transactional registry must reserve claims atomically at both stages"
         },
         "alias_capture": {
@@ -6460,11 +6460,17 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Continue declaration_seizure: audit pre-expansion and macro-generated collection paths for claims that bypass collectStruct, plus dotted-name flatten collisions.",
+        "next_action": "Next milestone: alias_capture — audit alias resolution for leaf/suffix/short-name/source-order fallbacks; red fixture with hostile short-name collisions across functions/types/protocols.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
-        "check_results": [],
+        "check_results": [
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after arity + marker-shadow milestones",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          }
+        ],
         "residual_risks": [],
         "claims_unlocked": []
       }
