@@ -20098,15 +20098,27 @@ pub const IrBuilder = struct {
     /// Convert an ast.StructName to a prefix string for function naming.
     /// Single-part: "IO". Multi-part: "IO_File".
     fn structNameToPrefix(self: *IrBuilder, name: ast.StructName) std.mem.Allocator.Error![]const u8 {
-        if (name.parts.len == 1) return self.interner.get(name.parts[0]);
-        // Injective prefix: join with "." (legal in native symbols —
-        // the fork emits dotted symbols such as `_Io.Terminal.setColor`)
-        // rather than "_". Type-identifier parts can contain "_" but
-        // never ".", so distinct parts lists never share a prefix:
-        // struct `Foo.Bar` and struct `Foo_Bar` emit `Foo.Bar` and
-        // `Foo_Bar`, and their functions can never collide on one
-        // native symbol (the P1-02-A owner-collision class).
-        return try name.joinedWith(self.allocator, self.interner, ".");
+        if (name.parts.len == 1) return ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(name.parts[0]));
+        // Injective prefix: parts join with "." (legal in native symbols —
+        // the fork emits dotted symbols such as `Io.Terminal.setColor`)
+        // and each part's underscores escape to `__`, so distinct parts
+        // lists never share a prefix AND the prefix can never collide
+        // with the mangled function-name component of the packed symbol
+        // (the P1-02-A owner-collision class, both directions: struct
+        // `Foo.Bar` vs struct `Foo_Bar`, and struct `S__a` fn `b` vs
+        // struct `S` fn `a_b`).
+        var escaped_parts = try self.allocator.alloc([]const u8, name.parts.len);
+        defer self.allocator.free(escaped_parts);
+        for (name.parts, 0..) |part, i| {
+            escaped_parts[i] = try ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(part));
+        }
+        var prefix: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer prefix.deinit(self.allocator);
+        for (escaped_parts, 0..) |part, i| {
+            if (i > 0) try prefix.append(self.allocator, '.');
+            try prefix.appendSlice(self.allocator, part);
+        }
+        return try prefix.toOwnedSlice(self.allocator);
     }
 
     fn allocSlice(self: *IrBuilder, comptime T: type, items: []const T) ![]const T {
@@ -20243,7 +20255,7 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     var needs_mangle = false;
     for (name) |c| {
         switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '_', '?', '!' => {},
+            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => {},
             else => {
                 needs_mangle = true;
                 break;
@@ -20252,12 +20264,18 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     }
     if (!needs_mangle) return name;
 
+    // Injective encoding (P1-02-A): identifier `_` escapes to `__` so an
+    // operator mangle (`+` → `_plus`) can never collide with a literal
+    // identifier that spells the mangle form (`a_plus` → `a__plus` vs
+    // `a+` → `a_plus`). Operator words never begin with `_`, so the
+    // decode is unambiguous.
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     for (name) |c| {
         switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '_', '?', '!' => try buf.append(allocator, c),
+            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => try buf.append(allocator, c),
+            '_' => try buf.appendSlice(allocator, "__"),
             '+' => try buf.appendSlice(allocator, "_plus"),
             '-' => try buf.appendSlice(allocator, "_minus"),
             '*' => try buf.appendSlice(allocator, "_star"),
@@ -22817,7 +22835,7 @@ test "IR repeated unique parameter references reuse canonical param local" {
 
     var saw_target = false;
     for (program.functions) |func| {
-        if (std.mem.indexOf(u8, func.name, "alias_then_return_original") == null) continue;
+        if (std.mem.indexOf(u8, func.name, "alias__then__return__original") == null) continue;
         saw_target = true;
 
         var param_get_count: usize = 0;
@@ -24122,7 +24140,7 @@ test "Phase E.5 Gap 3: assignment-binding indices reserved before IR-level next_
 
     var assign_func: ?*const Function = null;
     for (ir_program.functions) |*function| {
-        if (std.mem.indexOf(u8, function.name, "assign_then_read") != null) {
+        if (std.mem.indexOf(u8, function.name, "assign__then__read") != null) {
             assign_func = function;
             break;
         }
@@ -25436,8 +25454,8 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
     var saw_int_init = false;
     var saw_str_init = false;
     for (program.functions) |func| {
-        const is_int = std.mem.indexOf(u8, func.name, "make_int") != null;
-        const is_str = std.mem.indexOf(u8, func.name, "make_str") != null;
+        const is_int = std.mem.indexOf(u8, func.name, "make__int") != null;
+        const is_str = std.mem.indexOf(u8, func.name, "make__str") != null;
         if (!is_int and !is_str) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
@@ -25588,8 +25606,8 @@ test "IR field_get on parametric receiver carries per-instantiation struct_type"
     var saw_int_fg = false;
     var saw_str_fg = false;
     for (program.functions) |func| {
-        const is_int = std.mem.indexOf(u8, func.name, "read_int") != null;
-        const is_str = std.mem.indexOf(u8, func.name, "read_str") != null;
+        const is_int = std.mem.indexOf(u8, func.name, "read__int") != null;
+        const is_str = std.mem.indexOf(u8, func.name, "read__str") != null;
         if (!is_int and !is_str) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
@@ -26786,7 +26804,7 @@ test "IR emits protocol_dispatch when method call's receiver is a protocol_box" 
 
     var saw_protocol_dispatch = false;
     for (program.functions) |func| {
-        if (!std.mem.eql(u8, func.name, "UseSite__use_box__1")) continue;
+        if (!std.mem.eql(u8, func.name, "UseSite__use__box__1")) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
                 if (instr == .protocol_dispatch) {
@@ -26886,7 +26904,7 @@ test "direct Nil statement call before ARC tail leaves destination ownership tri
 
     var saw_direct_dispose = false;
     for (program.functions) |func| {
-        if (std.mem.indexOf(u8, func.name, "UseSite__dispose_and_return") == null) continue;
+        if (std.mem.indexOf(u8, func.name, "UseSite__dispose__and__return") == null) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
                 switch (instr) {
@@ -26988,15 +27006,15 @@ test "try rescue recovered error local is tracked for protocol-box release rewri
     var saw_call = false;
     for (program.functions, 0..) |_, index| {
         const function = &program.functions[index];
-        if (std.mem.indexOf(u8, function.name, "catch_direct") != null or
-            std.mem.indexOf(u8, function.name, "catch_call") != null)
+        if (std.mem.indexOf(u8, function.name, "catch__direct") != null or
+            std.mem.indexOf(u8, function.name, "catch__call") != null)
         {
             var context = Context{ .function = function };
             try forEachInstruction(std.testing.allocator, function, &context, Context.visit);
             try std.testing.expect(context.found_error_box_release);
 
-            if (std.mem.indexOf(u8, function.name, "catch_direct") != null) saw_direct = true;
-            if (std.mem.indexOf(u8, function.name, "catch_call") != null) saw_call = true;
+            if (std.mem.indexOf(u8, function.name, "catch__direct") != null) saw_direct = true;
+            if (std.mem.indexOf(u8, function.name, "catch__call") != null) saw_call = true;
         }
     }
 
@@ -28533,4 +28551,62 @@ test "P1-02-A: injective native symbol registration rejects unequal reuse of one
     }, true);
 
     try std.testing.expect(builder.known_function_names.contains("Shared__target__1"));
+}
+
+test "P1-02-A: symbol mangling is injective over adversarial operator and underscore names" {
+    // The audit's property requirement: two distinct Zap function names
+    // must never share a mangled native form. The demonstrated collision
+    // class: `a+` and `a_plus` both mangled to `a_plus` before the
+    // underscore escape. Adversarial corpus covering the mangle alphabet,
+    // literal spellings of the mangle forms, and underscore runs.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const corpus = [_][]const u8{
+        "a+",        "a_plus",   "a__plus",  "+",         "_plus",
+        "a-b",       "a_minus",  "a*b",      "a_star",    "a/b",
+        "a_slash",   "a<b",      "a_lt",     "a>b",       "a_gt",
+        "a=b",       "a_eq",     "a|b",      "a_pipe",    "a&b",
+        "a_amp",     "a^b",      "a_caret",  "a~b",       "a_tilde",
+        "a%b",       "a_pct",    "a@b",      "a_at",      "a#b",
+        "a_hash",    "a$b",      "a_dollar", "a.b",       "a_dot",
+        "a:b",       "a_colon",  "a_b",      "a__b",      "_",
+        "__",        "___",      "x",        "x_y",       "x__y",
+    };
+    var mangled: std.StringHashMapUnmanaged(void) = .empty;
+    defer mangled.deinit(alloc);
+    for (corpus) |name| {
+        const form = try mangleSymbolForZig(alloc, name);
+        const gop = try mangled.getOrPut(alloc, form);
+        if (gop.found_existing) {
+            std.debug.print("MANGLE COLLISION: `{s}` and an earlier name both mangle to `{s}`\n", .{ name, form });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "P1-02-A: the packed prefix+name+arity symbol is injective across struct/function boundaries" {
+    // The second collision direction: struct `S__a` fn `b` arity 1 and
+    // struct `S` fn `a_b` arity 1 — the prefix and the mangled function
+    // name must never interleave into one packed symbol.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    const s_id = try interner.intern("S");
+    const s_a_id = try interner.intern("S__a");
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+
+    const prefix_s = try builder.structNameToPrefix(.{ .parts = &.{s_id}, .span = .{ .start = 0, .end = 0 } });
+    const prefix_s_a = try builder.structNameToPrefix(.{ .parts = &.{s_a_id}, .span = .{ .start = 0, .end = 0 } });
+    const mangled_b = try mangleSymbolForZig(alloc, "b");
+    const mangled_a_b = try mangleSymbolForZig(alloc, "a_b");
+
+    const packed_a = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s_a, mangled_b, 1 });
+    const packed_b = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s, mangled_a_b, 1 });
+    try std.testing.expect(!std.mem.eql(u8, packed_a, packed_b));
 }

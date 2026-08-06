@@ -9319,11 +9319,23 @@ pub const HirBuilder = struct {
     }
 
     fn structNameToString(self: *const HirBuilder, name: ast.StructName) ![]const u8 {
-        if (name.parts.len == 1) return self.interner.get(name.parts[0]);
-        // Injective dotted form — matches structNameToPrefix in ir.zig
-        // (P1-02-A owner-collision fix): segment names can contain "_"
-        // but never ".", so distinct names never share a symbol prefix.
-        return try name.joinedWith(self.allocator, self.interner, ".");
+        if (name.parts.len == 1) return ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(name.parts[0]));
+        // Injective dotted+escaped form — matches structNameToPrefix in
+        // ir.zig (P1-02-A owner-collision fix): segment names can
+        // contain "_" but never ".", and their underscores escape, so
+        // distinct names never share a symbol prefix or a packed symbol.
+        var escaped_parts = try self.allocator.alloc([]const u8, name.parts.len);
+        defer self.allocator.free(escaped_parts);
+        for (name.parts, 0..) |part, i| {
+            escaped_parts[i] = try ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(part));
+        }
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer joined.deinit(self.allocator);
+        for (escaped_parts, 0..) |part, i| {
+            if (i > 0) try joined.append(self.allocator, '.');
+            try joined.appendSlice(self.allocator, part);
+        }
+        return try joined.toOwnedSlice(self.allocator);
     }
 
     fn structNameMatchesText(self: *const HirBuilder, name: ast.StructName, text: []const u8) !bool {
