@@ -6438,7 +6438,7 @@
         },
         "owner_collision": {
           "state": "fixed",
-          "evidence": "injectivity red-then-green over [Foo,Bar] vs [Foo_Bar]; all three underscore joiners (ir/hir/monomorphize) unified to the injective dotted form; full suite exit 0 — including the previously-failing cache_correctness test, whose undeclared-identifier error was the underscore/dotted form mismatch itself"
+          "evidence": "injectivity proven BOTH directions: dotted part join (Foo.Bar vs Foo_Bar) AND underscore escape in mangling + prefixes (a+ vs a_plus, S__a fn b vs S fn a_b); property tests over adversarial corpus; identity_version 7; full suite exit 0"
         },
         "module_overwrite": {
           "state": "mitigated_by_P0-08",
@@ -6466,7 +6466,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: the PRIMARY ID-binding follow-up for generated call sites (closures/eta/comprehensions bind to compiler-owned IDs directly rather than counter names), then the cache property-test matrix; then P1-02-A verification review and merge.",
+        "next_action": "Remaining: cache property-test matrix (order/dependency-order/macro-order/warm/incremental/encoding), the PRIMARY ID-binding for generated call sites (closure calls are already value-bound — verify the clause-entrypoint dispatch path), then P1-02-A verification review and merge.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6504,6 +6504,11 @@
           {
             "check": "full_suite",
             "result": "exit 0 at HEAD after identity v6 bump",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after injective mangling end to end (identity v7)",
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
