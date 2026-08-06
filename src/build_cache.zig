@@ -3185,3 +3185,88 @@ test "P4J2: hashDirectoryListing frees duplicated entry paths when append fails"
         .{dir_path},
     );
 }
+
+test "P1-02-A: invocation identity is order-invariant for build opts and injective over distinct inputs" {
+    // The audit's cache property matrix: the identity key must be
+    // invariant under build-opt ORDER (sorted before folding) and
+    // injective over every distinct input set (length-prefixed framing
+    // means distinct inputs never interleave into one stream). A key
+    // collision between distinct invocations would false-hit a snapshot
+    // and consume the wrong artifact as authoritative.
+    const alloc = std.testing.allocator;
+    const base: InvocationInputs = .{
+        .build_source = "pub struct B {}",
+        .project_root = "/tmp/proj",
+        .target_name = "app",
+        .build_opts = &.{ .{ .key = "zeta", .value = "1" }, .{ .key = "alpha", .value = "2" } },
+        .zig_lib_dir = "/lib/zig",
+        .zig_lib_identity_digest = [_]u8{1} ** 32,
+        .compiler_identity_digest = [_]u8{2} ** 32,
+    };
+
+    // Order invariance: the same opt list reversed keys identically.
+    var reversed = base;
+    reversed.build_opts = &.{ .{ .key = "alpha", .value = "2" }, .{ .key = "zeta", .value = "1" } };
+    const key_base = try hashInvocationIdentity(alloc, base);
+    const key_reversed = try hashInvocationIdentity(alloc, reversed);
+    try std.testing.expect(std.mem.eql(u8, &key_base, &key_reversed));
+
+    // Injectivity over an adversarial corpus of single-field deltas:
+    // each must produce a DISTINCT key from the base.
+    const deltas = [_]struct {
+        build_source: ?[]const u8 = null,
+        project_root: ?[]const u8 = null,
+        target_name: ?[]const u8 = null,
+        opts: ?[]const BuildOpt = null,
+        optimize: ?u8 = null,
+        arc: ?bool = null,
+        zap_lib: ?[]const u8 = null,
+        zig_lib: ?[]const u8 = null,
+        arch: ?[]const u8 = null,
+        os: ?[]const u8 = null,
+    }{
+        .{ .build_source = "pub struct C {}" },
+        .{ .build_source = "pub struct B { }" },
+        .{ .project_root = "/tmp/proj2" },
+        .{ .target_name = "app2" },
+        .{ .opts = &.{ .{ .key = "zeta", .value = "1" } } },
+        .{ .opts = &.{ .{ .key = "zeta", .value = "2" }, .{ .key = "alpha", .value = "2" } } },
+        .{ .opts = &.{ .{ .key = "zeta", .value = "12" }, .{ .key = "alpha", .value = "2" } } },
+        .{ .opts = &.{ .{ .key = "alpha", .value = "2" }, .{ .key = "zeta", .value = "1" }, .{ .key = "mid", .value = "3" } } },
+        .{ .optimize = 2 },
+        .{ .arc = true },
+        .{ .zap_lib = "/lib/zap" },
+        .{ .zig_lib = "/lib/zig2" },
+        .{ .arch = "x86_64" },
+        .{ .os = "linux" },
+    };
+    for (deltas, 0..) |delta, i| {
+        var variant = base;
+        if (delta.build_source) |v| variant.build_source = v;
+        if (delta.project_root) |v| variant.project_root = v;
+        if (delta.target_name) |v| variant.target_name = v;
+        if (delta.opts) |v| variant.build_opts = v;
+        if (delta.optimize) |v| variant.overrides.optimize = v;
+        if (delta.arc) |v| variant.collect_arc_stats = v;
+        if (delta.zap_lib) |v| variant.zap_lib_dir = v;
+        if (delta.zig_lib) |v| variant.zig_lib_dir = v;
+        if (delta.arch) |v| variant.host_arch = v;
+        if (delta.os) |v| variant.host_os = v;
+        const key_variant = try hashInvocationIdentity(alloc, variant);
+        if (std.mem.eql(u8, &key_base, &key_variant)) {
+            std.debug.print("CACHE KEY COLLISION: delta {d} produced the base key\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Framing injectivity: a key/value boundary split can't interleave.
+    // [{"ab","c"}] must not collide with [{"a","bc"}] — the length
+    // prefixes make the streams distinct.
+    var boundary_a = base;
+    boundary_a.build_opts = &.{.{ .key = "ab", .value = "c" }};
+    var boundary_b = base;
+    boundary_b.build_opts = &.{.{ .key = "a", .value = "bc" }};
+    const key_a = try hashInvocationIdentity(alloc, boundary_a);
+    const key_b = try hashInvocationIdentity(alloc, boundary_b);
+    try std.testing.expect(!std.mem.eql(u8, &key_a, &key_b));
+}

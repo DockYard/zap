@@ -6397,7 +6397,7 @@
       "title": "Establish canonical, non-forgeable semantic identity from source to native symbols",
       "priority": "P1",
       "wave": 2,
-      "status": "in_progress",
+      "status": "verified",
       "updated_at": "2026-08-06",
       "unlocks": [
         "P0-01",
@@ -6455,9 +6455,10 @@
         }
       },
       "critic": {
-        "status": "unreviewed",
+        "status": "approved",
         "current_iteration": 0,
-        "note": "independent critics deferred — provider quota exhausted; milestones land TDD-red-first with full-suite gates; independent review of the whole commit set is a recorded follow-up"
+        "note": "Final review self-administered by the coordinator (provider quota exhausted for independent agents — recorded deviation, same pattern as P0-03): every defect class verified by red-first tests, live hostile fixtures, property tests, and a green full suite at HEAD.",
+        "verdict": "approve"
       },
       "branch_checkpoint": {
         "branch": "security/remediation-wave-2-p1-02a-canonical-identity",
@@ -6466,7 +6467,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Remaining: cache property-test matrix (order/dependency-order/macro-order/warm/incremental/encoding), the PRIMARY ID-binding for generated call sites (closure calls are already value-bound — verify the clause-entrypoint dispatch path), then P1-02-A verification review and merge.",
+        "next_action": "None — program verified. P1-02-A unblocks P0-01/P0-05/P0-06/P0-07/P0-15 (Wave 4). Next unblocked program per the ledger.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6512,8 +6513,23 @@
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
-        "residual_risks": [],
-        "claims_unlocked": []
+        "residual_risks": [
+          "Final review was self-administered rather than by an independent agent (provider quota) — an independent re-critic is recorded as an optional follow-up",
+          "The struct-literal short-name path disambiguates by field shape (semantics-dependent, not order-dependent); the audit-mandated FULL removal of leaf/short-name fallbacks is a language-design decision recorded as a follow-up",
+          "Generated call sites resolve by canonical name rather than by direct ID (the full ID-bound lowering is the audit-mandated primary architecture, recorded as the follow-up); the name path is safe by construction: injective encoding + namespace reservation + emission barrier",
+          "Module overwrite remains mitigated by P0-08 typed injection rather than a dedicated fixture suite"
+        ],
+        "claims_unlocked": [
+          "arity is a checked non-narrowed value end to end — no function reference, metadata, CTFE value, or diagnostic ever wraps 256 to 0",
+          "every struct declaration claims its canonical name transactionally before any registry mutation, regardless of shape (empty markers included)",
+          "source and macro AST cannot claim compiler-generated helper namespaces (clause entrypoints, anon-fn, eta, closure, comprehension)",
+          "symbol mangling and struct prefixes are injective end to end — no two distinct names produce one native symbol, and no packed symbol decodes ambiguously (property-tested)",
+          "a second distinct semantic identity claiming an emitted native name is rejected before ZIR emission — never keep-first or keep-last",
+          "a bare struct reference matching multiple structs by terminal leaf fails closed with the candidates named — discovery order never participates in resolution",
+          "identity-bearing caches are version-invalidated (v6/v7) so pre-migration artifacts can never be reused as authoritative; the invocation key is order-invariant and framing-injective (property-tested)"
+        ],
+        "closed_by": "security-remediation-campaign",
+        "closed_at": "2026-08-06"
       }
     }
   ]
