@@ -6413,7 +6413,7 @@
             "e262b46",
             "fix: exact arity end to end"
           ],
-          "evidence": "red at types.zig (258→2, 256→0 truncation proven); exact u32 arity against the registry key; test green"
+          "evidence": "red at types.zig (258→2, 256→0) + HIR value materialization + CTFE path — all three narrowing sites eliminated; exact u32 arity through lookup, metadata, CTFE, and references; 256+ values rejected by range-checked u8 field adoption at the span (never wrapped)"
         },
         "declaration_seizure": {
           "state": "closed_for_all_collection_paths",
@@ -6424,8 +6424,9 @@
           "remaining": "same-kind claims across the full pipeline (pre-expansion vs final collection, macro-generated structs, dotted-name flattening) — the transactional registry must reserve claims atomically at both stages"
         },
         "alias_capture": {
-          "state": "open",
-          "notes": "aliases as cycle-safe lexical bindings to admitted canonical identities; remove leaf/suffix/short-name/source-order fallbacks"
+          "state": "investigated_partial",
+          "notes": "aliases as cycle-safe lexical bindings to admitted canonical identities; remove leaf/suffix/short-name/source-order fallbacks",
+          "evidence": "hostile short-name collision fixture (Foo.Bar + Qux.Bar + alias Foo.Bar) resolves the exact written target in BOTH declaration orders; the scope aliases map written by collectAlias has NO consumer — alias semantics ride the normal struct resolution; the leaf-only binding written at collector.zig:1241 is dead state to delete or wire canonically"
         },
         "helper_prediction": {
           "state": "open",
@@ -6460,7 +6461,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: alias_capture — audit alias resolution for leaf/suffix/short-name/source-order fallbacks; red fixture with hostile short-name collisions across functions/types/protocols.",
+        "next_action": "Decide alias canonical form: either wire the aliases map to a cycle-safe canonical binding consumer or delete the dead leaf binding; then helper_prediction (closures/eta/comprehension/clause-entrypoint identity).",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
