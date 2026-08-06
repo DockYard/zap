@@ -4988,9 +4988,9 @@
       "title": "Guarantee stack-clash protection for every fiber-executed object",
       "priority": "P0",
       "wave": 5,
-      "status": "planned",
+      "status": "test-red",
       "owner": null,
-      "updated_at": "2026-07-31",
+      "updated_at": "2026-08-06",
       "audit_refs": {
         "roadmap_ids": [
           "RM17-002"
@@ -5047,38 +5047,94 @@
           "zap": "c9ce82ac6d1556c19693b77b4e71e891111977eb",
           "zig_fork": "59fce2f5b430df89f96b6954dfd239e36123a93f"
         },
-        "commit_sets": [],
-        "active_commit_set_id": null,
+        "commit_sets": [
+          {
+            "id": "P0-14-CS-01",
+            "created_at": "2026-08-06",
+            "zap_commits": [
+              "e8970ac"
+            ],
+            "fork_commits": [
+              "36b3bd4993"
+            ],
+            "dependency_commits": [],
+            "atomicity": "test-red milestone: fork red tests committed first (fork_order: generic fork mechanics before Zap consumer), Zap red tests second, this ledger checkpoint third. No behavior change in either repo — every commit adds only failing tests and their build wiring.",
+            "compatibility_state": "test_red_only (both repos behave identically to base except for the committed failing tests; the fork's `zig build test-unit -Dtest-filter=P0-14` fails 6, the Zap kernel suite fails 4 per optimize half, and the new standing gate fails with 30 violations — the expected red state)",
+            "summary": "P0-14 red tests. FORK (36b3bd4993): new src/stack_probing_test.zig reached from the src/main.zig test block — supportsStackProbing must admit aarch64 under stage2_llvm; Package.Module.create must honour explicit and inherited stack_check on aarch64 in all four optimize modes (LLVM backend pinned via `use_llvm = true` + `emit_bin = false` so the cell cannot pass by selecting the self-hosted backend, which already supports probing); codegen/llvm.zig must emit probe-stack=\"inline-asm\" plus an explicit stack-probe-size with __zig_probe_stack as a negative control; zir_api must expose a StackCheckPolicy carrier (INV-3/DEFECT-7); and emitted-instruction cells driving zap_fork_compile_zig_to_object — the same in-process primitive that builds Zap's kernel object, so the cells exercise the source tree rather than an installed compiler — assert a probe touch on every deep frame, no SP step above the 4096 stride, and byte-identical output for sub-stride frames, across Debug/ReleaseSafe/ReleaseFast/ReleaseSmall on aarch64-macos, aarch64-linux-gnu and x86_64-linux-gnu. Cells that must NAME the absent API are guarded on a comptime @hasDecl flag so its absence is a reported failure rather than a compile error that would stop the other cells reporting. ZAP: new src/runtime/concurrency/stack_clash_test.zig (aggregated from concurrency.zig) proves the boundary by CONSTRUCTION rather than by crashing — it plants a canary in the neighbour's stack and performs the over-guard write from a REAL fiber, so a pass means the guard stopped it and a failure names the corrupted bytes; it searches a batch of 8 acquisitions for an adjacent pair rather than trusting one pair, so the security cells cannot silently degrade to a skip; and it demands StackPool.verifyGuardProtection (INV-9) and fiber_context.stackCheckPolicyOfRunningImage (INV-7) as fail-closed admission gates. New tools/fiber_stack_probing_gate_test.zig, wired into `zig build test` in the shape of the P0-03 narrowing gate, compiles the kernel unit and fails on any SP decrement EXCEEDING the 4096-byte minimum guard (a step OF exactly one stride is what the compliant probe loop itself emits and is correctly accepted) or any runtime-sized SP move in a function with no probe touch; its own decoder and five positive/negative control listings are asserted so the gate cannot pass vacuously."
+          }
+        ],
+        "active_commit_set_id": "P0-14-CS-01",
         "last_good_commit_set_id": null,
-        "checkpoint_state": "unstarted",
+        "checkpoint_state": "test_red",
         "checkpoint_required_before_context_boundary": true
       },
-      "repro_cases": [],
+      "repro_cases": [
+        {
+          "id": "P0-14-REPRO-AARCH64-PROBING-REFUSED",
+          "defect": "DEFECT-1: target.zig:298 `supportsStackProbing` admits `stage2_llvm` only for x86/x86_64, so Package/Module.zig:266 returns `error.StackCheckUnsupportedByTarget` on an explicit aarch64 request and silently pins `stack_check = false` when the value is inherited. aarch64-macos is the primary target, so stack probing there is structurally unreachable, not merely weak.",
+          "state": "open",
+          "command": "zig build-obj probe.zig -target aarch64-macos -O ReleaseFast -fstack-check (fork zig-out/bin/zig)",
+          "observation": "error: unable to create module 'probe': the selected target does not support stack checking. Without the flag, a 96 KiB frame compiles to `sub sp, sp, #0x18, lsl #12` followed immediately by `strb w0, [sp]` — 24 probe strides jumped, then a store, zero probes (confirmed 2026-08-06, aarch64-macos).",
+          "evidence_commit": "36b3bd4993"
+        },
+        {
+          "id": "P0-14-REPRO-AARCH64-ATTRIBUTE-ABORTS",
+          "defect": "DEFECT-2: codegen/llvm.zig:1285 emits `probe-stack=\"__zig_probe_stack\"`. LLVM's AArch64 backend accepts only `probe-stack=\"inline-asm\"`, and the named symbol is defined by lib/compiler_rt/stack_probe.zig for `.x86`/`.x86_64` only — so on the primary target the spelling is both fatal and undefined. Fixing DEFECT-1 alone would turn a silent gap into a compiler abort.",
+          "state": "open",
+          "command": "llc -mtriple=aarch64-apple-macosx11.0.0 -O2 on a function carrying probe-stack=\"__zig_probe_stack\"",
+          "observation": "LLVM ERROR: Unsupported stack probing method. The same function with probe-stack=\"inline-asm\" + stack-probe-size=\"4096\" lowers correctly to `sub x9, sp, #24, lsl #12` / `sub sp, sp, #1, lsl #12` / `cmp sp, x9` / `str xzr, [sp]` / `b.ne` — and on x86_64-unknown-linux-gnu to `subq $4096, %rsp` / `movq $0, (%rsp)` / `cmpq` / `jne`, so ONE spelling serves the whole matrix (confirmed 2026-08-06).",
+          "evidence_commit": "36b3bd4993"
+        },
+        {
+          "id": "P0-14-REPRO-LIVE-CROSS-FIBER-CLASH",
+          "defect": "DEFECT-3: pooled fiber stacks are mapped back-to-back with a zero-byte gap and a single-page guard, so one over-guard SP step lands in the neighbour's live stack. This is the exploitation primitive the other defects create.",
+          "state": "open",
+          "command": "zig build test-kernel -Dtest-filter=\"P0-14\" (Zap, aarch64-macos)",
+          "observation": "A REAL fiber (fiber_context.init + resumeFiber on a pooled guard-paged stack) writing at `high.usable().ptr - (guard_length + 64)` overwrote the ADJACENT stack's canary at `low.top() - 64`: 0xdeadbeefcafef00d -> 0x4141414141414141, with no fault, no panic and no diagnostic. The 34-guard-page (557056-byte) `crypto.tls.Server.init` step reproduces identically (confirmed 2026-08-06, Debug and ReleaseFast).",
+          "evidence_commit": "e8970ac"
+        },
+        {
+          "id": "P0-14-REPRO-KERNEL-OBJECT-OVER-GUARD-FRAMES",
+          "defect": "DEFECT-4: the shipped concurrency-kernel object contains functions whose single SP decrement exceeds the guard, all reachable from fiber-executed code driven by REMOTE TLS handshake input on 1 MiB production fiber stacks (abi.zig:1089).",
+          "state": "open",
+          "command": "zig test tools/fiber_stack_probing_gate_test.zig --test-filter \"no fiber-executed function\" (ZAP_GATE_ZIG_EXE=<fork zig>)",
+          "observation": "30 unprobed over-guard SP steps against the 4096-byte minimum guard. Worst: crypto.tls.Server.init 557056 bytes (136 strides) at 0x516c0; crypto.tls.Client.init 126976; Client.CertificatePublicKey.verifySignature 102400; five Server.sendEncryptedFlight__anon_* at 32768; crypto.ff.Modulus(4096).powWithEncodedExponent 32768 (confirmed 2026-08-06, ReleaseFast, aarch64-macos).",
+          "evidence_commit": "e8970ac"
+        },
+        {
+          "id": "P0-14-REPRO-NO-ADMISSION-GATES",
+          "defect": "DEFECT-5 + DEFECT-7: StackPool.acquire mprotects the guard and returns the stack without ever asking the OS whether the region is PROT_NONE (the `readRegionProtection` query exists only inside the test block, stack_pool.zig:761-822); neither StackPool nor fiber_context.init records or checks any stack-check policy; and zir_api.zig has no ABI carrier for such a policy at all, so INV-3 is structurally unreachable.",
+          "state": "open",
+          "command": "zig build test-kernel -Dtest-filter=\"P0-14\" (Zap) and zig build test-unit -Dtest-filter=\"P0-14\" (fork)",
+          "observation": "Zap: `StackPool.verifyGuardProtection` and `fiber_context.stackCheckPolicyOfRunningImage` do not exist — an unverified guard and an unprobed object are both admitted silently. Fork: `zir_api.StackCheckPolicy` does not exist and `zap_fork_compile_zig_to_object` takes no stack-check parameter, so the kernel object cannot be told to probe regardless of backend support (confirmed 2026-08-06).",
+          "evidence_commit": "e8970ac"
+        }
+      ],
       "tests": [
         {
           "id": "P0-14-TEST-01",
           "kind": "program_specific",
-          "path": "src/runtime/concurrency/stack_pool.zig",
-          "command": null,
-          "status": "planned",
+          "path": "src/runtime/concurrency/stack_clash_test.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-14\" (red: 4 failed / 2 passed / 1 skipped per optimize half — the live cross-fiber canary corruption, the 34-guard-page deep-frame clash, the missing guard-verification admission, and the missing fail-closed policy admission; the adjacency premise cell and the decoder controls pass, and the guard-unprotect fail-closed cell skips until verifyGuardProtection exists)",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
         {
           "id": "P0-14-TEST-02",
           "kind": "program_specific",
-          "path": "src/zir_integration_tests.zig",
-          "command": null,
-          "status": "planned",
+          "path": "tools/fiber_stack_probing_gate_test.zig",
+          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig --zig-lib-dir /Users/bcardarella/projects/zig/lib (red: the standing gate reports 30 unprobed over-guard SP steps in the concurrency-kernel object; the gate's own decoder and positive/negative control cells pass). Wired into `zig build test`.",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
         {
           "id": "P0-14-TEST-03",
           "kind": "program_specific",
-          "path": "/Users/bcardarella/projects/zig/src/codegen/llvm.zig",
-          "command": null,
-          "status": "planned",
+          "path": "/Users/bcardarella/projects/zig/src/stack_probing_test.zig",
+          "command": "zig build test-unit -Dtest-filter=\"P0-14\" (red: 6 failed / 9 passed / 9 skipped — supportsStackProbing denies aarch64, explicit and inherited stack_check requests both fail on aarch64, all four optimize modes refuse, no StackCheckPolicy ABI carrier, and the probe attribute is still the __zig_probe_stack symbol form. The 9 skips are the emitted-instruction cells, which need an -Denable-llvm test build)",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -5087,7 +5143,7 @@
           "kind": "full_suite",
           "path": null,
           "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
-          "status": "planned",
+          "status": "red",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         }
@@ -5139,7 +5195,23 @@
           ]
         },
         "required_cells": [],
-        "omissions": [],
+        "omissions": [
+          {
+            "dimension": "target",
+            "value": "wasm32-wasi",
+            "not_applicable_reason": "wasm32 has no virtual-memory guard model: there are no page protections, no PROT_NONE region, and no SP-relative fault to generate, so neither the guard nor a probe sequence has any meaning. The concurrency kernel is additionally rejected on wasm by `concurrency_driver.validateKernelTargetSupport` (fibers require a machine context switch), so no fiber stack exists on this target at all. Recorded before implementation per the enumeration_rule."
+          },
+          {
+            "dimension": "target",
+            "value": "x86_64-windows / aarch64-windows",
+            "not_applicable_reason": "Windows stack probing goes through a separate LLVM path (`__chkstk`, mandated by the platform ABI and emitted regardless of the `probe-stack` attribute), and `target.supportsStackProbing` excludes `.windows`/`.uefi` on every backend. The concurrency kernel is also rejected on Windows by `validateKernelTargetSupport`. The `__chkstk` posture is worth a separate audit but is not this program's mechanism. Recorded before implementation per the enumeration_rule."
+          },
+          {
+            "dimension": "memory_manager",
+            "value": "managers other than Memory.ARC",
+            "not_applicable_reason": "The defect is a property of function prologues and of the fiber stack pool's mapping geometry; neither depends on which memory manager a process uses. A single cell suffices, matching the ledger's own required_values for this program."
+          }
+        ],
         "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
       },
       "performance": {
@@ -5209,7 +5281,7 @@
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
         "last_good_commit_set": null,
         "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-        "next_action": "Specify mandatory all-root stack-check policy and fork AArch64 probing, then commit prologue and adjacent-fiber guard tests.",
+        "next_action": "Implementation phase. FORK (branch security/remediation-wave-5-p0-14-fiber-stack-probing-fork): (a) src/target.zig `supportsStackProbing` admits aarch64 under stage2_llvm (generic arch support, no Zap carve-out); (b) src/codegen/llvm.zig:1285-1295 emits probe-stack=\"inline-asm\" + stack-probe-size=\"4096\" for EVERY target, deleting the __zig_probe_stack symbol form so one mechanism serves the matrix; (c) src/zir_api.zig gains a u8-backed StackCheckPolicy {default=0, on, off} mirroring DebugInfoPolicy/FramePointerPolicy, threaded into Package.Module.create's inherited.stack_check in BOTH createImpl (user binary) and compileToObjectImpl (kernel object) and exposed through a new zap_fork_compile_zig_to_object parameter plus a V4 create family; (d) verify src/codegen/aarch64/Select.zig:7786's self-hosted probe stride agrees with 4096. Rebuild libzap_compiler.a and reinstall the fork stdlib after these changes. ZAP (branch security/remediation-wave-5-p0-14-fiber-stack-probing): (a) src/zir_backend.zig StackCheckPolicy mirror defaulting ON in every optimize mode; (b) src/main.zig and src/concurrency_driver.zig thread it to the user-binary create call AND the kernel-object compile, with the policy folded into KERNEL_CACHE_SCHEMA's key so a policy flip invalidates stale objects (a warm/daemon build must not link a stale UNPROBED object over a probed source tree); (c) src/runtime/concurrency/stack_pool.zig promotes the test-only readRegionProtection into production admission as verifyGuardProtection, returning error.GuardProtectionFailed when the OS's own view disagrees; (d) src/runtime/concurrency/fiber_context.zig gains stackCheckPolicyOfRunningImage and refuses a fiber whose object carries no recorded policy. OPEN FOR THE IMPLEMENTER (from the design): whether the V4 ABI should fold stack-check into a single forward-compatible options struct rather than accreting a fourth trailing byte — the V1->V2->V3 accretion is at the point where a struct is the cleaner long-term shape.",
         "exact_commands": [
           "git -C /Users/bcardarella/projects/zap status --short",
           "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -5231,7 +5303,8 @@
           "Do not run zig build zir-test.",
           "Every separately linked object that can execute on a fiber must inherit the effective stack-check policy."
         ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan.",
+        "next_command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-14\""
       }
     },
     {
