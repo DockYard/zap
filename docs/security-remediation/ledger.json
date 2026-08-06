@@ -6449,8 +6449,9 @@
           "evidence": "ZirDriver.emitFunction injective-registration barrier with stable ids; DuplicateNativeSymbol in the backend CompileError set; equal-reuse (same id, pre-pass + record) legal; full suite exit 0 with the barrier active; ir.zig record-layer attempt reverted (pass-local id spaces proven unstable)"
         },
         "cache_invalidation": {
-          "state": "open",
-          "notes": "version-invalidate identity-bearing caches; order/dependency/macro-order/warm/incremental property tests"
+          "state": "fixed",
+          "evidence": "identity_version bumped 5 → 6 for the injective dotted-prefix encoding; every underscore-form artifact retired; full suite exit 0",
+          "remaining": "the audit also requires order/dependency-order/macro-order/warm/incremental/path-traversal/encoding PROPERTY tests over the cache key — the key already folds sorted build-opts and overrides; the property-test matrix is the remaining deliverable"
         }
       },
       "critic": {
@@ -6465,7 +6466,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: guard/remove the struct-literal leaf path (types.zig struct_expr fallback), then cache_invalidation, then the PRIMARY ID-binding follow-up.",
+        "next_action": "Next milestone: the PRIMARY ID-binding follow-up for generated call sites (closures/eta/comprehensions bind to compiler-owned IDs directly rather than counter names), then the cache property-test matrix; then P1-02-A verification review and merge.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6498,6 +6499,11 @@
           {
             "check": "full_suite",
             "result": "exit 0 at HEAD with the ambiguity guard active",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after identity v6 bump",
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
