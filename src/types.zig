@@ -3350,11 +3350,6 @@ pub const TypeChecker = struct {
             false;
     }
 
-    fn narrowedFunctionArity(arity: u32) u32 {
-        const narrowed: u8 = @truncate(arity);
-        return @intCast(narrowed);
-    }
-
     fn resolveTypeReferenceTarget(self: *TypeChecker, struct_name: ast.StructName) !?TypeReference {
         if (struct_name.parts.len == 0) return null;
 
@@ -3423,7 +3418,7 @@ pub const TypeChecker = struct {
         span: ast.SourceSpan,
         require_public_cross_struct: bool,
     ) !?FunctionReferenceTarget {
-        const lookup_arity = narrowedFunctionArity(arity);
+        const lookup_arity = arity;
         const target_scope: scope_mod.ScopeId = if (struct_name) |name| blk: {
             const struct_scope = self.graph.findStructScope(name) orelse {
                 try self.reportUnknownTypeReference(name, span);
@@ -4524,7 +4519,7 @@ pub const TypeChecker = struct {
         if (family.clauses.items.len == 0) {
             return null;
         }
-        return try self.resolveClauseSignature(fr.function, narrowedFunctionArity(fr.arity), target.declared_arity, family.clauses.items[0]);
+        return try self.resolveClauseSignature(fr.function, fr.arity, target.declared_arity, family.clauses.items[0]);
     }
 
     fn resolveFunctionValueSignature(self: *TypeChecker, scope_id: scope_mod.ScopeId, name: ast.StringId) !?FunctionSignature {
