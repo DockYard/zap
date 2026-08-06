@@ -6461,7 +6461,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Decide alias canonical form: either wire the aliases map to a cycle-safe canonical binding consumer or delete the dead leaf binding; then helper_prediction (closures/eta/comprehension/clause-entrypoint identity).",
+        "next_action": "Next milestone: helper_prediction — mint compiler-only identities for closures/eta wrappers/comprehensions/clause entrypoints/specializations; red fixture where source predicts a generated helper name and redirects it.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6469,6 +6469,11 @@
           {
             "check": "full_suite",
             "result": "exit 0 at HEAD after arity + marker-shadow milestones",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after all arity milestones (lookup + HIR + CTFE + legacy tests)",
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
