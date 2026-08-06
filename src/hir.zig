@@ -4230,7 +4230,7 @@ pub const HirBuilder = struct {
             self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
 
         const resolved_scope = scope_id orelse return types_mod.TypeStore.UNKNOWN;
-        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, narrowedFunctionArity(fr.arity)) orelse return types_mod.TypeStore.UNKNOWN;
+        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, fr.arity) orelse return types_mod.TypeStore.UNKNOWN;
         const family = self.graph.getFamily(family_id);
         if (family.clauses.items.len == 0) return types_mod.TypeStore.UNKNOWN;
         const clause_ref = family.clauses.items[0];
@@ -4245,13 +4245,8 @@ pub const HirBuilder = struct {
             self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
 
         const resolved_scope = scope_id orelse return null;
-        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, narrowedFunctionArity(fr.arity)) orelse return null;
+        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, fr.arity) orelse return null;
         return self.family_to_group.get(family_id);
-    }
-
-    fn narrowedFunctionArity(arity: u32) u32 {
-        const narrowed: u8 = @truncate(arity);
-        return @intCast(narrowed);
     }
 
     fn resolveFirstClassTypeStructType(self: *HirBuilder) ?types_mod.TypeId {
@@ -4443,7 +4438,7 @@ pub const HirBuilder = struct {
         fields[2] = .{
             .name = arity_field,
             .value = try self.create(Expr, .{
-                .kind = .{ .int_lit = @intCast(narrowedFunctionArity(fr.arity)) },
+                .kind = .{ .int_lit = @intCast(fr.arity) },
                 .type_id = types_mod.TypeStore.U8,
                 .span = fr.meta.span,
             }),
@@ -6690,7 +6685,7 @@ pub const HirBuilder = struct {
                 // or :zig runtime bridge: :zig.println(...)
                 const target: CallTarget = if (call.callee.* == .function_ref) blk: {
                     const fr = call.callee.function_ref;
-                    const lookup_arity = narrowedFunctionArity(fr.arity);
+                    const lookup_arity = fr.arity;
                     if (fr.struct_name) |struct_name| {
                         const struct_name_text = try self.structNameToString(struct_name);
                         selected_call_info = try self.resolveCallInStruct(struct_name_text, fr.function, @intCast(call.args.len), args.items);
@@ -6720,7 +6715,7 @@ pub const HirBuilder = struct {
                         const struct_scope = self.graph.findStructScope(function_value.struct_name);
                         if (struct_scope) |scope_id| {
                             selected_call_info = try self.resolveCallInScope(scope_id, function_value.function_name, @intCast(call.args.len), args.items);
-                            if (self.graph.resolveFamilyAllowingDefaults(scope_id, function_value.function_name, narrowedFunctionArity(function_value.arity))) |resolved| {
+                            if (self.graph.resolveFamilyAllowingDefaults(scope_id, function_value.function_name, function_value.arity)) |resolved| {
                                 if (self.family_to_group.get(resolved.family_id)) |group_id| {
                                     break :blk .{ .direct = .{
                                         .function_group_id = group_id,

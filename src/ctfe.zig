@@ -6955,10 +6955,10 @@ fn evaluateConstExpr(
             const graph = interp.scope_graph orelse return error.NotComputable;
             const target_struct_name = function_ref.struct_name orelse (mod_name orelse return error.NotComputable);
             const target_scope = graph.findStructScope(target_struct_name) orelse return error.NotComputable;
-            const narrowed_arity = narrowedFunctionArity(function_ref.arity);
-            if (graph.resolveFamilyAllowingDefaults(target_scope, function_ref.function, narrowed_arity) == null) return error.NotComputable;
+            const exact_arity = function_ref.arity;
+            if (graph.resolveFamilyAllowingDefaults(target_scope, function_ref.function, exact_arity) == null) return error.NotComputable;
             const type_name = try structNameToString(alloc, target_struct_name, interner);
-            break :blk try buildFunctionReferenceValue(temp_scope, interp, type_name, interner.get(function_ref.function), narrowed_arity);
+            break :blk try buildFunctionReferenceValue(temp_scope, interp, type_name, interner.get(function_ref.function), exact_arity);
         },
         .attr_ref => |ar| blk: {
             const graph = interp.scope_graph orelse return error.NotComputable;
@@ -7287,10 +7287,6 @@ fn structNameToString(
     return name.toDottedString(alloc, interner);
 }
 
-fn narrowedFunctionArity(raw_arity: u32) u8 {
-    return @as(u8, @truncate(raw_arity));
-}
-
 fn buildTypeReferenceValue(
     temp_scope: *ConstExprTempScope,
     interp: *Interpreter,
@@ -7315,7 +7311,7 @@ fn buildFunctionReferenceValue(
     interp: *Interpreter,
     type_name: []const u8,
     function_name: []const u8,
-    arity: u8,
+    arity: u32,
 ) !CtValue {
     const alloc = temp_scope.allocator();
     const fields = try alloc.alloc(CtValue.CtFieldValue, 3);
