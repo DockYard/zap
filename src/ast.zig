@@ -1761,3 +1761,25 @@ test "string interner" {
     try std.testing.expectEqualStrings("hello", interner.get(id1));
     try std.testing.expectEqualStrings("world", interner.get(id2));
 }
+
+/// Escape a name component's underscores for the packed native symbol
+/// form: `_` → `__`. Injective by construction — operator mangles never
+/// begin with `_` and part segments never contain `.`, so a packed
+/// `{prefix}__{mangled}__{arity}` decodes to exactly one (prefix,
+/// mangled, arity) triple (P1-02-A injective encoding).
+pub fn escapeUnderscoresForSymbol(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var has_underscore = false;
+    for (text) |c| {
+        if (c == '_') {
+            has_underscore = true;
+            break;
+        }
+    }
+    if (!has_underscore) return text;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (text) |c| {
+        if (c == '_') try buf.appendSlice(allocator, "__") else try buf.append(allocator, c);
+    }
+    return try buf.toOwnedSlice(allocator);
+}

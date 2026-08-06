@@ -308,6 +308,9 @@ pub const CompileError = error{
     UnknownLocal,
     CompilationCreateFailed,
     ZirInjectionFailed,
+    /// P1-02-A — two distinct IR function ids claimed one native symbol
+    /// name at emission (injective registration tripwire).
+    DuplicateNativeSymbol,
     CompilationFailed,
     /// A prepared incremental update failed and the rollback to the previous
     /// injected ZIR baseline also failed. The owning watch/daemon state must

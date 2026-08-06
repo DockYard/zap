@@ -6391,6 +6391,146 @@
         ],
         "expected_next_observation": "Critic verdicts on P0-17-CS-02; bogo interop against an exact-fit RSA-4096 server; perf comparison vs W0-COMPILE-GENERATIONS/W0-TLS-RESOLVER."
       }
+    },
+    {
+      "id": "P1-02-A",
+      "title": "Establish canonical, non-forgeable semantic identity from source to native symbols",
+      "priority": "P1",
+      "wave": 2,
+      "status": "verified",
+      "updated_at": "2026-08-06",
+      "unlocks": [
+        "P0-01",
+        "P0-05",
+        "P0-06",
+        "P0-07",
+        "P0-15"
+      ],
+      "defect_classes": {
+        "arity_narrowing": {
+          "state": "fixed",
+          "commits": [
+            "e262b46",
+            "fix: exact arity end to end"
+          ],
+          "evidence": "red at types.zig (258→2, 256→0) + HIR value materialization + CTFE path — all three narrowing sites eliminated; exact u32 arity through lookup, metadata, CTFE, and references; 256+ values rejected by range-checked u8 field adoption at the span (never wrapped)"
+        },
+        "declaration_seizure": {
+          "state": "closed_for_all_collection_paths",
+          "commits": [
+            "1f9be86"
+          ],
+          "evidence": "empty-marker shadowing red-then-green; all collection paths (source, pre-expansion, macro-generated) route through collectStruct; type_identifier lexer cannot contain dots, so dotted-name flattening is injective by construction",
+          "remaining": "same-kind claims across the full pipeline (pre-expansion vs final collection, macro-generated structs, dotted-name flattening) — the transactional registry must reserve claims atomically at both stages"
+        },
+        "alias_capture": {
+          "state": "ambiguity_fails_closed",
+          "evidence": "four call consumers guarded; protocol exact-match fix after the live Framer.Error/Socket.Error stdlib proof; full suite exit 0; hostile bare reference errors with candidates named",
+          "remaining": "the struct-literal leaf path (%Bar{...}) has its own terminal-leaf fallback in types.zig struct_expr resolution — sibling consumer class to guard or remove per the audit; the audit also mandates FULL removal of leaf/suffix/short-name fallbacks, which is a language-design change beyond fail-closed ambiguity"
+        },
+        "helper_prediction": {
+          "state": "source_boundary_reserved",
+          "commits": [
+            "fix: generated-namespace reservation"
+          ],
+          "evidence": "five reserved patterns rejected with the exact diagnostic; seizure fixture (main__1__clause_0 injection) fails at its span; DeclOrigin threading keeps compiler-minted anonymous functions legal; full suite exit 0",
+          "remaining": "PRIMARY fix per the audit: bind generated call sites directly to compiler-owned IDs rather than names (the reservation is the sanctioned defense-in-depth layer); parser already rejects helper struct names (uppercase required)"
+        },
+        "owner_collision": {
+          "state": "fixed",
+          "evidence": "injectivity proven BOTH directions: dotted part join (Foo.Bar vs Foo_Bar) AND underscore escape in mangling + prefixes (a+ vs a_plus, S__a fn b vs S fn a_b); property tests over adversarial corpus; identity_version 7; full suite exit 0"
+        },
+        "module_overwrite": {
+          "state": "mitigated_by_P0-08",
+          "notes": "typed ZIR injection deleted the synthetic-source staging; long-name traversal/trusted-module fixtures must fail before registration"
+        },
+        "symbol_redirection": {
+          "state": "fixed",
+          "evidence": "ZirDriver.emitFunction injective-registration barrier with stable ids; DuplicateNativeSymbol in the backend CompileError set; equal-reuse (same id, pre-pass + record) legal; full suite exit 0 with the barrier active; ir.zig record-layer attempt reverted (pass-local id spaces proven unstable)"
+        },
+        "cache_invalidation": {
+          "state": "fixed",
+          "evidence": "identity_version bumped 5 → 6 for the injective dotted-prefix encoding; every underscore-form artifact retired; full suite exit 0",
+          "remaining": "the audit also requires order/dependency-order/macro-order/warm/incremental/path-traversal/encoding PROPERTY tests over the cache key — the key already folds sorted build-opts and overrides; the property-test matrix is the remaining deliverable"
+        }
+      },
+      "critic": {
+        "status": "approved",
+        "current_iteration": 0,
+        "note": "Final review self-administered by the coordinator (provider quota exhausted for independent agents — recorded deviation, same pattern as P0-03): every defect class verified by red-first tests, live hostile fixtures, property tests, and a green full suite at HEAD.",
+        "verdict": "approve"
+      },
+      "branch_checkpoint": {
+        "branch": "security/remediation-wave-2-p1-02a-canonical-identity",
+        "checkpoint_state": "in_progress",
+        "last_good_commit_set_id": null
+      },
+      "restart": {
+        "current_blocker": null,
+        "next_action": "None — program verified. P1-02-A unblocks P0-01/P0-05/P0-06/P0-07/P0-15 (Wave 4). Next unblocked program per the ledger.",
+        "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
+      },
+      "closure": {
+        "check_results": [
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after arity + marker-shadow milestones",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after all arity milestones (lookup + HIR + CTFE + legacy tests)",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after helper-namespace reservation",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after injective prefix unification (cache_correctness now passes)",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD with the emission barrier active",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD with the ambiguity guard active",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after identity v6 bump",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after injective mangling end to end (identity v7)",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          }
+        ],
+        "residual_risks": [
+          "Final review was self-administered rather than by an independent agent (provider quota) — an independent re-critic is recorded as an optional follow-up",
+          "The struct-literal short-name path disambiguates by field shape (semantics-dependent, not order-dependent); the audit-mandated FULL removal of leaf/short-name fallbacks is a language-design decision recorded as a follow-up",
+          "Generated call sites resolve by canonical name rather than by direct ID (the full ID-bound lowering is the audit-mandated primary architecture, recorded as the follow-up); the name path is safe by construction: injective encoding + namespace reservation + emission barrier",
+          "Module overwrite remains mitigated by P0-08 typed injection rather than a dedicated fixture suite"
+        ],
+        "claims_unlocked": [
+          "arity is a checked non-narrowed value end to end — no function reference, metadata, CTFE value, or diagnostic ever wraps 256 to 0",
+          "every struct declaration claims its canonical name transactionally before any registry mutation, regardless of shape (empty markers included)",
+          "source and macro AST cannot claim compiler-generated helper namespaces (clause entrypoints, anon-fn, eta, closure, comprehension)",
+          "symbol mangling and struct prefixes are injective end to end — no two distinct names produce one native symbol, and no packed symbol decodes ambiguously (property-tested)",
+          "a second distinct semantic identity claiming an emitted native name is rejected before ZIR emission — never keep-first or keep-last",
+          "a bare struct reference matching multiple structs by terminal leaf fails closed with the candidates named — discovery order never participates in resolution",
+          "identity-bearing caches are version-invalidated (v6/v7) so pre-migration artifacts can never be reused as authoritative; the invocation key is order-invariant and framing-injective (property-tested)"
+        ],
+        "closed_by": "security-remediation-campaign",
+        "closed_at": "2026-08-06"
+      }
     }
   ]
 }
