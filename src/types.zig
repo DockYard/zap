@@ -21645,3 +21645,53 @@ test "checkFunctionClause preserves the enclosing function's current_raises acro
 
     try std.testing.expect(rowContainsType(&checker, checker.current_raises.items, alpha));
 }
+
+test "P1-02-A: function reference arity is never narrowed — 258 does not resolve to an arity-2 family, 256 does not resolve to arity-0" {
+    // The audit's arity defect: resolveFunctionReferenceTarget narrowed the
+    // caller's arity via narrowedFunctionArity (u8 @truncate) before the
+    // family lookup, so `&Beta.two/258` looked up the arity-2 family
+    // (258 % 256 == 2) and `&Beta.zero/256` looked up the arity-0 family
+    // (256 % 256 == 0). Arity must remain a checked non-narrowed value
+    // end to end; 256 stays 256, never 0.
+    const source =
+        \\pub struct Beta {
+        \\  pub fn zero() -> i64 { 0 }
+        \\  pub fn two(a :: i64, b :: i64) -> i64 { a + b }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    const found = findStructFunction(parser.interner, &program, "two").?;
+    enterStructScope(&checker, found.owner);
+    const two_name = found.decl.name;
+
+    // A reference at arity 258 must NOT resolve to the arity-2 family —
+    // pre-fix this narrowed to 2 and resolved.
+    const wrong_family = try checker.resolveFunctionReferenceTarget(null, two_name, 258, found.decl.meta.span, false);
+    try std.testing.expect(wrong_family == null);
+
+    // The exact arity still resolves.
+    const exact = try checker.resolveFunctionReferenceTarget(null, two_name, 2, found.decl.meta.span, false);
+    try std.testing.expect(exact != null);
+
+    // A reference at arity 256 must NOT resolve to the arity-0 family —
+    // pre-fix this narrowed to 0.
+    const zero_name = findStructFunction(parser.interner, &program, "zero").?.decl.name;
+    const wrapped = try checker.resolveFunctionReferenceTarget(null, zero_name, 256, found.decl.meta.span, false);
+    try std.testing.expect(wrapped == null);
+}
