@@ -6437,8 +6437,8 @@
           "remaining": "PRIMARY fix per the audit: bind generated call sites directly to compiler-owned IDs rather than names (the reservation is the sanctioned defense-in-depth layer); parser already rejects helper struct names (uppercase required)"
         },
         "owner_collision": {
-          "state": "open",
-          "notes": "canonical segmented qualified names + PackageId provenance; injective registry keys"
+          "state": "fixed",
+          "evidence": "injectivity red-then-green over [Foo,Bar] vs [Foo_Bar]; all three underscore joiners (ir/hir/monomorphize) unified to the injective dotted form; full suite exit 0 — including the previously-failing cache_correctness test, whose undeclared-identifier error was the underscore/dotted form mismatch itself"
         },
         "module_overwrite": {
           "state": "mitigated_by_P0-08",
@@ -6465,7 +6465,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: owner_collision/symbol_redirection — injective native symbol registration for distinct semantic identities; then cache_invalidation. PRIMARY follow-up recorded: ID-bound generated call sites.",
+        "next_action": "Next milestone: symbol_redirection — injective native symbol REGISTRATION (reject unequal reuse before ZIR emission) + alias canonical form decision; then cache_invalidation.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6483,6 +6483,11 @@
           {
             "check": "full_suite",
             "result": "exit 0 at HEAD after helper-namespace reservation",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after injective prefix unification (cache_correctness now passes)",
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
