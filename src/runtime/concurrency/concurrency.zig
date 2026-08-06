@@ -338,6 +338,13 @@ test {
     // path). Its multi-threaded stress cell lives in
     // `adversarial_stress.zig` (the T11-specified stress home).
     _ = @import("observability_test.zig");
+    // P0-14: the fiber-stack clash boundary — adjacency of pooled
+    // stacks, the over-guard write that must fault rather than reach
+    // the neighbour, and the guard/stack-check admission gates. Lives
+    // in its own file because it spans `stack_pool.zig` (the guard and
+    // its admission) and `fiber_context.zig` (the fiber that performs
+    // the write), and belongs to neither alone.
+    _ = @import("stack_clash_test.zig");
     // P4-J1: the scheduler-local-refcount invariant under REAL M:N scheduling
     // (gate E3's full half by measurement — run under `-fsanitize-thread`).
     _ = @import("mn_refcount_stress.zig");

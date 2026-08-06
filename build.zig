@@ -189,6 +189,29 @@ pub fn build(b: *std.Build) void {
     const run_collection_index_narrowing_gate_tests = b.addRunArtifact(collection_index_narrowing_gate_tests);
     test_step.dependOn(&run_collection_index_narrowing_gate_tests.step);
 
+    // P0-14 stack-clash gate (security remediation Wave 5): a fiber's
+    // ONLY isolation from its neighbour's live stack is a single
+    // PROT_NONE guard page, and pooled stacks are mapped back-to-back
+    // with zero gap — so the guard holds only while no function can
+    // move SP past it in one step. This gate compiles the concurrency-
+    // kernel unit, disassembles it, and fails the build on any single
+    // SP decrement that exceeds the minimum supported guard length
+    // (4096) — i.e. any prologue that could skip the guard entirely and
+    // store into the adjacent fiber's stack.
+    const fiber_stack_probing_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_fiber_stack_probing_gate_tests = b.addRunArtifact(fiber_stack_probing_gate_tests);
+    // The gate compiles the kernel unit itself, so it needs the running
+    // compiler's path and the build root (its cwd is not guaranteed).
+    run_fiber_stack_probing_gate_tests.setEnvironmentVariable("ZAP_GATE_ZIG_EXE", b.graph.zig_exe);
+    run_fiber_stack_probing_gate_tests.setEnvironmentVariable("ZAP_GATE_REPO_ROOT", b.build_root.path orelse ".");
+    test_step.dependOn(&run_fiber_stack_probing_gate_tests.step);
+
     // Cross-check that the byte-keyed slab pool's layout constants in
     // `src/runtime.zig`'s `TestOnlyArcSlabPool` block agree byte-for-
     // byte with the production manager (`src/memory/arc/manager.zig`).
