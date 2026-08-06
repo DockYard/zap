@@ -6424,9 +6424,9 @@
           "remaining": "same-kind claims across the full pipeline (pre-expansion vs final collection, macro-generated structs, dotted-name flattening) — the transactional registry must reserve claims atomically at both stages"
         },
         "alias_capture": {
-          "state": "investigated_partial",
-          "notes": "aliases as cycle-safe lexical bindings to admitted canonical identities; remove leaf/suffix/short-name/source-order fallbacks",
-          "evidence": "hostile short-name collision fixture (Foo.Bar + Qux.Bar + alias Foo.Bar) resolves the exact written target in BOTH declaration orders; the scope aliases map written by collectAlias has NO consumer — alias semantics ride the normal struct resolution; the leaf-only binding written at collector.zig:1241 is dead state to delete or wire canonically"
+          "state": "ambiguity_fails_closed",
+          "evidence": "four call consumers guarded; protocol exact-match fix after the live Framer.Error/Socket.Error stdlib proof; full suite exit 0; hostile bare reference errors with candidates named",
+          "remaining": "the struct-literal leaf path (%Bar{...}) has its own terminal-leaf fallback in types.zig struct_expr resolution — sibling consumer class to guard or remove per the audit; the audit also mandates FULL removal of leaf/suffix/short-name fallbacks, which is a language-design change beyond fail-closed ambiguity"
         },
         "helper_prediction": {
           "state": "source_boundary_reserved",
@@ -6465,7 +6465,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: alias canonical form decision (wire the dead aliases map to a canonical consumer or delete it), then cache_invalidation, then the PRIMARY ID-binding follow-up for generated call sites.",
+        "next_action": "Next milestone: guard/remove the struct-literal leaf path (types.zig struct_expr fallback), then cache_invalidation, then the PRIMARY ID-binding follow-up.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6493,6 +6493,11 @@
           {
             "check": "full_suite",
             "result": "exit 0 at HEAD with the emission barrier active",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD with the ambiguity guard active",
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
