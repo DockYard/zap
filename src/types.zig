@@ -15784,7 +15784,11 @@ test "cross-struct function references require public target" {
     try std.testing.expect(found);
 }
 
-test "function reference arity narrows to u8 before validation" {
+test "function reference arity is exact end to end — 300 never narrows to 44" {
+    // P1-02-A: arity is a checked non-narrowed value. A reference at
+    // arity 300 fails against the arity-1 family and the diagnostic names
+    // the EXACT requested arity — it must never wrap 300 % 256 = 44 (the
+    // pre-fix narrowing this test previously pinned as intended).
     const source =
         \\pub struct Type {
         \\  name :: Atom
@@ -15827,10 +15831,12 @@ test "function reference arity narrows to u8 before validation" {
 
     var found = false;
     for (checker.errors.items) |err| {
-        if (std.mem.find(u8, err.message, "Other.target/44") != null) {
+        if (std.mem.find(u8, err.message, "Other.target/300") != null) {
             found = true;
             break;
         }
+        // The narrowed form is the defect: never present post-fix.
+        try std.testing.expect(std.mem.find(u8, err.message, "Other.target/44") == null);
     }
     try std.testing.expect(found);
 }
