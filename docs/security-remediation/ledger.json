@@ -6445,8 +6445,8 @@
           "notes": "typed ZIR injection deleted the synthetic-source staging; long-name traversal/trusted-module fixtures must fail before registration"
         },
         "symbol_redirection": {
-          "state": "open",
-          "notes": "injective native symbol registration for distinct semantic identities; explicit update operation for intentional regeneration"
+          "state": "fixed",
+          "evidence": "ZirDriver.emitFunction injective-registration barrier with stable ids; DuplicateNativeSymbol in the backend CompileError set; equal-reuse (same id, pre-pass + record) legal; full suite exit 0 with the barrier active; ir.zig record-layer attempt reverted (pass-local id spaces proven unstable)"
         },
         "cache_invalidation": {
           "state": "open",
@@ -6465,7 +6465,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: symbol_redirection — injective native symbol REGISTRATION (reject unequal reuse before ZIR emission) + alias canonical form decision; then cache_invalidation.",
+        "next_action": "Next milestone: alias canonical form decision (wire the dead aliases map to a canonical consumer or delete it), then cache_invalidation, then the PRIMARY ID-binding follow-up for generated call sites.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6488,6 +6488,11 @@
           {
             "check": "full_suite",
             "result": "exit 0 at HEAD after injective prefix unification (cache_correctness now passes)",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD with the emission barrier active",
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
