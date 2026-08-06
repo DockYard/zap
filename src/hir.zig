@@ -3172,6 +3172,66 @@ pub const HirBuilder = struct {
         });
     }
 
+    /// Ambiguity guard for bare struct references (P1-02-A
+    /// alias-capture class): a single-segment qualifier that matches
+    /// MULTIPLE structs by terminal leaf must never resolve by
+    /// discovery order. Returns the matching struct names joined for
+    /// the diagnostic, or null when the qualifier is qualified (has an
+    /// exact full-name match) or matches at most one leaf.
+    fn ambiguousBareStructReference(self: *const HirBuilder, qualifier: []const u8) !?[]const u8 {
+        // A qualifier that exactly names a struct OR protocol by its
+        // full canonical name is unambiguous — the reference targets
+        // that entity, not the leaf matches (e.g. the `Error` protocol
+        // named exactly "Error", distinct from structs `Framer.Error`
+        // and `Socket.Error`).
+        for (self.graph.structs.items) |struct_entry| {
+            if ((try self.structNameMatchesText(struct_entry.name, qualifier))) return null;
+        }
+        for (self.graph.protocols.items) |protocol_entry| {
+            if ((try self.structNameMatchesText(protocol_entry.name, qualifier))) return null;
+        }
+        var matches: std.ArrayListUnmanaged(u8) = .empty;
+        defer matches.deinit(self.allocator);
+        var count: usize = 0;
+        for (self.graph.structs.items) |struct_entry| {
+            if (struct_entry.name.parts.len == 0) continue;
+            const last_part = self.interner.get(struct_entry.name.parts[struct_entry.name.parts.len - 1]);
+            if (!std.mem.eql(u8, last_part, qualifier)) continue;
+            count += 1;
+            if (count > 1) {
+                if (matches.items.len == 0) {
+                    // Recover the FIRST match's full name for the message.
+                    for (self.graph.structs.items) |first_entry| {
+                        if (first_entry.name.parts.len == 0) continue;
+                        const first_leaf = self.interner.get(first_entry.name.parts[first_entry.name.parts.len - 1]);
+                        if (!std.mem.eql(u8, first_leaf, qualifier)) continue;
+                        const first_full = try first_entry.name.joinedWith(self.allocator, self.interner, ".");
+                        try matches.appendSlice(self.allocator, first_full);
+                        break;
+                    }
+                }
+                const full = try struct_entry.name.joinedWith(self.allocator, self.interner, ".");
+                try matches.appendSlice(self.allocator, " and ");
+                try matches.appendSlice(self.allocator, full);
+            }
+        }
+        if (count <= 1) return null;
+        return try matches.toOwnedSlice(self.allocator);
+    }
+
+    fn addAmbiguousBareStructReferenceError(self: *HirBuilder, qualifier: []const u8, candidates: []const u8, span: ast.SourceSpan) !void {
+        try self.errors.append(self.allocator, .{
+            .message = try std.fmt.allocPrint(
+                self.allocator,
+                "`{s}` is ambiguous — it matches both {s}; qualify the reference with the full dotted struct name",
+                .{ qualifier, candidates },
+            ),
+            .span = span,
+            .label = "ambiguous struct reference",
+            .help = "write the full canonical name, e.g. `Foo.Bar` instead of `Bar`",
+        });
+    }
+
     fn enterPatternLoweringBudget(
         self: *HirBuilder,
         budget: *HirPatternLoweringBudget,
@@ -3686,6 +3746,13 @@ pub const HirBuilder = struct {
     /// Resolve a function's return type within a specific struct
     /// (for cross-struct calls).
     fn resolveFunctionReturnTypeInStruct(self: *const HirBuilder, struct_simple: []const u8, func_name: []const u8, arity: u32) anyerror!types_mod.TypeId {
+        // A bare reference matching multiple structs by leaf fails
+        // closed — discovery order never participates (P1-02-A
+        // alias-capture class).
+        if (try self.ambiguousBareStructReference(struct_simple)) |candidates| {
+            try @constCast(self).addAmbiguousBareStructReferenceError(struct_simple, candidates, .{ .start = 0, .end = 0 });
+            return types_mod.TypeStore.UNKNOWN;
+        }
         // Find the matching struct's scope, then look up the family
         // via the scope's `function_families` map. The map covers
         // both functions declared inside the struct AND impl
@@ -3697,6 +3764,10 @@ pub const HirBuilder = struct {
         // via the registered map entry.
         const func_name_id = self.interner.lookupExisting(func_name) orelse return types_mod.TypeStore.UNKNOWN;
         const key = scope_mod.FamilyKey{ .name = func_name_id, .arity = arity };
+        if (try self.ambiguousBareStructReference(struct_simple)) |candidates| {
+            try @constCast(self).addAmbiguousBareStructReferenceError(struct_simple, candidates, .{ .start = 0, .end = 0 });
+            return types_mod.TypeStore.UNKNOWN;
+        }
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
             if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_simple))) continue;
@@ -3725,6 +3796,10 @@ pub const HirBuilder = struct {
         call_args: []const CallArg,
     ) anyerror!types_mod.TypeId {
         const func_name_id = self.interner.lookupExisting(func_name) orelse return types_mod.TypeStore.UNKNOWN;
+        if (try self.ambiguousBareStructReference(protocol_simple)) |candidates| {
+            try @constCast(self).addAmbiguousBareStructReferenceError(protocol_simple, candidates, .{ .start = 0, .end = 0 });
+            return types_mod.TypeStore.UNKNOWN;
+        }
         for (self.graph.protocols.items) |protocol_entry| {
             if (!(try self.structNameMatchesCallQualifier(protocol_entry.name, protocol_simple))) continue;
             for (protocol_entry.decl.functions) |*signature| {
@@ -4052,6 +4127,13 @@ pub const HirBuilder = struct {
     }
 
     fn resolveCallInStruct(self: *HirBuilder, struct_name: []const u8, name: ast.StringId, arity: u32, args: []const CallArg) anyerror!?ResolvedFunctionCall {
+        // A bare reference matching multiple structs by leaf fails
+        // closed — discovery order never participates in which function
+        // runs (P1-02-A alias-capture class).
+        if (try self.ambiguousBareStructReference(struct_name)) |candidates| {
+            try self.addAmbiguousBareStructReferenceError(struct_name, candidates, .{ .start = 0, .end = 0 });
+            return null;
+        }
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
             if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_name))) continue;
