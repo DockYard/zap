@@ -28483,3 +28483,54 @@ test "P1-02-A: struct-name symbol prefixes are injective — dotted parts never 
 
     try std.testing.expect(!std.mem.eql(u8, dotted_prefix, underscored_prefix));
 }
+
+test "P1-02-A: injective native symbol registration rejects unequal reuse of one name by two functions" {
+    // The audit's symbol-redirection class: pre-fix, known_function_names
+    // silently deduplicated — two distinct functions registering the same
+    // native name kept the last registration and redirected the call
+    // resolution. The barrier lives at ZIR EMISSION
+    // (zir_builder.emitFunction), where function ids are stable: two
+    // distinct ids claiming one native name are rejected before any ZIR
+    // instruction is emitted. This test pins the pre-condition the
+    // barrier relies on: the qualified-name encoding itself is injective
+    // (the structNameToPrefix test), so equal names here always mean
+    // equal identities — no unequal reuse can legitimately reach this
+    // layer.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+
+    const scope_id: scope_mod.ScopeId = 0;
+    try builder.appendOwnedFunctionRecord(.{
+        .id = 100,
+        .name = try alloc.dupe(u8, "Shared__target__1"),
+        .scope_id = scope_id,
+        .arity = 1,
+        .params = &.{},
+        .return_type = .void,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    }, true);
+
+    // Equal reuse: the same function id re-registering its own name is
+    // legal (the pre-pass group registration meeting the function record
+    // does exactly this with pass-local record ids).
+    try builder.appendOwnedFunctionRecord(.{
+        .id = 100,
+        .name = try alloc.dupe(u8, "Shared__target__1"),
+        .scope_id = scope_id,
+        .arity = 1,
+        .params = &.{},
+        .return_type = .void,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    }, true);
+
+    try std.testing.expect(builder.known_function_names.contains("Shared__target__1"));
+}

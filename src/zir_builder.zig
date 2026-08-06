@@ -804,6 +804,15 @@ pub const ZirDriver = struct {
     /// panic handler), never for library/object outputs or struct-only
     /// emission. See `emitRootPanicNamespace`.
     emitted_main_entry: bool = false,
+    /// Injective native symbol registration (P1-02-A symbol-redirection
+    /// class): the emitted native name → the IR function id that claimed
+    /// it. Two DISTINCT function ids claiming one native name is an
+    /// unequal reuse — rejected at `emitFunction` before any ZIR
+    /// instruction is emitted for the second, because the qualified-name
+    /// encoding is injective by construction (dotted struct prefixes,
+    /// exact arity, clause packing), so one name can only ever belong to
+    /// one semantic identity.
+    emitted_function_names: std.StringHashMapUnmanaged(ir.FunctionId) = .empty,
     /// Phase 1.5 — per-optimize-mode arithmetic-overflow policy. When
     /// true (Debug / ReleaseSafe), integer arithmetic lowers to Zig's
     /// safety-checked tags (`add`/`sub`/`mul`) so overflow traps and
@@ -1139,6 +1148,7 @@ pub const ZirDriver = struct {
         // Frees every type-decl-index key string, list, and map bucket at once
         // (all arena-backed); the maps themselves need no separate deinit.
         if (self.type_decl_index_arena) |*index_arena| index_arena.deinit();
+        self.emitted_function_names.deinit(self.allocator);
         self.local_refs.deinit(self.allocator);
         self.param_refs.deinit(self.allocator);
         self.closure_function_map.deinit(self.allocator);
@@ -6380,6 +6390,26 @@ pub const ZirDriver = struct {
     }
 
     fn emitFunction(self: *ZirDriver, func: ir.Function) !void {
+        // Injective native symbol registration (P1-02-A
+        // symbol-redirection class): the qualified-name encoding is
+        // injective by construction (dotted struct prefixes, exact
+        // arity, clause packing), so one native name belongs to exactly
+        // one semantic identity. A second DISTINCT function id claiming
+        // an already-emitted name is an unequal reuse — reject it
+        // before any ZIR instruction is emitted for it, never
+        // keep-first or keep-last.
+        if (self.emitted_function_names.get(func.name)) |registered_id| {
+            if (registered_id != func.id) {
+                std.debug.print(
+                    "P1-02-A INJECTIVE REGISTRATION VIOLATION: distinct functions {d} and {d} both emit native name `{s}`\n",
+                    .{ registered_id, func.id, func.name },
+                );
+                return error.DuplicateNativeSymbol;
+            }
+        } else {
+            try self.emitted_function_names.put(self.allocator, func.name, func.id);
+        }
+
         // Detect the entry point using the program's entry function ID.
         // When multiple structs define main, only the one matching the
         // manifest root is emitted as "main" in ZIR.
@@ -13290,6 +13320,11 @@ pub const BuildError = error{
     UnknownLocal,
     ZirInjectionFailed,
     OutOfMemory,
+    /// P1-02-A — two DISTINCT IR function ids claimed the same native
+    /// symbol name at emission. The qualified-name encoding is
+    /// injective by construction, so this surfaces an encoding
+    /// regression, never a legitimate program.
+    DuplicateNativeSymbol,
     /// Phase 0 — DWARF foundation: two emitted functions hashed to
     /// the same Zig-mangled symbol name. Surfaces a monomorphization
     /// bug; the symbol table cannot be made reversible until the
