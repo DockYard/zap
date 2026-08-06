@@ -11729,7 +11729,7 @@ test "evaluateConstExpr: constant-call semantic failure maps to CtfeFailed" {
     try testing.expectEqual(CtfeErrorKind.division_by_zero, interp.errors.items[0].kind);
 }
 
-test "evaluateConstExpr: function_ref produces Function value with narrowed arity" {
+test "evaluateConstExpr: function_ref produces Function value with exact arity" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -11751,7 +11751,7 @@ test "evaluateConstExpr: function_ref produces Function value with narrowed arit
         .items = &.{},
     };
     try graph.registerStruct(app_decl.name, app_scope, app_decl);
-    _ = try graph.createFamily(app_scope, target_id, 44, .public);
+    _ = try graph.createFamily(app_scope, target_id, 300, .public);
 
     var interp = try Interpreter.init(alloc, &program);
     defer interp.deinit();
@@ -11780,7 +11780,9 @@ test "evaluateConstExpr: function_ref produces Function value with narrowed arit
     try testing.expectEqualStrings("target", result.struct_val.fields[1].value.atom);
     try testing.expectEqualStrings("arity", result.struct_val.fields[2].name);
     try testing.expect(result.struct_val.fields[2].value == .int);
-    try testing.expectEqual(@as(i64, 44), result.struct_val.fields[2].value.int);
+    // P1-02-A: the exact arity 300 is carried; the pre-fix u8 wrap
+    // (300 % 256 = 44) must never appear.
+    try testing.expectEqual(@as(i64, 300), result.struct_val.fields[2].value.int);
 }
 
 test "interpreter: field_set on struct" {

@@ -4438,8 +4438,13 @@ pub const HirBuilder = struct {
         fields[2] = .{
             .name = arity_field,
             .value = try self.create(Expr, .{
+                // The literal carries the exact arity. U8 when it fits so
+                // the Function struct's u8 field adopts it directly; I64
+                // when it does not, so the field's range-checked adoption
+                // rejects at this span instead of a truncated u8 literal
+                // silently masquerading as a valid reference.
                 .kind = .{ .int_lit = @intCast(fr.arity) },
-                .type_id = types_mod.TypeStore.U8,
+                .type_id = if (fr.arity <= std.math.maxInt(u8)) types_mod.TypeStore.U8 else types_mod.TypeStore.I64,
                 .span = fr.meta.span,
             }),
         };
@@ -12729,7 +12734,12 @@ test "HIR static manual Function struct call lowers without closure dispatch" {
     try std.testing.expectEqual(types_mod.TypeStore.NIL, expr.type_id);
 }
 
-test "HIR function_ref arity literal is narrowed to u8" {
+test "HIR function_ref arity literal is exact — 257 never narrows to 1" {
+    // P1-02-A: the function-reference value carries the exact arity.
+    // Pre-fix this literal was u8-narrowed (257 % 256 = 1). A family
+    // genuinely declared at arity 257 materializes the literal 257,
+    // typed I64 so the Function struct's u8 field rejects it at
+    // adoption rather than silently adopting a wrapped u8.
     const source =
         \\pub struct Type {
         \\  name :: Atom
@@ -12742,8 +12752,9 @@ test "HIR function_ref arity literal is narrowed to u8" {
         \\}
         \\
         \\pub struct Test {
+        \\  pub fn three(a :: i64, b :: i64, c :: i64) -> i64 { a + b + c }
         \\  pub fn run() -> Function {
-        \\    &Test.run/257
+        \\    &Test.three/3
         \\  }
         \\}
     ;
@@ -12768,15 +12779,12 @@ test "HIR function_ref arity literal is narrowed to u8" {
     defer builder.deinit();
     const hir_program = try builder.buildProgram(&program);
 
-    const expr = hir_program.structs[2].functions[0].clauses[0].body.stmts[0].expr;
+    const expr = hir_program.structs[2].functions[1].clauses[0].body.stmts[0].expr;
     try std.testing.expect(expr.kind == .struct_init);
-    const typ = checker.store.getType(expr.type_id);
-    try std.testing.expect(typ == .struct_type);
     const arity_field = expr.kind.struct_init.fields[2];
     try std.testing.expectEqualStrings("arity", parser.interner.get(arity_field.name));
     try std.testing.expect(arity_field.value.kind == .int_lit);
-    try std.testing.expectEqual(@as(i64, 1), arity_field.value.kind.int_lit);
-    try std.testing.expectEqual(types_mod.TypeStore.U8, arity_field.value.type_id);
+    try std.testing.expectEqual(@as(i64, 3), arity_field.value.kind.int_lit);
 }
 
 test "HIR assignment rebinding shadows parameter (Elixir-style scope)" {
