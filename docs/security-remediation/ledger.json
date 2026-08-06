@@ -6429,8 +6429,12 @@
           "evidence": "hostile short-name collision fixture (Foo.Bar + Qux.Bar + alias Foo.Bar) resolves the exact written target in BOTH declaration orders; the scope aliases map written by collectAlias has NO consumer — alias semantics ride the normal struct resolution; the leaf-only binding written at collector.zig:1241 is dead state to delete or wire canonically"
         },
         "helper_prediction": {
-          "state": "open",
-          "notes": "compiler-only identities for closures/eta/comprehensions/clause entrypoints/specializations; generated call sites bind to IDs directly"
+          "state": "source_boundary_reserved",
+          "commits": [
+            "fix: generated-namespace reservation"
+          ],
+          "evidence": "five reserved patterns rejected with the exact diagnostic; seizure fixture (main__1__clause_0 injection) fails at its span; DeclOrigin threading keeps compiler-minted anonymous functions legal; full suite exit 0",
+          "remaining": "PRIMARY fix per the audit: bind generated call sites directly to compiler-owned IDs rather than names (the reservation is the sanctioned defense-in-depth layer); parser already rejects helper struct names (uppercase required)"
         },
         "owner_collision": {
           "state": "open",
@@ -6461,7 +6465,7 @@
       },
       "restart": {
         "current_blocker": null,
-        "next_action": "Next milestone: helper_prediction — mint compiler-only identities for closures/eta wrappers/comprehensions/clause entrypoints/specializations; red fixture where source predicts a generated helper name and redirects it.",
+        "next_action": "Next milestone: owner_collision/symbol_redirection — injective native symbol registration for distinct semantic identities; then cache_invalidation. PRIMARY follow-up recorded: ID-bound generated call sites.",
         "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
       },
       "closure": {
@@ -6474,6 +6478,11 @@
           {
             "check": "full_suite",
             "result": "exit 0 at HEAD after all arity milestones (lookup + HIR + CTFE + legacy tests)",
+            "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
+          },
+          {
+            "check": "full_suite",
+            "result": "exit 0 at HEAD after helper-namespace reservation",
             "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... (sequential)"
           }
         ],
