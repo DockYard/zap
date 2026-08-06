@@ -6391,6 +6391,79 @@
         ],
         "expected_next_observation": "Critic verdicts on P0-17-CS-02; bogo interop against an exact-fit RSA-4096 server; perf comparison vs W0-COMPILE-GENERATIONS/W0-TLS-RESOLVER."
       }
+    },
+    {
+      "id": "P1-02-A",
+      "title": "Establish canonical, non-forgeable semantic identity from source to native symbols",
+      "priority": "P1",
+      "wave": 2,
+      "status": "in_progress",
+      "updated_at": "2026-08-05",
+      "unlocks": [
+        "P0-01",
+        "P0-05",
+        "P0-06",
+        "P0-07",
+        "P0-15"
+      ],
+      "defect_classes": {
+        "arity_narrowing": {
+          "state": "fixed",
+          "commits": [
+            "e262b46",
+            "fix: exact arity end to end"
+          ],
+          "evidence": "red at types.zig (258→2, 256→0 truncation proven); exact u32 arity against the registry key; test green"
+        },
+        "declaration_seizure": {
+          "state": "open",
+          "notes": "transactional declaration-namespace registry: reserve every same-kind claim before scope/type/default/import/backend mutation, in pre-expansion and final collection"
+        },
+        "alias_capture": {
+          "state": "open",
+          "notes": "aliases as cycle-safe lexical bindings to admitted canonical identities; remove leaf/suffix/short-name/source-order fallbacks"
+        },
+        "helper_prediction": {
+          "state": "open",
+          "notes": "compiler-only identities for closures/eta/comprehensions/clause entrypoints/specializations; generated call sites bind to IDs directly"
+        },
+        "owner_collision": {
+          "state": "open",
+          "notes": "canonical segmented qualified names + PackageId provenance; injective registry keys"
+        },
+        "module_overwrite": {
+          "state": "mitigated_by_P0-08",
+          "notes": "typed ZIR injection deleted the synthetic-source staging; long-name traversal/trusted-module fixtures must fail before registration"
+        },
+        "symbol_redirection": {
+          "state": "open",
+          "notes": "injective native symbol registration for distinct semantic identities; explicit update operation for intentional regeneration"
+        },
+        "cache_invalidation": {
+          "state": "open",
+          "notes": "version-invalidate identity-bearing caches; order/dependency/macro-order/warm/incremental property tests"
+        }
+      },
+      "critic": {
+        "status": "unreviewed",
+        "current_iteration": 0,
+        "note": "independent critics deferred — provider quota exhausted; milestones land TDD-red-first with full-suite gates; independent review of the whole commit set is a recorded follow-up"
+      },
+      "branch_checkpoint": {
+        "branch": "security/remediation-wave-2-p1-02a-canonical-identity",
+        "checkpoint_state": "in_progress",
+        "last_good_commit_set_id": null
+      },
+      "restart": {
+        "current_blocker": null,
+        "next_action": "Next milestone: transactional declaration-namespace registry (declaration_seizure) with seizure/collision red fixtures.",
+        "resume_command": "git switch security/remediation-wave-2-p1-02a-canonical-identity"
+      },
+      "closure": {
+        "check_results": [],
+        "residual_risks": [],
+        "claims_unlocked": []
+      }
     }
   ]
 }
