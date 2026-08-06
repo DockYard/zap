@@ -329,30 +329,32 @@ pub const Collector = struct {
     // ============================================================
 
     fn collectStruct(self: *Collector, mod: *const ast.StructDecl, parent_scope: scope.ScopeId) !void {
-        // Check for duplicate struct declarations (only for struct-like structs with items)
-        if (mod.items.len > 0) {
-            for (self.graph.structs.items) |existing| {
-                if (existing.name.parts.len == mod.name.parts.len) {
-                    var all_equal = true;
-                    for (existing.name.parts, mod.name.parts) |a, b| {
-                        if (a != b) {
-                            all_equal = false;
-                            break;
-                        }
+        // Transactional claim: the canonical name is checked BEFORE any
+        // scope, type, or registry mutation, and it fires for EVERY
+        // struct shape — an empty marker struct is a nominal type with
+        // the same claim weight as an item-bearing declaration, so a
+        // marker cannot shadow an admitted owner by shape.
+        for (self.graph.structs.items) |existing| {
+            if (existing.name.parts.len == mod.name.parts.len) {
+                var all_equal = true;
+                for (existing.name.parts, mod.name.parts) |a, b| {
+                    if (a != b) {
+                        all_equal = false;
+                        break;
                     }
-                    if (all_equal) {
-                        // Build the full qualified name for the error message
-                        var name_parts: std.ArrayListUnmanaged(u8) = .empty;
-                        defer name_parts.deinit(self.allocator);
-                        for (mod.name.parts, 0..) |part, i| {
-                            if (i > 0) try name_parts.appendSlice(self.allocator, ".");
-                            try name_parts.appendSlice(self.allocator, self.interner.get(part));
-                        }
-                        const full_name = name_parts.items;
-                        const msg = try std.fmt.allocPrint(self.allocator, "struct '{s}' is already defined", .{full_name});
-                        try self.addError(msg, mod.meta.span);
-                        return;
+                }
+                if (all_equal) {
+                    // Build the full qualified name for the error message
+                    var name_parts: std.ArrayListUnmanaged(u8) = .empty;
+                    defer name_parts.deinit(self.allocator);
+                    for (mod.name.parts, 0..) |part, i| {
+                        if (i > 0) try name_parts.appendSlice(self.allocator, ".");
+                        try name_parts.appendSlice(self.allocator, self.interner.get(part));
                     }
+                    const full_name = name_parts.items;
+                    const msg = try std.fmt.allocPrint(self.allocator, "struct '{s}' is already defined", .{full_name});
+                    try self.addError(msg, mod.meta.span);
+                    return;
                 }
             }
         }
@@ -2473,4 +2475,36 @@ test "collectExprScopes rejects macro-produced expressions beyond traversal budg
     );
     try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
     try std.testing.expect(std.mem.indexOf(u8, collector.errors.items[0].message, "collector AST traversal budget") != null);
+}
+
+test "P1-02-A: an empty marker struct cannot shadow an existing declaration of the same canonical name" {
+    // The duplicate-struct check only fires when mod.items.len > 0, so an
+    // EMPTY marker struct redeclaring a name that already has an admitted
+    // owner slips through and claims a second registry entry for the same
+    // canonical identity — declaration seizure by shape. The transactional
+    // claim must reserve every same-kind claim regardless of item count.
+    const source =
+        \\pub struct Beta {
+        \\  value :: i64
+        \\}
+        \\pub struct Beta {}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    collector.collectProgram(&program) catch {};
+
+    // The empty redeclaration must produce the duplicate diagnostic, not
+    // silently claim a second registry entry for the same canonical name.
+    try std.testing.expect(collector.errors.items.len > 0);
+    const err_msg = collector.errors.items[0].message;
+    try std.testing.expect(std.mem.indexOf(u8, err_msg, "already defined") != null);
 }
