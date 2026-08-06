@@ -9238,7 +9238,10 @@ pub const HirBuilder = struct {
 
     fn structNameToString(self: *const HirBuilder, name: ast.StructName) ![]const u8 {
         if (name.parts.len == 1) return self.interner.get(name.parts[0]);
-        return try name.joinedWith(self.allocator, self.interner, "_");
+        // Injective dotted form — matches structNameToPrefix in ir.zig
+        // (P1-02-A owner-collision fix): segment names can contain "_"
+        // but never ".", so distinct names never share a symbol prefix.
+        return try name.joinedWith(self.allocator, self.interner, ".");
     }
 
     fn structNameMatchesText(self: *const HirBuilder, name: ast.StructName, text: []const u8) !bool {

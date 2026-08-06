@@ -20099,7 +20099,14 @@ pub const IrBuilder = struct {
     /// Single-part: "IO". Multi-part: "IO_File".
     fn structNameToPrefix(self: *IrBuilder, name: ast.StructName) std.mem.Allocator.Error![]const u8 {
         if (name.parts.len == 1) return self.interner.get(name.parts[0]);
-        return try name.joinedWith(self.allocator, self.interner, "_");
+        // Injective prefix: join with "." (legal in native symbols —
+        // the fork emits dotted symbols such as `_Io.Terminal.setColor`)
+        // rather than "_". Type-identifier parts can contain "_" but
+        // never ".", so distinct parts lists never share a prefix:
+        // struct `Foo.Bar` and struct `Foo_Bar` emit `Foo.Bar` and
+        // `Foo_Bar`, and their functions can never collide on one
+        // native symbol (the P1-02-A owner-collision class).
+        return try name.joinedWith(self.allocator, self.interner, ".");
     }
 
     fn allocSlice(self: *IrBuilder, comptime T: type, items: []const T) ![]const T {
@@ -25206,7 +25213,10 @@ test "P4J2 structNameToPrefix preserves multi-segment prefix" {
 
     const prefix = try builder.structNameToPrefix(name);
     defer std.testing.allocator.free(prefix);
-    try std.testing.expectEqualStrings("Outer_Inner", prefix);
+    // Injective dotted form (P1-02-A owner-collision fix): segments join
+    // with "." so an underscored leaf (`Outer_Inner`) can never collide
+    // with the dotted form (`Outer.Inner`).
+    try std.testing.expectEqualStrings("Outer.Inner", prefix);
 }
 
 test "P4J2 protocol vtable name join OOM propagates" {
@@ -28443,4 +28453,33 @@ test "analyzeBackedgePollLoopShape flags iterating-path calls into heavy leaf ca
     // intrinsic property.
     const loose_shape = analyzeBackedgePollLoopShape(&ir_program, loop_fn, 1000);
     try std.testing.expect(!loose_shape.iterating_path_calls_disqualifying_callee);
+}
+
+test "P1-02-A: struct-name symbol prefixes are injective — dotted parts never collide with underscored leaves" {
+    // The audit's owner-collision class: structNameToPrefix joined dotted
+    // parts with "_", so struct `Foo.Bar` (parts [Foo, Bar]) and struct
+    // `Foo_Bar` (single part, underscores are legal type-identifier
+    // chars) shared the symbol prefix `Foo_Bar` — two distinct canonical
+    // identities emitting the SAME native symbol for same-named
+    // functions (`Foo_Bar__which__0`). The prefix encoding must be
+    // injective over every distinct parts list.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    const foo_id = try interner.intern("Foo");
+    const bar_id = try interner.intern("Bar");
+    const foo_bar_id = try interner.intern("Foo_Bar");
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+
+    const dotted = ast.StructName{ .parts = &.{ foo_id, bar_id }, .span = .{ .start = 0, .end = 0 } };
+    const underscored = ast.StructName{ .parts = &.{foo_bar_id}, .span = .{ .start = 0, .end = 0 } };
+
+    const dotted_prefix = try builder.structNameToPrefix(dotted);
+    const underscored_prefix = try builder.structNameToPrefix(underscored);
+
+    try std.testing.expect(!std.mem.eql(u8, dotted_prefix, underscored_prefix));
 }
