@@ -1086,7 +1086,14 @@ fn installSignalRuntime() void {
 /// and the kernel unit tests keep their own explicit (smaller) sizes. Lazily
 /// paged, so this bounds the VIRTUAL reservation, not the resident footprint of
 /// a shallow process.
-const production_fiber_stack_size: usize = 1024 * 1024;
+///
+/// Public so the P0-14 measurement harnesses can IMPORT the production
+/// geometry instead of restating it. Round 5's finding was that
+/// `p014_latency_measure.zig` ran at the pool's 256 KiB default while
+/// production runs 1 MiB, which silently clamped the modelled
+/// `crypto.tls.Server.init` frame from 557056 bytes to 262144 — a copied
+/// constant is precisely how that drift happens.
+pub const production_fiber_stack_size: usize = 1024 * 1024;
 
 export fn zap_proc_runtime_init() callconv(.c) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;

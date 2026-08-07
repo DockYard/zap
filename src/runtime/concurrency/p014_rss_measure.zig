@@ -80,7 +80,14 @@ const production_usable_sizes = [_]usize{ 256 * 1024, 1024 * 1024 };
 /// for the cache entry's lifetime. `8` is past it, where the policy
 /// acts. Publishing only the second is the selective reading round 4
 /// rejected.
-const swept_working_sets = [_]usize{ 1, 2, 8 };
+/// Round 5 extends this from `{1, 2, 8}` to the full 1..16 range. The
+/// round-4 sweep stopped at 8 and the shipped artifact's own ws=8 row
+/// (1196056 B at 1 MiB) already exceeded the bound the doc claimed —
+/// `DECOMMIT_HOT_RESERVE * (usable + guard)` = 2 * 1052672 = 2105344
+/// virtual, but the COMMITTED-depth bound the doc actually stated is
+/// `DECOMMIT_HOT_RESERVE * probed_depth` = 1114112 — and nobody looked,
+/// because three points do not show a trend. Sixteen do.
+const swept_working_sets = [_]usize{ 1, 2, 3, 4, 6, 8, 12, 16 };
 
 /// What a SHALLOW (pre-probing) tenant touches: a few pages near the
 /// top, which is all an ordinary fiber ever faulted in.
@@ -246,11 +253,17 @@ fn sweepRegion(out: anytype) !void {
             "the lifetime of the cache entry. Those rows are the residual this design\n" ++
             "carries, published in bytes rather than as a ratio against a favourable\n" ++
             "baseline.\n\n" ++
+            "ROUND 5 extends the sweep to 1..16 and prints the CLAIMED BOUND\n" ++
+            "(DECOMMIT_HOT_RESERVE x probed_depth = {d} B) next to the measurement,\n" ++
+            "with an explicit OVER marker. The round-4 sweep stopped at 8 and its own\n" ++
+            "1 MiB ws=8 row already exceeded that bound; three points do not show a\n" ++
+            "trend, so nobody looked.\n\n" ++
             "  stack size   working set        W0 bytes   PROBED bytes   SHIPPING bytes" ++
-            "   decommits\n",
-        .{stack_pool.DECOMMIT_HOT_RESERVE},
+            "   decommits   vs bound\n",
+        .{ stack_pool.DECOMMIT_HOT_RESERVE, stack_pool.DECOMMIT_HOT_RESERVE * probed_depth },
     );
 
+    const claimed_bound = stack_pool.DECOMMIT_HOT_RESERVE * probed_depth;
     for (production_usable_sizes) |usable_length| {
         for (swept_working_sets) |stack_count| {
             const w0 = try measureArmAt(usable_length, stack_count, shallow_depth, 0);
@@ -271,8 +284,16 @@ fn sweepRegion(out: anytype) !void {
             else
                 0;
             try out.print(
-                "  {d:10}   {d:11}   {d:13}   {d:12}   {d:14}   {d:9}\n",
-                .{ usable_length, stack_count, w0, probed, shipping, decommits },
+                "  {d:10}   {d:11}   {d:13}   {d:12}   {d:14}   {d:9}   {s}\n",
+                .{
+                    usable_length,
+                    stack_count,
+                    w0,
+                    probed,
+                    shipping,
+                    decommits,
+                    if (shipping > claimed_bound) "OVER" else "within",
+                },
             );
         }
     }

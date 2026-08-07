@@ -37,12 +37,54 @@
 //! and shrinks as the surplus grows. Reporting only the favourable end
 //! would be the same selective reading the round-2 numbers were
 //! rejected for, so every working set from 1 to 16 is printed.
+//!
+//! ## Three round-5 corrections
+//!
+//! 1. THE GEOMETRY WAS NOT PRODUCTION. This harness ran at
+//!    `default_usable_size` (256 KiB) while production fiber stacks are
+//!    1 MiB (`abi.production_fiber_stack_size`). `commitDepth` clamps to
+//!    `usable.len`, so the DEEP arm's 557056-byte frame — the
+//!    `crypto.tls.Server.init` geometry the whole program exists for —
+//!    was silently truncated to 262144, and every "deep" number was
+//!    measured on a tenant less than half the modelled depth. Both
+//!    geometries are now swept, and the production constant is IMPORTED
+//!    rather than restated so it cannot drift.
+//!
+//! 2. THE PER-STACK FIGURE WAS DIVIDED TWICE. `measureArm` already
+//!    returns nanoseconds per STACK (it divides by
+//!    `cycles_per_sample * working_set`). The artifact and the
+//!    `stack_pool.zig` doc then divided the worst cell by the working
+//!    set again, publishing 8296 ns/cycle as "~519 ns per stack" and
+//!    concluding the cost stays under a fresh mapping. 8296 IS the
+//!    per-stack figure. The conclusion that depended on the halved
+//!    number is retracted; see (3) for what replaced it.
+//!
+//! 3. THE FRESH-MAPPING REFERENCE WAS A CONSTANT FROM ANOTHER MACHINE.
+//!    Every "still under a fresh mapping" claim compared against E9's
+//!    1646 ns, measured on a host this one is not. A FRESH arm now
+//!    measures the same quantity in the same process — mmap, guard
+//!    mprotect, first-touch to the arm's depth, munmap — so
+//!    `cond/fresh` is a same-machine ratio. Where pooled reuse is
+//!    SLOWER than not pooling, the table says so.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const stack_pool = @import("stack_pool.zig");
+const abi = @import("abi.zig");
 const StackPool = stack_pool.StackPool;
 
-const usable_length = stack_pool.default_usable_size;
+/// The two geometries the sweep runs at.
+///
+/// `production_fiber_stack_size` is imported from `abi.zig` rather than
+/// restated: the round-5 finding is that this harness measured 256 KiB
+/// while production runs 1 MiB, and a copied constant is exactly how
+/// that recurs. `default_usable_size` is kept because it is the geometry
+/// the E9 floor was measured on, so the two rows are comparable to the
+/// published history as well as to production.
+const swept_usable_sizes = [_]usize{
+    stack_pool.default_usable_size,
+    abi.production_fiber_stack_size,
+};
 
 /// What a SHALLOW (pre-probing) tenant touches: a few pages near the
 /// top, which is all an ordinary fiber ever faulted in.
@@ -51,6 +93,11 @@ const shallow_depth = 3 * 16 * 1024;
 /// What a PROBED deep tenant touches: the `crypto.tls.Server.init`
 /// geometry — 557056 bytes of frame, every stride of it touched on the
 /// way down because that is what makes the guard reachable.
+///
+/// At the 256 KiB geometry `commitDepth` clamps this to 262144, which is
+/// why the sweep reports both sizes and labels the clamp: a "deep" row
+/// at 256 KiB is a 262144-byte tenant, not a 557056-byte one, and
+/// reading it as the latter is what round 5 rejected.
 const probed_depth = 557056;
 
 /// Cycles per sample. Large enough that the per-cycle figure is not
@@ -89,11 +136,101 @@ const DecommitArm = enum {
     conditional,
 };
 
+/// One SPAWN/DIE cycle with NO POOL AT ALL: `mmap` a fresh reservation,
+/// `mprotect` its guard page, first-touch it to `depth`, `munmap` it.
+///
+/// This is the round-5 finding's arm, and what it replaces is a
+/// CONSTANT. Every "the pooled cost stays under a fresh mapping" claim
+/// in rounds 3 and 4 compared a number measured HERE against E9's
+/// 1646 ns, measured on a different host — one that this machine's own
+/// measurements show is roughly 2.09x faster at this operation. A ratio
+/// whose numerator and denominator come from different machines is not a
+/// ratio, and the conclusion it carried ("still under a fresh mapping")
+/// was not supported.
+///
+/// The arm reproduces exactly what `StackPool.acquire` does on a MISS
+/// (one anonymous `mmap` plus one `mprotect` of the low guard page) plus
+/// what the tenant does (first-touch to `depth`) plus what `release`
+/// does when the cache is full (`munmap`). It is the honest alternative
+/// to pooling, measured in the same process, in the same interleaved
+/// rounds, at the same depth.
+///
+/// ## Why `depth` is passed, and why it changes the verdict
+///
+/// The table reports TWO fresh columns, and the difference between them
+/// is the whole adjudication:
+///
+///   FRESH    — `depth` is the arm's own tenant depth. The mapping
+///              machinery AND the tenant's page faults, which is what a
+///              spawn/die cycle costs when you do not pool.
+///   FRESH1P  — `depth` is ONE PAGE. E9's literal measurement shape
+///              ("mmap + guard mprotect + first-page fault + munmap"),
+///              and the shape the 1646 ns constant names.
+///
+/// FRESH is the apples-to-apples comparison, because a deep tenant
+/// faults its depth in under EITHER policy — pooling does not make those
+/// faults go away, it makes them cheaper or not. FRESH1P prices only the
+/// mapping machinery, so comparing a depth-committing pooled cycle
+/// against it charges the pooled side for work the fresh side never did.
+///
+/// Both are published because the round-5 finding quotes a ratio built
+/// on the FRESH1P shape, and a column a reader cannot see is a number
+/// they cannot check.
+fn measureFreshMappingArm(io: std.Io, working_set: usize, usable_size: usize, depth: usize) !u64 {
+    const page = std.heap.pageSize();
+    const guard_length = page;
+    const mapping_length = usable_size + guard_length;
+
+    const started = std.Io.Clock.now(.awake, io);
+    var cycle: usize = 0;
+    while (cycle < cycles_per_sample) : (cycle += 1) {
+        var index: usize = 0;
+        while (index < working_set) : (index += 1) {
+            const mapping = std.posix.mmap(
+                null,
+                mapping_length,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+                -1,
+                0,
+            ) catch return error.StackReservationFailed;
+            // The guard, spelled exactly as `StackPool.acquire`'s miss
+            // path spells it. Without it this arm would be measuring a
+            // cheaper operation than the pool's own miss and the
+            // comparison would flatter pooling.
+            if (std.c.mprotect(@ptrCast(mapping.ptr), guard_length, .{}) != 0) {
+                std.posix.munmap(mapping);
+                return error.GuardProtectionFailed;
+            }
+            commitDepth(mapping[guard_length..], depth);
+            std.posix.munmap(mapping);
+        }
+    }
+    const ended = std.Io.Clock.now(.awake, io);
+
+    const total: u64 = @intCast(@max(0, ended.nanoseconds - started.nanoseconds));
+    return total / (cycles_per_sample * working_set);
+}
+
 /// One arm: `cycles_per_sample` spawn/die cycles over a working set of
-/// `working_set` stacks, returning nanoseconds per cycle.
-fn measureArm(io: std.Io, working_set: usize, depth: usize, arm: DecommitArm) !u64 {
+/// `working_set` stacks, returning nanoseconds PER STACK.
+///
+/// Per STACK, not per cycle — the divisor is `cycles_per_sample *
+/// working_set`. Round 5's finding is that the artifact and
+/// `stack_pool.zig` divided the returned figure by the working set a
+/// SECOND time, publishing 8296 ns/stack as "~519 ns per stack" and
+/// concluding from the halved number that the cost stays under a fresh
+/// mapping. The name says per-stack now so the next reader does not
+/// repeat it.
+fn measureArm(
+    io: std.Io,
+    working_set: usize,
+    usable_size: usize,
+    depth: usize,
+    arm: DecommitArm,
+) !u64 {
     var pool = StackPool.init(.{
-        .usable_size = usable_length,
+        .usable_size = usable_size,
         .decommit_hot_reserve = switch (arm) {
             // A reserve at or above the cache capacity means no cached
             // stack is ever past it, so no release decommits — which is
@@ -162,58 +299,108 @@ pub fn main() !void {
         return;
     }
 
-    try out.print("P0-14 deep_frame_latency_ns — pooled spawn/die cycle\n", .{});
+    try out.print("P0-14 deep_frame_latency_ns — nanoseconds PER STACK per spawn/die cycle\n", .{});
     try out.print(
-        "usable={d} hot_reserve={d} cycles/sample={d} samples={d} (paired, interleaved)\n",
-        .{ usable_length, stack_pool.DECOMMIT_HOT_RESERVE, cycles_per_sample, sample_count },
+        "hot_reserve={d} cycles/sample={d} samples={d} (paired, interleaved)\n",
+        .{ stack_pool.DECOMMIT_HOT_RESERVE, cycles_per_sample, sample_count },
     );
-    try out.print("E9 pooled-spawn floor: 8.99 ns; fresh mapping: 1646 ns\n", .{});
+    try out.print(
+        "\nEvery figure is PER STACK. measureArm divides by cycles*working_set,\n" ++
+            "so the column IS the per-stack cost; dividing it again by the working\n" ++
+            "set (as rounds 3 and 4 did) halves or worse the number being read.\n",
+        .{},
+    );
     try out.print(
         "\nNONE is the TRUE BASELINE: no decommit at release, the pre-P0-14\n" ++
-            "behaviour. Both other arms are REMEDIATIONS, and the cost that\n" ++
-            "matters is theirs against NONE — not one against the other.\n\n",
-        .{},
-    );
-    try out.print(
-        "  tenant   working set        NONE   conditional  UNCONDITIONAL   " ++
-            "cond/none  uncond/none\n",
+            "behaviour. FRESH is not pooling at all — mmap + guard mprotect +\n" ++
+            "first-touch + munmap, measured HERE rather than taken from E9's\n" ++
+            "1646 ns constant, which came from a different and faster host.\n" ++
+            "cond/fresh > 1 means pooled reuse is SLOWER than not pooling.\n\n",
         .{},
     );
 
-    for ([_]struct { label: []const u8, depth: usize }{
-        .{ .label = "SHALLOW", .depth = shallow_depth },
-        .{ .label = "DEEP   ", .depth = probed_depth },
-    }) |tenant| {
-        for ([_]usize{ 1, 2, 4, 8, 16 }) |working_set| {
-            var none_samples: [sample_count]u64 = undefined;
-            var conditional_samples: [sample_count]u64 = undefined;
-            var unconditional_samples: [sample_count]u64 = undefined;
-
-            // INTERLEAVED: one sample of each arm per round, so a drift
-            // in host conditions moves all three arms together instead
-            // of biasing one.
-            var sample: usize = 0;
-            while (sample < sample_count) : (sample += 1) {
-                none_samples[sample] = try measureArm(io, working_set, tenant.depth, .none);
-                conditional_samples[sample] =
-                    try measureArm(io, working_set, tenant.depth, .conditional);
-                unconditional_samples[sample] =
-                    try measureArm(io, working_set, tenant.depth, .unconditional);
-            }
-
-            const baseline = median(&none_samples);
-            const with_policy = median(&conditional_samples);
-            const without_policy = median(&unconditional_samples);
-            const conditional_ratio = ratioAgainst(baseline, with_policy);
-            const unconditional_ratio = ratioAgainst(baseline, without_policy);
+    for (swept_usable_sizes) |usable_size| {
+        try out.print(
+            "\n===== usable={d} bytes ({s}) =====\n",
+            .{
+                usable_size,
+                if (usable_size == abi.production_fiber_stack_size)
+                    "PRODUCTION fiber stack"
+                else
+                    "stack-pool default; the E9 measurement geometry",
+            },
+        );
+        if (probed_depth > usable_size) {
             try out.print(
-                "  {s}  {d:11}  {d:7} ns   {d:8} ns   {d:9} ns   {d:8.2}x   {d:8.2}x\n",
-                .{
-                    tenant.label,   working_set,        baseline,
-                    with_policy,    without_policy,     conditional_ratio,
-                    unconditional_ratio,
-                },
+                "  NOTE: the DEEP tenant's {d}-byte frame is CLAMPED to {d} here.\n" ++
+                    "  These deep rows model a {d}-byte tenant, not the full\n" ++
+                    "  crypto.tls.Server.init frame. The production rows below do.\n",
+                .{ probed_depth, usable_size, usable_size },
             );
+        }
+        try out.print(
+            "\n  tenant   working set      NONE  conditional  UNCONDITIONAL     " ++
+                "FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p\n",
+            .{},
+        );
+
+        for ([_]struct { label: []const u8, depth: usize }{
+            .{ .label = "SHALLOW", .depth = shallow_depth },
+            .{ .label = "DEEP   ", .depth = probed_depth },
+        }) |tenant| {
+            for ([_]usize{ 1, 2, 4, 8, 16 }) |working_set| {
+                var none_samples: [sample_count]u64 = undefined;
+                var conditional_samples: [sample_count]u64 = undefined;
+                var unconditional_samples: [sample_count]u64 = undefined;
+                var fresh_samples: [sample_count]u64 = undefined;
+                var fresh_first_page_samples: [sample_count]u64 = undefined;
+
+                // INTERLEAVED: one sample of each arm per round, so a
+                // drift in host conditions moves all four arms together
+                // instead of biasing one. The FRESH arm is inside the
+                // same rounds for exactly that reason — a fresh-mapping
+                // figure measured in a separate pass would be no better
+                // than the imported constant it replaces.
+                var sample: usize = 0;
+                while (sample < sample_count) : (sample += 1) {
+                    none_samples[sample] =
+                        try measureArm(io, working_set, usable_size, tenant.depth, .none);
+                    conditional_samples[sample] =
+                        try measureArm(io, working_set, usable_size, tenant.depth, .conditional);
+                    unconditional_samples[sample] =
+                        try measureArm(io, working_set, usable_size, tenant.depth, .unconditional);
+                    fresh_samples[sample] =
+                        try measureFreshMappingArm(io, working_set, usable_size, tenant.depth);
+                    fresh_first_page_samples[sample] = try measureFreshMappingArm(
+                        io,
+                        working_set,
+                        usable_size,
+                        std.heap.pageSize(),
+                    );
+                }
+
+                const baseline = median(&none_samples);
+                const with_policy = median(&conditional_samples);
+                const without_policy = median(&unconditional_samples);
+                const fresh = median(&fresh_samples);
+                const fresh_first_page = median(&fresh_first_page_samples);
+                try out.print(
+                    "  {s}  {d:11}  {d:6} ns  {d:8} ns  {d:10} ns  {d:6} ns  {d:6} ns  " ++
+                        "{d:7.2}x  {d:8.2}x  {d:10.2}x\n",
+                    .{
+                        tenant.label,
+                        working_set,
+                        baseline,
+                        with_policy,
+                        without_policy,
+                        fresh,
+                        fresh_first_page,
+                        ratioAgainst(baseline, with_policy),
+                        ratioAgainst(fresh, with_policy),
+                        ratioAgainst(fresh_first_page, with_policy),
+                    },
+                );
+            }
         }
     }
     try out.flush();

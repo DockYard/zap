@@ -1,59 +1,128 @@
-P0-14 deep_frame_latency_ns — pooled spawn/die cycle
-usable=262144 hot_reserve=2 cycles/sample=2000 samples=7 (paired, interleaved)
-E9 pooled-spawn floor: 8.99 ns; fresh mapping: 1646 ns
+P0-14 deep_frame_latency_ns — nanoseconds PER STACK per spawn/die cycle
+hot_reserve=2 cycles/sample=2000 samples=7 (paired, interleaved)
+
+Every figure is PER STACK. measureArm divides by cycles*working_set,
+so the column IS the per-stack cost; dividing it again by the working
+set (as rounds 3 and 4 did) halves or worse the number being read.
 
 NONE is the TRUE BASELINE: no decommit at release, the pre-P0-14
-behaviour. Both other arms are REMEDIATIONS, and the cost that
-matters is theirs against NONE — not one against the other.
+behaviour. FRESH is not pooling at all — mmap + guard mprotect +
+first-touch + munmap, measured HERE rather than taken from E9's
+1646 ns constant, which came from a different and faster host.
+cond/fresh > 1 means pooled reuse is SLOWER than not pooling.
 
-  tenant   working set        NONE   conditional  UNCONDITIONAL   cond/none  uncond/none
-  SHALLOW            1        6 ns          6 ns        2812 ns       1.00x     468.67x
-  SHALLOW            2        5 ns          5 ns        2868 ns       1.00x     573.60x
-  SHALLOW            4       11 ns       1278 ns        2729 ns     116.18x     248.09x
-  SHALLOW            8       15 ns       1905 ns        2661 ns     127.00x     177.40x
-  SHALLOW           16       17 ns       3771 ns        3605 ns     221.82x     212.06x
-  DEEP               1       63 ns         60 ns        8001 ns       0.95x     127.00x
-  DEEP               2       77 ns         73 ns        8658 ns       0.95x     112.44x
-  DEEP               4       78 ns       5479 ns       12187 ns      70.24x     156.24x
-  DEEP               8       82 ns       7238 ns        9388 ns      88.27x     114.49x
-  DEEP              16       81 ns       8296 ns       10291 ns     102.42x     127.05x
+
+===== usable=262144 bytes (stack-pool default; the E9 measurement geometry) =====
+  NOTE: the DEEP tenant's 557056-byte frame is CLAMPED to 262144 here.
+  These deep rows model a 262144-byte tenant, not the full
+  crypto.tls.Server.init frame. The production rows below do.
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       6 ns         6 ns        3213 ns    3168 ns    2050 ns     1.00x      0.00x        0.00x
+  SHALLOW            2       5 ns         5 ns        3623 ns    3511 ns    2115 ns     1.00x      0.00x        0.00x
+  SHALLOW            4      11 ns      1503 ns        3102 ns    3387 ns    2017 ns   136.64x      0.44x        0.75x
+  SHALLOW            8      15 ns      2453 ns        3101 ns    3327 ns    2064 ns   163.53x      0.74x        1.19x
+  SHALLOW           16      19 ns      2838 ns        3441 ns    3660 ns    2191 ns   149.37x      0.78x        1.30x
+  DEEP               1      66 ns        67 ns       10770 ns   12723 ns    1996 ns     1.02x      0.01x        0.03x
+  DEEP               2      82 ns        77 ns       10696 ns   12716 ns    2134 ns     0.94x      0.01x        0.04x
+  DEEP               4      80 ns      5084 ns        9734 ns   12629 ns    2008 ns    63.55x      0.40x        2.53x
+  DEEP               8      77 ns      7806 ns       10414 ns   13062 ns    2092 ns   101.38x      0.60x        3.73x
+  DEEP              16      86 ns     10141 ns       11407 ns   14841 ns    2396 ns   117.92x      0.68x        4.23x
+
+===== usable=1048576 bytes (PRODUCTION fiber stack) =====
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       6 ns         6 ns        3465 ns    4117 ns    2510 ns     1.00x      0.00x        0.00x
+  SHALLOW            2       5 ns         5 ns        3673 ns    4152 ns    2591 ns     1.00x      0.00x        0.00x
+  SHALLOW            4      11 ns      1799 ns        3800 ns    4142 ns    2567 ns   163.55x      0.43x        0.70x
+  SHALLOW            8      17 ns      2788 ns        3675 ns    4081 ns    2588 ns   164.00x      0.68x        1.08x
+  SHALLOW           16      18 ns      3498 ns        4070 ns    4167 ns    2618 ns   194.33x      0.84x        1.34x
+  DEEP               1     178 ns       178 ns       23933 ns   28145 ns    2534 ns     1.00x      0.01x        0.07x
+  DEEP               2     179 ns       178 ns       24227 ns   27064 ns    2645 ns     0.99x      0.01x        0.07x
+  DEEP               4     180 ns     12658 ns       24128 ns   27079 ns    2615 ns    70.32x      0.47x        4.84x
+  DEEP               8     190 ns     16895 ns       24234 ns   26680 ns    2624 ns    88.92x      0.63x        6.44x
+  DEEP              16     195 ns     20851 ns       24325 ns   28570 ns    2485 ns   106.93x      0.73x        8.39x
 
 --------------------------------------------------------------------------
 CAPTURE CONDITIONS
 
 Captured on an otherwise idle machine (no concurrent build), aarch64
 macOS, ReleaseFast, 7 paired interleaved samples per arm per cell,
-medians reported.
+medians reported. Reproduce with:
+
+  zig build-exe src/runtime/concurrency/p014_latency_measure.zig \
+      -OReleaseFast -femit-bin=<path> && <path>
 
 --------------------------------------------------------------------------
-WHAT CHANGED IN ROUND 4, AND WHY THE OLD TABLE WAS UNUSABLE
+WHAT CHANGED IN ROUND 5, AND WHY THE ROUND-4 TABLE WAS UNUSABLE
 
-The round-3 table published two columns — "conditional" and
-"UNCONDITIONAL" — and a speedup between them, reaching 493.4x. Both
-columns are REMEDIATIONS: both decommit. The comparison therefore said
-which of two P0-14 mitigations is cheaper, and said nothing at all about
-what P0-14 costs, which is the only question a reader can act on.
+Three independent defects, each of which yields a plausible number.
 
-The NONE column is the pre-P0-14 behaviour: no decommit at release. Read
-against it:
+1. THE GEOMETRY WAS NOT PRODUCTION. The harness ran at 256 KiB
+   (stack_pool.default_usable_size); production fiber stacks are 1 MiB
+   (abi.production_fiber_stack_size). commitDepth clamps to the usable
+   length, so the DEEP arm's 557056-byte frame — the
+   crypto.tls.Server.init geometry the whole program exists for — was
+   silently truncated to 262144. Every round-4 "deep" figure described a
+   tenant less than half the modelled depth.
 
-  * At working sets 1 and 2 — at or below DECOMMIT_HOT_RESERVE — the
-    shipping policy costs NOTHING (1.00x, 0.95x). It decommits nothing
-    there, which is exactly why it is free, and exactly why it also
-    retains the probed frame. See the RSS region sweep for what that
-    retention is in bytes.
+   Both geometries are now swept and the constant is IMPORTED from
+   abi.zig rather than restated, so the two cannot drift again. The
+   clamp is printed as a NOTE on the rows it affects.
 
-  * At working sets 4 and above the shipping policy costs 70x to 222x
-    the baseline. The round-3 "413x speedup" and this 70-222x slowdown
-    are the SAME measurements read against different references; the
-    slowdown is the one that describes the change being shipped.
+2. THE PER-STACK FIGURE WAS DIVIDED TWICE. measureArm returns
+   total / (cycles_per_sample * working_set) — nanoseconds per STACK.
+   The round-4 artifact and stack_pool.zig then divided the worst cell
+   by the working set AGAIN, publishing 8296 ns as "~519 ns per stack",
+   and concluded from the halved number that "the absolute cost stays
+   under the 1646 ns fresh-mapping the pool exists to avoid".
 
-  * The unconditional arm costs 112x to 574x. The conditional policy is
-    a real improvement on it — that part of the round-3 claim survives —
-    but improving on a worse remediation is not the same as being free.
+   That conclusion is RETRACTED. 8296 was already the per-stack figure.
 
-The absolute figures stay far below the 1646 ns fresh-mapping cost that
-a pool miss pays, which is the bound that matters for whether the pooled
-path is still worth having. It is: 8296 ns/cycle at the worst measured
-cell is a spawn/die cycle over 16 stacks, i.e. ~519 ns per stack, still
-under a fresh mapping.
+3. THE FRESH-MAPPING REFERENCE WAS A CONSTANT FROM ANOTHER MACHINE. The
+   1646 ns came from E9, measured on a different host. Two fresh arms
+   are now measured HERE, in the same process, in the same interleaved
+   rounds:
+
+     FRESH    mmap + guard mprotect + first-touch to the arm's OWN
+              depth + munmap. The honest alternative to pooling for
+              that tenant.
+     FRESH1P  the same, first-touching ONE PAGE. E9's literal
+              measurement shape, and what the 1646 ns constant names.
+
+   FRESH1P measures 1996-2645 ns here against E9's 1646 — this host is
+   roughly 1.2-1.6x slower at that operation, which is by itself enough
+   to invalidate a ratio built across the two.
+
+--------------------------------------------------------------------------
+THE ADJUDICATION
+
+At or below DECOMMIT_HOT_RESERVE the shipping policy is FREE (1.00x,
+0.94-0.99x against the no-decommit baseline) and the pool is clearly
+worth having: 178 ns against 2534 ns FRESH1P at the production geometry.
+
+PAST THE RESERVE, FOR A DEEP TENANT, POOLED REUSE IS SLOWER THAN NOT
+POOLING. At 1 MiB: 4.84x at working set 4, 6.44x at 8, 8.39x at 16
+against FRESH1P. Against the FRESH arm (which first-touches the same
+depth, so it is the apples-to-apples comparison) the policy is still
+ahead at 0.47x-0.73x — because that arm pays the tenant's own page
+faults, which pooling does not eliminate.
+
+Both ratios are published because they answer different questions:
+
+  * cond/fresh   — "should this workload use the pool?" Yes: 0.47-0.73x.
+  * cond/fresh1p — "is the pooled path still cheap in absolute terms?"
+                   No, past the reserve for deep tenants: 4.84-8.39x.
+
+The second is the one round 4 claimed and got wrong. It is stated here
+and in the ledger verdict rather than netted out.
+
+WHY THIS IS ACCEPTED. The alternative to the conditional policy is the
+UNCONDITIONAL one, which is worse in the same region (24128-24325 ns at
+1 MiB, versus 12658-20851 ns) AND gives up the free region entirely.
+The regressing cell is a workload oscillating over more DEEP stacks than
+the reserve holds; for it, decommit_hot_reserve = 0 is not the remedy
+(slower still), and a larger reserve trades the latency for the
+residency the RSS sweep prices. Such a workload is better served by not
+pooling at all, and the honest statement is that the pool does not help
+it.
