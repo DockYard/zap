@@ -262,6 +262,27 @@ pub fn build(b: *std.Build) void {
     const run_error_format_drift_tests = b.addRunArtifact(error_format_drift_tests);
     test_step.dependOn(&run_error_format_drift_tests.step);
 
+    // Ledger sample-floor gate (security remediation, P0-14 round 7):
+    // every performance result the ledger still stands behind — every
+    // row without a `superseded_by` pointer — must carry at least its
+    // program's own `budget.minimum_samples`. Round 6 closed an n=1
+    // measurement harness and left the identical defect standing in the
+    // recorded artifact, which a reader has no way to tell apart from a
+    // sound one. This gate makes that combination fail the build rather
+    // than depend on a reviewer noticing.
+    const ledger_sample_floor_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/ledger_sample_floor_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ledger_sample_floor_gate_tests = b.addRunArtifact(ledger_sample_floor_gate_tests);
+    // The gate opens the ledger by build-root-relative path, so it must
+    // run from the build root rather than from an arbitrary cwd.
+    run_ledger_sample_floor_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
+    test_step.dependOn(&run_ledger_sample_floor_gate_tests.step);
+
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
     // real, separately-compilable Zig — they are `@embedFile`'d into the
