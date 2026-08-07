@@ -5251,7 +5251,7 @@
           "id": "P0-14-TEST-02",
           "kind": "program_specific",
           "path": "tools/fiber_stack_probing_gate_test.zig",
-          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig ZAP_GATE_REPO_ROOT=/Users/bcardarella/projects/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig  ->  27/27 PASS (2026-08-07, round 6). The 24 round-5 cells plus three round-6 cells. THE INDEX AXIS as negative controls in every spelling that puts an unknown non-negative term into the effective address with no negative displacement to bound it — (%rsp,%rax), (%rsp,%rax,8), testl through (%rsp,%rax), xorq through (%rsp,%rax), 0x0(%rsp,%rax,4), and the 32-bit (%esp,%eax) — alongside six positive controls covering every class the rule must keep admitting, including the self-hosted counted loop -0x1000(%rsp,%rax) whose NEGATIVE displacement is what bounds the index. THE END-TO-END CELL through findGuardViolations: bare and scaled indexed laundering listings must yield >= 1 violation with step.bytes == null (both yielded 0 at the red checkpoint a3bf535^), and the SAME unbounded move with the counted-loop probe must yield 0 — the non-vacuity arm that keeps the assertion from holding on a rule that had simply stopped honouring indexed probes. THE TALLY CELL asserting the anti-vacuity sweep's INDEPENDENT classifier makes the same split: five indexed forms land in above_stack_pointer_by_index and none in at_reaching_offset, six reaching forms all land in at_reaching_offset with zero unreaching, and the round-5 positive-offset class is unchanged. Asserted at the tally level because the kernel-object sweep can only fail when the corpus carries the shape, and the 16-cell emission sweep found ZERO bare-indexed emissions today.",
+          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig ZAP_GATE_REPO_ROOT=/Users/bcardarella/projects/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig  ->  30/30 PASS (2026-08-07, ROUND 8; the same 30/30 the round-7 perf re-critic collected, re-run after the round-8 corrections landed). The 27 round-6 cells plus the three round-7 cells that bind the negative+index arm to its own premises and make the tally agree with the recogniser through SHARED syntax predicates rather than through two independently-written copies of the rule. Round 8 changed nothing in this gate; it is re-run because the round-8 corrections touch the ledger this campaign publishes, and a focused number quoted from before those commits would not describe the tree being attested.",
           "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
@@ -5260,7 +5260,7 @@
           "id": "P0-14-TEST-03",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/src/stack_probing_test.zig",
-          "command": "cd /Users/bcardarella/projects/zig && ./zig-out/bin/zig build test-unit -Dtest-filter=P0-14 --summary all  ->  Build Summary: 4/4 steps succeeded; 36/45 tests passed (9 skipped), 0 failed (2026-08-07, round 6). Round 6 added two cells (the index axis and the end-to-end exemption through assertEveryStepWithinStride) which were RED at 5bc7e3d5f3 — 34 pass / 2 fail — and green at a994e16057. The 9 skips are pre-existing and unchanged by this round (identical count at the red commit): they are the build_options.have_llvm gates, which this non-LLVM-linked test binary cannot satisfy.",
+          "command": "cd /Users/bcardarella/projects/zig && ./zig-out/bin/zig build test-unit -Dtest-filter=P0-14 --summary all  ->  Build Summary: 4/4 steps succeeded; 38/47 tests passed (9 skipped), 0 failed, EXIT CODE 0 (2026-08-07, ROUND 8). Round 7 added two cells over round 6's 36/45 (the negative+index arm and its end-to-end exemption). The 9 skips are pre-existing and unchanged across every round of this campaign — they are the build_options.have_llvm gates, which this non-LLVM-linked test binary cannot satisfy. The fork tree is UNCHANGED in round 8 (HEAD df2d0b0c4a, clean): every round-8 finding was in the Zap repo or in the evidence, so this run attests that the fork side did not move.",
           "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
@@ -5787,9 +5787,9 @@
           "J534"
         ],
         "historical_jobs_are_remediation_approval": false,
-        "status": "changes_requested",
+        "status": "pending_review",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 6,
+        "current_iteration": 8,
         "iterations": [
           {
             "iteration": 1,
@@ -5832,9 +5832,23 @@
             "verdict": "changes_requested",
             "resolved_by": "P0-14-CS-08",
             "summary": "Round-6: BOTH re-critics reject at Zap c823fed / fork beee59ad2e. Ten findings, all closed in CS-08.\n(1) INDEX-AXIS TERMINATION — CLOSED in both repos, and the one that mattered. Round 5 terminated the DISPLACEMENT and read no further, but an x86 memory operand is `disp(%base,%index,scale)` and has TWO addressing terms. `x86MemoryOperandReachesStackPointer` answered YES on `(%rsp,%rax)` on the strength of `displacement.len == 0`; its effective address is SP + rax, at or above SP for any non-negative index — the exact condition round 5 rejects one term to the left. The laundering prologue `subq %rax,%rsp` then `movq $0x0,(%rsp,%rax)` yielded ZERO violations, reproduced RED in both repos before the fix (Zap a3bf535 red at the two isProbeTouch/findGuardViolations cells; fork 5bc7e3d5f3 red at 34 pass / 2 fail under `zig build test-unit -Dtest-filter=P0-14`). The rule is now stated as an EXHAUSTIVE ENUMERATION over both axes rather than a list of spellings: empty-or-zero displacement reaches only with NO index; negative displacement reaches with or without one; positive never reaches. The negative-with-index arm is load-bearing and is tested FIRST — `testl %esp,-0x1000(%rsp,%rax)` is the ONLY probe the self-hosted x86_64 backend emits, its loop walks %rax from zero up to the frame size in stride steps, so the negative base bounds the access above by SP+0 at the last iteration. Rejecting every index would make every self-hosted-compiled function read as unprobed.\nMEASURED BEFORE CHANGING THE RULE, repeating the round-5 displacement discipline on the index axis: the fork's frame fixture compiled at every admitted target x optimize mode (16 cells), every SP-based probe operand counted by (displacement class x index presence). aarch64-macos Debug 119 empty / 242 positive; Release* 4-5 empty / 0 positive. aarch64-linux-gnu Debug 147 / 635; Release* 4 / 0. x86_64-linux-gnu Debug 5 empty / 63 negative / 9 negative+index / 980 positive; Release* 2 empty. x86-linux-gnu Debug 92 / 135; Release* 2-3 / 0. ZERO bare-indexed emissions in all sixteen cells — the critic's own sweep found the same — and every cell keeps at least two accesses in the classes the rule still admits, so no target/mode combination loses its probed classification. The x86_64 Debug row's 9 negative+index accesses are what make the negative-with-index arm load-bearing rather than lenient.\n(2) TALLY CELL BLIND SPOT — CLOSED. The probe anti-vacuity cell deliberately does not delegate to `isProbeTouch`, so its verdict does not rest on the code it audits. That independence is about the CLASSIFIER, and both classifiers carried the same MODELLING error: each read the displacement and stopped, so a bare-indexed operand counted as `at_reaching_offset` and a function probed solely by that form could not be named by the cell that exists to name exactly that. `ProbeMatchTally` gains a third bucket (`above_stack_pointer_by_index`) with `unreachingMatchCount()` over both, the sweep's finish predicate asks the sum rather than the positive-offset count alone, and the cell/error are renamed to the general condition (`no function is treated as probed solely by an unreaching access` / `UnreachingProbeAccepted`). The classifiers stay independent; only the address ARITHMETIC is shared, as `x86MemoryOperandHasIndexRegister` — a question about AT&T operand syntax and nothing about probes. Re-deriving x86 addressing separately in two places is how they drifted; delegating would stop the cell auditing anything. A new unit cell asserts the split directly at the tally level, because the kernel-object sweep can only fail when the corpus happens to contain the shape and the 16-cell emission sweep found none today.\n(3) COST CELL COMMIT END — CLOSED, and round 5's 'refutation' RETRACTED. `measureMadviseNanoseconds` commits the mapping's TOP bytes (correct — a stack grows down) and timed `decommitRange` from the mapping BASE, so the 'commit-prefix' arm decommitted an untouched range at the opposite end and measured the syscall's empty-range floor. That produced 7.13x / 8.39x / 5.03x and the conclusion that the round-4 premise was refuted; the refutation was an artefact of the bug. RE-MEASURED with the range anchored where the tenant commits (1 MiB, 200 iterations, aarch64 macOS, 16 KiB pages, three runs): 1 page 760-990 / 385-935 ns (0.94-2.05x), 4 pages 910-1425 / 545-735 (1.34-1.94x), 16 pages 1545-1750 / 990-1230 (1.30-1.56x), 64 pages 3085-3440 / 2975-3950 (0.78-1.10x). The base-anchored form is reproduced alongside (5.84 / 6.34 / 4.87 / 1.06x) so the difference is attributable rather than asserted. THE ROUND-4 PREMISE STANDS at roughly its original magnitude. The conclusion is unchanged and rests where it always did: mincore over the same range costs ~16 us against a saving of at most ~0.5, ~30x net-negative. The cell's second assertion changes from `full_range > commit_prefix * 2` (a range-dominance claim the corrected data does not support) to `prefix_discovery > saving * 4`.\n(4) CELLS EXECUTE IN THE GATE — CLOSED. Every round-5 decommit cell opened with `if (poison_on_release) return error.SkipZigTest` and `poison_on_release` was `builtin.mode == .Debug`; build.zig wired only the DEBUG kernel artifact into test_step. So in the suite the ledger called green, NONE of those six cells ran. The exclusion between poison and decommit is real (the poison is what the use-after-release check reads back) but was never a property of the BUILD MODE — it became one because poisoning was a compile-time global. It is now `StackPool.Options.poison_on_release`, defaulting to the same build-mode-derived constant, exactly as `decommit_hot_reserve` already is. Both halves are now exercised by every kernel run rather than one half per mode: the poison-fill cell had the mirror defect (skipped in every optimized build) and is fixed the same way. A new cell asserts the property directly so a re-coupling fails loudly. build.zig ADDITIONALLY wires the ReleaseFast kernel artifact into test_step — it is the codegen the production kernel object ships, and a gate that only builds Debug cannot see an optimized-only regression. MEASURED: stack_pool.zig standalone was 21 pass/1 skip in ReleaseFast and 16 pass/6 skip in Debug at round 5; it is 24 pass / 0 skip in BOTH modes now.\n(5) DISPERSION — CLOSED, and magnitudes RETRACTED. The round-5 deep-tenant verdict published cond/fresh1p as 4.84 / 6.44 / 8.39 at ws=4/8/16; re-runs of the same harness read 2.22 / 3.04 / 3.72 and 5.95. Every arm now prints min/median/max per point plus the cond/fresh1p RANGE computed from the extremes in the direction each moves it, exactly as the RSS headline block does. Three full independent runs are published in the artifact rather than one. The module doc's verdict is re-worded to the range those runs establish: ws=4 1.95x-3.51x, ws=8 2.93x-5.19x, ws=16 3.47x-6.36x. The DIRECTION (pooled reuse past the reserve is slower than not pooling for a deep tenant) is stable in every run at every ws >= 4 point and is still claimed; the specific magnitudes 4.84 / 6.44 / 8.39 are RETRACTED.\n(6) SAMPLE FLOOR — CLOSED. `sweepRegion` called `measureArmAt` exactly ONCE per point (n=1) while the program mandates >= 5 paired interleaved samples. Raised to 7 paired interleaved samples per point with median/min/max published for the SHIPPING arm at both geometries across ws 1..16, and `sample_count` in the latency harness raised 7 -> 11. The RSS quantity turns out to be QUANTIZED — every within-run min/median/max coincides — and the cross-process variation is one 16384-byte page. That is now a stated result rather than an assumption, and it is what makes the 16408-byte residual interpretable.\n(7) RETENTION MODEL — CLOSED, exactness claim RETRACTED. `DECOMMIT_HOT_RESERVE * depth` over-predicts wherever the CACHE holds fewer stacks than the reserve: at ws=1 one stack is cached and the model predicted two, 557056 B of headroom that made the bound unfalsifiable at that point. The model is now `min(cached, DECOMMIT_HOT_RESERVE) * committed_depth + cached * page`; the 'exact at all 16 points' claim is retracted in the module doc; ws=1 is published in the residual column rather than elided; and a NEW mutation cell pins the ws=1 gap as a MEASURED difference (round-5 bound strictly looser by exactly one frame, measurement fitting the tighter one) so it fails if the mechanism changes rather than only if somebody edits the formula. Writing the tighter model surfaced a latent width defect the looser one hid: Zig's `@min` NARROWS its result type, so `@min(cached, 2)` is a u2 and `@min(probed_depth, usable_size)` a u20, and their product resolved to u20 where 2*557056 wraps to 65536 — caught by the sweep on its first run and fixed with explicit usize widening at all three sites.\n(8) FRESH ARM SYSCALL — CLOSED. `measureFreshMappingArm`'s own doc claims it reproduces 'exactly what StackPool.acquire does on a MISS'; it performed the mmap and the guard mprotect and skipped the fail-closed READBACK (`verifyGuardProtection` — a mach_vm_region query that refuses a stack whose guard cannot be shown PROT_NONE). The FRESH columns are the DENOMINATOR of cond/fresh and cond/fresh1p, so understating them understated how expensive not pooling is, biasing the adjudication against pooling. ISOLATED on this host at 1 MiB, 2000 cycles, 11 paired samples: FRESH1P 2244 -> 2974 ns (+730), FRESH 23047 -> 23485 ns (+438). Smaller than the finding's cited +1217/+4731 — the numbers recorded are what THIS host measures and are recorded as such — but the same sign, and the FRESH1P delta is ~30% of that arm. The arm now calls the pool's own `verifyGuardProtection` rather than re-spelling the query, so it tracks the miss path by construction. cond/fresh and cond/fresh1p recomputed; see (5).\n(9) FULL-SUITE TALLY — CLOSED, and the round-5 entry's stated CAUSE corrected. The round-5 entry attributed the missing tally to omitting `--summary all`. That is only half the reason and correcting it matters: `zig build` writes `Build Summary:` to STDERR, so adding `--summary all` alone to a `> log` invocation would still have captured nothing. BOTH are required. Re-run under the sequential preconditions (`pgrep -f \"zig build test\"` confirmed empty, both trees clean) with `--summary all` AND `2>&1`: Build Summary: 52/52 steps succeeded; 3974/3982 tests passed (8 skipped), exit code 0. Steps rose 50 -> 52 because the ReleaseFast kernel artifact is now wired into test_step (finding 4); the log shows both kernel runs, 428 pass/1 skip and 425 pass/4 skip over 429 each.\n(10) LEDGER — this reconciliation, at the true states above."
+          },
+          {
+            "iteration": 7,
+            "commit_set_id": "P0-14-CS-08",
+            "verdict": "changes_requested",
+            "resolved_by": "P0-14-CS-09",
+            "summary": "Round-7: rejected at Zap 497e50b / fork df2d0b0c4a. The SECURITY SUBSTANCE survived every attack — 49 adversarial operands, 0 recogniser/tally mismatches in both repos — and no round-7 finding disputes the probing rule. All seven findings are about the EVIDENCE and the harness around it: (1) src/runtime/concurrency/abi.zig:6685 fails nondeterministically ('expected 2, found 1' for probe.discarded_after_reap) and the round-6 attestation could not have caught it. (2) LATENCY-03 shallow_3_pages is a union of round-5 point estimates with round-7 extremes, reformatted but never re-derived. (3) RSS-03's verdict claims the corrected true_bound is within one page-quantum of all 16 measured points — false at 14 — and the sweep's 'within' marker is one-sided, so a 7-quantum over-prediction prints as within tolerance. (4) both regenerated evidence files open 'P0-14 round 6 — regenerated ...' while the ledger presents them as round-7 artifacts. (5) tools/p014_probe_operand_sweep.py silently falls back to the PATH zig, which on this host fails all 8 aarch64 cells and changes x86_64-linux-gnu Debug's positive column. (6) the samples gate's planted-row mutation cell re-implements the rule inline, verifying the specification rather than the shipped path. (7) the ledger still carried a reject_round_4 verdict and commit_set_id P0-14-CS-05 at current_iteration 6."
+          },
+          {
+            "iteration": 8,
+            "commit_set_id": "P0-14-CS-09",
+            "verdict": "pending_review",
+            "resolved_by": null,
+            "summary": "Round-8 fixes submitted. All seven round-7 findings closed; see critic.blocking_findings_round_7 for each one's disposition and the measurement that proves it."
           }
         ],
-        "verdict": "reject_round_4_fixes_applied_round_5_pending",
+        "verdict": "round_7_findings_closed_round_8_pending_review",
         "verdict_refs": [],
         "blocking_findings": [
           {
@@ -5934,8 +5948,93 @@
           }
         ],
         "adjudication": null,
-        "commit_set_id": "P0-14-CS-05",
-        "stale_on_relevant_change": true
+        "commit_set_id": "P0-14-CS-09",
+        "stale_on_relevant_change": true,
+        "blocking_findings_round_7": [
+          {
+            "id": "P0-14-R7-F1",
+            "finding": "abi.zig:6685 nondeterministic — 'expected 2, found 1' for probe.discarded_after_reap",
+            "status": "fixed",
+            "root_cause": "REAL KERNEL DEFECT, not test flake, and NOT a stale attestation: the round-6 attestation did reflect the tree. Measured on the round-7 tree at 497e50b, the isolated cell failed 2 of 300 ReleaseFast runs and 0 of 300 Debug runs — exactly the rate at which a single-shot assertion samples green. MECHANISM: ProcessContext.reapOtherProcesses looped on the PID TABLE's live_process_count, which drops at teardownProcess step (2) (pcb.unregister), while the victim's monitor DOWN is pushed at step (5b) (propagateExitSignals) — after closeAndQuiesce waits out in-flight producers. In that window the victim is unregistered but its DOWN is not yet queued, so the barrier saw 'sole survivor', returned early, and the caller's following mailbox_flush discarded 1 envelope instead of 2. The missed DOWN then lands mid-NEXT-case, which is the cross-case pollution the barrier exists to prevent.",
+            "resolution": "Made deterministic, in two parts. PoolHooks gains liveCount: the pool/simulator live count is decremented at the very END of teardownProcess (after signal propagation, mailbox drain, stack reclaim, heap teardown), so waiting on it is a COMPLETED-TEARDOWN edge; the pool reader loads .acquire to pair with liveCountDelta's .acq_rel, so observing a victim's -1 also observes the mailbox pushes sequenced before it. A standalone scheduler keeps the same count in live_record_count at the same point. Second, the return value became EXACT: with the barrier now waiting for teardown to finish, a doomed victim legitimately stays in the pid table across rounds and re-walking re-killed and re-counted it (observed as reaped=2), so the walk now skips a victim already carrying this wave's pending_kill.",
+            "verification": "A new cell drives 512 barrier waves in ONE runtime and checks EVERY wave, reporting the first violating wave by name — the pre-existing cell asserts the post-condition once per binary, the sampling rate that hides this class. RED on the pre-fix tree in BOTH modes (Debug wave 19, ReleaseFast wave 91); green after. Post-fix stress: 0 failures in 400 runs of the ReleaseFast binary and 100 of the Debug binary = 256,000 barrier waves with no violation, against 2/300 whole-run failures before.",
+            "fixed_by": {
+              "zap": [
+                "611b9b3"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R7-F2",
+            "finding": "LATENCY-03 shallow_3_pages was a union of round-5 point estimates with round-7 extremes, never re-derived",
+            "status": "fixed",
+            "resolution": "Block RE-DERIVED mechanically from the three published runs' production-geometry rows (usable=1048576) at all FIVE working sets, replacing a two-working-set block. Ratio columns are min-max of the per-run PRINTED ratios — the convention deep_557056_bytes already used — so a ratio is always one run's numerator over its own denominator, never a cross-run pairing.",
+            "verification": "The round-7 figures are demonstrably not derivable from the evidence: it gave ws=1 unconditional as 3319-3587 (runs 1-2 only; run 3 reads 3204, true range 2865-3587) and ws=1 fresh as 4224-4688 (run 3 reads 6752). Re-derived values reproduce the critic's own stated production-geometry figures exactly: ws=1 none 6-6, conditional 6-6, unconditional 2865-3587, fresh 3989-6752, fresh_first_page 2819-5200; ws=16 none 19-23, conditional 2709-3272, unconditional 3047-3813, fresh 4124-6911, fresh_first_page 2920-5518.",
+            "fixed_by": {
+              "zap": [
+                "ae570a4"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R7-F3",
+            "finding": "RSS-03 verdict claimed a one-quantum fit at all 16 points (false at 14); the 'within' marker was one-sided",
+            "status": "fixed",
+            "resolution": "p014_rss_measure.zig no longer prints a pass/fail marker. It prints the SIGNED residual (measured - model) in bytes and page quanta per point, and DERIVES the two-sided envelope from its own rows, printing it beneath the table — the round-7 marker tested only `median > model + 4 * page`, so it was structurally blind to over-prediction and printed 'within' for a 7-quantum over-prediction. The verdict states the envelope two-sided and keeps only the claim a residency bound needs.",
+            "verification": "Three fresh runs of the corrected harness. OVER-prediction: every usable=262144 point, 1 quantum at ws=1 growing to 7 quanta (114664 B) at ws=16. UNDER-prediction: every usable=1048576 point from ws=2 up, +16408 B (1 quantum) at most, reaching +32816 B (2 quanta) at the largest working sets — so the true under-side envelope is TWO quanta, not the one round 7 claimed — and WHICH of ws=8/12/16 reaches two varies between runs. One exact point; 2 of 16 within one quantum. retained_bytes_under_shipping_policy replaced with the median-of-medians of these three runs.",
+            "fixed_by": {
+              "zap": [
+                "ae570a4"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R7-F4",
+            "finding": "both evidence files opened 'P0-14 round 6 — regenerated ...' while cited as round-7 artifacts",
+            "status": "fixed",
+            "resolution": "Handled per file according to what is TRUE of each, rather than by restamping both. rss-adjudication.txt is REGENERATED — three fresh runs of the round-8 harness — and its header names the round, the timestamp and the harness commit. deep-frame-latency.txt is NOT re-run, because the round-8 LATENCY-03 block is derived from its existing rows and re-running would invalidate that derivation; its header now states plainly that the runs were CAPTURED IN ROUND 6 and are unchanged since, and that round 7 rewrote the citing ledger block without re-running the harness. Restamping those rows 'round 7' would have asserted an execution that never happened. Both ledger rows carry an evidence_provenance field saying which case applies.",
+            "fixed_by": {
+              "zap": [
+                "ae570a4"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R7-F5",
+            "finding": "p014_probe_operand_sweep.py silently fell back to shutil.which('zig')",
+            "status": "fixed",
+            "resolution": "The compiler is REQUIRED and is never resolved from PATH. An unspecified compiler exits 2 with a message naming the fork build to pass; a --zig path that is not an executable file exits 2 rather than failing obscurely per-cell. The docstring states the requirement and why PATH resolution is refused.",
+            "verification": "`env -u ZAP_GATE_ZIG_EXE tools/p014_probe_operand_sweep.py` -> exit 2 with the refusal (previously swept with the asdf shim, which fails all 8 aarch64 cells and reports 597 where the fork reports 589 in x86_64-linux-gnu Debug's positive column). `--zig /nonexistent/zig` -> exit 2. With the fork: exit 0, 16 cells, positive column 589, newly-rejected operands 0 — the published table reproduces unchanged.",
+            "fixed_by": {
+              "zap": [
+                "9ff800c"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R7-F6",
+            "finding": "samples gate's planted-row mutation cell re-implemented the rule inline, verifying the spec rather than the shipped path",
+            "status": "fixed",
+            "resolution": "The traversal is now ONE function, auditLedger, returning a typed Audit (offenders, budgeted programs, live/superseded/passing counts). Both cells call it: the standing cell on the real ledger, the mutation cell on the planted document, so planted rows are judged by the same code as real ones. The mutation cell also asserts WHICH rows offend and WHY (a wrong-key read still yields two offenders, so counts alone do not discriminate), and a third cell covers the exemption arm with two documents differing in exactly one bit.",
+            "verification": "Proven by mutating the SHIPPED function and observing the failures, each applied then reverted: comparison inverted -> 0 passed / 3 failed; `samples` read from key `sample_count` -> 0 passed / 3 failed; superseded_by exemption inverted -> 0 passed / 3 failed; restored tree -> 3/3 passed. Under round 7's inline cell the mutation cell would have passed all three.",
+            "fixed_by": {
+              "zap": [
+                "1f21343"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R7-F7",
+            "finding": "ledger carried a stale reject_round_4 verdict and commit_set_id P0-14-CS-05 at current_iteration 6",
+            "status": "fixed",
+            "resolution": "critic.current_iteration advanced 6 -> 8 with iterations 7 and 8 recorded; verdict replaced; commit_set_id P0-14-CS-05 -> P0-14-CS-09; TEST-02/03/FULL commands and results refreshed with the numbers actually observed; restart block rewritten. This entry is that reconciliation.",
+            "fixed_by": {
+              "zap": [
+                "THIS_COMMIT"
+              ]
+            }
+          }
+        ]
       },
       "closure": {
         "definition_of_done_refs": [
@@ -5950,12 +6049,12 @@
       "restart": {
         "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
-        "last_good_commit_set": "P0-14-CS-05",
-        "zap_head": "8e1fd31",
-        "fork_head": "d622ee0aa6",
+        "last_good_commit_set": "P0-14-CS-09",
+        "zap_head": "PENDING_ROUND_8_ATTESTATION",
+        "fork_head": "df2d0b0c4a",
         "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
-        "current_blocker": "NONE. The round-4 finding set is closed and the full suite is green.",
-        "next_action": "Submit P0-14-CS-06 for round-5 critic review. Nine of ten round-4 findings are addressed and the tenth (commit-depth decommit) is refuted with measurements recorded in restart.open_findings. Full suite: 50/50 steps, 3533/3543 tests passed, 10 skipped, exit 0, from a strictly sequential run on a clean tree with no other builder alive. Focused: Zap gate 20/20, fork P0-14 cells 14/14, stack_pool P0-14 cells 7/7 (whole file 20 passed / 1 skipped). Every round-4 cell was mutation-verified by reverting the fix it covers.",
+        "current_blocker": "NONE. All seven round-7 findings are closed. The round-8 full-suite attestation is recorded in P0-14-TEST-FULL and MUST post-date the commits it attests: the samples gate reads docs/security-remediation/ledger.json inside `zig build test`, so a suite run from before this reconciliation would be attesting a different document.",
+        "next_action": "Submit P0-14-CS-09 for round-8 critic review. The round-7 rejection did not dispute the security substance — 49 adversarial operands, 0 recogniser/tally mismatches in both repos — and round 8 changes no probing rule. What changed: one REAL kernel defect the evidence had been sampling past (the reap barrier waited on pid-table registration rather than on completed teardown, 2/300 ReleaseFast failures, now 0 in 256,000 barrier waves), and six evidence/harness corrections — a re-derived LATENCY-03 block, a two-sided RSS-03 residual envelope with the harness deriving it instead of asserting it, honest evidence provenance, a sweep that refuses to guess its compiler, a samples gate whose mutation cell runs the shipped path, and this reconciliation.",
         "resolved_blockers": [
           "Round-4 F1 LEA DESCENT (both repos): `leaq -0x18000(%rsp), %rsp` — 24 guard pages in one unprobed instruction — decoded as ZERO steps by both decoders. Reproduced live in this tree at -march=atom, where the default -march emits `subq $0x18000, %rsp`. RESOLVED at CS-06 (Zap 09b07f0, fork e8762de77d): decoded as a first-class SP step, with the sign of the displacement separating descent from epilogue and an index register making it unbounded.",
           "Round-4 F2 MEMORY-OPERAND PROVENANCE (both repos): instructionReadsStackPointer blanket-skipped memory-reference fields, so the two-instruction descent `leaq -0x18000(%rsp), %r11` + `movq %r11, %rsp` classified as stack_switch. RESOLVED at CS-06: the skip applies only to DEREFERENCING mnemonics. Negative controls keep every real load and every fiber context switch classified as before.",
@@ -5989,7 +6088,8 @@
         ],
         "known_gaps": [
           "No caller invokes StackPool.trim on an idle timer. The bounded retention inside the hot reserve (up to DECOMMIT_HOT_RESERVE stacks' committed depth — 1163288 B measured at the 1 MiB production stack) is therefore held for the process lifetime unless a caller trims explicitly or sets decommit_hot_reserve = 0. Recorded rather than papered over; an idle-timer trim is the natural follow-on and is not part of P0-14's definition of done."
-        ]
+        ],
+        "fork_unchanged_in_round_8": "The fork tree did not move in round 8: HEAD is df2d0b0c4a, clean, the same commit round 7 was rejected at. Every round-8 finding was in the Zap repo or in the published evidence. The fork focused run is re-executed anyway (P0-14-TEST-03) so the attestation covers both repos at the same moment rather than carrying a fork number forward."
       }
     },
     {
