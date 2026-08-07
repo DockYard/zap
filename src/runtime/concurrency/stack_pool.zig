@@ -131,34 +131,67 @@
 //!       * The fresh-mapping reference was E9's 1646 ns, measured on a
 //!         host this one is not. A FRESH arm now measures it here.
 //!
+//!     ROUND 6 found the round-5 figures did not REPRODUCE. The
+//!     published cond/fresh1p at ws=4/8/16 was 4.84 / 6.44 / 8.39;
+//!     independent re-runs of the same harness read 2.22 / 3.04 / 3.72,
+//!     and 5.95. Two corrections were needed before any magnitude could
+//!     be stated:
+//!
+//!       * The FRESH arms omitted the miss path's fail-closed guard
+//!         READBACK (`verifyGuardProtection` — a `mach_vm_region`
+//!         syscall), so they priced a cheaper operation than
+//!         `StackPool.acquire` performs. Measured here, adding it moves
+//!         FRESH1P by +730 ns (2244 -> 2974) and FRESH by +438 ns
+//!         (23047 -> 23485), both at 1 MiB over 11 paired samples. The
+//!         FRESH columns are the DENOMINATOR of `cond/fresh*`, so
+//!         understating them understated how expensive not pooling is.
+//!
+//!       * The sample count is raised from 7 to 11 and every arm now
+//!         publishes min/median/max, so a reader can see the width
+//!         rather than a point estimate.
+//!
 //!     Measured on this machine, ns PER STACK per pooled spawn/die
 //!     cycle, at the PRODUCTION 1 MiB geometry, deep
-//!     (`crypto.tls.Server.init`-depth) tenants
+//!     (`crypto.tls.Server.init`-depth) tenants, ACROSS THREE
+//!     independent runs of the corrected harness
 //!     (`docs/security-remediation/evidence/p0-14/deep-frame-latency.txt`):
 //!
-//!       working set   no decommit   conditional   FRESH1P   cond/fresh1p
-//!                 1        178 ns        178 ns    2534 ns          0.07x
-//!                 2        179 ns        178 ns    2645 ns          0.07x
-//!                 4        180 ns      12658 ns    2615 ns          4.84x
-//!                 8        190 ns      16895 ns    2624 ns          6.44x
-//!                16        195 ns      20851 ns    2485 ns          8.39x
+//!       working set   no decommit     conditional      FRESH1P   cond/fresh1p
+//!                 1    171-207 ns      169-203 ns   2860-6393 ns    0.03-0.06x
+//!                 2    167-212 ns      167-213 ns   2847-6429 ns    0.03-0.06x
+//!                 4    176-185 ns   9934-10779 ns   2831-5530 ns    1.95-3.51x
+//!                 8    196-205 ns  15630-16179 ns   3089-5423 ns    2.93-5.19x
+//!                16    211-224 ns  18463-19750 ns   3106-5441 ns    3.47-6.36x
 //!
 //!     FRESH1P is E9's own measurement shape — mmap, guard mprotect,
-//!     ONE first-page fault, munmap — measured here rather than
-//!     imported. So:
+//!     guard readback, ONE first-page fault, munmap — measured here
+//!     rather than imported. So, stated to the RANGE the runs establish
+//!     rather than to any single run's point estimate:
 //!
 //!       * At or below the reserve the conditional policy is FREE and
-//!         the pool is worth having: 178 ns against 2534-2645 ns.
+//!         the pool is worth having: ~170-215 ns against ~2.8-6.4 us.
+//!         This holds in every run, by more than an order of magnitude,
+//!         and it is the claim the design rests on.
 //!
 //!       * PAST THE RESERVE, POOLED REUSE IS SLOWER THAN NOT POOLING for
-//!         a deep tenant — 4.84x to 8.39x. The "still under a fresh
-//!         mapping" claim was false, and it was false because of the
-//!         double division and the imported constant, not because
-//!         anything changed in the code.
+//!         a deep tenant. The DIRECTION is stable — cond/fresh1p > 1 at
+//!         every ws >= 4 point of every run — and the MAGNITUDE is NOT
+//!         settled: 1.95x-3.51x at ws=4, 2.93x-5.19x at ws=8,
+//!         3.47x-6.36x at ws=16 across three runs, with the intra-run
+//!         extremes the artifact prints widening those further. The
+//!         round-5 text stated 4.84x / 6.44x / 8.39x as fixed values;
+//!         those specific magnitudes are RETRACTED. What is claimed is
+//!         the direction and the range.
+//!
+//!       * The "still under a fresh mapping" claim from rounds 3-4
+//!         remains false. It was false because of the double division
+//!         and the imported constant, not because anything changed in
+//!         the code.
 //!
 //!     Why that is ACCEPTED rather than fixed by removing the reserve:
 //!     the alternative is the UNCONDITIONAL policy, which is worse in
-//!     the same region (24128-24325 ns) AND gives up the free region
+//!     the same region (18882-21352 ns per stack at ws=4..16, against
+//!     the conditional's 9934-19750) AND gives up the free region
 //!     entirely. The deep-tenant-past-the-reserve cell is a workload
 //!     that oscillates over more deep stacks than the reserve holds; for
 //!     it, `decommit_hot_reserve = 0` is not the remedy (it is slower
@@ -173,11 +206,25 @@
 //!     probed frame STAYS RESIDENT there. Measured across working sets
 //!     1..16 at both production sizes (`rss-adjudication.txt`,
 //!     phys_footprint held by the cache after release,
-//!     `crypto.tls.Server.init`-depth tenants):
+//!     `crypto.tls.Server.init`-depth tenants). Round 6 raises the sweep
+//!     from n=1 to 7 paired interleaved samples per point and publishes
+//!     min/max beside the median; the round-5 sweep took ONE sample per
+//!     point while the program mandates >= 5, so the residual its model
+//!     was fitted to could not be told from noise. In fact the arm is
+//!     quantized — every point's min, median and max coincide within a
+//!     run — and the run-to-run variation is one 16384-byte page:
 //!
-//!       stack size   ws=1      ws=2      ws=4      ws=8      ws=16
-//!          256 KiB  262144 B  524288 B  524288 B  540696 B   540696 B
-//!            1 MiB  573440 B 1163288 B 1163288 B 1212464 B  1261592 B
+//!       stack size   ws=1       ws=2       ws=4       ws=8       ws=16
+//!          256 KiB  262144-    524288-    524288-    524288-    540696 B
+//!                   278552 B   540696 B   540696 B   540696 B
+//!            1 MiB  573440-   1146880-   1163288 B  1196056 B  1261592-
+//!                   589848 B  1163288 B                        1278000 B
+//!
+//!     Every within-run min/median/max coincides — the quantity is
+//!     quantized to whole pages — so the width above is CROSS-PROCESS
+//!     variation, one 16384-byte page either way. That is what n=7
+//!     samples per point buys over n=1: the ability to say the residual
+//!     is stable rather than to hope it is.
 //!
 //!     THE ROUND-4 BOUND WAS WRONG. This file claimed the retention is
 //!     "at most `DECOMMIT_HOT_RESERVE` stacks' committed depth,

@@ -104,8 +104,16 @@ const probed_depth = 557056;
 /// dominated by the clock's own resolution.
 const cycles_per_sample = 2000;
 
-/// Paired interleaved samples per arm. The finding requires >= 5.
-const sample_count = 7;
+/// Paired interleaved samples per arm.
+///
+/// The program's floor is 5. Round 6 raises it to 11: the round-5
+/// artifact's deep-tenant ratios (4.84 / 6.44 / 8.39) did not reproduce
+/// across independent runs of the same harness at 7 samples (2.22 / 3.04
+/// / 3.72, and 5.95), so seven medians were not enough to make the
+/// magnitude stable. Eleven, with min/median/max published per arm, is
+/// what the round-6 verdict is worded to — and the verdict is stated as a
+/// RANGE, because the honest reading of this distribution is a range.
+const sample_count = 11;
 
 fn commitDepth(usable: []u8, depth: usize) void {
     const page = std.heap.pageSize();
@@ -202,6 +210,42 @@ fn measureFreshMappingArm(io: std.Io, working_set: usize, usable_size: usize, de
                 std.posix.munmap(mapping);
                 return error.GuardProtectionFailed;
             }
+            // The FAIL-CLOSED ADMISSION READBACK, which round 6 found
+            // missing. `StackPool.acquire`'s miss path does not merely
+            // `mprotect` — it then asks the OS for its own view of the
+            // region (`mach_vm_region` on Darwin) and refuses the stack
+            // if the guard cannot be shown PROT_NONE. That is a syscall,
+            // it is on the miss path, and this arm claimed in its own
+            // doc to reproduce "exactly what StackPool.acquire does on a
+            // MISS" while omitting it.
+            //
+            // The omission biased the adjudication AGAINST pooling in
+            // the one direction that matters: the FRESH columns are the
+            // denominator of `cond/fresh`, so understating them
+            // understates how expensive not pooling is.
+            //
+            // MEASURED on this host at the 1 MiB geometry, 2000 cycles,
+            // 11 paired samples, isolating the readback:
+            //
+            //   FRESH1P   without 2244 ns [2050..2909]
+            //             with    2974 ns [2651..3414]   +730 ns
+            //   FRESH     without 23047 ns [21262..24545]
+            //             with    23485 ns [22277..26252]  +438 ns
+            //
+            // Smaller than the round-6 finding's cited +1217/+4731 — the
+            // numbers here are what THIS host measures and are recorded
+            // as such — but the same sign, and the FRESH1P delta is ~30%
+            // of that arm, which is not a rounding difference in a
+            // column used as a ratio denominator.
+            //
+            // Calling the pool's own `verifyGuardProtection` rather than
+            // re-spelling the query keeps the arm honest by construction:
+            // if the miss path's verification changes, this changes with
+            // it.
+            try StackPool.verifyGuardProtection(.{
+                .mapping = mapping,
+                .guard_length = guard_length,
+            });
             commitDepth(mapping[guard_length..], depth);
             std.posix.munmap(mapping);
         }
@@ -379,25 +423,58 @@ pub fn main() !void {
                     );
                 }
 
-                const baseline = median(&none_samples);
-                const with_policy = median(&conditional_samples);
-                const without_policy = median(&unconditional_samples);
-                const fresh = median(&fresh_samples);
-                const fresh_first_page = median(&fresh_first_page_samples);
+                const baseline = spread(&none_samples);
+                const with_policy = spread(&conditional_samples);
+                const without_policy = spread(&unconditional_samples);
+                const fresh = spread(&fresh_samples);
+                const fresh_first_page = spread(&fresh_first_page_samples);
                 try out.print(
                     "  {s}  {d:11}  {d:6} ns  {d:8} ns  {d:10} ns  {d:6} ns  {d:6} ns  " ++
                         "{d:7.2}x  {d:8.2}x  {d:10.2}x\n",
                     .{
                         tenant.label,
                         working_set,
-                        baseline,
-                        with_policy,
-                        without_policy,
-                        fresh,
-                        fresh_first_page,
-                        ratioAgainst(baseline, with_policy),
-                        ratioAgainst(fresh, with_policy),
-                        ratioAgainst(fresh_first_page, with_policy),
+                        baseline.median,
+                        with_policy.median,
+                        without_policy.median,
+                        fresh.median,
+                        fresh_first_page.median,
+                        ratioAgainst(baseline.median, with_policy.median),
+                        ratioAgainst(fresh.median, with_policy.median),
+                        ratioAgainst(fresh_first_page.median, with_policy.median),
+                    },
+                );
+
+                // DISPERSION, per arm, per point — round 6's finding.
+                //
+                // The round-5 artifact published cond/fresh1p as
+                // 4.84 / 6.44 / 8.39 at ws=4/8/16, and independent
+                // re-runs of the same harness read 2.22 / 3.04 / 3.72 and
+                // 5.95. A median with no spread beside it cannot tell a
+                // reader whether a figure is the arm's behaviour or the
+                // run's weather, and the deep-tenant verdict was stated
+                // from the single favourable run. Every arm now prints
+                // min/median/max exactly as the RSS headline block does,
+                // and the verdict below is worded to the RANGE these
+                // establish rather than to a point estimate.
+                try out.print(
+                    "           spread: none[{d}..{d}] cond[{d}..{d}] uncond[{d}..{d}] " ++
+                        "fresh[{d}..{d}] fresh1p[{d}..{d}]  " ++
+                        "cond/fresh1p[{d:.2}..{d:.2}]\n",
+                    .{
+                        baseline.minimum,          baseline.maximum,
+                        with_policy.minimum,       with_policy.maximum,
+                        without_policy.minimum,    without_policy.maximum,
+                        fresh.minimum,             fresh.maximum,
+                        fresh_first_page.minimum,  fresh_first_page.maximum,
+                        // The RANGE of the ratio, computed from the
+                        // extremes in the direction each moves it: the
+                        // smallest ratio pairs the cheapest conditional
+                        // sample with the dearest fresh1p, and vice
+                        // versa. A ratio-of-medians alone hides how much
+                        // of the published magnitude is noise.
+                        ratioAgainst(fresh_first_page.maximum, with_policy.minimum),
+                        ratioAgainst(fresh_first_page.minimum, with_policy.maximum),
                     },
                 );
             }
@@ -420,4 +497,29 @@ fn median(samples: []u64) u64 {
     @memcpy(sorted[0..samples.len], samples);
     std.mem.sort(u64, sorted[0..samples.len], {}, std.sort.asc(u64));
     return sorted[samples.len / 2];
+}
+
+/// Median plus the extremes — what a reader needs to tell a stable
+/// figure from a lucky one.
+///
+/// Round-6 finding: the round-5 artifact published cond/fresh1p ratios of
+/// 4.84 / 6.44 / 8.39 that independent re-runs of the same harness could
+/// not reproduce (2.22 / 3.04 / 3.72, and 5.95). The medians were real;
+/// what was missing was any indication of how wide the underlying
+/// distribution is, which is what makes a single run's magnitude look
+/// settled when it is not.
+const Spread = struct {
+    median: u64,
+    minimum: u64,
+    maximum: u64,
+};
+
+fn spread(samples: []u64) Spread {
+    var minimum: u64 = std.math.maxInt(u64);
+    var maximum: u64 = 0;
+    for (samples) |value| {
+        minimum = @min(minimum, value);
+        maximum = @max(maximum, value);
+    }
+    return .{ .median = median(samples), .minimum = minimum, .maximum = maximum };
 }

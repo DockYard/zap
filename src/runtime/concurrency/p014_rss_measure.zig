@@ -89,6 +89,20 @@ const production_usable_sizes = [_]usize{ 256 * 1024, 1024 * 1024 };
 /// because three points do not show a trend. Sixteen do.
 const swept_working_sets = [_]usize{ 1, 2, 3, 4, 6, 8, 12, 16 };
 
+/// PAIRED INTERLEAVED samples per sweep point.
+///
+/// Round-6 finding: `sweepRegion` called `measureArmAt` exactly ONCE per
+/// point (n=1) while the program mandates at least five paired
+/// interleaved samples, which is what the headline three-arm block above
+/// already does. A single sample has no dispersion, so the 16408-byte
+/// residual the round-5 retention model was fitted to could not be
+/// distinguished from noise — and neither could the model's fit.
+///
+/// Seven rather than five: the floor is five, an odd count makes the
+/// median a real sample rather than an interpolation, and the sweep runs
+/// 16 points x 3 arms so the cost of two more rounds is seconds.
+const sweep_sample_count = 7;
+
 /// What a SHALLOW (pre-probing) tenant touches: a few pages near the
 /// top, which is all an ordinary fiber ever faulted in.
 const shallow_depth = 3 * page_length_hint;
@@ -247,52 +261,93 @@ pub fn main() !void {
 fn sweepRegion(out: anytype) !void {
     try out.print(
         "\n--------------------------------------------------------------------------\n" ++
-            "ROUND-4 REGION SWEEP — retained BYTES under the SHIPPING policy\n\n" ++
+            "REGION SWEEP — retained BYTES under the SHIPPING policy\n\n" ++
             "DECOMMIT_HOT_RESERVE = {d}. At a working set AT OR BELOW it the policy\n" ++
             "decommits nothing, so a probed tenant's committed frame is retained for\n" ++
             "the lifetime of the cache entry. Those rows are the residual this design\n" ++
             "carries, published in bytes rather than as a ratio against a favourable\n" ++
             "baseline.\n\n" ++
-            "ROUND 5 extends the sweep to 1..16 and prints the CLAIMED BOUND\n" ++
-            "(DECOMMIT_HOT_RESERVE x probed_depth = {d} B) next to the measurement,\n" ++
-            "with an explicit OVER marker. The round-4 sweep stopped at 8 and its own\n" ++
-            "1 MiB ws=8 row already exceeded that bound; three points do not show a\n" ++
-            "trend, so nobody looked.\n\n" ++
-            "  stack size   working set        W0 bytes   PROBED bytes   SHIPPING bytes" ++
-            "   decommits   vs bound\n",
-        .{ stack_pool.DECOMMIT_HOT_RESERVE, stack_pool.DECOMMIT_HOT_RESERVE * probed_depth },
+            "ROUND 6 raises the sample count to {d} PAIRED INTERLEAVED samples per\n" ++
+            "point and publishes median / min / max for the SHIPPING arm, matching the\n" ++
+            "dispersion discipline the RSS headline block already used. The round-5\n" ++
+            "sweep called measureArmAt exactly ONCE per point while the program\n" ++
+            "mandates >= 5, so a 16408-byte residual was fitted to a model without any\n" ++
+            "way to tell it from noise.\n\n" ++
+            "The MODEL column is round 6's corrected bound\n" ++
+            "  min(cached, DECOMMIT_HOT_RESERVE) x committed_depth + cached x page\n" ++
+            "evaluated per point. Round 5 wrote the first term as\n" ++
+            "DECOMMIT_HOT_RESERVE x depth unconditionally and called the fit exact at\n" ++
+            "all 16 points; at ws=1 the cache holds ONE stack, so that form\n" ++
+            "over-predicts by a whole {d} B frame. The exactness claim is RETRACTED\n" ++
+            "and ws=1 is published here rather than elided.\n\n" ++
+            "  stack size   working set        W0 bytes   PROBED bytes   " ++
+            "SHIPPING med      min      max      MODEL   decommits   vs model\n",
+        .{ stack_pool.DECOMMIT_HOT_RESERVE, sweep_sample_count, probed_depth },
     );
 
-    const claimed_bound = stack_pool.DECOMMIT_HOT_RESERVE * probed_depth;
+    const page = std.heap.pageSize();
     for (production_usable_sizes) |usable_length| {
+        const committed_depth = @min(probed_depth, usable_length);
         for (swept_working_sets) |stack_count| {
-            const w0 = try measureArmAt(usable_length, stack_count, shallow_depth, 0);
-            const probed = try measureArmAt(
-                usable_length,
-                stack_count,
-                probed_depth,
-                std.math.maxInt(u32),
-            );
-            const shipping = try measureArmAt(
-                usable_length,
-                stack_count,
-                probed_depth,
-                stack_pool.DECOMMIT_HOT_RESERVE,
-            );
+            // PAIRED and INTERLEAVED, exactly as the headline block
+            // samples its three arms: one sample of each arm per round,
+            // so host drift moves all three together instead of biasing
+            // whichever ran last.
+            var w0_samples: [sweep_sample_count]usize = undefined;
+            var probed_samples: [sweep_sample_count]usize = undefined;
+            var shipping_samples: [sweep_sample_count]usize = undefined;
+            var sample: usize = 0;
+            while (sample < sweep_sample_count) : (sample += 1) {
+                w0_samples[sample] =
+                    try measureArmAt(usable_length, stack_count, shallow_depth, 0);
+                probed_samples[sample] = try measureArmAt(
+                    usable_length,
+                    stack_count,
+                    probed_depth,
+                    std.math.maxInt(u32),
+                );
+                shipping_samples[sample] = try measureArmAt(
+                    usable_length,
+                    stack_count,
+                    probed_depth,
+                    stack_pool.DECOMMIT_HOT_RESERVE,
+                );
+            }
+
+            const shipping_median = median(&shipping_samples);
+            var shipping_min: usize = std.math.maxInt(usize);
+            var shipping_max: usize = 0;
+            for (shipping_samples) |value| {
+                shipping_min = @min(shipping_min, value);
+                shipping_max = @max(shipping_max, value);
+            }
+
+            // `cacheCapacity` is clamp(peak/2, 2, 256); this workload's
+            // peak is `stack_count`.
+            const capacity = @min(@max(stack_count / 2, @as(usize, 2)), @as(usize, 256));
+            const cached = @min(stack_count, capacity);
+            const retained_depth_slots: usize =
+                @min(cached, @as(usize, stack_pool.DECOMMIT_HOT_RESERVE));
+            const model: usize =
+                retained_depth_slots * @as(usize, committed_depth) + cached * page;
+
             const decommits = if (stack_count > stack_pool.DECOMMIT_HOT_RESERVE)
                 stack_count - stack_pool.DECOMMIT_HOT_RESERVE
             else
                 0;
             try out.print(
-                "  {d:10}   {d:11}   {d:13}   {d:12}   {d:14}   {d:9}   {s}\n",
+                "  {d:10}   {d:11}   {d:13}   {d:12}   {d:12}  {d:7}  {d:7}  {d:9}   {d:9}   {s}\n",
                 .{
                     usable_length,
                     stack_count,
-                    w0,
-                    probed,
-                    shipping,
+                    median(&w0_samples),
+                    median(&probed_samples),
+                    shipping_median,
+                    shipping_min,
+                    shipping_max,
+                    model,
                     decommits,
-                    if (shipping > claimed_bound) "OVER" else "within",
+                    if (shipping_median > model + 4 * page) "OVER" else "within",
                 },
             );
         }

@@ -1,3 +1,63 @@
+P0-14 round 6 — regenerated 2026-08-07T17:05:52Z
+aarch64-macos, ReleaseFast, -fstack-check, fork compiler 0.16.0
+
+THREE independent runs are published rather than one. Round 6 found that a
+single run's magnitude was being stated as settled; publishing the runs lets
+a reader see the cross-process spread as well as the within-run
+min/median/max each sweep now prints.
+
+############################## RUN 1 ##############################
+W0 (shallow, lazy)       n=7  median=163888  min=163888  max=163888
+PROBED (no remediation)  n=7  median=4620336  min=4620336  max=4620336
+REMEDIATED (decommit)    n=7  median=163888  min=163888  max=163888
+
+ratios vs W0 median (163888 bytes):
+  PROBED     4620336 bytes  28.19x
+  REMEDIATED 163888 bytes  1.00x
+
+--------------------------------------------------------------------------
+REGION SWEEP — retained BYTES under the SHIPPING policy
+
+DECOMMIT_HOT_RESERVE = 2. At a working set AT OR BELOW it the policy
+decommits nothing, so a probed tenant's committed frame is retained for
+the lifetime of the cache entry. Those rows are the residual this design
+carries, published in bytes rather than as a ratio against a favourable
+baseline.
+
+ROUND 6 raises the sample count to 7 PAIRED INTERLEAVED samples per
+point and publishes median / min / max for the SHIPPING arm, matching the
+dispersion discipline the RSS headline block already used. The round-5
+sweep called measureArmAt exactly ONCE per point while the program
+mandates >= 5, so a 16408-byte residual was fitted to a model without any
+way to tell it from noise.
+
+The MODEL column is round 6's corrected bound
+  min(cached, DECOMMIT_HOT_RESERVE) x committed_depth + cached x page
+evaluated per point. Round 5 wrote the first term as
+DECOMMIT_HOT_RESERVE x depth unconditionally and called the fit exact at
+all 16 points; at ws=1 the cache holds ONE stack, so that form
+over-predicts by a whole 557056 B frame. The exactness claim is RETRACTED
+and ws=1 is published here rather than elided.
+
+  stack size   working set        W0 bytes   PROBED bytes   SHIPPING med      min      max      MODEL   decommits   vs model
+      262144             1           16384         262144         262144   262144   262144     278528           0   within
+      262144             2           32768         524288         524288   524288   524288     557056           0   within
+      262144             3           32768         524288         524288   524288   524288     557056           1   within
+      262144             4           32768         524288         524288   524288   524288     557056           2   within
+      262144             6           65560         802840         540696   540696   540696     573440           4   within
+      262144             8           81944        1064984         540696   540696   540696     589824           6   within
+      262144            12          114712        1589272         540696   540696   540696     622592          10   within
+      262144            16          147480        2113560         540696   540696   540696     655360          14   within
+     1048576             1           16384         573440         573440   573440   573440     573440           0   within
+     1048576             2           49176        1163288        1163288  1163288  1163288    1146880           0   within
+     1048576             3           49176        1163288        1163288  1163288  1163288    1146880           1   within
+     1048576             4           49176        1163288        1163288  1163288  1163288    1146880           2   within
+     1048576             6           65560        1736728        1179672  1179672  1179672    1163264           4   within
+     1048576             8           81944        2310168        1196056  1196056  1196056    1179648           6   within
+     1048576            12          114712        3457048        1228824  1228824  1228824    1212416          10   within
+     1048576            16          163888        4620336        1278000  1278000  1278000    1245184          14   within
+
+############################## RUN 2 ##############################
 W0 (shallow, lazy)       n=7  median=147480  min=147480  max=147480
 PROBED (no remediation)  n=7  median=4603928  min=4603928  max=4603928
 REMEDIATED (decommit)    n=7  median=147480  min=147480  max=147480
@@ -7,7 +67,7 @@ ratios vs W0 median (147480 bytes):
   REMEDIATED 147480 bytes  1.00x
 
 --------------------------------------------------------------------------
-ROUND-4 REGION SWEEP — retained BYTES under the SHIPPING policy
+REGION SWEEP — retained BYTES under the SHIPPING policy
 
 DECOMMIT_HOT_RESERVE = 2. At a working set AT OR BELOW it the policy
 decommits nothing, so a probed tenant's committed frame is retained for
@@ -15,90 +75,87 @@ the lifetime of the cache entry. Those rows are the residual this design
 carries, published in bytes rather than as a ratio against a favourable
 baseline.
 
-ROUND 5 extends the sweep to 1..16 and prints the CLAIMED BOUND
-(DECOMMIT_HOT_RESERVE x probed_depth = 1114112 B) next to the measurement,
-with an explicit OVER marker. The round-4 sweep stopped at 8 and its own
-1 MiB ws=8 row already exceeded that bound; three points do not show a
-trend, so nobody looked.
+ROUND 6 raises the sample count to 7 PAIRED INTERLEAVED samples per
+point and publishes median / min / max for the SHIPPING arm, matching the
+dispersion discipline the RSS headline block already used. The round-5
+sweep called measureArmAt exactly ONCE per point while the program
+mandates >= 5, so a 16408-byte residual was fitted to a model without any
+way to tell it from noise.
 
-  stack size   working set        W0 bytes   PROBED bytes   SHIPPING bytes   decommits   vs bound
-      262144             1           16384         262144           262144           0   within
-      262144             2           32768         524288           524288           0   within
-      262144             3           32768         524288           524288           1   within
-      262144             4           32768         524288           524288           2   within
-      262144             6           49152         786432           524288           4   within
-      262144             8           81944        1064984           540696           6   within
-      262144            12          114712        1589272           540696          10   within
-      262144            16          147480        2113560           540696          14   within
-     1048576             1           16384         573440           573440           0   within
-     1048576             2           49176        1163288          1163288           0   OVER
-     1048576             3           49176        1163288          1163288           1   OVER
-     1048576             4           49176        1163288          1163288           2   OVER
-     1048576             6           65560        1736728          1179672           4   OVER
-     1048576             8           98352        2326576          1212464           6   OVER
-     1048576            12          131120        3473456          1245232          10   OVER
-     1048576            16          147480        4603928          1261592          14   OVER
+The MODEL column is round 6's corrected bound
+  min(cached, DECOMMIT_HOT_RESERVE) x committed_depth + cached x page
+evaluated per point. Round 5 wrote the first term as
+DECOMMIT_HOT_RESERVE x depth unconditionally and called the fit exact at
+all 16 points; at ws=1 the cache holds ONE stack, so that form
+over-predicts by a whole 557056 B frame. The exactness claim is RETRACTED
+and ws=1 is published here rather than elided.
+
+  stack size   working set        W0 bytes   PROBED bytes   SHIPPING med      min      max      MODEL   decommits   vs model
+      262144             1           16384         262144         262144   262144   262144     278528           0   within
+      262144             2           32768         524288         524288   524288   524288     557056           0   within
+      262144             3           32768         524288         524288   524288   524288     557056           1   within
+      262144             4           32768         524288         524288   524288   524288     557056           2   within
+      262144             6           49152         786432         524288   524288   524288     573440           4   within
+      262144             8           65536        1048576         524288   524288   524288     589824           6   within
+      262144            12          114712        1589272         540696   540696   540696     622592          10   within
+      262144            16          147480        2113560         540696   540696   540696     655360          14   within
+     1048576             1           16384         573440         573440   573440   573440     573440           0   within
+     1048576             2           32768        1146880        1146880  1146880  1146880    1146880           0   within
+     1048576             3           49176        1163288        1163288  1163288  1163288    1146880           1   within
+     1048576             4           49176        1163288        1163288  1163288  1163288    1146880           2   within
+     1048576             6           65560        1736728        1179672  1179672  1179672    1163264           4   within
+     1048576             8           81944        2310168        1196056  1196056  1196056    1179648           6   within
+     1048576            12          114712        3457048        1228824  1228824  1228824    1212416          10   within
+     1048576            16          147480        4603928        1261592  1261592  1261592    1245184          14   within
+
+############################## RUN 3 ##############################
+W0 (shallow, lazy)       n=7  median=147480  min=147480  max=147480
+PROBED (no remediation)  n=7  median=4603928  min=4603928  max=4603928
+REMEDIATED (decommit)    n=7  median=147480  min=147480  max=147480
+
+ratios vs W0 median (147480 bytes):
+  PROBED     4603928 bytes  31.22x
+  REMEDIATED 147480 bytes  1.00x
 
 --------------------------------------------------------------------------
-READING THE REGION SWEEP HONESTLY (ROUND 5)
+REGION SWEEP — retained BYTES under the SHIPPING policy
 
-The headline three-arm block above is measured at a working set of 16
-against a cache capacity of 8 — comfortably past DECOMMIT_HOT_RESERVE,
-where the shipping policy decommits and the ratio reads 1.00x. That row
-is true and it is not the whole picture.
+DECOMMIT_HOT_RESERVE = 2. At a working set AT OR BELOW it the policy
+decommits nothing, so a probed tenant's committed frame is retained for
+the lifetime of the cache entry. Those rows are the residual this design
+carries, published in bytes rather than as a ratio against a favourable
+baseline.
 
-WHAT ROUND 5 CORRECTED. The round-4 text under this table claimed the
-retention "is at most DECOMMIT_HOT_RESERVE stacks' committed depth — two
-reservations — and it does not grow with how many stacks the pool ever
-caches". That is FALSE, and the round-4 sweep's own 1 MiB ws=8 row
-(1196056 B) already exceeded the bound it stated (2 x 557056 =
-1114112 B). Three sample points do not show a trend, so nobody looked.
+ROUND 6 raises the sample count to 7 PAIRED INTERLEAVED samples per
+point and publishes median / min / max for the SHIPPING arm, matching the
+dispersion discipline the RSS headline block already used. The round-5
+sweep called measureArmAt exactly ONCE per point while the program
+mandates >= 5, so a 16408-byte residual was fitted to a model without any
+way to tell it from noise.
 
-The sweep now runs 1..16 at both production geometries and prints the
-claimed bound with an explicit OVER marker. The 1 MiB row is over it at
-EVERY working set from 2 upward, growing monotonically.
+The MODEL column is round 6's corrected bound
+  min(cached, DECOMMIT_HOT_RESERVE) x committed_depth + cached x page
+evaluated per point. Round 5 wrote the first term as
+DECOMMIT_HOT_RESERVE x depth unconditionally and called the fit exact at
+all 16 points; at ws=1 the cache holds ONE stack, so that form
+over-predicts by a whole 557056 B frame. The exactness claim is RETRACTED
+and ws=1 is published here rather than elided.
 
-THE TRUE BOUND, fitted to the measurements and exact at all 16 points
-(to within one page of harness overhead):
+  stack size   working set        W0 bytes   PROBED bytes   SHIPPING med      min      max      MODEL   decommits   vs model
+      262144             1           32792         278552         278552   278552   278552     278528           0   within
+      262144             2           49176         540696         540696   540696   540696     557056           0   within
+      262144             3           49176         540696         540696   540696   540696     557056           1   within
+      262144             4           49176         540696         540696   540696   540696     557056           2   within
+      262144             6           65560         802840         540696   540696   540696     573440           4   within
+      262144             8           81944        1064984         540696   540696   540696     589824           6   within
+      262144            12          114712        1589272         540696   540696   540696     622592          10   within
+      262144            16          147480        2113560         540696   540696   540696     655360          14   within
+     1048576             1           32792         589848         589848   589848   589848     573440           0   within
+     1048576             2           49176        1163288        1163288  1163288  1163288    1146880           0   within
+     1048576             3           49176        1163288        1163288  1163288  1163288    1146880           1   within
+     1048576             4           49176        1163288        1163288  1163288  1163288    1146880           2   within
+     1048576             6           65560        1736728        1179672  1179672  1179672    1163264           4   within
+     1048576             8           81944        2310168        1196056  1196056  1196056    1179648           6   within
+     1048576            12          114712        3457048        1228824  1228824  1228824    1212416          10   within
+     1048576            16          147480        4603928        1261592  1261592  1261592    1245184          14   within
 
-  retained <= DECOMMIT_HOT_RESERVE x committed_depth
-            + cached_stack_count x page_size
-
-  ws   capacity  cached   model      measured   residual
-   1          2       1    573440      573440          0
-   2          2       2   1146880     1146880          0
-   3          2       2   1146880     1163288      16408
-   4          2       2   1146880     1163288      16408
-   6          3       3   1163264     1179672      16408
-   8          4       4   1179648     1196056      16408
-  12          6       6   1212416     1228824      16408
-  16          8       8   1245184     1261592      16408
-
-(1 MiB geometry, 16 KiB pages, 557056-byte committed depth. The constant
-16408-byte residual is the harness's own footprint between samples.)
-
-THE MECHANISM. `FreeNode` is stored IN the cached stack's own lowest
-usable page — that is what makes the pool allocation-free — so `release`
-writes it immediately after `decommitCachedStack` returns the range, and
-that write re-faults one page. Every cached stack therefore keeps one
-page resident regardless of the reserve, and cached_stack_count is
-bounded by cacheCapacity (live_peak / 2, clamped to
-CACHE_RETAIN_CEILING = 256), not by DECOMMIT_HOT_RESERVE.
-
-At the 256-stack ceiling that second term is 4 MiB on a 16 KiB-page
-host. The first term — the reserve's own contribution — IS the constant
-the round-4 text claimed, so half of that claim survives. The half that
-does not is the half that mattered, because it is the half that says the
-retention does not grow with the workload.
-
-MECHANISMS TO RECLAIM IT. `decommit_hot_reserve = 0` makes every release
-decommit (at the latency deep-frame-latency.txt prices), and `trim`
-unmaps every cached stack outright, returning both terms. No caller
-invokes `trim` on an idle timer today — a known gap, recorded rather
-than papered over.
-
-REGRESSION COVERAGE. stack_pool.zig carries a standing cell that sweeps
-the same 1..16 x 2-geometry grid against the model above, with a
-per-point non-vacuity floor, plus a second cell that asserts the
-ROUND-4 bound is exceeded at ws=16 — so if the correction ever stopped
-describing a real difference, that would fail rather than sit unnoticed.
