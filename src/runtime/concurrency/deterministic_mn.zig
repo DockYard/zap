@@ -423,6 +423,7 @@ pub const MnSimulator = struct {
         simulator.hooks = .{
             .context = simulator,
             .liveCountDelta = liveCountDeltaHook,
+            .liveCount = liveCountHook,
             .notifyWork = notifyWorkHook,
             .onProcessExit = onProcessExitHook,
         };
@@ -765,6 +766,15 @@ pub const MnSimulator = struct {
     fn liveCountDeltaHook(context: ?*anyopaque, delta: i32) void {
         const simulator: *MnSimulator = @ptrCast(@alignCast(context.?));
         simulator.live_count += @as(i64, delta);
+    }
+
+    /// The completed-teardown observable (P0-14 round 8, `PoolHooks.liveCount`).
+    /// Plain load: the simulator is single-threaded by construction, so the
+    /// decrement at the end of `teardownProcess` is already sequenced before
+    /// any later read on the one stepping thread.
+    fn liveCountHook(context: ?*anyopaque) i64 {
+        const simulator: *MnSimulator = @ptrCast(@alignCast(context.?));
+        return simulator.live_count;
     }
 
     fn notifyWorkHook(context: ?*anyopaque) void {

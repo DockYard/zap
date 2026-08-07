@@ -6695,6 +6695,119 @@ test "abi: per-case isolation — mailbox flush discards queued signal + user ma
     try testing.expectEqual(@as(u32, 0), envelope_stats.abandoned_page_count);
 }
 
+// -- P0-14 ROUND 8: the reap barrier's RETURN is a completed-teardown edge -----
+//
+// The single-shot cell above asserts the barrier's post-condition once per
+// test-binary run, which is exactly the sampling rate at which a racy barrier
+// looks green: the round-7 defect reproduced at 2/300 ReleaseFast runs. The
+// barrier's contract is a per-wave invariant, so it is asserted per wave —
+// `reap_barrier_wave_count` waves inside ONE runtime instance, every wave
+// checked. A barrier keyed on an observable that moves BEFORE the victim's
+// `DOWN` is pushed fails this cell essentially every run; a barrier keyed on
+// completed teardown passes it every run.
+
+/// Waves of the reap-barrier scenario the stress cell drives. Sized so a
+/// per-wave failure probability as low as the round-7 defect's (~0.7%) is
+/// caught with probability ~1 - (1 - 0.007)^512 ≈ 97%, while each wave is a
+/// single spawn + kill (the whole cell is milliseconds).
+const reap_barrier_wave_count: usize = 512;
+
+/// Per-wave observations of the reap barrier — the FIRST wave that violates
+/// the barrier's post-condition is recorded, so a failure names the wave and
+/// the two counts instead of collapsing to a bare inequality.
+const ReapBarrierStressProbe = struct {
+    /// The stress driver's own pid — the parked leftovers' handshake address.
+    driver_bits: u64 = 0,
+    /// Waves actually driven (must equal `reap_barrier_wave_count`).
+    waves_completed: usize = 0,
+    /// Index of the first wave whose barrier post-condition was violated, or
+    /// `reap_barrier_wave_count` when every wave held.
+    first_violation_wave: usize = reap_barrier_wave_count,
+    /// The offending wave's kill count (must be exactly 1: one leftover).
+    violation_reaped: u64 = 0,
+    /// The offending wave's discard count (must be exactly 2: the leftover's
+    /// started-handshake message + its `DOWN`, both queued BEFORE the barrier
+    /// returned).
+    violation_discarded: u64 = 0,
+    /// Payload-ledger live blocks after the final wave's flush — leak
+    /// exactness must hold across every wave, not just the first.
+    ledger_after_final_wave: usize = 0,
+    finished: bool = false,
+};
+
+fn reapBarrierStressLeftoverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ReapBarrierStressProbe = @ptrCast(@alignCast(argument.?));
+    // Same started-handshake as the single-shot cell: prove this process RAN
+    // (its spawn trampoline freed the `SpawnClosure` ledger block) before the
+    // barrier reaps it, so the wave measures a live straggler's teardown and
+    // not the documented kill-while-queued deferral.
+    const started: []const u8 = "wave-started";
+    std.debug.assert(zap_proc_send(process, probe.driver_bits, started.ptr, started.len) == ZapProcStatus.ok);
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    unreachable; // nothing is ever sent — only the barrier's kill ends the park
+}
+
+fn reapBarrierStressDriverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *ReapBarrierStressProbe = @ptrCast(@alignCast(argument.?));
+    probe.driver_bits = zap_proc_self(process);
+
+    for (0..reap_barrier_wave_count) |wave| {
+        var leftover_ref: u64 = 0;
+        _ = zap_proc_spawn_monitor(reapBarrierStressLeftoverEntry, probe, &leftover_ref);
+        // Park until the leftover's handshake message is QUEUED (it ran).
+        _ = zap_proc_next_event_kind(process);
+
+        const reaped = zap_proc_reap_other_processes(process);
+        const discarded = zap_proc_mailbox_flush(process);
+
+        // The barrier ended exactly one leftover, and its teardown — through
+        // the `DOWN` push — completed before the barrier returned, so the
+        // flush that follows sees BOTH the handshake message and the `DOWN`.
+        if ((reaped != 1 or discarded != 2) and probe.first_violation_wave == reap_barrier_wave_count) {
+            probe.first_violation_wave = wave;
+            probe.violation_reaped = reaped;
+            probe.violation_discarded = discarded;
+        }
+        probe.waves_completed = wave + 1;
+    }
+
+    probe.ledger_after_final_wave = payloadLedgerLiveBlockCount();
+    probe.finished = true;
+}
+
+test "abi: the reap barrier's return is a COMPLETED-teardown edge — every wave's DOWN is queued before the barrier returns" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = ReapBarrierStressProbe{};
+    const driver_bits = zap_proc_spawn(reapBarrierStressDriverEntry, &probe);
+    try testing.expect(driver_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(reap_barrier_wave_count, probe.waves_completed);
+    // Name the offending wave's counts when the invariant broke, so the
+    // failure reads as "wave N reaped R / discarded D" rather than a bare
+    // index mismatch.
+    if (probe.first_violation_wave != reap_barrier_wave_count) {
+        std.debug.print(
+            "reap-barrier violation at wave {d}: reaped={d} (expected 1), discarded={d} (expected 2)\n",
+            .{ probe.first_violation_wave, probe.violation_reaped, probe.violation_discarded },
+        );
+    }
+    try testing.expectEqual(reap_barrier_wave_count, probe.first_violation_wave);
+    // Leak-exact across every wave, not merely the first.
+    try testing.expectEqual(@as(usize, 0), probe.ledger_after_final_wave);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+    const envelope_stats = runtime_state.envelope_pool.statistics();
+    try testing.expectEqual(@as(u32, 0), envelope_stats.live_page_count);
+    try testing.expectEqual(@as(u32, 0), envelope_stats.abandoned_page_count);
+}
+
 // -- P4-J4: the seeded deterministic M:N backend drives the real intrinsics
 //    reproducibly (the plan-4.4 Zap-layer payoff, validated end-to-end) --------
 
