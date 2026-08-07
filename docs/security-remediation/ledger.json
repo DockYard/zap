@@ -5595,75 +5595,76 @@
             "captured_at": "2026-08-07",
             "harness": "src/runtime/concurrency/p014_latency_measure.zig",
             "evidence_uri": "docs/security-remediation/evidence/p0-14/deep-frame-latency.txt",
-            "samples": 7,
-            "design": "FOUR arms, paired and interleaved within one process, 2000 spawn/die cycles per sample, aarch64-macos ReleaseFast, swept at BOTH geometries (stack_pool.default_usable_size = 256 KiB and abi.production_fiber_stack_size = 1 MiB, the latter IMPORTED rather than restated). The pool arms differ only in decommit_hot_reserve: maxInt (no release decommits — the pre-P0-14 behaviour), DECOMMIT_HOT_RESERVE (what ships), and 0 (the round-2 unconditional form). The FRESH arms use no pool at all: mmap + guard mprotect + first-touch + munmap, spelled exactly as StackPool.acquire's miss path spells it, at the arm's own depth (FRESH) and at one page (FRESH1P, E9's literal shape). Pool peak warmed to 2x the working set so every measured acquire is a pool HIT. Every figure is PER STACK — measureArm divides by cycles_per_sample * working_set — and is NOT divided again.",
+            "samples": 11,
+            "design": "FIVE arms, paired and interleaved within one process, 2000 spawn/die cycles per sample, 11 samples per point, aarch64-macos ReleaseFast, swept at BOTH geometries (stack_pool.default_usable_size = 256 KiB and abi.production_fiber_stack_size = 1 MiB, the latter IMPORTED rather than restated). The pool arms differ only in decommit_hot_reserve: maxInt (NONE - no release decommits, the pre-P0-14 behaviour), DECOMMIT_HOT_RESERVE (what ships), and 0 (the round-2 unconditional form). The FRESH arms use no pool at all: mmap + guard mprotect + first-touch + the miss path's fail-closed guard READBACK (StackPool.verifyGuardProtection, a mach_vm_region syscall the round-5 form omitted while claiming to reproduce acquire) + munmap, at the arm's own depth (FRESH) and at one page (FRESH1P, E9's literal shape). Pool peak warmed to 2x the working set so every measured acquire is a pool HIT. Every figure is PER STACK - measureArm divides by cycles_per_sample * working_set - and is NOT divided again. THREE independent process runs are published in the evidence file rather than one, and every arm prints min/median/max per point, so the cross-process spread is visible alongside the within-run dispersion.",
             "arms_ns_per_stack_production_geometry": {
+              "note": "Three runs, published as RANGES over the runs rather than as any single run's point estimate. The conditional and none columns are stable across runs; fresh_first_page is the arm that moves (2831-3133 ns in runs 1-2, 5423-5530 ns in run 3 on the same idle host), and because it is the DENOMINATOR of conditional_vs_fresh1p it is what makes that ratio a range.",
               "deep_557056_bytes": {
                 "working_set_1": {
-                  "none": 178,
-                  "conditional": 178,
-                  "unconditional": 23933,
-                  "fresh": 28145,
-                  "fresh_first_page": 2534,
-                  "conditional_vs_none": "1.00x",
-                  "conditional_vs_fresh1p": "0.07x"
+                  "none_ns": "171-207",
+                  "conditional_ns": "169-203",
+                  "unconditional_ns": "18923-25468",
+                  "fresh_ns": "23940-32151",
+                  "fresh_first_page_ns": "2860-6393",
+                  "conditional_vs_none": "0.94x-0.99x",
+                  "conditional_vs_fresh1p": "0.03x-0.06x"
                 },
                 "working_set_2": {
-                  "none": 179,
-                  "conditional": 178,
-                  "unconditional": 24227,
-                  "fresh": 27064,
-                  "fresh_first_page": 2645,
-                  "conditional_vs_none": "0.99x",
-                  "conditional_vs_fresh1p": "0.07x"
+                  "none_ns": "167-212",
+                  "conditional_ns": "167-213",
+                  "unconditional_ns": "19175-25585",
+                  "fresh_ns": "23759-32725",
+                  "fresh_first_page_ns": "2847-6429",
+                  "conditional_vs_none": "0.99x-1.02x",
+                  "conditional_vs_fresh1p": "0.03x-0.06x"
                 },
                 "working_set_4": {
-                  "none": 180,
-                  "conditional": 12658,
-                  "unconditional": 24128,
-                  "fresh": 27079,
-                  "fresh_first_page": 2615,
-                  "conditional_vs_none": "70.32x",
-                  "conditional_vs_fresh1p": "4.84x"
+                  "none_ns": "176-185",
+                  "conditional_ns": "9934-10779",
+                  "unconditional_ns": "18882-20987",
+                  "fresh_ns": "23757-28168",
+                  "fresh_first_page_ns": "2831-5530",
+                  "conditional_vs_none": "56.27x-58.26x",
+                  "conditional_vs_fresh1p": "1.95x-3.51x"
                 },
                 "working_set_8": {
-                  "none": 190,
-                  "conditional": 16895,
-                  "unconditional": 24234,
-                  "fresh": 26680,
-                  "fresh_first_page": 2624,
-                  "conditional_vs_none": "88.92x",
-                  "conditional_vs_fresh1p": "6.44x"
+                  "none_ns": "196-205",
+                  "conditional_ns": "15630-16179",
+                  "unconditional_ns": "20338-20637",
+                  "fresh_ns": "24955-27975",
+                  "fresh_first_page_ns": "3089-5423",
+                  "conditional_vs_none": "77.51x-79.74x",
+                  "conditional_vs_fresh1p": "2.93x-5.19x"
                 },
                 "working_set_16": {
-                  "none": 195,
-                  "conditional": 20851,
-                  "unconditional": 24325,
-                  "fresh": 28570,
-                  "fresh_first_page": 2485,
-                  "conditional_vs_none": "106.93x",
-                  "conditional_vs_fresh1p": "8.39x"
+                  "none_ns": "211-224",
+                  "conditional_ns": "18463-19750",
+                  "unconditional_ns": "20544-21352",
+                  "fresh_ns": "24633-28422",
+                  "fresh_first_page_ns": "3106-5441",
+                  "conditional_vs_none": "84.32x-90.18x",
+                  "conditional_vs_fresh1p": "3.47x-6.36x"
                 }
               },
               "shallow_3_pages": {
                 "working_set_1": {
-                  "none": 6,
-                  "conditional": 6,
-                  "unconditional": 3465,
-                  "fresh": 4117,
-                  "fresh_first_page": 2510
+                  "none_ns": "6-7",
+                  "conditional_ns": "6-7",
+                  "unconditional_ns": "3319-3587",
+                  "fresh_ns": "4224-4688",
+                  "fresh_first_page_ns": "2890-3106"
                 },
                 "working_set_16": {
-                  "none": 18,
-                  "conditional": 3498,
-                  "unconditional": 4070,
-                  "fresh": 4167,
-                  "fresh_first_page": 2618
+                  "none_ns": "18-23",
+                  "conditional_ns": "3272-3498",
+                  "unconditional_ns": "3813-4070",
+                  "fresh_ns": "4167-4796",
+                  "fresh_first_page_ns": "3106-3383"
                 }
               }
             },
-            "verdict": "PAST THE RESERVE, POOLED REUSE IS SLOWER THAN NOT POOLING FOR A DEEP TENANT: 4.84x / 6.44x / 8.39x the same-machine first-page fresh mapping at working sets 4 / 8 / 16 at the production geometry. At or below the reserve the policy is free (178 ns against 2534-2645 ns) and pooling clearly wins. Both halves are stated; neither is netted out. Accepted because the unconditional alternative is worse in the same region and gives up the free region, and because such a workload is better served by not pooling — which the ledger says rather than implying the pool helps it.",
-            "supersedes": "P0-14-PERF-LATENCY-02 in full. Its numbers were measured at 256 KiB while production is 1 MiB (clamping the deep arm to less than half the modelled frame), its per-stack figures were divided a second time before publication, and its 'still under a fresh mapping' conclusion compared against E9's 1646 ns constant from a host this one measures 1.2-1.6x faster than. That conclusion is RETRACTED."
+            "verdict": "PAST THE RESERVE, POOLED REUSE IS SLOWER THAN NOT POOLING FOR A DEEP TENANT. That is the DIRECTION, and it is stable across all three runs at the production geometry: conditional exceeds the same-machine first-page fresh mapping at every working set from 4 up. The MAGNITUDE is a RANGE, not a point: 1.95x-3.51x at ws=4, 2.93x-5.19x at ws=8, 3.47x-6.36x at ws=16 over three runs. The round-5 point estimates 4.84x / 6.44x / 8.39x are RETRACTED - they were one run's numbers stated as settled, and they do not reproduce; the corrected harness's own runs bracket them without centring on them. At or below the reserve the policy is free (169-213 ns conditional against 169-212 ns none, and 2847-6429 ns fresh_first_page) and pooling clearly wins. Both halves are stated; neither is netted out. Accepted because the unconditional alternative is worse in the same region (18882-25585 ns) and gives up the free region, and because such a workload is better served by not pooling - which the ledger says rather than implying the pool helps it.",
+            "supersedes": "P0-14-PERF-LATENCY-02 in full, and P0-14-PERF-LATENCY-03's own round-5 form. LATENCY-02's numbers were measured at 256 KiB while production is 1 MiB (clamping the deep arm to less than half the modelled frame), its per-stack figures were divided a second time before publication, and its 'still under a fresh mapping' conclusion compared against E9's 1646 ns constant from a different host. That conclusion is RETRACTED. The round-5 form of THIS row published 4.84x / 6.44x / 8.39x as the deep-tenant cost; two defects produced them - the FRESH arms omitted the miss path's guard readback syscall, understating the ratio's denominator, and a single run's point estimates were stated as the finding. Both are corrected: the readback is performed, sample_count is 11, three runs are published, and the verdict is worded to the range."
           },
           {
             "id": "P0-14-PERF-RSS-03",
@@ -5671,32 +5672,38 @@
             "captured_at": "2026-08-07",
             "harness": "src/runtime/concurrency/p014_rss_measure.zig",
             "evidence_uri": "docs/security-remediation/evidence/p0-14/rss-adjudication.txt",
-            "samples": 1,
-            "design": "Region sweep extended in round 5 from three working sets {1,2,8} to eight {1,2,3,4,6,8,12,16} at both production stack sizes, printing the CLAIMED bound next to each measurement with an explicit OVER marker. Darwin phys_footprint held by the pool cache after release, crypto.tls.Server.init -depth tenants, shipping policy.",
+            "samples": 7,
+            "design": "Region sweep at eight working sets {1,2,3,4,6,8,12,16} at both production stack sizes, with 7 PAIRED INTERLEAVED samples per point (round 5 called measureArmAt exactly ONCE per point while the program's own budget mandates >= 5, so a 16408-byte residual was fitted to a model with no way to tell it from noise). Each point prints median / min / max for the shipping arm and the CLAIMED bound beside it with an explicit OVER marker. Darwin phys_footprint held by the pool cache after release, crypto.tls.Server.init-depth tenants, shipping policy. The figures below are the MEDIAN OF THE THREE RUNS' medians published in the evidence file, so each is a median over 21 samples in total.",
             "retained_bytes_under_shipping_policy": {
               "usable_262144": {
                 "working_set_1": 262144,
                 "working_set_2": 524288,
+                "working_set_3": 524288,
                 "working_set_4": 524288,
+                "working_set_6": 540696,
                 "working_set_8": 540696,
+                "working_set_12": 540696,
                 "working_set_16": 540696
               },
               "usable_1048576": {
                 "working_set_1": 573440,
                 "working_set_2": 1163288,
+                "working_set_3": 1163288,
                 "working_set_4": 1163288,
-                "working_set_8": 1212464,
+                "working_set_6": 1179672,
+                "working_set_8": 1196056,
+                "working_set_12": 1228824,
                 "working_set_16": 1261592
               }
             },
             "claimed_bound_bytes": 1114112,
-            "true_bound": "DECOMMIT_HOT_RESERVE * committed_depth + cached_stack_count * page_size",
-            "verdict": "THE ROUND-4 BOUND WAS FALSE. 'At most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size' = 1114112 B; the 1 MiB row exceeds it at EVERY working set from 2 up and grows monotonically to 1261592 B at 16. The round-4 artifact's own ws=8 row (1196056 B) was already over it, and no cell saw it because the sweep pinned three points. MECHANISM: FreeNode is stored in the cached stack's own lowest usable page, so release re-faults one page immediately after decommitCachedStack returns the range; every cached stack keeps a page and cached_stack_count is bounded by cacheCapacity (live_peak/2, clamped to 256), not by the reserve. At the ceiling that term is 4 MiB on a 16 KiB-page host. The reserve's own contribution IS the constant the round-4 text claimed — that half survives; the half that does not is the half that said the retention does not grow with the workload.",
-            "supersedes": "P0-14-PERF-RSS-02's bound claim. Its retained-bytes measurements are reproduced here (with ws=8 at 1 MiB re-measured at 1212464 B against its 1196056 B, within the harness's own page-level noise); what changed is that the sweep now covers enough of the range to show the trend, and the doc no longer asserts a constant the measurements contradict."
+            "true_bound": "min(cached_stack_count, DECOMMIT_HOT_RESERVE) * committed_depth + cached_stack_count * page_size",
+            "verdict": "THE ROUND-4 BOUND WAS FALSE AND THE ROUND-5 CORRECTION WAS STILL WRONG AT ONE END. Round 4 claimed 'at most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size' = 1114112 B; the 1 MiB row exceeds it at every working set from 2 up (1163288 B at ws=2) and grows monotonically to 1261592 B at ws=16. MECHANISM: FreeNode is stored in the cached stack's own lowest usable page, so release re-faults one page immediately after decommitCachedStack returns the range; every cached stack keeps a page and cached_stack_count is bounded by cacheCapacity (live_peak/2, clamped to 256), not by the reserve. At the ceiling that term is 4 MiB on a 16 KiB-page host. Round 5 wrote the first term as DECOMMIT_HOT_RESERVE x depth UNCONDITIONALLY and called the fit exact at all 16 points; at ws=1 the cache holds ONE stack, so that form over-predicts by a whole 557056 B frame. The EXACTNESS claim is RETRACTED. The bound as stated in true_bound - with the first term clamped by the cache's own occupancy - is within one page-quantum of every one of the 16 measured points at 7 samples each, and the sweep prints the residual per point rather than asserting a fit.",
+            "supersedes": "P0-14-PERF-RSS-02's bound claim, and P0-14-PERF-RSS-03's own round-5 form. RSS-02's retained-bytes measurements are reproduced here; what changed is that the sweep covers enough of the range to show the trend. The round-5 form of THIS row was recorded with samples=1 - below the program's own budget.minimum_samples of 5 - which round 6 fixed in the harness and left standing in the artifact. It is regenerated here at 7 samples per point across three runs, and a standing validator (tools/ledger_sample_floor_gate_test.zig, wired into zig build test) now fails the build when any non-superseded result sits below its program's floor, so the harness-fixed-artifact-stale combination cannot recur silently."
           }
         ],
         "verdict_basis": "Earned back, not asserted. The round-2 verdict of measured_no_regression was FALSE while the unconditional decommit stood: deep_frame_latency_ns was declared required and never captured, and the metric that WAS captured (fiber_stack_rss_bytes) could not see the latency cost at all. Both metrics are now captured. The pooled reuse path — the one the E9 floor describes and the one the pool exists to serve — is at the floor. The residual cost is confined to releases that sink past the hot reserve, is the mechanism the RSS remediation requires, and is published as a full curve rather than a single favourable point. Reviewer acceptance is still required for the deep-idle arm.",
-        "verdict_note": "Restated in round 5 after three defects were found in how the round-4 numbers were produced and read.\n(a) THE GEOMETRY WAS NOT PRODUCTION. The latency harness ran at 256 KiB while production fiber stacks are 1 MiB, so commitDepth clamped the modelled crypto.tls.Server.init frame from 557056 to 262144 and every round-4 'deep' figure described a tenant less than half the modelled depth. Both geometries are now swept and the constant is imported from abi.zig.\n(b) THE PER-STACK FIGURE WAS DIVIDED TWICE. measureArm already returns ns per stack; the artifact and stack_pool.zig divided again by the working set, publishing 8296 ns as '~519 ns per stack'. The conclusion that depended on the halved number — 'the absolute cost stays under the 1646 ns fresh mapping' — IS RETRACTED.\n(c) THE FRESH-MAPPING REFERENCE CAME FROM ANOTHER MACHINE. E9's 1646 ns was measured on a different host. Two fresh arms now run here, in the same process and the same interleaved rounds. FRESH1P — E9's literal shape — measures 1996-2645 ns on this machine.\nREAD AGAINST THOSE: at or below DECOMMIT_HOT_RESERVE the shipping policy is free (178 ns against 2534-2645 ns FRESH1P at the production geometry) and the pool is clearly worth having. PAST THE RESERVE, FOR A DEEP TENANT, IT IS 4.84x / 6.44x / 8.39x FRESH1P at working sets 4 / 8 / 16 — pooled reuse is slower than not pooling for that shape. That is accepted rather than fixed because the unconditional alternative is worse in the same region (24128-24325 ns) and gives up the free region entirely; a workload oscillating over more deep stacks than the reserve holds is better served by not pooling, and the honest statement is that the pool does not help it. Against the FRESH arm (which first-touches the same depth) the policy is still ahead at 0.47x-0.73x, because that arm pays the tenant's own page faults which pooling does not eliminate; both ratios are published because they answer different questions.\nRESIDENCY: the round-4 claim that retention is 'at most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size' is FALSE and is corrected. Measured 1..16 at both geometries, the 1 MiB row exceeds that bound at every working set from 2 up (1146880 B at ws=2 against a 1114112 B bound) and grows monotonically to 1261592 B at ws=16. The mechanism is FreeNode, which lives in the cached stack's own lowest usable page and re-faults it immediately after the decommit, so every cached stack retains one page and cached_stack_count is bounded by cacheCapacity (256), not by the reserve. The true bound is reserve x committed_depth + cached_stack_count x page_size, fitted and exact at all 16 measured points."
+        "verdict_note": "Restated in round 7. Rounds 5 and 6 each corrected how the numbers were produced and read; round 7 is where the corrected numbers reach the ARTIFACTS, because round 6 closed two defects in the harnesses and left both standing in the recorded rows.\n(a) THE GEOMETRY WAS NOT PRODUCTION (round 5). The latency harness ran at 256 KiB while production fiber stacks are 1 MiB, so commitDepth clamped the modelled crypto.tls.Server.init frame from 557056 to 262144 and every round-4 'deep' figure described a tenant less than half the modelled depth. Both geometries are now swept and the constant is imported from abi.zig.\n(b) THE PER-STACK FIGURE WAS DIVIDED TWICE (round 5). measureArm already returns ns per stack; the artifact and stack_pool.zig divided again by the working set, publishing 8296 ns as '~519 ns per stack'. The conclusion that depended on the halved number - 'the absolute cost stays under the 1646 ns fresh mapping' - IS RETRACTED.\n(c) THE FRESH-MAPPING REFERENCE CAME FROM ANOTHER MACHINE (round 5). E9's 1646 ns was measured on a different host. Two fresh arms now run here, in the same process and the same interleaved rounds.\n(d) THE FRESH ARMS SKIPPED A SYSCALL THE MISS PATH PERFORMS (round 6). They omitted StackPool.verifyGuardProtection's mach_vm_region readback while claiming to reproduce acquire's miss path. Being the ratio DENOMINATOR, understating them biased the adjudication against pooling. Isolated at 1 MiB, 2000 cycles, 11 paired samples: FRESH1P 2244 -> 2974 ns, FRESH 23047 -> 23485 ns.\n(e) A SINGLE RUN'S POINT ESTIMATE WAS STATED AS SETTLED (round 6 finding, round 7 artifact). sample_count is 11, three independent runs are published, and every arm prints min/median/max.\nREAD AGAINST THOSE: at or below DECOMMIT_HOT_RESERVE the shipping policy is free (169-213 ns conditional against 169-212 ns with no decommit at all, and 2847-6429 ns FRESH1P at the production geometry) and the pool is clearly worth having. PAST THE RESERVE, FOR A DEEP TENANT, POOLED REUSE IS SLOWER THAN NOT POOLING: the DIRECTION holds in all three runs at every working set from 4 up, and the MAGNITUDE is a RANGE - 1.95x-3.51x at ws=4, 2.93x-5.19x at ws=8, 3.47x-6.36x at ws=16 against FRESH1P. The round-5 point estimates 4.84x / 6.44x / 8.39x are RETRACTED: they came from one run of a harness whose fresh arms were understated, and they do not reproduce. That cost is accepted rather than fixed because the unconditional alternative is worse in the same region (18882-25585 ns) and gives up the free region entirely; a workload oscillating over more deep stacks than the reserve holds is better served by not pooling, and the honest statement is that the pool does not help it. Against the FRESH arm (which first-touches the same depth) the policy is still ahead at 0.38x-0.80x, because that arm pays the tenant's own page faults which pooling does not eliminate; both ratios are published because they answer different questions.\nRESIDENCY: the round-4 claim that retention is 'at most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size' is FALSE. Measured 1..16 at both geometries with 7 paired samples per point, the 1 MiB row exceeds that bound at every working set from 2 up (1163288 B at ws=2 against a 1114112 B bound) and grows monotonically to 1261592 B at ws=16. The mechanism is FreeNode, which lives in the cached stack's own lowest usable page and re-faults it immediately after the decommit, so every cached stack retains one page and cached_stack_count is bounded by cacheCapacity (256), not by the reserve. Round 5's correction wrote the first term as DECOMMIT_HOT_RESERVE x depth UNCONDITIONALLY and called the fit EXACT at all 16 points; at ws=1 the cache holds one stack, so that form over-predicts by a whole 557056 B frame, and the EXACTNESS claim is RETRACTED. The true bound is min(cached_stack_count, DECOMMIT_HOT_RESERVE) x committed_depth + cached_stack_count x page_size, and the sweep prints the per-point residual rather than asserting a fit."
       },
       "critic": {
         "required_lenses": [
