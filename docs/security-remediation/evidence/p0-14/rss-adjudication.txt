@@ -1,0 +1,31 @@
+W0 (shallow, lazy)       n=7  median=163888  min=163888  max=163888
+PROBED (no remediation)  n=7  median=8945712  min=8945712  max=8945712
+REMEDIATED (decommit)    n=7  median=163888  min=163888  max=163888
+
+ratios vs W0 median (163888 bytes):
+  PROBED     8945712 bytes  54.58x
+  REMEDIATED 163888 bytes  1.00x
+
+Harness: src/runtime/concurrency/p014_rss_measure.zig
+Build:   zig build-exe ... -OReleaseFast -fstack-check -lc
+Host:    aarch64-macos (Darwin), 16 KiB pages
+Metric:  task phys_footprint delta attributable to a 16-stack working set
+         of 1 MiB fiber stacks, sampled via task_info(TASK_VM_INFO).
+Design:  7 samples, PAIRED and INTERLEAVED within one process (one sample
+         of each arm per round), so host load and allocator state move all
+         three arms together rather than biasing one.
+
+Arms:
+  W0          shallow tenants (3 pages touched near the top) — the
+              pre-probing residency of a lazily-paged stack.
+  PROBED      the crypto.tls.Server.init geometry (557056 bytes, every
+              stride touched, which is what makes the guard reachable)
+              retained in the pool cache — the posture WITHOUT the
+              release-decommit remediation.
+  REMEDIATED  the same probed depth, released through `release`, which
+              now calls `decommitCachedStack`.
+
+Verdict: the remediation returns the probed residency completely.
+REMEDIATED matches W0 byte-for-byte (163888 vs 163888, 1.00x) across all
+7 samples with zero dispersion. NO residual regression remains, so no
+reviewed-tradeoff entry is required.

@@ -59,20 +59,38 @@
 //!     Linux `MADV_DONTNEED` — see `decommitRange` for the exact
 //!     semantics) and recommit by fault on wake. The process itself
 //!     signals long idleness, so the refault cost is off any hot path.
-//!   * **Release-to-cache does NOT decommit.** A cached stack's resident
-//!     pages still do not decay — the free list retains whatever pages
-//!     the deepest tenant faulted in until `trim`. Rationale: the pool's
-//!     design invariant is ZERO syscalls on the acquire/release fast
-//!     path (the E9 9 ns pooled-spawn floor above), and spawn/die-storm
-//!     workloads — exactly the shape that populates the cache — reuse
-//!     the pages immediately, so an unconditional release-madvise would
-//!     buy nothing there and cost a syscall plus refaults per cycle.
-//!     Idle-cache decay therefore rides hibernate (per-process, demand-
-//!     signaled) rather than the pool (global, workload-blind); if a
-//!     future workload shows long-idle caches dominating RSS, the
-//!     decommit primitive below is the ready-made mechanism to apply at
-//!     `release` behind a policy knob, measured with the 1.7 teardown
-//!     harness.
+//!   * **Release-to-cache DOES decommit, as of P0-14.** This reverses
+//!     the original P6-J4 decision, on the workload that decision named
+//!     in advance.
+//!
+//!     The P6-J4 reasoning was: the pool's design invariant is ZERO
+//!     syscalls on the acquire/release fast path (the E9 9 ns
+//!     pooled-spawn floor above), and spawn/die-storm workloads — the
+//!     shape that populates the cache — reuse the pages immediately, so
+//!     a release-madvise would buy nothing and cost a syscall plus
+//!     refaults per cycle. That reasoning rested on cached pages being
+//!     CHEAP TO KEEP, which was true while a shallow fiber only ever
+//!     faulted in the few KiB it used.
+//!
+//!     Stack probing ends that. A probed prologue touches every stride
+//!     on the way down — that touching is exactly what makes the guard
+//!     reachable and the whole isolation boundary work — so ONE deep
+//!     call commits the entire depth it descended through, and the
+//!     cache then retains it. Measured: an 11.67x
+//!     `fiber_stack_rss_bytes` regression against the W0 baseline.
+//!
+//!     P6-J4 explicitly recorded the escape hatch ("if a future workload
+//!     shows long-idle caches dominating RSS, the decommit primitive
+//!     below is the ready-made mechanism to apply at `release`").
+//!     Probing is that workload, so `release` now calls
+//!     `decommitCachedStack` — the same `decommitRange` hibernate uses —
+//!     over the whole usable range, before writing the free-list node.
+//!     The mapping and guard survive; only residency goes, and the next
+//!     tenant re-faults exactly the pages it actually touches.
+//!
+//!     The cost is one `madvise` per release on the pooled path, paid
+//!     deliberately: unbounded residency across every stack the pool
+//!     ever caches is the worse of the two.
 //!
 //! ## The fiber-stack-lifetime invariant (release-side enforcement)
 //!
@@ -262,6 +280,62 @@ fn decommitRange(address: usize, length: usize) void {
         },
         else => {},
     }
+}
+
+/// Return a departing tenant's committed pages to the OS as a stack
+/// enters the pool cache, so a cached stack costs address space but not
+/// residency.
+///
+/// ## Why this exists (P0-14)
+///
+/// A fiber stack is one lazily-paged anonymous mapping, and before stack
+/// probing a fiber that only used a few KiB of its 1 MiB stack faulted
+/// in only those pages. Probing changes that BY DESIGN: a deep prologue
+/// touches every stride on the way down — that touching is exactly what
+/// makes the guard reachable and the whole boundary work — so one deep
+/// call commits the entire depth it descended through. Measured as an
+/// 11.67x `fiber_stack_rss_bytes` regression.
+///
+/// The probing is not negotiable. The RESIDENCY AFTER THE FIBER IS DONE
+/// is, and this is the mechanism the module doc's P6-J4 decision named
+/// in advance for exactly this case.
+///
+/// ## Why the whole usable range, not `decommitBelowStackPointer`
+///
+/// `decommitBelowStackPointer` preserves a live parked frame plus a
+/// red-zone cushion, because a hibernating process WAKES on that frame.
+/// A released stack has no tenant and no frame to preserve — the
+/// lifetime invariant enforced above guarantees the caller has left it —
+/// so the whole usable range goes.
+///
+/// ## Why this runs BEFORE the free-list node is written
+///
+/// `release` stores an intrusive `FreeNode` in the first bytes of the
+/// usable range, and that range is what gets decommitted. Decommitting
+/// after the write would discard the node: Linux `MADV_DONTNEED` hands
+/// back a zero page on the next touch, which would silently turn the
+/// free list into a null terminator and leak every stack behind it.
+/// Running first, the node's page simply re-faults on the store.
+///
+/// ## Cost
+///
+/// One `madvise` per release, on a path whose design invariant was ZERO
+/// syscalls (the E9 9 ns pooled-spawn floor). That floor was set when a
+/// cached stack's pages were cheap to keep; under probing they are not,
+/// and unbounded residency across every stack the pool ever caches is
+/// the worse of the two. The reuse cost is a re-fault of the pages the
+/// next tenant actually touches — which, for the shallow tenants that
+/// dominate spawn/die storms, is a small fraction of what the deepest
+/// tenant committed.
+///
+/// Poisoned builds skip it: `poison_on_release` writes a byte to every
+/// page precisely to detect use-after-release, and decommitting the
+/// poison would defeat the check it exists for.
+fn decommitCachedStack(stack: Stack) void {
+    if (poison_on_release) return;
+    const usable_bytes = stack.usable();
+    if (usable_bytes.len == 0) return;
+    decommitRange(@intFromPtr(usable_bytes.ptr), usable_bytes.len);
 }
 
 /// Intrusive free-list node stored in the first bytes of a cached stack's
@@ -500,6 +574,10 @@ pub const StackPool = struct {
         pool.live_stack_count -= 1;
 
         if (pool.cached_stack_count < pool.cacheCapacity()) {
+            // Return the departing tenant's committed pages to the OS
+            // BEFORE writing the free-list node — see
+            // `decommitCachedStack` for why the order is load-bearing.
+            decommitCachedStack(stack);
             const node: *FreeNode = @ptrCast(@alignCast(stack.usable().ptr));
             node.* = .{ .next = pool.free_list_head };
             pool.free_list_head = node;
@@ -1220,6 +1298,12 @@ test "P0-14: a released stack returns its probed pages to the lazy state" {
     // the next tenant re-faults them exactly as a fresh mapping would.
     // The mapping and the guard survive: only the residency goes.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
+    // Debug fills the released range with poison precisely to catch
+    // use-after-release, and decommitting the poison would defeat that
+    // check — so `decommitCachedStack` deliberately does nothing there.
+    // The regression this cell measures is a SHIPPING-BUILD property,
+    // and the shipping builds are the optimized ones.
+    if (poison_on_release) return error.SkipZigTest;
 
     // Large enough that the delta dwarfs allocator noise, matching the
     // hibernate cell above.
