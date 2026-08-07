@@ -1355,6 +1355,125 @@ test "P0-14: a released stack returns its probed pages to the lazy state" {
     }
 }
 
+test "P0-14: a SHALLOW tenant's release skips the decommit syscall" {
+    // The round-3 finding this closes. The round-2 remediation
+    // decommits UNCONDITIONALLY, so every release pays one `madvise`
+    // — including the shallow tenants that dominate spawn/die storms
+    // and are the entire reason the pool's fast path exists.
+    //
+    // Measured on this machine (aarch64-macos, ReleaseFast, 20000
+    // cycles at the production 256 KiB default), the madvise cost is a
+    // FIXED SYSCALL FLOOR, not a range walk:
+    //
+    //   tenant committed   cycle with decommit
+    //   0 bytes                      1539 ns    <-- nothing to release
+    //   1 page                       1804 ns
+    //   3 pages                      2573 ns
+    //   4 pages                      3103 ns
+    //   256 KiB (all)                8321 ns
+    //
+    // A tenant that committed NOTHING still pays 1539 ns. That is the
+    // shape of the defect: the cost is not proportional to what is
+    // being reclaimed, so a shallow tenant is charged nearly the whole
+    // syscall to reclaim nearly nothing.
+    //
+    // The remedy is to make the call conditional on the DEPARTING
+    // TENANT'S OWN commit depth, which this cell pins by counting
+    // syscalls rather than by timing: a stack whose tenant stayed above
+    // the threshold must be released without one.
+    if (poison_on_release) return error.SkipZigTest;
+
+    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    defer pool.deinit();
+
+    const before = pool.statistics().release_decommit_count;
+
+    // A shallow tenant: three pages near the TOP of the usable range,
+    // which is what an ordinary fiber that never descends deeply
+    // touches.
+    const stack = try pool.acquire();
+    const usable_bytes = stack.usable();
+    const page = std.heap.pageSize();
+    var touched: usize = 0;
+    while (touched < 3) : (touched += 1) {
+        usable_bytes[usable_bytes.len - 1 - touched * page] = 0xA5;
+    }
+    pool.release(stack);
+
+    const after = pool.statistics().release_decommit_count;
+    if (after != before) {
+        std.debug.print(
+            "\n=== P0-14 SHALLOW TENANT CHARGED THE FULL DECOMMIT ===\n" ++
+                "a tenant that committed 3 pages of a {d}-byte stack paid {d} decommit\n" ++
+                "syscall(s) on release. The measured cost of that syscall is a fixed\n" ++
+                "~1539 ns floor independent of how much is being reclaimed, so charging\n" ++
+                "it to shallow reuse-path tenants makes the pool a PESSIMIZATION against\n" ++
+                "the fresh-mmap path it exists to avoid.\n",
+            .{ usable_bytes.len, after - before },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-14: a DEEP tenant's release still decommits" {
+    // The other half, and the half that must not regress: the RSS
+    // remediation only works if the tenants that actually commit deep
+    // depth still hand their pages back. A conditional decommit that
+    // never fires is the original defect with extra steps.
+    if (poison_on_release) return error.SkipZigTest;
+
+    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    defer pool.deinit();
+
+    const before = pool.statistics().release_decommit_count;
+
+    // A deep tenant: every page of the usable range, which is what a
+    // probed prologue produces when it descends the whole stack.
+    const stack = try pool.acquire();
+    const usable_bytes = stack.usable();
+    var offset: usize = 0;
+    while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
+        usable_bytes[usable_bytes.len - 1 - offset] = 0xA5;
+    }
+    pool.release(stack);
+
+    try testing.expectEqual(before + 1, pool.statistics().release_decommit_count);
+}
+
+test "P0-14: the commit-depth watermark survives an intervening reuse" {
+    // The watermark is per-STACK state on a mapping the pool hands out
+    // repeatedly, so it has to be re-armed at ACQUIRE. If it were only
+    // written once, a deep tenant would leave the mark cleared and
+    // every later shallow tenant of the same mapping would inherit
+    // "deep" and pay the syscall forever — the unconditional behaviour,
+    // reached by accident.
+    if (poison_on_release) return error.SkipZigTest;
+
+    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    defer pool.deinit();
+
+    // Round 1: deep. Decommits.
+    const deep = try pool.acquire();
+    const deep_bytes = deep.usable();
+    var offset: usize = 0;
+    while (offset < deep_bytes.len) : (offset += std.heap.pageSize()) {
+        deep_bytes[deep_bytes.len - 1 - offset] = 0xA5;
+    }
+    const before_deep = pool.statistics().release_decommit_count;
+    pool.release(deep);
+    try testing.expectEqual(before_deep + 1, pool.statistics().release_decommit_count);
+
+    // Round 2: the SAME mapping comes back off the free list, and its
+    // tenant is shallow. It must not pay.
+    const shallow = try pool.acquire();
+    try testing.expectEqual(@intFromPtr(deep.mapping.ptr), @intFromPtr(shallow.mapping.ptr));
+    const shallow_bytes = shallow.usable();
+    shallow_bytes[shallow_bytes.len - 1] = 0x5C;
+    const before_shallow = pool.statistics().release_decommit_count;
+    pool.release(shallow);
+    try testing.expectEqual(before_shallow, pool.statistics().release_decommit_count);
+}
+
 test "P0-14: the release decommit preserves the free-list node it writes" {
     // The ordering hazard the remediation has to respect, made explicit.
     //
