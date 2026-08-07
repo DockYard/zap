@@ -3107,6 +3107,7 @@ fn mockForkCompileNoOp(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = target;
@@ -3117,6 +3118,7 @@ fn mockForkCompileNoOp(
     _ = local_cache_dir_opt;
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
+    _ = stack_check;
 
     mock_noop_compile_count += 1;
     mock_noop_last_link_libc = link_libc;
@@ -3333,6 +3335,7 @@ fn mockForkCompileNoOpMacho(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = target;
@@ -3344,6 +3347,7 @@ fn mockForkCompileNoOpMacho(
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
     _ = link_libc;
+    _ = stack_check;
 
     var buffer: [4096]u8 = undefined;
     const written = synthesizeNoOpMacho(&buffer);
@@ -4107,12 +4111,14 @@ fn mockForkCompileCaptureTarget(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = optimize;
     _ = out_diagnostic_buffer;
     _ = out_diagnostic_capacity;
     _ = zig_lib_dir_opt;
+    _ = stack_check;
 
     captured_target_state.target = target.*;
     captured_target_state.link_libc = link_libc;

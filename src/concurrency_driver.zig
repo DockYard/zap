@@ -1000,6 +1000,11 @@ var mock_kernel_compile_count: usize = 0;
 /// kernel compile — kernel objects must always receive
 /// `KERNEL_OBJECT_LINK_LIBC` (`.on`, the final binary's posture).
 var mock_kernel_last_link_libc: ?memory_driver.ZapForkLinkLibc = null;
+/// The `stack_check` the driver actually passed the fork on the last
+/// mock compile. Recorded rather than discarded so the P0-14 policy
+/// plumbing is asserted end to end: a driver that silently stopped
+/// requesting probing would otherwise still pass every cell.
+var mock_kernel_last_stack_check: ?memory_driver.ZapForkStackCheck = null;
 
 fn mockForkCompileKernel(
     source_path: [*:0]const u8,
@@ -1013,6 +1018,7 @@ fn mockForkCompileKernel(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: memory_driver.ZapForkLinkLibc,
+    stack_check: memory_driver.ZapForkStackCheck,
 ) callconv(.c) memory_driver.ZapForkResult {
     _ = source_path;
     _ = target;
@@ -1025,6 +1031,7 @@ fn mockForkCompileKernel(
     _ = cpu_features_opt;
     mock_kernel_compile_count += 1;
     mock_kernel_last_link_libc = link_libc;
+    mock_kernel_last_stack_check = stack_check;
     var buffer: [4096]u8 = undefined;
     const written = synthesizeKernelElf(&buffer);
     const object_path = std.mem.sliceTo(out_object_path, 0);
@@ -1047,6 +1054,7 @@ fn mockForkCompileGarbage(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: memory_driver.ZapForkLinkLibc,
+    stack_check: memory_driver.ZapForkStackCheck,
 ) callconv(.c) memory_driver.ZapForkResult {
     _ = source_path;
     _ = target;
@@ -1058,6 +1066,7 @@ fn mockForkCompileGarbage(
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
     _ = link_libc;
+    _ = stack_check;
     const object_path = std.mem.sliceTo(out_object_path, 0);
     std.Io.Dir.cwd().writeFile(std.Options.debug_io, .{
         .sub_path = object_path,
@@ -1197,6 +1206,7 @@ test "concurrency driver: kernel objects compile with link_libc=on, matching the
 
     mock_kernel_compile_count = 0;
     mock_kernel_last_link_libc = null;
+    mock_kernel_last_stack_check = null;
     var resolved = try resolveKernelObject(allocator, unit.options(mockForkCompileKernel), &diag);
     defer freeResolvedKernel(allocator, &resolved);
 
@@ -1211,6 +1221,18 @@ test "concurrency driver: kernel objects compile with link_libc=on, matching the
         mock_kernel_last_link_libc,
     );
     try testing.expectEqual(memory_driver.ZapForkLinkLibc.on, KERNEL_OBJECT_LINK_LIBC);
+
+    // P0-14 / INV-1: the same call must PIN stack probing on. The kernel
+    // object is what executes on every fiber stack, so its guard page is
+    // only a boundary if this object was compiled with probing — and the
+    // only way to know the driver still asks for it is to observe the
+    // argument it passes. Asserting the constant alone would pass on a
+    // driver that had stopped forwarding it.
+    try testing.expectEqual(
+        @as(?memory_driver.ZapForkStackCheck, KERNEL_OBJECT_STACK_CHECK),
+        mock_kernel_last_stack_check,
+    );
+    try testing.expectEqual(memory_driver.ZapForkStackCheck.on, KERNEL_OBJECT_STACK_CHECK);
 }
 
 test "concurrency driver: editing any kernel source changes the cache key and recompiles" {

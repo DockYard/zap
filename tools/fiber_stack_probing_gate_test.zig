@@ -393,13 +393,13 @@ fn hashForkStandardLibrary(
             paths.deinit(allocator);
         }
 
-        var walker = try subtree_directory.walk(allocator, io);
-        defer walker.deinit();
-        while (try walker.next()) |entry| {
-            if (entry.kind != .file) continue;
-            if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
-            try paths.append(allocator, try allocator.dupe(u8, entry.path));
-        }
+        // Iterated rather than walked: `std.Io.Dir.walk`'s arity has moved
+        // between fork revisions (`walk(allocator)` vs `walk(allocator, io)`,
+        // `next()` vs `next(io)`), and a digest helper is the wrong place to
+        // be sensitive to that. Collecting through the stable
+        // `iterate`/`next(io)` pair keeps this compiling against whichever
+        // installed fork the gate is pointed at.
+        try collectZigSourcePaths(allocator, &subtree_directory, "", &paths);
 
         std.mem.sort([]u8, paths.items, {}, struct {
             fn byPath(_: void, left: []u8, right: []u8) bool {
@@ -412,6 +412,56 @@ fn hashForkStandardLibrary(
             const bytes = subtree_directory.readFileAlloc(io, path, allocator, .unlimited) catch continue;
             defer allocator.free(bytes);
             hasher.update(bytes);
+        }
+    }
+}
+
+/// Collect every `.zig` file path under `directory`, relative to it, into
+/// `out`. Recurses through subdirectories explicitly.
+///
+/// Depth is bounded at `max_standard_library_depth`: the audited subtrees
+/// are shallow, and an unbounded recursion over a tree containing a
+/// directory cycle (a symlink loop in an installed prefix) would not
+/// terminate. Exceeding the bound stops the descent rather than
+/// erroring — a subtree that deep is not one of the four this hashes,
+/// and the paths already collected still key the verdict.
+fn collectZigSourcePaths(
+    allocator: std.mem.Allocator,
+    directory: *std.Io.Dir,
+    prefix: []const u8,
+    out: *std.ArrayListUnmanaged([]u8),
+) !void {
+    const io = std.testing.io;
+    const max_standard_library_depth = 8;
+    var separator_count: usize = 0;
+    for (prefix) |byte| {
+        if (byte == std.fs.path.sep) separator_count += 1;
+    }
+    if (separator_count >= max_standard_library_depth) return;
+
+    var entry_iterator = directory.iterate();
+    while (try entry_iterator.next(io)) |entry| {
+        const relative_path = if (prefix.len == 0)
+            try allocator.dupe(u8, entry.name)
+        else
+            try std.fs.path.join(allocator, &.{ prefix, entry.name });
+        errdefer allocator.free(relative_path);
+
+        switch (entry.kind) {
+            .file => {
+                if (!std.mem.endsWith(u8, relative_path, ".zig")) {
+                    allocator.free(relative_path);
+                    continue;
+                }
+                try out.append(allocator, relative_path);
+            },
+            .directory => {
+                defer allocator.free(relative_path);
+                var nested = directory.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+                defer nested.close(io);
+                try collectZigSourcePaths(allocator, &nested, relative_path, out);
+            },
+            else => allocator.free(relative_path),
         }
     }
 }
