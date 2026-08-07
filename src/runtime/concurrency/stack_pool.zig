@@ -482,9 +482,19 @@ const CACHE_RETAIN_CEILING: u32 = 256;
 /// clamped to 256) rather than by the reserve. The second term reaches
 /// 4 MiB at the cache ceiling on a 16 KiB-page host.
 ///
-/// The fitted model is exact at all 16 measured points (plus one page of
-/// harness overhead), which is why it is stated as the bound rather than
-/// as an observation. `trim` returns both terms.
+/// ROUND 6 corrects the FIRST term and retracts the exactness claim that
+/// stood here. The reserve cannot retain more stacks than the CACHE
+/// holds, so the term is
+///
+///   min(cached_stack_count, DECOMMIT_HOT_RESERVE) × committed_depth
+///
+/// At ws=1 the cache holds ONE stack and the unconditional form
+/// over-predicts by a whole 557056-byte frame — which is why the round-5
+/// text calling the fit "exact at all 16 measured points" was false
+/// there, and why the bound could not fail at that point. This is an
+/// UPPER BOUND, tight at some points and loose at others; the residual
+/// table above publishes ws=1 so a reader can see where. `trim` returns
+/// both terms.
 pub const DECOMMIT_HOT_RESERVE: u32 = 2;
 
 /// Errors surfaced by `StackPool.acquire` when the pool must grow.
