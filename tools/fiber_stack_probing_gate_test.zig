@@ -2926,6 +2926,150 @@ test "P0-14 gate: the probe recogniser accepts every form the backend emits" {
 }
 
 // ---------------------------------------------------------------------------
+// Round 5: the OFFSET axis the recogniser never varied
+// ---------------------------------------------------------------------------
+//
+// Every previous round enumerated the probe recogniser's accepted set by
+// varying the VALUE stored (`xzr` against a live register, `$0x0` against
+// `$0x10000`) and the BASE addressed (`[sp]` against `[x9]`, `(%rsp)`
+// against `(%rax)`). One axis was never varied, and it is the one that
+// decides whether an instruction is a probe at all: the DISPLACEMENT.
+//
+// A probe touches the page SP has just arrived at. Its whole architectural
+// purpose is to fault when that page is the guard, which requires the
+// access to land at SP+0 — the lowest address the frame now owns. An
+// access at a POSITIVE displacement lands somewhere the frame already
+// covers and is ordinary traffic: `str xzr, [sp, #0x10]` is a Zig
+// `x: u64 = 0` local being zero-initialised, and `movq $0x0, 0x8(%rsp)`
+// is the same statement on x86.
+//
+// The round-4 recogniser matched the UNTERMINATED prefixes `"str\txzr,
+// [sp"` and `"ldr\txzr, [sp"`, and on the x86 side accepted any
+// memory-reference destination whose BASE is SP regardless of
+// displacement. So every one of those zero-init stores counted as a
+// probe.
+//
+// MEASURED, not reasoned, on the object this gate actually audits
+// (`src/runtime/concurrency/abi.zig`, ReleaseFast, `-fstack-check`,
+// 232604 disassembly lines, 1045 functions):
+//
+//   functions matched by the round-4 rule                 172
+//   functions matched with the displacement terminated    134
+//   functions whose ONLY match is at a positive offset      38
+//
+// 38 of 1045 fiber-executed functions were classified "probed" purely
+// because they zero-initialise a local. In each of them INV-4's
+// unbounded-move detection was silently disarmed — `findGuardViolations`
+// returns early from `finishFunction` on `has_probe_touch`, so a
+// `sub sp, sp, xN` or a descending `mov sp, xN` in any of the 38 would
+// have been reported as nothing.
+//
+// The end-to-end consequence is the second cell below: a listing that
+// moves SP by a runtime amount and then zero-initialises a local at
+// `0x8(%rsp)` yields ZERO violations under the round-4 rule. That is the
+// exact shape of a laundering prologue, and it is the shape a security
+// gate must never answer "clean" on.
+
+test "P0-14 gate: a probe touch must land at offset zero" {
+    // The OFFSET axis, as three negative controls in the three spellings
+    // the recogniser accepts. Each of these is real emitted code — the
+    // aarch64 line is one of the 373 positive-offset `str xzr, [sp, #N]`
+    // instructions in the audited kernel object — and none of them is a
+    // probe, because none of them touches the page SP just arrived at.
+    try std.testing.expect(!isProbeTouch("      3c:\tff 0b 00 f9\tstr\txzr, [sp, #0x10]"));
+    try std.testing.expect(!isProbeTouch("      6a:\t48 c7 44 24 08 00 00 00 00\tmovq\t$0x0, 0x8(%rsp)"));
+    try std.testing.expect(!isProbeTouch("      82:\t48 83 b4 24 20 01 00 00 00\txorq\t$0x0, 0x120(%rsp)"));
+
+    // And the positive side stays positive. `[sp]` with no displacement
+    // is the touch; the POST-INDEXED form accesses at SP+0 and only THEN
+    // moves SP, so it is a probe by the same argument.
+    try std.testing.expect(isProbeTouch("      14:\tff 03 00 f9\tstr\txzr, [sp]"));
+    try std.testing.expect(isProbeTouch("      14:\tff 07 1f f8\tstr\txzr, [sp], #-0x10"));
+    try std.testing.expect(isProbeTouch("      3c:\tff 03 40 f9\tldr\txzr, [sp]"));
+    try std.testing.expect(isProbeTouch("     115:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)"));
+    try std.testing.expect(isProbeTouch("      6a:\t48 83 34 24 00\txorq\t$0x0, (%rsp)"));
+
+    // An explicit ZERO displacement is the same address as no
+    // displacement at all, in every syntax that can spell it.
+    try std.testing.expect(isProbeTouch("      3c:\tff 03 00 f9\tstr\txzr, [sp, #0x0]"));
+    try std.testing.expect(isProbeTouch("     115:\t48 c7 44 24 00 00 00 00 00\tmovq\t$0x0, 0x0(%rsp)"));
+
+    // The SELF-HOSTED counted-loop form keeps working. Its displacement
+    // is NEGATIVE (`-0x1000`) with an index register that walks back up,
+    // so the access lands at or below SP — the page being reached, which
+    // is what a probe is. A rule that demanded a literal zero would
+    // reject the one form the self-hosted x86_64 backend emits.
+    try std.testing.expect(isProbeTouch(
+        "     1dd:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)",
+    ));
+    try std.testing.expect(isProbeTouch("      21:\t85 24 24\ttestl\t%esp, (%rsp)"));
+
+    // A POSITIVE-displacement `testl` is not a probe either: the same
+    // argument applies to the read form as to the store.
+    try std.testing.expect(!isProbeTouch("      21:\t85 64 24 08\ttestl\t%esp, 0x8(%rsp)"));
+}
+
+test "P0-14 gate: a zero-init store at a positive offset does not launder an unbounded move" {
+    // THE END-TO-END CELL. The recogniser cell above pins the predicate;
+    // this one pins what the predicate is FOR, through the same
+    // `findGuardViolations` the standing gate calls.
+    //
+    // The listing is a laundering prologue: SP moves by a RUNTIME amount
+    // (`subq %rax, %rsp` — unbounded, so it can clear any guard), and the
+    // function's only SP-based zero store is at `0x8(%rsp)`, an ordinary
+    // local initialisation. Under the round-4 rule that store read as a
+    // probe, `finishFunction` returned early, and the unbounded move was
+    // reported as nothing at all.
+    const allocator = std.testing.allocator;
+
+    const laundering_listing =
+        "_launderer:\n" ++
+        "       0:\t55\tpushq\t%rbp\n" ++
+        "       1:\t48 89 e5\tmovq\t%rsp, %rbp\n" ++
+        "       4:\tb8 00 80 01 00\tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4\tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 44 24 08 00 00 00 00\tmovq\t$0x0, 0x8(%rsp)\n" ++
+        "      15:\t48 89 ec\tmovq\t%rbp, %rsp\n" ++
+        "      18:\t5d\tpopq\t%rbp\n";
+
+    var violations = try findGuardViolations(allocator, laundering_listing);
+    defer violations.deinit(allocator);
+    try std.testing.expect(violations.items.len >= 1);
+    try std.testing.expectEqualStrings("_launderer", violations.items[0].symbol);
+    // The reported step is the RUNTIME-sized one, which is what makes it
+    // unbounded rather than merely large.
+    try std.testing.expect(violations.items[0].step.bytes == null);
+
+    // The AArch64 twin, in the spelling the audited kernel object
+    // actually contains: a positive-offset `str xzr` next to a
+    // register-sourced `sub sp`.
+    const aarch64_laundering_listing =
+        "_aarch64_launderer:\n" ++
+        "       0:\tfd 7b bf a9\tstp\tx29, x30, [sp, #-0x10]!\n" ++
+        "       4:\t29 00 80 d2\tmov\tx9, #0x1\n" ++
+        "       8:\tff 63 29 cb\tsub\tsp, sp, x9\n" ++
+        "       c:\tff 0b 00 f9\tstr\txzr, [sp, #0x10]\n";
+    var aarch64_violations = try findGuardViolations(allocator, aarch64_laundering_listing);
+    defer aarch64_violations.deinit(allocator);
+    try std.testing.expect(aarch64_violations.items.len >= 1);
+
+    // NON-VACUITY of this cell. The same listing with a REAL probe
+    // touch — the store moved to offset zero — must yield no violation,
+    // or the two assertions above would pass on a `findGuardViolations`
+    // that had simply stopped honouring probes at all.
+    const probed_listing =
+        "_probed:\n" ++
+        "       0:\t55\tpushq\t%rbp\n" ++
+        "       1:\t48 89 e5\tmovq\t%rsp, %rbp\n" ++
+        "       4:\tb8 00 80 01 00\tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4\tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)\n";
+    var probed_violations = try findGuardViolations(allocator, probed_listing);
+    defer probed_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), probed_violations.items.len);
+}
+
+// ---------------------------------------------------------------------------
 // x86 and x86_64
 // ---------------------------------------------------------------------------
 //
@@ -3530,4 +3674,228 @@ test "P0-14 gate: every SP write in the corpus is claimed by some arm" {
     try std.testing.expect(corpus.saw_lea_into_stack_pointer);
     try std.testing.expect(corpus.saw_sub_into_stack_pointer);
     try std.testing.expect(corpus.saw_install_into_stack_pointer);
+}
+
+// ---------------------------------------------------------------------------
+// Round 5: the PROBE side of anti-vacuity
+// ---------------------------------------------------------------------------
+//
+// The round-4 anti-vacuity cell audits the SP-WRITE side: every
+// instruction in the corpus whose destination is the stack pointer must
+// be claimed by some decoder arm or by a documented exclusion. It has no
+// counterpart on the PROBE side, and the two are equally load-bearing —
+// `findGuardViolations` returns early from `finishFunction` the moment
+// `has_probe_touch` is set, so a probe recogniser that says YES too
+// often disarms the analysis just as completely as a decoder that says
+// nothing at all.
+//
+// That is not a hypothetical symmetry. It is the round-5 finding: the
+// recogniser matched the unterminated prefix `"str\txzr, [sp"`, so 38 of
+// the 1045 functions in the audited kernel object were classified probed
+// on the strength of a zero-initialised local at a positive offset, and
+// in every one of them INV-4 was silently off.
+//
+// This cell asks the question over the SAME object the standing gate
+// audits, and it asks it structurally: take every function whose probe
+// classification rests ENTIRELY on matches at a non-zero offset, and
+// require that none of them is treated as probed — or that each is an
+// explicitly documented exclusion. There is no exclusion list today,
+// because after the offset termination there is nothing to exclude; the
+// list exists as the cell's third disposition so that a future form
+// which genuinely probes at a non-zero displacement gets reasoned about
+// in writing rather than absorbed in silence.
+
+/// A probe-recogniser match, split by whether the access lands at the
+/// page SP has just arrived at.
+const ProbeMatchTally = struct {
+    /// Matches whose access is at SP+0 (or below, for the self-hosted
+    /// counted-loop form) — genuine touches of the page being reached.
+    at_reaching_offset: usize = 0,
+    /// Matches whose access is at a POSITIVE displacement — ordinary
+    /// frame traffic inside space the function already owns.
+    at_positive_offset: usize = 0,
+};
+
+/// Classify one line's probe-recogniser interaction WITHOUT consulting
+/// `isProbeTouch`, so this cell's verdict does not depend on the code it
+/// audits.
+///
+/// The independence is the same discipline `spWriteIsClaimed` documents
+/// and for the same reason: a delegating version of this function would
+/// answer "no positive-offset match is treated as probed" by construction
+/// on any recogniser, including the broken one.
+fn tallyProbeMatchOffsets(line: []const u8, tally: *ProbeMatchTally) void {
+    // AArch64: an `xzr` access through SP, in whatever addressing mode.
+    for ([_][]const u8{ "str\txzr, [sp", "ldr\txzr, [sp" }) |needle| {
+        const at = std.mem.indexOf(u8, line, needle) orelse continue;
+        const rest = line[at + needle.len ..];
+        // `[sp]` — no displacement, or a post-indexed form whose ACCESS
+        // is still at SP+0 and whose writeback happens afterwards.
+        if (std.mem.startsWith(u8, rest, "]")) {
+            tally.at_reaching_offset += 1;
+            return;
+        }
+        // `[sp, #<imm>]` — the displacement decides.
+        if (std.mem.startsWith(u8, rest, ", #")) {
+            const immediate_text = rest[3..];
+            if (std.mem.startsWith(u8, immediate_text, "-")) {
+                tally.at_reaching_offset += 1;
+                return;
+            }
+            var end: usize = 0;
+            while (end < immediate_text.len and
+                (std.ascii.isHex(immediate_text[end]) or immediate_text[end] == 'x')) end += 1;
+            const value = std.fmt.parseInt(u64, immediate_text[0..end], 0) catch {
+                tally.at_positive_offset += 1;
+                return;
+            };
+            if (value == 0) tally.at_reaching_offset += 1 else tally.at_positive_offset += 1;
+            return;
+        }
+        return;
+    }
+
+    // x86: a zero write or a discarded read through an SP-based memory
+    // operand. Same split, read off the displacement text.
+    const parts = splitInstruction(line) orelse return;
+    if (syntaxOf(parts.operands) != .x86_att) return;
+    if (operandFieldCount(parts.operands) != 2) return;
+    var iter = operandFields(parts.operands);
+    const source = std.mem.trim(u8, iter.next() orelse return, " \t\r");
+    const destination = std.mem.trim(u8, iter.next() orelse return, " \t\r");
+
+    const is_zero_write = (std.mem.startsWith(u8, parts.mnemonic, "mov") or
+        std.mem.startsWith(u8, parts.mnemonic, "xor")) and
+        (std.mem.eql(u8, source, "$0x0") or std.mem.eql(u8, source, "$0"));
+    const is_discarded_read = std.mem.startsWith(u8, parts.mnemonic, "test") and
+        isX86StackPointer(source);
+    if (!is_zero_write and !is_discarded_read) return;
+    if (!fieldIsMemoryReference(destination)) return;
+    if (!isX86StackPointer(operandBaseRegisterText(destination))) return;
+
+    const open = std.mem.indexOfScalar(u8, destination, '(') orelse return;
+    const displacement = std.mem.trim(u8, destination[0..open], " \t\r");
+    if (displacement.len == 0 or displacement[0] == '-') {
+        tally.at_reaching_offset += 1;
+        return;
+    }
+    const value = std.fmt.parseInt(u64, displacement, 0) catch {
+        tally.at_positive_offset += 1;
+        return;
+    };
+    if (value == 0) tally.at_reaching_offset += 1 else tally.at_positive_offset += 1;
+}
+
+/// Functions whose probe classification rests entirely on a NON-ZERO
+/// offset match and which are nevertheless accepted as probed, each with
+/// the reason the access still reaches the page SP arrived at.
+///
+/// Empty, and deliberately present. An entry here is a claim that a
+/// specific function's positive-offset access is a genuine probe, which
+/// is a claim somebody has to write down and defend. The alternative —
+/// letting such a function pass unremarked — is the round-5 defect.
+const probe_offset_exclusions = [_][]const u8{};
+
+fn probeOffsetExclusionCovers(symbol: []const u8) bool {
+    for (probe_offset_exclusions) |excluded| {
+        if (std.mem.eql(u8, symbol, excluded)) return true;
+    }
+    return false;
+}
+
+test "P0-14 gate: no function is treated as probed solely by a positive-offset access" {
+    if (@import("builtin").cpu.arch != .aarch64 or !@import("builtin").os.tag.isDarwin()) {
+        return error.SkipZigTest;
+    }
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const object_path = try buildKernelObject(allocator, &tmp);
+    defer allocator.free(object_path);
+
+    const listing = try disassemble(allocator, object_path);
+    defer allocator.free(listing);
+
+    var offending: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer offending.deinit(allocator);
+
+    var function_count: usize = 0;
+    var probed_function_count: usize = 0;
+    var positive_offset_match_count: usize = 0;
+
+    var current_symbol: []const u8 = "<before first symbol>";
+    var tally: ProbeMatchTally = .{};
+    var recogniser_said_probed = false;
+
+    const finish = struct {
+        fn run(
+            gpa: std.mem.Allocator,
+            out: *std.ArrayListUnmanaged([]const u8),
+            symbol: []const u8,
+            counts: ProbeMatchTally,
+            said_probed: bool,
+        ) !void {
+            // The failing shape: the recogniser answered "probed" for a
+            // function whose ONLY matches are at positive offsets.
+            if (!said_probed) return;
+            if (counts.at_reaching_offset != 0) return;
+            if (counts.at_positive_offset == 0) return;
+            if (probeOffsetExclusionCovers(symbol)) return;
+            try out.append(gpa, symbol);
+        }
+    }.run;
+
+    var line_iter = std.mem.splitScalar(u8, listing, '\n');
+    while (line_iter.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const is_label = line.len != 0 and line[line.len - 1] == ':' and
+            std.mem.indexOfScalar(u8, line, '\t') == null;
+        if (is_label) {
+            try finish(allocator, &offending, current_symbol, tally, recogniser_said_probed);
+            if (recogniser_said_probed) probed_function_count += 1;
+            positive_offset_match_count += tally.at_positive_offset;
+            function_count += 1;
+            current_symbol = line[0 .. line.len - 1];
+            tally = .{};
+            recogniser_said_probed = false;
+            continue;
+        }
+        tallyProbeMatchOffsets(line, &tally);
+        if (isProbeTouch(line)) recogniser_said_probed = true;
+    }
+    try finish(allocator, &offending, current_symbol, tally, recogniser_said_probed);
+    if (recogniser_said_probed) probed_function_count += 1;
+    positive_offset_match_count += tally.at_positive_offset;
+    function_count += 1;
+
+    if (offending.items.len != 0) {
+        std.debug.print(
+            "\nP0-14 PROBE ANTI-VACUITY: {d} function(s) are treated as PROBED although\n" ++
+                "every probe-recogniser match in them is at a POSITIVE offset — an access\n" ++
+                "inside space the frame already owns, which cannot fault on the guard.\n" ++
+                "In each of these, INV-4's unbounded-move detection is disarmed.\n" ++
+                "Either terminate the recogniser's offset match or add the function to\n" ++
+                "`probe_offset_exclusions` with the reason its access still reaches the\n" ++
+                "page SP arrived at.\n",
+            .{offending.items.len},
+        );
+        for (offending.items) |symbol| std.debug.print("  {s}\n", .{symbol});
+        return error.PositiveOffsetProbeAccepted;
+    }
+
+    // NON-VACUITY. This cell means nothing over a listing with no
+    // positive-offset accesses in it and nothing over one with no probes.
+    // Both signals are read from the object that was actually
+    // disassembled, so a fixture that silently stopped carrying either
+    // fails here rather than reporting a clean sweep over nothing.
+    //
+    // The floors are deliberately far below the measured values (1045
+    // functions, 373 positive-offset matches, 134 probed functions in
+    // this tree) so that ordinary code churn does not trip them, while a
+    // corpus that collapsed would.
+    try std.testing.expect(function_count >= 500);
+    try std.testing.expect(positive_offset_match_count >= 50);
+    try std.testing.expect(probed_function_count >= 50);
 }
