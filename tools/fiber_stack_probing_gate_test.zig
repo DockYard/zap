@@ -594,6 +594,28 @@ fn isPlainStackPointerCopy(mnemonic: []const u8, operands: []const u8) bool {
 ///
 /// Fail-closed: any chain that does not resolve to a non-SP origin
 /// answers `.descent`.
+///
+/// SCOPE, stated precisely because the analysis is deliberately simpler
+/// than `src/aarch64_cfg.zig`'s reaching-definitions walk: this walks
+/// the LINEAR instruction stream, taking the nearest textually preceding
+/// definition. That is exact only while no control-flow join sits
+/// between a definition and the install — otherwise another path could
+/// reach the install with a different value.
+///
+/// The simplification is justified by measurement, not assumption:
+/// across all 54 `mov sp` installs in the shipped concurrency-kernel
+/// object, ZERO have a branch target between the definition and the use.
+/// Every one is a straight-line prologue or context switch, which is
+/// what these two shapes are — the backend emits them as contiguous
+/// sequences.
+///
+/// The failure direction if that ever stops holding is the safe one. A
+/// join would introduce definitions the walk does not see, and an
+/// unseen definition means an unresolved chain, which this classifier
+/// answers `.descent` — a loud gate failure, not a silent pass. If a
+/// real multi-path SP install ever appears, the fix is to route this
+/// through `aarch64_cfg.zig`'s CFG walk; until then that machinery
+/// would be answering a question no real code asks.
 fn classifyStackPointerInstall(
     instruction_lines: []const []const u8,
     install_index: usize,

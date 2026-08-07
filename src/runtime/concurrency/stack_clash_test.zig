@@ -481,4 +481,33 @@ test "P0-14: a fiber whose object carries no stack-check policy is refused" {
         );
         return error.TestUnexpectedResult;
     }
+
+    // The policy's PROVENANCE, asserted separately from its value.
+    //
+    // The read of `builtin.stack_check` is gated on `@hasDecl`, because
+    // Zap is compiled by whatever fork binary is installed and that
+    // binary routinely predates the Zap side of a co-landing — an
+    // ungated read fails the whole tree to compile. Against such a
+    // compiler the answer falls back to the build's MANDATE, which is
+    // an assertion about what the build asked for rather than evidence
+    // about what the backend emitted.
+    //
+    // That distinction must never go quiet. Under `zig build test` the
+    // compiler is the fork, which DOES report — so the expected
+    // provenance here is `.compiler_reported`, and a run that fell back
+    // says so out loud instead of presenting an intention as a verified
+    // property.
+    const source = @field(fiber_context, "stack_check_policy_source");
+    if (source != .compiler_reported) {
+        std.debug.print(
+            "\n=== P0-14: the stack-check policy came from '{s}', not the compiler ===\n" ++
+                "This image was built by a compiler with no `builtin.stack_check`, so the\n" ++
+                "`.probed` answer above is the BUILD'S MANDATE, not evidence about the\n" ++
+                "emitted code. Rebuild against a fork at or after 5ae47924a6 to make the\n" ++
+                "admission check load-bearing; until then only the standing disassembly\n" ++
+                "gate (tools/fiber_stack_probing_gate_test.zig) proves the property.\n",
+            .{@tagName(source)},
+        );
+        return error.TestUnexpectedResult;
+    }
 }
