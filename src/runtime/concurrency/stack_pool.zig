@@ -1188,3 +1188,120 @@ test "decommitBelowStackPointer: the released pages leave the task's physical fo
     try testing.expect(footprint_committed > footprint_shrunk);
     try testing.expect(footprint_committed - footprint_shrunk >= released / 2);
 }
+
+// ---------------------------------------------------------------------------
+// P0-14 round 2 — probed-then-cached stacks must not retain their pages
+// ---------------------------------------------------------------------------
+
+test "P0-14: a released stack returns its probed pages to the lazy state" {
+    // THE RSS REGRESSION, and its remediation.
+    //
+    // A fiber stack is one lazily-paged anonymous mapping: before
+    // probing, a fiber that only ever used a few KiB of its 1 MiB stack
+    // faulted in only those pages, and the rest never became resident.
+    // Stack probing changes that by design — a deep prologue TOUCHES
+    // every stride on the way down, which is exactly what makes the
+    // guard reachable — so a single deep call now commits the whole
+    // depth it descended through. Measured as an 11.67x
+    // `fiber_stack_rss_bytes` regression against the W0 baseline.
+    //
+    // The probing itself is not negotiable: it IS the boundary. What is
+    // negotiable is whether those pages stay resident after the fiber
+    // is DONE with them. `release` cached the stack with every page the
+    // deepest tenant ever faulted in still committed, and the module
+    // doc above recorded that as a deliberate decision — with the
+    // explicit note that "if a future workload shows long-idle caches
+    // dominating RSS, the decommit primitive below is the ready-made
+    // mechanism to apply at `release`". Probing is that workload.
+    //
+    // So a released stack now returns its pages to the OS through the
+    // same `decommitRange` the hibernate path uses
+    // (`MADV_FREE_REUSABLE` on Darwin, `MADV_DONTNEED` on Linux), and
+    // the next tenant re-faults them exactly as a fresh mapping would.
+    // The mapping and the guard survive: only the residency goes.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    // Large enough that the delta dwarfs allocator noise, matching the
+    // hibernate cell above.
+    const usable_length: usize = 32 * 1024 * 1024;
+    var pool = StackPool.init(.{ .usable_size = usable_length });
+    defer pool.deinit();
+
+    const stack = try pool.acquire();
+
+    // Simulate what a probed deep prologue does: touch every page on the
+    // way down. This is the residency the regression is made of.
+    const usable_bytes = stack.usable();
+    var offset: usize = 0;
+    while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
+        usable_bytes[offset] = 0xA5;
+    }
+    const footprint_committed = testCurrentPhysFootprint();
+
+    // Release to the CACHE (not a munmap — the cache capacity floor
+    // guarantees at least one retained stack, so this exercises the
+    // retain path the regression lives on).
+    pool.release(stack);
+    const footprint_after_release = testCurrentPhysFootprint();
+
+    if (footprint_after_release >= footprint_committed or
+        footprint_committed - footprint_after_release < usable_length / 2)
+    {
+        std.debug.print(
+            "\n=== P0-14 PROBED-STACK RSS RETENTION ===\n" ++
+                "a stack whose pages were all committed (the shape stack probing now\n" ++
+                "produces on every deep call) was released to the pool cache and kept\n" ++
+                "{d} bytes resident. Probing pages a stack that used to stay lazy, so\n" ++
+                "release must return those pages or the residency accumulates across\n" ++
+                "every fiber the pool ever caches.\n",
+            .{footprint_committed - footprint_after_release},
+        );
+        return error.TestUnexpectedResult;
+    }
+
+    // And the stack must still WORK when reused: the mapping is intact,
+    // the pages re-fault, and the bytes written are readable.
+    const reused = try pool.acquire();
+    defer pool.release(reused);
+    const reused_bytes = reused.usable();
+    var probe_offset: usize = 0;
+    while (probe_offset < reused_bytes.len) : (probe_offset += std.heap.pageSize()) {
+        reused_bytes[probe_offset] = 0x5C;
+        try testing.expectEqual(@as(u8, 0x5C), reused_bytes[probe_offset]);
+    }
+}
+
+test "P0-14: the release decommit preserves the free-list node it writes" {
+    // The ordering hazard the remediation has to respect, made explicit.
+    //
+    // `release` writes an intrusive `FreeNode` into the FIRST bytes of
+    // the usable range — the lowest, coldest page — and the decommit
+    // covers that same range. Decommitting AFTER the node is written
+    // would discard the free list; `MADV_DONTNEED` on Linux hands back a
+    // zero page on next touch, which would silently turn the list into
+    // a null terminator and leak every stack behind it.
+    //
+    // So the decommit runs BEFORE the node is written, and the node's
+    // page re-faults on the store. This cell proves the list survived by
+    // acquiring back exactly what was released, in LIFO order.
+    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    defer pool.deinit();
+
+    const first = try pool.acquire();
+    const second = try pool.acquire();
+    const first_base = @intFromPtr(first.mapping.ptr);
+    const second_base = @intFromPtr(second.mapping.ptr);
+
+    pool.release(first);
+    pool.release(second);
+    try testing.expectEqual(@as(u32, 2), pool.statistics().cached_stack_count);
+
+    // LIFO: the most recently released comes back first.
+    const reacquired_second = try pool.acquire();
+    try testing.expectEqual(second_base, @intFromPtr(reacquired_second.mapping.ptr));
+    const reacquired_first = try pool.acquire();
+    try testing.expectEqual(first_base, @intFromPtr(reacquired_first.mapping.ptr));
+
+    pool.release(reacquired_first);
+    pool.release(reacquired_second);
+}
