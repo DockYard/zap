@@ -81,13 +81,56 @@ const kernel_root_basename = "abi.zig";
 const gate_optimize_mode = "ReleaseFast";
 
 /// The compiler to build the kernel object with. `zig build` passes the
-/// running compiler's path; a direct `zig test` of this file falls back
-/// to the fork's installed binary.
+/// running compiler's path in `ZAP_GATE_ZIG_EXE`; a direct `zig test` of
+/// this file resolves the fork's INSTALLED binary instead.
+///
+/// The obvious fallback — `std.process.executablePathAlloc` — is wrong
+/// here and wrong in a way that hides: under `zig test` the running
+/// executable is the TEST BINARY, not a compiler. Handing that path to
+/// `build-obj` runs the test binary with compiler arguments, and the
+/// fork's test runner panics on the first unrecognised one
+/// ("unrecognized command line argument: build-obj"). So the fallback
+/// path could never audit anything; it could only crash, and a gate
+/// that crashes on its fallback path is a gate nobody can run outside
+/// `zig build`.
+///
+/// Resolution order, each step naming a real compiler:
+///
+///   1. `ZAP_GATE_ZIG_EXE` — what `zig build` sets (`b.graph.zig_exe`),
+///      and the path every CI and local `zig build test` takes.
+///   2. `ZIG_EXE` — the same thing under the fork's own convention.
+///   3. The fork's INSTALLED binary, derived from `ZIG_LIB_DIR` when the
+///      environment names one: that variable holds `<prefix>/lib/zig`,
+///      so `<prefix>/bin/zig` is the compiler that owns it.
+///
+/// If none resolves, the gate SKIPS with a named reason rather than
+/// invoking something that is not a compiler. A skip is honest; running
+/// the test binary as if it were a compiler is not.
 fn resolveZigExecutable(allocator: std.mem.Allocator) ![]u8 {
     if (std.c.getenv("ZAP_GATE_ZIG_EXE")) |raw| {
         return allocator.dupe(u8, std.mem.span(raw));
     }
-    return std.process.executablePathAlloc(std.Options.debug_io, allocator);
+    if (std.c.getenv("ZIG_EXE")) |raw| {
+        return allocator.dupe(u8, std.mem.span(raw));
+    }
+
+    const raw_library_directory = std.c.getenv("ZIG_LIB_DIR") orelse return error.SkipZigTest;
+    const library_directory = std.mem.span(raw_library_directory);
+    // `<prefix>/lib/zig` -> `<prefix>`.
+    const library_parent = std.fs.path.dirname(library_directory) orelse return error.SkipZigTest;
+    const install_prefix = std.fs.path.dirname(library_parent) orelse return error.SkipZigTest;
+
+    const candidate = try std.fs.path.join(allocator, &.{ install_prefix, "bin", "zig" });
+    errdefer allocator.free(candidate);
+
+    // Prove it exists before handing it to `std.process.run`: a missing
+    // path there surfaces as a spawn error whose message says nothing
+    // about which of the three resolution steps produced it.
+    std.Io.Dir.cwd().access(std.Options.debug_io, candidate, .{}) catch {
+        allocator.free(candidate);
+        return error.SkipZigTest;
+    };
+    return candidate;
 }
 
 /// The repository root. `zig build` runs tests with the build root as
@@ -141,6 +184,20 @@ fn resolveRepositoryRoot(allocator: std.mem.Allocator) ![:0]u8 {
 //     work above is one) alters the verdict without touching any other
 //     input, and a key blind to it would serve a verdict the current
 //     analysis never produced;
+//   * the FORK STANDARD LIBRARY the audited object links. The kernel
+//     unit is self-contained in the sense that no `@import` escapes
+//     `src/runtime/concurrency` — but `@import("std")` is not a source
+//     file in that directory, and the object it produces contains the
+//     std code the gate is auditing. `crypto.tls.Server.init`, the
+//     557056-byte frame that motivated this whole program, is std code:
+//     69 `crypto.tls` functions appear in the audited listing. Editing
+//     the installed fork's `lib/std` therefore changes what the gate
+//     would find while leaving every previously-keyed input
+//     byte-identical, and a key blind to that would serve a PASS across
+//     precisely the regression class the gate exists for. Only the
+//     REACHABLE subtrees are digested (see `hashForkStandardLibrary`)
+//     because the whole tree is ~4000 files and hashing it would cost
+//     more than the compile the cache is protecting;
 //   * a format version, so a change to what is STORED invalidates
 //     mechanically rather than by remembering to bump something.
 //
@@ -154,7 +211,49 @@ fn resolveRepositoryRoot(allocator: std.mem.Allocator) ![:0]u8 {
 
 /// Bumped when the stored format changes, so old entries miss rather
 /// than deserialize into something they no longer mean.
-const verdict_cache_format_version = "p0-14-gate-v1";
+///
+/// v2: the key now covers the fork standard library the audited object
+/// links, so every v1 entry must miss — a v1 PASS was computed without
+/// that input and cannot be trusted to describe the current tree.
+const verdict_cache_format_version = "p0-14-gate-v2";
+
+/// The subtrees of the fork's `lib/std` whose code reaches the audited
+/// object, digested into the verdict key.
+///
+/// Scoped rather than whole-tree because the installed `lib/std` is
+/// roughly 4000 files: hashing all of it would add more wall time than
+/// the ~36 s compile+disassemble the cache exists to skip, which would
+/// make the cache a pessimisation. These are the subtrees the kernel
+/// object actually pulls in — `crypto` above all, since
+/// `crypto.tls.Server.init` is the 557056-byte frame that motivated the
+/// program and 69 `crypto.tls` functions appear in the audited listing.
+///
+/// The scoping is a PERFORMANCE decision with a correctness cost that
+/// has to be stated rather than hidden: a change confined to a std
+/// subtree not listed here, in code the kernel reaches, would not
+/// invalidate the cache. The mitigation is that the compiler binary's
+/// own digest is already in the key, and in this tree the installed
+/// `lib/std` is refreshed from the fork source by the same rebuild that
+/// produces the binary — so a std change that matters in practice
+/// arrives together with a binary change that misses the key anyway.
+const audited_standard_library_subtrees = [_][]const u8{
+    "std/crypto",
+    "std/Io",
+    "std/os",
+    "std/posix",
+};
+
+/// Files at the root of `lib/std` that the audited object links and
+/// whose content therefore belongs in the key.
+const audited_standard_library_files = [_][]const u8{
+    "std/std.zig",
+    "std/Io.zig",
+    "std/posix.zig",
+    "std/c.zig",
+    "std/mem.zig",
+    "std/heap.zig",
+    "std/debug.zig",
+};
 
 /// Where the cached verdict lives: under `.zig-cache`, which is already
 /// git-ignored and already the tree's build-artifact location.
@@ -226,11 +325,95 @@ fn computeInputDigest(
         hasher.update(source_bytes);
     }
 
+    // The fork stdlib the audited object links — see the block comment.
+    try hashForkStandardLibrary(allocator, &hasher, zig_executable);
+
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     var hex: [64]u8 = undefined;
     _ = std.fmt.bufPrint(&hex, "{x}", .{&digest}) catch unreachable;
     return hex;
+}
+
+/// Fold the fork standard library that `zig_executable` will compile the
+/// kernel object against into `hasher`.
+///
+/// The library directory is `<prefix>/lib/zig` for the compiler at
+/// `<prefix>/bin/zig` — the same derivation `resolveZigExecutable` runs
+/// in reverse. Both the named root files and every `.zig` under the
+/// audited subtrees are hashed, in a NAME-SORTED walk so the digest does
+/// not depend on filesystem iteration order (which would produce
+/// spurious misses across machines).
+///
+/// A subtree that does not exist is hashed as its name plus an absence
+/// marker rather than skipped: "this path is gone" is itself a change to
+/// the input, and a silently skipped subtree would let a deletion serve
+/// a stale PASS.
+fn hashForkStandardLibrary(
+    allocator: std.mem.Allocator,
+    hasher: *std.crypto.hash.sha2.Sha256,
+    zig_executable: []const u8,
+) !void {
+    const io = std.testing.io;
+
+    const binary_directory = std.fs.path.dirname(zig_executable) orelse return;
+    const install_prefix = std.fs.path.dirname(binary_directory) orelse return;
+    const library_directory_path = try std.fs.path.join(allocator, &.{ install_prefix, "lib", "zig" });
+    defer allocator.free(library_directory_path);
+
+    var library_directory = std.Io.Dir.cwd().openDir(io, library_directory_path, .{}) catch {
+        // No installed library tree next to the compiler — record that
+        // fact so the key differs from the case where one exists.
+        hasher.update("fork-stdlib:absent");
+        return;
+    };
+    defer library_directory.close(io);
+
+    for (audited_standard_library_files) |relative_path| {
+        hasher.update(relative_path);
+        const bytes = library_directory.readFileAlloc(io, relative_path, allocator, .unlimited) catch {
+            hasher.update("absent");
+            continue;
+        };
+        defer allocator.free(bytes);
+        hasher.update(bytes);
+    }
+
+    for (audited_standard_library_subtrees) |subtree| {
+        hasher.update(subtree);
+        var subtree_directory = library_directory.openDir(io, subtree, .{ .iterate = true }) catch {
+            hasher.update("absent");
+            continue;
+        };
+        defer subtree_directory.close(io);
+
+        var paths: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (paths.items) |path| allocator.free(path);
+            paths.deinit(allocator);
+        }
+
+        var walker = try subtree_directory.walk(allocator, io);
+        defer walker.deinit();
+        while (try walker.next()) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+            try paths.append(allocator, try allocator.dupe(u8, entry.path));
+        }
+
+        std.mem.sort([]u8, paths.items, {}, struct {
+            fn byPath(_: void, left: []u8, right: []u8) bool {
+                return std.mem.lessThan(u8, left, right);
+            }
+        }.byPath);
+
+        for (paths.items) |path| {
+            hasher.update(path);
+            const bytes = subtree_directory.readFileAlloc(io, path, allocator, .unlimited) catch continue;
+            defer allocator.free(bytes);
+            hasher.update(bytes);
+        }
+    }
 }
 
 /// Whether a PASS is already recorded for `digest`.
@@ -447,16 +630,52 @@ const SpInstallKind = enum {
     descent,
 };
 
-/// The general register a `mov sp, xN` names, if the line is one.
+/// The general register an instruction that INSTALLS INTO SP names as
+/// its first source, if the line is such an instruction.
+///
+/// Structural rather than a list of mnemonics, because AArch64 writes SP
+/// from a general register in more spellings than `mov`, and each is a
+/// complete descent when its source is SP-derived:
+///
+///     mov  sp, x0                       ; the dynamic-frame install
+///     orr  sp, x9, xzr                  ; `mov`'s canonical alias
+///     and  sp, x9, #0xffff...ffff0000   ; the OVER-ALIGNED frame
+///     add  sp, x9, x10                  ; register-form addition
+///     sub  sp, x29, #0x20               ; the over-aligned epilogue
+///
+/// The `and` form is not hypothetical: `var buffer: [65536]u8
+/// align(65536)` at ReleaseSafe with `-fno-stack-check` lowers its
+/// entire 65536-byte descent to one `and sp, x9, #0xffffffffffff0000`
+/// with no probe touch in the function — 16 guard pages cleared in a
+/// single instruction that a `mov`-only recogniser does not see.
+///
+/// `sub sp, sp, ...` is deliberately excluded: its source is SP itself,
+/// so it is the ordinary fixed-frame decrement whose magnitude
+/// `decodeSpStep` reads directly.
+///
+/// Mirrors `movIntoStackPointerSource` in the fork's
+/// `src/stack_probing_test.zig`; the two decoders analyse the same
+/// instruction set and must agree.
 fn movIntoStackPointerSource(line: []const u8) ?u8 {
-    const needle = "mov\tsp, ";
-    const at = std.mem.indexOf(u8, line, needle) orelse return null;
-    const operand = std.mem.trim(u8, line[at + needle.len ..], " \t\r");
-    if (operand.len < 2 or operand[0] != 'x') return null;
+    const parts = splitInstruction(line) orelse return null;
+
+    // The destination must be exactly `sp`. A looser "mentions sp" test
+    // would match `add x29, sp, #0x20` (which writes x29) and every
+    // `[sp, #imm]` memory operand, none of which move SP.
+    const comma = std.mem.indexOfScalar(u8, parts.operands, ',') orelse return null;
+    const destination = std.mem.trim(u8, parts.operands[0..comma], " \t\r");
+    if (!std.mem.eql(u8, destination, "sp")) return null;
+
+    const rest = parts.operands[comma + 1 ..];
+    const source_end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+    const source = std.mem.trim(u8, rest[0..source_end], " \t\r");
+    if (std.mem.eql(u8, source, "sp")) return null;
+
+    if (source.len < 2 or source[0] != 'x') return null;
     var end: usize = 1;
-    while (end < operand.len and std.ascii.isDigit(operand[end])) end += 1;
-    if (end == 1) return null;
-    return std.fmt.parseInt(u8, operand[1..end], 10) catch null;
+    while (end < source.len and std.ascii.isDigit(source[end])) end += 1;
+    if (end != source.len) return null;
+    return std.fmt.parseInt(u8, source[1..end], 10) catch null;
 }
 
 /// Split an objdump instruction line into mnemonic and operands. objdump
@@ -583,6 +802,30 @@ fn isPlainStackPointerCopy(mnemonic: []const u8, operands: []const u8) bool {
     return std.mem.eql(u8, std.mem.trim(u8, operands[comma + 1 ..], " \t\r"), "sp");
 }
 
+/// True when an instruction establishes a frame pointer at a FIXED
+/// POSITIVE offset ABOVE the current stack pointer (`add x29, sp,
+/// #0x20`) — the over-aligned function's frame-record anchor.
+///
+/// The second shape that makes a later SP install a RESTORE rather than
+/// a descent. `add x29, sp, #imm` puts x29 at or above the entry SP, so
+/// the epilogue's `sub sp, x29, #imm` lands at or above where SP already
+/// was and cannot descend past anything.
+///
+/// The `add`-with-IMMEDIATE restriction matters in both directions:
+/// `add x29, sp, x9` carries a runtime offset that could be negative,
+/// and `sub x29, sp, #imm` moves DOWN — a descent the classifier must
+/// keep reporting. Only the fixed upward offset is accepted.
+fn isFixedOffsetAboveStackPointer(mnemonic: []const u8, operands: []const u8) bool {
+    if (!std.mem.eql(u8, mnemonic, "add")) return false;
+    var field_iter = std.mem.splitScalar(u8, operands, ',');
+    _ = field_iter.next() orelse return false; // destination
+    const base = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
+    if (!std.mem.eql(u8, base, "sp")) return false;
+    const offset = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
+    if (offset.len == 0 or offset[0] != '#') return false;
+    return field_iter.next() == null;
+}
+
 /// Classify the `mov sp, xN` at `install_index` by walking the source
 /// register's reaching definitions backwards.
 ///
@@ -626,6 +869,13 @@ fn classifyStackPointerInstall(
     if (nearestDefinitionBefore(instruction_lines, install_index, source_register)) |defined_at| {
         if (splitInstruction(instruction_lines[defined_at])) |definition| {
             if (isPlainStackPointerCopy(definition.mnemonic, definition.operands)) {
+                return .frame_pointer_restore;
+            }
+            // The over-aligned epilogue: `add x29, sp, #imm` in the
+            // prologue anchored the frame record ABOVE the entry SP, and
+            // `sub sp, x29, #imm` here walks back to it. Both ends sit
+            // at or above the entry SP, so nothing descends.
+            if (isFixedOffsetAboveStackPointer(definition.mnemonic, definition.operands)) {
                 return .frame_pointer_restore;
             }
         }
@@ -1293,4 +1543,200 @@ test "P0-14 gate: a stack SWITCH through `mov sp, xN` is not a descent" {
     var restore_violations = try findGuardViolations(allocator, restore_listing);
     defer restore_violations.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), restore_violations.items.len);
+}
+
+test "P0-14 gate: the `and sp, xN, #-align` over-aligned frame is caught" {
+    // THE RED CONTROL for the third SP-install spelling, and the one a
+    // decoder built around `sub` and `mov` does not see at all.
+    //
+    // When a frame holds an object aligned beyond the ABI's 16 bytes,
+    // the backend cannot reach it by subtraction alone — the result has
+    // to be rounded DOWN to the object's alignment — so it computes a
+    // candidate in a general register and installs SP by MASKING.
+    //
+    // Verbatim `objdump -d --macho` output from this tree's installed
+    // fork compiler:
+    //
+    //   zig build-obj andsp.zig -OReleaseSafe \
+    //     -target aarch64-macos-none -fno-stack-check
+    //
+    // on `var buffer: [65536]u8 align(65536)`. The whole 65536-byte
+    // descent — 4 guard pages on Darwin's 16 KiB guard, 16 on Linux's
+    // 4 KiB — happens in the single `and` at 0x18, with ZERO probe
+    // touches anywhere in the function, and the store at 0x4c lands
+    // there immediately.
+    const allocator = std.testing.allocator;
+
+    const over_aligned_listing =
+        "_p014OverAligned:\n" ++
+        "       0:\tfc 6f bd a9\tstp\tx28, x27, [sp, #-0x30]!\n" ++
+        "       4:\tf4 4f 01 a9\tstp\tx20, x19, [sp, #0x10]\n" ++
+        "       8:\tfd 7b 02 a9\tstp\tx29, x30, [sp, #0x20]\n" ++
+        "       c:\tfd 83 00 91\tadd\tx29, sp, #0x20\n" ++
+        "      10:\te9 7f 40 d1\tsub\tx9, sp, #0x1f, lsl #12\n" ++
+        "      14:\t29 41 3f d1\tsub\tx9, x9, #0xfd0\n" ++
+        "      18:\t3f bd 70 92\tand\tsp, x9, #0xffffffffffff0000\n" ++
+        "      1c:\tf3 03 00 aa\tmov\tx19, x0\n" ++
+        "      4c:\tf3 03 00 39\tstrb\tw19, [sp]\n" ++
+        "      90:\tbf 83 00 d1\tsub\tsp, x29, #0x20\n" ++
+        "      94:\tfd 7b 42 a9\tldp\tx29, x30, [sp, #0x20]\n" ++
+        "      9c:\tfc 6f c3 a8\tldp\tx28, x27, [sp], #0x30\n" ++
+        "      a0:\tc0 03 5f d6\tret\n";
+
+    var violations = try findGuardViolations(allocator, over_aligned_listing);
+    defer violations.deinit(allocator);
+
+    // Exactly one, at the `and`. The epilogue's `sub sp, x29, #0x20` at
+    // 0x90 ALSO writes SP from a general register, but x29's reaching
+    // definition is `add x29, sp, #0x20` — an offset ABOVE the entry SP
+    // — so it restores rather than descends and must not be counted.
+    try std.testing.expectEqual(@as(usize, 1), violations.items.len);
+    try std.testing.expect(violations.items[0].step.bytes == null);
+    try std.testing.expectEqual(@as(u64, 0x18), violations.items[0].step.address);
+}
+
+test "P0-14 gate: the probed over-aligned frame yields no violation" {
+    // THE NEGATIVE CONTROL, and the reason the rule cannot be "any `and`
+    // into SP is a violation". Same source, same compiler, same optimize
+    // mode — only `-fstack-check` instead of `-fno-stack-check`:
+    //
+    //   zig build-obj andsp.zig -OReleaseSafe \
+    //     -target aarch64-macos-none -fstack-check
+    //
+    // The masking has moved OFF SP (`and x9, x9, #...` at 0x18), a
+    // stride-stepping loop walks down to the target touching each page,
+    // and SP is finally installed by `mov sp, x9` from a register the
+    // loop has already validated.
+    //
+    // A gate that flagged the masking spelling would report a violation
+    // here — on correctly probed code — and a security gate with a
+    // permanent false positive is a security gate someone turns off.
+    const allocator = std.testing.allocator;
+
+    const probed_listing =
+        "_p014OverAligned:\n" ++
+        "       0:\tfc 6f bd a9\tstp\tx28, x27, [sp, #-0x30]!\n" ++
+        "       4:\tf4 4f 01 a9\tstp\tx20, x19, [sp, #0x10]\n" ++
+        "       8:\tfd 7b 02 a9\tstp\tx29, x30, [sp, #0x20]\n" ++
+        "       c:\tfd 83 00 91\tadd\tx29, sp, #0x20\n" ++
+        "      10:\te9 7f 40 d1\tsub\tx9, sp, #0x1f, lsl #12\n" ++
+        "      14:\t29 41 3f d1\tsub\tx9, x9, #0xfd0\n" ++
+        "      18:\t29 bd 70 92\tand\tx9, x9, #0xffffffffffff0000\n" ++
+        "      1c:\tff 07 40 d1\tsub\tsp, sp, #0x1, lsl #12\n" ++
+        "      20:\tff 63 29 eb\tcmp\tsp, x9\n" ++
+        "      24:\tad 00 00 54\tb.le\t0x38\n" ++
+        "      28:\tff 03 00 f9\tstr\txzr, [sp]\n" ++
+        "      2c:\tff 07 40 d1\tsub\tsp, sp, #0x1, lsl #12\n" ++
+        "      30:\tff 63 29 eb\tcmp\tsp, x9\n" ++
+        "      34:\tac ff ff 54\tb.gt\t0x28\n" ++
+        "      38:\t3f 01 00 91\tmov\tsp, x9\n" ++
+        "      3c:\tff 03 40 f9\tldr\txzr, [sp]\n" ++
+        "      40:\tf3 03 00 aa\tmov\tx19, x0\n" ++
+        "      90:\tbf 83 00 d1\tsub\tsp, x29, #0x20\n" ++
+        "      a0:\tc0 03 5f d6\tret\n";
+
+    var violations = try findGuardViolations(allocator, probed_listing);
+    defer violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), violations.items.len);
+}
+
+test "P0-14 gate: every register-source SP-write spelling is classified" {
+    // The AUDIT that stops the decoder being a list of spellings someone
+    // happened to hit. AArch64 installs SP from a general register in
+    // several encodings — `orr sp, xN, xzr` is `mov`'s canonical alias,
+    // `add sp, xN, xM` is the register-form addition, `and sp, xN, #imm`
+    // is the over-aligned frame — and each must reach the same
+    // provenance classifier rather than fall through undecoded.
+    //
+    // Kept in lockstep with the fork's identical audit in
+    // `src/stack_probing_test.zig`: the two decoders read the same
+    // instruction set and a spelling either sees and the other misses is
+    // a hole in whichever gate misses it.
+    const allocator = std.testing.allocator;
+
+    const spellings = [_][]const u8{
+        "       8:\t3f 00 09 aa\torr\tsp, x9, xzr\n",
+        "       8:\t3f 01 0a 8b\tadd\tsp, x9, x10\n",
+        "       8:\t3f bd 70 92\tand\tsp, x9, #0xffffffffffff0000\n",
+    };
+    for (spellings) |spelling| {
+        const listing = try std.mem.concat(allocator, u8, &.{
+            "_spelling:\n",
+            "       0:\te9 03 00 91\tmov\tx9, sp\n",
+            "       4:\t29 01 0b cb\tsub\tx9, x9, x11\n",
+            spelling,
+        });
+        defer allocator.free(listing);
+
+        var violations = try findGuardViolations(allocator, listing);
+        defer violations.deinit(allocator);
+        if (violations.items.len != 1) {
+            std.debug.print(
+                "\n=== P0-14 UNDECODED SP-WRITE SPELLING ===\n{s}" ++
+                    "installs SP from an SP-derived register and must be reported as an\n" ++
+                    "unbounded descent; the gate found {d} violation(s).\n",
+                .{ spelling, violations.items.len },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // The epilogue's `sub sp, x29, #imm` restores UP and is not a step.
+    const epilogue_listing =
+        "_epilogue:\n" ++
+        "       0:\tfd 83 00 91\tadd\tx29, sp, #0x20\n" ++
+        "      90:\tbf 83 00 d1\tsub\tsp, x29, #0x20\n" ++
+        "      a0:\tc0 03 5f d6\tret\n";
+    var epilogue_violations = try findGuardViolations(allocator, epilogue_listing);
+    defer epilogue_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), epilogue_violations.items.len);
+
+    // A switch through the SAME spelling stays a switch.
+    const switch_listing =
+        "_switch:\n" ++
+        "       0:\t44 74 40 a9\tldp\tx4, x29, [x2]\n" ++
+        "       4:\t9f 00 04 aa\torr\tsp, x4, xzr\n";
+    var switch_violations = try findGuardViolations(allocator, switch_listing);
+    defer switch_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), switch_violations.items.len);
+}
+
+test "P0-14 gate: the probe recogniser accepts every form the backend emits" {
+    // `isProbeTouch` decides whether a function probed at all, and a
+    // form it does not recognise reads as "no probe" — which turns every
+    // dynamic step in a correctly probed function into a reported
+    // violation. So the set of accepted forms has to be pinned to what
+    // the backend ACTUALLY emits, not to what it emitted once.
+    //
+    // Enumerated by compiling `var buffer: [N]u8` at every optimize mode
+    // (Debug / ReleaseSafe / ReleaseFast / ReleaseSmall) across the
+    // stride-boundary sizes 512 / 1024 / 1040 / 4088 / 4096 / 65536 /
+    // 98304 with `-fstack-check` on aarch64-macos, and taking the unique
+    // `xzr`-through-SP lines. The installed fork compiler emits exactly
+    // two:
+    //
+    //     str  xzr, [sp]              ; the plain touch
+    //     str  xzr, [sp], #-0x10      ; POST-INDEXED — touches, then
+    //                                 ; moves SP down 16 more bytes
+    //
+    // The post-indexed form is the one worth pinning: it appears at the
+    // 4096-byte boundary and is a probe that ALSO moves SP, so a
+    // recogniser matching the full string `"str\txzr, [sp]"` would miss
+    // it and report the surrounding function as unprobed.
+    const plain_touch = "      14:\tff 03 00 f9\tstr\txzr, [sp]";
+    const post_indexed_touch = "      14:\tff 07 1f f8\tstr\txzr, [sp], #-0x10";
+    const load_form = "      3c:\tff 03 40 f9\tldr\txzr, [sp]";
+
+    try std.testing.expect(isProbeTouch(plain_touch));
+    try std.testing.expect(isProbeTouch(post_indexed_touch));
+    try std.testing.expect(isProbeTouch(load_form));
+
+    // NEGATIVE CONTROLS. A store of a real register through SP is
+    // ordinary frame traffic, not a probe, and accepting it would let
+    // any function with a spill claim to be probed.
+    try std.testing.expect(!isProbeTouch("      4c:\tf3 03 00 39\tstrb\tw19, [sp]"));
+    try std.testing.expect(!isProbeTouch("      04:\tf4 4f 01 a9\tstp\tx20, x19, [sp, #0x10]"));
+    // And a touch through a general register is not a touch through SP:
+    // it proves nothing about where the stack pointer is.
+    try std.testing.expect(!isProbeTouch("      28:\t3f 01 00 f9\tstr\txzr, [x9]"));
 }
