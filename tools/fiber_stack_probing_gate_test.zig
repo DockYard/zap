@@ -2056,13 +2056,32 @@ fn classifyStackPointerInstall(
 /// to get a security gate switched off.
 ///
 /// What makes each of these a PROBE rather than ordinary frame traffic
-/// is that it moves no information: a zero store, or a `test` whose
-/// result is discarded. A store of a live register through SP is a
-/// spill, and accepting it would let any function with one claim to be
-/// probed — the negative controls in the recogniser cells pin that.
+/// is TWO independent properties, and both are checked:
+///
+///   1. It moves no information — a zero store, or a `test` whose result
+///      is discarded. A store of a live register through SP is a spill,
+///      and accepting it would let any function with one claim to be
+///      probed.
+///
+///   2. It touches the page SP has just ARRIVED at, i.e. the access is
+///      at SP+0 or below. That is what makes it fault on a guard, which
+///      is the instruction's entire purpose. An access at a POSITIVE
+///      displacement lands inside space the frame already owns and can
+///      fault on nothing.
+///
+/// Property 2 is the round-5 finding. The recogniser matched the
+/// UNTERMINATED prefix `"str\txzr, [sp"`, so `str xzr, [sp, #0x10]` — a
+/// Zig `x: u64 = 0` local being zero-initialised — read as a probe.
+/// Measured on the object this gate audits: 38 of 1045 functions were
+/// classified probed on that basis alone, and in each of them
+/// `finishFunction` returned early on `has_probe_touch`, switching off
+/// INV-4's unbounded-move detection.
+///
+/// The negative controls in the recogniser cells pin both properties;
+/// the OFFSET axis is the one four rounds of enumeration left fixed.
 fn isProbeTouch(line: []const u8) bool {
-    if (std.mem.indexOf(u8, line, "str\txzr, [sp") != null) return true;
-    if (std.mem.indexOf(u8, line, "ldr\txzr, [sp") != null) return true;
+    if (aarch64ProbeTouchReachesStackPointer(line, "str\txzr, [sp")) return true;
+    if (aarch64ProbeTouchReachesStackPointer(line, "ldr\txzr, [sp")) return true;
 
     const parts = splitInstruction(line) orelse return false;
     if (syntaxOf(parts.operands) != .x86_att) return false;
@@ -2094,7 +2113,8 @@ fn isProbeTouch(line: []const u8) bool {
     if (is_zero_write) {
         if (!std.mem.eql(u8, source, "$0x0") and !std.mem.eql(u8, source, "$0")) return false;
         if (!fieldIsMemoryReference(destination)) return false;
-        return isX86StackPointer(operandBaseRegisterText(destination));
+        if (!isX86StackPointer(operandBaseRegisterText(destination))) return false;
+        return x86MemoryOperandReachesStackPointer(destination);
     }
 
     // Self-hosted x86_64: `testl %esp, <mem through SP>` — a READ whose
@@ -2103,10 +2123,82 @@ fn isProbeTouch(line: []const u8) bool {
     if (std.mem.startsWith(u8, parts.mnemonic, "test")) {
         if (!isX86StackPointer(source)) return false;
         if (!fieldIsMemoryReference(destination)) return false;
-        return isX86StackPointer(operandBaseRegisterText(destination));
+        if (!isX86StackPointer(operandBaseRegisterText(destination))) return false;
+        return x86MemoryOperandReachesStackPointer(destination);
     }
 
     return false;
+}
+
+/// True when `line` carries `needle` (an `xzr`-through-SP access) AND
+/// the access lands at the page SP has just arrived at.
+///
+/// The three accepted spellings, and why each reaches:
+///
+///     str xzr, [sp]              ; SP+0
+///     str xzr, [sp, #0x0]        ; SP+0, spelled explicitly
+///     str xzr, [sp], #-0x10      ; POST-INDEXED — the ACCESS is at
+///                                ; SP+0; SP moves afterwards
+///
+/// And the rejected one, which is 373 instructions in the audited kernel
+/// object and none of them a probe:
+///
+///     str xzr, [sp, #0x10]       ; a zero-initialised local
+///
+/// A NEGATIVE displacement is accepted: it reaches BELOW the current SP,
+/// which is further into the region the frame is descending through, so
+/// it faults on a guard at least as readily as an SP+0 access. The
+/// aarch64 backends emit none today; accepting it costs nothing and
+/// avoids a false "unprobed" verdict if one ever does.
+fn aarch64ProbeTouchReachesStackPointer(line: []const u8, needle: []const u8) bool {
+    const at = std.mem.indexOf(u8, line, needle) orelse return false;
+    const rest = line[at + needle.len ..];
+
+    // `[sp]` — no displacement. A post-indexed `[sp], #imm` also lands
+    // here, and its ACCESS is at SP+0 regardless of the writeback.
+    if (std.mem.startsWith(u8, rest, "]")) return true;
+
+    // `[sp, #<imm>]` — pre-indexed or plain offset. The displacement is
+    // the whole question.
+    if (!std.mem.startsWith(u8, rest, ", #")) return false;
+    const immediate_text = rest[3..];
+    if (std.mem.startsWith(u8, immediate_text, "-")) return true;
+    var end: usize = 0;
+    while (end < immediate_text.len and
+        (std.ascii.isHex(immediate_text[end]) or immediate_text[end] == 'x')) end += 1;
+    const displacement = std.fmt.parseInt(u64, immediate_text[0..end], 0) catch return false;
+    return displacement == 0;
+}
+
+/// True when an x86 memory operand's access lands at or below the stack
+/// pointer — the region a descending frame is reaching into, and the
+/// only place a probe can fault on a guard.
+///
+/// The caller has already established that the operand's BASE is SP; this
+/// decides the displacement:
+///
+///     (%rsp)                  ; SP+0            — reaches
+///     0x0(%rsp)               ; SP+0, explicit  — reaches
+///     -0x1000(%rsp,%rax)      ; SP-4096+rax     — reaches (the
+///                             ;                   self-hosted counted
+///                             ;                   probe loop)
+///     0x8(%rsp)               ; SP+8            — does NOT reach; a
+///                             ;                   zero-initialised local
+///
+/// The negative-displacement form is load-bearing, not permissive: it is
+/// the ONLY probe the self-hosted x86_64 backend emits, and rejecting it
+/// would make every self-hosted-compiled function read as unprobed —
+/// which turns each of its dynamic steps into a reported violation on
+/// correctly probed code, the fastest way to get a security gate
+/// switched off.
+fn x86MemoryOperandReachesStackPointer(field: []const u8) bool {
+    const trimmed = std.mem.trim(u8, field, " \t\r");
+    const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return false;
+    const displacement = std.mem.trim(u8, trimmed[0..open], " \t\r");
+    if (displacement.len == 0) return true;
+    if (displacement[0] == '-') return true;
+    const value = std.fmt.parseInt(u64, displacement, 0) catch return false;
+    return value == 0;
 }
 
 /// Walk every function in `listing` and collect violations: any single
@@ -3898,4 +3990,147 @@ test "P0-14 gate: no function is treated as probed solely by a positive-offset a
     try std.testing.expect(function_count >= 500);
     try std.testing.expect(positive_offset_match_count >= 50);
     try std.testing.expect(probed_function_count >= 50);
+}
+
+/// The four exported kernel entry points whose verdict the round-4
+/// review rested on the probe recogniser for, and which the round-5
+/// offset termination reclassifies as UNPROBED.
+///
+/// Every one of them is still clean, and the reason is stated rather
+/// than inherited from a green gate run — see the cell below.
+const reclassified_kernel_entry_points = [_][]const u8{
+    "_zap_socket_send",
+    "_zap_socket_recv",
+    "_zap_socket_tls_accept",
+    "_zap_socket_tls_server_upgrade",
+};
+
+test "P0-14 gate: the reclassified kernel entry points are clean for a stated reason" {
+    if (@import("builtin").cpu.arch != .aarch64 or !@import("builtin").os.tag.isDarwin()) {
+        return error.SkipZigTest;
+    }
+    // Round 5 changed these four functions' probe classification from
+    // PROBED to UNPROBED: each contains exactly one `str xzr, [sp, #N]`
+    // at a positive offset and no access at SP+0. Under the round-4
+    // recogniser they were probed, and a probed function's dynamic steps
+    // are exempt — so their green verdict RESTED on a classification that
+    // has now been withdrawn.
+    //
+    // A gate that simply stays green after that is not evidence. This
+    // cell states why they are clean WITHOUT the exemption, and asserts
+    // each half separately, so a future change that breaks either half
+    // fails here with the reason named:
+    //
+    //   (a) Every IMMEDIATE SP step in them is at most 0x180 = 384
+    //       bytes — two orders below the 4096-byte stride — so INV-1 is
+    //       satisfied by the step size alone. The probe exemption never
+    //       applied to immediate steps in the first place;
+    //       `findGuardViolations` measures those against the stride
+    //       unconditionally.
+    //
+    //   (b) Every `mov sp, x4` in them is a FIBER CONTEXT SWITCH, not a
+    //       descent. `x4` is loaded by `ldp x4, x29, [x2]` from the
+    //       target context record — a memory load whose base has no SP
+    //       provenance — so `classifyStackPointerInstall` resolves it to
+    //       `.stack_switch`. Installing a foreign, already-mapped stack
+    //       pointer crosses no guard: the incoming stack has its own.
+    //
+    // Neither half mentions probing. That is the point.
+    const allocator = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const object_path = try buildKernelObject(allocator, &tmp);
+    defer allocator.free(object_path);
+
+    const listing = try disassemble(allocator, object_path);
+    defer allocator.free(listing);
+
+    var instruction_lines: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer instruction_lines.deinit(allocator);
+
+    for (reclassified_kernel_entry_points) |symbol| {
+        instruction_lines.clearRetainingCapacity();
+
+        var found = false;
+        var probe_touches: usize = 0;
+        var immediate_steps: usize = 0;
+        var installs: usize = 0;
+        var largest_immediate_step: u64 = 0;
+
+        var in_function = false;
+        var line_iter = std.mem.splitScalar(u8, listing, '\n');
+        while (line_iter.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            const is_label = line.len != 0 and line[line.len - 1] == ':' and
+                std.mem.indexOfScalar(u8, line, '\t') == null;
+            if (is_label) {
+                if (in_function) break;
+                in_function = std.mem.eql(u8, line[0 .. line.len - 1], symbol);
+                if (in_function) found = true;
+                continue;
+            }
+            if (!in_function) continue;
+            if (splitInstruction(line) == null) continue;
+
+            if (isProbeTouch(line)) probe_touches += 1;
+
+            if (decodeSpStep(line)) |step| {
+                // A RUNTIME-sized step in an unprobed function would be a
+                // violation, and neither reason (a) nor (b) would cover
+                // it. None of these four contains one; assert that
+                // directly rather than inferring it from the totals.
+                const bytes = step.bytes orelse {
+                    std.debug.print(
+                        "\n=== P0-14: {s} contains a RUNTIME-sized SP step ===\n{s}\n" ++
+                            "Neither stated reason covers this, and the function is no\n" ++
+                            "longer classified as probed.\n",
+                        .{ symbol, line },
+                    );
+                    return error.TestUnexpectedResult;
+                };
+                immediate_steps += 1;
+                largest_immediate_step = @max(largest_immediate_step, bytes);
+            }
+
+            if (movIntoStackPointerSource(line) != null) {
+                installs += 1;
+                // Reason (b), asserted per install through the same
+                // classifier the gate uses.
+                const install_index = instruction_lines.items.len;
+                try instruction_lines.append(allocator, line);
+                if (classifyStackPointerInstall(instruction_lines.items, install_index) != .stack_switch) {
+                    std.debug.print(
+                        "\n=== P0-14: {s} installs SP from a DESCENT-provenance register ===\n{s}\n" ++
+                            "This function is no longer classified as probed, so a descending\n" ++
+                            "install in it is an unbounded unprobed move.\n",
+                        .{ symbol, line },
+                    );
+                    return error.TestUnexpectedResult;
+                }
+                continue;
+            }
+            try instruction_lines.append(allocator, line);
+        }
+
+        try std.testing.expect(found);
+
+        // The reclassification itself: these four must now read as
+        // UNPROBED. If a future change made them probed again, the two
+        // stated reasons would stop being the thing keeping them clean,
+        // and this cell would be asserting something else.
+        try std.testing.expectEqual(@as(usize, 0), probe_touches);
+
+        // Reason (a), as a bound rather than an exact size: the largest
+        // immediate step must stay under the stride.
+        try std.testing.expect(immediate_steps >= 1);
+        try std.testing.expect(largest_immediate_step < probe_stride_bytes);
+
+        // NON-VACUITY of reason (b): these functions are the fiber
+        // trampolines, so each must actually CONTAIN the installs the
+        // reason is about. A refactor that removed them would make the
+        // `.stack_switch` assertions above pass over nothing.
+        try std.testing.expect(installs >= 2);
+    }
 }
