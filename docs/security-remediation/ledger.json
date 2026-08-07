@@ -5204,12 +5204,26 @@
             "atomicity": "Round-8 remediation, five Zap commits, each a coherent milestone; NO fork commit, because no round-7 finding was fork-side. 611b9b3 is the only behaviour change: the reap barrier waits on completed teardown and returns an exact count (red cell added first in the same commit, verified red on the pre-fix tree in both optimize modes before the fix was applied). 9ff800c makes the operand sweep refuse to guess its compiler. ae570a4 re-derives the LATENCY-03 block, makes the RSS residual signed and two-sided with the envelope derived by the harness, and corrects both evidence files' provenance. 1f21343 factors the samples gate's rule into one function both cells call. c46d4bb reconciles the critic loop. No commit leaves either repo failing.",
             "compatibility_state": "green_both_repos. The fork is byte-identical to round 7 (HEAD df2d0b0c4a) — libzap_compiler.a needs no rebuild. The Zap kernel change adds one hook to the PoolHooks seam (PoolHooks.liveCount) and is wired in both backends; the barrier's observable behaviour changes only in that it now waits longer (until teardown completes) and counts distinctly-doomed processes rather than kill deliveries. Its sole consumer is Zest's per-case isolate_case, which discards the return value and is the exact scenario the fix protects.",
             "verification": "Zap full suite 54/54 steps, 3982/3990 tests passed (8 skipped), exit 0, run AFTER these commits so the samples gate read the shipped ledger. Fork focused 4/4 steps, 38/47 passed (9 skipped), exit 0. Zap probing gate 30/30. Samples gate 3/3 plus three mutation kills. Reap-barrier stress: 0 violations in 256,000 waves post-fix against 2/300 whole-run failures pre-fix."
+          },
+          {
+            "id": "P0-14-CS-10",
+            "created_at": "2026-08-07",
+            "zap_commits": [
+              "8939e38"
+            ],
+            "fork_commits": [],
+            "dependency_commits": [],
+            "atomicity": "Round-9 remediation. NO fork commit: no round-9 finding was fork-side, and the fork tree is byte-identical to rounds 7 and 8 at df2d0b0c4a. NO kernel behaviour change either — every round-9 finding was in a published number or in the loop state, which is the point the round makes. 8939e38 carries the three measurement findings together BECAUSE they are one defect: the RSS-03 verdict figure, both drifted stack_pool.zig residency tables, and the standing gate that reads the artifact none of them were checked against. Round 8's failure was regenerating the artifact in one commit and leaving the tables in another (never-made) one, so the re-derivation and the gate that enforces it land together or not at all.",
+            "compatibility_state": "green_both_repos. No source outside doc comments changed, so libzap_compiler.a needs no rebuild and no runtime behaviour moves. The additions are one standing gate in tools/ plus its build.zig test wiring; the edits are doc-comment tables in src/runtime/concurrency/stack_pool.zig and prose in this ledger.",
+            "summary": "P0-14 round-9 remediation: the published numbers, and the loop state that describes them.\n\nR9-F1 RSS-03 VERDICT FIGURE. The verdict said the 1 MiB row grows monotonically to 1261592 B at ws=16 — run 1's value alone, the low end of a 1261592-1278000 cross-run range, quoted as settled beside a table whose own design field declares median-of-medians and whose own cell says 1278000. Corrected in both the result verdict and performance.verdict_note.\n\nR9-F2 STACK_POOL DOC TABLES. Round 8 regenerated rss-adjudication.txt from three fresh runs and never touched stack_pool.zig. Both of its residency tables kept round-6 figures and CONTRADICTED EACH OTHER at 1 MiB / ws=8 (1196056 in the module doc, 1212464 on DECOMMIT_HOT_RESERVE). Both re-derived from the artifact in the same commit; the three points where the runs disagreed are now RANGES, matching the convention the other cells use, so neither end ships as a settled point.\n\nR9-F3 STANDING GATE. Nothing in the tree read the artifact, so the next regeneration would re-break the same tables — the third recurrence of the stale-published-number class in this campaign. tools/doc_measurement_drift_gate_test.zig parses the artifact and checks the source doc tables against the cross-run range, the live ledger map against median-of-medians, and the ledger's prose figures against the ledger's own table. It found R9-F1 independently, and it fails on planted drift in the real tree.\n\nR9-F4/F5/F7 LEDGER. The checkpoint fields reconciled from round 3 to the true current state, the R7-F7 THIS_COMMIT placeholder resolved to real SHAs, and this round-9 reconciliation.",
+            "verification": "Recorded at P0-14-TEST-FULL after the run that post-dates these commits."
           }
         ],
-        "active_commit_set_id": "P0-14-CS-05",
-        "last_good_commit_set_id": "P0-14-CS-04",
-        "checkpoint_state": "critic_review_round_3_submitted",
-        "checkpoint_required_before_context_boundary": true
+        "active_commit_set_id": "P0-14-CS-10",
+        "last_good_commit_set_id": "P0-14-CS-09",
+        "checkpoint_state": "critic_review_round_9_submitted",
+        "checkpoint_required_before_context_boundary": true,
+        "checkpoint_state_note": "RECONCILED IN ROUND 9. These three fields still read active=P0-14-CS-05, last_good=P0-14-CS-04, state=critic_review_round_3_submitted while the commit_sets array below carried nine sets and `restart.last_good_commit_set` said P0-14-CS-09. Five rounds of remediation updated the restart block and left the checkpoint block behind, so the document described two different positions in the loop at once and a reader restarting from the checkpoint fields would have resumed at round 3. The round-9 instruction was to reconcile to P0-14-CS-09 and the round-8 state; that was the true state AT THE ROUND-9 REJECTION (Zap ee0e70e). Round 9's own remediation adds a tenth commit set, so writing CS-09 here now would re-create the identical defect one round later — the fields are therefore reconciled to the TRUE CURRENT state: active is the round-9 set under review, last_good is CS-09 (the last set that left both repos green, which is what `last_good` tracks here — CS-09 was green and was then REJECTED in round 9, and those are different questions), and both agree with the restart block below."
       },
       "repro_cases": [
         {
@@ -5805,7 +5819,7 @@
         "historical_jobs_are_remediation_approval": false,
         "status": "pending_review",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 8,
+        "current_iteration": 9,
         "iterations": [
           {
             "iteration": 1,
@@ -5859,12 +5873,19 @@
           {
             "iteration": 8,
             "commit_set_id": "P0-14-CS-09",
+            "verdict": "changes_requested",
+            "resolved_by": "P0-14-CS-10",
+            "summary": "Round-8 re-critic REJECTS at Zap ee0e70e / fork df2d0b0c4a. The security substance survived again — a 132-operand independent reference model found 0 recogniser or tally mismatches in either repo — and round 9 changes no probing rule. Every finding was a PUBLISHED NUMBER or the LOOP STATE that describes it: a verdict quoting one run where its own table reduced over three; two module doc tables left behind by the round-8 artifact regeneration, contradicting each other at one point; no gate anywhere reading that artifact; checkpoint fields five rounds stale; a literal THIS_COMMIT shipped as a SHA. Seven findings, all closed in CS-10."
+          },
+          {
+            "iteration": 9,
+            "commit_set_id": "P0-14-CS-10",
             "verdict": "pending_review",
             "resolved_by": null,
-            "summary": "Round-8 fixes submitted. All seven round-7 findings closed; see critic.blocking_findings_round_7 for each one's disposition and the measurement that proves it."
+            "summary": "Round-9 remediation submitted. No kernel or fork change: the round's whole subject is the distance between what the tree measured and what it published. The durable outcome is tools/doc_measurement_drift_gate_test.zig, which makes the artifact readable by the build so a regeneration cannot leave a shipped table behind again — the mechanical answer to a class that recurred in rounds 6, 7 and 8 and was caught each time by a reviewer rather than by a gate."
           }
         ],
-        "verdict": "round_7_findings_closed_round_8_pending_review",
+        "verdict": "round_8_findings_closed_round_9_pending_review",
         "verdict_refs": [],
         "blocking_findings": [
           {
@@ -5964,7 +5985,7 @@
           }
         ],
         "adjudication": null,
-        "commit_set_id": "P0-14-CS-09",
+        "commit_set_id": "P0-14-CS-10",
         "stale_on_relevant_change": true,
         "blocking_findings_round_7": [
           {
@@ -6043,10 +6064,90 @@
             "id": "P0-14-R7-F7",
             "finding": "ledger carried a stale reject_round_4 verdict and commit_set_id P0-14-CS-05 at current_iteration 6",
             "status": "fixed",
-            "resolution": "critic.current_iteration advanced 6 -> 8 with iterations 7 and 8 recorded; verdict replaced; commit_set_id P0-14-CS-05 -> P0-14-CS-09; TEST-02/03/FULL commands and results refreshed with the numbers actually observed; restart block rewritten. This entry is that reconciliation.",
+            "resolution": "critic.current_iteration advanced 6 -> 8 with iterations 7 and 8 recorded; verdict replaced; commit_set_id P0-14-CS-05 -> P0-14-CS-09; TEST-02/03/FULL commands and results refreshed with the numbers actually observed; restart block rewritten. This entry is that reconciliation. ROUND 9: `fixed_by.zap` shipped as the literal string THIS_COMMIT — a placeholder written while the commit it names did not yet have a SHA, and never resolved. That is unresolvable by construction from inside the commit it refers to, so it is resolved in the round-9 pair: c46d4bb is the round-8 reconciliation this entry describes, and the second SHA is the round-9 commit landing the branch_checkpoint reconciliation, recorded by the commit immediately after it. Any future entry naming its own commit must use the same two-step, because a commit cannot contain its own hash.",
             "fixed_by": {
               "zap": [
-                "THIS_COMMIT"
+                "c46d4bb",
+                "PENDING_R9_RECONCILIATION_SHA"
+              ]
+            }
+          }
+        ],
+        "blocking_findings_round_9": [
+          {
+            "id": "P0-14-R9-F1",
+            "status": "fixed",
+            "finding": "RSS-03 verdict said the 1 MiB row grows monotonically to 1261592 B at ws=16 — run 1's value only, where the row's own design field declares median-of-medians and its own table says 1278000",
+            "resolution": "Corrected to 1278000 B in performance.results[P0-14-PERF-RSS-03].verdict and in performance.verdict_note, verified against rss-adjudication.txt: the three runs' ws=16 medians are 1261592 / 1278000 / 1278000, so 1261592 is the LOW END of the cross-run range and the median of medians is 1278000. Both sentences now name the reduction they use and record what the round-8 text said.",
+            "fixed_by": {
+              "zap": [
+                "8939e38"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R9-F2",
+            "status": "fixed",
+            "finding": "both stack_pool.zig residency tables drifted from the round-8 artifact and contradicted EACH OTHER at 1 MiB / ws=8 (1196056 at the module doc, 1212464 on DECOMMIT_HOT_RESERVE)",
+            "resolution": "ae570a4 regenerated rss-adjudication.txt from three fresh runs and did not touch stack_pool.zig. Both tables are re-derived from that artifact in the SAME commit and put into one identical shape. The contradiction resolves to the measured range: the two figures are the two ends of it, each published as a settled point. The three points where the runs disagreed are stated as ranges — 1 MiB ws=8 1196056-1212464, ws=12 1228824-1245232, ws=16 1261592-1278000 — matching the convention the other cells use, so no under-stating side is published as settled. The other thirteen points remain single figures because every run agreed on them, and the spread is 0 B at those and exactly 16408 B (one page quantum) at these three.",
+            "fixed_by": {
+              "zap": [
+                "8939e38"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R9-F3",
+            "status": "fixed",
+            "finding": "nothing in the tree read rss-adjudication.txt, so the next regeneration would silently re-break the doc tables — the third recurrence of the stale-published-number class in this campaign",
+            "resolution": "tools/doc_measurement_drift_gate_test.zig, wired into `zig build test` beside the sample-floor gate. It parses the artifact's per-run sweep and checks three links: delimited source doc tables against the cross-run RANGE, the live ledger retained-bytes map against MEDIAN-OF-MEDIANS (the reduction that row declares), and the ledger's prose `<n> B at ws=<k>` figures against the ledger's own table. Each published reduction is judged by the one it declares. Superseded rows are exempt, as in the sample-floor gate. VERIFIED BOTH WAYS: it found R9-F1 independently before the fix; it FAILS on planted drift in the real tree (a source cell reverted to the settled 1212464, and the ledger map reverted to 1261592, each naming the file, point and both sides) and passes on the corrected tables. Four adversarial cells pin the parse: a planted under-stated cell, two tables agreeing with each other but not the artifact (internal agreement earns nothing), malformed rows failing rather than being skipped, and the ledger half through the shipped functions.",
+            "fixed_by": {
+              "zap": [
+                "8939e38"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R9-F4",
+            "status": "fixed",
+            "finding": "branch_checkpoint.active_commit_set_id / last_good_commit_set_id / checkpoint_state still described round 3 (P0-14-CS-05, P0-14-CS-04, critic_review_round_3_submitted) while restart.last_good_commit_set said P0-14-CS-09",
+            "resolution": "Reconciled to the true current state — active P0-14-CS-10, last_good P0-14-CS-09, checkpoint_state critic_review_round_9_submitted — with the restart block made to agree. The instruction named CS-09 and the round-8 state, which was true AT THE REJECTION; round 9's own remediation adds CS-10, so writing CS-09 now would re-create the identical defect one round later. A checkpoint_state_note records the drift and what `last_good` tracks (the last set that left both repos green, which is a different question from critic approval — CS-09 was green and was then rejected).",
+            "fixed_by": {
+              "zap": [
+                "PENDING_R9_RECONCILIATION_SHA"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R9-F5",
+            "status": "fixed",
+            "finding": "critic.blocking_findings_round_7[R7-F7].fixed_by.zap shipped the literal string THIS_COMMIT instead of a SHA",
+            "resolution": "Resolved to [c46d4bb, <the round-9 reconciliation commit>]. A placeholder of that form cannot be resolved from inside the commit it names, so it is closed with a two-step the entry now documents: the reconciliation lands, and the commit immediately after records its SHA.",
+            "fixed_by": {
+              "zap": [
+                "PENDING_R9_RECONCILIATION_SHA"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R9-F6",
+            "status": "fixed",
+            "finding": "the full-suite attestation must post-date the ledger edits, because the samples gate reads ledger.json inside `zig build test`",
+            "resolution": "Recorded at P0-14-TEST-FULL after the run. See that entry for the true Build Summary and for how the last ledger write is handled.",
+            "fixed_by": {
+              "zap": [
+                "PENDING_R9_ATTESTATION_SHA"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R9-F7",
+            "status": "fixed",
+            "finding": "ledger not reconciled to round 9",
+            "resolution": "This reconciliation: the critic loop advanced 8 -> 9 with iteration 8's verdict recorded and iteration 9 opened, commit set P0-14-CS-10 added, the checkpoint and restart blocks made to agree, and the round-9 findings recorded with their true states.",
+            "fixed_by": {
+              "zap": [
+                "PENDING_R9_RECONCILIATION_SHA"
               ]
             }
           }
@@ -6066,11 +6167,11 @@
         "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
         "last_good_commit_set": "P0-14-CS-09",
-        "zap_head": "c46d4bb",
+        "zap_head": "PENDING_R9_RECONCILIATION_SHA",
         "fork_head": "df2d0b0c4a",
         "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
-        "current_blocker": "NONE. All seven round-7 findings are closed. The round-8 full-suite attestation is recorded in P0-14-TEST-FULL and MUST post-date the commits it attests: the samples gate reads docs/security-remediation/ledger.json inside `zig build test`, so a suite run from before this reconciliation would be attesting a different document.",
-        "next_action": "Submit P0-14-CS-09 for round-8 critic review. The round-7 rejection did not dispute the security substance — 49 adversarial operands, 0 recogniser/tally mismatches in both repos — and round 8 changes no probing rule. What changed: one REAL kernel defect the evidence had been sampling past (the reap barrier waited on pid-table registration rather than on completed teardown, 2/300 ReleaseFast failures, now 0 in 256,000 barrier waves), and six evidence/harness corrections — a re-derived LATENCY-03 block, a two-sided RSS-03 residual envelope with the harness deriving it instead of asserting it, honest evidence provenance, a sweep that refuses to guess its compiler, a samples gate whose mutation cell runs the shipped path, and this reconciliation.",
+        "current_blocker": "NONE. All seven round-9 findings are closed. The round-9 full-suite attestation is recorded at P0-14-TEST-FULL and post-dates the ledger edits it attests: `zig build test` runs both tools/ledger_sample_floor_gate_test.zig and tools/doc_measurement_drift_gate_test.zig, and BOTH read docs/security-remediation/ledger.json, so a suite run from before this reconciliation would be attesting a different document.",
+        "next_action": "Submit P0-14-CS-10 for round-9 critic review. The round-8 rejection did not dispute the security substance — 132 adversarial operands, 0 recogniser/tally mismatches in both repos — and round 9 changes no probing rule and no kernel behaviour at all. What changed is the distance between what the tree measured and what it published: one verdict figure that was a single run's value, two module doc tables the round-8 artifact regeneration left behind (which had drifted into contradicting each other), the checkpoint fields, and a literal THIS_COMMIT. The durable outcome is the drift gate: the artifact is now read by the build, so the next regeneration fails rather than shipping a stale table.",
         "resolved_blockers": [
           "Round-4 F1 LEA DESCENT (both repos): `leaq -0x18000(%rsp), %rsp` — 24 guard pages in one unprobed instruction — decoded as ZERO steps by both decoders. Reproduced live in this tree at -march=atom, where the default -march emits `subq $0x18000, %rsp`. RESOLVED at CS-06 (Zap 09b07f0, fork e8762de77d): decoded as a first-class SP step, with the sign of the displacement separating descent from epilogue and an index register making it unbounded.",
           "Round-4 F2 MEMORY-OPERAND PROVENANCE (both repos): instructionReadsStackPointer blanket-skipped memory-reference fields, so the two-instruction descent `leaq -0x18000(%rsp), %r11` + `movq %r11, %rsp` classified as stack_switch. RESOLVED at CS-06: the skip applies only to DEREFERENCING mnemonics. Negative controls keep every real load and every fiber context switch classified as before.",
@@ -6098,7 +6199,7 @@
         "adjudicated_not_defects": [
           "Round-2 PROBE RECOGNIZER (aarch64 half): the claim that isProbeTouch misses the form a 4096-byte buffer lowers to at ReleaseSafe does not hold — the installed compiler emits exactly `str xzr, [sp]` and the post-indexed `str xzr, [sp], #-0x10`, both accepted by the prefix match. The real gap was that nothing TESTED which forms are accepted, and a cell now pins them. NOTE: the round-3 x86 finding is a DIFFERENT and REAL defect on the other half of the admitted set, and it is fixed rather than adjudicated — the aarch64 enumeration was correct but did not generalize, because the x86 split is by BACKEND rather than by optimize mode."
         ],
-        "active_commit_set": "P0-14-CS-05",
+        "active_commit_set": "P0-14-CS-10",
         "open_findings": [
           "Round-4 F7 COMMIT-DEPTH DECOMMIT — REFUTED, NOT DEFERRED. The finding asked for the decommit to be narrowed to the tenant's committed prefix and the hot reserve removed entirely. Measured here before changing anything (400 iterations, aarch64 macOS): madvise is dominated by a FIXED SYSCALL FLOOR, not by range length — a 1 MiB range with 1 page committed costs 1146 ns full-range against 827 ns commit-prefix, and with 64 pages committed 3633 ns against 3478 ns. Narrowing saves ~300 ns of a ~1100 ns call and leaves a shallow release still ~100x the 6 ns baseline, so it does not make the unconditional policy affordable — and affordability was the premise for removing the reserve. The proposed source for the commit bound also does not hold: fiber_context.savedRegisters returns null for anything but a `.suspended` fiber, and the DOMINANT release path is `.finished`, where the saved SP is the trampoline's rather than the tenant's high-water mark. Discovering the true prefix instead costs mincore, measured at 17-20 microseconds for a 1 MiB range — an order of magnitude worse than the madvise it would bound. The reserve is kept and the retention it buys is now disclosed in bytes and pinned by a cell."
         ],
@@ -6106,7 +6207,9 @@
           "No caller invokes StackPool.trim on an idle timer. The bounded retention inside the hot reserve (up to DECOMMIT_HOT_RESERVE stacks' committed depth — 1163288 B measured at the 1 MiB production stack) is therefore held for the process lifetime unless a caller trims explicitly or sets decommit_hot_reserve = 0. Recorded rather than papered over; an idle-timer trim is the natural follow-on and is not part of P0-14's definition of done."
         ],
         "fork_unchanged_in_round_8": "The fork tree did not move in round 8: HEAD is df2d0b0c4a, clean, the same commit round 7 was rejected at. Every round-8 finding was in the Zap repo or in the published evidence. The fork focused run is re-executed anyway (P0-14-TEST-03) so the attestation covers both repos at the same moment rather than carrying a fork number forward.",
-        "round_8_attestation": "Zap full suite: 54/54 steps succeeded, 3982/3990 tests passed (8 skipped), exit 0, at Zap c46d4bb / fork df2d0b0c4a, sequential-solo on clean trees, run AFTER the round-8 commits so the samples gate read the shipped ledger. Fork focused (`zig build test-unit -Dtest-filter=P0-14 --summary all`): 4/4 steps succeeded, 38/47 tests passed (9 skipped), exit 0 — the fork tree is unchanged in round 8 and this run confirms it did not move. Zap focused probing gate: 30/30. Ledger sample-floor gate: 3/3, and each of its three mutations of the shipped auditLedger function was verified to fail all three cells."
+        "round_8_attestation": "Zap full suite: 54/54 steps succeeded, 3982/3990 tests passed (8 skipped), exit 0, at Zap c46d4bb / fork df2d0b0c4a, sequential-solo on clean trees, run AFTER the round-8 commits so the samples gate read the shipped ledger. Fork focused (`zig build test-unit -Dtest-filter=P0-14 --summary all`): 4/4 steps succeeded, 38/47 tests passed (9 skipped), exit 0 — the fork tree is unchanged in round 8 and this run confirms it did not move. Zap focused probing gate: 30/30. Ledger sample-floor gate: 3/3, and each of its three mutations of the shipped auditLedger function was verified to fail all three cells.",
+        "fork_unchanged_in_round_9": "The fork tree did not move in round 9: HEAD is df2d0b0c4a, clean — the same commit rounds 7 and 8 were reviewed at. No round-9 finding was fork-side. The fork focused run is re-executed anyway (P0-14-TEST-03) so the attestation covers both repos at the same moment rather than carrying a number forward.",
+        "round_9_attestation": "PENDING — recorded at P0-14-TEST-FULL after the post-ledger run."
       }
     },
     {

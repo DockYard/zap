@@ -692,10 +692,82 @@ test "ledger: the live retained-bytes table matches the artifact's median of med
 /// figure to appear in the ledger's own table at that point is enough to
 /// catch a number lifted from one run, and it cannot be satisfied by a
 /// figure that exists nowhere.
+///
+/// ## The retraction carve-out, and why it is not an escape hatch
+///
+/// This ledger is required to RECORD corrections rather than erase them:
+/// a retracted figure stays in the document, named, so a reader can see
+/// what was claimed and what replaced it. The first form of this rule
+/// flagged exactly those sentences — it could not tell "the row grows to
+/// 1261592 B at ws=16" (the defect) from "the round-8 text said 1261592 B
+/// at ws=16, which was run 1's value; the median is 1278000" (the
+/// correction). Rejecting the second would push the ledger toward
+/// deleting its own history to satisfy a gate, which is a worse outcome
+/// than the drift.
+///
+/// So an unpublished figure is admissible on ONE condition: the sentence
+/// must CORRECT it, in place, with a figure the ledger's own table does
+/// publish at that same working set, within a bounded window after it.
+/// That is the retraction discipline itself, mechanised — not an opt-out.
+/// A stale figure standing alone still fails; a stale figure with a
+/// hand-waving apology and no replacement still fails; only a stale
+/// figure sitting next to the number that supersedes it passes, which is
+/// precisely the shape a reader needs in order not to be misled.
 const ProseFigure = struct {
     bytes: u64,
     working_set: u64,
+    /// The string the figure was found in, and the offset just past it.
+    /// Kept so the retraction check reads the SENTENCE the figure lives
+    /// in rather than a reconstruction of it.
+    text: []const u8,
+    offset: usize,
 };
+
+/// How far after an unpublished figure the correcting one must appear.
+///
+/// Sized to a sentence, not to a paragraph: the two retractions in this
+/// ledger place the correction 49 and 106 bytes after the figure. A
+/// window wide enough to span a whole verdict would let an unrelated
+/// number several claims away launder a stale figure, which is the
+/// escape hatch this carve-out must not become.
+const retraction_window_bytes = 240;
+
+/// True when `text[start..]` corrects the figure at `start` — that is,
+/// when a figure the ledger's table publishes at `working_set` appears
+/// within the window, as a whole number rather than as a digit run
+/// inside a longer one.
+fn windowCorrectsFigure(
+    root: std.json.Value,
+    text: []const u8,
+    start: usize,
+    working_set: u64,
+) bool {
+    const limit = @min(text.len, start + retraction_window_bytes);
+    var cursor = start;
+    while (cursor < limit) {
+        if (!std.ascii.isDigit(text[cursor])) {
+            cursor += 1;
+            continue;
+        }
+        // A digit preceded by a digit is the interior of a number the
+        // loop has already considered from its first digit.
+        if (cursor > 0 and std.ascii.isDigit(text[cursor - 1])) {
+            cursor += 1;
+            continue;
+        }
+        var end = cursor;
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        const candidate = std.fmt.parseInt(u64, text[cursor..end], 10) catch {
+            cursor = end;
+            continue;
+        };
+        if (ledgerPublishesFigure(root, candidate, working_set)) {
+            return true;
+        }
+        cursor = end;
+    }
+    return false;
+}
 
 /// Scan `text` for `<number> B at ws=<n>` occurrences.
 fn collectProseFigures(
@@ -721,6 +793,8 @@ fn collectProseFigures(
         try out.append(allocator, .{
             .bytes = try std.fmt.parseInt(u64, text[start..position], 10),
             .working_set = try std.fmt.parseInt(u64, text[cursor..end], 10),
+            .text = text,
+            .offset = end,
         });
     }
 }
@@ -749,9 +823,15 @@ fn collectProseFiguresRecursively(
     }
 }
 
-/// Every figure the ledger's live tables publish at a working set,
-/// across geometries — the set a prose figure must belong to.
-fn ledgerPublishesFigure(root: std.json.Value, figure: ProseFigure) bool {
+/// True when the ledger's own live tables publish `bytes` at
+/// `working_set`, in any geometry — the set a prose figure must belong
+/// to.
+/// Takes the two numbers rather than a `ProseFigure`: the question is
+/// purely "does the ledger's table hold this value at this working
+/// set", and the figure's provenance (which string it came from, and
+/// where) is no business of this predicate. Passing the whole struct
+/// would force every caller with a bare pair to invent a source text.
+fn ledgerPublishesFigure(root: std.json.Value, bytes: u64, working_set: u64) bool {
     if (root != .object) return false;
     const programs = root.object.get("programs") orelse return false;
     if (programs != .array) return false;
@@ -772,13 +852,13 @@ fn ledgerPublishesFigure(root: std.json.Value, figure: ProseFigure) bool {
                 var cell_iterator = geometry.value_ptr.object.iterator();
                 while (cell_iterator.next()) |cell| {
                     const separator = std.mem.lastIndexOfScalar(u8, cell.key_ptr.*, '_') orelse continue;
-                    const working_set = std.fmt.parseInt(u64, cell.key_ptr.*[separator + 1 ..], 10) catch continue;
-                    if (working_set != figure.working_set) continue;
+                    const cell_working_set = std.fmt.parseInt(u64, cell.key_ptr.*[separator + 1 ..], 10) catch continue;
+                    if (cell_working_set != working_set) continue;
                     const published = switch (cell.value_ptr.*) {
                         .integer => |value| @as(u64, @intCast(value)),
                         else => continue,
                     };
-                    if (published == figure.bytes) return true;
+                    if (published == bytes) return true;
                 }
             }
         }
@@ -800,17 +880,28 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
 
     var offenders: std.ArrayListUnmanaged(ProseFigure) = .empty;
     defer offenders.deinit(allocator);
+    var retracted_count: usize = 0;
     for (figures.items) |figure| {
-        if (!ledgerPublishesFigure(parsed.value, figure)) try offenders.append(allocator, figure);
+        if (ledgerPublishesFigure(parsed.value, figure.bytes, figure.working_set)) continue;
+        // Not a figure the ledger's table publishes. Admissible only if
+        // the sentence CORRECTS it in place — the retraction discipline,
+        // mechanised. See `windowCorrectsFigure`.
+        if (windowCorrectsFigure(parsed.value, figure.text, figure.offset, figure.working_set)) {
+            retracted_count += 1;
+            continue;
+        }
+        try offenders.append(allocator, figure);
     }
 
     if (offenders.items.len != 0) {
         std.debug.print(
             "\nP0-14 DOC MEASUREMENT DRIFT: {d} prose figure(s) in the ledger name a\n" ++
-                "residency the ledger's own table does not publish at that working set.\n" ++
-                "A verdict sentence is a published measurement; quoting one run's value\n" ++
-                "beside a table that reduces over three is how round 9's RSS-03 verdict\n" ++
-                "came to say 1261592 B where its own row said 1278000.\n",
+                "residency the ledger's own table does not publish at that working set,\n" ++
+                "and do not correct themselves in place. A verdict sentence is a published\n" ++
+                "measurement; quoting one run's value beside a table that reduces over three\n" ++
+                "is how round 9's RSS-03 verdict came to say 1261592 B where its own row\n" ++
+                "said 1278000. To RETRACT a figure rather than assert it, name the figure\n" ++
+                "that supersedes it in the same sentence.\n",
             .{offenders.items.len},
         );
         for (offenders.items) |offender| {
@@ -821,8 +912,12 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
 
     // NON-VACUITY: the verdicts DO carry prose figures, so a scan that
     // found none would mean the pattern changed and the rule stopped
-    // applying without anyone noticing.
+    // applying without anyone noticing. And the ledger DOES record
+    // retractions — this document names the figures it withdrew — so a
+    // zero there would mean the carve-out never executes, and a rule
+    // whose exemption is never taken is untested.
     try std.testing.expect(figures.items.len >= 2);
+    try std.testing.expect(retracted_count >= 1);
 }
 
 test "doc drift: a planted drift in a doc table is caught by the shipped audit" {
@@ -1078,11 +1173,113 @@ test "ledger drift: a planted median mismatch and a planted prose figure are bot
     try std.testing.expectEqual(@as(usize, 1), figures.items.len);
     try std.testing.expectEqual(@as(u64, 1261592), figures.items[0].bytes);
     try std.testing.expectEqual(@as(u64, 16), figures.items[0].working_set);
-    try std.testing.expect(!ledgerPublishesFigure(corrected_parsed.value, figures.items[0]));
+    try std.testing.expect(!ledgerPublishesFigure(
+        corrected_parsed.value,
+        figures.items[0].bytes,
+        figures.items[0].working_set,
+    ));
 
     // And the figure the table DOES publish passes.
-    try std.testing.expect(ledgerPublishesFigure(
+    try std.testing.expect(ledgerPublishesFigure(corrected_parsed.value, 1278000, 16));
+
+    // THE CARVE-OUT IS NOT AN ESCAPE HATCH. The bare sentence above —
+    // an unpublished figure asserted with nothing to correct it — is
+    // still an offender.
+    try std.testing.expect(!windowCorrectsFigure(
         corrected_parsed.value,
-        .{ .bytes = 1278000, .working_set = 16 },
+        figures.items[0].text,
+        figures.items[0].offset,
+        figures.items[0].working_set,
+    ));
+}
+
+test "ledger prose: a retraction passes, and every weaker form of it still fails" {
+    // The retraction carve-out, pinned from both sides. It exists because
+    // this ledger is required to RECORD corrections rather than erase
+    // them, and a rule that rejected retractions would push the document
+    // toward deleting its own history to stay green. But an exemption
+    // that admits anything is worse than no rule, so each way of ALMOST
+    // retracting must still fail.
+    const allocator = std.testing.allocator;
+
+    const ledger =
+        \\{"programs":[{"id":"P","performance":{"results":[
+        \\  {"id":"R","retained_bytes_under_shipping_policy":
+        \\    {"usable_1048576":{"working_set_16":1278000,"working_set_8":1196056}}}
+        \\]}}]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, ledger, .{});
+    defer parsed.deinit();
+
+    const Case = struct { text: []const u8, corrected: bool, note: []const u8 };
+    const cases = [_]Case{
+        .{
+            .text = "the round-8 text said 1261592 B at ws=16, which is run 1's value; the median is 1278000",
+            .corrected = true,
+            .note = "a real retraction: the superseding figure is named in the same sentence",
+        },
+        .{
+            .text = "the row grows monotonically to 1261592 B at ws=16",
+            .corrected = false,
+            .note = "the defect itself: asserted, with nothing correcting it",
+        },
+        .{
+            .text = "1261592 B at ws=16 — this figure is RETRACTED as unreliable",
+            .corrected = false,
+            .note = "an apology is not a correction; no replacement figure is given",
+        },
+        .{
+            .text = "1261592 B at ws=16, superseded by 1196056",
+            .corrected = false,
+            .note = "the named figure is published at ws=8, NOT at this working set",
+        },
+        .{
+            .text = "1261592 B at ws=16, superseded by 1277999",
+            .corrected = false,
+            .note = "a figure the ledger publishes nowhere cannot correct anything",
+        },
+        .{
+            .text = "1261592 B at ws=16, and 11278000 is a different quantity entirely",
+            .corrected = false,
+            .note = "1278000 appears only INSIDE a longer number; digit runs are matched whole",
+        },
+    };
+
+    for (cases) |case| {
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, case.text, &figures);
+        try std.testing.expectEqual(@as(usize, 1), figures.items.len);
+        // Every case's subject figure is one the table does not publish,
+        // so each is decided purely by the retraction rule.
+        try std.testing.expect(!ledgerPublishesFigure(
+            parsed.value,
+            figures.items[0].bytes,
+            figures.items[0].working_set,
+        ));
+        const corrected = windowCorrectsFigure(
+            parsed.value,
+            figures.items[0].text,
+            figures.items[0].offset,
+            figures.items[0].working_set,
+        );
+        if (corrected != case.corrected) {
+            std.debug.print("\nretraction case misjudged ({s}): {s}\n", .{ case.note, case.text });
+            return error.RetractionRuleMisjudged;
+        }
+    }
+
+    // DISTANCE MATTERS. The same correcting figure, pushed past the
+    // window by filler, no longer retracts — otherwise an unrelated
+    // number several claims away could launder a stale figure.
+    const far = "1261592 B at ws=16." ++ ("x" ** (retraction_window_bytes + 8)) ++ "1278000";
+    var far_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+    defer far_figures.deinit(allocator);
+    try collectProseFigures(allocator, far, &far_figures);
+    try std.testing.expect(!windowCorrectsFigure(
+        parsed.value,
+        far_figures.items[0].text,
+        far_figures.items[0].offset,
+        far_figures.items[0].working_set,
     ));
 }
