@@ -283,6 +283,28 @@ pub fn build(b: *std.Build) void {
     run_ledger_sample_floor_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
     test_step.dependOn(&run_ledger_sample_floor_gate_tests.step);
 
+    // Doc measurement drift gate (security remediation, P0-14 round 9):
+    // a shipped measurement table must match the artifact it cites.
+    // Round 8 regenerated `rss-adjudication.txt` and left BOTH residency
+    // tables in `stack_pool.zig` behind — they drifted from the artifact
+    // and contradicted each other at 1 MiB / ws=8 — because nothing in
+    // the tree read that artifact. This gate reads it, and compares the
+    // source doc tables, the ledger's retained-bytes map and the ledger's
+    // prose figures against it, so the next regeneration fails the build
+    // instead of silently re-breaking the same tables.
+    const doc_measurement_drift_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/doc_measurement_drift_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_doc_measurement_drift_gate_tests = b.addRunArtifact(doc_measurement_drift_gate_tests);
+    // Reads the artifact, the ledger and the audited sources by
+    // build-root-relative path.
+    run_doc_measurement_drift_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
+    test_step.dependOn(&run_doc_measurement_drift_gate_tests.step);
+
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
     // real, separately-compilable Zig — they are `@embedFile`'d into the

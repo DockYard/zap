@@ -212,19 +212,40 @@
 //!     point while the program mandates >= 5, so the residual its model
 //!     was fitted to could not be told from noise. In fact the arm is
 //!     quantized — every point's min, median and max coincide within a
-//!     run — and the run-to-run variation is one 16384-byte page:
+//!     run — so what is left to publish is the CROSS-RUN spread, and
+//!     every cell below is stated as the RANGE over the three runs:
 //!
-//!       stack size   ws=1       ws=2       ws=4       ws=8       ws=16
-//!          256 KiB  262144-    524288-    524288-    524288-    540696 B
-//!                   278552 B   540696 B   540696 B   540696 B
-//!            1 MiB  573440-   1146880-   1163288 B  1196056 B  1261592-
-//!                   589848 B  1163288 B                        1278000 B
+//!       BEGIN P0-14 RESIDENCY TABLE (rss-adjudication.txt)
+//!       working set   256 KiB stack        1 MiB stack
+//!                 1   262144 B             573440 B
+//!                 2   524288 B             1163288 B
+//!                 3   524288 B             1163288 B
+//!                 4   524288 B             1163288 B
+//!                 6   524288 B             1179672 B
+//!                 8   540696 B             1196056-1212464 B
+//!                12   540696 B             1228824-1245232 B
+//!                16   540696 B             1261592-1278000 B
+//!       END P0-14 RESIDENCY TABLE
 //!
 //!     Every within-run min/median/max coincides — the quantity is
-//!     quantized to whole pages — so the width above is CROSS-PROCESS
-//!     variation, one 16384-byte page either way. That is what n=7
-//!     samples per point buys over n=1: the ability to say the residual
-//!     is stable rather than to hope it is.
+//!     quantized — so the width above is CROSS-PROCESS variation. It is
+//!     zero at thirteen of the sixteen points and exactly 16408 B at the
+//!     other three (1 MiB, ws=8/12/16), which is the same quantum the
+//!     residual column carries. A cell with a single figure is one every
+//!     run agreed on; a cell with a range is one they did not, and the
+//!     range is published rather than a favourable end of it. That is
+//!     what n=7 samples per point across three processes buys over n=1:
+//!     the ability to say the residual is stable rather than to hope it
+//!     is, and to say WHERE it is not.
+//!
+//!     THE FIGURES ABOVE ARE DERIVED FROM THE ARTIFACT, NOT MAINTAINED
+//!     BY HAND. `tools/doc_measurement_drift_gate_test.zig` parses this
+//!     table and the sweep rows of `rss-adjudication.txt` and fails
+//!     `zig build test` if they disagree. Round 8 regenerated that
+//!     artifact and did not touch this file, so both of this module's
+//!     residency tables drifted — and disagreed with EACH OTHER at
+//!     1 MiB / ws=8. The gate exists so a regeneration cannot leave a
+//!     shipped table behind again.
 //!
 //!     THE ROUND-4 BOUND WAS WRONG. This file claimed the retention is
 //!     "at most `DECOMMIT_HOT_RESERVE` stacks' committed depth,
@@ -462,11 +483,30 @@ const CACHE_RETAIN_CEILING: u32 = 256;
 ///
 /// The earlier claim went further — "independent of how many stacks the
 /// pool ever caches" — and that half is FALSE, measured across working
-/// sets 1..16 at both production sizes (`p014_rss_measure.zig`):
+/// sets 1..16 at both production sizes (`p014_rss_measure.zig`, three
+/// runs, 7 paired samples per point; each cell is the RANGE over the
+/// three runs, so no single run's end is published as settled):
 ///
-///   stack size   ws=1      ws=2      ws=4      ws=8      ws=16
-///      256 KiB  262144 B  524288 B  524288 B  540696 B   540696 B
-///        1 MiB  573440 B 1163288 B 1163288 B 1212464 B  1261592 B
+///   BEGIN P0-14 RESIDENCY TABLE (rss-adjudication.txt)
+///   working set   256 KiB stack        1 MiB stack
+///             1   262144 B             573440 B
+///             2   524288 B             1163288 B
+///             3   524288 B             1163288 B
+///             4   524288 B             1163288 B
+///             6   524288 B             1179672 B
+///             8   540696 B             1196056-1212464 B
+///            12   540696 B             1228824-1245232 B
+///            16   540696 B             1261592-1278000 B
+///   END P0-14 RESIDENCY TABLE
+///
+/// This is THE SAME TABLE the module doc above publishes, in the same
+/// shape, because round 8 regenerated the artifact and updated neither:
+/// the two drifted apart and CONTRADICTED each other at 1 MiB / ws=8,
+/// where this one said 1212464 B and the other said 1196056 B. Both are
+/// real — they are the two ends of the cross-run range, and each was
+/// published as a settled point. Both tables now state the range, and
+/// `tools/doc_measurement_drift_gate_test.zig` parses both against the
+/// artifact so a regeneration fails the build rather than the review.
 ///
 /// The 1 MiB row grows monotonically past 2 × 557056 = 1114112 B. The
 /// mechanism is `FreeNode`: it is stored IN the cached stack's own
