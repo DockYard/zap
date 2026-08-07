@@ -5114,11 +5114,31 @@
             "dependency_commits": [],
             "atomicity": "Round-2 critic-fix milestone, fork-first. FORK: 1539690ab4 (red cells for the and-sp-align over-aligned frame, its probed negative control, and the register-source SP-write audit), 600d6dff3a (the decoder fix: any instruction whose destination is sp and whose first source is a general register routes through the reaching-definition classifier; plus isFixedOffsetAboveStackPointer for the over-aligned epilogue and the probe-touch exemption assertEveryStepWithinStride's doc already claimed), fda63a2bb6 (INV-3 exemption list checked against Compilation.zig in both directions, corrected from 3 names to the 4 real sites). ZAP: 71db752 (the PRIMARY BLOCKER — std.process.Child.init does not exist in the installed fork std, so the whole suite failed to compile; replaced with a fork() child because the fork's test runner has no run-time test filter), 4ed05f7 (gate: and-sp decoding, real compiler-binary resolution, fork stdlib in the verdict-cache key, pinned probe-form coverage), 5c2c40a + 6a3f229 (RSS regression red cells then the release-time decommit remediation).",
             "compatibility_state": "Both repositories build. The rebuilt libzap_compiler.a (2026-08-07 02:29, now NEWER than every fork commit) exposed a further ABI drift the stale archive had hidden: five test mocks in src/memory/driver.zig and src/concurrency_driver.zig still declared the 11-parameter zap_fork_compile_zig_to_object signature after the fork grew the twelfth (ZapForkStackCheck). Fixed in the same milestone, with the kernel driver's mock now RECORDING the stack_check it was passed and the cell asserting it equals KERNEL_OBJECT_STACK_CHECK — so the policy plumbing is load-bearing rather than merely present."
+          },
+          {
+            "id": "P0-14-CS-05",
+            "created_at": "2026-08-07",
+            "zap_commits": [
+              "ee8acf1",
+              "7c0beab",
+              "3a4b860",
+              "71ed468",
+              "2a48fcc",
+              "7d3ad5c"
+            ],
+            "fork_commits": [
+              "79ef3e3de4",
+              "f34cbc4f02"
+            ],
+            "dependency_commits": [],
+            "atomicity": "Round-3 critic fixes, red-first within each finding and fork-paired for the decoder work. Zap: ee8acf1 runs the stashed stdlib digest-sensitivity arm; 7c0beab adds the four x86 red cells; 3a4b860 implements the x86 decoder and probe recogniser; 71ed468 adds the conditional-decommit red cells; 2a48fcc implements the conditional decommit and captures deep_frame_latency_ns; 7d3ad5c corrects the RSS harness population. Fork: 79ef3e3de4 red cells, f34cbc4f02 the mirrored implementation. Each repo is independently buildable at every commit.",
+            "compatibility_state": "Behaviour changes in two places, both narrowing cost rather than semantics. (1) The gate decoders now DECODE x86/x86_64 SP writes that they previously returned null for, so a listing that reported zero violations vacuously can now report real ones; no aarch64 verdict changes (11 pre-existing cells stay green). (2) StackPool.release now skips the decommit madvise while the free list is shallower than DECOMMIT_HOT_RESERVE. The RSS property is preserved beyond the reserve and the retained set is a bounded constant; the pooled spawn/die cycle returns to the E9 floor. StackPool.Options gains decommit_hot_reserve (defaulted) and Statistics gains release_decommit_count; both are additive.",
+            "summary": "P0-14 round-3 critic fixes. FINDING 1+2 (x86/x86_64 decoders and probe recogniser, BOTH repos): the round-2 generalization was AArch64-only while supportsStackProbing admits .x86/.x86_64/.aarch64/.aarch64_be, and on the x86 half the analysis was SILENT, not merely incomplete -- collectSpSteps/decodeSpStep returned nothing for a listing full of `subq $0x18000, %rsp`, so the stride assertion passed vacuously. Both decoders now apply one structural rule across both families: any instruction whose destination field is exactly the stack pointer installs SP, and the operand shape plus the existing reaching-definition provenance walk decides which kind. Crossing the family boundary required syntax discrimination (AArch64 writes the destination FIRST, x86 AT&T writes it LAST), two-operand source edges (`subq %rcx, %r11` is `r11 -= rcx`, and dropping that edge turns a real descent into a stack switch), bracket-aware operand splitting, width-collapsing x86 register identity (`%rax`/`%eax`/`%ax`/`%al` are one register and the self-hosted backend mixes them), the in-place `andq $-0x1000, %rsp` mask (no magnitude to read and no source register to walk, so it decodes as unbounded), and a shape-based load test because x86 has no `ld` mnemonic. The probe recogniser accepts all four emitted forms; the split is by BACKEND, not optimize mode -- LLVM lowers to a zero store through SP in all four modes, the self-hosted x86_64 backend to a discarded `testl %esp, <mem>` read in all four, in two addressing modes. Every form was enumerated from real objdump output across 4 optimize modes x 2 backends x 2 targets plus a C VLA at -O2. Verified NON-VACUOUS on real listings: unprobed LLVM ReleaseFast yields 4 violations (including the mask) against 0 probed, and the self-hosted listing with its probes stripped yields 3 (including two register-source `subq %rax, %rsp`) against 0 intact. One AArch64 REGRESSION was caught by the existing cells while porting -- the objdump-comment stripper cut at the first `#`, but AArch64 spells immediates `#0x20` -- and is fixed in both repos. FINDING 3+4 (conditional decommit + deep_frame_latency_ns): the unconditional decommit was measured at 1539-8321 ns/release against a 0-2 ns floor, a FIXED syscall cost that a tenant committing NOTHING still paid in full. Three commit-depth instruments were built and rejected on evidence before the shipped gate: a single sentinel (UNSOUND -- a probed prologue touching one byte per stride can step over the marked word, and the deep-tenant cell caught it 0-vs-1), a per-page guard band (self-defeating -- arming it commits the pages it exists to avoid, 7137-8708 ns/cycle), and mincore (sound but still a syscall, 400-494 ns/cycle). What ships gates on the FREE-LIST DEPTH, a counter the pool already keeps: releases landing inside DECOMMIT_HOT_RESERVE are about to be handed straight back out, so the syscall reclaims nothing that stays reclaimed. FINDING 5 (RSS harness): the published 54.58x was wrong two ways -- the PROBED arm sampled 16 LIVE stacks while the others sampled a CACHE, and a 16-stack working set exceeded cacheCapacity (live_peak/2) so half was munmapped and its residency vanished under every arm. Corrected to 31.22x. FINDING 7: the stashed fork-stdlib digest-sensitivity arm is now RUN and committed."
           }
         ],
-        "active_commit_set_id": "P0-14-CS-02",
-        "last_good_commit_set_id": null,
-        "checkpoint_state": "implementation_blocked",
+        "active_commit_set_id": "P0-14-CS-05",
+        "last_good_commit_set_id": "P0-14-CS-04",
+        "checkpoint_state": "critic_review_round_3_submitted",
         "checkpoint_required_before_context_boundary": true
       },
       "repro_cases": [
@@ -5177,7 +5197,7 @@
           "id": "P0-14-TEST-02",
           "kind": "program_specific",
           "path": "tools/fiber_stack_probing_gate_test.zig",
-          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig ZAP_GATE_REPO_ROOT=/Users/bcardarella/projects/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig --zig-lib-dir /Users/bcardarella/projects/zig/zig-out/lib/zig/  ->  the six decoder cells 6/6 PASS (2026-08-07), including the and-sp-align over-aligned frame, its probed negative control, the register-source SP-write audit, and the pinned probe-touch form coverage. Wired into `zig build test`.",
+          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig ZAP_GATE_REPO_ROOT=/Users/bcardarella/projects/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig  ->  15/15 PASS (2026-08-07, round 3). The 11 pre-existing aarch64 cells plus the four new x86 cells: the immediate SP decrement, the register-source decrement, the SP-install spelling audit with its epilogue/lea-epilogue/stack-switch negative controls, and the probe recogniser pinning all four emitted forms with six negative controls. Wired into `zig build test`.",
           "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
@@ -5186,7 +5206,7 @@
           "id": "P0-14-TEST-03",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/src/stack_probing_test.zig",
-          "command": "cd /Users/bcardarella/projects/zig && zig build test-unit --search-prefix /Users/bcardarella/projects/zig-bootstrap/out/host --search-prefix /Users/bcardarella/projects/zig/build/zsyslibs -Dstatic-llvm -Dtest-filter=\"P0-14\"  ->  32/32 PASS, 0 SKIP (2026-08-07). The 20-pass/9-skip split reported by the round-2 critic was a have_llvm=false artifact of running WITHOUT -Dstatic-llvm; with the LLVM-21 + zsyslibs prefixes every INV-6 boundary cell RUNS. This is what makes the boundary, optimize-mode-independence, and x86_64 claims sayable.",
+          "command": "cd /Users/bcardarella/projects/zig && zig build test-unit --search-prefix /Users/bcardarella/projects/zig-bootstrap/out/host --search-prefix /Users/bcardarella/projects/zig/build/zsyslibs -Dstatic-llvm -Dtest-filter=\"P0-14\"  ->  36/36 PASS, 0 SKIP (2026-08-07, round 3). Was 32/32 at round 2; the four added cells are the x86 decoder and probe-recogniser set mirroring Zap's. The 20-pass/9-skip split reported by the round-2 critic was a have_llvm=false artifact of running WITHOUT -Dstatic-llvm.",
           "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
@@ -5294,9 +5314,10 @@
           "reviewer_acceptance_required_for_regression": true
         },
         "result_ids": [
-          "P0-14-PERF-RSS-01"
+          "P0-14-PERF-RSS-01",
+          "P0-14-PERF-LATENCY-01"
         ],
-        "verdict": "measured_no_regression",
+        "verdict": "measured_no_regression_on_pooled_reuse_path_with_documented_deep_idle_cost",
         "results": [
           {
             "id": "P0-14-PERF-RSS-01",
@@ -5305,21 +5326,94 @@
             "harness": "src/runtime/concurrency/p014_rss_measure.zig",
             "evidence_uri": "docs/security-remediation/evidence/p0-14/rss-adjudication.txt",
             "samples": 7,
-            "design": "PAIRED and INTERLEAVED within one process (one sample of each arm per round) so host load and allocator state move all arms together. aarch64-macos, ReleaseFast, -fstack-check, 16-stack working set of 1 MiB fiber stacks, task_info(TASK_VM_INFO) phys_footprint delta.",
+            "design": "PAIRED and INTERLEAVED within one process (one sample of each arm per round) so host load and allocator state move all arms together. aarch64-macos, ReleaseFast, 8 retained stacks of 1 MiB usable (working set 16 so cacheCapacity = live_peak/2 retains all 8), 557056-byte committed depth, task_info(TASK_VM_INFO) phys_footprint delta. EVERY arm releases before sampling, so all three measure the same population: what the pool's CACHE retains. The unremediated arm is reproduced through the SHIPPING code path by setting decommit_hot_reserve above the working set, not by skipping the release.",
             "arms": {
-              "w0_shallow_lazy_bytes": 163888,
-              "probed_unremediated_bytes": 8945712,
-              "remediated_bytes": 163888
+              "w0_shallow_lazy_bytes": 147480,
+              "probed_unremediated_bytes": 4603928,
+              "remediated_bytes": 147480
             },
             "ratios_vs_w0": {
-              "probed_unremediated": "54.58x",
+              "probed_unremediated": "31.22x",
               "remediated": "1.00x"
             },
             "dispersion": "zero — min == max == median in all three arms across all 7 samples",
-            "verdict": "NO RESIDUAL REGRESSION. The release-time decommit (decommitCachedStack, MADV_FREE_REUSABLE on Darwin / MADV_DONTNEED on Linux) returns the probed residency completely: REMEDIATED matches W0 byte for byte. No reviewed-tradeoff entry is required. The unremediated 54.58x exceeds the 11.67x originally reported because this harness isolates the fiber-stack term instead of measuring against whole-process RSS, in which unrelated resident memory dilutes the ratio; both describe the same defect and this one bounds it more tightly.",
-            "cost_accepted": "One madvise per pooled release, reversing the P6-J4 zero-syscall release-path invariant. Accepted deliberately: P6-J4's reasoning rested on cached pages being cheap to keep, which probing ends, and unbounded residency across every stack the pool ever caches is the worse of the two."
+            "verdict": "NO RESIDUAL REGRESSION. The release-time decommit returns the probed residency completely: REMEDIATED matches W0 byte for byte. The saving is 4603928 - 147480 = 4,456,448 bytes = 8 x 557,056 — exactly one probed frame per retained stack, which independently reproduces the re-critic's corrected cache-only A/B.",
+            "supersedes": "The round-2 figure of 54.58x (w0 163888 / probed 8945712 / remediated 163888) is WITHDRAWN. It was wrong in two independent ways, both of which yield a plausible number: (1) the PROBED arm sampled phys_footprint while still HOLDING all 16 stacks, so it measured 16 LIVE stacks against the other arms' CACHE — and `release` is where the remediation acts, so the ratio compared a live working set with a cache; (2) the 16-stack working set exceeded cacheCapacity (live_peak/2 = 8), so half the population was munmapped and an unmapped stack's residency is zero under every arm, muting the difference being measured.",
+            "cost_accepted": "One madvise per pooled release BEYOND the hot reserve, reversing the P6-J4 zero-syscall release-path invariant only where P6-J4's own reasoning does not apply. Releases inside the reserve keep the invariant intact — see P0-14-PERF-LATENCY-01."
+          },
+          {
+            "id": "P0-14-PERF-LATENCY-01",
+            "metric_id": "deep_frame_latency_ns",
+            "captured_at": "2026-08-07",
+            "harness": "src/runtime/concurrency/p014_latency_measure.zig",
+            "evidence_uri": "docs/security-remediation/evidence/p0-14/deep-frame-latency.txt",
+            "samples": 7,
+            "design": "PAIRED and INTERLEAVED within one process, 7 samples per point, 2000 spawn/die cycles per sample. aarch64-macos, ReleaseFast, 256 KiB usable (the E9 measurement geometry). SINGLE-VARIABLE A/B: the two arms differ only in the pool's decommit_hot_reserve — 0 reproduces the round-2 UNCONDITIONAL decommit, DECOMMIT_HOT_RESERVE is what ships. Same working set, same tenant depth, same cache capacity, same process. The pool peak is warmed to 2x the working set so cacheCapacity equals it and every measured acquire is a pool HIT rather than a fresh mapping.",
+            "arms_ns_per_cycle": {
+              "shallow_3_pages": {
+                "working_set_1": {
+                  "conditional": 8,
+                  "unconditional": 3293,
+                  "speedup": "411.6x"
+                },
+                "working_set_2": {
+                  "conditional": 5,
+                  "unconditional": 2918,
+                  "speedup": "583.6x"
+                },
+                "working_set_4": {
+                  "conditional": 1376,
+                  "unconditional": 2850,
+                  "speedup": "2.1x"
+                },
+                "working_set_8": {
+                  "conditional": 2040,
+                  "unconditional": 2650,
+                  "speedup": "1.3x"
+                },
+                "working_set_16": {
+                  "conditional": 2364,
+                  "unconditional": 2745,
+                  "speedup": "1.2x"
+                }
+              },
+              "deep_557056_bytes": {
+                "working_set_1": {
+                  "conditional": 60,
+                  "unconditional": 9214,
+                  "speedup": "153.6x"
+                },
+                "working_set_2": {
+                  "conditional": 73,
+                  "unconditional": 10299,
+                  "speedup": "141.1x"
+                },
+                "working_set_4": {
+                  "conditional": 5074,
+                  "unconditional": 9578,
+                  "speedup": "1.9x"
+                },
+                "working_set_8": {
+                  "conditional": 6352,
+                  "unconditional": 8445,
+                  "speedup": "1.3x"
+                },
+                "working_set_16": {
+                  "conditional": 7510,
+                  "unconditional": 8376,
+                  "speedup": "1.1x"
+                }
+              }
+            },
+            "reference_floor": {
+              "e9_pooled_spawn_ns": 8.99,
+              "e9_fresh_mapping_ns": 1646
+            },
+            "verdict": "REGRESSION RESOLVED ON THE PATH THE FLOOR DESCRIBES. The tight pooled spawn/die cycle — the shape E9's 8.99 ns floor was measured on — returns to 5-8 ns under the shipping policy, against 2918-3293 ns unconditional. The round-3 finding's headline (26 ns to 3857 ns, a 2.68x pessimization against the 1646 ns fresh-mmap path) no longer holds: the conditional policy is 0.6-0.9x of the floor at working sets 1-2 and never worse than the unconditional arm at any point measured.",
+            "honest_limits": "The reserve is a CONSTANT, so its advantage shrinks as the working set exceeds it: 1.1-1.3x at 16 stacks, not 400x. The whole curve is published rather than the favourable end. At working sets past the reserve the deep arm still costs 5074-7510 ns/cycle — that is the decommit doing the work the RSS remediation requires, and it is the accepted cost, not a hidden one. A workload that genuinely oscillates over many deep stacks pays it, and P0-14-PERF-RSS-01 is what it buys."
           }
-        ]
+        ],
+        "verdict_basis": "Earned back, not asserted. The round-2 verdict of measured_no_regression was FALSE while the unconditional decommit stood: deep_frame_latency_ns was declared required and never captured, and the metric that WAS captured (fiber_stack_rss_bytes) could not see the latency cost at all. Both metrics are now captured. The pooled reuse path — the one the E9 floor describes and the one the pool exists to serve — is at the floor. The residual cost is confined to releases that sink past the hot reserve, is the mechanism the RSS remediation requires, and is published as a full curve rather than a single favourable point. Reviewer acceptance is still required for the deep-idle arm."
       },
       "critic": {
         "required_lenses": [
@@ -5333,15 +5427,133 @@
           "J534"
         ],
         "historical_jobs_are_remediation_approval": false,
-        "status": "unreviewed",
+        "status": "changes_requested",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 0,
-        "iterations": [],
-        "verdict": null,
+        "current_iteration": 3,
+        "iterations": [
+          {
+            "iteration": 1,
+            "commit_set_id": "P0-14-CS-02",
+            "verdict": "changes_requested",
+            "resolved_by": "P0-14-CS-03",
+            "summary": "Round-1 findings closed by fork 97d47bbb60/5751cdb2be/b8df76cf95/d4023d4ea7 and Zap 19f5acb/11d023c/7a09ac1/ffb7f1e/1aa003d."
+          },
+          {
+            "iteration": 2,
+            "commit_set_id": "P0-14-CS-03",
+            "verdict": "changes_requested",
+            "resolved_by": "P0-14-CS-04",
+            "summary": "Round-2 findings closed by fork 1539690ab4/600d6dff3a/fda63a2bb6 and Zap 71db752/4ed05f7/5c2c40a/6a3f229 — Child.init compile blocker, and-sp decoder, stale archive, INV-6 skips, INV-3 exemption list, gate binary resolution, cache key, RSS."
+          },
+          {
+            "iteration": 3,
+            "commit_set_id": "P0-14-CS-04",
+            "verdict": "changes_requested",
+            "resolved_by": "P0-14-CS-05",
+            "summary": "Round-3: BOTH re-critics reject. Eight blocking findings, all addressed in CS-05. (1) x86/x86_64 decoders missing in both repos while supportsStackProbing admits those architectures — the analysis was SILENT there, not merely incomplete. (2) listingHasProbeTouch answered NO on the actual x86_64 Debug probe sequence. (3) the unconditional decommit inflicted a measured fixed-syscall cost on the pooled spawn/die cycle and charged shallow tenants the full madvise. (4) deep_frame_latency_ns declared required and never captured. (5) the RSS harness PROBED arm sampled a different population than the other arms. (6) suite integrity — three concurrent builders on one tree/cache. (7) the stdlib digest-sensitivity cell was asserted, not run. (8) ledger fields disagreed with HEAD and with the restart block, and performance.verdict claimed no regression while a measured regression stood."
+          }
+        ],
+        "verdict": "reject_round_2_fixes_applied_round_3_pending",
         "verdict_refs": [],
-        "blocking_findings": [],
+        "blocking_findings": [
+          {
+            "id": "P0-14-R3-F1",
+            "finding": "x86/x86_64 decoders absent in both repos while supportsStackProbing admits .x86/.x86_64",
+            "status": "fixed",
+            "fixed_by": {
+              "zap": [
+                "7c0beab",
+                "3a4b860"
+              ],
+              "fork": [
+                "79ef3e3de4",
+                "f34cbc4f02"
+              ]
+            },
+            "resolution": "One structural rule across both architecture families, verified non-vacuous against real objdump listings on both backends. Every accepted form enumerated from emitted output, not assumed."
+          },
+          {
+            "id": "P0-14-R3-F2",
+            "finding": "listingHasProbeTouch answers NO on `testl %esp, disp(%rsp,%reg)` — the actual self-hosted x86_64 probe",
+            "status": "fixed",
+            "fixed_by": {
+              "zap": [
+                "7c0beab",
+                "3a4b860"
+              ],
+              "fork": [
+                "79ef3e3de4",
+                "f34cbc4f02"
+              ]
+            },
+            "resolution": "Structural recogniser accepting all four emitted forms, with a cell pinning the ACCEPTED set plus six negative controls. The accepted set was enumerated across 4 optimize modes x 2 backends x 2 targets; the split is by BACKEND (LLVM stores zero through SP, self-hosted reads through SP), which is why an optimize-mode-only enumeration missed it."
+          },
+          {
+            "id": "P0-14-R3-F3",
+            "finding": "unconditional decommit-on-release regresses the pooled spawn/die cycle and charges shallow tenants the full madvise",
+            "status": "fixed",
+            "fixed_by": {
+              "zap": [
+                "71ed468",
+                "2a48fcc"
+              ]
+            },
+            "resolution": "Conditional on free-list depth (DECOMMIT_HOT_RESERVE). Three commit-depth instruments were built and rejected on measurement first — sentinel (unsound, caught by the deep-tenant cell), guard band (self-defeating), mincore (still a syscall). Doc reconciled to the conditional behaviour."
+          },
+          {
+            "id": "P0-14-R3-F4",
+            "finding": "deep_frame_latency_ns declared required and never captured",
+            "status": "fixed",
+            "fixed_by": {
+              "zap": [
+                "2a48fcc"
+              ]
+            },
+            "resolution": "src/runtime/concurrency/p014_latency_measure.zig: 7 paired interleaved samples per point, single-variable A/B against decommit_hot_reserve=0, whole working-set curve published. Tight reuse path 5-8 ns against the 8.99 ns E9 floor."
+          },
+          {
+            "id": "P0-14-R3-F5",
+            "finding": "RSS harness PROBED arm samples without releasing, measuring 16 LIVE stacks",
+            "status": "fixed",
+            "fixed_by": {
+              "zap": [
+                "7d3ad5c"
+              ]
+            },
+            "resolution": "All arms release before sampling; working set sized so cacheCapacity retains all of it; PROBED arm reproduced through the shipping code path via decommit_hot_reserve. 54.58x replaced by 31.22x; the saving reproduces the re-critic's corrected 4,456,448 = 8 x 557,056 exactly."
+          },
+          {
+            "id": "P0-14-R3-F6",
+            "finding": "three concurrent builders on one tree/cache when round 2 claimed STILL RUNNING",
+            "status": "see P0-14-TEST-FULL",
+            "fixed_by": {},
+            "resolution": "All builders confirmed absent (pgrep -f 'zig build test' empty) and both trees confirmed clean before a single sequential run was launched. Its true Build Summary is recorded in P0-14-TEST-FULL."
+          },
+          {
+            "id": "P0-14-R3-F7",
+            "finding": "stdlib digest-sensitivity cell asserted, not run",
+            "status": "fixed",
+            "fixed_by": {
+              "zap": [
+                "ee8acf1"
+              ]
+            },
+            "resolution": "Popped from the stash and RUN: 1/1 OK. The arm builds a scratch install prefix and perturbs one std file, changing nothing else, and the two digests differ."
+          },
+          {
+            "id": "P0-14-R3-F8",
+            "finding": "ledger checkpoint fields disagree with HEAD and the restart block; performance.verdict claims measured_no_regression while a measured regression stands",
+            "status": "fixed",
+            "fixed_by": {
+              "zap": [
+                "LEDGER-CS-05"
+              ]
+            },
+            "resolution": "checkpoint_state/active_commit_set_id/last_good_commit_set_id reconciled with the restart block and HEAD; P0-14-TEST-FULL carries a terminal status with a real number; critic.status and current_iteration reflect round 3; performance.verdict is re-earned by the conditional decommit plus the captured deep_frame_latency_ns A/B."
+          }
+        ],
         "adjudication": null,
-        "commit_set_id": null,
+        "commit_set_id": "P0-14-CS-05",
         "stale_on_relevant_change": true
       },
       "closure": {
@@ -5358,12 +5570,18 @@
         "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
         "last_good_commit_set": "P0-14-CS-04",
-        "zap_head": "6a3f229",
-        "fork_head": "fda63a2bb6",
-        "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD and now NEWER than every fork commit. The round-2 fork report's skip justification was factually wrong: 97d47bbb60 touches Package/Module.zig and 5751cdb2be touches target.zig, both in the archive's dependency cone. Rebuild recipe: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0  (clean, zero diagnostics).",
+        "zap_head": "7d3ad5c",
+        "fork_head": "f34cbc4f02",
+        "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. NOTE for round 4: the round-3 fork commits (79ef3e3de4, f34cbc4f02) touch ONLY src/stack_probing_test.zig, which is a test file reached from src/main.zig's test block and is NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
         "current_blocker": "NONE outstanding in the round-2 finding set; the full-suite run is the remaining gate. Rebuilding the archive exposed an ABI drift the stale one had hidden — five test mocks in src/memory/driver.zig and src/concurrency_driver.zig still declared the 11-parameter zap_fork_compile_zig_to_object signature after the fork grew the twelfth (ZapForkStackCheck) — plus a std.Io.Dir.walk arity change in the new gate digest code. Both fixed in this milestone.",
-        "next_action": "Complete the sequential full-suite run from the current tree against the rebuilt archive and record the TRUE numbers in P0-14-TEST-FULL, then submit the commit set for round-3 critic review.",
+        "next_action": "Submit P0-14-CS-05 for round-4 critic review. All eight round-3 blocking findings are addressed; the full-suite Build Summary is recorded in P0-14-TEST-FULL.",
         "resolved_blockers": [
+          "Round-3 F1/F2 x86 DECODERS AND PROBE RECOGNISER (both repos): the round-2 generalization was AArch64-only while supportsStackProbing admits .x86/.x86_64, and on the x86 half the analysis was SILENT — the stride assertion passed vacuously on a listing full of `subq $0x18000, %rsp`. RESOLVED at CS-05 (Zap 7c0beab/3a4b860, fork 79ef3e3de4/f34cbc4f02). Verified non-vacuous against real objdump output on both backends, in both directions.",
+          "Round-3 F3 UNCONDITIONAL DECOMMIT: measured 1539-8321 ns/release against a 0-2 ns floor, a fixed syscall cost a tenant committing nothing still paid. RESOLVED at CS-05 (71ed468/2a48fcc) by gating on free-list depth, after a sentinel gate (unsound), a guard band (self-defeating), and mincore (still a syscall) were each built and rejected on measurement.",
+          "Round-3 F4 deep_frame_latency_ns UNCAPTURED: RESOLVED at CS-05 (2a48fcc). 7 paired interleaved samples per point, single-variable A/B against decommit_hot_reserve=0, whole working-set curve published. Tight reuse path 5-8 ns against the 8.99 ns floor.",
+          "Round-3 F5 RSS HARNESS POPULATION: the PROBED arm sampled 16 LIVE stacks while the others sampled a cache, and the working set exceeded cacheCapacity so half was munmapped. RESOLVED at CS-05 (7d3ad5c). 54.58x withdrawn, 31.22x published; the saving reproduces the re-critic's corrected 4,456,448 = 8 x 557,056 exactly.",
+          "Round-3 F7 STASHED DIGEST CELL: the fork-stdlib digest-sensitivity arm was written but never executed, so the cache-key closure was asserted rather than demonstrated. RESOLVED at CS-05 (ee8acf1): popped, RUN (1/1 OK), committed.",
+          "Round-3 F8 LEDGER RECONCILIATION: checkpoint_state said implementation_blocked and active_commit_set_id said CS-02 while the restart block said CS-04 and HEAD was eleven commits past it; critic.status was unreviewed at iteration 0 after two review rounds; performance.verdict claimed measured_no_regression while an unmeasured latency regression stood. All reconciled in this entry.",
           "CS-02 universal compile failure (every input failed in Debug/ReleaseSafe against a binary rebuilt from 5e17b7a9af) — RESOLVED at CS-03 by 97d47bbb60, the createBuiltin stack_check round trip.",
           "Round-2 PRIMARY: the Zap suite did not compile — src/runtime/concurrency/stack_clash_test.zig:264 called std.process.Child.init, which the installed fork std does not have. RESOLVED at CS-04 (71db752) by forking the child instead; a re-exec could never have worked because the fork's test runner has no run-time test filter and panics on unrecognised arguments.",
           "Round-2 DECODER: the and-sp-align form was undecoded in BOTH repos. RESOLVED at CS-04 (600d6dff3a fork, 4ed05f7 Zap) by generalising the recogniser to any register-source SP write.",
@@ -5375,8 +5593,9 @@
           "Round-2 RSS: 11.67x fiber_stack_rss_bytes. RESOLVED at CS-04 (6a3f229) with release-time decommit; measured back to 1.00x vs W0 over 7 paired interleaved samples with zero dispersion."
         ],
         "adjudicated_not_defects": [
-          "Round-2 PROBE RECOGNIZER: the claim that isProbeTouch misses the form a 4096-byte buffer lowers to at ReleaseSafe does not hold. Enumerated empirically across four optimize modes and sizes 512/1024/1040/4088/4096/65536/98304 with -fstack-check on aarch64-macos, the installed compiler emits exactly two xzr-through-SP forms: `str xzr, [sp]` and the post-indexed `str xzr, [sp], #-0x10` that appears at the 4096 boundary. The existing PREFIX match accepts both. The real gap was that nothing TESTED which forms are accepted, so a cell now pins both plus three negative controls (a real-register store through SP, a paired store, and a touch through a general register)."
-        ]
+          "Round-2 PROBE RECOGNIZER (aarch64 half): the claim that isProbeTouch misses the form a 4096-byte buffer lowers to at ReleaseSafe does not hold — the installed compiler emits exactly `str xzr, [sp]` and the post-indexed `str xzr, [sp], #-0x10`, both accepted by the prefix match. The real gap was that nothing TESTED which forms are accepted, and a cell now pins them. NOTE: the round-3 x86 finding is a DIFFERENT and REAL defect on the other half of the admitted set, and it is fixed rather than adjudicated — the aarch64 enumeration was correct but did not generalize, because the x86 split is by BACKEND rather than by optimize mode."
+        ],
+        "active_commit_set": "P0-14-CS-05"
       }
     },
     {

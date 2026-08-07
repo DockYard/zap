@@ -1,31 +1,65 @@
-W0 (shallow, lazy)       n=7  median=163888  min=163888  max=163888
-PROBED (no remediation)  n=7  median=8945712  min=8945712  max=8945712
-REMEDIATED (decommit)    n=7  median=163888  min=163888  max=163888
+W0 (shallow, lazy)       n=7  median=147480  min=147480  max=147480
+PROBED (no remediation)  n=7  median=4603928  min=4603928  max=4603928
+REMEDIATED (decommit)    n=7  median=147480  min=147480  max=147480
 
-ratios vs W0 median (163888 bytes):
-  PROBED     8945712 bytes  54.58x
-  REMEDIATED 163888 bytes  1.00x
+ratios vs W0 median (147480 bytes):
+  PROBED     4603928 bytes  31.22x
+  REMEDIATED 147480 bytes  1.00x
 
 Harness: src/runtime/concurrency/p014_rss_measure.zig
-Build:   zig build-exe ... -OReleaseFast -fstack-check -lc
+Build:   zig run ... -OReleaseFast
 Host:    aarch64-macos (Darwin), 16 KiB pages
-Metric:  task phys_footprint delta attributable to a 16-stack working set
-         of 1 MiB fiber stacks, sampled via task_info(TASK_VM_INFO).
+Metric:  task phys_footprint delta attributable to what the pool's CACHE
+         retains, sampled via task_info(TASK_VM_INFO).
 Design:  7 samples, PAIRED and INTERLEAVED within one process (one sample
          of each arm per round), so host load and allocator state move all
          three arms together rather than biasing one.
+
+Population: 8 retained stacks of 1 MiB usable. The working set is 16 —
+twice the retained count — because `cacheCapacity` is `live_peak / 2`, so
+that is what makes the cache able to hold the whole released set.
 
 Arms:
   W0          shallow tenants (3 pages touched near the top) — the
               pre-probing residency of a lazily-paged stack.
   PROBED      the crypto.tls.Server.init geometry (557056 bytes, every
-              stride touched, which is what makes the guard reachable)
-              retained in the pool cache — the posture WITHOUT the
-              release-decommit remediation.
-  REMEDIATED  the same probed depth, released through `release`, which
-              now calls `decommitCachedStack`.
+              stride touched, which is what makes the guard reachable),
+              released with the decommit DISABLED — the posture WITHOUT
+              the remediation, reproduced through the shipping code path
+              by raising `decommit_hot_reserve` above the working set
+              rather than by skipping the release.
+  REMEDIATED  the same probed depth released with the decommit ENABLED.
+
+EVERY arm releases before sampling, so all three measure the same
+population.
 
 Verdict: the remediation returns the probed residency completely.
-REMEDIATED matches W0 byte-for-byte (163888 vs 163888, 1.00x) across all
-7 samples with zero dispersion. NO residual regression remains, so no
-reviewed-tradeoff entry is required.
+REMEDIATED matches W0 byte-for-byte (147480 vs 147480, 1.00x) across all
+7 samples with zero dispersion.
+
+  saving = 4603928 - 147480 = 4,456,448 bytes = 8 x 557,056
+
+which is exactly one probed frame per retained stack — an independent
+reproduction of the re-critic's corrected cache-only A/B.
+
+--------------------------------------------------------------------------
+WITHDRAWN: the round-2 figures
+
+  W0 163888 / PROBED 8945712 / REMEDIATED 163888, published as 54.58x.
+
+That measurement was wrong in two independent ways, and each on its own
+produces a plausible-looking number:
+
+  1. THE ARMS MEASURED DIFFERENT POPULATIONS. The PROBED arm sampled
+     phys_footprint while still HOLDING all 16 stacks, so it measured 16
+     LIVE stacks; the other two sampled after releasing, measuring a
+     CACHE. `release` is where the remediation acts, so the ratio
+     compared a live working set against a cache and conflated the two.
+
+  2. THE WORKING SET DID NOT FIT THE CACHE. With `cacheCapacity` =
+     live_peak/2, a 16-stack working set retains 8 and munmaps the rest —
+     and an unmapped stack's residency is zero under every arm, which
+     mutes exactly the difference the arms exist to show.
+
+Both are corrected above. The defect being described is the same one; this
+measurement bounds it correctly.

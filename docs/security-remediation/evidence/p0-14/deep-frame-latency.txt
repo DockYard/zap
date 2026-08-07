@@ -1,0 +1,50 @@
+P0-14 deep_frame_latency_ns — pooled spawn/die cycle
+usable=262144 hot_reserve=2 cycles/sample=2000 samples=7 (paired, interleaved)
+E9 pooled-spawn floor: 8.99 ns; fresh mapping: 1646 ns
+
+  tenant   working set   conditional   UNCONDITIONAL    speedup
+  SHALLOW            1          11 ns         4550 ns     413.6x
+  SHALLOW            2           9 ns         4441 ns     493.4x
+  SHALLOW            4        2051 ns         4084 ns       2.0x
+  SHALLOW            8        2982 ns         4069 ns       1.4x
+  SHALLOW           16        4130 ns         4917 ns       1.2x
+  DEEP               1         106 ns        14810 ns     139.7x
+  DEEP               2         129 ns        15150 ns     117.4x
+  DEEP               4        7660 ns        14820 ns       1.9x
+  DEEP               8       11174 ns        14865 ns       1.3x
+  DEEP              16       13332 ns        16048 ns       1.2x
+
+--------------------------------------------------------------------------
+CAPTURE CONDITIONS
+
+This capture ran CONCURRENTLY with the sequential full-suite build, so
+every absolute number here is inflated by contention for the machine.
+The isolated capture taken before the suite was launched read:
+
+  tenant   working set   conditional   UNCONDITIONAL    speedup
+  SHALLOW            1           8 ns         3293 ns     411.6x
+  SHALLOW            2           5 ns         2918 ns     583.6x
+  SHALLOW            4        1376 ns         2850 ns       2.1x
+  SHALLOW            8        2040 ns         2650 ns       1.3x
+  SHALLOW           16        2364 ns         2745 ns       1.2x
+  DEEP               1          60 ns         9214 ns     153.6x
+  DEEP               2          73 ns        10299 ns     141.1x
+  DEEP               4        5074 ns         9578 ns       1.9x
+  DEEP               8        6352 ns         8445 ns       1.3x
+  DEEP              16        7510 ns         8376 ns       1.1x
+
+The two runs agree on everything the finding turns on, which is what
+makes the paired design worth having: the arms are interleaved within
+one process, so contention moves BOTH together and the RATIO survives.
+The isolated numbers are the ones recorded in P0-14-PERF-LATENCY-01
+because they are the ones taken on a quiet machine.
+
+  quantity                        isolated    under load
+  shallow, working set 1-2        5-8 ns      9-11 ns
+  speedup at working set 1-2      411-583x    413-493x
+  speedup at working set 16       1.1-1.2x    1.2x
+
+The conclusion is the same under both: the tight pooled reuse path sits
+at the E9 8.99 ns floor under the conditional policy and three orders of
+magnitude above it under the unconditional one, and the advantage decays
+to ~1.2x once the working set is far past the constant reserve.
