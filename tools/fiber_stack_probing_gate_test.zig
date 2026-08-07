@@ -593,15 +593,46 @@ fn parseAddress(line: []const u8) u64 {
     return std.fmt.parseInt(u64, address_text, 16) catch 0;
 }
 
-/// Decode an AArch64 SP decrement from an objdump line, if it is one.
-/// Handles both `sub sp, sp, #0x18, lsl #12` (immediate, optionally
-/// page-shifted) and `sub sp, sp, x9` (register — a dynamic frame).
+/// Decode a DIRECT SP decrement from an objdump line, if it is one —
+/// that is, an instruction whose destination is the stack pointer and
+/// whose value is derived from the stack pointer itself, so the step
+/// size is either readable from the line or provably a runtime value.
 ///
-/// The OTHER dynamic-frame form, `mov sp, xN`, is not decodable from one
-/// line: whether it descends depends on where its source register came
-/// from. `classifyStackPointerInstall` decides that over the function's
+/// AArch64 (three-operand):
+///
+///     sub  sp, sp, #0x18, lsl #12   ; immediate, optionally shifted
+///     sub  sp, sp, x9               ; register — a dynamic frame
+///
+/// x86/x86_64 (two-operand — SP is BOTH a source and the destination):
+///
+///     subq $0x18000, %rsp           ; immediate
+///     subq %rax, %rsp               ; register — a dynamic frame
+///     subl $0x1000, %esp            ; the 32-bit spellings, identically
+///     subl %eax, %esp
+///     andq $-0x1000, %rsp           ; the over-aligned MASK, in place
+///
+/// The `and` mask is the form that makes the two-operand shape more than
+/// a naming difference. On AArch64 the over-aligned frame is
+/// `and sp, x9, #imm` — a register source, so it routes through
+/// `movIntoStackPointerSource` and the provenance classifier. On x86 the
+/// same operation is `andq $-0x1000, %rsp`: source and destination are
+/// both SP, there is no register whose provenance could be walked, and
+/// the immediate is a MASK rather than a distance. It descends by up to
+/// `align - 1` bytes with nothing touched on the way, so it is decoded
+/// as an unbounded (dynamic) step. Reading the mask as a magnitude would
+/// be worse than not decoding it.
+///
+/// The OTHER dynamic-frame form — SP installed from a general register
+/// (`mov sp, xN`, `movq %r11, %rsp`) — is not decodable from one line:
+/// whether it descends depends on where the source register came from.
+/// `classifyStackPointerInstall` decides that over the function's
 /// instruction stream, and `findGuardViolations` calls it.
 fn decodeSpStep(line: []const u8) ?SpStep {
+    if (decodeAarch64SpStep(line)) |step| return step;
+    return decodeX86SpStep(line);
+}
+
+fn decodeAarch64SpStep(line: []const u8) ?SpStep {
     const needle = "sub\tsp, sp, ";
     const sub_at = std.mem.indexOf(u8, line, needle) orelse return null;
     const operand = line[sub_at + needle.len ..];
@@ -620,6 +651,78 @@ fn decodeSpStep(line: []const u8) ?SpStep {
         .bytes = if (page_shifted) immediate << 12 else immediate,
         .text = line,
     };
+}
+
+/// True when `name` is an x86 stack-pointer register in either width.
+/// The 32-bit `%esp` and the 64-bit `%rsp` are the same architectural
+/// register; a decoder that knew only one would be blind to an entire
+/// admitted target (`.x86`).
+fn isX86StackPointer(name: []const u8) bool {
+    return std.mem.eql(u8, name, "%rsp") or std.mem.eql(u8, name, "%esp");
+}
+
+/// Strip objdump's trailing `# imm = 0x18000` annotation from an operand
+/// field. Wide x86 immediates always carry it, and parsing it as operand
+/// text would make the destination check fail on exactly the largest —
+/// most dangerous — steps.
+///
+/// The `#` must be followed by whitespace to count as a comment. That
+/// restriction is load-bearing, not defensive: AArch64 spells its
+/// IMMEDIATES with the same character (`sub sp, x29, #0x20`), so a rule
+/// of "cut at the first `#`" silently truncates every AArch64 operand
+/// list that carries one — which is most of them, including the
+/// over-aligned epilogue whose `#0x20` is what proves it restores
+/// upward rather than descending. objdump always renders the annotation
+/// as `# imm = ...`, with the space; an AArch64 immediate never has one.
+fn withoutObjdumpComment(operands: []const u8) []const u8 {
+    var search_from: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, operands, search_from, '#')) |hash| {
+        if (hash + 1 >= operands.len or std.ascii.isWhitespace(operands[hash + 1])) {
+            return std.mem.trim(u8, operands[0..hash], " \t\r");
+        }
+        search_from = hash + 1;
+    }
+    return operands;
+}
+
+/// The x86/x86_64 half of `decodeSpStep`: a two-operand instruction
+/// whose destination is exactly `%rsp`/`%esp` and whose source is the
+/// stack pointer itself.
+fn decodeX86SpStep(line: []const u8) ?SpStep {
+    const parts = splitInstruction(line) orelse return null;
+    const operands = withoutObjdumpComment(parts.operands);
+
+    const comma = std.mem.lastIndexOfScalar(u8, operands, ',') orelse return null;
+    const destination = std.mem.trim(u8, operands[comma + 1 ..], " \t\r");
+    if (!isX86StackPointer(destination)) return null;
+
+    const source = std.mem.trim(u8, operands[0..comma], " \t\r");
+
+    // `subq`/`subl` — the fixed-frame decrement. `addq`/`addl` moves SP
+    // UP (the epilogue) and is deliberately not a step.
+    if (std.mem.eql(u8, parts.mnemonic, "subq") or std.mem.eql(u8, parts.mnemonic, "subl")) {
+        if (source.len == 0) return null;
+        if (source[0] != '$') {
+            // A register source: the magnitude is a runtime value. This
+            // is the self-hosted backend's `movl $imm, %eax` /
+            // `subq %rax, %rsp` pair.
+            return .{ .address = parseAddress(line), .bytes = null, .text = line };
+        }
+        // A memory destination would have been rejected above, so what
+        // remains is a plain immediate. objdump renders negatives with a
+        // leading `-`, which cannot be a decrement magnitude.
+        if (source.len < 2 or source[1] == '-') return null;
+        const immediate = std.fmt.parseInt(u64, source[1..], 0) catch return null;
+        return .{ .address = parseAddress(line), .bytes = immediate, .text = line };
+    }
+
+    // The over-aligned MASK, rewriting SP in place. Unbounded: the
+    // immediate is an alignment mask, not a distance.
+    if (std.mem.eql(u8, parts.mnemonic, "andq") or std.mem.eql(u8, parts.mnemonic, "andl")) {
+        return .{ .address = parseAddress(line), .bytes = null, .text = line };
+    }
+
+    return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -680,12 +783,140 @@ const SpInstallKind = enum {
     descent,
 };
 
+/// Which assembly syntax an objdump line is written in.
+///
+/// The two admitted architecture families do not merely spell registers
+/// differently — they put the DESTINATION in opposite places. AArch64
+/// writes `sub x9, x9, x11` (destination first); x86 in AT&T syntax
+/// writes `subq %rcx, %r11` (destination LAST, and also a source). Every
+/// piece of the provenance walk that asks "is this field written or
+/// read" has to know which it is looking at, so the question is answered
+/// once, here, from the operand text.
+///
+/// The `%` register sigil is the discriminator: objdump prints it on
+/// every x86 register and on no AArch64 one.
+const InstructionSyntax = enum { aarch64, x86_att };
+
+fn syntaxOf(operands: []const u8) InstructionSyntax {
+    return if (std.mem.indexOfScalar(u8, operands, '%') != null) .x86_att else .aarch64;
+}
+
+/// Iterate an operand list's comma-separated FIELDS, treating a memory
+/// operand as one field however many commas it contains.
+///
+/// A naive split on ',' tears `-0x1000(%rsp,%rax)` into `-0x1000(%rsp`
+/// and `%rax)`, which makes the last field — the destination, in AT&T
+/// syntax — a fragment. The same hazard exists on AArch64 with
+/// `[sp, #0x10]`. Both bracket styles are therefore tracked.
+const OperandFieldIterator = struct {
+    text: []const u8,
+    index: usize = 0,
+
+    fn next(self: *OperandFieldIterator) ?[]const u8 {
+        if (self.index >= self.text.len) return null;
+        const start = self.index;
+        var depth: usize = 0;
+        while (self.index < self.text.len) : (self.index += 1) {
+            switch (self.text[self.index]) {
+                '(', '[' => depth += 1,
+                ')', ']' => if (depth > 0) {
+                    depth -= 1;
+                },
+                ',' => if (depth == 0) {
+                    const field = self.text[start..self.index];
+                    self.index += 1;
+                    return field;
+                },
+                else => {},
+            }
+        }
+        return self.text[start..];
+    }
+};
+
+fn operandFields(operands: []const u8) OperandFieldIterator {
+    const text = if (std.mem.indexOfScalar(u8, operands, ';')) |comment|
+        operands[0..comment]
+    else
+        operands;
+    return .{ .text = withoutObjdumpComment(text) };
+}
+
+fn operandFieldCount(operands: []const u8) usize {
+    var iter = operandFields(operands);
+    var count: usize = 0;
+    while (iter.next()) |_| count += 1;
+    return count;
+}
+
+/// The BASE register named by an operand field, whether the field is a
+/// bare register (`x9`, `%r11`) or a memory operand (`[sp, #0x10]`,
+/// `-0x1000(%rsp,%rax)`).
+fn operandBaseRegisterText(field: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, field, " \t\r!");
+    // A memory operand: the base is the first token inside the bracket.
+    if (std.mem.indexOfAny(u8, trimmed, "([")) |open| {
+        const rest = trimmed[open + 1 ..];
+        const end = std.mem.indexOfAny(u8, rest, ",)]") orelse rest.len;
+        return std.mem.trim(u8, rest[0..end], " \t\r");
+    }
+    return std.mem.trim(u8, trimmed, "[]");
+}
+
+/// True when an operand field names the stack pointer, directly or as a
+/// memory operand's base — the marker that a value is SP-derived.
+fn fieldNamesStackPointer(field: []const u8) bool {
+    const base = operandBaseRegisterText(field);
+    return std.mem.eql(u8, base, "sp") or isX86StackPointer(base);
+}
+
+/// True when an operand field is a MEMORY reference rather than a
+/// register or an immediate. On x86 there is no `ld` mnemonic to key
+/// on — a load is a `mov` whose source happens to be a memory operand —
+/// so the shape has to be read off the operand itself.
+fn fieldIsMemoryReference(field: []const u8) bool {
+    return std.mem.indexOfAny(u8, std.mem.trim(u8, field, " \t\r"), "([") != null;
+}
+
+/// True when an x86 mnemonic READS its destination as well as writing
+/// it. x86 is two-operand: `subq %rcx, %r11` computes `r11 -= rcx`, so
+/// `%r11`'s own prior value is part of the result's provenance. Losing
+/// that edge is how a genuine SP-derived descent gets mistaken for a
+/// stack switch.
+///
+/// The exceptions are the pure writers: `mov` family and `lea` compute
+/// their result entirely from the source operand.
+fn x86MnemonicReadsDestination(mnemonic: []const u8) bool {
+    if (std.mem.startsWith(u8, mnemonic, "mov")) return false;
+    if (std.mem.startsWith(u8, mnemonic, "lea")) return false;
+    return true;
+}
+
+/// True when an x86 mnemonic writes NO register — its last field is a
+/// source, not a destination.
+fn x86MnemonicWritesNothing(mnemonic: []const u8) bool {
+    const writes_nothing = [_][]const u8{
+        "cmp", "cmpq", "cmpl", "cmpw",  "cmpb",
+        "test", "testq", "testl", "testw", "testb",
+        "push", "pushq", "pushl", "jmp",  "call",
+        "callq", "ret",  "retq", "nop",  "nopl",
+        "nopw", "ud2",
+    };
+    for (writes_nothing) |name| if (std.mem.eql(u8, mnemonic, name)) return true;
+    // Conditional branches: `je`, `jne`, `jae`, `jb`, ...
+    if (mnemonic.len >= 2 and mnemonic[0] == 'j') return true;
+    return false;
+}
+
 /// The general register an instruction that INSTALLS INTO SP names as
 /// its first source, if the line is such an instruction.
 ///
-/// Structural rather than a list of mnemonics, because AArch64 writes SP
-/// from a general register in more spellings than `mov`, and each is a
-/// complete descent when its source is SP-derived:
+/// Structural rather than a list of mnemonics, because both admitted
+/// architecture families write SP from a general register in more
+/// spellings than `mov`, and each is a complete descent when its source
+/// is SP-derived.
+///
+/// AArch64:
 ///
 ///     mov  sp, x0                       ; the dynamic-frame install
 ///     orr  sp, x9, xzr                  ; `mov`'s canonical alias
@@ -693,30 +924,47 @@ const SpInstallKind = enum {
 ///     add  sp, x9, x10                  ; register-form addition
 ///     sub  sp, x29, #0x20               ; the over-aligned epilogue
 ///
-/// The `and` form is not hypothetical: `var buffer: [65536]u8
+/// x86/x86_64 (AT&T — destination LAST):
+///
+///     movq %r11, %rsp                   ; the over-aligned / VLA install
+///     movq %rbp, %rsp                   ; the epilogue restore
+///     leaq -0x8(%rbp), %rsp             ; the same, `lea` spelling
+///     addq %r11, %rsp                   ; register-form addition
+///     movl %eax, %esp                   ; the 32-bit spellings
+///
+/// The AArch64 `and` form is not hypothetical: `var buffer: [65536]u8
 /// align(65536)` at ReleaseSafe with `-fno-stack-check` lowers its
 /// entire 65536-byte descent to one `and sp, x9, #0xffffffffffff0000`
 /// with no probe touch in the function — 16 guard pages cleared in a
 /// single instruction that a `mov`-only recogniser does not see.
 ///
-/// `sub sp, sp, ...` is deliberately excluded: its source is SP itself,
-/// so it is the ordinary fixed-frame decrement whose magnitude
-/// `decodeSpStep` reads directly.
+/// Deliberately excluded on both architectures are the forms whose
+/// source is the stack pointer ITSELF, because those are the ordinary
+/// fixed-frame decrements whose magnitude `decodeSpStep` reads directly
+/// and which have no source register whose provenance could be walked:
+/// `sub sp, sp, ...` on AArch64, and `subq`/`subl`/`andq`/`andl` into
+/// `%rsp`/`%esp` on x86.
 ///
 /// Mirrors `movIntoStackPointerSource` in the fork's
 /// `src/stack_probing_test.zig`; the two decoders analyse the same
 /// instruction set and must agree.
 fn movIntoStackPointerSource(line: []const u8) ?u8 {
     const parts = splitInstruction(line) orelse return null;
+    return switch (syntaxOf(parts.operands)) {
+        .aarch64 => aarch64MovIntoStackPointerSource(parts.operands),
+        .x86_att => x86MovIntoStackPointerSource(parts.mnemonic, parts.operands),
+    };
+}
 
+fn aarch64MovIntoStackPointerSource(operands: []const u8) ?u8 {
     // The destination must be exactly `sp`. A looser "mentions sp" test
     // would match `add x29, sp, #0x20` (which writes x29) and every
     // `[sp, #imm]` memory operand, none of which move SP.
-    const comma = std.mem.indexOfScalar(u8, parts.operands, ',') orelse return null;
-    const destination = std.mem.trim(u8, parts.operands[0..comma], " \t\r");
+    const comma = std.mem.indexOfScalar(u8, operands, ',') orelse return null;
+    const destination = std.mem.trim(u8, operands[0..comma], " \t\r");
     if (!std.mem.eql(u8, destination, "sp")) return null;
 
-    const rest = parts.operands[comma + 1 ..];
+    const rest = operands[comma + 1 ..];
     const source_end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
     const source = std.mem.trim(u8, rest[0..source_end], " \t\r");
     if (std.mem.eql(u8, source, "sp")) return null;
@@ -726,6 +974,38 @@ fn movIntoStackPointerSource(line: []const u8) ?u8 {
     while (end < source.len and std.ascii.isDigit(source[end])) end += 1;
     if (end != source.len) return null;
     return std.fmt.parseInt(u8, source[1..end], 10) catch null;
+}
+
+fn x86MovIntoStackPointerSource(mnemonic: []const u8, operands: []const u8) ?u8 {
+    if (x86MnemonicWritesNothing(mnemonic)) return null;
+    // `subq`/`andq` into SP are the in-place decrements: `decodeSpStep`
+    // owns them, and routing them here as well would double-count every
+    // fixed-frame prologue.
+    if (std.mem.startsWith(u8, mnemonic, "sub")) return null;
+    if (std.mem.startsWith(u8, mnemonic, "and")) return null;
+
+    const field_count = operandFieldCount(operands);
+    if (field_count < 2) return null;
+
+    var iter = operandFields(operands);
+    var first_source: ?[]const u8 = null;
+    var destination: []const u8 = "";
+    var index: usize = 0;
+    while (iter.next()) |field| : (index += 1) {
+        if (index + 1 == field_count) {
+            destination = std.mem.trim(u8, field, " \t\r");
+        } else if (first_source == null) {
+            first_source = field;
+        }
+    }
+    if (!isX86StackPointer(destination)) return null;
+
+    const source = first_source orelse return null;
+    // An immediate source (`addq $0x18000, %rsp` — the epilogue) has no
+    // register whose provenance could be walked.
+    const base = operandBaseRegisterText(source);
+    if (base.len == 0 or base[0] != '%') return null;
+    return parseX86RegisterNumber(base);
 }
 
 /// Split an objdump instruction line into mnemonic and operands. objdump
@@ -751,9 +1031,15 @@ fn splitInstruction(line: []const u8) ?struct { mnemonic: []const u8, operands: 
 /// Parse a general register of either width (`x12`/`w12`), returning its
 /// NUMBER — the `w` view and the `x` view are the same architectural
 /// register, so provenance tracks the number.
+///
+/// On an x86 field this delegates to `parseX86RegisterNumber`, so the
+/// provenance walk works in one register-number space regardless of
+/// which architecture the listing is in. The two spaces never mix within
+/// one function: a listing is entirely one syntax or the other.
 fn parseAnyWidthRegisterNumber(text: []const u8) ?u8 {
     const trimmed = std.mem.trim(u8, text, " \t\r[]!");
     if (trimmed.len < 2) return null;
+    if (trimmed[0] == '%') return parseX86RegisterNumber(trimmed);
     if (trimmed[0] != 'x' and trimmed[0] != 'w') return null;
     var end: usize = 1;
     while (end < trimmed.len and std.ascii.isDigit(trimmed[end])) end += 1;
@@ -761,10 +1047,67 @@ fn parseAnyWidthRegisterNumber(text: []const u8) ?u8 {
     return std.fmt.parseInt(u8, trimmed[1..end], 10) catch null;
 }
 
+/// Map an x86 register NAME to a stable number, collapsing the width
+/// views of one architectural register onto one value.
+///
+/// Provenance has to survive width changes, and x86 changes width by
+/// changing the NAME rather than the prefix: `%rax`, `%eax`, `%ax`,
+/// `%al`, and `%ah` are all the same architectural register, and the
+/// self-hosted backend genuinely mixes them — `movl $0x18008, %eax`
+/// defines the value that `subq %rax, %rsp` then consumes. A walk that
+/// treated `%eax` and `%rax` as different registers would find no
+/// definition for `%rax`, conclude "incoming parameter", and answer
+/// `stack_switch` on a real descent.
+///
+/// The numbering is the architectural encoding order, which is also
+/// disjoint from nothing else here — AArch64 numbers come from the same
+/// 0..31 space, but a listing is never both syntaxes at once.
+fn parseX86RegisterNumber(text: []const u8) ?u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r[]()!");
+    if (trimmed.len < 2 or trimmed[0] != '%') return null;
+    const name = trimmed[1..];
+
+    const Alias = struct { names: []const []const u8, number: u8 };
+    const aliases = [_]Alias{
+        .{ .names = &.{ "rax", "eax", "ax", "al", "ah" }, .number = 0 },
+        .{ .names = &.{ "rcx", "ecx", "cx", "cl", "ch" }, .number = 1 },
+        .{ .names = &.{ "rdx", "edx", "dx", "dl", "dh" }, .number = 2 },
+        .{ .names = &.{ "rbx", "ebx", "bx", "bl", "bh" }, .number = 3 },
+        .{ .names = &.{ "rsp", "esp", "sp", "spl" }, .number = 4 },
+        .{ .names = &.{ "rbp", "ebp", "bp", "bpl" }, .number = 5 },
+        .{ .names = &.{ "rsi", "esi", "si", "sil" }, .number = 6 },
+        .{ .names = &.{ "rdi", "edi", "di", "dil" }, .number = 7 },
+    };
+    for (aliases) |alias| {
+        for (alias.names) |candidate| {
+            if (std.mem.eql(u8, name, candidate)) return alias.number;
+        }
+    }
+
+    // The numbered registers `%r8`..`%r15` and their `d`/`w`/`b` width
+    // views (`%r11d`, `%r11w`, `%r11b`).
+    if (name.len >= 2 and name[0] == 'r' and std.ascii.isDigit(name[1])) {
+        var end: usize = 1;
+        while (end < name.len and std.ascii.isDigit(name[end])) end += 1;
+        const number = std.fmt.parseInt(u8, name[1..end], 10) catch return null;
+        if (number < 8 or number > 15) return null;
+        if (end == name.len) return number;
+        if (end + 1 == name.len and (name[end] == 'd' or name[end] == 'w' or name[end] == 'b')) {
+            return number;
+        }
+        return null;
+    }
+    return null;
+}
+
 /// How many leading operand fields an instruction WRITES rather than
 /// reads. Stores, compares, branches, and `ret` write no general
 /// register; treating their first field as a destination would sever a
 /// live value's provenance.
+///
+/// AArch64 only — x86's destination is its LAST field, so
+/// `instructionDefines` and `instructionReadsStackPointer` dispatch on
+/// syntax before consulting this.
 fn destinationFieldCountOf(mnemonic: []const u8) usize {
     const writes_nothing = [_][]const u8{
         "cmp", "cmn", "tst", "ret", "br", "brk", "b", "bl", "blr", "nop",
@@ -779,45 +1122,111 @@ fn destinationFieldCountOf(mnemonic: []const u8) usize {
 }
 
 fn instructionDefines(mnemonic: []const u8, operands: []const u8, register: u8) bool {
-    const destination_count = destinationFieldCountOf(mnemonic);
-    if (destination_count == 0) return false;
-    var field_iter = std.mem.splitScalar(u8, operands, ',');
-    var field_index: usize = 0;
-    while (field_iter.next()) |field| : (field_index += 1) {
-        if (field_index >= destination_count) break;
-        if (parseAnyWidthRegisterNumber(field)) |defined| {
-            if (defined == register) return true;
-        }
+    switch (syntaxOf(operands)) {
+        .aarch64 => {
+            const destination_count = destinationFieldCountOf(mnemonic);
+            if (destination_count == 0) return false;
+            var field_iter = operandFields(operands);
+            var field_index: usize = 0;
+            while (field_iter.next()) |field| : (field_index += 1) {
+                if (field_index >= destination_count) break;
+                if (parseAnyWidthRegisterNumber(field)) |defined| {
+                    if (defined == register) return true;
+                }
+            }
+            return false;
+        },
+        .x86_att => {
+            // AT&T puts the destination LAST, and only when the mnemonic
+            // writes one at all. A memory destination (`movq %rax,
+            // 0x8(%rsp)`) writes RAM, not a register.
+            if (x86MnemonicWritesNothing(mnemonic)) return false;
+            const field_count = operandFieldCount(operands);
+            if (field_count < 2) return false;
+            var field_iter = operandFields(operands);
+            var field_index: usize = 0;
+            while (field_iter.next()) |field| : (field_index += 1) {
+                if (field_index + 1 != field_count) continue;
+                if (fieldIsMemoryReference(field)) return false;
+                if (parseX86RegisterNumber(field)) |defined| return defined == register;
+            }
+            return false;
+        },
     }
-    return false;
 }
 
-/// Whether the instruction READS `sp` as a source — the marker that its
-/// result is derived from the current stack pointer.
+/// Whether the instruction READS the stack pointer as a source — the
+/// marker that its result is derived from the current stack pointer.
 fn instructionReadsStackPointer(mnemonic: []const u8, operands: []const u8) bool {
-    const destination_count = destinationFieldCountOf(mnemonic);
-    const text = if (std.mem.indexOfScalar(u8, operands, ';')) |comment|
-        operands[0..comment]
-    else
-        operands;
-    var field_iter = std.mem.splitScalar(u8, text, ',');
-    var field_index: usize = 0;
-    while (field_iter.next()) |field| : (field_index += 1) {
-        if (field_index < destination_count) continue;
-        if (std.mem.eql(u8, std.mem.trim(u8, field, " \t\r[]!"), "sp")) return true;
+    switch (syntaxOf(operands)) {
+        .aarch64 => {
+            const destination_count = destinationFieldCountOf(mnemonic);
+            var field_iter = operandFields(operands);
+            var field_index: usize = 0;
+            while (field_iter.next()) |field| : (field_index += 1) {
+                if (field_index < destination_count) continue;
+                if (std.mem.eql(u8, std.mem.trim(u8, field, " \t\r[]!"), "sp")) return true;
+            }
+            return false;
+        },
+        .x86_att => {
+            const field_count = operandFieldCount(operands);
+            var field_iter = operandFields(operands);
+            var field_index: usize = 0;
+            while (field_iter.next()) |field| : (field_index += 1) {
+                const is_last = field_index + 1 == field_count;
+                // The last field is a source too when the mnemonic READS
+                // its destination (`subq %rcx, %r11` is `r11 -= rcx`) —
+                // this is the two-operand edge whose loss would turn a
+                // real descent into a stack switch. It is NOT a source
+                // when the mnemonic is a pure writer.
+                if (is_last and field_count >= 2 and !x86MnemonicReadsDestination(mnemonic)) {
+                    continue;
+                }
+                // A memory operand BASED on SP does not carry SP's
+                // value: `movq 0x8(%rsp), %rax` loads what is stored
+                // there. That is handled by the load arm of the
+                // classifier, not here — treating it as SP-derived would
+                // call every frame reload a descent.
+                if (fieldIsMemoryReference(field)) continue;
+                if (isX86StackPointer(std.mem.trim(u8, field, " \t\r"))) return true;
+            }
+            return false;
+        },
     }
-    return false;
 }
 
-/// Whether a load's base register is the frame (`sp` or `x29`). A load
-/// from the frame is still this stack's data, so it cannot be treated as
-/// a foreign stack the way a load through an arbitrary pointer can.
+/// Whether a load's base register is the frame (`sp`/`x29` on AArch64,
+/// `%rsp`/`%rbp` on x86). A load from the frame is still this stack's
+/// data, so it cannot be treated as a foreign stack the way a load
+/// through an arbitrary pointer can.
 fn loadBaseIsFrame(operands: []const u8) bool {
-    const open = std.mem.indexOfScalar(u8, operands, '[') orelse return false;
+    const open = std.mem.indexOfAny(u8, operands, "[(") orelse return false;
     const rest = operands[open + 1 ..];
-    const end = std.mem.indexOfAny(u8, rest, ",]") orelse rest.len;
+    const end = std.mem.indexOfAny(u8, rest, ",)]") orelse rest.len;
     const base = std.mem.trim(u8, rest[0..end], " \t\r");
-    return std.mem.eql(u8, base, "sp") or std.mem.eql(u8, base, "x29");
+    return std.mem.eql(u8, base, "sp") or std.mem.eql(u8, base, "x29") or
+        std.mem.eql(u8, base, "%rsp") or std.mem.eql(u8, base, "%rbp") or
+        std.mem.eql(u8, base, "%esp") or std.mem.eql(u8, base, "%ebp");
+}
+
+/// True when the instruction at `index` is an x86 LOAD — a `mov`/`lea`
+/// family instruction whose SOURCE is a memory operand.
+///
+/// x86 has no `ld` mnemonic to key on, so the load arm of the provenance
+/// classifier (which answers "this value came out of memory, so it is a
+/// switch to another stack, not a descent") has to read the shape off
+/// the operands. `lea` is deliberately included: `leaq (%r11,%rbx), %rsp`
+/// computes an ADDRESS from registers rather than dereferencing, so it is
+/// NOT a load — which is why it is excluded below by the memory-source
+/// test only applying to genuinely dereferencing forms.
+fn x86InstructionIsLoad(mnemonic: []const u8, operands: []const u8) bool {
+    if (!std.mem.startsWith(u8, mnemonic, "mov")) return false;
+    const field_count = operandFieldCount(operands);
+    if (field_count < 2) return false;
+    var iter = operandFields(operands);
+    const source = iter.next() orelse return false;
+    return fieldIsMemoryReference(source);
 }
 
 /// The nearest definition of `register` strictly before `before_index`,
@@ -838,42 +1247,80 @@ fn nearestDefinitionBefore(
 }
 
 /// True when an instruction is an UNMODIFIED copy of the stack pointer
-/// into a general register (`mov x29, sp`).
+/// into a general register (`mov x29, sp`, `movq %rsp, %rbp`).
 ///
-/// This is the one shape that makes a later `mov sp, xN` a RESTORE
-/// rather than a descent: SP is set to a value SP itself already held,
-/// so it cannot land below where it already was. Deciding it this way
-/// rather than by the register NUMBER matters — a function that uses x29
-/// as an ordinary temporary and descends through it would be waved
-/// through by an "x29 means frame pointer" rule.
+/// This is the one shape that makes a later SP install a RESTORE rather
+/// than a descent: SP is set to a value SP itself already held, so it
+/// cannot land below where it already was. Deciding it this way rather
+/// than by the register NAME matters — a function that uses x29 (or
+/// `%rbp`) as an ordinary temporary and descends through it would be
+/// waved through by a "the frame-pointer register means frame pointer"
+/// rule.
 fn isPlainStackPointerCopy(mnemonic: []const u8, operands: []const u8) bool {
-    if (!std.mem.eql(u8, mnemonic, "mov")) return false;
-    const comma = std.mem.indexOfScalar(u8, operands, ',') orelse return false;
-    return std.mem.eql(u8, std.mem.trim(u8, operands[comma + 1 ..], " \t\r"), "sp");
+    switch (syntaxOf(operands)) {
+        .aarch64 => {
+            if (!std.mem.eql(u8, mnemonic, "mov")) return false;
+            const comma = std.mem.indexOfScalar(u8, operands, ',') orelse return false;
+            return std.mem.eql(u8, std.mem.trim(u8, operands[comma + 1 ..], " \t\r"), "sp");
+        },
+        .x86_att => {
+            // `movq %rsp, %rbp` — the SOURCE (first field in AT&T) is
+            // the bare stack pointer, and the mnemonic is a pure copy.
+            if (!std.mem.startsWith(u8, mnemonic, "mov")) return false;
+            if (operandFieldCount(operands) != 2) return false;
+            var iter = operandFields(operands);
+            const source = std.mem.trim(u8, iter.next() orelse return false, " \t\r");
+            return isX86StackPointer(source);
+        },
+    }
 }
 
 /// True when an instruction establishes a frame pointer at a FIXED
-/// POSITIVE offset ABOVE the current stack pointer (`add x29, sp,
-/// #0x20`) — the over-aligned function's frame-record anchor.
+/// offset AT OR ABOVE the current stack pointer — the over-aligned
+/// function's frame-record anchor (`add x29, sp, #0x20` on AArch64,
+/// `leaq 0x20(%rsp), %rbp` on x86).
 ///
 /// The second shape that makes a later SP install a RESTORE rather than
-/// a descent. `add x29, sp, #imm` puts x29 at or above the entry SP, so
-/// the epilogue's `sub sp, x29, #imm` lands at or above where SP already
-/// was and cannot descend past anything.
+/// a descent. The anchor sits at or above the entry SP, so the
+/// epilogue's install lands at or above where SP already was and cannot
+/// descend past anything.
 ///
-/// The `add`-with-IMMEDIATE restriction matters in both directions:
-/// `add x29, sp, x9` carries a runtime offset that could be negative,
-/// and `sub x29, sp, #imm` moves DOWN — a descent the classifier must
-/// keep reporting. Only the fixed upward offset is accepted.
+/// The FIXED-NON-NEGATIVE-OFFSET restriction matters in both directions
+/// and on both architectures: `add x29, sp, x9` (and
+/// `leaq (%rsp,%rax), %rbp`) carry a runtime offset that could be
+/// negative, and `sub x29, sp, #imm` (and `leaq -0x20(%rsp), %rbp`) move
+/// DOWN — descents the classifier must keep reporting. Only the fixed
+/// upward offset is accepted.
 fn isFixedOffsetAboveStackPointer(mnemonic: []const u8, operands: []const u8) bool {
-    if (!std.mem.eql(u8, mnemonic, "add")) return false;
-    var field_iter = std.mem.splitScalar(u8, operands, ',');
-    _ = field_iter.next() orelse return false; // destination
-    const base = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
-    if (!std.mem.eql(u8, base, "sp")) return false;
-    const offset = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
-    if (offset.len == 0 or offset[0] != '#') return false;
-    return field_iter.next() == null;
+    switch (syntaxOf(operands)) {
+        .aarch64 => {
+            if (!std.mem.eql(u8, mnemonic, "add")) return false;
+            var field_iter = operandFields(operands);
+            _ = field_iter.next() orelse return false; // destination
+            const base = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
+            if (!std.mem.eql(u8, base, "sp")) return false;
+            const offset = std.mem.trim(u8, field_iter.next() orelse return false, " \t\r");
+            if (offset.len == 0 or offset[0] != '#') return false;
+            return field_iter.next() == null;
+        },
+        .x86_att => {
+            // `leaq <disp>(%rsp), %reg` with a non-negative displacement
+            // and NO index register.
+            if (!std.mem.startsWith(u8, mnemonic, "lea")) return false;
+            if (operandFieldCount(operands) != 2) return false;
+            var iter = operandFields(operands);
+            const source = std.mem.trim(u8, iter.next() orelse return false, " \t\r");
+            const open = std.mem.indexOfScalar(u8, source, '(') orelse return false;
+            const close = std.mem.indexOfScalar(u8, source, ')') orelse return false;
+            // An index register makes the offset a runtime value.
+            const inside = source[open + 1 .. close];
+            if (std.mem.indexOfScalar(u8, inside, ',') != null) return false;
+            if (!isX86StackPointer(std.mem.trim(u8, inside, " \t\r"))) return false;
+            const displacement = std.mem.trim(u8, source[0..open], " \t\r");
+            // An empty or non-negative displacement is at or above SP.
+            return displacement.len == 0 or displacement[0] != '-';
+        },
+    }
 }
 
 /// Classify the `mov sp, xN` at `install_index` by walking the source
@@ -972,28 +1419,45 @@ fn classifyStackPointerInstall(
         };
 
         const parts = splitInstruction(instruction_lines[defined_at]) orelse return .descent;
+        const syntax = syntaxOf(parts.operands);
         if (instructionReadsStackPointer(parts.mnemonic, parts.operands)) return .descent;
 
-        if (std.mem.startsWith(u8, parts.mnemonic, "ld")) {
+        const is_load = switch (syntax) {
+            .aarch64 => std.mem.startsWith(u8, parts.mnemonic, "ld"),
+            .x86_att => x86InstructionIsLoad(parts.mnemonic, parts.operands),
+        };
+        if (is_load) {
             if (loadBaseIsFrame(parts.operands)) return .descent;
             resolved_to_foreign_origin = true;
             continue;
         }
-        if (std.mem.eql(u8, parts.mnemonic, "bl") or std.mem.eql(u8, parts.mnemonic, "blr")) {
+        const is_call = switch (syntax) {
+            .aarch64 => std.mem.eql(u8, parts.mnemonic, "bl") or
+                std.mem.eql(u8, parts.mnemonic, "blr"),
+            .x86_att => std.mem.startsWith(u8, parts.mnemonic, "call"),
+        };
+        if (is_call) {
             resolved_to_foreign_origin = true;
             continue;
         }
 
-        const destination_count = destinationFieldCountOf(parts.mnemonic);
-        const text = if (std.mem.indexOfScalar(u8, parts.operands, ';')) |comment|
-            parts.operands[0..comment]
-        else
-            parts.operands;
+        // Which operand fields are SOURCES, in each syntax. AArch64
+        // writes destinations FIRST; AT&T writes the destination LAST,
+        // and that last field is ALSO a source when the mnemonic reads
+        // what it overwrites (`subq %rcx, %r11` is `r11 -= rcx`).
+        const field_count = operandFieldCount(parts.operands);
+        const aarch64_destination_count = destinationFieldCountOf(parts.mnemonic);
         var had_source = false;
-        var field_iter = std.mem.splitScalar(u8, text, ',');
+        var field_iter = operandFields(parts.operands);
         var field_index: usize = 0;
         while (field_iter.next()) |field| : (field_index += 1) {
-            if (field_index < destination_count) continue;
+            const is_source = switch (syntax) {
+                .aarch64 => field_index >= aarch64_destination_count,
+                .x86_att => field_index + 1 != field_count or
+                    field_count < 2 or
+                    x86MnemonicReadsDestination(parts.mnemonic),
+            };
+            if (!is_source) continue;
             const source = parseAnyWidthRegisterNumber(field) orelse continue;
             had_source = true;
             if (pending_length == pending.len) return .descent;
@@ -1008,13 +1472,61 @@ fn classifyStackPointerInstall(
     return if (resolved_to_foreign_origin) .stack_switch else .descent;
 }
 
-/// True when a line touches a page through SP with the zero register —
+/// True when a line TOUCHES a stack page through the stack pointer —
 /// the probe instruction whose whole purpose is to fault on a guard.
-/// LLVM's `inline-asm` lowering emits the store form; the self-hosted
-/// aarch64 backend emits the load form.
+///
+/// Four accepted forms, one per (architecture, backend) pair, each
+/// enumerated from real output rather than assumed:
+///
+///     str  xzr, [sp]                    ; aarch64, LLVM inline-asm
+///     ldr  xzr, [sp]                    ; aarch64, self-hosted
+///     movq $0x0, (%rsp)                 ; x86, LLVM  (movl/(%esp) at 32 bits)
+///     testl %esp, -0x1000(%rsp,%rax)    ; x86_64, self-hosted
+///
+/// The x86 split is by BACKEND, not by optimize mode: LLVM lowers the
+/// probe to a zero STORE through SP in all four modes, the self-hosted
+/// x86_64 backend to a READ through SP in all four. The round-2
+/// recogniser knew only the store, so every self-hosted-compiled
+/// function read as unprobed — which turns each of its dynamic steps
+/// into a reported violation on correctly probed code, the fastest way
+/// to get a security gate switched off.
+///
+/// What makes each of these a PROBE rather than ordinary frame traffic
+/// is that it moves no information: a zero store, or a `test` whose
+/// result is discarded. A store of a live register through SP is a
+/// spill, and accepting it would let any function with one claim to be
+/// probed — the negative controls in the recogniser cells pin that.
 fn isProbeTouch(line: []const u8) bool {
-    return std.mem.indexOf(u8, line, "str\txzr, [sp") != null or
-        std.mem.indexOf(u8, line, "ldr\txzr, [sp") != null;
+    if (std.mem.indexOf(u8, line, "str\txzr, [sp") != null) return true;
+    if (std.mem.indexOf(u8, line, "ldr\txzr, [sp") != null) return true;
+
+    const parts = splitInstruction(line) orelse return false;
+    if (syntaxOf(parts.operands) != .x86_att) return false;
+    if (operandFieldCount(parts.operands) != 2) return false;
+
+    var iter = operandFields(parts.operands);
+    const source = std.mem.trim(u8, iter.next() orelse return false, " \t\r");
+    const destination = std.mem.trim(u8, iter.next() orelse return false, " \t\r");
+
+    // LLVM: a ZERO store through the stack pointer. The zero matters —
+    // a non-zero immediate store is data being written, not a page being
+    // walked.
+    if (std.mem.startsWith(u8, parts.mnemonic, "mov")) {
+        if (!std.mem.eql(u8, source, "$0x0") and !std.mem.eql(u8, source, "$0")) return false;
+        if (!fieldIsMemoryReference(destination)) return false;
+        return isX86StackPointer(operandBaseRegisterText(destination));
+    }
+
+    // Self-hosted x86_64: `testl %esp, <mem through SP>` — a READ whose
+    // result is discarded, in either addressing mode (`(%rsp)` for the
+    // over-aligned loop, `-0x1000(%rsp,%rax)` for the counted one).
+    if (std.mem.startsWith(u8, parts.mnemonic, "test")) {
+        if (!isX86StackPointer(source)) return false;
+        if (!fieldIsMemoryReference(destination)) return false;
+        return isX86StackPointer(operandBaseRegisterText(destination));
+    }
+
+    return false;
 }
 
 /// Walk every function in `listing` and collect violations: any single
