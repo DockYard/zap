@@ -141,6 +141,12 @@ fn measureArmAt(
     });
     defer pool.deinit();
 
+    // The array is sized for the headline arms' working set, and the
+    // region sweep passes smaller counts. Stated as an assertion rather
+    // than left to a reader comparing two constants: a future sweep
+    // entry larger than `working_stack_count` would otherwise write
+    // past the array.
+    std.debug.assert(stack_count <= working_stack_count);
     var held: [working_stack_count]stack_pool.Stack = undefined;
     var held_count: usize = 0;
 
