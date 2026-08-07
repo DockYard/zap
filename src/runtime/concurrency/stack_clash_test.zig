@@ -40,11 +40,13 @@
 //!
 //!   * **A child process, not an in-process check.** A guard hit is a
 //!     SIGSEGV; the process does not survive to report it. So the
-//!     descent runs in a child (this same test binary, re-invoked
-//!     against one test name) and the parent reads the exit status. A
-//!     signal means the guard held; a clean exit means the descent
-//!     reached its target with nothing stopping it, which on this pool
-//!     means the store landed in the neighbouring fiber's stack.
+//!     descent runs in a FORKED child and the parent reads the wait
+//!     status. A signal means the guard held; a clean exit means the
+//!     descent reached its target with nothing stopping it, which on
+//!     this pool means the store landed in the neighbouring fiber's
+//!     stack. `fork` rather than a re-exec because Zig's test runner
+//!     has no run-time test filter and panics on unrecognised
+//!     arguments — see `runDeepFrameChild` for the full reasoning.
 //!
 //! The admission cells cover the other half: a stack whose guard is
 //! not provably PROT_NONE, or whose executing object carries no
@@ -247,37 +249,105 @@ fn deepFrameEntry(execution: *fiber_context.FiberExecution, argument: ?*anyopaqu
     pushFrame(probe.frame_bytes, probe);
 }
 
-/// Run `probe`'s deep frame on a fiber whose stack is `usable_size`
-/// bytes, in a child process, and report whether that process died.
+/// How the deep-frame descent ended, as observed from OUTSIDE the
+/// process that performed it.
+const DeepFrameOutcome = union(enum) {
+    /// The descent faulted — the guard stopped it. This is the passing
+    /// outcome for every clash cell. Carries the terminating signal
+    /// number so a failure elsewhere can say WHICH signal arrived.
+    faulted: u32,
+    /// The descent RAN TO COMPLETION and stored at its target depth.
+    /// Nothing stopped it, which on this pool means the store landed
+    /// below the stack — routinely in the neighbouring fiber.
+    completed,
+    /// The child died before reaching the descent. A broken cell, not a
+    /// passing one, and reported as such.
+    failed_before_descent: u8,
+};
+
+/// Run the deep frame on a fiber whose stack is `usable_size` bytes, in
+/// a child process, and report how it ended.
 ///
-/// A guard hit is a SIGSEGV, which terminates the process — so "the
-/// guard stopped it" cannot be observed in-process. The child is this
-/// same test binary re-run against a single test name; the parent reads
-/// its exit status. That keeps the assertion honest in both directions:
-/// a crash is a guard hit, a clean exit means the descent completed and
-/// nothing stopped it.
-fn runDeepFrameChild(test_name: []const u8) !std.process.Child.Term {
-    const allocator = testing.allocator;
-    const executable_path = try std.process.executablePathAlloc(std.testing.io, allocator);
-    defer allocator.free(executable_path);
+/// ## Why a child process at all
+///
+/// A guard hit is a SIGSEGV: the process does not survive to report it.
+/// So the descent runs somewhere expendable and the parent reads the
+/// wait status. That keeps the assertion honest in BOTH directions — a
+/// signal means the guard stopped the descent, a clean exit means it
+/// completed with nothing in the way.
+///
+/// ## Why `fork` rather than re-executing this binary
+///
+/// The obvious shape is to re-run this test binary against a single
+/// test name. That does not work here, and the reason is worth stating
+/// so it does not get "fixed" back:
+///
+///   * Zig's default test runner (`lib/compiler/test_runner.zig` in the
+///     fork) accepts exactly `--listen=-`, `--seed=`, and
+///     `--cache-dir=`. It PANICS on anything else
+///     ("unrecognized command line argument"). There is no
+///     `--test-filter` at RUN time — filtering is a BUILD-time option
+///     (`b.addTest(.filters)`), baked into which tests the binary
+///     contains. A re-exec with a filter flag therefore cannot select a
+///     cell; it can only crash the child, which the parent would then
+///     have to distinguish from a guard fault by exit code — an
+///     assertion resting on a panic.
+///
+///   * Re-executing also runs every OTHER test in the binary in the
+///     child, including this file's siblings, which would re-enter this
+///     function and fork again.
+///
+/// `fork` avoids both. The child is this exact process at this exact
+/// point: same pool geometry, same compiled code, same policy — which
+/// is stronger evidence than a fresh process would be, because there is
+/// no re-derivation step in which the geometry under test could drift.
+///
+/// ## Why the handler is reset in the child
+///
+/// `std.debug`'s segfault handler turns a SIGSEGV into a panic and a
+/// non-zero EXIT, which would present a guard hit as `.completed` — the
+/// exact inversion this cell exists to catch. The child restores the
+/// default disposition for the fault signals first, so the guard hit
+/// reaches the parent as a SIGNAL.
+fn runDeepFrameChild(usable_size: usize, frame_bytes: usize) !DeepFrameOutcome {
+    const child_pid = std.c.fork();
+    if (child_pid < 0) return error.SkipZigTest;
 
-    var child = std.process.Child.init(
-        &.{ executable_path, "--test-filter", test_name },
-        allocator,
-        std.testing.io,
-    );
-    child.stdout_behavior = .Ignore;
-    child.stderr_behavior = .Ignore;
-    child.env_map_diff.setOverride(child_marker_variable, "1");
-    return child.spawnAndWait();
-}
+    if (child_pid == 0) {
+        // ---- child ----
+        // Restore default fault disposition so a guard hit terminates
+        // by signal instead of being converted into a panic + exit.
+        const default_action: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.debug.updateSegfaultHandler(&default_action);
 
-/// Set in the child so the deep-frame body runs there instead of
-/// re-spawning forever.
-const child_marker_variable = "ZAP_P0_14_DEEP_FRAME_CHILD";
+        descendPastGuard(usable_size, frame_bytes) catch std.c._exit(8);
+        // Reaching here means the descent completed. A distinct code so
+        // the parent can tell it from a setup failure.
+        std.c._exit(9);
+    }
 
-fn runningAsDeepFrameChild() bool {
-    return std.c.getenv(child_marker_variable) != null;
+    // ---- parent ----
+    var wait_status: c_int = 0;
+    while (true) {
+        const reaped = std.c.waitpid(child_pid, &wait_status, 0);
+        if (reaped == child_pid) break;
+        if (reaped < 0) return error.SkipZigTest;
+    }
+
+    const status: u32 = @bitCast(wait_status);
+    if (std.c.W.IFSIGNALED(status)) {
+        return .{ .faulted = @intFromEnum(std.c.W.TERMSIG(status)) };
+    }
+    if (std.c.W.IFEXITED(status)) {
+        const code = std.c.W.EXITSTATUS(status);
+        if (code == 9) return .completed;
+        return .{ .failed_before_descent = code };
+    }
+    return error.SkipZigTest;
 }
 
 /// Descend `frame_bytes` on a fiber stack of `usable_size`. Only ever
@@ -307,36 +377,27 @@ test "P0-14: a fiber frame deeper than its stack must fault on the guard" {
     // reaching this depth without faulting means the guard was cleared.
     const frame_bytes = usable_size + (64 * 1024);
 
-    if (runningAsDeepFrameChild()) {
-        try descendPastGuard(usable_size, frame_bytes);
-        // Reaching here means the descent completed. Leave a non-zero
-        // exit so the parent can tell this apart from a guard fault.
-        std.process.exit(9);
-    }
-
-    const term = try runDeepFrameChild("P0-14: a fiber frame deeper than its stack must fault on the guard");
-    switch (term) {
-        .Signal => return, // guard fault — the boundary held
-        .Exited => |code| {
-            if (code == 9) {
-                std.debug.print(
-                    "\n=== P0-14 CROSS-FIBER STACK CLASH ===\n" ++
-                        "a fiber pushed a {d}-byte frame on a {d}-byte stack and stored there\n" ++
-                        "WITHOUT faulting: the guard region was cleared untouched, so the store\n" ++
-                        "landed below the stack — on this pool, the adjacent fiber's live stack.\n",
-                    .{ frame_bytes, usable_size },
-                );
-                return error.TestUnexpectedResult;
-            }
-            // Any other exit code means the child failed before it got
-            // to the descent; that is a broken cell, not a passing one.
+    switch (try runDeepFrameChild(usable_size, frame_bytes)) {
+        .faulted => return, // guard fault — the boundary held
+        .completed => {
+            std.debug.print(
+                "\n=== P0-14 CROSS-FIBER STACK CLASH ===\n" ++
+                    "a fiber pushed a {d}-byte frame on a {d}-byte stack and stored there\n" ++
+                    "WITHOUT faulting: the guard region was cleared untouched, so the store\n" ++
+                    "landed below the stack — on this pool, the adjacent fiber's live stack.\n",
+                .{ frame_bytes, usable_size },
+            );
+            return error.TestUnexpectedResult;
+        },
+        // The child died before it got to the descent; that is a broken
+        // cell, not a passing one.
+        .failed_before_descent => |code| {
             std.debug.print(
                 "\n=== P0-14: deep-frame child exited with {d} before completing the descent ===\n",
                 .{code},
             );
             return error.TestUnexpectedResult;
         },
-        else => return error.TestUnexpectedResult,
     }
 }
 
@@ -354,32 +415,25 @@ test "P0-14: the TLS-handshake frame geometry must fault on the guard" {
     const tls_server_init_frame_bytes = 557056;
     const frame_bytes = usable_size + tls_server_init_frame_bytes;
 
-    if (runningAsDeepFrameChild()) {
-        try descendPastGuard(usable_size, frame_bytes);
-        std.process.exit(9);
-    }
-
-    const term = try runDeepFrameChild("P0-14: the TLS-handshake frame geometry must fault on the guard");
-    switch (term) {
-        .Signal => return,
-        .Exited => |code| {
-            if (code == 9) {
-                std.debug.print(
-                    "\n=== P0-14 DEEP-FRAME CLASH ===\n" ++
-                        "a fiber reached {d} bytes below its entry SP on a {d}-byte production\n" ++
-                        "stack — the crypto.tls.Server.init geometry — and stored there with no\n" ++
-                        "fault. That store lands in the adjacent fiber's stack.\n",
-                    .{ frame_bytes, usable_size },
-                );
-                return error.TestUnexpectedResult;
-            }
+    switch (try runDeepFrameChild(usable_size, frame_bytes)) {
+        .faulted => return,
+        .completed => {
+            std.debug.print(
+                "\n=== P0-14 DEEP-FRAME CLASH ===\n" ++
+                    "a fiber reached {d} bytes below its entry SP on a {d}-byte production\n" ++
+                    "stack — the crypto.tls.Server.init geometry — and stored there with no\n" ++
+                    "fault. That store lands in the adjacent fiber's stack.\n",
+                .{ frame_bytes, usable_size },
+            );
+            return error.TestUnexpectedResult;
+        },
+        .failed_before_descent => |code| {
             std.debug.print(
                 "\n=== P0-14: deep-frame child exited with {d} before completing the descent ===\n",
                 .{code},
             );
             return error.TestUnexpectedResult;
         },
-        else => return error.TestUnexpectedResult,
     }
 }
 
