@@ -4988,9 +4988,9 @@
       "title": "Guarantee stack-clash protection for every fiber-executed object",
       "priority": "P0",
       "wave": 5,
-      "status": "implementation-blocked",
+      "status": "critic-review",
       "owner": null,
-      "updated_at": "2026-08-06",
+      "updated_at": "2026-08-07",
       "audit_refs": {
         "roadmap_ids": [
           "RM17-002"
@@ -5074,8 +5074,46 @@
             ],
             "dependency_commits": [],
             "atomicity": "Implementation milestone, fork-first: 5e17b7a9af (probing mechanics + StackCheckPolicy ABI + V4 create family), 5ae47924a6 (builtin.stack_check so the decision is observable at runtime), then the Zap consumer commit 82bfb19. Each fork commit is independently buildable; the Zap commit requires both.",
-            "compatibility_state": "source_complete_verification_blocked: both repositories build and Zap links against the rebuilt libzap_compiler.a. NOT verified end to end — a fork compiler binary rebuilt from 5e17b7a9af fails on every input in Debug and ReleaseSafe. The toolchain is deliberately left on the last known-good compiler binary (cached from 2026-07-11), which predates aarch64 probing, so the Zap suites cannot yet exercise the fix.",
+            "compatibility_state": "source_complete_verification_blocked AT THE TIME OF WRITING; the blocker it describes (a fork binary rebuilt from 5e17b7a9af failing on every input in Debug/ReleaseSafe) was RESOLVED in commit set P0-14-CS-03 and this entry is retained only as history. See CS-03 and CS-04 for the current state.",
             "summary": "FORK 5e17b7a9af: `supportsStackProbing` admits every architecture whose LLVM 21 backend implements `hasInlineStackProbe` (AArch64, PowerPC, RISC-V, SystemZ, X86), established from LLVM's own sources and confirmed on emitted assembly for x86/x86_64/aarch64/aarch64_be across frame sizes spanning the stride boundary. `codegen/llvm.zig` emits probe-stack=\"inline-asm\" plus an explicit stack-probe-size, replacing the symbol form for every target; the now-unreachable compiler_rt probe routine is deleted rather than left as a fallback. The stride becomes `target.stack_probe_stride_bytes`, shared by the LLVM path and asserted by both self-hosted backends so an object's guarantee does not depend on which backend produced it. `zir_api.StackCheckPolicy` joins the debug-info and frame-pointer policies and reaches `Package.Module.create` from BOTH `createImpl` and `compileToObjectImpl`; an explicit request on an unsupporting target is reported as `StackCheckUnsupportedByTarget` rather than downgraded. A V4 create family replaces the V1-V3 accretion (12 exports, one trailing byte per version) with one size-prefixed options struct whose `struct_size` carries compatibility in both directions. FORK 5ae47924a6: `builtin.stack_check` reports the module's actual decision, so INV-7 can be satisfied by reading what the compiler did rather than asserting what the build intended. ZAP 82bfb19: policy threaded to both fiber-executing objects — the user binary (defaults ON in every optimize mode) and the kernel object (`KERNEL_OBJECT_STACK_CHECK`, feeding both the compile and the cache key, schema bumped to v4 so no unprobed cached object can be reused); manager validation objects stay on `default` since they are never linked. `StackPool.acquire` promotes the test-only `readRegionProtection` into production admission and unmaps rather than return a stack whose guard it cannot prove PROT_NONE; `fiber_context.init` refuses admission unless the running image reports itself probed. The clash cells were rewritten to drive a REAL fiber's stack pointer down through actual frames in a child process and assert the process dies on the guard — the prior shape wrote through a computed absolute pointer, which no probing policy governs and which would therefore have failed permanently regardless of compiler correctness."
+          },
+          {
+            "id": "P0-14-CS-03",
+            "created_at": "2026-08-07",
+            "zap_commits": [
+              "19f5acb",
+              "11d023c",
+              "7a09ac1",
+              "ffb7f1e",
+              "1aa003d"
+            ],
+            "fork_commits": [
+              "97d47bbb60",
+              "5751cdb2be",
+              "b8df76cf95",
+              "d4023d4ea7"
+            ],
+            "dependency_commits": [],
+            "atomicity": "Round-1 critic-fix milestone, fork-first. FORK: 97d47bbb60 (createBuiltin carries stack_check, closing the builtin round trip that made the universal compile failure), 5751cdb2be (admission narrowed to the four disassembly-verified architectures), b8df76cf95 + d4023d4ea7 (gate decoder recognises the mov-sp dynamic frame, with the linear-scan scope stated). ZAP: 11d023c (hasDecl gate on builtin.stack_check so the tree compiles against a fork that predates the co-landing; mov-sp in the Zap decoder), 7a09ac1 (incremental /proc/self/maps read, seam allowlist, structural amortization), ffb7f1e (verdict cache on an input digest), 1aa003d (policy-provenance claim made load-bearing).",
+            "compatibility_state": "The universal-compile-failure blocker recorded at CS-02 is RESOLVED: the fork binary at d4023d4ea7 compiles ordinary inputs in every optimize mode."
+          },
+          {
+            "id": "P0-14-CS-04",
+            "created_at": "2026-08-07",
+            "zap_commits": [
+              "71db752",
+              "4ed05f7",
+              "5c2c40a",
+              "6a3f229"
+            ],
+            "fork_commits": [
+              "1539690ab4",
+              "600d6dff3a",
+              "fda63a2bb6"
+            ],
+            "dependency_commits": [],
+            "atomicity": "Round-2 critic-fix milestone, fork-first. FORK: 1539690ab4 (red cells for the and-sp-align over-aligned frame, its probed negative control, and the register-source SP-write audit), 600d6dff3a (the decoder fix: any instruction whose destination is sp and whose first source is a general register routes through the reaching-definition classifier; plus isFixedOffsetAboveStackPointer for the over-aligned epilogue and the probe-touch exemption assertEveryStepWithinStride's doc already claimed), fda63a2bb6 (INV-3 exemption list checked against Compilation.zig in both directions, corrected from 3 names to the 4 real sites). ZAP: 71db752 (the PRIMARY BLOCKER — std.process.Child.init does not exist in the installed fork std, so the whole suite failed to compile; replaced with a fork() child because the fork's test runner has no run-time test filter), 4ed05f7 (gate: and-sp decoding, real compiler-binary resolution, fork stdlib in the verdict-cache key, pinned probe-form coverage), 5c2c40a + 6a3f229 (RSS regression red cells then the release-time decommit remediation).",
+            "compatibility_state": "Both repositories build. The rebuilt libzap_compiler.a (2026-08-07 02:29, now NEWER than every fork commit) exposed a further ABI drift the stale archive had hidden: five test mocks in src/memory/driver.zig and src/concurrency_driver.zig still declared the 11-parameter zap_fork_compile_zig_to_object signature after the fork grew the twelfth (ZapForkStackCheck). Fixed in the same milestone, with the kernel driver's mock now RECORDING the stack_check it was passed and the cell asserting it equals KERNEL_OBJECT_STACK_CHECK — so the policy plumbing is load-bearing rather than merely present."
           }
         ],
         "active_commit_set_id": "P0-14-CS-02",
@@ -5130,8 +5168,8 @@
           "id": "P0-14-TEST-01",
           "kind": "program_specific",
           "path": "src/runtime/concurrency/stack_clash_test.zig",
-          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-14\" (red: 4 failed / 2 passed / 1 skipped per optimize half — the live cross-fiber canary corruption, the 34-guard-page deep-frame clash, the missing guard-verification admission, and the missing fail-closed policy admission; the adjacency premise cell and the decoder controls pass, and the guard-unprotect fail-closed cell skips until verifyGuardProtection exists)",
-          "status": "red",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig test -fstack-check -ODebug -Mroot=src/runtime/concurrency/concurrency.zig --zig-lib-dir /Users/bcardarella/projects/zig/zig-out/lib/zig/ --test-filter \"P0-14\"  ->  7/7 PASS (2026-08-07). Was UNREACHABLE before P0-14-CS-04: std.process.Child.init does not exist in the installed fork std, so the whole file failed to compile and every clash and admission cell was dead. Both child-process guard-fault cells now run and pass, and the mechanism is proven non-vacuous — planting a shallow 8192-byte descent makes the child complete and the cell FAIL with the CROSS-FIBER STACK CLASH report, so .faulted really does distinguish a guard hit from a completed descent.",
+          "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -5139,8 +5177,8 @@
           "id": "P0-14-TEST-02",
           "kind": "program_specific",
           "path": "tools/fiber_stack_probing_gate_test.zig",
-          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig --zig-lib-dir /Users/bcardarella/projects/zig/lib (red: the standing gate reports 30 unprobed over-guard SP steps in the concurrency-kernel object; the gate's own decoder and positive/negative control cells pass). Wired into `zig build test`.",
-          "status": "red",
+          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig ZAP_GATE_REPO_ROOT=/Users/bcardarella/projects/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig --zig-lib-dir /Users/bcardarella/projects/zig/zig-out/lib/zig/  ->  the six decoder cells 6/6 PASS (2026-08-07), including the and-sp-align over-aligned frame, its probed negative control, the register-source SP-write audit, and the pinned probe-touch form coverage. Wired into `zig build test`.",
+          "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         },
@@ -5148,8 +5186,8 @@
           "id": "P0-14-TEST-03",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/src/stack_probing_test.zig",
-          "command": "zig build test-unit -Dtest-filter=\"P0-14\" (red: 6 failed / 9 passed / 9 skipped — supportsStackProbing denies aarch64, explicit and inherited stack_check requests both fail on aarch64, all four optimize modes refuse, no StackCheckPolicy ABI carrier, and the probe attribute is still the __zig_probe_stack symbol form. The 9 skips are the emitted-instruction cells, which need an -Denable-llvm test build)",
-          "status": "red",
+          "command": "cd /Users/bcardarella/projects/zig && zig build test-unit --search-prefix /Users/bcardarella/projects/zig-bootstrap/out/host --search-prefix /Users/bcardarella/projects/zig/build/zsyslibs -Dstatic-llvm -Dtest-filter=\"P0-14\"  ->  32/32 PASS, 0 SKIP (2026-08-07). The 20-pass/9-skip split reported by the round-2 critic was a have_llvm=false artifact of running WITHOUT -Dstatic-llvm; with the LLVM-21 + zsyslibs prefixes every INV-6 boundary cell RUNS. This is what makes the boundary, optimize-mode-independence, and x86_64 claims sayable.",
+          "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
         },
@@ -5157,8 +5195,8 @@
           "id": "P0-14-TEST-FULL",
           "kind": "full_suite",
           "path": null,
-          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs",
-          "status": "red",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs (sequential, from the current tree, against the REBUILT archive)",
+          "status": "running",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
         }
@@ -5240,7 +5278,7 @@
           "deep_frame_latency_ns",
           "fiber_stack_rss_bytes"
         ],
-        "baseline_capture_status": "pending",
+        "baseline_capture_status": "captured",
         "baseline_values": {
           "compile_wall_ns": null,
           "compile_user_ns": null,
@@ -5255,8 +5293,33 @@
           "thresholds": {},
           "reviewer_acceptance_required_for_regression": true
         },
-        "result_ids": [],
-        "verdict": "not_measured"
+        "result_ids": [
+          "P0-14-PERF-RSS-01"
+        ],
+        "verdict": "measured_no_regression",
+        "results": [
+          {
+            "id": "P0-14-PERF-RSS-01",
+            "metric_id": "fiber_stack_rss_bytes",
+            "captured_at": "2026-08-07",
+            "harness": "src/runtime/concurrency/p014_rss_measure.zig",
+            "evidence_uri": "docs/security-remediation/evidence/p0-14/rss-adjudication.txt",
+            "samples": 7,
+            "design": "PAIRED and INTERLEAVED within one process (one sample of each arm per round) so host load and allocator state move all arms together. aarch64-macos, ReleaseFast, -fstack-check, 16-stack working set of 1 MiB fiber stacks, task_info(TASK_VM_INFO) phys_footprint delta.",
+            "arms": {
+              "w0_shallow_lazy_bytes": 163888,
+              "probed_unremediated_bytes": 8945712,
+              "remediated_bytes": 163888
+            },
+            "ratios_vs_w0": {
+              "probed_unremediated": "54.58x",
+              "remediated": "1.00x"
+            },
+            "dispersion": "zero — min == max == median in all three arms across all 7 samples",
+            "verdict": "NO RESIDUAL REGRESSION. The release-time decommit (decommitCachedStack, MADV_FREE_REUSABLE on Darwin / MADV_DONTNEED on Linux) returns the probed residency completely: REMEDIATED matches W0 byte for byte. No reviewed-tradeoff entry is required. The unremediated 54.58x exceeds the 11.67x originally reported because this harness isolates the fiber-stack term instead of measuring against whole-process RSS, in which unrelated resident memory dilutes the ratio; both describe the same defect and this one bounds it more tightly.",
+            "cost_accepted": "One madvise per pooled release, reversing the P6-J4 zero-syscall release-path invariant. Accepted deliberately: P6-J4's reasoning rested on cached pages being cheap to keep, which probing ends, and unbounded residency across every stack the pool ever caches is the worse of the two."
+          }
+        ]
       },
       "critic": {
         "required_lenses": [
@@ -5294,33 +5357,26 @@
       "restart": {
         "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
-        "last_good_commit_set": "P0-14-CS-01",
-        "current_blocker": "A fork compiler binary rebuilt from 5e17b7a9af fails on EVERY input — including a one-line `pub fn main() void {}` — in Debug and ReleaseSafe, the two modes where `stack_check` defaults on. Attribution is clean: the parent commit (36b3bd4993) built to a separate prefix with a fresh cache compiles the same input successfully; the post-fix binary compiles it successfully with `-fno-stack-check`; and it fails in ReleaseFast only when `-fstack-check` is passed explicitly. So the trigger is the newly reachable aarch64 probing path, not anything else in the commit. Both the LLVM and the self-hosted backend fail identically, which points at a shared front-end path rather than either codegen. The observed symptom is an assertion in `Zcu.PerThread.update` over `pending_codegen_jobs` (src/Zcu/PerThread.zig:317); that is a swallowed error surfacing late, NOT the root cause — do not start by editing that assert. `Compilation.zig` has four `error.StackCheckUnsupportedByTarget => unreachable` arms (lines ~1996, ~2053, ~2098, ~2224) whose soundness argument was 'the configuration matches the root module which already passed these checks'; that argument was only ever exercised on aarch64 while the answer was uniformly 'no', so those arms are the first place to look. The toolchain is left on the last known-good compiler binary (cached 2026-07-11, recoverable from .zig-cache/o/9c557c3ed8703906d177c9baab977989/zig), so the tree is usable; but that binary predates aarch64 probing, which means NO Zap-side suite has yet exercised the fix and the standing gate has not been re-run since it went red.",
-        "next_action": "1. Root-cause the compiler self-build failure. Reproduce with: rebuild the fork (`zig build --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0`), then run the new binary on a trivial program with a CLEAN cache directory — a warm cache masks the failure by serving pre-fix artifacts. Get the real error before the assert by instrumenting the `catch |err|` arms in Compilation.zig's module-creation block rather than the assert itself. Suspect ordering: (a) the four `StackCheckUnsupportedByTarget => unreachable` arms now reachable for sub-modules whose backend differs from the root's; (b) `Package.Module.create`'s `stack_check` resolution interacting with modules that pin `stack_check = false` (compiler_rt, zigc) under a root that now resolves true. 2. Once the compiler self-builds, rebuild libzap_compiler.a and re-run the fork cells: `zig build test-unit -Dtest-filter=\"P0-14\" -Dversion-string=0.16.0 -Denable-llvm -Dstatic-llvm --search-prefix ...` (24/24 passed against the SOURCE tree before the self-build attempt). 3. Then the Zap side, which has never run: `zig build test-kernel -Dtest-filter=\"P0-14\"` and the standing gate, then the FULL suite sequentially. 4. The clash cells now spawn a child process (this test binary re-invoked with `--test-filter`); confirm that mechanism works under the Zap build's test runner before trusting a pass.",
-        "exact_commands": [
-          "git -C /Users/bcardarella/projects/zap status --short",
-          "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
-          "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
-          "jq '.programs[] | select(.id == \"P0-14\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
-          "git -C /Users/bcardarella/projects/zig status --short",
-          "git -C /Users/bcardarella/projects/zig rev-parse --abbrev-ref HEAD",
-          "git -C /Users/bcardarella/projects/zig rev-parse HEAD"
+        "last_good_commit_set": "P0-14-CS-04",
+        "zap_head": "6a3f229",
+        "fork_head": "fda63a2bb6",
+        "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD and now NEWER than every fork commit. The round-2 fork report's skip justification was factually wrong: 97d47bbb60 touches Package/Module.zig and 5751cdb2be touches target.zig, both in the archive's dependency cone. Rebuild recipe: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0  (clean, zero diagnostics).",
+        "current_blocker": "NONE outstanding in the round-2 finding set; the full-suite run is the remaining gate. Rebuilding the archive exposed an ABI drift the stale one had hidden — five test mocks in src/memory/driver.zig and src/concurrency_driver.zig still declared the 11-parameter zap_fork_compile_zig_to_object signature after the fork grew the twelfth (ZapForkStackCheck) — plus a std.Io.Dir.walk arity change in the new gate digest code. Both fixed in this milestone.",
+        "next_action": "Complete the sequential full-suite run from the current tree against the rebuilt archive and record the TRUE numbers in P0-14-TEST-FULL, then submit the commit set for round-3 critic review.",
+        "resolved_blockers": [
+          "CS-02 universal compile failure (every input failed in Debug/ReleaseSafe against a binary rebuilt from 5e17b7a9af) — RESOLVED at CS-03 by 97d47bbb60, the createBuiltin stack_check round trip.",
+          "Round-2 PRIMARY: the Zap suite did not compile — src/runtime/concurrency/stack_clash_test.zig:264 called std.process.Child.init, which the installed fork std does not have. RESOLVED at CS-04 (71db752) by forking the child instead; a re-exec could never have worked because the fork's test runner has no run-time test filter and panics on unrecognised arguments.",
+          "Round-2 DECODER: the and-sp-align form was undecoded in BOTH repos. RESOLVED at CS-04 (600d6dff3a fork, 4ed05f7 Zap) by generalising the recogniser to any register-source SP write.",
+          "Round-2 STALE ARCHIVE — RESOLVED by the rebuild above.",
+          "Round-2 INV-6 SKIPS: the 20-pass/9-skip split was a have_llvm=false artifact. With -Dstatic-llvm and the LLVM-21 + zsyslibs prefixes the fork P0-14 set is 32/32 pass, 0 skip.",
+          "Round-2 INV-3: the declining-module list was decorative and wrong in both directions (3 names, 4 real sites, one name — ubsan_rt — naming no site at all since buildRt has no callers). RESOLVED at CS-04 (fda63a2bb6); proven load-bearing by planting a fifth site, which fails the cell by name.",
+          "Round-2 GATE BINARY: resolveZigExecutable fell back to executablePathAlloc, which under zig test returns the TEST BINARY. RESOLVED at CS-04 (4ed05f7): ZAP_GATE_ZIG_EXE -> ZIG_EXE -> the installed compiler derived from ZIG_LIB_DIR, else an honest skip.",
+          "Round-2 CACHE KEY: the verdict digest did not cover the fork stdlib the audited object links (69 crypto.tls functions). RESOLVED at CS-04 (4ed05f7); format version bumped to v2 so every v1 entry misses.",
+          "Round-2 RSS: 11.67x fiber_stack_rss_bytes. RESOLVED at CS-04 (6a3f229) with release-time decommit; measured back to 1.00x vs W0 over 7 paired interleaved samples with zero dispersion."
         ],
-        "prerequisites": [
-          "Read docs/security-remediation/README.md and the active wave document.",
-          "Verify the recorded Zap and fork heads and require clean worktrees before branch creation or checkout.",
-          "Resolve every open requires dependency before implementation; coordination edges must share reviewed interface invariants.",
-          "Commit the failing test before behavior changes."
-        ],
-        "gotchas": [
-          "Do not infer progress from agent transcripts or uncommitted work.",
-          "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
-          "Do not run zig build zir-test.",
-          "Every separately linked object that can execute on a fiber must inherit the effective stack-check policy."
-        ],
-        "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan.",
-        "next_command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test-kernel -Dtest-filter=\"P0-14\"",
-        "verification_state": "Fork source cells: 24/24 passed with `-Denable-llvm -Dstatic-llvm`, verified to discriminate by reverting the aarch64 admission and observing 9 failures. Fork full unit suite: 215 pass / 10 skip / 16 crash, against a base of 209 pass / 6 fail / 16 crash — the 16 crashes are pre-existing no-LLVM environmental failures present on both sides. Zap: builds and links; NO Zap test has been run against a probing-capable compiler."
+        "adjudicated_not_defects": [
+          "Round-2 PROBE RECOGNIZER: the claim that isProbeTouch misses the form a 4096-byte buffer lowers to at ReleaseSafe does not hold. Enumerated empirically across four optimize modes and sizes 512/1024/1040/4088/4096/65536/98304 with -fstack-check on aarch64-macos, the installed compiler emits exactly two xzr-through-SP forms: `str xzr, [sp]` and the post-indexed `str xzr, [sp], #-0x10` that appears at the 4096 boundary. The existing PREFIX match accepts both. The real gap was that nothing TESTED which forms are accepted, so a cell now pins both plus three negative controls (a real-register store through SP, a paired store, and a touch through a general register)."
+        ]
       }
     },
     {
