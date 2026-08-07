@@ -203,6 +203,11 @@ fn parseAddress(line: []const u8) u64 {
 /// Decode an AArch64 SP decrement from an objdump line, if it is one.
 /// Handles both `sub sp, sp, #0x18, lsl #12` (immediate, optionally
 /// page-shifted) and `sub sp, sp, x9` (register — a dynamic frame).
+///
+/// The OTHER dynamic-frame form, `mov sp, xN`, is not decodable from one
+/// line: whether it descends depends on where its source register came
+/// from. `classifyStackPointerInstall` decides that over the function's
+/// instruction stream, and `findGuardViolations` calls it.
 fn decodeSpStep(line: []const u8) ?SpStep {
     const needle = "sub\tsp, sp, ";
     const sub_at = std.mem.indexOf(u8, line, needle) orelse return null;
@@ -224,6 +229,303 @@ fn decodeSpStep(line: []const u8) ?SpStep {
     };
 }
 
+// ---------------------------------------------------------------------------
+// The `mov sp, xN` dynamic-frame shape
+// ---------------------------------------------------------------------------
+//
+// A decoder that recognises only `sub sp, sp, xN` is blind to the
+// DOMINANT AArch64 dynamic-frame lowering. The backend does not subtract
+// into SP for a runtime-sized frame; it computes the destination in a
+// general register and INSTALLS it:
+//
+//     mov  x8, sp
+//     sub  x0, x8, x9          ; x9 = the runtime size
+//     mov  sp, x0              ; <-- SP moves here, by an unknown amount
+//
+// Confirmed by compiling a C VLA for aarch64-macos at -O2: both the
+// plain (`sub x0, x8, x9`) and the shifted (`sub x0, x8, x0, lsl #12`)
+// variant install SP with `mov sp, x0` and contain NO `sub sp, sp` at
+// all. A gate blind to this reports zero violations on a function that
+// moves SP by an unbounded runtime amount — the exact case INV-5 exists
+// for.
+//
+// But `mov sp, xN` is not always a descent, and this is where a naive
+// rule does real damage. The same instruction spells three things:
+//
+//   1. The epilogue's frame-pointer restore — SP moves UP, back into a
+//      frame already probed on the way down.
+//   2. A STACK SWITCH: SP installed from a value that came out of
+//      MEMORY. Zap's own fiber context switch is exactly this
+//      (`ldp x4, x29, [x2]` then `mov sp, x4`), and the shipped
+//      concurrency-kernel object contains 54 of them across 25
+//      functions. The new stack is a different mapping with its own
+//      guard, so no probe could be meaningful.
+//   3. A genuine DESCENT: SP installed from a value derived from the
+//      CURRENT SP — the VLA shape. Unbounded, and a real hazard.
+//
+// The classifier follows the source register's reaching definitions
+// backwards and is deliberately CONSERVATIVE — it answers `.descent`
+// unless the chain provably reaches a non-SP origin — because the
+// failure directions are not symmetric: a missed descent is a silent
+// hole in a memory-safety boundary, while a misclassified switch is a
+// loud gate failure someone will investigate.
+//
+// Measured on the shipped kernel object (1045 functions, 232576 listing
+// lines): all 54 kernel `mov sp` classify as `.stack_switch` and both
+// VLA fixtures classify as `.descent`, so the rule is non-vacuous in
+// both directions on real code.
+
+/// What a `mov sp, xN` does to the stack pointer.
+const SpInstallKind = enum {
+    /// SP restored from a plain copy of itself — the epilogue moving UP.
+    frame_pointer_restore,
+    /// SP replaced by a value loaded from memory: a switch to a
+    /// DIFFERENT stack, not a descent within this one.
+    stack_switch,
+    /// SP installed from a value derived from the current SP — a
+    /// runtime-sized descent within this frame.
+    descent,
+};
+
+/// The general register a `mov sp, xN` names, if the line is one.
+fn movIntoStackPointerSource(line: []const u8) ?u8 {
+    const needle = "mov\tsp, ";
+    const at = std.mem.indexOf(u8, line, needle) orelse return null;
+    const operand = std.mem.trim(u8, line[at + needle.len ..], " \t\r");
+    if (operand.len < 2 or operand[0] != 'x') return null;
+    var end: usize = 1;
+    while (end < operand.len and std.ascii.isDigit(operand[end])) end += 1;
+    if (end == 1) return null;
+    return std.fmt.parseInt(u8, operand[1..end], 10) catch null;
+}
+
+/// Split an objdump instruction line into mnemonic and operands. objdump
+/// separates address, encoding, mnemonic, and operands with REAL TABS; a
+/// line with fewer fields is not an instruction.
+fn splitInstruction(line: []const u8) ?struct { mnemonic: []const u8, operands: []const u8 } {
+    var field_iter = std.mem.splitScalar(u8, line, '\t');
+    _ = field_iter.next() orelse return null; // address
+    const second = field_iter.next() orelse return null;
+    const third = field_iter.next() orelse return null;
+    // Mach-O listings carry an encoding column between the address and
+    // the mnemonic. The encoding is space-separated hex byte pairs,
+    // which no mnemonic is.
+    const looks_like_encoding = std.mem.indexOfScalar(u8, second, ' ') != null;
+    const mnemonic = if (looks_like_encoding) third else second;
+    const operands = if (looks_like_encoding) (field_iter.next() orelse "") else third;
+    return .{
+        .mnemonic = std.mem.trim(u8, mnemonic, " \t\r"),
+        .operands = std.mem.trim(u8, operands, " \t\r"),
+    };
+}
+
+/// Parse a general register of either width (`x12`/`w12`), returning its
+/// NUMBER — the `w` view and the `x` view are the same architectural
+/// register, so provenance tracks the number.
+fn parseAnyWidthRegisterNumber(text: []const u8) ?u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r[]!");
+    if (trimmed.len < 2) return null;
+    if (trimmed[0] != 'x' and trimmed[0] != 'w') return null;
+    var end: usize = 1;
+    while (end < trimmed.len and std.ascii.isDigit(trimmed[end])) end += 1;
+    if (end == 1) return null;
+    return std.fmt.parseInt(u8, trimmed[1..end], 10) catch null;
+}
+
+/// How many leading operand fields an instruction WRITES rather than
+/// reads. Stores, compares, branches, and `ret` write no general
+/// register; treating their first field as a destination would sever a
+/// live value's provenance.
+fn destinationFieldCountOf(mnemonic: []const u8) usize {
+    const writes_nothing = [_][]const u8{
+        "cmp", "cmn", "tst", "ret", "br", "brk", "b", "bl", "blr", "nop",
+    };
+    for (writes_nothing) |name| if (std.mem.eql(u8, mnemonic, name)) return 0;
+    if (std.mem.startsWith(u8, mnemonic, "b.")) return 0;
+    const two_way = [_][]const u8{ "cbz", "cbnz", "tbz", "tbnz" };
+    for (two_way) |name| if (std.mem.eql(u8, mnemonic, name)) return 0;
+    if (std.mem.startsWith(u8, mnemonic, "st")) return 0;
+    if (std.mem.eql(u8, mnemonic, "ldp")) return 2; // paired load writes two
+    return 1;
+}
+
+fn instructionDefines(mnemonic: []const u8, operands: []const u8, register: u8) bool {
+    const destination_count = destinationFieldCountOf(mnemonic);
+    if (destination_count == 0) return false;
+    var field_iter = std.mem.splitScalar(u8, operands, ',');
+    var field_index: usize = 0;
+    while (field_iter.next()) |field| : (field_index += 1) {
+        if (field_index >= destination_count) break;
+        if (parseAnyWidthRegisterNumber(field)) |defined| {
+            if (defined == register) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the instruction READS `sp` as a source — the marker that its
+/// result is derived from the current stack pointer.
+fn instructionReadsStackPointer(mnemonic: []const u8, operands: []const u8) bool {
+    const destination_count = destinationFieldCountOf(mnemonic);
+    const text = if (std.mem.indexOfScalar(u8, operands, ';')) |comment|
+        operands[0..comment]
+    else
+        operands;
+    var field_iter = std.mem.splitScalar(u8, text, ',');
+    var field_index: usize = 0;
+    while (field_iter.next()) |field| : (field_index += 1) {
+        if (field_index < destination_count) continue;
+        if (std.mem.eql(u8, std.mem.trim(u8, field, " \t\r[]!"), "sp")) return true;
+    }
+    return false;
+}
+
+/// Whether a load's base register is the frame (`sp` or `x29`). A load
+/// from the frame is still this stack's data, so it cannot be treated as
+/// a foreign stack the way a load through an arbitrary pointer can.
+fn loadBaseIsFrame(operands: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, operands, '[') orelse return false;
+    const rest = operands[open + 1 ..];
+    const end = std.mem.indexOfAny(u8, rest, ",]") orelse rest.len;
+    const base = std.mem.trim(u8, rest[0..end], " \t\r");
+    return std.mem.eql(u8, base, "sp") or std.mem.eql(u8, base, "x29");
+}
+
+/// The nearest definition of `register` strictly before `before_index`,
+/// or null when none exists in this function (an incoming parameter, or
+/// a callee-saved value established before entry).
+fn nearestDefinitionBefore(
+    instruction_lines: []const []const u8,
+    before_index: usize,
+    register: u8,
+) ?usize {
+    var scan = before_index;
+    while (scan > 0) {
+        scan -= 1;
+        const parts = splitInstruction(instruction_lines[scan]) orelse continue;
+        if (instructionDefines(parts.mnemonic, parts.operands, register)) return scan;
+    }
+    return null;
+}
+
+/// True when an instruction is an UNMODIFIED copy of the stack pointer
+/// into a general register (`mov x29, sp`).
+///
+/// This is the one shape that makes a later `mov sp, xN` a RESTORE
+/// rather than a descent: SP is set to a value SP itself already held,
+/// so it cannot land below where it already was. Deciding it this way
+/// rather than by the register NUMBER matters — a function that uses x29
+/// as an ordinary temporary and descends through it would be waved
+/// through by an "x29 means frame pointer" rule.
+fn isPlainStackPointerCopy(mnemonic: []const u8, operands: []const u8) bool {
+    if (!std.mem.eql(u8, mnemonic, "mov")) return false;
+    const comma = std.mem.indexOfScalar(u8, operands, ',') orelse return false;
+    return std.mem.eql(u8, std.mem.trim(u8, operands[comma + 1 ..], " \t\r"), "sp");
+}
+
+/// Classify the `mov sp, xN` at `install_index` by walking the source
+/// register's reaching definitions backwards.
+///
+/// The walk is keyed on (register, POSITION), not on register alone: a
+/// register-only visited set stops at the first definition it finds and
+/// never examines the older definition explaining it, which for
+/// `sub x29, x29, x9` → `mov x29, sp` would lose the SP origin and call
+/// a genuine descent a switch.
+///
+/// Fail-closed: any chain that does not resolve to a non-SP origin
+/// answers `.descent`.
+fn classifyStackPointerInstall(
+    instruction_lines: []const []const u8,
+    install_index: usize,
+) SpInstallKind {
+    const source_register = movIntoStackPointerSource(instruction_lines[install_index]) orelse
+        return .descent;
+
+    if (nearestDefinitionBefore(instruction_lines, install_index, source_register)) |defined_at| {
+        if (splitInstruction(instruction_lines[defined_at])) |definition| {
+            if (isPlainStackPointerCopy(definition.mnemonic, definition.operands)) {
+                return .frame_pointer_restore;
+            }
+        }
+    }
+
+    const Query = struct { register: u8, before_index: usize };
+    var pending: [64]Query = undefined;
+    var pending_length: usize = 1;
+    pending[0] = .{ .register = source_register, .before_index = install_index };
+
+    var visited: [64]Query = undefined;
+    var visited_length: usize = 0;
+
+    var resolved_to_foreign_origin = false;
+    while (pending_length > 0) {
+        pending_length -= 1;
+        const query = pending[pending_length];
+
+        var already_seen = false;
+        for (visited[0..visited_length]) |seen| {
+            if (seen.register == query.register and seen.before_index == query.before_index) {
+                already_seen = true;
+                break;
+            }
+        }
+        if (already_seen) continue;
+        // A chain longer than the bounded worklist is one this analysis
+        // cannot vouch for: answer `.descent` rather than truncate into
+        // a silent pass.
+        if (visited_length == visited.len) return .descent;
+        visited[visited_length] = query;
+        visited_length += 1;
+
+        const defined_at = nearestDefinitionBefore(
+            instruction_lines,
+            query.before_index,
+            query.register,
+        ) orelse {
+            // No definition here: an incoming parameter or a
+            // callee-saved value established before entry. Not
+            // SP-derived, so not a descent on its own.
+            resolved_to_foreign_origin = true;
+            continue;
+        };
+
+        const parts = splitInstruction(instruction_lines[defined_at]) orelse return .descent;
+        if (instructionReadsStackPointer(parts.mnemonic, parts.operands)) return .descent;
+
+        if (std.mem.startsWith(u8, parts.mnemonic, "ld")) {
+            if (loadBaseIsFrame(parts.operands)) return .descent;
+            resolved_to_foreign_origin = true;
+            continue;
+        }
+        if (std.mem.eql(u8, parts.mnemonic, "bl") or std.mem.eql(u8, parts.mnemonic, "blr")) {
+            resolved_to_foreign_origin = true;
+            continue;
+        }
+
+        const destination_count = destinationFieldCountOf(parts.mnemonic);
+        const text = if (std.mem.indexOfScalar(u8, parts.operands, ';')) |comment|
+            parts.operands[0..comment]
+        else
+            parts.operands;
+        var had_source = false;
+        var field_iter = std.mem.splitScalar(u8, text, ',');
+        var field_index: usize = 0;
+        while (field_iter.next()) |field| : (field_index += 1) {
+            if (field_index < destination_count) continue;
+            const source = parseAnyWidthRegisterNumber(field) orelse continue;
+            had_source = true;
+            if (pending_length == pending.len) return .descent;
+            pending[pending_length] = .{ .register = source, .before_index = defined_at };
+            pending_length += 1;
+        }
+        // A source-less definition is an immediate: an absolute SP, not
+        // a descent from THIS frame.
+        if (!had_source) resolved_to_foreign_origin = true;
+    }
+
+    return if (resolved_to_foreign_origin) .stack_switch else .descent;
+}
+
 /// True when a line touches a page through SP with the zero register —
 /// the probe instruction whose whole purpose is to fault on a guard.
 /// LLVM's `inline-asm` lowering emits the store form; the self-hosted
@@ -236,6 +538,14 @@ fn isProbeTouch(line: []const u8) bool {
 /// Walk every function in `listing` and collect violations: any single
 /// SP step of at least the stride, and any runtime-sized SP move in a
 /// function that contains no probe touch.
+///
+/// Runtime-sized moves come in two shapes and both are collected: the
+/// `sub sp, sp, xN` form, decodable from one line, and the `mov sp, xN`
+/// form, which needs the function's whole instruction stream to tell a
+/// descent from a stack switch (`classifyStackPointerInstall`). The
+/// per-function instruction lines are therefore buffered as the walk
+/// goes and the `mov sp` classification runs at the function boundary,
+/// which is also where the probe-touch decision is already made.
 ///
 /// Symbol names borrow `listing`; the caller must keep it alive.
 fn findGuardViolations(
@@ -252,6 +562,43 @@ fn findGuardViolations(
     var function_has_probe_touch = false;
     var pending_dynamic: ?SpStep = null;
 
+    // The current function's instruction lines, and the indices within
+    // them of every `mov sp, xN` seen. Reused across functions.
+    var instruction_lines: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer instruction_lines.deinit(allocator);
+    var stack_pointer_installs: std.ArrayListUnmanaged(usize) = .empty;
+    defer stack_pointer_installs.deinit(allocator);
+
+    const finishFunction = struct {
+        fn run(
+            gpa: std.mem.Allocator,
+            out: *std.ArrayListUnmanaged(Violation),
+            symbol: []const u8,
+            has_probe_touch: bool,
+            dynamic_sub: ?SpStep,
+            lines: []const []const u8,
+            installs: []const usize,
+        ) !void {
+            if (has_probe_touch) return;
+            if (dynamic_sub) |step| {
+                try out.append(gpa, .{ .symbol = symbol, .step = step });
+                return;
+            }
+            // Report only the FIRST descending install, matching the
+            // `sub` arm: one unbounded move already condemns the
+            // function, and listing every one would bury the report.
+            for (installs) |install_index| {
+                if (classifyStackPointerInstall(lines, install_index) != .descent) continue;
+                const line = lines[install_index];
+                try out.append(gpa, .{
+                    .symbol = symbol,
+                    .step = .{ .address = parseAddress(line), .bytes = null, .text = line },
+                });
+                return;
+            }
+        }
+    }.run;
+
     var line_iter = std.mem.splitScalar(u8, listing, '\n');
     while (line_iter.next()) |raw_line| {
         const line = std.mem.trimEnd(u8, raw_line, "\r");
@@ -260,18 +607,31 @@ fn findGuardViolations(
         const is_label = line.len != 0 and line[line.len - 1] == ':' and
             std.mem.indexOfScalar(u8, line, '\t') == null;
         if (is_label) {
-            if (pending_dynamic) |step| {
-                if (!function_has_probe_touch) {
-                    try violations.append(allocator, .{ .symbol = current_symbol, .step = step });
-                }
-            }
+            try finishFunction(
+                allocator,
+                &violations,
+                current_symbol,
+                function_has_probe_touch,
+                pending_dynamic,
+                instruction_lines.items,
+                stack_pointer_installs.items,
+            );
             current_symbol = line[0 .. line.len - 1];
             function_has_probe_touch = false;
             pending_dynamic = null;
+            instruction_lines.clearRetainingCapacity();
+            stack_pointer_installs.clearRetainingCapacity();
             continue;
         }
 
         if (isProbeTouch(line)) function_has_probe_touch = true;
+
+        if (splitInstruction(line) != null) {
+            if (movIntoStackPointerSource(line) != null) {
+                try stack_pointer_installs.append(allocator, instruction_lines.items.len);
+            }
+            try instruction_lines.append(allocator, line);
+        }
 
         const step = decodeSpStep(line) orelse continue;
         if (step.bytes) |bytes| {
@@ -292,11 +652,15 @@ fn findGuardViolations(
         }
     }
 
-    if (pending_dynamic) |step| {
-        if (!function_has_probe_touch) {
-            try violations.append(allocator, .{ .symbol = current_symbol, .step = step });
-        }
-    }
+    try finishFunction(
+        allocator,
+        &violations,
+        current_symbol,
+        function_has_probe_touch,
+        pending_dynamic,
+        instruction_lines.items,
+        stack_pointer_installs.items,
+    );
     return violations;
 }
 
@@ -460,4 +824,122 @@ test "P0-14 gate: a probed prologue passes and an unprobed one fails" {
     var small_violations = try findGuardViolations(allocator, small_listing);
     defer small_violations.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), small_violations.items.len);
+}
+
+test "P0-14 gate: the `mov sp, xN` dynamic frame is caught" {
+    // THE RED CONTROL for the shape the gate was blind to. This is the
+    // AArch64 dynamic-frame lowering as the backend actually emits it —
+    // verbatim from `zig cc -O2 -target aarch64-macos` on a C VLA
+    // (`char buf[n]`). There is NO `sub sp, sp` anywhere in it, so a
+    // decoder that recognises only the `sub` form reports ZERO
+    // violations for a function that moves SP by an unbounded runtime
+    // amount and hands the pointer to a callee that writes through it.
+    const allocator = std.testing.allocator;
+
+    const vla_listing =
+        "_p014Vla:\n" ++
+        "       0:\tfd 7b bf a9\tstp\tx29, x30, [sp, #-0x10]!\n" ++
+        "       4:\tfd 03 00 91\tmov\tx29, sp\n" ++
+        "       8:\te1 03 00 aa\tmov\tx1, x0\n" ++
+        "       c:\te8 03 00 91\tmov\tx8, sp\n" ++
+        "      10:\t09 3c 00 91\tadd\tx9, x0, #0xf\n" ++
+        "      14:\t29 ed 7c 92\tand\tx9, x9, #0xfffffffffffffff0\n" ++
+        "      18:\t00 01 09 cb\tsub\tx0, x8, x9\n" ++
+        "      1c:\t1f 00 00 91\tmov\tsp, x0\n" ++
+        "      20:\t00 00 00 94\tbl\t_sink\n" ++
+        "      24:\tbf 03 00 91\tmov\tsp, x29\n" ++
+        "      28:\tfd 7b c1 a8\tldp\tx29, x30, [sp], #0x10\n" ++
+        "      2c:\tc0 03 5f d6\tret\n";
+    var vla_violations = try findGuardViolations(allocator, vla_listing);
+    defer vla_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), vla_violations.items.len);
+    try std.testing.expect(vla_violations.items[0].step.bytes == null);
+    try std.testing.expectEqual(@as(u64, 0x1c), vla_violations.items[0].step.address);
+    try std.testing.expectEqualStrings("_p014Vla", vla_violations.items[0].symbol);
+
+    // The shifted variant (`char buf[n * 4096]`), whose descent is
+    // computed with an inline `lsl #12`.
+    const big_vla_listing =
+        "_p014BigVla:\n" ++
+        "      30:\tfd 7b bf a9\tstp\tx29, x30, [sp, #-0x10]!\n" ++
+        "      34:\tfd 03 00 91\tmov\tx29, sp\n" ++
+        "      3c:\te8 03 00 91\tmov\tx8, sp\n" ++
+        "      40:\t00 31 00 cb\tsub\tx0, x8, x0, lsl #12\n" ++
+        "      44:\t1f 00 00 91\tmov\tsp, x0\n" ++
+        "      48:\t00 00 00 94\tbl\t_sink\n" ++
+        "      4c:\tbf 03 00 91\tmov\tsp, x29\n" ++
+        "      54:\tc0 03 5f d6\tret\n";
+    var big_violations = try findGuardViolations(allocator, big_vla_listing);
+    defer big_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), big_violations.items.len);
+    try std.testing.expectEqual(@as(u64, 0x44), big_violations.items[0].step.address);
+
+    // The SAME descent with a probe touch is compliant — the dynamic
+    // arm's existing rule (INV-5), now reached through the `mov` shape
+    // too.
+    const probed_vla_listing =
+        "_probed_dynamic:\n" ++
+        "       0:\te8 03 00 91\tmov\tx8, sp\n" ++
+        "       4:\t00 01 09 cb\tsub\tx0, x8, x9\n" ++
+        "       8:\tff 03 00 f9\tstr\txzr, [sp]\n" ++
+        "       c:\t1f 00 00 91\tmov\tsp, x0\n";
+    var probed_violations = try findGuardViolations(allocator, probed_vla_listing);
+    defer probed_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), probed_violations.items.len);
+}
+
+test "P0-14 gate: a stack SWITCH through `mov sp, xN` is not a descent" {
+    // The other side of the classification, and why the rule cannot be
+    // "any `mov sp, xN` is a violation". This is Zap's OWN fiber context
+    // switch, verbatim from the shipped concurrency-kernel object: SP is
+    // installed from a value LOADED OUT OF MEMORY (the saved context),
+    // so it moves to a DIFFERENT stack — which has its own guard — not
+    // down within this frame. A probe there would be meaningless.
+    //
+    // Non-vacuous by measurement: the shipped kernel object contains 54
+    // of these across 25 functions, 20 of them in functions with no
+    // probe touch. A rule that flagged them would put 20 permanent false
+    // violations into a standing gate, which is how a security gate gets
+    // switched off.
+    const allocator = std.testing.allocator;
+
+    const switch_listing =
+        "_fiber_context.fiberMain:\n" ++
+        "   39110:\t43 08 40 f9\tldr\tx3, [x2, #0x10]\n" ++
+        "   39114:\te4 03 00 91\tmov\tx4, sp\n" ++
+        "   39118:\t04 74 00 a9\tstp\tx4, x29, [x0]\n" ++
+        "   3911c:\ta5 00 00 10\tadr\tx5, #20\n" ++
+        "   39120:\t44 74 40 a9\tldp\tx4, x29, [x2]\n" ++
+        "   39124:\t05 08 00 f9\tstr\tx5, [x0, #0x10]\n" ++
+        "   39128:\t9f 00 00 91\tmov\tsp, x4\n" ++
+        "   3912c:\t60 00 1f d6\tbr\tx3\n";
+    var switch_violations = try findGuardViolations(allocator, switch_listing);
+    defer switch_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), switch_violations.items.len);
+
+    // NEGATIVE CONTROL: `mov sp, x29` in a function that never
+    // established x29 as its frame pointer, and reached it by
+    // SUBTRACTING from a copy of SP. Recognising the restore by register
+    // NUMBER rather than by "the reaching definition is a plain copy of
+    // SP" would wave this genuine descent through.
+    const impostor_listing =
+        "_impostor:\n" ++
+        "       0:\tfd 03 00 91\tmov\tx29, sp\n" ++
+        "       4:\tbd 03 09 cb\tsub\tx29, x29, x9\n" ++
+        "       8:\tbf 03 00 91\tmov\tsp, x29\n";
+    var impostor_violations = try findGuardViolations(allocator, impostor_listing);
+    defer impostor_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), impostor_violations.items.len);
+    try std.testing.expect(impostor_violations.items[0].step.bytes == null);
+
+    // And the honest epilogue restore, which must stay silent.
+    const restore_listing =
+        "_ordinary_frame:\n" ++
+        "       0:\tfd 03 00 91\tmov\tx29, sp\n" ++
+        "       4:\tff 43 01 d1\tsub\tsp, sp, #0x50\n" ++
+        "       8:\tbf 03 00 91\tmov\tsp, x29\n" ++
+        "       c:\tc0 03 5f d6\tret\n";
+    var restore_violations = try findGuardViolations(allocator, restore_listing);
+    defer restore_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), restore_violations.items.len);
 }

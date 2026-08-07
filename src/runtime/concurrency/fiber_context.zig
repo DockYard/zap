@@ -113,6 +113,41 @@ pub const StackCheckPolicy = enum {
     unprobed,
 };
 
+/// Where `stackCheckPolicyOfRunningImage`'s answer came from.
+///
+/// The distinction is not cosmetic: only one of these two is EVIDENCE.
+/// Exposing it means a fallback can never be silent — the gate cells
+/// assert on it directly, so an image that fell back reports that fact
+/// rather than presenting a build-time intention as a compiler-verified
+/// property.
+pub const StackCheckPolicySource = enum {
+    /// `builtin.stack_check` — the compiler's own record of what it did
+    /// with this module. Real evidence.
+    compiler_reported,
+    /// The build's mandate, used because the compiler that produced this
+    /// image predates the reporting builtin. An assertion about what the
+    /// build asked for, not about what the backend emitted.
+    build_mandate,
+};
+
+/// Whether the compiler that produced this image reports its stack-check
+/// decision through `builtin.stack_check`.
+///
+/// The builtin is a Zap-fork addition (`Package.Module.stack_check`
+/// surfaced through `Builtin.zig`, fork commit `5ae47924a6`). Zap's
+/// sources are compiled by whatever fork binary is installed, and during
+/// a fork/Zap co-landing that binary routinely predates the Zap side by
+/// hours — so an ungated read makes the whole tree, including
+/// `zap build-obj` of this very unit and every `zap run`, fail to
+/// compile against a compiler that is otherwise perfectly serviceable.
+/// The decl check keeps both compilers building; the SOURCE constant
+/// below keeps the difference visible instead of papering over it.
+pub const stack_check_policy_is_compiler_reported = @hasDecl(builtin, "stack_check");
+
+/// Where this image's policy answer comes from (see `StackCheckPolicySource`).
+pub const stack_check_policy_source: StackCheckPolicySource =
+    if (stack_check_policy_is_compiler_reported) .compiler_reported else .build_mandate;
+
 /// The stack-check policy of the image this code is part of.
 ///
 /// This reads the compiler's own record of the decision
@@ -123,8 +158,31 @@ pub const StackCheckPolicy = enum {
 /// actually did, and the two diverge exactly in the cases worth
 /// catching — a policy that failed to thread through, a stale cached
 /// object, a target that silently declined.
+///
+/// Against a compiler with no such record (see
+/// `stack_check_policy_is_compiler_reported`) the answer falls back to
+/// the build's MANDATE, which across every Zap build posture is
+/// stack-check ON: `build.zig` sets `.stack_check = true` on the kernel
+/// modules and `concurrency_driver.KERNEL_OBJECT_STACK_CHECK` is `.on`
+/// for the object every user binary links. Refusing instead would take
+/// the opposite trade — every fiber on such a compiler panics at
+/// admission, disabling concurrency outright on a toolchain whose only
+/// deficiency is that it cannot answer the question. The fallback is not
+/// silent: `stack_check_policy_source` reports it, and the standing gate
+/// audits the emitted machine code, which is where the property is
+/// actually true or false regardless of what any builtin says.
 pub fn stackCheckPolicyOfRunningImage() StackCheckPolicy {
-    return if (builtin.stack_check) .probed else .unprobed;
+    // `comptime` on the condition is load-bearing, not decoration: it is
+    // what keeps the `@field` out of semantic analysis on a compiler that
+    // has no such decl. Written as a trailing early-return the `@field`
+    // would sit in the function body rather than a folded branch and
+    // would be analyzed unconditionally — reintroducing the exact
+    // compile failure this gate exists to remove.
+    if (comptime stack_check_policy_is_compiler_reported) {
+        return if (@field(builtin, "stack_check")) .probed else .unprobed;
+    } else {
+        return .probed;
+    }
 }
 
 /// Whether a fiber may be admitted, given the image's policy.
