@@ -61,7 +61,26 @@ const page_length_hint = 16 * 1024;
 /// every arm — which mutes the very difference being measured.
 const retained_stack_count = 8;
 const working_stack_count = retained_stack_count * 2;
-const usable_length = 1024 * 1024;
+
+/// The two PRODUCTION stack sizes the region is swept at.
+///
+/// Round 4 finding: the published RSS table reported one size and one
+/// working set, both comfortably past the hot reserve — the region
+/// where the shipping policy decommits and therefore looks best. The
+/// reserve's whole purpose is to RETAIN stacks at working sets at or
+/// below it, so the sizes and working sets where nothing is decommitted
+/// are exactly the ones a reader needs to see, and exactly the ones the
+/// published table omitted.
+const production_usable_sizes = [_]usize{ 256 * 1024, 1024 * 1024 };
+
+/// The working sets the region is swept at.
+///
+/// `1` and `2` sit AT OR BELOW `DECOMMIT_HOT_RESERVE`, where the
+/// shipping policy decommits NOTHING and the probed frame is retained
+/// for the cache entry's lifetime. `8` is past it, where the policy
+/// acts. Publishing only the second is the selective reading round 4
+/// rejected.
+const swept_working_sets = [_]usize{ 1, 2, 8 };
 
 /// What a SHALLOW (pre-probing) tenant touches: a few pages near the
 /// top, which is all an ordinary fiber ever faulted in.
@@ -103,6 +122,19 @@ fn commitDepth(usable: []u8, depth: usize) void {
 /// reproduced through the shipping code path rather than by skipping
 /// the release).
 fn measureArm(depth: usize, hot_reserve: u32) !usize {
+    return measureArmAt(1024 * 1024, working_stack_count, depth, hot_reserve);
+}
+
+/// One arm at an explicit stack size and working set — the form the
+/// round-4 region sweep needs, and which `measureArm` calls with the
+/// original harness's fixed geometry so the headline three-arm
+/// comparison is unchanged.
+fn measureArmAt(
+    usable_length: usize,
+    stack_count: usize,
+    depth: usize,
+    hot_reserve: u32,
+) !usize {
     var pool = StackPool.init(.{
         .usable_size = usable_length,
         .decommit_hot_reserve = hot_reserve,
@@ -114,13 +146,13 @@ fn measureArm(depth: usize, hot_reserve: u32) !usize {
 
     const before = currentPhysFootprint();
 
-    // Acquire the whole working set FIRST so `working_stack_count`
-    // distinct mappings exist, then commit each arm's depth into every
-    // one. A loop that released between acquisitions would reuse one
-    // cached stack and measure a single mapping's residency, which is
-    // the same number for every arm and tells nothing.
+    // Acquire the whole working set FIRST so `stack_count` distinct
+    // mappings exist, then commit each arm's depth into every one. A
+    // loop that released between acquisitions would reuse one cached
+    // stack and measure a single mapping's residency, which is the same
+    // number for every arm and tells nothing.
     var round: usize = 0;
-    while (round < working_stack_count) : (round += 1) {
+    while (round < stack_count) : (round += 1) {
         held[held_count] = try pool.acquire();
         held_count += 1;
     }
@@ -177,7 +209,67 @@ pub fn main() !void {
     try out.print("\nratios vs W0 median ({d} bytes):\n", .{w0_median});
     try printRatio(out, "  PROBED     ", probed_median, w0_median);
     try printRatio(out, "  REMEDIATED ", remediated_median, w0_median);
+
+    try sweepRegion(out);
     try out.flush();
+}
+
+/// The round-4 REGION SWEEP: retained BYTES across both production
+/// stack sizes and working sets on both sides of the hot reserve, under
+/// the policy that actually ships.
+///
+/// The published table reported a favourable RATIO at one size and one
+/// working set, both past the reserve. A ratio is not a residency
+/// figure — a reader deciding whether a fleet has the memory for a
+/// workload needs BYTES — and the region past the reserve is precisely
+/// where the shipping policy looks best, because it is where the policy
+/// acts at all.
+///
+/// At a working set at or below `DECOMMIT_HOT_RESERVE`, the shipping
+/// policy decommits NOTHING: the probed frame the tenant faulted in is
+/// retained for the lifetime of the cache entry. That is the honest
+/// residual of the design, it is the same order as the defect P0-14
+/// exists to fix, and the only way to read it is a byte figure in that
+/// region. This sweep publishes it.
+fn sweepRegion(out: anytype) !void {
+    try out.print(
+        "\n--------------------------------------------------------------------------\n" ++
+            "ROUND-4 REGION SWEEP — retained BYTES under the SHIPPING policy\n\n" ++
+            "DECOMMIT_HOT_RESERVE = {d}. At a working set AT OR BELOW it the policy\n" ++
+            "decommits nothing, so a probed tenant's committed frame is retained for\n" ++
+            "the lifetime of the cache entry. Those rows are the residual this design\n" ++
+            "carries, published in bytes rather than as a ratio against a favourable\n" ++
+            "baseline.\n\n" ++
+            "  stack size   working set        W0 bytes   PROBED bytes   SHIPPING bytes" ++
+            "   decommits\n",
+        .{stack_pool.DECOMMIT_HOT_RESERVE},
+    );
+
+    for (production_usable_sizes) |usable_length| {
+        for (swept_working_sets) |stack_count| {
+            const w0 = try measureArmAt(usable_length, stack_count, shallow_depth, 0);
+            const probed = try measureArmAt(
+                usable_length,
+                stack_count,
+                probed_depth,
+                std.math.maxInt(u32),
+            );
+            const shipping = try measureArmAt(
+                usable_length,
+                stack_count,
+                probed_depth,
+                stack_pool.DECOMMIT_HOT_RESERVE,
+            );
+            const decommits = if (stack_count > stack_pool.DECOMMIT_HOT_RESERVE)
+                stack_count - stack_pool.DECOMMIT_HOT_RESERVE
+            else
+                0;
+            try out.print(
+                "  {d:10}   {d:11}   {d:13}   {d:12}   {d:14}   {d:9}\n",
+                .{ usable_length, stack_count, w0, probed, shipping, decommits },
+            );
+        }
+    }
 }
 
 fn printRatio(out: anytype, label: []const u8, value: usize, baseline: usize) !void {

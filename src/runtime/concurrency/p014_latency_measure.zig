@@ -69,12 +69,40 @@ fn commitDepth(usable: []u8, depth: usize) void {
     }
 }
 
+/// Which decommit policy an arm runs.
+///
+/// `none` is the TRUE PRE-P0-14 BASELINE and the round-4 finding it
+/// closes: the published A/B compared two policies that BOTH decommit,
+/// so every number in it was a comparison between two remediations and
+/// none of them said what the remediation costs against the code that
+/// shipped before P0-14 existed. A speedup of one mitigation over
+/// another is not a performance claim; the only claim a reader can act
+/// on is against the behaviour they had.
+const DecommitArm = enum {
+    /// No decommit at release at all — what the pool did before P0-14.
+    /// The stack keeps every page the probed tenant faulted in, for the
+    /// lifetime of the cache entry.
+    none,
+    /// Decommit on every release, no reserve.
+    unconditional,
+    /// Decommit only past the hot reserve — the shipping policy.
+    conditional,
+};
+
 /// One arm: `cycles_per_sample` spawn/die cycles over a working set of
 /// `working_set` stacks, returning nanoseconds per cycle.
-fn measureArm(io: std.Io, working_set: usize, depth: usize, hot_reserve: u32) !u64 {
+fn measureArm(io: std.Io, working_set: usize, depth: usize, arm: DecommitArm) !u64 {
     var pool = StackPool.init(.{
         .usable_size = usable_length,
-        .decommit_hot_reserve = hot_reserve,
+        .decommit_hot_reserve = switch (arm) {
+            // A reserve at or above the cache capacity means no cached
+            // stack is ever past it, so no release decommits — which is
+            // exactly the pre-P0-14 behaviour, expressed through the
+            // same knob so the arms differ in ONE parameter.
+            .none => std.math.maxInt(u32),
+            .unconditional => 0,
+            .conditional => stack_pool.DECOMMIT_HOT_RESERVE,
+        },
     });
     defer pool.deinit();
 
@@ -134,48 +162,70 @@ pub fn main() !void {
         return;
     }
 
-    const unconditional: u32 = 0;
-    const conditional: u32 = stack_pool.DECOMMIT_HOT_RESERVE;
-
     try out.print("P0-14 deep_frame_latency_ns — pooled spawn/die cycle\n", .{});
     try out.print(
         "usable={d} hot_reserve={d} cycles/sample={d} samples={d} (paired, interleaved)\n",
-        .{ usable_length, conditional, cycles_per_sample, sample_count },
+        .{ usable_length, stack_pool.DECOMMIT_HOT_RESERVE, cycles_per_sample, sample_count },
     );
-    try out.print("E9 pooled-spawn floor: 8.99 ns; fresh mapping: 1646 ns\n\n", .{});
-    try out.print("  tenant   working set   conditional   UNCONDITIONAL    speedup\n", .{});
+    try out.print("E9 pooled-spawn floor: 8.99 ns; fresh mapping: 1646 ns\n", .{});
+    try out.print(
+        "\nNONE is the TRUE BASELINE: no decommit at release, the pre-P0-14\n" ++
+            "behaviour. Both other arms are REMEDIATIONS, and the cost that\n" ++
+            "matters is theirs against NONE — not one against the other.\n\n",
+        .{},
+    );
+    try out.print(
+        "  tenant   working set        NONE   conditional  UNCONDITIONAL   " ++
+            "cond/none  uncond/none\n",
+        .{},
+    );
 
     for ([_]struct { label: []const u8, depth: usize }{
         .{ .label = "SHALLOW", .depth = shallow_depth },
         .{ .label = "DEEP   ", .depth = probed_depth },
     }) |tenant| {
         for ([_]usize{ 1, 2, 4, 8, 16 }) |working_set| {
+            var none_samples: [sample_count]u64 = undefined;
             var conditional_samples: [sample_count]u64 = undefined;
             var unconditional_samples: [sample_count]u64 = undefined;
 
             // INTERLEAVED: one sample of each arm per round, so a drift
-            // in host conditions moves both arms together instead of
-            // biasing one.
+            // in host conditions moves all three arms together instead
+            // of biasing one.
             var sample: usize = 0;
             while (sample < sample_count) : (sample += 1) {
+                none_samples[sample] = try measureArm(io, working_set, tenant.depth, .none);
                 conditional_samples[sample] =
-                    try measureArm(io, working_set, tenant.depth, conditional);
+                    try measureArm(io, working_set, tenant.depth, .conditional);
                 unconditional_samples[sample] =
-                    try measureArm(io, working_set, tenant.depth, unconditional);
+                    try measureArm(io, working_set, tenant.depth, .unconditional);
             }
 
+            const baseline = median(&none_samples);
             const with_policy = median(&conditional_samples);
             const without_policy = median(&unconditional_samples);
-            const speedup = if (with_policy == 0)
-                @as(f64, @floatFromInt(without_policy))
-            else
-                @as(f64, @floatFromInt(without_policy)) / @as(f64, @floatFromInt(with_policy));
-            try out.print("  {s}  {d:11}   {d:9} ns   {d:10} ns   {d:7.1}x\n", .{
-                tenant.label, working_set, with_policy, without_policy, speedup,
-            });
+            const conditional_ratio = ratioAgainst(baseline, with_policy);
+            const unconditional_ratio = ratioAgainst(baseline, without_policy);
+            try out.print(
+                "  {s}  {d:11}  {d:7} ns   {d:8} ns   {d:9} ns   {d:8.2}x   {d:8.2}x\n",
+                .{
+                    tenant.label,   working_set,        baseline,
+                    with_policy,    without_policy,     conditional_ratio,
+                    unconditional_ratio,
+                },
+            );
         }
     }
     try out.flush();
+}
+
+/// `measured / baseline`, the honest direction: >1 means the policy
+/// costs MORE than doing nothing. Reported rather than a "speedup"
+/// because the baseline is what the code did before, and a remediation
+/// that is slower than the baseline should read as slower.
+fn ratioAgainst(baseline: u64, measured: u64) f64 {
+    if (baseline == 0) return 0;
+    return @as(f64, @floatFromInt(measured)) / @as(f64, @floatFromInt(baseline));
 }
 
 fn median(samples: []u64) u64 {

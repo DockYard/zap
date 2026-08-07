@@ -107,6 +107,57 @@
 //!     measurements, the bound on what the reserve retains, and the two
 //!     commit-depth instruments that were built and rejected first.
 //!
+//!     ### What this costs, stated against the behaviour it replaces
+//!
+//!     Round 4 corrected how these numbers are read. The round-3 table
+//!     compared the conditional policy against the UNCONDITIONAL one
+//!     and reported speedups up to 493x — a comparison between two
+//!     P0-14 remediations, which says nothing about what P0-14 costs.
+//!     Measured against the TRUE PRE-P0-14 BASELINE (no decommit at
+//!     release; `docs/security-remediation/evidence/p0-14/`
+//!     `deep-frame-latency.txt`, ns per pooled spawn/die cycle):
+//!
+//!       working set   no decommit   conditional   unconditional
+//!                 1          6 ns          6 ns         2812 ns
+//!                 2          5 ns          5 ns         2868 ns
+//!                 4         11 ns       1278 ns         2729 ns
+//!                 8         15 ns       1905 ns         2661 ns
+//!                16         17 ns       3771 ns         3605 ns
+//!
+//!     At or below the reserve the conditional policy is FREE, which is
+//!     the design working: it decommits nothing there. Past the reserve
+//!     it costs 70x-222x the pre-P0-14 baseline. It is a large
+//!     improvement on the unconditional form, and it is not free — both
+//!     halves of that are true and the ledger states both.
+//!
+//!     The absolute cost stays under the 1646 ns fresh-mapping the pool
+//!     exists to avoid: the worst measured cell is ~519 ns per stack.
+//!
+//!     ### The residual this retains, in bytes
+//!
+//!     The other side of "free at or below the reserve" is that the
+//!     probed frame STAYS RESIDENT there. Measured
+//!     (`rss-adjudication.txt`, phys_footprint held by the cache after
+//!     release, `crypto.tls.Server.init`-depth tenants):
+//!
+//!       stack size   working set   retained under the shipping policy
+//!          256 KiB             1                            278552 B
+//!          256 KiB             2                            540696 B
+//!            1 MiB             1                            589848 B
+//!            1 MiB             2                           1163288 B
+//!
+//!     That is the same order as the 557056-byte frame P0-14 exists to
+//!     bound, and it is disclosed rather than netted out. What makes it
+//!     acceptable is that it is bounded BY A CONSTANT — at most
+//!     `DECOMMIT_HOT_RESERVE` stacks' committed depth, independent of
+//!     cache size or process lifetime — and that an operator who wants
+//!     it back has two mechanisms: `decommit_hot_reserve = 0` (every
+//!     release decommits, at the cost the table above prices) and
+//!     `trim` (unmaps every cached stack outright).
+//!
+//!     No caller invokes `trim` on an idle timer today. That is a known
+//!     gap, recorded here and in the ledger rather than papered over.
+//!
 //! ## The fiber-stack-lifetime invariant (release-side enforcement)
 //!
 //! From the G2 triage (`docs/concurrency-bench-results.md`) of the
@@ -1685,4 +1736,201 @@ test "P0-14: the release decommit preserves the free-list node it writes" {
 
     pool.release(reacquired_first);
     pool.release(reacquired_second);
+}
+
+// ---------------------------------------------------------------------------
+// P0-14 round 4 — the residual, in bytes, and the cost, in syscalls
+// ---------------------------------------------------------------------------
+//
+// The round-3 cells above assert the SYSCALL: whether `release` spends a
+// decommit inside the reserve and beyond it. That is the right shape for
+// the mechanism and it leaves two claims untested, both of which the
+// round-4 review named:
+//
+//   * WHAT IS RETAINED, in bytes, at a working set at or below the
+//     reserve. The published RSS table reported a favourable RATIO past
+//     the reserve; the residency inside it — the residual this design
+//     actually carries — had no cell at all.
+//
+//   * WHAT A SHALLOW RELEASE COSTS. A tenant that touched one page and
+//     a tenant that touched the whole 1 MiB pay the SAME `madvise` when
+//     they land past the reserve, because the call covers the usable
+//     range rather than the committed prefix. Measured on this machine
+//     (400 iterations, aarch64 macOS): a 1-page-committed 1 MiB range
+//     costs 1146 ns full-range against 827 ns for a commit-sized
+//     prefix, and a 64-page-committed one costs 3633 ns against 3478
+//     ns. The cost is dominated by a fixed syscall floor, not by the
+//     range length — which is why the shipping policy amortises the
+//     call with a reserve rather than narrowing it to the commit
+//     prefix, and this cell pins that the shallow case is not paying a
+//     length-proportional walk.
+
+test "P0-14: retained bytes at a working set inside the reserve are bounded and disclosed" {
+    // The BYTE-SHAPED regression cell. At a working set at or below
+    // `DECOMMIT_HOT_RESERVE` nothing decommits, so the probed frame
+    // stays resident — and the property that makes that acceptable is
+    // that the retention is BOUNDED BY A CONSTANT: at most
+    // `DECOMMIT_HOT_RESERVE` stacks' committed depth, independent of
+    // how many stacks the pool ever caches or how long it runs.
+    //
+    // A cell that only asserted "no syscall" would pass equally well if
+    // the retention grew without bound, which is the failure this
+    // measures directly.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    if (poison_on_release) return error.SkipZigTest;
+
+    const usable_size: usize = 1024 * 1024;
+    const probed_depth: usize = 557056; // the crypto.tls.Server.init frame
+
+    var pool = StackPool.init(.{ .usable_size = usable_size });
+    defer pool.deinit();
+
+    // Warm the peak so the cache can hold everything released below;
+    // otherwise `munmap` would remove residency for reasons unrelated
+    // to the policy.
+    var warm: [16]Stack = undefined;
+    var warm_count: usize = 0;
+    while (warm_count < warm.len) : (warm_count += 1) warm[warm_count] = try pool.acquire();
+    while (warm_count > 0) {
+        warm_count -= 1;
+        pool.release(warm[warm_count]);
+    }
+    pool.trim();
+
+    const before = testCurrentPhysFootprint();
+
+    // A working set EQUAL to the reserve: every release lands inside it,
+    // so none decommits.
+    var held: [DECOMMIT_HOT_RESERVE]Stack = undefined;
+    for (&held) |*slot| slot.* = try pool.acquire();
+    for (held) |stack| {
+        const usable_bytes = stack.usable();
+        var offset: usize = 0;
+        while (offset < probed_depth) : (offset += std.heap.pageSize()) {
+            usable_bytes[usable_bytes.len - 1 - offset] = 0xA5;
+        }
+    }
+    const decommits_before = pool.statistics().release_decommit_count;
+    var index: usize = held.len;
+    while (index > 0) {
+        index -= 1;
+        pool.release(held[index]);
+    }
+
+    // Nothing decommitted — this is the region the reserve exists for.
+    try testing.expectEqual(decommits_before, pool.statistics().release_decommit_count);
+
+    const retained = testCurrentPhysFootprint() -| before;
+
+    // THE BOUND. Retention must not exceed the reserve's worth of
+    // committed depth. The slack covers the free-list nodes and
+    // whatever the test harness itself faulted in between samples; what
+    // it does NOT cover is a retention that scales with anything other
+    // than the reserve.
+    const reserve_bound = DECOMMIT_HOT_RESERVE * probed_depth;
+    const slack = 16 * std.heap.pageSize();
+    try testing.expect(retained <= reserve_bound + slack);
+
+    // NON-VACUITY. The retention is REAL, not an artefact of a
+    // measurement that never committed anything: at least one stack's
+    // probed depth must still be resident, or this cell would pass on a
+    // pool that decommitted everything and prove nothing about the
+    // bound.
+    try testing.expect(retained >= probed_depth / 2);
+
+    // And `trim` gets it back — the mechanism a caller has for the
+    // residual, stated here so the disclosure is executable rather than
+    // only written down.
+    pool.trim();
+    const after_trim = testCurrentPhysFootprint();
+    try testing.expect(after_trim < before + probed_depth / 2);
+}
+
+test "P0-14: a shallow release past the reserve pays one syscall, not a per-page walk" {
+    // The COST-SHAPED regression cell.
+    //
+    // A tenant that committed ONE page and a tenant that committed the
+    // whole usable range both land past the reserve and both pay a
+    // decommit. The property under test is that the shallow one is not
+    // paying for the deep one's range: the call is a fixed syscall, and
+    // its cost must not scale with the usable length the shallow tenant
+    // never touched.
+    //
+    // Stated as a RATIO between two measurements taken in the same
+    // process rather than as an absolute nanosecond bound, because an
+    // absolute bound on a loaded machine is a flake. The ratio is what
+    // the claim is about: releasing a 1 MiB stack that committed one
+    // page must not cost meaningfully more than releasing a 64 KiB
+    // stack that committed one page. If the decommit ever became a
+    // per-page walk over the usable range, the 16x size difference
+    // would show up here.
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    if (poison_on_release) return error.SkipZigTest;
+
+    const shallow_commit_bytes = std.heap.pageSize();
+    const rounds: usize = 200;
+
+    const small = try measureShallowReleaseNanoseconds(64 * 1024, shallow_commit_bytes, rounds);
+    const large = try measureShallowReleaseNanoseconds(1024 * 1024, shallow_commit_bytes, rounds);
+
+    // A per-page walk over the usable range would make the 1 MiB case
+    // ~16x the 64 KiB case. The bound is deliberately loose (8x) — the
+    // cell exists to catch a change in ASYMPTOTICS, not to pin a
+    // constant that varies with host load.
+    if (small == 0) return error.SkipZigTest;
+    const ratio = @as(f64, @floatFromInt(large)) / @as(f64, @floatFromInt(small));
+    if (ratio > 8.0) {
+        std.debug.print(
+            "\n=== P0-14 SHALLOW RELEASE COST ===\n" ++
+                "releasing a 1 MiB stack that committed {d} bytes cost {d} ns;\n" ++
+                "the same commit on a 64 KiB stack cost {d} ns ({d:.1}x).\n" ++
+                "The decommit is supposed to be a fixed syscall, so a shallow\n" ++
+                "tenant must not pay for range it never touched.\n",
+            .{ shallow_commit_bytes, large, small, ratio },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Median nanoseconds for one acquire/commit-a-little/release cycle at
+/// `usable_size`, with every release landing PAST the reserve so the
+/// decommit is actually spent.
+fn measureShallowReleaseNanoseconds(
+    usable_size: usize,
+    commit_bytes: usize,
+    rounds: usize,
+) !u64 {
+    var pool = StackPool.init(.{ .usable_size = usable_size, .decommit_hot_reserve = 0 });
+    defer pool.deinit();
+
+    // Warm the peak so releases land in the cache rather than `munmap`.
+    var warm: [8]Stack = undefined;
+    var warm_count: usize = 0;
+    while (warm_count < warm.len) : (warm_count += 1) warm[warm_count] = try pool.acquire();
+    while (warm_count > 0) {
+        warm_count -= 1;
+        pool.release(warm[warm_count]);
+    }
+
+    const started = testMonotonicNanoseconds();
+    var round: usize = 0;
+    while (round < rounds) : (round += 1) {
+        const stack = try pool.acquire();
+        const usable_bytes = stack.usable();
+        var offset: usize = 0;
+        while (offset < commit_bytes) : (offset += std.heap.pageSize()) {
+            usable_bytes[usable_bytes.len - 1 - offset] = 0xA5;
+        }
+        pool.release(stack);
+    }
+    return (testMonotonicNanoseconds() - started) / rounds;
+}
+
+/// Monotonic nanoseconds for the cost-shaped cell. Matches the kernel's
+/// existing test-side clock helpers (`blocking_pool.zig`,
+/// `resolver_pool.zig`) rather than introducing a second idiom.
+fn testMonotonicNanoseconds() u64 {
+    var now: std.c.timespec = undefined;
+    std.debug.assert(std.c.clock_gettime(.MONOTONIC, &now) == 0);
+    return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
 }

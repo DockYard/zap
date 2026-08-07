@@ -2,49 +2,58 @@ P0-14 deep_frame_latency_ns — pooled spawn/die cycle
 usable=262144 hot_reserve=2 cycles/sample=2000 samples=7 (paired, interleaved)
 E9 pooled-spawn floor: 8.99 ns; fresh mapping: 1646 ns
 
-  tenant   working set   conditional   UNCONDITIONAL    speedup
-  SHALLOW            1          11 ns         4550 ns     413.6x
-  SHALLOW            2           9 ns         4441 ns     493.4x
-  SHALLOW            4        2051 ns         4084 ns       2.0x
-  SHALLOW            8        2982 ns         4069 ns       1.4x
-  SHALLOW           16        4130 ns         4917 ns       1.2x
-  DEEP               1         106 ns        14810 ns     139.7x
-  DEEP               2         129 ns        15150 ns     117.4x
-  DEEP               4        7660 ns        14820 ns       1.9x
-  DEEP               8       11174 ns        14865 ns       1.3x
-  DEEP              16       13332 ns        16048 ns       1.2x
+NONE is the TRUE BASELINE: no decommit at release, the pre-P0-14
+behaviour. Both other arms are REMEDIATIONS, and the cost that
+matters is theirs against NONE — not one against the other.
+
+  tenant   working set        NONE   conditional  UNCONDITIONAL   cond/none  uncond/none
+  SHALLOW            1        6 ns          6 ns        2812 ns       1.00x     468.67x
+  SHALLOW            2        5 ns          5 ns        2868 ns       1.00x     573.60x
+  SHALLOW            4       11 ns       1278 ns        2729 ns     116.18x     248.09x
+  SHALLOW            8       15 ns       1905 ns        2661 ns     127.00x     177.40x
+  SHALLOW           16       17 ns       3771 ns        3605 ns     221.82x     212.06x
+  DEEP               1       63 ns         60 ns        8001 ns       0.95x     127.00x
+  DEEP               2       77 ns         73 ns        8658 ns       0.95x     112.44x
+  DEEP               4       78 ns       5479 ns       12187 ns      70.24x     156.24x
+  DEEP               8       82 ns       7238 ns        9388 ns      88.27x     114.49x
+  DEEP              16       81 ns       8296 ns       10291 ns     102.42x     127.05x
 
 --------------------------------------------------------------------------
 CAPTURE CONDITIONS
 
-This capture ran CONCURRENTLY with the sequential full-suite build, so
-every absolute number here is inflated by contention for the machine.
-The isolated capture taken before the suite was launched read:
+Captured on an otherwise idle machine (no concurrent build), aarch64
+macOS, ReleaseFast, 7 paired interleaved samples per arm per cell,
+medians reported.
 
-  tenant   working set   conditional   UNCONDITIONAL    speedup
-  SHALLOW            1           8 ns         3293 ns     411.6x
-  SHALLOW            2           5 ns         2918 ns     583.6x
-  SHALLOW            4        1376 ns         2850 ns       2.1x
-  SHALLOW            8        2040 ns         2650 ns       1.3x
-  SHALLOW           16        2364 ns         2745 ns       1.2x
-  DEEP               1          60 ns         9214 ns     153.6x
-  DEEP               2          73 ns        10299 ns     141.1x
-  DEEP               4        5074 ns         9578 ns       1.9x
-  DEEP               8        6352 ns         8445 ns       1.3x
-  DEEP              16        7510 ns         8376 ns       1.1x
+--------------------------------------------------------------------------
+WHAT CHANGED IN ROUND 4, AND WHY THE OLD TABLE WAS UNUSABLE
 
-The two runs agree on everything the finding turns on, which is what
-makes the paired design worth having: the arms are interleaved within
-one process, so contention moves BOTH together and the RATIO survives.
-The isolated numbers are the ones recorded in P0-14-PERF-LATENCY-01
-because they are the ones taken on a quiet machine.
+The round-3 table published two columns — "conditional" and
+"UNCONDITIONAL" — and a speedup between them, reaching 493.4x. Both
+columns are REMEDIATIONS: both decommit. The comparison therefore said
+which of two P0-14 mitigations is cheaper, and said nothing at all about
+what P0-14 costs, which is the only question a reader can act on.
 
-  quantity                        isolated    under load
-  shallow, working set 1-2        5-8 ns      9-11 ns
-  speedup at working set 1-2      411-583x    413-493x
-  speedup at working set 16       1.1-1.2x    1.2x
+The NONE column is the pre-P0-14 behaviour: no decommit at release. Read
+against it:
 
-The conclusion is the same under both: the tight pooled reuse path sits
-at the E9 8.99 ns floor under the conditional policy and three orders of
-magnitude above it under the unconditional one, and the advantage decays
-to ~1.2x once the working set is far past the constant reserve.
+  * At working sets 1 and 2 — at or below DECOMMIT_HOT_RESERVE — the
+    shipping policy costs NOTHING (1.00x, 0.95x). It decommits nothing
+    there, which is exactly why it is free, and exactly why it also
+    retains the probed frame. See the RSS region sweep for what that
+    retention is in bytes.
+
+  * At working sets 4 and above the shipping policy costs 70x to 222x
+    the baseline. The round-3 "413x speedup" and this 70-222x slowdown
+    are the SAME measurements read against different references; the
+    slowdown is the one that describes the change being shipped.
+
+  * The unconditional arm costs 112x to 574x. The conditional policy is
+    a real improvement on it — that part of the round-3 claim survives —
+    but improving on a worse remediation is not the same as being free.
+
+The absolute figures stay far below the 1646 ns fresh-mapping cost that
+a pool miss pays, which is the bound that matters for whether the pooled
+path is still worth having. It is: 8296 ns/cycle at the worst measured
+cell is a spawn/die cycle over 16 stacks, i.e. ~519 ns per stack, still
+under a fresh mapping.

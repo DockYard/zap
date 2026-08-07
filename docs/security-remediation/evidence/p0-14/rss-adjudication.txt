@@ -1,65 +1,58 @@
-W0 (shallow, lazy)       n=7  median=147480  min=147480  max=147480
-PROBED (no remediation)  n=7  median=4603928  min=4603928  max=4603928
-REMEDIATED (decommit)    n=7  median=147480  min=147480  max=147480
+W0 (shallow, lazy)       n=7  median=163888  min=163888  max=163888
+PROBED (no remediation)  n=7  median=4620336  min=4620336  max=4620336
+REMEDIATED (decommit)    n=7  median=163888  min=163888  max=163888
 
-ratios vs W0 median (147480 bytes):
-  PROBED     4603928 bytes  31.22x
-  REMEDIATED 147480 bytes  1.00x
-
-Harness: src/runtime/concurrency/p014_rss_measure.zig
-Build:   zig run ... -OReleaseFast
-Host:    aarch64-macos (Darwin), 16 KiB pages
-Metric:  task phys_footprint delta attributable to what the pool's CACHE
-         retains, sampled via task_info(TASK_VM_INFO).
-Design:  7 samples, PAIRED and INTERLEAVED within one process (one sample
-         of each arm per round), so host load and allocator state move all
-         three arms together rather than biasing one.
-
-Population: 8 retained stacks of 1 MiB usable. The working set is 16 —
-twice the retained count — because `cacheCapacity` is `live_peak / 2`, so
-that is what makes the cache able to hold the whole released set.
-
-Arms:
-  W0          shallow tenants (3 pages touched near the top) — the
-              pre-probing residency of a lazily-paged stack.
-  PROBED      the crypto.tls.Server.init geometry (557056 bytes, every
-              stride touched, which is what makes the guard reachable),
-              released with the decommit DISABLED — the posture WITHOUT
-              the remediation, reproduced through the shipping code path
-              by raising `decommit_hot_reserve` above the working set
-              rather than by skipping the release.
-  REMEDIATED  the same probed depth released with the decommit ENABLED.
-
-EVERY arm releases before sampling, so all three measure the same
-population.
-
-Verdict: the remediation returns the probed residency completely.
-REMEDIATED matches W0 byte-for-byte (147480 vs 147480, 1.00x) across all
-7 samples with zero dispersion.
-
-  saving = 4603928 - 147480 = 4,456,448 bytes = 8 x 557,056
-
-which is exactly one probed frame per retained stack — an independent
-reproduction of the re-critic's corrected cache-only A/B.
+ratios vs W0 median (163888 bytes):
+  PROBED     4620336 bytes  28.19x
+  REMEDIATED 163888 bytes  1.00x
 
 --------------------------------------------------------------------------
-WITHDRAWN: the round-2 figures
+ROUND-4 REGION SWEEP — retained BYTES under the SHIPPING policy
 
-  W0 163888 / PROBED 8945712 / REMEDIATED 163888, published as 54.58x.
+DECOMMIT_HOT_RESERVE = 2. At a working set AT OR BELOW it the policy
+decommits nothing, so a probed tenant's committed frame is retained for
+the lifetime of the cache entry. Those rows are the residual this design
+carries, published in bytes rather than as a ratio against a favourable
+baseline.
 
-That measurement was wrong in two independent ways, and each on its own
-produces a plausible-looking number:
+  stack size   working set        W0 bytes   PROBED bytes   SHIPPING bytes   decommits
+      262144             1           32792         278552           278552           0
+      262144             2           49176         540696           540696           0
+      262144             8           81944        1064984           540696           6
+     1048576             1           32792         589848           589848           0
+     1048576             2           49176        1163288          1163288           0
+     1048576             8           81944        2310168          1196056           6
 
-  1. THE ARMS MEASURED DIFFERENT POPULATIONS. The PROBED arm sampled
-     phys_footprint while still HOLDING all 16 stacks, so it measured 16
-     LIVE stacks; the other two sampled after releasing, measuring a
-     CACHE. `release` is where the remediation acts, so the ratio
-     compared a live working set against a cache and conflated the two.
+--------------------------------------------------------------------------
+READING THE REGION SWEEP HONESTLY
 
-  2. THE WORKING SET DID NOT FIT THE CACHE. With `cacheCapacity` =
-     live_peak/2, a 16-stack working set retains 8 and munmaps the rest —
-     and an unmapped stack's residency is zero under every arm, which
-     mutes exactly the difference the arms exist to show.
+The headline three-arm block above is measured at a working set of 16
+against a cache capacity of 8 — comfortably past DECOMMIT_HOT_RESERVE,
+where the shipping policy decommits and the ratio reads 1.00x. That row
+is true and it is not the whole picture, which is what round 4 rejected
+about publishing it alone.
 
-Both are corrected above. The defect being described is the same one; this
-measurement bounds it correctly.
+The region sweep states the residual directly:
+
+  * At working set 1 or 2 (at or below the reserve), the shipping policy
+    decommits NOTHING. A probed tenant's committed frame is retained for
+    the lifetime of the cache entry: 278552 B at a 256 KiB stack, and
+    1163288 B at the 1 MiB production stack with two cached stacks.
+
+  * That retention is bounded and constant. It is at most
+    DECOMMIT_HOT_RESERVE stacks' committed depth — two reservations —
+    and it does not grow with how many stacks the pool ever caches, nor
+    with how long the process runs. It is not a leak; it is a fixed
+    residency budget the reserve buys the latency figures above with.
+
+  * `StackPool.trim` unmaps every cached stack and returns the whole
+    reservation, including the retained pages, so a caller that needs
+    the residency back has a mechanism. Nothing in the kernel calls it
+    on an idle timer today — that is a known gap, recorded rather than
+    papered over.
+
+  * The 1163288 B figure IS the same order as the defect P0-14 exists to
+    fix (557056 B for one crypto.tls.Server.init frame). The difference
+    is that it is bounded by a constant the operator can set to zero:
+    `decommit_hot_reserve = 0` makes every release decommit, at the
+    latency cost the NONE-baseline table publishes.
