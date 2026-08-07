@@ -6136,7 +6136,7 @@
             "resolution": "Zap full suite re-run AFTER the ledger edits: 56/56 steps, 3990/3998 tests passed (8 skipped), exit 0, at Zap bd72408 / fork df2d0b0c4a, sequential-solo, with the tree content-hashed before AND after the run and the two identical. Fork focused 4/4 steps, 38/47 passed (9 skipped), exit 0. The first attempt FAILED (54/56, one cache_correctness_test cell) and is recorded in P0-14-TEST-FULL with its root cause — a stray manifest daemon left by an isolated re-run, contending with a stale orphaned builder on the same test binary — rather than discarded.",
             "fixed_by": {
               "zap": [
-                "PENDING_R9_ATTESTATION_SHA"
+                "1e288eb"
               ]
             }
           },
