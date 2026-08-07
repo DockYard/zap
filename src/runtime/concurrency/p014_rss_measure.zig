@@ -17,6 +17,34 @@
 //! depth the arm models, release it to the cache, repeat. The reported
 //! figure is the footprint held by the pool's CACHE after the workload,
 //! which is the quantity the regression is made of.
+//!
+//! ## Two round-3 corrections to how the arms are built
+//!
+//! The round-2 form of this harness produced a 54.58x PROBED ratio, and
+//! that number was wrong in two independent ways. Both are fixed here,
+//! and both are the kind of fault that yields a plausible figure.
+//!
+//! 1. THE ARMS MEASURED DIFFERENT POPULATIONS. The PROBED arm sampled
+//!    `phys_footprint` while still HOLDING all `stack_count` stacks,
+//!    so it measured 16 LIVE stacks; the other two sampled after
+//!    releasing, measuring a CACHE. Live residency is not the quantity
+//!    the remediation acts on — `release` is where the decommit
+//!    happens — so the comparison was between a live working set and a
+//!    cache, and the ratio conflated the two. Every arm now RELEASES
+//!    before sampling, so all three measure the same population: what
+//!    the pool's cache retains.
+//!
+//! 2. THE WORKING SET DID NOT FIT THE CACHE. `cacheCapacity` is
+//!    `live_peak / 2`, so a 16-stack working set retains only 8 and
+//!    `munmap`s the rest — and an `munmap`ped stack's residency is
+//!    gone regardless of policy, which mutes exactly what the arms are
+//!    trying to distinguish. The working set is now sized so
+//!    `cacheCapacity` retains ALL of it.
+//!
+//! The PROBED arm is now built by setting the pool's
+//! `decommit_hot_reserve` high enough that no release decommits, which
+//! reproduces the pre-remediation behaviour through the shipping code
+//! path rather than by skipping the release entirely.
 
 const std = @import("std");
 const stack_pool = @import("stack_pool.zig");
@@ -24,8 +52,15 @@ const StackPool = stack_pool.StackPool;
 
 const page_length_hint = 16 * 1024;
 
-/// Stacks the pool retains, and the depth each arm commits.
-const stack_count = 16;
+/// The pool's working set.
+///
+/// `cacheCapacity` is `clamp(live_peak / 2, 2, 256)`, so a peak of
+/// `2 * retained_stack_count` is what makes the cache able to hold the
+/// whole released set. Sizing it any other way silently `munmap`s part
+/// of the population, and an unmapped stack's residency is zero under
+/// every arm — which mutes the very difference being measured.
+const retained_stack_count = 8;
+const working_stack_count = retained_stack_count * 2;
 const usable_length = 1024 * 1024;
 
 /// What a SHALLOW (pre-probing) tenant touches: a few pages near the
@@ -60,45 +95,48 @@ fn commitDepth(usable: []u8, depth: usize) void {
 /// `decommit_on_release` selects PROBED vs REMEDIATED by choosing
 /// whether the stacks are handed back through `release` (which
 /// decommits) or parked in a caller-held array (which does not).
-fn measureArm(depth: usize, decommit_on_release: bool) !usize {
-    var pool = StackPool.init(.{ .usable_size = usable_length });
+/// Run one arm and return the footprint the pool's CACHE holds after it.
+///
+/// `hot_reserve` selects the arm's policy: `0` decommits on every
+/// release (the remediated posture), a value at or above
+/// `working_stack_count` decommits on none (the unremediated posture,
+/// reproduced through the shipping code path rather than by skipping
+/// the release).
+fn measureArm(depth: usize, hot_reserve: u32) !usize {
+    var pool = StackPool.init(.{
+        .usable_size = usable_length,
+        .decommit_hot_reserve = hot_reserve,
+    });
     defer pool.deinit();
 
-    var held: [stack_count]stack_pool.Stack = undefined;
+    var held: [working_stack_count]stack_pool.Stack = undefined;
     var held_count: usize = 0;
 
     const before = currentPhysFootprint();
 
-    // Acquire the whole working set FIRST so `stack_count` distinct
-    // mappings exist, then commit each arm's depth into every one. A
-    // loop that released between acquisitions would reuse one cached
-    // stack and measure a single mapping's residency, which is the same
-    // number for every arm and tells nothing.
+    // Acquire the whole working set FIRST so `working_stack_count`
+    // distinct mappings exist, then commit each arm's depth into every
+    // one. A loop that released between acquisitions would reuse one
+    // cached stack and measure a single mapping's residency, which is
+    // the same number for every arm and tells nothing.
     var round: usize = 0;
-    while (round < stack_count) : (round += 1) {
+    while (round < working_stack_count) : (round += 1) {
         held[held_count] = try pool.acquire();
         held_count += 1;
     }
     for (held[0..held_count]) |stack| commitDepth(stack.usable(), depth);
 
-    // Hand the whole set back. `release` is where the remediation acts,
-    // so this is the step the arms differ on: PROBED parks the stacks
-    // without releasing (modelling the pre-remediation cache), the other
-    // two release into it.
-    if (decommit_on_release) {
-        while (held_count > 0) {
-            held_count -= 1;
-            pool.release(held[held_count]);
-        }
-    }
-
-    const after = currentPhysFootprint();
-
+    // EVERY arm releases before sampling. `release` is where the
+    // remediation acts, and the quantity under comparison is what the
+    // CACHE retains — so an arm that sampled while still holding the
+    // stacks would be measuring live residency instead, which is the
+    // round-2 defect this harness exists to correct.
     while (held_count > 0) {
         held_count -= 1;
         pool.release(held[held_count]);
     }
 
+    const after = currentPhysFootprint();
     return if (after > before) after - before else 0;
 }
 
@@ -114,13 +152,18 @@ pub fn main() !void {
     var probed_samples: [sample_count]usize = undefined;
     var remediated_samples: [sample_count]usize = undefined;
 
+    // `0` decommits every release; a reserve at least as large as the
+    // working set decommits none.
+    const decommit_every_release: u32 = 0;
+    const decommit_no_release: u32 = working_stack_count;
+
     // INTERLEAVED: one sample of each arm per round, so a drift in host
     // conditions moves all three arms together instead of biasing one.
     var sample: usize = 0;
     while (sample < sample_count) : (sample += 1) {
-        w0_samples[sample] = try measureArm(shallow_depth, true);
-        probed_samples[sample] = try measureArm(probed_depth, false);
-        remediated_samples[sample] = try measureArm(probed_depth, true);
+        w0_samples[sample] = try measureArm(shallow_depth, decommit_every_release);
+        probed_samples[sample] = try measureArm(probed_depth, decommit_no_release);
+        remediated_samples[sample] = try measureArm(probed_depth, decommit_every_release);
     }
 
     try report(out, "W0 (shallow, lazy)      ", &w0_samples);
