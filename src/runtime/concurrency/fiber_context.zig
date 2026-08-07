@@ -99,6 +99,49 @@ comptime {
     }
 }
 
+/// Whether the code in this image can safely run on a guard-paged fiber
+/// stack.
+pub const StackCheckPolicy = enum {
+    /// Every function descends to its frame one probe stride at a time,
+    /// touching each intervening page. A frame larger than the guard
+    /// region cannot step over it, so the guard is a real boundary.
+    probed,
+    /// No probing. A single function whose frame exceeds the guard can
+    /// move the stack pointer past it in one instruction and store
+    /// below — on a pool whose stacks are contiguous, into the
+    /// neighbouring fiber's live stack, with no fault and no diagnostic.
+    unprobed,
+};
+
+/// The stack-check policy of the image this code is part of.
+///
+/// This reads the compiler's own record of the decision
+/// (`builtin.stack_check`, emitted from `Package.Module.stack_check`)
+/// rather than a constant maintained alongside the build. That
+/// distinction is the whole point: a hand-maintained marker asserts what
+/// the build was supposed to do, while this reports what the compiler
+/// actually did, and the two diverge exactly in the cases worth
+/// catching — a policy that failed to thread through, a stale cached
+/// object, a target that silently declined.
+pub fn stackCheckPolicyOfRunningImage() StackCheckPolicy {
+    return if (builtin.stack_check) .probed else .unprobed;
+}
+
+/// Whether a fiber may be admitted, given the image's policy.
+///
+/// Fail-closed: a fiber is admitted only when the code that will run on
+/// its stack is provably probed. Guard pages alone do not make pooled
+/// stacks safe — they stop a walk that touches every page on the way
+/// down, not a prologue that jumps over the guard in one step — so
+/// running unprobed code on them is not a degraded mode to tolerate but
+/// a boundary that does not exist.
+fn assertRunningImageMayHostFibers() void {
+    if (stackCheckPolicyOfRunningImage() != .probed) {
+        @panic("fiber admission refused: this image was compiled without stack-clash probing, " ++
+            "so a deep frame can step over a fiber stack's guard page into the neighbouring fiber's stack");
+    }
+}
+
 /// ThreadSanitizer stackful-fiber annotations.
 ///
 /// TSan models each OS thread as owning its machine stack for the thread's whole
@@ -294,6 +337,10 @@ pub fn init(
     entry_function: EntryFunction,
     entry_argument: ?*anyopaque,
 ) stack_pool.AcquireError!KernelFiber {
+    // Admission, before any stack is committed: the guard page this
+    // fiber is about to rely on only isolates it from its neighbour if
+    // the code that will run here probes.
+    assertRunningImageMayHostFibers();
     const stack = try pool.acquire();
     return .{
         .switch_context = initialContext(stack),

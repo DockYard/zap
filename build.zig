@@ -408,11 +408,19 @@ pub fn build(b: *std.Build) void {
     //     `~/projects/zig/zig-out/bin/zig build test-kernel` for the full
     //     kernel gate.
     const concurrency_kernel_root = "src/runtime/concurrency/concurrency.zig";
+    // Stack-clash probing, in every optimize mode, matching the posture
+    // the production kernel object is compiled with
+    // (`concurrency_driver.KERNEL_OBJECT_STACK_CHECK`). The kernel's own
+    // tests run real fibers on real guard-paged pooled stacks, so a test
+    // build without probing would be exercising a weaker binary than the
+    // one that ships — and `fiber_context.init` refuses to admit a fiber
+    // on an unprobed image, so it would not get far.
     const kernel_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path(concurrency_kernel_root),
             .target = target,
             .optimize = optimize,
+            .stack_check = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
@@ -422,6 +430,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(concurrency_kernel_root),
             .target = target,
             .optimize = .ReleaseFast,
+            .stack_check = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });

@@ -140,6 +140,12 @@ fn buildKernelObject(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]
             kernel_root_path,
             optimize_argument,
             emit_argument,
+            // The posture the production kernel object is compiled with
+            // (`concurrency_driver.KERNEL_OBJECT_STACK_CHECK`). The gate
+            // inspects the emitted machine code, so it must compile the
+            // unit the way the shipping build does — otherwise it would
+            // be auditing a binary nobody runs.
+            "-fstack-check",
         },
         .stdout_limit = .limited(8 * 1024 * 1024),
         .stderr_limit = .limited(8 * 1024 * 1024),

@@ -394,8 +394,37 @@ pub const StackPool = struct {
             posix.munmap(mapping);
             return error.GuardProtectionFailed;
         }
+        const stack: Stack = .{ .mapping = mapping, .guard_length = pool.guard_length };
+        // Fail-closed admission. A successful `mprotect` return says the
+        // call was accepted, not that the region is unreadable now; the
+        // guard is this stack's ENTIRE isolation from whatever the OS
+        // placed below it, which on this pool is routinely another
+        // fiber's live stack. So ask the OS for its own view before the
+        // stack enters service, and unmap rather than hand out a
+        // reservation whose guard cannot be shown to be PROT_NONE.
+        verifyGuardProtection(stack) catch |err| {
+            posix.munmap(mapping);
+            return err;
+        };
         pool.noteStackEnteredService();
-        return .{ .mapping = mapping, .guard_length = pool.guard_length };
+        return stack;
+    }
+
+    /// Confirm from the OS's own view of the address space that `stack`'s
+    /// guard region is neither readable nor writable.
+    ///
+    /// `acquire` calls this before returning a fresh mapping; it is
+    /// public so a caller holding a stack can re-establish the property
+    /// at any point without reaching into the pool's internals.
+    ///
+    /// Returns `error.GuardProtectionFailed` when the OS reports the
+    /// region as accessible. A platform with no supported query answers
+    /// null, which is treated as "cannot disprove" and permitted — the
+    /// alternative would be to refuse every stack on such a platform,
+    /// disabling concurrency outright rather than protecting it.
+    pub fn verifyGuardProtection(stack: Stack) AcquireError!void {
+        const protection = readRegionProtection(@intFromPtr(stack.mapping.ptr)) orelse return;
+        if (protection.readable or protection.writable) return error.GuardProtectionFailed;
     }
 
     /// Return a stack to the pool: poisons the usable range in Debug
@@ -543,6 +572,95 @@ pub const StackPool = struct {
         }
     }
 };
+
+// ---------------------------------------------------------------------------
+// Guard verification: read a region's protection from the OS, never by
+// faulting.
+// ---------------------------------------------------------------------------
+//
+// `mprotect` returning success says the call was accepted; it does not
+// say the region is unreadable now. Asking the OS for its own view of
+// the mapping does. `StackPool.acquire` consults this before a fresh
+// stack enters service, so "the guard is PROT_NONE" is a verified
+// property of every live stack rather than an assumption inherited from
+// a syscall return value.
+//
+// The alternative — probing by writing and catching the fault — would
+// require a signal handler, would be unsound under a debugger, and on a
+// pool whose stacks are mapped back-to-back would corrupt the
+// neighbouring fiber's stack in exactly the case the check exists to
+// prevent.
+
+const RegionProtection = struct {
+    readable: bool,
+    writable: bool,
+};
+
+/// Query the protection of the mapping containing `address`, where the OS
+/// exposes it (Darwin: `mach_vm_region`; Linux: `/proc/self/maps`).
+/// Returns null on platforms without a supported query so callers can skip.
+fn readRegionProtection(address: usize) ?RegionProtection {
+    if (comptime builtin.os.tag.isDarwin()) return readMachRegionProtection(address);
+    if (comptime builtin.os.tag == .linux) return readLinuxRegionProtection(address);
+    return null;
+}
+
+fn readMachRegionProtection(address: usize) ?RegionProtection {
+    var region_address: std.c.mach_vm_address_t = address;
+    var region_size: std.c.mach_vm_size_t = 0;
+    var region_info: std.c.vm_region_basic_info_64 = undefined;
+    var info_count: std.c.mach_msg_type_number_t = std.c.VM.REGION.BASIC_INFO_COUNT;
+    var object_name: std.c.mach_port_t = 0;
+    const kern_result = std.c.mach_vm_region(
+        std.c.mach_task_self(),
+        &region_address,
+        &region_size,
+        std.c.VM.REGION.BASIC_INFO_64,
+        @ptrCast(&region_info),
+        &info_count,
+        &object_name,
+    );
+    if (kern_result != 0) return null;
+    // mach_vm_region rounds forward to the next region when `address` sits
+    // in a hole; only accept an answer that actually contains the address.
+    if (address < region_address or address >= region_address + region_size) return null;
+    return .{
+        .readable = region_info.protection.READ,
+        .writable = region_info.protection.WRITE,
+    };
+}
+
+fn readLinuxRegionProtection(address: usize) ?RegionProtection {
+    // procfs reports a zero file size, so read through raw syscalls rather
+    // than size-driven helpers. A fixed buffer suffices for test
+    // processes; if the map table ever exceeds it, callers skip (null).
+    const linux = std.os.linux;
+    const open_result = linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.E.init(open_result) != .SUCCESS) return null;
+    const maps_fd: linux.fd_t = @intCast(open_result);
+    defer _ = linux.close(maps_fd);
+    var maps_buffer: [1 << 22]u8 = undefined;
+    var maps_length: usize = 0;
+    while (maps_length < maps_buffer.len) {
+        const read_result = linux.read(maps_fd, maps_buffer[maps_length..].ptr, maps_buffer.len - maps_length);
+        if (linux.E.init(read_result) != .SUCCESS) return null;
+        if (read_result == 0) break;
+        maps_length += read_result;
+    } else return null; // table larger than the buffer — cannot answer reliably
+    var lines = std.mem.splitScalar(u8, maps_buffer[0..maps_length], '\n');
+    while (lines.next()) |line| {
+        // "<start>-<end> <perms> ..." with hex addresses.
+        const dash = std.mem.indexOfScalar(u8, line, '-') orelse continue;
+        const space = std.mem.indexOfScalarPos(u8, line, dash, ' ') orelse continue;
+        const start = std.fmt.parseInt(usize, line[0..dash], 16) catch continue;
+        const end = std.fmt.parseInt(usize, line[dash + 1 .. space], 16) catch continue;
+        if (address < start or address >= end) continue;
+        const perms = line[space + 1 ..];
+        if (perms.len < 2) return null;
+        return .{ .readable = perms[0] == 'r', .writable = perms[1] == 'w' };
+    }
+    return null;
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -744,81 +862,6 @@ test "StackPool: poison-on-release fills the usable range in debug builds" {
             return error.TestUnexpectedResult;
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Test support: read a region's protection from the OS (never by faulting).
-// ---------------------------------------------------------------------------
-
-const RegionProtection = struct {
-    readable: bool,
-    writable: bool,
-};
-
-/// Query the protection of the mapping containing `address`, where the OS
-/// exposes it (Darwin: `mach_vm_region`; Linux: `/proc/self/maps`).
-/// Returns null on platforms without a supported query so callers can skip.
-fn readRegionProtection(address: usize) ?RegionProtection {
-    if (comptime builtin.os.tag.isDarwin()) return readMachRegionProtection(address);
-    if (comptime builtin.os.tag == .linux) return readLinuxRegionProtection(address);
-    return null;
-}
-
-fn readMachRegionProtection(address: usize) ?RegionProtection {
-    var region_address: std.c.mach_vm_address_t = address;
-    var region_size: std.c.mach_vm_size_t = 0;
-    var region_info: std.c.vm_region_basic_info_64 = undefined;
-    var info_count: std.c.mach_msg_type_number_t = std.c.VM.REGION.BASIC_INFO_COUNT;
-    var object_name: std.c.mach_port_t = 0;
-    const kern_result = std.c.mach_vm_region(
-        std.c.mach_task_self(),
-        &region_address,
-        &region_size,
-        std.c.VM.REGION.BASIC_INFO_64,
-        @ptrCast(&region_info),
-        &info_count,
-        &object_name,
-    );
-    if (kern_result != 0) return null;
-    // mach_vm_region rounds forward to the next region when `address` sits
-    // in a hole; only accept an answer that actually contains the address.
-    if (address < region_address or address >= region_address + region_size) return null;
-    return .{
-        .readable = region_info.protection.READ,
-        .writable = region_info.protection.WRITE,
-    };
-}
-
-fn readLinuxRegionProtection(address: usize) ?RegionProtection {
-    // procfs reports a zero file size, so read through raw syscalls rather
-    // than size-driven helpers. A fixed buffer suffices for test
-    // processes; if the map table ever exceeds it, callers skip (null).
-    const linux = std.os.linux;
-    const open_result = linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY }, 0);
-    if (linux.E.init(open_result) != .SUCCESS) return null;
-    const maps_fd: linux.fd_t = @intCast(open_result);
-    defer _ = linux.close(maps_fd);
-    var maps_buffer: [1 << 22]u8 = undefined;
-    var maps_length: usize = 0;
-    while (maps_length < maps_buffer.len) {
-        const read_result = linux.read(maps_fd, maps_buffer[maps_length..].ptr, maps_buffer.len - maps_length);
-        if (linux.E.init(read_result) != .SUCCESS) return null;
-        if (read_result == 0) break;
-        maps_length += read_result;
-    } else return null; // table larger than the buffer — cannot answer reliably
-    var lines = std.mem.splitScalar(u8, maps_buffer[0..maps_length], '\n');
-    while (lines.next()) |line| {
-        // "<start>-<end> <perms> ..." with hex addresses.
-        const dash = std.mem.indexOfScalar(u8, line, '-') orelse continue;
-        const space = std.mem.indexOfScalarPos(u8, line, dash, ' ') orelse continue;
-        const start = std.fmt.parseInt(usize, line[0..dash], 16) catch continue;
-        const end = std.fmt.parseInt(usize, line[dash + 1 .. space], 16) catch continue;
-        if (address < start or address >= end) continue;
-        const perms = line[space + 1 ..];
-        if (perms.len < 2) return null;
-        return .{ .readable = perms[0] == 'r', .writable = perms[1] == 'w' };
-    }
-    return null;
 }
 
 // ---------------------------------------------------------------------------

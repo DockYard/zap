@@ -50,8 +50,11 @@ const progress_mod = @import("progress.zig");
 /// posture (`KERNEL_OBJECT_LINK_LIBC`) joined the key (7.1a) — objects
 /// cached by older schemas were compiled under the fork's internal libc
 /// decision (no libc on Linux) and must never cache-hit a build whose
-/// kernel object now links libc.
-const KERNEL_CACHE_SCHEMA = "zap.concurrency.kernel.object.cache.v3";
+/// kernel object now links libc. v4: the stack-check posture
+/// (`KERNEL_OBJECT_STACK_CHECK`) joined the key — every object cached by
+/// an older schema was compiled UNPROBED, and reusing one would silently
+/// put unprobed code back on fiber stacks.
+const KERNEL_CACHE_SCHEMA = "zap.concurrency.kernel.object.cache.v4";
 
 /// The kernel object's libc posture (7.1a): ALWAYS compiled with
 /// `link_libc = true`, matching the final binary's link
@@ -64,6 +67,32 @@ const KERNEL_CACHE_SCHEMA = "zap.concurrency.kernel.object.cache.v3";
 /// (`compileKernelUnit`) so the key can never drift from the object it
 /// addresses.
 const KERNEL_OBJECT_LINK_LIBC: memory_driver.ZapForkLinkLibc = .on;
+
+/// The kernel object's stack-clash posture: ALWAYS probed, in every
+/// optimize mode.
+///
+/// Every function in this object executes on a pooled fiber stack
+/// (`src/runtime/concurrency/stack_pool.zig`) whose only isolation from
+/// the neighbouring fiber's live stack is a single PROT_NONE guard
+/// region at the low end — and the pool's mappings are routinely
+/// contiguous, so there is nothing else below. Probing is what keeps a
+/// frame larger than that guard from stepping over it in one instruction
+/// and storing into the neighbour. That makes it a memory-safety
+/// boundary rather than a safety check, so `.on` regardless of optimize
+/// mode: there is no posture in which shipping without it is correct.
+///
+/// The object also transitively contains the Zig standard library's
+/// deepest-framed code, including the TLS handshake path, which is
+/// driven by remote input — so this is not a theoretical exposure.
+///
+/// As with `KERNEL_OBJECT_LINK_LIBC`, a single constant feeds BOTH the
+/// cache key (`kernelCacheKeyHex`) and the fork compile
+/// (`compileKernelUnit`). Without that, flipping the policy would leave
+/// a previously-cached UNPROBED object addressable by the same key, and
+/// a warm or daemon build would silently link it over a probed source
+/// tree — the protection would appear to be on while the linked bytes
+/// had none.
+const KERNEL_OBJECT_STACK_CHECK: memory_driver.ZapForkStackCheck = .on;
 
 /// The trace-gate marker line the staging rewrite flips (P6-J6 — the
 /// P2-J1 `RUNTIME_CONCURRENCY_DEFAULT` marker-rewrite pattern applied to
@@ -246,6 +275,15 @@ pub fn kernelCacheKeyHex(
     // `KERNEL_OBJECT_LINK_LIBC` must miss the cache.
     const link_libc_byte: u8 = @intCast(@intFromEnum(KERNEL_OBJECT_LINK_LIBC));
     hasher.update(std.mem.asBytes(&link_libc_byte));
+
+    // The stack-check posture changes the emitted prologue of every
+    // function in the object, so it is part of the object's identity
+    // too. This is the load-bearing case: without it, turning probing on
+    // would leave the previously-cached UNPROBED object addressable by
+    // the same key, and a warm or daemon build would link those bytes
+    // while the source tree said the protection was on.
+    const stack_check_byte: u8 = @intFromEnum(KERNEL_OBJECT_STACK_CHECK);
+    hasher.update(std.mem.asBytes(&stack_check_byte));
 
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
@@ -783,6 +821,10 @@ fn compileKernelUnit(
         // The kernel object always links libc, matching the final
         // binary's posture — see `KERNEL_OBJECT_LINK_LIBC` (7.1a).
         KERNEL_OBJECT_LINK_LIBC,
+        // Everything in this object runs on a pooled fiber stack whose
+        // only isolation from its neighbour is one guard page — see
+        // `KERNEL_OBJECT_STACK_CHECK`.
+        KERNEL_OBJECT_STACK_CHECK,
     );
 
     switch (result) {

@@ -36,184 +36,43 @@ const atom_interner_source = @embedFile("runtime/atom_interner.zig");
 // Extern declarations for the C-ABI functions in libzig_compiler.a
 // ---------------------------------------------------------------------------
 
-extern "c" fn zir_compilation_create(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
+/// Options for `zir_compilation_create_v4`, mirroring the fork's
+/// `zir_api.ZirCompilationOptions` field for field — the memory layout
+/// IS the C-ABI contract.
+///
+/// This one struct supersedes the fork's V1-V3 create families, which
+/// were four near-identical exports (native/cross x one-shot/incremental)
+/// each grown by one trailing policy byte per version. Compatibility
+/// runs through `struct_size` instead of a version number: the fork
+/// reads only the fields our `struct_size` covers and defaults the rest,
+/// so adding a policy later is a field append with no new export and no
+/// branching here.
+const ZirCompilationOptions = extern struct {
+    struct_size: u32,
     output_mode: u8,
     optimize_mode: u8,
     is_dynamic: bool,
     link_libc: bool,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_incremental(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_cross(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    target_triple: ?[*:0]const u8,
-    cpu_features: ?[*:0]const u8,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_cross_incremental(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    target_triple: ?[*:0]const u8,
-    cpu_features: ?[*:0]const u8,
-) ?*ZirContext;
-
-// Phase 0 — DWARF foundation: V2 of every `create_*` ABI. Identical
-// shape to the V1 calls plus a trailing `debug_info_policy: u8` (see
-// `DebugInfoPolicy` below). Callers either use V1 (historical
-// behavior) or V2 (explicit policy); the two are equivalent when
-// `debug_info_policy == 0` (default).
-extern "c" fn zir_compilation_create_v2(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
+    /// See `DebugInfoPolicy`.
     debug_info_policy: u8,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_incremental_v2(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    debug_info_policy: u8,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_cross_v2(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    target_triple: ?[*:0]const u8,
-    cpu_features: ?[*:0]const u8,
-    debug_info_policy: u8,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_cross_incremental_v2(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    target_triple: ?[*:0]const u8,
-    cpu_features: ?[*:0]const u8,
-    debug_info_policy: u8,
-) ?*ZirContext;
-
-// Phase 0 — DWARF foundation, Gap C: V3 of every `create_*` ABI.
-// Identical shape to V2 plus a trailing `frame_pointer_policy: u8`
-// (see `FramePointerPolicy`). The two policies are independent; the
-// V3 family is added alongside V2 (never on top of V2's parameter
-// list) so V2 stays byte-identical for callers that don't need the
-// frame-pointer override.
-extern "c" fn zir_compilation_create_v3(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    debug_info_policy: u8,
+    /// See `FramePointerPolicy`.
     frame_pointer_policy: u8,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_incremental_v3(
+    /// See `StackCheckPolicy`.
+    stack_check_policy: u8,
+    /// Reuse the context across repeated `injectAndUpdate` calls.
+    incremental: bool,
     zig_lib_dir: [*:0]const u8,
     local_cache_dir: [*:0]const u8,
     global_cache_dir: [*:0]const u8,
     output_path: [*:0]const u8,
     root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    debug_info_policy: u8,
-    frame_pointer_policy: u8,
-) ?*ZirContext;
-
-extern "c" fn zir_compilation_create_cross_v3(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
+    /// Null targets the host.
     target_triple: ?[*:0]const u8,
+    /// Null uses the resolved triple's default CPU.
     cpu_features: ?[*:0]const u8,
-    debug_info_policy: u8,
-    frame_pointer_policy: u8,
-) ?*ZirContext;
+};
 
-extern "c" fn zir_compilation_create_cross_incremental_v3(
-    zig_lib_dir: [*:0]const u8,
-    local_cache_dir: [*:0]const u8,
-    global_cache_dir: [*:0]const u8,
-    output_path: [*:0]const u8,
-    root_name: [*:0]const u8,
-    output_mode: u8,
-    optimize_mode: u8,
-    is_dynamic: bool,
-    link_libc: bool,
-    target_triple: ?[*:0]const u8,
-    cpu_features: ?[*:0]const u8,
-    debug_info_policy: u8,
-    frame_pointer_policy: u8,
-) ?*ZirContext;
+extern "c" fn zir_compilation_create_v4(options: *const ZirCompilationOptions) ?*ZirContext;
 
 extern "c" fn zir_compilation_update(ctx: *ZirContext) i32;
 extern "c" fn zir_compilation_update_with_progress(ctx: *ZirContext) i32;
@@ -497,11 +356,21 @@ pub const CompileOptions = struct {
     /// `-Dframe-pointers=on|off` CLI override. See
     /// `FramePointerPolicy` for the value semantics. `null` keeps
     /// Zig's per-module default — `omit_frame_pointer = false` in
-    /// every mode except ReleaseSmall on non-x86 — and routes
-    /// through the V1/V2 ABI. A non-null value forces the V3 ABI so
-    /// the policy actually reaches `Package.Module.create`'s
-    /// `inherited.omit_frame_pointer`.
+    /// every mode except ReleaseSmall on non-x86 — so the policy
+    /// reaches `Package.Module.create`'s `inherited.omit_frame_pointer`
+    /// only when explicitly set.
     frame_pointer_policy: ?FramePointerPolicy = null,
+    /// Stack-clash protection for the user binary and every Zig module
+    /// it pulls in. See `StackCheckPolicy`.
+    ///
+    /// Unlike its two neighbours this is NOT optional and does NOT
+    /// default to deferring: it defaults to `.on`, in every optimize
+    /// mode. Zap runs user code on pooled fiber stacks whose only
+    /// isolation from each other is one guard page, so probing is the
+    /// boundary that makes those guards effective rather than a safety
+    /// check a release mode may drop. A build that wants it off must
+    /// say so.
+    stack_check_policy: StackCheckPolicy = .on,
 };
 
 /// Per-mode debug-info policy. Mirrors the fork's `DebugInfoPolicy`
@@ -581,6 +450,35 @@ pub const FramePointerPolicy = enum(u8) {
     }
 };
 
+/// Stack-clash protection policy. Mirrors the fork's
+/// `StackCheckPolicy` in `~/projects/zig/src/zir_api.zig` byte-for-byte
+/// — the raw `u8` encoding is the C-ABI contract.
+///
+/// When on, the fork emits a prologue that descends to each function's
+/// final stack pointer one probe stride at a time, touching every
+/// intervening page. That is what keeps a function whose frame exceeds a
+/// guard region from stepping over the guard in a single instruction and
+/// storing below it.
+///
+/// It matters here more than it would in most programs. Zap gives every
+/// fiber a pooled stack with one PROT_NONE guard page at the low end
+/// (`src/runtime/concurrency/stack_pool.zig`), and those mappings are
+/// routinely contiguous — so the mapping below a fiber's guard is, in
+/// practice, the neighbouring fiber's live stack rather than unmapped
+/// space that would fault harmlessly. Without probing, one over-guard
+/// frame corrupts a neighbour silently.
+///
+/// * `default` defers to the fork's per-module derivation (probing in
+///   safe optimize modes, on targets that support it).
+/// * `on` probes in every optimize mode. This is Zap's default, in every
+///   mode: a memory-safety boundary, not a safety check.
+/// * `off` waives the boundary for every object in the link.
+pub const StackCheckPolicy = enum(u8) {
+    default = 0,
+    on = 1,
+    off = 2,
+};
+
 /// Create a ZirContext compilation context from the given options.
 ///
 /// This is the first phase of compilation: it creates the Zig compilation
@@ -602,147 +500,45 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
     defer allocator.free(name_z);
 
     // The cross path is taken when EITHER an explicit target triple OR
-    // an explicit CPU is requested. A `-Dcpu=` with no `-Dtarget=`
-    // still needs the cross primitive (triple = "native", CPU
-    // explicit) so the CPU actually reaches `std.Target.Query`. With
-    // neither, the plain native path is used unchanged.
-    // Phase 0 — DWARF foundation: select the lowest ABI version that
-    // can express the caller's requested policy stack. V3 carries both
-    // the debug-info and frame-pointer policy bytes (Gap C); V2 carries
-    // only the debug-info byte; V1 carries neither and preserves the
-    // legacy behavior (Debug keeps DWARF, every other mode strips; FP
-    // follows Zig's per-module default).
-    //   * Any non-null `frame_pointer_policy` forces V3 — V2 has no way
-    //     to express it.
-    //   * Any non-null `debug_info_policy` with no FP override picks
-    //     V2 for byte-identical V2 caller behavior.
-    //   * Otherwise V1 stays the path, byte-identical to pre-Phase-0
-    //     callers.
-    const dbg_policy_byte: u8 = @intFromEnum(options.debug_info_policy orelse DebugInfoPolicy.default);
-    const fp_policy_byte: u8 = @intFromEnum(options.frame_pointer_policy orelse FramePointerPolicy.default);
-    const has_dbg_policy = options.debug_info_policy != null;
-    const has_fp_policy = options.frame_pointer_policy != null;
-    const use_v3 = has_fp_policy;
-    const use_v2 = !has_fp_policy and has_dbg_policy;
-    const ctx = if (options.target != null or options.cpu != null) blk: {
-        const target_z: ?[:0]const u8 = if (options.target) |t|
-            (allocator.dupeZ(u8, t) catch return error.OutOfMemory)
-        else
-            null;
-        defer if (target_z) |t| allocator.free(t);
-        const cpu_z: ?[:0]const u8 = if (options.cpu) |c|
-            (allocator.dupeZ(u8, c) catch return error.OutOfMemory)
-        else
-            null;
-        defer if (cpu_z) |c| allocator.free(c);
-        const target_ptr = if (target_z) |t| t.ptr else null;
-        const cpu_ptr = if (cpu_z) |c| c.ptr else null;
-        break :blk (if (options.incremental and use_v3)
-            zir_compilation_create_cross_incremental_v3(
-                zig_lib_z,
-                cache_z,
-                global_cache_z,
-                output_z,
-                name_z,
-                options.output_mode,
-                options.optimize_mode,
-                options.is_dynamic,
-                options.link_libc,
-                target_ptr,
-                cpu_ptr,
-                dbg_policy_byte,
-                fp_policy_byte,
-            )
-        else if (options.incremental and use_v2)
-            zir_compilation_create_cross_incremental_v2(
-                zig_lib_z,
-                cache_z,
-                global_cache_z,
-                output_z,
-                name_z,
-                options.output_mode,
-                options.optimize_mode,
-                options.is_dynamic,
-                options.link_libc,
-                target_ptr,
-                cpu_ptr,
-                dbg_policy_byte,
-            )
-        else if (options.incremental)
-            zir_compilation_create_cross_incremental(
-                zig_lib_z,
-                cache_z,
-                global_cache_z,
-                output_z,
-                name_z,
-                options.output_mode,
-                options.optimize_mode,
-                options.is_dynamic,
-                options.link_libc,
-                target_ptr,
-                cpu_ptr,
-            )
-        else if (use_v3)
-            zir_compilation_create_cross_v3(
-                zig_lib_z,
-                cache_z,
-                global_cache_z,
-                output_z,
-                name_z,
-                options.output_mode,
-                options.optimize_mode,
-                options.is_dynamic,
-                options.link_libc,
-                target_ptr,
-                cpu_ptr,
-                dbg_policy_byte,
-                fp_policy_byte,
-            )
-        else if (use_v2)
-            zir_compilation_create_cross_v2(
-                zig_lib_z,
-                cache_z,
-                global_cache_z,
-                output_z,
-                name_z,
-                options.output_mode,
-                options.optimize_mode,
-                options.is_dynamic,
-                options.link_libc,
-                target_ptr,
-                cpu_ptr,
-                dbg_policy_byte,
-            )
-        else
-            zir_compilation_create_cross(
-                zig_lib_z,
-                cache_z,
-                global_cache_z,
-                output_z,
-                name_z,
-                options.output_mode,
-                options.optimize_mode,
-                options.is_dynamic,
-                options.link_libc,
-                target_ptr,
-                cpu_ptr,
-            )) orelse
-            return error.CompilationCreateFailed;
-    } else native_path: {
-        break :native_path (if (options.incremental and use_v3)
-            zir_compilation_create_incremental_v3(zig_lib_z, cache_z, global_cache_z, output_z, name_z, options.output_mode, options.optimize_mode, options.is_dynamic, options.link_libc, dbg_policy_byte, fp_policy_byte)
-        else if (options.incremental and use_v2)
-            zir_compilation_create_incremental_v2(zig_lib_z, cache_z, global_cache_z, output_z, name_z, options.output_mode, options.optimize_mode, options.is_dynamic, options.link_libc, dbg_policy_byte)
-        else if (options.incremental)
-            zir_compilation_create_incremental(zig_lib_z, cache_z, global_cache_z, output_z, name_z, options.output_mode, options.optimize_mode, options.is_dynamic, options.link_libc)
-        else if (use_v3)
-            zir_compilation_create_v3(zig_lib_z, cache_z, global_cache_z, output_z, name_z, options.output_mode, options.optimize_mode, options.is_dynamic, options.link_libc, dbg_policy_byte, fp_policy_byte)
-        else if (use_v2)
-            zir_compilation_create_v2(zig_lib_z, cache_z, global_cache_z, output_z, name_z, options.output_mode, options.optimize_mode, options.is_dynamic, options.link_libc, dbg_policy_byte)
-        else
-            zir_compilation_create(zig_lib_z, cache_z, global_cache_z, output_z, name_z, options.output_mode, options.optimize_mode, options.is_dynamic, options.link_libc)) orelse
-            return error.CompilationCreateFailed;
+    // an explicit CPU is requested. A `-Dcpu=` with no `-Dtarget=` still
+    // needs an explicit triple ("native") so the CPU actually reaches
+    // `std.Target.Query`; with neither, a null triple targets the host.
+    const target_triple: ?[]const u8 = options.target orelse
+        (if (options.cpu != null) @as([]const u8, "native") else null);
+    const target_z: ?[:0]const u8 = if (target_triple) |t|
+        (allocator.dupeZ(u8, t) catch return error.OutOfMemory)
+    else
+        null;
+    defer if (target_z) |t| allocator.free(t);
+    const cpu_z: ?[:0]const u8 = if (options.cpu) |c|
+        (allocator.dupeZ(u8, c) catch return error.OutOfMemory)
+    else
+        null;
+    defer if (cpu_z) |c| allocator.free(c);
+
+    // A null policy means "keep the fork's per-module derivation", which
+    // the ABI spells as the `default` zero value — so there is no longer
+    // any need to pick an ABI version based on which policies are set.
+    const create_options = ZirCompilationOptions{
+        .struct_size = @sizeOf(ZirCompilationOptions),
+        .output_mode = options.output_mode,
+        .optimize_mode = options.optimize_mode,
+        .is_dynamic = options.is_dynamic,
+        .link_libc = options.link_libc,
+        .debug_info_policy = @intFromEnum(options.debug_info_policy orelse DebugInfoPolicy.default),
+        .frame_pointer_policy = @intFromEnum(options.frame_pointer_policy orelse FramePointerPolicy.default),
+        .stack_check_policy = @intFromEnum(options.stack_check_policy),
+        .incremental = options.incremental,
+        .zig_lib_dir = zig_lib_z.ptr,
+        .local_cache_dir = cache_z.ptr,
+        .global_cache_dir = global_cache_z.ptr,
+        .output_path = output_z.ptr,
+        .root_name = name_z.ptr,
+        .target_triple = if (target_z) |t| t.ptr else null,
+        .cpu_features = if (cpu_z) |c| c.ptr else null,
     };
+    const ctx = zir_compilation_create_v4(&create_options) orelse
+        return error.CompilationCreateFailed;
 
     // Configure builder mode if entry point is specified.
     if (options.builder_entry) |entry| {

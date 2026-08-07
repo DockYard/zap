@@ -27,11 +27,24 @@
 //!      all reachable from fiber-executed code driven by REMOTE TLS
 //!      handshake input.
 //!
-//! These cells prove the boundary by CONSTRUCTION rather than by
-//! crashing: a canary is planted in the neighbour's stack and the
-//! over-guard write is performed from a real fiber, so a pass means
-//! "the guard stopped it" and a failure means "the canary changed" —
-//! an observable, attributable clash rather than an ambiguous SIGSEGV.
+//! The clash cells drive a REAL fiber's own stack pointer down past its
+//! stack, through actual function frames, and assert the process dies on
+//! the guard. Two details make that the right shape:
+//!
+//!   * **Frames, not pointers.** Stack probing governs how a function
+//!     moves ITS OWN stack pointer. A store through a computed absolute
+//!     address (`@ptrFromInt(base - offset)`) is an ordinary memory
+//!     write that no probing policy claims to stop — a cell built on one
+//!     would fail forever regardless of how correct the compiler became,
+//!     which is worse than no cell at all.
+//!
+//!   * **A child process, not an in-process check.** A guard hit is a
+//!     SIGSEGV; the process does not survive to report it. So the
+//!     descent runs in a child (this same test binary, re-invoked
+//!     against one test name) and the parent reads the exit status. A
+//!     signal means the guard held; a clean exit means the descent
+//!     reached its target with nothing stopping it, which on this pool
+//!     means the store landed in the neighbouring fiber's stack.
 //!
 //! The admission cells cover the other half: a stack whose guard is
 //! not provably PROT_NONE, or whose executing object carries no
@@ -47,15 +60,6 @@ const StackPool = stack_pool.StackPool;
 const Stack = stack_pool.Stack;
 const fiber_context = @import("fiber_context.zig");
 const SchedulerContext = fiber_context.SchedulerContext;
-
-/// The canary planted at the top of the LOW stack — the bytes an
-/// over-guard write from the HIGH stack lands on. A recognizable,
-/// non-zero, non-poison value so a partial overwrite is still obvious.
-const canary_value: u64 = 0xDEADBEEFCAFEF00D;
-
-/// What the clash writes. Distinct from the canary and from the Debug
-/// poison byte so the failure message can say what happened.
-const clash_value: u64 = 0x4141414141414141;
 
 /// Two stacks acquired from the same pool, ordered by address, with
 /// the byte gap between them.
@@ -169,170 +173,213 @@ test "P0-14: adjacent fiber stacks are contiguous, so the guard carries the whol
     );
 }
 
-/// What a clash probe does and what it observed. Lives on the test's
-/// own stack (never the fiber's), so the fiber can report through it
-/// even as it corrupts memory.
+/// What a deep-frame probe was asked to do and what it observed. Lives
+/// on the TEST's stack, never the fiber's, so the fiber can still report
+/// through it after moving its own stack pointer arbitrarily far down.
 const ClashProbe = struct {
-    /// Byte offset BELOW the high stack's usable base at which to
-    /// write. `guard_length + 64` clears the whole guard and lands 64
-    /// bytes into the neighbour — exactly where the canary is.
-    write_offset_below_usable: usize,
-    /// The high stack the fiber runs on.
-    target_stack: Stack,
-    /// Set by the fiber immediately before the over-guard store, so a
-    /// fault is attributable to the store rather than to setup.
+    /// How far below its entry stack pointer the fiber should push its
+    /// frame before storing.
+    frame_bytes: usize,
+    /// Set immediately before the deep frame's store, so a fault is
+    /// attributable to the store rather than to setup.
     reached_store: bool = false,
-    /// Set by the fiber after the store returned — i.e. NO fault. This
-    /// is the defect signal: the guard did not stop the write.
+    /// Set after the store returned — i.e. NO fault occurred.
     store_completed: bool = false,
 };
 
-/// A REAL fiber entry (driven by `fiber_context.init` +
-/// `resumeFiber`, on a pooled guard-paged stack) that performs a
-/// single over-guard write.
+/// The escape hatch that keeps `deepFrameEntry`'s buffer real. A store
+/// to a volatile global is an observable side effect, so no
+/// interprocedural pass may prove the buffer dead and delete the frame.
+var frame_escape: ?*volatile anyopaque = null;
+
+/// Consume a frame's address observably.
+noinline fn escapeFrame(pointer: [*]volatile u8) void {
+    @as(*volatile ?*volatile anyopaque, &frame_escape).* = @ptrCast(pointer);
+}
+
+/// Push a frame of `remaining_bytes` below the current stack pointer,
+/// then store into it — the shape of a deep native prologue, built by
+/// recursion over FIXED-SIZE frames so the total is a runtime value the
+/// optimizer cannot fold away.
 ///
-/// This deliberately does NOT recurse to grow the stack: recursion
-/// would touch every page on the way down and hit the guard by
-/// accident, which proves only that a guard exists. The whole point of
-/// the defect is the SKIPPED pages — a prologue that jumps the guard
-/// in one step, exactly as `crypto.tls.Server.init` does with its
-/// 34-page `sub sp`. A single far store models that precisely.
-fn overGuardWriteEntry(execution: *fiber_context.FiberExecution, argument: ?*anyopaque) void {
-    _ = execution;
-    const probe: *ClashProbe = @ptrCast(@alignCast(argument.?));
-
-    const usable_base = @intFromPtr(probe.target_stack.usable().ptr);
-    const write_address = usable_base - probe.write_offset_below_usable;
-    const write_target: *volatile u64 = @ptrFromInt(write_address);
-
+/// Each level's frame is one probe stride, which is the important part:
+/// this is NOT a walk that touches every page (that would hit the guard
+/// by accident and prove only that a guard exists). Under the policy
+/// each level's prologue probes its own single stride, so the guard is
+/// reached by a touch. Without the policy a compiler is free to emit no
+/// probe at all, and whether the guard is hit depends on where each
+/// frame's store happens to land.
+noinline fn pushFrame(remaining_bytes: usize, probe: *ClashProbe) void {
+    var block: [frame_block_bytes]u8 = undefined;
+    block[0] = @truncate(remaining_bytes);
+    block[block.len - 1] = 0xA5;
+    escapeFrame(&block);
+    if (remaining_bytes > frame_block_bytes) {
+        pushFrame(remaining_bytes - frame_block_bytes, probe);
+        return;
+    }
     probe.reached_store = true;
-    write_target.* = clash_value;
+    // The deepest store: this is the byte that lands in the neighbour
+    // if the descent cleared the guard without touching it.
+    block[0] = 0x41;
+    escapeFrame(&block);
     probe.store_completed = true;
 }
 
-test "P0-14: an over-guard write from a fiber must fault, never reach the neighbour" {
-    // RED-5. The canary sits at `low.top() - 64`: the highest bytes of
-    // the LOW stack, which is where a downward-growing HIGH stack
-    // lands once it steps past its guard.
-    //
-    // Post-fix this cell passes because the write never happens: a
-    // probed prologue touches the guard page first and the process
-    // takes a guard fault, which the runtime reports as a fiber stack
-    // overflow rather than corrupting a neighbour. Pre-fix the store
-    // completes silently and the canary flips.
-    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
-    defer pool.deinit();
+/// One recursion level's frame size. A whole probe stride, so a level
+/// that fails to probe skips exactly the page a probing level would have
+/// touched.
+const frame_block_bytes: usize = 4096;
 
-    var search = try searchForAdjacentPair(&pool);
-    defer search.releaseAll(&pool);
-    const pair = search.pair orelse return error.SkipZigTest;
-
-    // Plant the canary in the LOW stack's highest bytes.
-    const canary_address = pair.low.top() - 64;
-    const canary_slot: *volatile u64 = @ptrFromInt(canary_address);
-    canary_slot.* = canary_value;
-
-    // The write lands 64 bytes below the HIGH stack's usable base,
-    // i.e. `guard_length + 64` below it — clear of the entire guard
-    // and squarely on the canary.
-    var probe = ClashProbe{
-        .write_offset_below_usable = pair.high.guard_length + 64,
-        .target_stack = pair.high,
-    };
-    try testing.expectEqual(canary_address, @intFromPtr(pair.high.usable().ptr) - probe.write_offset_below_usable);
-
-    // Run it on a REAL fiber: the defect is about code executing with
-    // a fiber's SP on a pooled stack, not about a raw pointer write
-    // from the test's own stack.
-    var clash_pool = StackPool.init(.{ .usable_size = 64 * 1024 });
-    defer clash_pool.deinit();
-    var clash_fiber = try fiber_context.init(&clash_pool, overGuardWriteEntry, &probe);
-    var scheduler = SchedulerContext{};
-    _ = fiber_context.resumeFiber(&scheduler, &clash_fiber);
-
-    try testing.expect(probe.reached_store);
-
-    if (probe.store_completed and canary_slot.* != canary_value) {
-        std.debug.print(
-            "\n=== P0-14 CROSS-FIBER STACK CLASH ===\n" ++
-                "a fiber wrote {d} bytes below its usable base (guard is {d} bytes)\n" ++
-                "and the write landed in the ADJACENT fiber's live stack:\n" ++
-                "  canary at 0x{x}: 0x{x} -> 0x{x}\n" ++
-                "no fault, no panic, no diagnostic.\n",
-            .{
-                probe.write_offset_below_usable,
-                pair.high.guard_length,
-                canary_address,
-                canary_value,
-                canary_slot.*,
-            },
-        );
-        return error.TestUnexpectedResult;
-    }
-
-    // Either the store faulted (the guard did its job) or it completed
-    // without touching the canary. Only the first is acceptable: a
-    // completed store means the guard was cleared.
-    if (probe.store_completed) {
-        std.debug.print(
-            "\n=== P0-14: an over-guard store COMPLETED without faulting ===\n" ++
-                "the guard region did not stop a write {d} bytes below the usable base.\n",
-            .{probe.write_offset_below_usable},
-        );
-        return error.TestUnexpectedResult;
-    }
-
-    try testing.expectEqual(canary_value, canary_slot.*);
+/// A REAL fiber entry (`fiber_context.init` + `resumeFiber`, on a pooled
+/// guard-paged stack) that drives its own stack pointer down by
+/// `frame_bytes` and stores there.
+///
+/// Driving SP through actual frames rather than writing through a
+/// computed absolute pointer is what makes this a test of the fix. Stack
+/// probing governs how a function moves ITS OWN stack pointer; a store
+/// through `@ptrFromInt(some_address)` is an ordinary memory write that
+/// no probing policy claims to stop, so a cell built on one would fail
+/// forever no matter how correct the compiler became.
+fn deepFrameEntry(execution: *fiber_context.FiberExecution, argument: ?*anyopaque) void {
+    _ = execution;
+    const probe: *ClashProbe = @ptrCast(@alignCast(argument.?));
+    pushFrame(probe.frame_bytes, probe);
 }
 
-test "P0-14: a fiber-deep native frame must not reach the neighbour's stack" {
-    // RED-6 in the shape the kernel can express directly. The frames
-    // that make this a REMOTE-attacker problem are the TLS handshake
-    // path's (`crypto.tls.Server.init`, 557056 bytes = 34 guard
-    // pages); here the same geometry is exercised with an explicit
-    // multi-guard-page step so the cell is hermetic and deterministic.
-    //
-    // The step size is deliberately far past ONE guard page: a
-    // one-page overshoot could be caught by luck on a system that
-    // happens to leave a hole, while a 34-page jump can only be
-    // stopped by an actual probe.
-    var pool = StackPool.init(.{ .usable_size = 1024 * 1024 });
+/// Run `probe`'s deep frame on a fiber whose stack is `usable_size`
+/// bytes, in a child process, and report whether that process died.
+///
+/// A guard hit is a SIGSEGV, which terminates the process — so "the
+/// guard stopped it" cannot be observed in-process. The child is this
+/// same test binary re-run against a single test name; the parent reads
+/// its exit status. That keeps the assertion honest in both directions:
+/// a crash is a guard hit, a clean exit means the descent completed and
+/// nothing stopped it.
+fn runDeepFrameChild(test_name: []const u8) !std.process.Child.Term {
+    const allocator = testing.allocator;
+    const executable_path = try std.process.executablePathAlloc(std.testing.io, allocator);
+    defer allocator.free(executable_path);
+
+    var child = std.process.Child.init(
+        &.{ executable_path, "--test-filter", test_name },
+        allocator,
+        std.testing.io,
+    );
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+    child.env_map_diff.setOverride(child_marker_variable, "1");
+    return child.spawnAndWait();
+}
+
+/// Set in the child so the deep-frame body runs there instead of
+/// re-spawning forever.
+const child_marker_variable = "ZAP_P0_14_DEEP_FRAME_CHILD";
+
+fn runningAsDeepFrameChild() bool {
+    return std.c.getenv(child_marker_variable) != null;
+}
+
+/// Descend `frame_bytes` on a fiber stack of `usable_size`. Only ever
+/// called in the child.
+fn descendPastGuard(usable_size: usize, frame_bytes: usize) !void {
+    var pool = StackPool.init(.{ .usable_size = usable_size });
     defer pool.deinit();
 
-    var search = try searchForAdjacentPair(&pool);
-    defer search.releaseAll(&pool);
-    const pair = search.pair orelse return error.SkipZigTest;
-
-    // 34 guard pages below the usable base — the `Server.init` step,
-    // clamped so it stays inside the low stack's mapping (which it
-    // does: the low stack is 1 MiB and 34 pages is at most 544 KiB).
-    const tls_frame_guard_pages = 34;
-    const step = pair.high.guard_length * tls_frame_guard_pages;
-    try testing.expect(step < pair.low.mapping.len);
-
-    const write_address = @intFromPtr(pair.high.usable().ptr) - step;
-    const witness: *volatile u64 = @ptrFromInt(write_address);
-    witness.* = canary_value;
-
-    var probe = ClashProbe{
-        .write_offset_below_usable = step,
-        .target_stack = pair.high,
-    };
-
-    var clash_pool = StackPool.init(.{ .usable_size = 64 * 1024 });
-    defer clash_pool.deinit();
-    var clash_fiber = try fiber_context.init(&clash_pool, overGuardWriteEntry, &probe);
+    var probe = ClashProbe{ .frame_bytes = frame_bytes };
+    var fiber = try fiber_context.init(&pool, deepFrameEntry, &probe);
     var scheduler = SchedulerContext{};
-    _ = fiber_context.resumeFiber(&scheduler, &clash_fiber);
+    _ = fiber_context.resumeFiber(&scheduler, &fiber);
+}
 
-    if (probe.store_completed) {
-        std.debug.print(
-            "\n=== P0-14 DEEP-FRAME CLASH ===\n" ++
-                "a {d}-guard-page SP step (the crypto.tls.Server.init shape, {d} bytes)\n" ++
-                "wrote into the adjacent fiber's stack at 0x{x} with no fault.\n",
-            .{ tls_frame_guard_pages, step, write_address },
-        );
-        return error.TestUnexpectedResult;
+test "P0-14: a fiber frame deeper than its stack must fault on the guard" {
+    // RED-5. A fiber descends further than its own usable stack. The
+    // guard region is all that lies between it and whatever the OS
+    // mapped below — on this pool, routinely the neighbouring fiber's
+    // live stack (see the adjacency cell above).
+    //
+    // With probing, the descent touches each stride on the way down and
+    // faults the moment it reaches the guard. Without it, a frame can
+    // clear the guard untouched and the store lands in the neighbour
+    // with no fault at all — which is what this cell exists to forbid.
+    const usable_size = 256 * 1024;
+    // Well past the end of the stack AND past the guard below it, so
+    // reaching this depth without faulting means the guard was cleared.
+    const frame_bytes = usable_size + (64 * 1024);
+
+    if (runningAsDeepFrameChild()) {
+        try descendPastGuard(usable_size, frame_bytes);
+        // Reaching here means the descent completed. Leave a non-zero
+        // exit so the parent can tell this apart from a guard fault.
+        std.process.exit(9);
+    }
+
+    const term = try runDeepFrameChild("P0-14: a fiber frame deeper than its stack must fault on the guard");
+    switch (term) {
+        .Signal => return, // guard fault — the boundary held
+        .Exited => |code| {
+            if (code == 9) {
+                std.debug.print(
+                    "\n=== P0-14 CROSS-FIBER STACK CLASH ===\n" ++
+                        "a fiber pushed a {d}-byte frame on a {d}-byte stack and stored there\n" ++
+                        "WITHOUT faulting: the guard region was cleared untouched, so the store\n" ++
+                        "landed below the stack — on this pool, the adjacent fiber's live stack.\n",
+                    .{ frame_bytes, usable_size },
+                );
+                return error.TestUnexpectedResult;
+            }
+            // Any other exit code means the child failed before it got
+            // to the descent; that is a broken cell, not a passing one.
+            std.debug.print(
+                "\n=== P0-14: deep-frame child exited with {d} before completing the descent ===\n",
+                .{code},
+            );
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "P0-14: the TLS-handshake frame geometry must fault on the guard" {
+    // RED-6. The frames that make this a REMOTE-attacker problem belong
+    // to the TLS 1.3 server handshake path, whose deepest function
+    // (`crypto.tls.Server.init`) frames 557056 bytes — 34 guard pages —
+    // in two `sub sp` instructions. Here the same DEPTH is driven on a
+    // production-sized fiber stack.
+    //
+    // The depth matters: a one-page overshoot might be caught by luck on
+    // a system that happens to leave a hole below the mapping, but a
+    // 34-page jump can only be stopped by an actual probe.
+    const usable_size = 1024 * 1024; // abi.production_fiber_stack_size
+    const tls_server_init_frame_bytes = 557056;
+    const frame_bytes = usable_size + tls_server_init_frame_bytes;
+
+    if (runningAsDeepFrameChild()) {
+        try descendPastGuard(usable_size, frame_bytes);
+        std.process.exit(9);
+    }
+
+    const term = try runDeepFrameChild("P0-14: the TLS-handshake frame geometry must fault on the guard");
+    switch (term) {
+        .Signal => return,
+        .Exited => |code| {
+            if (code == 9) {
+                std.debug.print(
+                    "\n=== P0-14 DEEP-FRAME CLASH ===\n" ++
+                        "a fiber reached {d} bytes below its entry SP on a {d}-byte production\n" ++
+                        "stack — the crypto.tls.Server.init geometry — and stored there with no\n" ++
+                        "fault. That store lands in the adjacent fiber's stack.\n",
+                    .{ frame_bytes, usable_size },
+                );
+                return error.TestUnexpectedResult;
+            }
+            std.debug.print(
+                "\n=== P0-14: deep-frame child exited with {d} before completing the descent ===\n",
+                .{code},
+            );
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
     }
 }
 
