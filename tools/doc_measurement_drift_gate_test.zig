@@ -1269,6 +1269,19 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         }
     }
 
+    // THE WINDOW IS BOUNDED, IN ABSOLUTE TERMS. Checked before the
+    // relative cell below, because that one derives its filler FROM the
+    // constant and so cannot notice the constant growing: widen
+    // `retraction_window_bytes` to a megabyte and the relative cell
+    // still passes while the rule has become far laxer than the
+    // sentence-sized scope it documents. This assertion is the one that
+    // fails on that mutation. The bound is generous against the two
+    // real retractions (49 and 106 bytes) and far below the length of a
+    // verdict, which is the scale at which an unrelated claim's figure
+    // could start laundering a stale one.
+    try std.testing.expect(retraction_window_bytes >= 128);
+    try std.testing.expect(retraction_window_bytes <= 512);
+
     // DISTANCE MATTERS. The same correcting figure, pushed past the
     // window by filler, no longer retracts — otherwise an unrelated
     // number several claims away could launder a stale figure.
