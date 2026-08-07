@@ -2063,22 +2063,32 @@ fn classifyStackPointerInstall(
 ///      and accepting it would let any function with one claim to be
 ///      probed.
 ///
-///   2. It touches the page SP has just ARRIVED at, i.e. the access is
-///      at SP+0 or below. That is what makes it fault on a guard, which
-///      is the instruction's entire purpose. An access at a POSITIVE
-///      displacement lands inside space the frame already owns and can
-///      fault on nothing.
+///   2. It touches the page SP has just ARRIVED at, i.e. the effective
+///      address is provably at SP or below. That is what makes it fault
+///      on a guard, which is the instruction's entire purpose. An access
+///      anywhere ABOVE SP lands inside space the frame already owns and
+///      can fault on nothing.
 ///
-/// Property 2 is the round-5 finding. The recogniser matched the
-/// UNTERMINATED prefix `"str\txzr, [sp"`, so `str xzr, [sp, #0x10]` — a
-/// Zig `x: u64 = 0` local being zero-initialised — read as a probe.
-/// Measured on the object this gate audits: 38 of 1045 functions were
-/// classified probed on that basis alone, and in each of them
-/// `finishFunction` returned early on `has_probe_touch`, switching off
-/// INV-4's unbounded-move detection.
+/// Property 2 is the round-5 and round-6 finding, one axis each, and on
+/// x86 it is decided over BOTH addressing terms by
+/// `x86MemoryOperandReachesStackPointer` — see there for the exhaustive
+/// displacement-sign-by-index-presence enumeration.
 ///
-/// The negative controls in the recogniser cells pin both properties;
-/// the OFFSET axis is the one four rounds of enumeration left fixed.
+/// Round 5: the recogniser matched the UNTERMINATED prefix
+/// `"str\txzr, [sp"`, so `str xzr, [sp, #0x10]` — a Zig `x: u64 = 0`
+/// local being zero-initialised — read as a probe. Measured on the
+/// object this gate audits: 38 of 1045 functions were classified probed
+/// on that basis alone, and in each of them `finishFunction` returned
+/// early on `has_probe_touch`, switching off INV-4's unbounded-move
+/// detection.
+///
+/// Round 6: terminating the displacement left the INDEX open.
+/// `movq $0x0, (%rsp,%rax)` has an empty displacement and an effective
+/// address of SP+rax, so the same laundering worked with the offset in a
+/// register.
+///
+/// The negative controls in the recogniser cells pin both properties on
+/// both axes.
 fn isProbeTouch(line: []const u8) bool {
     if (aarch64ProbeTouchReachesStackPointer(line, "str\txzr, [sp")) return true;
     if (aarch64ProbeTouchReachesStackPointer(line, "ldr\txzr, [sp")) return true;
@@ -2174,31 +2184,86 @@ fn aarch64ProbeTouchReachesStackPointer(line: []const u8, needle: []const u8) bo
 /// pointer — the region a descending frame is reaching into, and the
 /// only place a probe can fault on a guard.
 ///
-/// The caller has already established that the operand's BASE is SP; this
-/// decides the displacement:
+/// The caller has already established that the operand's BASE is SP. An
+/// x86 memory operand is `disp(%base,%index,scale)`, so what remains is
+/// TWO axes, not one, and the accepted set is stated as an exhaustive
+/// enumeration over both — displacement SIGN by index PRESENCE — rather
+/// than as a list of literal spellings:
+///
+///   displacement | index | effective address | reaches | why
+///   -------------|-------|-------------------|---------|------------------
+///   empty / 0    | none  | SP                | YES     | the page SP is on
+///   empty / 0    | reg   | SP + index        | NO      | index is unknown
+///                |       |                   |         | and non-negative
+///   negative     | none  | SP - |disp|       | YES     | below SP, deeper
+///                |       |                   |         | into the region
+///                |       |                   |         | being walked
+///   negative     | reg   | SP - |disp| + idx | YES     | the counted loop
+///   positive     | any   | SP + disp (+idx)  | NO      | space the frame
+///                |       |                   |         | already owns
+///
+/// Concretely:
 ///
 ///     (%rsp)                  ; SP+0            — reaches
 ///     0x0(%rsp)               ; SP+0, explicit  — reaches
 ///     -0x1000(%rsp,%rax)      ; SP-4096+rax     — reaches (the
 ///                             ;                   self-hosted counted
 ///                             ;                   probe loop)
+///     (%rsp,%rax)             ; SP+rax          — does NOT reach
 ///     0x8(%rsp)               ; SP+8            — does NOT reach; a
 ///                             ;                   zero-initialised local
 ///
-/// The negative-displacement form is load-bearing, not permissive: it is
-/// the ONLY probe the self-hosted x86_64 backend emits, and rejecting it
-/// would make every self-hosted-compiled function read as unprobed —
-/// which turns each of its dynamic steps into a reported violation on
+/// The INDEX axis is the round-6 finding. Round 5 terminated the
+/// displacement and left `displacement.len == 0` accepting
+/// `(%rsp,%rax)`, whose effective address is at or above SP for any
+/// non-negative index — the same condition the displacement arm
+/// rejects. `subq %rax, %rsp` followed by `movq $0x0, (%rsp,%rax)` was a
+/// laundering prologue that yielded zero violations, INV-4 disarmed with
+/// the offset moved into a register.
+///
+/// The negative-with-index row is load-bearing, not permissive.
+/// `testl %esp, -0x1000(%rsp,%rax)` is the ONLY probe the self-hosted
+/// x86_64 backend emits: its loop walks `%rax` from zero up to the frame
+/// size in stride increments, so the negative base bounds the access
+/// above by SP+0 at the final iteration and the instruction's purpose is
+/// to fault before it gets there. Rejecting every indexed operand would
+/// make every self-hosted-compiled function read as unprobed — which
+/// turns each of its dynamic steps into a reported violation on
 /// correctly probed code, the fastest way to get a security gate
 /// switched off.
 fn x86MemoryOperandReachesStackPointer(field: []const u8) bool {
     const trimmed = std.mem.trim(u8, field, " \t\r");
     const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return false;
     const displacement = std.mem.trim(u8, trimmed[0..open], " \t\r");
+    if (displacement.len != 0 and displacement[0] == '-') return true;
+    // Empty or explicitly-zero displacement: the effective address is SP
+    // itself ONLY when no index register adds an unknown non-negative
+    // term to it.
+    if (x86MemoryOperandHasIndexRegister(trimmed)) return false;
     if (displacement.len == 0) return true;
-    if (displacement[0] == '-') return true;
     const value = std.fmt.parseInt(u64, displacement, 0) catch return false;
     return value == 0;
+}
+
+/// True when an x86 memory operand carries an INDEX register —
+/// `(%rsp,%rax)` or `(%rsp,%rax,8)` — as opposed to a bare base.
+///
+/// AT&T spells the operand `disp(base,index,scale)`, so the index is the
+/// second comma-separated field inside the parentheses. Written as its
+/// own predicate rather than inline because the recogniser and the
+/// probe anti-vacuity cell's INDEPENDENT tally both have to make the
+/// same distinction, and the round-6 finding is precisely that two
+/// places modelled the same question separately and both got it wrong.
+/// Sharing the address arithmetic while keeping the two CLASSIFIERS
+/// independent is the correct split: the cell must not delegate its
+/// verdict to the code it audits, but it also must not re-derive x86
+/// addressing from scratch and drift.
+fn x86MemoryOperandHasIndexRegister(field: []const u8) bool {
+    const open = std.mem.indexOfScalar(u8, field, '(') orelse return false;
+    const close = std.mem.indexOfScalarPos(u8, field, open, ')') orelse field.len;
+    const inside = field[open + 1 .. close];
+    const comma = std.mem.indexOfScalar(u8, inside, ',') orelse return false;
+    return std.mem.trim(u8, inside[comma + 1 ..], " \t\r").len != 0;
 }
 
 /// Walk every function in `listing` and collect violations: any single
@@ -3162,6 +3227,192 @@ test "P0-14 gate: a zero-init store at a positive offset does not launder an unb
 }
 
 // ---------------------------------------------------------------------------
+// Round 6: the INDEX axis, which the displacement termination left open
+// ---------------------------------------------------------------------------
+//
+// Round 5 terminated the DISPLACEMENT: an access at a positive
+// displacement lands inside space the frame already owns and cannot
+// fault on a guard, so it is not a probe. The rule it installed reads
+// the displacement text and stops there — and an x86 memory operand has
+// TWO addressing terms, not one.
+//
+//     movq $0x0, (%rsp,%rax)
+//
+// has an EMPTY displacement, so `x86MemoryOperandReachesStackPointer`
+// answers YES on the strength of `displacement.len == 0`. Its effective
+// address is SP + rax. For any non-negative index that is AT OR ABOVE
+// SP — the exact condition round 5 rejected one term to the left. The
+// index register launders the offset the displacement no longer can:
+//
+//     subq %rax, %rsp                 ; unbounded descent
+//     movq $0x0, (%rsp,%rax)          ; "probe" at SP+rax
+//
+// yields ZERO violations under the round-5 rule, because
+// `findGuardViolations` returns early from `finishFunction` the moment
+// `has_probe_touch` is set. INV-4 is disarmed with the offset moved
+// into a register.
+//
+// ## The rule, stated over BOTH axes rather than as a list of spellings
+//
+// An x86 SP-based memory operand is `disp(%base,%index,scale)`. With
+// the base already established as SP, the access reaches the page SP
+// arrived at exactly when the effective address is provably at or below
+// SP. Enumerating the two axes exhaustively — displacement SIGN by
+// index PRESENCE — gives four cases and no others:
+//
+//   displacement | index | effective address | reaches | why
+//   -------------|-------|-------------------|---------|-------------------
+//   empty / 0    | none  | SP                | YES     | the page itself
+//   empty / 0    | reg   | SP + index        | NO      | index is unknown
+//                |       |                   |         | and non-negative
+//                |       |                   |         | in every emitted
+//                |       |                   |         | probe loop
+//   negative     | none  | SP - |disp|       | YES     | below SP, deeper
+//                |       |                   |         | into the region
+//                |       |                   |         | being walked
+//   negative     | reg   | SP - |disp| + idx | YES     | the self-hosted
+//                |       |                   |         | counted loop; the
+//                |       |                   |         | negative base is
+//                |       |                   |         | the stride and the
+//                |       |                   |         | index counts back
+//                |       |                   |         | up through it
+//   positive     | any   | SP + disp (+ idx) | NO      | round 5
+//
+// The negative-with-index row is the one that keeps the self-hosted
+// x86_64 backend's only probe form working, and it is why the fix is
+// not "reject every indexed operand". The bounded thing about
+// `-0x1000(%rsp,%rax)` is the negative base: the loop that emits it
+// walks `rax` from 0 up to the frame size in stride steps, so the
+// access is bounded ABOVE by SP+0 at the loop's last iteration, and the
+// instruction's purpose is to fault before it gets there.
+//
+// ## What terminating the index axis costs on emitted code
+//
+// The same discipline round 5 applied to the displacement, applied here
+// BEFORE the rule was changed: `frame_fixture_source` compiled on every
+// admitted target at every optimize mode, and every SP-based probe
+// operand counted by (displacement class x index presence).
+//
+//   target              mode          empty  neg  neg+idx  positive  BARE-IDX
+//   aarch64-macos       Debug           119    0        0       242         0
+//   aarch64-macos       ReleaseSafe       5    0        0         0         0
+//   aarch64-macos       ReleaseFast       4    0        0         0         0
+//   aarch64-macos       ReleaseSmall      4    0        0         0         0
+//   aarch64-linux-gnu   Debug           147    0        0       635         0
+//   aarch64-linux-gnu   Release*          4    0        0         0         0
+//   x86_64-linux-gnu    Debug             5   63        9       980         0
+//   x86_64-linux-gnu    Release*          2    0        0         0         0
+//   x86-linux-gnu       Debug            92    0        0       135         0
+//   x86-linux-gnu       ReleaseSafe       3    0        0         0         0
+//   x86-linux-gnu       ReleaseFast       2    0        0         0         0
+//   x86-linux-gnu       ReleaseSmall      2    0        0         0         0
+//
+// ZERO bare-indexed emissions in all sixteen cells, and every cell keeps
+// at least two reaching accesses in the classes the rule still admits —
+// so no target/mode combination loses its probed classification. The
+// x86_64 Debug row is the one that proves the negative-with-index arm is
+// load-bearing rather than lenient: its 9 `-0x1000(%rsp,%rax)` accesses
+// are the self-hosted counted loop, and a rule that rejected every index
+// would zero them.
+
+test "P0-14 gate: a bare-indexed SP operand does not reach the page SP arrived at" {
+    // THE INDEX AXIS, as negative controls in every spelling that can
+    // put an unknown non-negative term into the effective address with
+    // no negative displacement to bound it.
+    //
+    // Each of these has an EMPTY or ZERO displacement, so the round-5
+    // rule answered YES on `displacement.len == 0`. None of them
+    // touches the page SP arrived at: the effective address is SP+rax,
+    // which for a non-negative index is at or above SP.
+    try std.testing.expect(!isProbeTouch("       0:\t48 c7 04 04 00 00 00 00\tmovq\t$0x0, (%rsp,%rax)"));
+    try std.testing.expect(!isProbeTouch("       8:\t48 c7 04 c4 00 00 00 00\tmovq\t$0x0, (%rsp,%rax,8)"));
+    try std.testing.expect(!isProbeTouch("      10:\t85 24 04\ttestl\t%esp, (%rsp,%rax)"));
+    try std.testing.expect(!isProbeTouch("      13:\t48 83 34 04 00\txorq\t$0x0, (%rsp,%rax)"));
+    // An EXPLICIT zero displacement with an index is the same address as
+    // an empty one with an index, and is rejected for the same reason.
+    try std.testing.expect(!isProbeTouch("      18:\t48 c7 04 84 00 00 00 00\tmovq\t$0x0, 0x0(%rsp,%rax,4)"));
+    // The 32-bit spelling, identically.
+    try std.testing.expect(!isProbeTouch("       0:\tc7 04 04 00 00 00 00\tmovl\t$0x0, (%esp,%eax)"));
+
+    // AND THE REACHING CLASSES STAY REACHING. Terminating the index axis
+    // must not cost a single form the backends emit — the opposite
+    // defect, which turns correctly probed code into reported
+    // violations.
+    try std.testing.expect(isProbeTouch("      23:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)"));
+    try std.testing.expect(isProbeTouch("       7:\tc7 04 24 00 00 00 00\tmovl\t$0x0, (%esp)"));
+    try std.testing.expect(isProbeTouch("     115:\t48 c7 44 24 00 00 00 00 00\tmovq\t$0x0, 0x0(%rsp)"));
+    try std.testing.expect(isProbeTouch("      21:\t85 24 24\ttestl\t%esp, (%rsp)"));
+    // The self-hosted counted loop: NEGATIVE displacement WITH an index.
+    // The negative base is the stride and the index counts back up
+    // through it, so the access is bounded above by SP+0. This is the
+    // ONLY probe form the self-hosted x86_64 backend emits and the row
+    // that makes the negative-with-index arm load-bearing.
+    try std.testing.expect(isProbeTouch(
+        "      2b:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)",
+    ));
+    try std.testing.expect(isProbeTouch(
+        "      2b:\t48 c7 84 04 00 f0 ff ff 00 00 00 00\tmovq\t$0x0, -0x1000(%rsp,%rax,1)",
+    ));
+}
+
+test "P0-14 gate: an indexed zero store does not launder an unbounded move" {
+    // THE END-TO-END CELL for the index axis, through the same
+    // `findGuardViolations` the standing gate calls — the analysis whose
+    // dynamic-step exemption the recogniser gates.
+    //
+    // The prologue moves SP by a RUNTIME amount and then writes a zero
+    // through an SP-based operand whose offset lives in a REGISTER. Under
+    // the round-5 rule the empty displacement made that store a probe,
+    // `finishFunction` returned early on `has_probe_touch`, and the
+    // unbounded move was reported as nothing.
+    const allocator = std.testing.allocator;
+
+    const laundering_listing =
+        "_index_launderer:\n" ++
+        "       0:\t55\tpushq\t%rbp\n" ++
+        "       1:\t48 89 e5\tmovq\t%rsp, %rbp\n" ++
+        "       4:\tb8 00 80 01 00\tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4\tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 04 04 00 00 00 00\tmovq\t$0x0, (%rsp,%rax)\n" ++
+        "      14:\t48 89 ec\tmovq\t%rbp, %rsp\n" ++
+        "      17:\t5d\tpopq\t%rbp\n";
+
+    var violations = try findGuardViolations(allocator, laundering_listing);
+    defer violations.deinit(allocator);
+    try std.testing.expect(violations.items.len >= 1);
+    try std.testing.expectEqualStrings("_index_launderer", violations.items[0].symbol);
+    // The reported step is the RUNTIME-sized one, which is what makes it
+    // unbounded rather than merely large.
+    try std.testing.expect(violations.items[0].step.bytes == null);
+
+    // The SCALED spelling, which addresses even further above SP.
+    const scaled_laundering_listing =
+        "_scaled_launderer:\n" ++
+        "       4:\tb8 00 80 01 00\tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4\tsubq\t%rax, %rsp\n" ++
+        "       c:\t48 c7 04 c4 00 00 00 00\tmovq\t$0x0, (%rsp,%rax,8)\n";
+    var scaled_violations = try findGuardViolations(allocator, scaled_laundering_listing);
+    defer scaled_violations.deinit(allocator);
+    try std.testing.expect(scaled_violations.items.len >= 1);
+
+    // NON-VACUITY, and it is the load-bearing half. The SAME unbounded
+    // move with the self-hosted counted-loop probe — negative
+    // displacement, same index register — must yield NO violation. If
+    // this failed, the two assertions above would be passing on a rule
+    // that had simply stopped honouring indexed probes at all, which
+    // would turn every self-hosted-compiled function into a reported
+    // violation.
+    const counted_loop_listing =
+        "_counted_loop:\n" ++
+        "       4:\tb8 00 80 01 00\tmovl\t$0x18000, %eax\n" ++
+        "       9:\t48 29 c4\tsubq\t%rax, %rsp\n" ++
+        "       c:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)\n";
+    var counted_violations = try findGuardViolations(allocator, counted_loop_listing);
+    defer counted_violations.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), counted_violations.items.len);
+}
+
+// ---------------------------------------------------------------------------
 // x86 and x86_64
 // ---------------------------------------------------------------------------
 //
@@ -3789,23 +4040,58 @@ test "P0-14 gate: every SP write in the corpus is claimed by some arm" {
 //
 // This cell asks the question over the SAME object the standing gate
 // audits, and it asks it structurally: take every function whose probe
-// classification rests ENTIRELY on matches at a non-zero offset, and
-// require that none of them is treated as probed — or that each is an
-// explicitly documented exclusion. There is no exclusion list today,
-// because after the offset termination there is nothing to exclude; the
-// list exists as the cell's third disposition so that a future form
-// which genuinely probes at a non-zero displacement gets reasoned about
-// in writing rather than absorbed in silence.
+// classification rests ENTIRELY on matches that do NOT reach the page SP
+// arrived at, and require that none of them is treated as probed — or
+// that each is an explicitly documented exclusion. There is no exclusion
+// list today, because after the termination there is nothing to exclude;
+// the list exists as the cell's third disposition so that a future form
+// which genuinely probes from an unreaching-looking operand gets
+// reasoned about in writing rather than absorbed in silence.
+//
+// ## Round 6: independent STRUCTURE is not independent MODEL
+//
+// The tally below deliberately does not delegate to `isProbeTouch` —
+// otherwise it would answer "no unreaching match is treated as probed"
+// by construction on any recogniser, including a broken one. That
+// independence is about the CLASSIFIER, and round 6 found that both
+// classifiers nevertheless carried the same modelling error: each read
+// the DISPLACEMENT text and stopped, so each counted a BARE-INDEXED
+// operand (`movq $0x0, (%rsp,%rax)`, effective address SP+rax) as
+// reaching. A function probed solely by the indexed form could not be
+// named by the cell that exists to name exactly that.
+//
+// The fix keeps the classifiers independent and shares only the address
+// ARITHMETIC — `x86MemoryOperandHasIndexRegister`, which answers a
+// question about AT&T operand syntax and nothing about probes. Re-deriving
+// x86 addressing separately in two places is how the two drifted; letting
+// the cell call `isProbeTouch` is how it would stop auditing anything.
 
-/// A probe-recogniser match, split by whether the access lands at the
-/// page SP has just arrived at.
+/// A probe-recogniser match, split by whether the access reaches the
+/// page SP has just arrived at, and if not, by WHY it does not.
+///
+/// The two unreaching buckets are the two axes of the operand: a
+/// positive DISPLACEMENT (round 5) and an unbounded INDEX register
+/// (round 6). Kept separate rather than summed so a failure report can
+/// say which axis carried the offset, and so the cell's own assertions
+/// can distinguish "classified correctly" from "dropped on the floor" —
+/// a match the tally silently discarded would make a function probed
+/// solely by that form unnameable for the other reason.
 const ProbeMatchTally = struct {
-    /// Matches whose access is at SP+0 (or below, for the self-hosted
-    /// counted-loop form) — genuine touches of the page being reached.
+    /// Matches whose effective address is provably at SP or below —
+    /// genuine touches of the page being reached.
     at_reaching_offset: usize = 0,
-    /// Matches whose access is at a POSITIVE displacement — ordinary
-    /// frame traffic inside space the function already owns.
+    /// Matches at a POSITIVE displacement — ordinary frame traffic
+    /// inside space the function already owns.
     at_positive_offset: usize = 0,
+    /// Matches whose displacement is empty or zero but whose operand
+    /// carries an INDEX register, so the effective address is SP plus an
+    /// unknown non-negative term: at or above SP, reaching nothing.
+    above_stack_pointer_by_index: usize = 0,
+
+    /// Matches classified as NOT reaching, on either axis.
+    fn unreachingMatchCount(tally: ProbeMatchTally) usize {
+        return tally.at_positive_offset + tally.above_stack_pointer_by_index;
+    }
 };
 
 /// Classify one line's probe-recogniser interaction WITHOUT consulting
@@ -3867,7 +4153,23 @@ fn tallyProbeMatchOffsets(line: []const u8, tally: *ProbeMatchTally) void {
 
     const open = std.mem.indexOfScalar(u8, destination, '(') orelse return;
     const displacement = std.mem.trim(u8, destination[0..open], " \t\r");
-    if (displacement.len == 0 or displacement[0] == '-') {
+    // A NEGATIVE displacement reaches on either axis: it lands below SP,
+    // and where an index register accompanies it the negative base is
+    // the stride the loop counts back up through, bounding the access
+    // above by SP+0. This is the self-hosted counted probe loop.
+    if (displacement.len != 0 and displacement[0] == '-') {
+        tally.at_reaching_offset += 1;
+        return;
+    }
+    // Empty or zero displacement WITH an index register: the effective
+    // address is SP plus an unknown non-negative term, which is at or
+    // above SP — round 6's axis, and unreaching for the same reason a
+    // positive displacement is.
+    if (x86MemoryOperandHasIndexRegister(destination)) {
+        tally.above_stack_pointer_by_index += 1;
+        return;
+    }
+    if (displacement.len == 0) {
         tally.at_reaching_offset += 1;
         return;
     }
@@ -3878,14 +4180,16 @@ fn tallyProbeMatchOffsets(line: []const u8, tally: *ProbeMatchTally) void {
     if (value == 0) tally.at_reaching_offset += 1 else tally.at_positive_offset += 1;
 }
 
-/// Functions whose probe classification rests entirely on a NON-ZERO
-/// offset match and which are nevertheless accepted as probed, each with
-/// the reason the access still reaches the page SP arrived at.
+/// Functions whose probe classification rests entirely on matches that
+/// do NOT reach the page SP arrived at — on either axis — and which are
+/// nevertheless accepted as probed, each with the reason the access
+/// still reaches.
 ///
 /// Empty, and deliberately present. An entry here is a claim that a
-/// specific function's positive-offset access is a genuine probe, which
-/// is a claim somebody has to write down and defend. The alternative —
-/// letting such a function pass unremarked — is the round-5 defect.
+/// specific function's above-SP access is a genuine probe, which is a
+/// claim somebody has to write down and defend. The alternative —
+/// letting such a function pass unremarked — is the round-5 and round-6
+/// defect.
 const probe_offset_exclusions = [_][]const u8{};
 
 fn probeOffsetExclusionCovers(symbol: []const u8) bool {
@@ -3895,7 +4199,62 @@ fn probeOffsetExclusionCovers(symbol: []const u8) bool {
     return false;
 }
 
-test "P0-14 gate: no function is treated as probed solely by a positive-offset access" {
+test "P0-14 gate: the tally splits an indexed access out of the reaching class" {
+    // ROUND 6. The tally is the anti-vacuity cell's INDEPENDENT model of
+    // what reaches — deliberately not delegating to `isProbeTouch`, so
+    // that the cell's verdict does not depend on the code it audits.
+    // Independence of STRUCTURE is not independence of MODEL, and the
+    // round-6 finding is that both carried the same modelling error:
+    // `displacement.len == 0` counted a BARE-INDEXED operand as reaching,
+    // so a function probed solely by `movq $0x0, (%rsp,%rax)` could not
+    // be named by the cell that exists to name exactly that.
+    //
+    // Asserted here at the tally level, where the classification happens,
+    // rather than only through the kernel-object sweep — the sweep can
+    // only fail when the corpus happens to contain the shape, and the
+    // 16-cell emission sweep found ZERO bare-indexed emissions today.
+    var indexed: ProbeMatchTally = .{};
+    tallyProbeMatchOffsets("       0:\t48 c7 04 04 00 00 00 00\tmovq\t$0x0, (%rsp,%rax)", &indexed);
+    tallyProbeMatchOffsets("       8:\t48 c7 04 c4 00 00 00 00\tmovq\t$0x0, (%rsp,%rax,8)", &indexed);
+    tallyProbeMatchOffsets("      10:\t85 24 04\ttestl\t%esp, (%rsp,%rax)", &indexed);
+    tallyProbeMatchOffsets("      18:\t48 c7 04 84 00 00 00 00\tmovq\t$0x0, 0x0(%rsp,%rax,4)", &indexed);
+    tallyProbeMatchOffsets("       0:\tc7 04 04 00 00 00 00\tmovl\t$0x0, (%esp,%eax)", &indexed);
+    // NONE of those five reaches the page SP arrived at, and all five
+    // must land in a NON-EMPTY unreaching bucket — a match the cell
+    // silently dropped would make a function probed solely by the
+    // indexed form unnameable for the OTHER reason (no unreaching match
+    // to report), which is the same blind spot wearing a different hat.
+    try std.testing.expectEqual(@as(usize, 0), indexed.at_reaching_offset);
+    try std.testing.expectEqual(@as(usize, 5), indexed.above_stack_pointer_by_index);
+    try std.testing.expectEqual(@as(usize, 5), indexed.unreachingMatchCount());
+
+    // And the classes that DO reach must still be counted as reaching,
+    // or the cell's `at_reaching_offset != 0` early return would stop
+    // suppressing genuine probes and the sweep would report every probed
+    // function as offending.
+    var reaching: ProbeMatchTally = .{};
+    tallyProbeMatchOffsets("      23:\t48 c7 04 24 00 00 00 00\tmovq\t$0x0, (%rsp)", &reaching);
+    tallyProbeMatchOffsets("       7:\tc7 04 24 00 00 00 00\tmovl\t$0x0, (%esp)", &reaching);
+    tallyProbeMatchOffsets("     115:\t48 c7 44 24 00 00 00 00 00\tmovq\t$0x0, 0x0(%rsp)", &reaching);
+    tallyProbeMatchOffsets("      21:\t85 24 24\ttestl\t%esp, (%rsp)", &reaching);
+    tallyProbeMatchOffsets(
+        "      2b:\t85 a4 04 00 f0 ff ff\ttestl\t%esp, -0x1000(%rsp,%rax)",
+        &reaching,
+    );
+    tallyProbeMatchOffsets("      14:\tff 03 00 f9\tstr\txzr, [sp]", &reaching);
+    try std.testing.expectEqual(@as(usize, 6), reaching.at_reaching_offset);
+    try std.testing.expectEqual(@as(usize, 0), reaching.unreachingMatchCount());
+
+    // The round-5 class is unchanged.
+    var positive: ProbeMatchTally = .{};
+    tallyProbeMatchOffsets("      3c:\tff 0b 00 f9\tstr\txzr, [sp, #0x10]", &positive);
+    tallyProbeMatchOffsets("      6a:\t48 c7 44 24 08 00 00 00 00\tmovq\t$0x0, 0x8(%rsp)", &positive);
+    try std.testing.expectEqual(@as(usize, 0), positive.at_reaching_offset);
+    try std.testing.expectEqual(@as(usize, 2), positive.at_positive_offset);
+    try std.testing.expectEqual(@as(usize, 2), positive.unreachingMatchCount());
+}
+
+test "P0-14 gate: no function is treated as probed solely by an unreaching access" {
     if (@import("builtin").cpu.arch != .aarch64 or !@import("builtin").os.tag.isDarwin()) {
         return error.SkipZigTest;
     }
@@ -3930,10 +4289,16 @@ test "P0-14 gate: no function is treated as probed solely by a positive-offset a
             said_probed: bool,
         ) !void {
             // The failing shape: the recogniser answered "probed" for a
-            // function whose ONLY matches are at positive offsets.
+            // function NONE of whose matches reaches the page SP arrived
+            // at — on either axis. Round 5's axis is a positive
+            // displacement; round 6's is an index register with no
+            // negative displacement to bound it. Asking
+            // `unreachingMatchCount` rather than `at_positive_offset`
+            // alone is what makes the cell able to name a function
+            // probed solely by the indexed form.
             if (!said_probed) return;
             if (counts.at_reaching_offset != 0) return;
-            if (counts.at_positive_offset == 0) return;
+            if (counts.unreachingMatchCount() == 0) return;
             if (probeOffsetExclusionCovers(symbol)) return;
             try out.append(gpa, symbol);
         }
@@ -3965,16 +4330,17 @@ test "P0-14 gate: no function is treated as probed solely by a positive-offset a
     if (offending.items.len != 0) {
         std.debug.print(
             "\nP0-14 PROBE ANTI-VACUITY: {d} function(s) are treated as PROBED although\n" ++
-                "every probe-recogniser match in them is at a POSITIVE offset — an access\n" ++
-                "inside space the frame already owns, which cannot fault on the guard.\n" ++
-                "In each of these, INV-4's unbounded-move detection is disarmed.\n" ++
-                "Either terminate the recogniser's offset match or add the function to\n" ++
-                "`probe_offset_exclusions` with the reason its access still reaches the\n" ++
-                "page SP arrived at.\n",
+                "NO probe-recogniser match in them reaches the page SP arrived at — every\n" ++
+                "one lands above SP, either at a POSITIVE displacement or through an INDEX\n" ++
+                "register with no negative displacement bounding it. Neither can fault on\n" ++
+                "the guard, and in each of these INV-4's unbounded-move detection is\n" ++
+                "disarmed. Either terminate the recogniser on the axis that let it through\n" ++
+                "or add the function to `probe_offset_exclusions` with the reason its\n" ++
+                "access still reaches the page SP arrived at.\n",
             .{offending.items.len},
         );
         for (offending.items) |symbol| std.debug.print("  {s}\n", .{symbol});
-        return error.PositiveOffsetProbeAccepted;
+        return error.UnreachingProbeAccepted;
     }
 
     // NON-VACUITY. This cell means nothing over a listing with no
