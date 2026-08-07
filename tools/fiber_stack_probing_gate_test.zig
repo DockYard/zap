@@ -1475,6 +1475,48 @@ test "P0-14 gate: the verdict cache key covers the compiler, sources, and the an
         @embedFile("fiber_stack_probing_gate_test.zig"),
         "hasher.update(@embedFile(\"fiber_stack_probing_gate_test.zig\"));",
     ) != null);
+
+    // A FORK STANDARD LIBRARY change moves the digest.
+    //
+    // This is the ingredient whose omission was the round-2 finding: the
+    // audited object LINKS std, `crypto.tls.Server.init` is the very
+    // 557056-byte frame the program exists for, and 69 `crypto.tls`
+    // functions appear in the listing — so editing the installed
+    // `lib/std` changed what the gate would find while leaving every
+    // previously-keyed input byte-identical. Having the stdlib IN the
+    // digest is not the same as proving a change MOVES it, so this arm
+    // proves it.
+    //
+    // Built as a scratch install prefix rather than by touching the real
+    // installed tree: `hashForkStandardLibrary` derives `<prefix>/lib/zig`
+    // from the compiler path it is given, so a fake `<scratch>/bin/zig`
+    // with a `<scratch>/lib/zig/std` beside it exercises the same code
+    // against files this test owns. Perturbing the real tree would
+    // corrupt every other build on the machine.
+    {
+        const scratch_bin = try std.fs.path.join(allocator, &.{ scratch_root, "bin" });
+        defer allocator.free(scratch_bin);
+        try std.Io.Dir.cwd().createDirPath(io, scratch_bin);
+        const scratch_zig = try std.fs.path.join(allocator, &.{ scratch_bin, "zig" });
+        defer allocator.free(scratch_zig);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = scratch_zig, .data = "fake compiler" });
+
+        const scratch_crypto = try std.fs.path.join(allocator, &.{ scratch_root, "lib", "zig", "std", "crypto" });
+        defer allocator.free(scratch_crypto);
+        try std.Io.Dir.cwd().createDirPath(io, scratch_crypto);
+        const scratch_tls = try std.fs.path.join(allocator, &.{ scratch_crypto, "tls.zig" });
+        defer allocator.free(scratch_tls);
+
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = scratch_tls, .data = "// tls v1" });
+        const with_first_stdlib = try computeInputDigest(allocator, scratch_root, scratch_zig);
+
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = scratch_tls, .data = "// tls v2" });
+        const with_second_stdlib = try computeInputDigest(allocator, scratch_root, scratch_zig);
+
+        // Only the std file changed — same kernel sources, same
+        // (fake) compiler bytes, same gate source, same flags.
+        try std.testing.expect(!std.mem.eql(u8, &with_first_stdlib, &with_second_stdlib));
+    }
 }
 
 test "P0-14 gate: the `mov sp, xN` dynamic frame is caught" {
