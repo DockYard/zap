@@ -914,11 +914,30 @@ fn spWriteIsClaimed(line: []const u8, mnemonic: []const u8, operands: []const u8
     if (spWriteIsExplicitlyExcluded(mnemonic, operands)) return true;
 
     // An install is a conclusion only when its source is a register
-    // whose provenance the classifier can walk. An SP-based source is
-    // not one: the value IS the stack pointer, so there is nothing to
-    // resolve and the step decoder owns the instruction.
-    const source_register = movIntoStackPointerSource(line) orelse return false;
-    _ = source_register;
+    // whose provenance the classifier can actually WALK. An SP-based
+    // source is not one: the value being installed IS the stack pointer
+    // plus a displacement this very line carries, so there is nothing
+    // to resolve and the step decoder owns the instruction.
+    //
+    // This condition is checked HERE rather than delegated to
+    // `movIntoStackPointerSource`, and the redundancy is deliberate.
+    // The production decoder answers the same question, and if it ever
+    // stops — a refactor, a merge, a well-meant simplification — this
+    // cell must still fail rather than accept a nominal claim.
+    //
+    // That is not hypothetical. An earlier draft of this function DID
+    // delegate, on the reasoning that one rule beats two. A mutation
+    // test that reverted BOTH decoder fixes then passed: the delegated
+    // rule accepted `leaq -0x18000(%rsp), %rsp` because
+    // `movIntoStackPointerSource` answered `%rsp` for it, while the
+    // end-to-end gate reported ZERO violations on that 98304-byte
+    // unprobed descent. The anti-vacuity cell had become vacuous in
+    // exactly the way it exists to prevent.
+    //
+    // So the check is stated independently. The cost is a rule written
+    // twice; the benefit is that this cell's verdict does not depend on
+    // the code it is auditing.
+    if (movIntoStackPointerSource(line) == null) return false;
     const clean = withoutObjdumpComment(operands);
     const comma = std.mem.lastIndexOfScalar(u8, clean, ',') orelse return false;
     const source = std.mem.trim(u8, clean[0..comma], " \t\r");
