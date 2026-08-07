@@ -23,7 +23,14 @@ than what the compiler emits, and could not detect the two disagreeing.
 
 Usage:
 
-    tools/p014_probe_operand_sweep.py [--zig <path>] [--fixture <path>]
+    ZAP_GATE_ZIG_EXE=<fork zig> tools/p014_probe_operand_sweep.py \
+        [--fixture <path>]
+    tools/p014_probe_operand_sweep.py --zig <fork zig> [--fixture <path>]
+
+The compiler is REQUIRED and is never resolved from PATH: the table is a
+property of the compiler that produced it, and a PATH `zig` on a
+developer host produces different figures (see `main`). An unspecified
+compiler exits 2 rather than guessing.
 
 Prints one row per (target, optimize) cell and a MEASURED/ASSUMED
 summary line. Exit status is non-zero when any cell has zero admitted
@@ -33,7 +40,6 @@ operands, because that is the condition the tightening must not create.
 import argparse
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -290,9 +296,32 @@ def main():
     parser.add_argument("--fixture", default=DEFAULT_FIXTURE)
     arguments = parser.parse_args()
 
-    zig = arguments.zig or shutil.which("zig")
+    # P0-14 ROUND 8. NO PATH FALLBACK. The sweep's output is a property of the
+    # compiler that produced it, so silently resolving `zig` from PATH would let
+    # the same command print two different tables depending on which compiler
+    # the shell happened to expose. On this host that is not hypothetical: the
+    # asdf shim on PATH fails all 8 aarch64 cells outright and reports 597 in
+    # x86_64-linux-gnu Debug's positive column where the fork reports 589. A
+    # table published as evidence must name its compiler, so an unspecified
+    # compiler is a hard error, never a guess.
+    zig = arguments.zig
     if zig is None:
-        print("no zig compiler: pass --zig or set ZAP_GATE_ZIG_EXE", file=sys.stderr)
+        print(
+            "P0-14 sweep: no compiler specified.\n"
+            "  The published table is compiler-specific — the fork and a PATH\n"
+            "  `zig` do NOT produce the same figures — so this tool refuses to\n"
+            "  guess. Set ZAP_GATE_ZIG_EXE or pass --zig with the fork build\n"
+            "  the evidence is to be attributed to, e.g.\n"
+            "    ZAP_GATE_ZIG_EXE=~/projects/zig/zig-out/bin/zig \\\n"
+            "      tools/p014_probe_operand_sweep.py",
+            file=sys.stderr,
+        )
+        return 2
+    if not (os.path.isfile(zig) and os.access(zig, os.X_OK)):
+        print(
+            f"P0-14 sweep: compiler is not an executable file: {zig}",
+            file=sys.stderr,
+        )
         return 2
     fixture = os.path.abspath(arguments.fixture)
     if not os.path.exists(fixture):
