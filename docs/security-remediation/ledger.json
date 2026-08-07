@@ -6068,7 +6068,7 @@
             "fixed_by": {
               "zap": [
                 "c46d4bb",
-                "PENDING_R9_RECONCILIATION_SHA"
+                "83ca16e"
               ]
             }
           }
@@ -6114,7 +6114,7 @@
             "resolution": "Reconciled to the true current state — active P0-14-CS-10, last_good P0-14-CS-09, checkpoint_state critic_review_round_9_submitted — with the restart block made to agree. The instruction named CS-09 and the round-8 state, which was true AT THE REJECTION; round 9's own remediation adds CS-10, so writing CS-09 now would re-create the identical defect one round later. A checkpoint_state_note records the drift and what `last_good` tracks (the last set that left both repos green, which is a different question from critic approval — CS-09 was green and was then rejected).",
             "fixed_by": {
               "zap": [
-                "PENDING_R9_RECONCILIATION_SHA"
+                "83ca16e"
               ]
             }
           },
@@ -6125,7 +6125,7 @@
             "resolution": "Resolved to [c46d4bb, <the round-9 reconciliation commit>]. A placeholder of that form cannot be resolved from inside the commit it names, so it is closed with a two-step the entry now documents: the reconciliation lands, and the commit immediately after records its SHA.",
             "fixed_by": {
               "zap": [
-                "PENDING_R9_RECONCILIATION_SHA"
+                "83ca16e"
               ]
             }
           },
@@ -6147,7 +6147,7 @@
             "resolution": "This reconciliation: the critic loop advanced 8 -> 9 with iteration 8's verdict recorded and iteration 9 opened, commit set P0-14-CS-10 added, the checkpoint and restart blocks made to agree, and the round-9 findings recorded with their true states.",
             "fixed_by": {
               "zap": [
-                "PENDING_R9_RECONCILIATION_SHA"
+                "83ca16e"
               ]
             }
           }
@@ -6167,7 +6167,7 @@
         "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
         "last_good_commit_set": "P0-14-CS-09",
-        "zap_head": "PENDING_R9_RECONCILIATION_SHA",
+        "zap_head": "83ca16e",
         "fork_head": "df2d0b0c4a",
         "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
         "current_blocker": "NONE. All seven round-9 findings are closed. The round-9 full-suite attestation is recorded at P0-14-TEST-FULL and post-dates the ledger edits it attests: `zig build test` runs both tools/ledger_sample_floor_gate_test.zig and tools/doc_measurement_drift_gate_test.zig, and BOTH read docs/security-remediation/ledger.json, so a suite run from before this reconciliation would be attesting a different document.",
