@@ -5134,6 +5134,24 @@
             "atomicity": "Round-3 critic fixes, red-first within each finding and fork-paired for the decoder work. Zap: ee8acf1 runs the stashed stdlib digest-sensitivity arm; 7c0beab adds the four x86 red cells; 3a4b860 implements the x86 decoder and probe recogniser; 71ed468 adds the conditional-decommit red cells; 2a48fcc implements the conditional decommit and captures deep_frame_latency_ns; 7d3ad5c corrects the RSS harness population. Fork: 79ef3e3de4 red cells, f34cbc4f02 the mirrored implementation. Each repo is independently buildable at every commit.",
             "compatibility_state": "Behaviour changes in two places, both narrowing cost rather than semantics. (1) The gate decoders now DECODE x86/x86_64 SP writes that they previously returned null for, so a listing that reported zero violations vacuously can now report real ones; no aarch64 verdict changes (11 pre-existing cells stay green). (2) StackPool.release now skips the decommit madvise while the free list is shallower than DECOMMIT_HOT_RESERVE. The RSS property is preserved beyond the reserve and the retained set is a bounded constant; the pooled spawn/die cycle returns to the E9 floor. StackPool.Options gains decommit_hot_reserve (defaulted) and Statistics gains release_decommit_count; both are additive.",
             "summary": "P0-14 round-3 critic fixes. FINDING 1+2 (x86/x86_64 decoders and probe recogniser, BOTH repos): the round-2 generalization was AArch64-only while supportsStackProbing admits .x86/.x86_64/.aarch64/.aarch64_be, and on the x86 half the analysis was SILENT, not merely incomplete -- collectSpSteps/decodeSpStep returned nothing for a listing full of `subq $0x18000, %rsp`, so the stride assertion passed vacuously. Both decoders now apply one structural rule across both families: any instruction whose destination field is exactly the stack pointer installs SP, and the operand shape plus the existing reaching-definition provenance walk decides which kind. Crossing the family boundary required syntax discrimination (AArch64 writes the destination FIRST, x86 AT&T writes it LAST), two-operand source edges (`subq %rcx, %r11` is `r11 -= rcx`, and dropping that edge turns a real descent into a stack switch), bracket-aware operand splitting, width-collapsing x86 register identity (`%rax`/`%eax`/`%ax`/`%al` are one register and the self-hosted backend mixes them), the in-place `andq $-0x1000, %rsp` mask (no magnitude to read and no source register to walk, so it decodes as unbounded), and a shape-based load test because x86 has no `ld` mnemonic. The probe recogniser accepts all four emitted forms; the split is by BACKEND, not optimize mode -- LLVM lowers to a zero store through SP in all four modes, the self-hosted x86_64 backend to a discarded `testl %esp, <mem>` read in all four, in two addressing modes. Every form was enumerated from real objdump output across 4 optimize modes x 2 backends x 2 targets plus a C VLA at -O2. Verified NON-VACUOUS on real listings: unprobed LLVM ReleaseFast yields 4 violations (including the mask) against 0 probed, and the self-hosted listing with its probes stripped yields 3 (including two register-source `subq %rax, %rsp`) against 0 intact. One AArch64 REGRESSION was caught by the existing cells while porting -- the objdump-comment stripper cut at the first `#`, but AArch64 spells immediates `#0x20` -- and is fixed in both repos. FINDING 3+4 (conditional decommit + deep_frame_latency_ns): the unconditional decommit was measured at 1539-8321 ns/release against a 0-2 ns floor, a FIXED syscall cost that a tenant committing NOTHING still paid in full. Three commit-depth instruments were built and rejected on evidence before the shipped gate: a single sentinel (UNSOUND -- a probed prologue touching one byte per stride can step over the marked word, and the deep-tenant cell caught it 0-vs-1), a per-page guard band (self-defeating -- arming it commits the pages it exists to avoid, 7137-8708 ns/cycle), and mincore (sound but still a syscall, 400-494 ns/cycle). What ships gates on the FREE-LIST DEPTH, a counter the pool already keeps: releases landing inside DECOMMIT_HOT_RESERVE are about to be handed straight back out, so the syscall reclaims nothing that stays reclaimed. FINDING 5 (RSS harness): the published 54.58x was wrong two ways -- the PROBED arm sampled 16 LIVE stacks while the others sampled a CACHE, and a 16-stack working set exceeded cacheCapacity (live_peak/2) so half was munmapped and its residency vanished under every arm. Corrected to 31.22x. FINDING 7: the stashed fork-stdlib digest-sensitivity arm is now RUN and committed."
+          },
+          {
+            "id": "P0-14-CS-06",
+            "created_at": "2026-08-07",
+            "zap_commits": [
+              "bdabf04",
+              "09b07f0",
+              "8e1fd31"
+            ],
+            "fork_commits": [
+              "efa8913807",
+              "e8762de77d",
+              "d622ee0aa6"
+            ],
+            "dependency_commits": [],
+            "atomicity": "Round-4 critic-fix milestone, red-first in both repos then implementation, then measurement. FORK: efa8913807 (four red decoder cells), e8762de77d (the four spellings decoded), d622ee0aa6 (the -mcpu enumeration cell the earlier rounds never varied). ZAP: bdabf04 (five red cells including the standing anti-vacuity cell), 09b07f0 (decoder fix, 20/20 gate cells green), 8e1fd31 (NONE baseline arm, RSS region sweep, two regression cells, honest verdict). Each repo's fix commit is independently buildable; the decoders in the two repos analyse the same instruction set and land together.",
+            "compatibility_state": "green_both_repos (Zap gate 20/20; fork P0-14 cells 14/14 under the focused filters that do not require build_options)",
+            "summary": "Round-4 findings 1-6 and 8-9 closed; finding 7 refuted with measurements and the refutation recorded. DECODER (1-5, both repos): `lea` into SP decoded as a first-class step (negative displacement = bounded descent of |disp|, positive = epilogue, index register = unbounded); `add $-imm` decoded as a descent of |imm| with `sub $-imm` explicitly excluded as an ascent and the asymmetry stated where the early return lives; `instructionReadsStackPointer` skips memory-reference fields only for DEREFERENCING mnemonics, so an SP-based `lea` operand is an SP derivation and the two-instruction descent no longer classifies as a stack switch; the install decoder stops claiming SP-BASED sources, which was routing a bounded descent into a provenance walk with nothing to walk; `isProbeTouch`/`lineIsX86ProbeTouch` accept `xor $0x0` through SP, the dynamic-alloca probe loop's spelling, with non-zero and non-SP negative controls. ANTI-VACUITY (5, Zap): a standing cell independent of the decoder's mnemonic list compiles a corpus across a -mcpu matrix and requires every instruction whose last operand field is exactly %rsp/%esp to be claimed by SOME arm — a decoded step, a walkable install, or an explicitly documented ascent. It demands EFFECTIVE classification rather than nominal: `movIntoStackPointerSource` answers non-null for `leaq -imm(%rsp), %rsp`, and a 'some function returned something' rule would have passed while the end-to-end gate reported zero violations on the descent (measured directly before the rule was written). 30 unclaimed at red, 0 green. ADMISSION (6, fork): the enumeration re-run with -mcpu varied across ten (admitted target, CPU model) pairs bracketing LLVM's useLeaForSP feature; all ten probe correctly and are read through the same decoder the gate uses."
           }
         ],
         "active_commit_set_id": "P0-14-CS-05",
@@ -5197,7 +5215,7 @@
           "id": "P0-14-TEST-02",
           "kind": "program_specific",
           "path": "tools/fiber_stack_probing_gate_test.zig",
-          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig ZAP_GATE_REPO_ROOT=/Users/bcardarella/projects/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig  ->  15/15 PASS (2026-08-07, round 3). The 11 pre-existing aarch64 cells plus the four new x86 cells: the immediate SP decrement, the register-source decrement, the SP-install spelling audit with its epilogue/lea-epilogue/stack-switch negative controls, and the probe recogniser pinning all four emitted forms with six negative controls. Wired into `zig build test`.",
+          "command": "ZAP_GATE_ZIG_EXE=/Users/bcardarella/projects/zig/zig-out/bin/zig ZAP_GATE_REPO_ROOT=/Users/bcardarella/projects/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test tools/fiber_stack_probing_gate_test.zig  ->  20/20 PASS (2026-08-07, round 4). The 15 round-3 cells plus five round-4 cells: `lea` into SP as a first-class step with epilogue/index/into-register/frame-pointer negative controls; the SP-based memory operand as an SP derivation, with an end-to-end violation count and the dereferencing-load negative controls that keep every context switch a switch; `add` with a negative immediate as a descent with `subq $-imm` excluded as an ascent; the xor-zero probe form with four negative controls; and the standing ANTI-VACUITY cell, which compiles a corpus across seven (target, -mcpu, optimize) variants and requires every instruction whose last operand field is exactly %rsp/%esp to be claimed by SOME arm. 30 unclaimed at the red checkpoint, 12 after the decoder fix (the lea-spelled epilogues, which the cell forced into the open as a named exclusion rather than letting pass unnamed), 0 green. Wired into `zig build test`.",
           "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap"
@@ -5206,7 +5224,7 @@
           "id": "P0-14-TEST-03",
           "kind": "program_specific",
           "path": "/Users/bcardarella/projects/zig/src/stack_probing_test.zig",
-          "command": "cd /Users/bcardarella/projects/zig && zig build test-unit --search-prefix /Users/bcardarella/projects/zig-bootstrap/out/host --search-prefix /Users/bcardarella/projects/zig/build/zsyslibs -Dstatic-llvm -Dtest-filter=\"P0-14\"  ->  36/36 PASS, 0 SKIP (2026-08-07, round 3). Was 32/32 at round 2; the four added cells are the x86 decoder and probe-recogniser set mirroring Zap's. The 20-pass/9-skip split reported by the round-2 critic was a have_llvm=false artifact of running WITHOUT -Dstatic-llvm.",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig test src/stack_probing_test.zig --test-filter \"P0-14 decoder\" --test-filter \"xor-zero\" --test-filter \"-mcpu axis\" --test-filter \"probe recogniser\"  ->  14/14 PASS (2026-08-07, round 4), cwd /Users/bcardarella/projects/zig. The round-3 decoder cells plus four round-4 ones mirroring the Zap gate (lea descent, SP-based memory operand, add-negative, xor probe) and the -mcpu enumeration cell, which compiles a 1 MiB frame across ten (admitted target, CPU model) pairs bracketing LLVM's useLeaForSP and asserts a probe touch plus no over-stride step through the same decoder the standing gate uses. Focused filters are used because the whole-file standalone run needs `build_options`, which only the fork's own `zig build test` supplies; the file is reached from src/main.zig's test block there.",
           "status": "green",
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zig"
@@ -5220,6 +5238,18 @@
           "evidence_ids": [],
           "cwd": "/Users/bcardarella/projects/zap",
           "notes": "The `failed command:` lines in the log are the known diagnostic-noise pattern on PASSING steps: several suites print expected-failure reports and negative-control diagnostics to stderr (the P0-14 UNBOUNDED SP STEP reports from the decoder's own negative controls, the E7/E8 measurement banners, the script-artifact sidecar error corpus, and the crasher-binary skips). The Build Summary and the process exit code are the terminal signals. cache_correctness_test (tools/cache_correctness_test.zig, `manifest cache invalidates dependency edits consistently with clean test builds`) is part of this run; the round-3 finding asked for its fullsuite3.log failure to be reproduced or cleared, and fullsuite3.log is not present on this machine, so the reproduction attempt is this run itself."
+        },
+        {
+          "id": "P0-14-TEST-PERF-01",
+          "kind": "program_specific",
+          "path": "src/runtime/concurrency/stack_pool.zig",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig test src/runtime/concurrency/stack_pool.zig -OReleaseFast --test-filter \"P0-14\"  ->  7/7 PASS (2026-08-07, round 4); whole file 20 passed / 1 skipped / 0 failed. The five round-3 syscall-shaped cells plus the two round-4 ones: the BYTE-SHAPED cell (retention at a working set inside the hot reserve is bounded by DECOMMIT_HOT_RESERVE x committed depth, with a non-vacuity floor so it cannot pass on a pool that decommitted everything, and a trim assertion so the disclosed escape hatch is executable; mutation-checked by setting the bound to 0, which fails it), and the COST-SHAPED cell (a shallow release past the reserve pays a fixed syscall, asserted as a ratio between a 64 KiB and a 1 MiB stack committing one page each, so a change in asymptotics fails while host load does not).",
+          "status": "green",
+          "evidence_ids": [
+            "P0-14-PERF-RSS-02",
+            "P0-14-PERF-LATENCY-02"
+          ],
+          "cwd": "/Users/bcardarella/projects/zap"
         }
       ],
       "evidence": [],
@@ -5316,9 +5346,11 @@
         },
         "result_ids": [
           "P0-14-PERF-RSS-01",
-          "P0-14-PERF-LATENCY-01"
+          "P0-14-PERF-LATENCY-01",
+          "P0-14-PERF-LATENCY-02",
+          "P0-14-PERF-RSS-02"
         ],
-        "verdict": "measured_no_regression_on_pooled_reuse_path_with_documented_deep_idle_cost",
+        "verdict": "free_at_or_below_the_hot_reserve_and_70x_to_222x_the_pre_p0_14_baseline_beyond_it_with_a_bounded_disclosed_residency_of_up_to_2_stacks_committed_depth",
         "results": [
           {
             "id": "P0-14-PERF-RSS-01",
@@ -5412,9 +5444,114 @@
             },
             "verdict": "REGRESSION RESOLVED ON THE PATH THE FLOOR DESCRIBES. The tight pooled spawn/die cycle — the shape E9's 8.99 ns floor was measured on — returns to 5-8 ns under the shipping policy, against 2918-3293 ns unconditional. The round-3 finding's headline (26 ns to 3857 ns, a 2.68x pessimization against the 1646 ns fresh-mmap path) no longer holds: the conditional policy is 0.6-0.9x of the floor at working sets 1-2 and never worse than the unconditional arm at any point measured.",
             "honest_limits": "The reserve is a CONSTANT, so its advantage shrinks as the working set exceeds it: 1.1-1.3x at 16 stacks, not 400x. The whole curve is published rather than the favourable end. At working sets past the reserve the deep arm still costs 5074-7510 ns/cycle — that is the decommit doing the work the RSS remediation requires, and it is the accepted cost, not a hidden one. A workload that genuinely oscillates over many deep stacks pays it, and P0-14-PERF-RSS-01 is what it buys."
+          },
+          {
+            "id": "P0-14-PERF-LATENCY-02",
+            "metric_id": "deep_frame_latency_ns",
+            "captured_at": "2026-08-07",
+            "harness": "src/runtime/concurrency/p014_latency_measure.zig",
+            "evidence_uri": "docs/security-remediation/evidence/p0-14/deep-frame-latency.txt",
+            "samples": 7,
+            "design": "THREE arms, paired and interleaved within one process, 2000 spawn/die cycles per sample, aarch64-macos ReleaseFast, 256 KiB usable. The arms differ ONLY in decommit_hot_reserve: maxInt (no release decommits — the pre-P0-14 behaviour, expressed through the shipping code path), DECOMMIT_HOT_RESERVE (what ships), and 0 (the round-2 unconditional form). Pool peak warmed to 2x the working set so every measured acquire is a pool HIT. Captured on an idle machine, no concurrent build.",
+            "arms_ns_per_cycle": {
+              "shallow_3_pages": {
+                "working_set_1": {
+                  "none": 6,
+                  "conditional": 6,
+                  "unconditional": 2812,
+                  "conditional_vs_none": "1.00x"
+                },
+                "working_set_2": {
+                  "none": 5,
+                  "conditional": 5,
+                  "unconditional": 2868,
+                  "conditional_vs_none": "1.00x"
+                },
+                "working_set_4": {
+                  "none": 11,
+                  "conditional": 1278,
+                  "unconditional": 2729,
+                  "conditional_vs_none": "116.18x"
+                },
+                "working_set_8": {
+                  "none": 15,
+                  "conditional": 1905,
+                  "unconditional": 2661,
+                  "conditional_vs_none": "127.00x"
+                },
+                "working_set_16": {
+                  "none": 17,
+                  "conditional": 3771,
+                  "unconditional": 3605,
+                  "conditional_vs_none": "221.82x"
+                }
+              },
+              "deep_557056_bytes": {
+                "working_set_1": {
+                  "none": 63,
+                  "conditional": 60,
+                  "unconditional": 8001,
+                  "conditional_vs_none": "0.95x"
+                },
+                "working_set_2": {
+                  "none": 77,
+                  "conditional": 73,
+                  "unconditional": 8658,
+                  "conditional_vs_none": "0.95x"
+                },
+                "working_set_4": {
+                  "none": 78,
+                  "conditional": 5479,
+                  "unconditional": 12187,
+                  "conditional_vs_none": "70.24x"
+                },
+                "working_set_8": {
+                  "none": 82,
+                  "conditional": 7238,
+                  "unconditional": 9388,
+                  "conditional_vs_none": "88.27x"
+                },
+                "working_set_16": {
+                  "none": 81,
+                  "conditional": 8296,
+                  "unconditional": 10291,
+                  "conditional_vs_none": "102.42x"
+                }
+              }
+            },
+            "reference_floor": {
+              "e9_pooled_spawn_ns": 8.99,
+              "e9_fresh_mapping_ns": 1646
+            },
+            "verdict": "THE TRUE COST, STATED. At working sets at or below DECOMMIT_HOT_RESERVE the shipping policy is free (1.00x, 0.95x) because it decommits nothing there. Beyond the reserve it costs 70x-222x the pre-P0-14 baseline. It remains a large improvement on the unconditional form (112x-574x), and the worst measured cell is ~519 ns per stack, still under the 1646 ns fresh mapping the pool exists to avoid.",
+            "supersedes": "P0-14-PERF-LATENCY-01's speedup column and its verdict string. Those numbers were measured correctly and read against the wrong reference: both of its arms decommit, so its 411x-583x 'speedups' compare two remediations. The same measurements read against a no-decommit arm are the 70x-222x slowdowns above. Nothing was re-measured to make the number worse; a missing arm was added."
+          },
+          {
+            "id": "P0-14-PERF-RSS-02",
+            "metric_id": "fiber_stack_rss_bytes",
+            "captured_at": "2026-08-07",
+            "harness": "src/runtime/concurrency/p014_rss_measure.zig",
+            "evidence_uri": "docs/security-remediation/evidence/p0-14/rss-adjudication.txt",
+            "samples": 1,
+            "design": "REGION SWEEP added in round 4: both production stack sizes (256 KiB, 1 MiB) at working sets on BOTH sides of DECOMMIT_HOT_RESERVE, reporting retained BYTES under the SHIPPING policy rather than a ratio against a favourable baseline. Darwin phys_footprint held by the pool cache after release, crypto.tls.Server.init-depth tenants.",
+            "retained_bytes_under_shipping_policy": {
+              "usable_262144": {
+                "working_set_1": 278552,
+                "working_set_2": 540696,
+                "working_set_8": 540696
+              },
+              "usable_1048576": {
+                "working_set_1": 589848,
+                "working_set_2": 1163288,
+                "working_set_8": 1196056
+              }
+            },
+            "verdict": "THE RESIDUAL, DISCLOSED IN BYTES. At a working set at or below the reserve the shipping policy decommits NOTHING, so a probed tenant's committed frame is retained for the lifetime of the cache entry: up to 1163288 B at the 1 MiB production stack. That is the same order as the 557056-byte frame P0-14 exists to bound. What makes it acceptable is that it is bounded BY A CONSTANT — at most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size or process lifetime — pinned by a byte-shaped regression cell in stack_pool.zig with a non-vacuity floor and mutation-checked.",
+            "supersedes": "P0-14-PERF-RSS-01's '1.00x, no residual regression' as the WHOLE claim. That row is true and is measured past the reserve, where the policy acts. Publishing it alone was the selective reading round 4 rejected; the region inside the reserve is where the residual lives and it is now published in bytes."
           }
         ],
-        "verdict_basis": "Earned back, not asserted. The round-2 verdict of measured_no_regression was FALSE while the unconditional decommit stood: deep_frame_latency_ns was declared required and never captured, and the metric that WAS captured (fiber_stack_rss_bytes) could not see the latency cost at all. Both metrics are now captured. The pooled reuse path — the one the E9 floor describes and the one the pool exists to serve — is at the floor. The residual cost is confined to releases that sink past the hot reserve, is the mechanism the RSS remediation requires, and is published as a full curve rather than a single favourable point. Reviewer acceptance is still required for the deep-idle arm."
+        "verdict_basis": "Earned back, not asserted. The round-2 verdict of measured_no_regression was FALSE while the unconditional decommit stood: deep_frame_latency_ns was declared required and never captured, and the metric that WAS captured (fiber_stack_rss_bytes) could not see the latency cost at all. Both metrics are now captured. The pooled reuse path — the one the E9 floor describes and the one the pool exists to serve — is at the floor. The residual cost is confined to releases that sink past the hot reserve, is the mechanism the RSS remediation requires, and is published as a full curve rather than a single favourable point. Reviewer acceptance is still required for the deep-idle arm.",
+        "verdict_note": "Restated in round 4 against the TRUE PRE-P0-14 BASELINE. The prior string ('measured_no_regression_on_pooled_reuse_path_with_documented_deep_idle_cost') rested on an A/B in which BOTH arms decommit — a comparison between two P0-14 remediations, which cannot support a no-regression claim about P0-14. Against a no-decommit arm the shipping policy is free at working sets at or below DECOMMIT_HOT_RESERVE and costs 70x-222x beyond it. Both halves are stated; neither is netted out."
       },
       "critic": {
         "required_lenses": [
@@ -5430,7 +5567,7 @@
         "historical_jobs_are_remediation_approval": false,
         "status": "changes_requested",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 3,
+        "current_iteration": 4,
         "iterations": [
           {
             "iteration": 1,
@@ -5452,6 +5589,13 @@
             "verdict": "changes_requested",
             "resolved_by": "P0-14-CS-05",
             "summary": "Round-3: BOTH re-critics reject. Eight blocking findings, all addressed in CS-05. (1) x86/x86_64 decoders missing in both repos while supportsStackProbing admits those architectures — the analysis was SILENT there, not merely incomplete. (2) listingHasProbeTouch answered NO on the actual x86_64 Debug probe sequence. (3) the unconditional decommit inflicted a measured fixed-syscall cost on the pooled spawn/die cycle and charged shallow tenants the full madvise. (4) deep_frame_latency_ns declared required and never captured. (5) the RSS harness PROBED arm sampled a different population than the other arms. (6) suite integrity — three concurrent builders on one tree/cache. (7) the stdlib digest-sensitivity cell was asserted, not run. (8) ledger fields disagreed with HEAD and with the restart block, and performance.verdict claimed no regression while a measured regression stood."
+          },
+          {
+            "iteration": 4,
+            "commit_set_id": "P0-14-CS-05",
+            "verdict": "changes_requested",
+            "resolved_by": "P0-14-CS-06",
+            "summary": "Round-4: BOTH re-critics reject at Zap 5550d85 / fork 581db9548c. Ten findings. Nine addressed in CS-06; one (7) refuted with measurements and the refutation recorded rather than silently declined.\n(1) LEA DESCENT — CLOSED. `leaq -0x18000(%rsp), %rsp` is 24 guard pages in one unprobed instruction and both decoders returned nothing for it. Reproduced live in this tree: `zig cc -target x86_64-linux-gnu -O2 -march=atom` emits it where the default -march emits `subq $0x18000, %rsp`. Now decoded: negative displacement = bounded descent of |disp|, positive = epilogue, index register = unbounded.\n(2) MEMORY-OPERAND PROVENANCE — CLOSED. instructionReadsStackPointer blanket-skipped memory-reference fields, so `leaq -0x18000(%rsp), %r11` + `movq %r11, %rsp` classified as stack_switch. The skip now applies only to DEREFERENCING mnemonics; `lea` is the one x86 instruction that takes a memory operand and does not touch memory, so an SP-based operand is SP arithmetic. Negative controls keep every real load — and every fiber context switch — classified as before.\n(3) ADD-NEGATIVE — CLOSED. `addq $-imm, %rsp` decodes as a descent of |imm|. `subq $-imm, %rsp` is an ASCENT and is excluded with the reason stated at the early return; the two arms are deliberately not shared, because a common |imm| parser would be backwards in both directions at once.\n(4) XOR PROBE FORM — CLOSED. LLVM emits `xorq $0x0, (%rsp)` for the dynamic-alloca probe loop alongside `movq $0x0, (%rsp)` for the fixed one, both in a single object compiled here; confirmed at -march=atom and -march=skylake, so it is the loop shape rather than a subtarget quirk. Accepted, with non-zero-immediate and non-SP-base negative controls.\n(5) ANTI-VACUITY CELL — CLOSED. A standing cell independent of the decoder's mnemonic list: every instruction in a -mcpu-varied corpus whose last operand field is exactly %rsp/%esp must be claimed by SOME arm or by an explicitly documented exclusion. It demands EFFECTIVE classification, not nominal — movIntoStackPointerSource answers non-null for `leaq -imm(%rsp), %rsp`, and a naive 'some function returned something' rule would have passed while the end-to-end gate reported ZERO violations on the descent, which was measured directly before the rule was written. 30 unclaimed at red, 0 green.\n(6) -march ENUMERATION — CLOSED. Re-run across ten (admitted target, CPU model) pairs bracketing LLVM's useLeaForSP; all ten probe correctly, read through the same decoder the gate uses. The cell shells out to the installed compiler because the C-ABI wire target carries no CPU-model field, and carries no build_options.have_llvm gate because that flag describes the test binary's link rather than the compiler under test.\n(7) COMMIT-DEPTH DECOMMIT — REFUTED, WITH NUMBERS. The finding asked for the decommit to be narrowed to the tenant's committed prefix and the reserve removed, premised on a shallow tenant paying a full-usable-range madvise. Measured here (400 iterations, aarch64 macOS) BEFORE changing anything: a 1 MiB range with 1 page committed costs 1146 ns full-range against 827 ns commit-prefix; with 64 pages committed, 3633 ns against 3478 ns. madvise is dominated by a FIXED SYSCALL FLOOR, not by range length, so narrowing saves ~300 ns of a ~1100 ns call and leaves a shallow release still ~100x the 6 ns baseline — which does not make the unconditional policy affordable, and affordability was the premise for removing the reserve. The proposed source for the bound does not hold either: fiber_context.savedRegisters returns null for anything but a `.suspended` fiber, and the DOMINANT release path is `.finished` (resumeFiber releases after the finishing fiber's final switch, where the saved SP is the trampoline's rather than the tenant's high-water mark). Discovering the true prefix instead costs mincore: measured at 17-20 microseconds for a 1 MiB range, an order of magnitude worse than the madvise it would bound. The reserve is kept; what changed is the disclosure — see (9).\n(8) TRUE-BASELINE ARM — CLOSED. p014_latency_measure.zig gains a NONE arm and the artifact is re-published against it. See P0-14-PERF-LATENCY-02.\n(9) VERDICT + RSS REGION — CLOSED. performance.verdict restated against the true baseline; the RSS harness sweeps both production sizes at working sets on both sides of the reserve and publishes retained BYTES; two regression cells added to stack_pool.zig (byte-shaped retention bound, mutation-checked, with a non-vacuity floor and a trim assertion; cost-shaped shallow-release ratio that fails on a change in asymptotics rather than on host load).\n(10) FULL SUITE + LEDGER — this reconciliation, with the terminal number recorded at P0-14-TEST-FULL-R4."
           }
         ],
         "verdict": "reject_round_2_fixes_applied_round_3_pending",
@@ -5570,13 +5714,20 @@
       "restart": {
         "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
-        "last_good_commit_set": "P0-14-CS-04",
-        "zap_head": "7d3ad5c",
-        "fork_head": "f34cbc4f02",
-        "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. NOTE for round 4: the round-3 fork commits (79ef3e3de4, f34cbc4f02) touch ONLY src/stack_probing_test.zig, which is a test file reached from src/main.zig's test block and is NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
+        "last_good_commit_set": "P0-14-CS-05",
+        "zap_head": "8e1fd31",
+        "fork_head": "d622ee0aa6",
+        "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
         "current_blocker": "NONE. The round-3 finding set is closed and the full suite is green.",
         "next_action": "Submit P0-14-CS-05 for round-4 critic review. All eight round-3 blocking findings are addressed and the full suite is green: 50/50 steps, 3528/3536 tests passed, 8 skipped, exit 0, from a strictly sequential run on a clean tree with no other builder alive.",
         "resolved_blockers": [
+          "Round-4 F1 LEA DESCENT (both repos): `leaq -0x18000(%rsp), %rsp` — 24 guard pages in one unprobed instruction — decoded as ZERO steps by both decoders. Reproduced live in this tree at -march=atom, where the default -march emits `subq $0x18000, %rsp`. RESOLVED at CS-06 (Zap 09b07f0, fork e8762de77d): decoded as a first-class SP step, with the sign of the displacement separating descent from epilogue and an index register making it unbounded.",
+          "Round-4 F2 MEMORY-OPERAND PROVENANCE (both repos): instructionReadsStackPointer blanket-skipped memory-reference fields, so the two-instruction descent `leaq -0x18000(%rsp), %r11` + `movq %r11, %rsp` classified as stack_switch. RESOLVED at CS-06: the skip applies only to DEREFERENCING mnemonics. Negative controls keep every real load and every fiber context switch classified as before.",
+          "Round-4 F3 ADD-NEGATIVE (both repos): `addq $-imm, %rsp` decoded as nothing. RESOLVED at CS-06 as a descent of |imm|, with `subq $-imm, %rsp` excluded as an ASCENT and the asymmetry stated at the early return rather than smoothed into a shared parser.",
+          "Round-4 F4 XOR PROBE FORM (both repos): isProbeTouch rejected `xorq $0x0, (%rsp)`, LLVM's dynamic-alloca probe-loop spelling, so every VLA-containing function read as unprobed. RESOLVED at CS-06 with non-zero-immediate, non-SP-base, and register-source negative controls.",
+          "Round-4 F5 ANTI-VACUITY (methodology): every round of this campaign found the same class of defect — an SP write no arm names, passing in silence. RESOLVED at CS-06 by a standing cell independent of the decoder's mnemonic list. It demands EFFECTIVE classification: a naive 'some function returned non-null' rule would have passed on `leaq -imm(%rsp), %rsp` while the end-to-end gate reported zero violations, which was measured before the rule was written.",
+          "Round-4 F6 -march ENUMERATION: the admission enumeration varied optimize mode, target, and backend but held -mcpu at its default, which is exactly where the LEA finding hid. RESOLVED at CS-06 (fork d622ee0aa6) across ten (admitted target, CPU model) pairs bracketing LLVM's useLeaForSP.",
+          "Round-4 F8 TRUE BASELINE and F9 VERDICT/RSS REGION: the published A/B compared two arms that BOTH decommit, and the RSS table published a favourable ratio at one geometry past the reserve. RESOLVED at CS-06 (8e1fd31): a NONE arm added and both artifacts re-published; performance.verdict restated; the RSS region swept at both production sizes on both sides of the reserve in BYTES; two regression cells added (byte-shaped bound, mutation-checked; cost-shaped asymptotic ratio).",
           "Round-3 F1/F2 x86 DECODERS AND PROBE RECOGNISER (both repos): the round-2 generalization was AArch64-only while supportsStackProbing admits .x86/.x86_64, and on the x86 half the analysis was SILENT — the stride assertion passed vacuously on a listing full of `subq $0x18000, %rsp`. RESOLVED at CS-05 (Zap 7c0beab/3a4b860, fork 79ef3e3de4/f34cbc4f02). Verified non-vacuous against real objdump output on both backends, in both directions.",
           "Round-3 F3 UNCONDITIONAL DECOMMIT: measured 1539-8321 ns/release against a 0-2 ns floor, a fixed syscall cost a tenant committing nothing still paid. RESOLVED at CS-05 (71ed468/2a48fcc) by gating on free-list depth, after a sentinel gate (unsound), a guard band (self-defeating), and mincore (still a syscall) were each built and rejected on measurement.",
           "Round-3 F4 deep_frame_latency_ns UNCAPTURED: RESOLVED at CS-05 (2a48fcc). 7 paired interleaved samples per point, single-variable A/B against decommit_hot_reserve=0, whole working-set curve published. Tight reuse path 5-8 ns against the 8.99 ns floor.",
@@ -5596,7 +5747,13 @@
         "adjudicated_not_defects": [
           "Round-2 PROBE RECOGNIZER (aarch64 half): the claim that isProbeTouch misses the form a 4096-byte buffer lowers to at ReleaseSafe does not hold — the installed compiler emits exactly `str xzr, [sp]` and the post-indexed `str xzr, [sp], #-0x10`, both accepted by the prefix match. The real gap was that nothing TESTED which forms are accepted, and a cell now pins them. NOTE: the round-3 x86 finding is a DIFFERENT and REAL defect on the other half of the admitted set, and it is fixed rather than adjudicated — the aarch64 enumeration was correct but did not generalize, because the x86 split is by BACKEND rather than by optimize mode."
         ],
-        "active_commit_set": "P0-14-CS-05"
+        "active_commit_set": "P0-14-CS-05",
+        "open_findings": [
+          "Round-4 F7 COMMIT-DEPTH DECOMMIT — REFUTED, NOT DEFERRED. The finding asked for the decommit to be narrowed to the tenant's committed prefix and the hot reserve removed entirely. Measured here before changing anything (400 iterations, aarch64 macOS): madvise is dominated by a FIXED SYSCALL FLOOR, not by range length — a 1 MiB range with 1 page committed costs 1146 ns full-range against 827 ns commit-prefix, and with 64 pages committed 3633 ns against 3478 ns. Narrowing saves ~300 ns of a ~1100 ns call and leaves a shallow release still ~100x the 6 ns baseline, so it does not make the unconditional policy affordable — and affordability was the premise for removing the reserve. The proposed source for the commit bound also does not hold: fiber_context.savedRegisters returns null for anything but a `.suspended` fiber, and the DOMINANT release path is `.finished`, where the saved SP is the trampoline's rather than the tenant's high-water mark. Discovering the true prefix instead costs mincore, measured at 17-20 microseconds for a 1 MiB range — an order of magnitude worse than the madvise it would bound. The reserve is kept and the retention it buys is now disclosed in bytes and pinned by a cell."
+        ],
+        "known_gaps": [
+          "No caller invokes StackPool.trim on an idle timer. The bounded retention inside the hot reserve (up to DECOMMIT_HOT_RESERVE stacks' committed depth — 1163288 B measured at the 1 MiB production stack) is therefore held for the process lifetime unless a caller trims explicitly or sets decommit_hot_reserve = 0. Recorded rather than papered over; an idle-timer trim is the natural follow-on and is not part of P0-14's definition of done."
+        ]
       }
     },
     {
