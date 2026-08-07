@@ -522,16 +522,59 @@ const kernel_seam_allowlist = [_]KernelSeam{
     },
     .{
         .file = "stack_pool.zig",
-        .needles = &.{ "std.c.mprotect", "std.c.madvise", "std.c.MADV", "std.os.linux" },
+        .needles = &.{
+            "std.c.mprotect",
+            "std.c.madvise",
+            "std.c.MADV",
+            "std.os.linux",
+            // P0-14 guard VERIFICATION (`readMachRegionProtection`): the
+            // Mach VM query that reads a mapping's protection back from
+            // the kernel, plus the types and constants its call
+            // signature requires.
+            "std.c.mach_vm_region",
+            "std.c.mach_task_self",
+            "std.c.mach_vm_address_t",
+            "std.c.mach_vm_size_t",
+            "std.c.mach_msg_type_number_t",
+            "std.c.mach_port_t",
+            "std.c.vm_region_basic_info_64",
+            "std.c.VM.REGION",
+        },
         .reason =
-        \\Guard-page protection (`mprotect`) for lazy-commit fiber stacks —
-        \\the memory primitive that makes a stack overflow trap instead of
-        \\corrupting the neighbor — plus the P6-J4 hibernate stack shrink
-        \\(`decommitRange`): Darwin `madvise(MADV_FREE_REUSABLE)` and the
-        \\raw Linux `madvise(MADV_DONTNEED)` syscall, per-OS decommit
-        \\primitives by nature (same posture as the futex layer). (The
-        \\Mach/Linux region-protection PROBES live in the test section and
-        \\are excluded by the `const testing` boundary.)
+        \\`stack_pool.zig` IS the kernel's fiber-stack memory seam, the same
+        \\posture as `futex.zig` for parking. Three primitive families:
+        \\
+        \\  * Guard-page protection (`mprotect`) for lazy-commit fiber
+        \\    stacks — the primitive that makes a stack overflow trap
+        \\    instead of corrupting the neighbor.
+        \\  * The P6-J4 hibernate stack shrink (`decommitRange`): Darwin
+        \\    `madvise(MADV_FREE_REUSABLE)` and the raw Linux
+        \\    `madvise(MADV_DONTNEED)` syscall, per-OS decommit primitives
+        \\    by nature.
+        \\  * P0-14 guard VERIFICATION (`readRegionProtection`): reading a
+        \\    mapping's protection BACK from the kernel before a fresh
+        \\    stack enters service. `mprotect` returning success says the
+        \\    call was accepted, not that the region is unreadable now, and
+        \\    on this pool the guard is a stack's ENTIRE isolation from the
+        \\    neighbouring fiber's live stack — so admission asks the OS
+        \\    for its own view and unmaps rather than hand out a
+        \\    reservation whose guard cannot be shown PROT_NONE. This moved
+        \\    from the test section INTO production for P0-14 and is why
+        \\    the Mach needles are enumerated here.
+        \\
+        \\There is no portable surface for any of the three: reading a
+        \\region's protection is `mach_vm_region` on Darwin and
+        \\`/proc/self/maps` on Linux, with no `std` abstraction over them,
+        \\and the alternative — probing by writing and catching the fault —
+        \\needs a signal handler, is unsound under a debugger, and on
+        \\back-to-back stacks would corrupt the neighbour in exactly the
+        \\case the check exists to prevent. A platform with no supported
+        \\query answers null and is permitted (see `verifyGuardProtection`),
+        \\so the seam does not disable concurrency where it cannot verify.
+        \\
+        \\The needles enumerate exactly these primitives — a NEW, unrelated
+        \\per-OS call here (`std.posix.fork`, `std.c.task_info`, …) matches
+        \\no needle and fails the gate, so whole-file trust is NOT implied.
         ,
     },
     .{

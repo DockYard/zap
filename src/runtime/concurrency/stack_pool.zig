@@ -379,6 +379,10 @@ pub const StackPool = struct {
             const stack = pool.stackFromFreeNode(cached_node);
             if (poison_on_release) verifyPoisonIntegrity(stack);
             pool.noteStackEnteredService();
+            // NO guard re-verification here, deliberately — see
+            // `verifyGuardProtection`'s doc for why once per mapping is
+            // the whole property, and `guard_verification_count` for the
+            // cell that fails if it ever creeps onto this path.
             return stack;
         }
 
@@ -413,9 +417,34 @@ pub const StackPool = struct {
     /// Confirm from the OS's own view of the address space that `stack`'s
     /// guard region is neither readable nor writable.
     ///
-    /// `acquire` calls this before returning a fresh mapping; it is
-    /// public so a caller holding a stack can re-establish the property
-    /// at any point without reaching into the pool's internals.
+    /// `acquire` calls this ONCE PER FRESH MAPPING and never again. That
+    /// is not an optimization that trades away coverage; it is the full
+    /// extent of the property. The guard mapping is immutable after
+    /// creation: nothing in the pool, the scheduler, or the fiber API
+    /// re-protects, re-maps, or resizes a live stack's guard between
+    /// release and reuse, and a `release` either caches the mapping
+    /// untouched or `munmap`s it whole. A stack coming off the free list
+    /// is the SAME mapping whose guard was already read back from the
+    /// kernel, so a second query can only re-derive the same answer.
+    ///
+    /// The cost makes that worth stating precisely. Measured on this
+    /// machine (aarch64-macos, ReleaseFast, 2000 stacks x 5 rounds):
+    ///
+    ///   * pooled acquire+release — 6 ns/stack, the E9 9 ns floor
+    ///     preserved intact, because the reuse path performs NO syscall;
+    ///   * fresh-mapping acquire — 1274 ns/stack end to end, of which
+    ///     539 ns is this verification;
+    ///   * the E9 baseline SHAPE (mmap + guard mprotect + first-page
+    ///     fault, recorded floor 1646 ns/stack) measures 2452 ns/stack
+    ///     with one verification and 2882 ns/stack with a second added,
+    ///     so a per-REUSE re-verification would cost ~430 ns on every
+    ///     spawn — a ~70x regression against a 6 ns floor — to re-derive
+    ///     an answer that cannot have changed.
+    ///
+    /// It stays public so a caller holding a stack can re-establish the
+    /// property at any point without reaching into the pool's internals
+    /// (the P0-14 admission cells use it to prove a tampered guard is
+    /// rejected).
     ///
     /// Returns `error.GuardProtectionFailed` when the OS reports the
     /// region as accessible. A platform with no supported query answers
@@ -423,6 +452,7 @@ pub const StackPool = struct {
     /// alternative would be to refuse every stack on such a platform,
     /// disabling concurrency outright rather than protecting it.
     pub fn verifyGuardProtection(stack: Stack) AcquireError!void {
+        if (comptime enable_test_instrumentation) guard_verification_count += 1;
         const protection = readRegionProtection(@intFromPtr(stack.mapping.ptr)) orelse return;
         if (protection.readable or protection.writable) return error.GuardProtectionFailed;
     }
@@ -596,6 +626,24 @@ const RegionProtection = struct {
     writable: bool,
 };
 
+/// Whether the guard-verification counter is compiled in. Test builds
+/// only — the counter and its increment vanish entirely from shipping
+/// builds (the same pattern as `envelope_pool.enable_test_instrumentation`
+/// and `mailbox.enable_test_instrumentation`).
+pub const enable_test_instrumentation = builtin.is_test;
+
+/// How many times `verifyGuardProtection` has run, in test builds.
+///
+/// The amortization it exists to police — verify ONCE per fresh mapping,
+/// never on the pooled reuse path — is a property of which code path
+/// calls what, and a comment cannot hold it. A future edit that adds a
+/// re-verification to the reuse path would be invisible to every
+/// behavioural test in this file (the answer would be identical, only
+/// slower) and would silently put a ~430 ns syscall on a 6 ns hot path.
+/// This counter makes the call COUNT observable so a cell can assert on
+/// it directly.
+pub var guard_verification_count: usize = 0;
+
 /// Query the protection of the mapping containing `address`, where the OS
 /// exposes it (Darwin: `mach_vm_region`; Linux: `/proc/self/maps`).
 /// Returns null on platforms without a supported query so callers can skip.
@@ -630,36 +678,92 @@ fn readMachRegionProtection(address: usize) ?RegionProtection {
     };
 }
 
+/// Bytes read from `/proc/self/maps` per syscall.
+///
+/// The whole table is NOT buffered. An earlier revision declared a 4 MiB
+/// stack buffer to slurp it in one pass — a frame FOUR TIMES the
+/// production fiber stack (1 MiB), declared inside the function whose
+/// entire purpose is making deep stacks safe, on the fiber-CREATION
+/// path. It would have overflowed a fiber stack instantly, and because
+/// the frame is a single `sub sp` far past any guard, it would have done
+/// so by writing straight through the guard into the neighbouring
+/// fiber's stack: the exact P0-14 primitive, planted in the P0-14 fix.
+///
+/// A page is more than enough because the table is consumed a LINE at a
+/// time — the read is a scan, not a slurp, and the scan stops at the
+/// first region containing the address.
+const maps_read_chunk_bytes = 4096;
+
+/// Bytes of each `/proc/self/maps` line retained for parsing.
+///
+/// Everything the query needs is the line's PREFIX: `<start>-<end>
+/// <perms>` is at most 16 + 1 + 16 + 1 + 4 characters on any LP64
+/// kernel. The remainder of a line (offset, device, inode, and a
+/// pathname that can be arbitrarily long) is parsed by nobody here, so
+/// it is dropped rather than buffered. 128 bytes leaves an ample margin
+/// over the ~40 the fields occupy.
+const maps_line_prefix_bytes = 128;
+
 fn readLinuxRegionProtection(address: usize) ?RegionProtection {
-    // procfs reports a zero file size, so read through raw syscalls rather
-    // than size-driven helpers. A fixed buffer suffices for test
-    // processes; if the map table ever exceeds it, callers skip (null).
+    // procfs reports a zero file size, so read through raw syscalls
+    // rather than size-driven helpers.
     const linux = std.os.linux;
     const open_result = linux.open("/proc/self/maps", .{ .ACCMODE = .RDONLY }, 0);
     if (linux.E.init(open_result) != .SUCCESS) return null;
     const maps_fd: linux.fd_t = @intCast(open_result);
     defer _ = linux.close(maps_fd);
-    var maps_buffer: [1 << 22]u8 = undefined;
-    var maps_length: usize = 0;
-    while (maps_length < maps_buffer.len) {
-        const read_result = linux.read(maps_fd, maps_buffer[maps_length..].ptr, maps_buffer.len - maps_length);
+
+    var chunk: [maps_read_chunk_bytes]u8 = undefined;
+    var line_prefix: [maps_line_prefix_bytes]u8 = undefined;
+    var line_prefix_length: usize = 0;
+
+    while (true) {
+        const read_result = linux.read(maps_fd, &chunk, chunk.len);
         if (linux.E.init(read_result) != .SUCCESS) return null;
         if (read_result == 0) break;
-        maps_length += read_result;
-    } else return null; // table larger than the buffer — cannot answer reliably
-    var lines = std.mem.splitScalar(u8, maps_buffer[0..maps_length], '\n');
-    while (lines.next()) |line| {
-        // "<start>-<end> <perms> ..." with hex addresses.
-        const dash = std.mem.indexOfScalar(u8, line, '-') orelse continue;
-        const space = std.mem.indexOfScalarPos(u8, line, dash, ' ') orelse continue;
-        const start = std.fmt.parseInt(usize, line[0..dash], 16) catch continue;
-        const end = std.fmt.parseInt(usize, line[dash + 1 .. space], 16) catch continue;
-        if (address < start or address >= end) continue;
-        const perms = line[space + 1 ..];
-        if (perms.len < 2) return null;
-        return .{ .readable = perms[0] == 'r', .writable = perms[1] == 'w' };
+
+        for (chunk[0..read_result]) |byte| {
+            if (byte != '\n') {
+                // Bytes past the prefix are DROPPED, not buffered: the
+                // overflow is the pathname tail, which nothing here
+                // parses. A long mapping name must not be able to
+                // truncate the fields that matter, and it cannot —
+                // they sit in the first ~40 bytes.
+                if (line_prefix_length < line_prefix.len) {
+                    line_prefix[line_prefix_length] = byte;
+                    line_prefix_length += 1;
+                }
+                continue;
+            }
+            if (parseMapsLine(line_prefix[0..line_prefix_length], address)) |protection| {
+                return protection;
+            }
+            line_prefix_length = 0;
+        }
+    }
+
+    // A final line with no trailing newline (procfs always emits one, but
+    // the parse must not depend on that).
+    if (line_prefix_length != 0) {
+        if (parseMapsLine(line_prefix[0..line_prefix_length], address)) |protection| {
+            return protection;
+        }
     }
     return null;
+}
+
+/// Parse one `/proc/self/maps` line prefix — `<start>-<end> <perms> …`
+/// with hex addresses — returning its protection only when the region
+/// CONTAINS `address`.
+fn parseMapsLine(line: []const u8, address: usize) ?RegionProtection {
+    const dash = std.mem.indexOfScalar(u8, line, '-') orelse return null;
+    const space = std.mem.indexOfScalarPos(u8, line, dash, ' ') orelse return null;
+    const start = std.fmt.parseInt(usize, line[0..dash], 16) catch return null;
+    const end = std.fmt.parseInt(usize, line[dash + 1 .. space], 16) catch return null;
+    if (address < start or address >= end) return null;
+    const permissions = line[space + 1 ..];
+    if (permissions.len < 2) return null;
+    return .{ .readable = permissions[0] == 'r', .writable = permissions[1] == 'w' };
 }
 
 // ---------------------------------------------------------------------------
@@ -836,6 +940,107 @@ test "StackPool: guard page is PROT_NONE and the usable range is read+write" {
         return error.SkipZigTest;
     try testing.expect(usable_high.readable);
     try testing.expect(usable_high.writable);
+}
+
+test "StackPool: the guard is verified once per fresh mapping, never on reuse" {
+    // The amortization, asserted STRUCTURALLY rather than left to a
+    // comment. `verifyGuardProtection` costs ~539 ns on this machine
+    // (measured, aarch64-macos ReleaseFast) against a 6 ns pooled
+    // acquire+release — so a re-verification that crept onto the reuse
+    // path would be a ~70x regression on the kernel's hottest path, and
+    // it would be INVISIBLE to every behavioural test here because the
+    // answer it re-derives is identical. Only the call count catches it.
+    if (!enable_test_instrumentation) return error.SkipZigTest;
+
+    var pool = StackPool.init(.{ .usable_size = 64 * 1024 });
+    defer pool.deinit();
+
+    // Three fresh mappings: three verifications, one each.
+    guard_verification_count = 0;
+    var fresh: [3]Stack = undefined;
+    for (&fresh) |*slot| slot.* = try pool.acquire();
+    try testing.expectEqual(@as(usize, fresh.len), guard_verification_count);
+
+    // Returning them populates the cache (peak 3 → cap ≥ 3).
+    for (fresh) |stack| pool.release(stack);
+    try testing.expect(pool.statistics().cached_stack_count > 0);
+
+    // Now every acquire is a REUSE. Not one of them may verify: the
+    // guard mapping is immutable after creation, so a second query can
+    // only re-derive the answer the first one already established.
+    const verifications_after_growth = guard_verification_count;
+    var round: usize = 0;
+    while (round < 16) : (round += 1) {
+        const reused = try pool.acquire();
+        pool.release(reused);
+    }
+    try testing.expectEqual(verifications_after_growth, guard_verification_count);
+
+    // Non-vacuous: the counter DOES move when verification actually
+    // runs. Without this the cell would pass just as happily against a
+    // counter that was never incremented at all, i.e. against a build
+    // where the instrumentation itself had been removed.
+    const witness = try pool.acquire();
+    defer pool.release(witness);
+    try StackPool.verifyGuardProtection(witness);
+    try testing.expectEqual(verifications_after_growth + 1, guard_verification_count);
+}
+
+test "StackPool: the maps line parser answers only for a containing region" {
+    // `readLinuxRegionProtection` reads `/proc/self/maps` INCREMENTALLY,
+    // a chunk at a time, and hands each line's prefix here. Parsing is
+    // the part with no OS dependency, so it is pinned directly on both
+    // architectures rather than only exercised on Linux.
+    const containing = parseMapsLine("7f0000001000-7f0000002000 r-xp 00000000 00:00 0", 0x7f0000001500).?;
+    try testing.expect(containing.readable);
+    try testing.expect(!containing.writable);
+
+    const guard = parseMapsLine("7f0000000000-7f0000001000 ---p 00000000 00:00 0", 0x7f0000000000).?;
+    try testing.expect(!guard.readable);
+    try testing.expect(!guard.writable);
+
+    const writable = parseMapsLine("7f0000002000-7f0000003000 rw-p 00000000 00:00 0", 0x7f0000002fff).?;
+    try testing.expect(writable.readable);
+    try testing.expect(writable.writable);
+
+    // The end address is EXCLUSIVE: answering for it would report the
+    // neighbouring region's protection for this one, which on a pool of
+    // back-to-back stacks is precisely the wrong answer.
+    try testing.expect(parseMapsLine("7f0000001000-7f0000002000 rw-p 00000000 00:00 0", 0x7f0000002000) == null);
+    try testing.expect(parseMapsLine("7f0000001000-7f0000002000 rw-p 00000000 00:00 0", 0x7f0000000fff) == null);
+
+    // Malformed input answers null (skip) rather than a wrong protection.
+    try testing.expect(parseMapsLine("", 0x1000) == null);
+    try testing.expect(parseMapsLine("not-a-maps-line", 0x1000) == null);
+    try testing.expect(parseMapsLine("7f0000001000-7f0000002000", 0x7f0000001500) == null);
+    try testing.expect(parseMapsLine("zzzz-7f0000002000 rw-p", 0x7f0000001500) == null);
+}
+
+test "StackPool: guard verification fits in a fiber stack's frame budget" {
+    // P0-14 self-application. This whole verification path exists to
+    // make deep stacks safe, and it RUNS on the fiber-creation path —
+    // so a large frame here is not an inefficiency, it is the very
+    // hazard the module is defending against, planted in the defence.
+    //
+    // An earlier revision of `readLinuxRegionProtection` declared a
+    // 4 MiB stack buffer to slurp `/proc/self/maps` in one read: FOUR
+    // TIMES the production fiber stack (1 MiB). Since a frame that size
+    // is reached by a single `sub sp` far past any guard, it would not
+    // merely overflow — it would write through the guard into the
+    // neighbouring fiber's live stack.
+    //
+    // The bound is asserted on the DECLARED BUFFERS rather than on a
+    // measured frame because the buffers are the part this module
+    // controls and the part that regressed; a stray zero on one of
+    // these constants fails here.
+    const verification_buffer_bytes = maps_read_chunk_bytes + maps_line_prefix_bytes;
+    try testing.expect(verification_buffer_bytes <= 16 * 1024);
+    // Non-vacuous in the other direction: a chunk smaller than a line
+    // would still be CORRECT (the scan spans chunks) but pointlessly
+    // syscall-heavy, and a prefix shorter than the fields would silently
+    // stop parsing every line.
+    try testing.expect(maps_line_prefix_bytes >= 40);
+    try testing.expect(maps_read_chunk_bytes >= maps_line_prefix_bytes);
 }
 
 test "StackPool: poison-on-release fills the usable range in debug builds" {
