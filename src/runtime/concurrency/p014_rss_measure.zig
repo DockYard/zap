@@ -280,12 +280,35 @@ fn sweepRegion(out: anytype) !void {
             "all 16 points; at ws=1 the cache holds ONE stack, so that form\n" ++
             "over-predicts by a whole {d} B frame. The exactness claim is RETRACTED\n" ++
             "and ws=1 is published here rather than elided.\n\n" ++
+            "ROUND 8 replaces the pass/fail 'vs model' marker with the SIGNED\n" ++
+            "RESIDUAL (measured - model) in bytes and in page quanta, per point.\n" ++
+            "The round-7 marker tested only `median > model + 4 pages`, so it was\n" ++
+            "blind to OVER-prediction: a point where the model exceeded the\n" ++
+            "measurement by seven quanta still printed 'within'. Read the sign:\n" ++
+            "  negative = the model OVER-predicts (it is a conservative bound here)\n" ++
+            "  positive = the model UNDER-predicts (measured residency exceeds it)\n" ++
+            "The model is NOT a one-quantum fit, in either direction. The TWO-SIDED\n" ++
+            "envelope is COMPUTED FROM THIS RUN'S OWN POINTS and printed below the\n" ++
+            "table — it is not asserted in this header, precisely so it cannot go\n" ++
+            "stale against the numbers underneath it the way round 7's fit claim\n" ++
+            "did. The UNDER-prediction side is the one a residency bound lives or\n" ++
+            "dies on; the over-prediction side is slack, published rather than\n" ++
+            "hidden.\n\n" ++
             "  stack size   working set        W0 bytes   PROBED bytes   " ++
-            "SHIPPING med      min      max      MODEL   decommits   vs model\n",
+            "SHIPPING med      min      max      MODEL   decommits    " ++
+            "residual  quanta\n",
         .{ stack_pool.DECOMMIT_HOT_RESERVE, sweep_sample_count, probed_depth },
     );
 
     const page = std.heap.pageSize();
+    // The two-sided envelope, accumulated across every point of THIS run and
+    // printed under the table (P0-14 round 8). Computed rather than asserted:
+    // the round-7 header carried a fit claim that its own rows contradicted,
+    // and a derived summary cannot drift from the data it derives from.
+    var worst_under_prediction: i64 = 0; // most positive residual seen
+    var worst_over_prediction: i64 = 0; // most negative residual seen
+    var exact_point_count: usize = 0;
+    var measured_point_count: usize = 0;
     for (production_usable_sizes) |usable_length| {
         const committed_depth = @min(probed_depth, usable_length);
         for (swept_working_sets) |stack_count| {
@@ -335,8 +358,29 @@ fn sweepRegion(out: anytype) !void {
                 stack_count - stack_pool.DECOMMIT_HOT_RESERVE
             else
                 0;
+            // P0-14 ROUND 8. The residual is printed SIGNED, in page quanta,
+            // per point — it is not collapsed into a pass/fail marker.
+            //
+            // The round-7 marker was `shipping_median > model + 4 * page`,
+            // which is one-sided in the wrong direction for this model: it
+            // fires only when the model UNDER-predicts, so every point where
+            // the model OVER-predicts printed "within" no matter how far off
+            // it was. At 256 KiB / ws=16 the model over-predicts by SEVEN
+            // quanta and the round-7 sweep called that "within", which is what
+            // let the verdict claim a one-quantum fit that holds at only 2 of
+            // the 16 points. A signed residual cannot make that mistake: the
+            // reader sees the magnitude AND the direction at every point, and
+            // the header states the tolerance rather than burying it in a
+            // comparison.
+            const residual: i64 = @as(i64, @intCast(shipping_median)) - @as(i64, @intCast(model));
+            const residual_quanta: f64 =
+                @as(f64, @floatFromInt(residual)) / @as(f64, @floatFromInt(page));
+            measured_point_count += 1;
+            if (residual > worst_under_prediction) worst_under_prediction = residual;
+            if (residual < worst_over_prediction) worst_over_prediction = residual;
+            if (residual == 0) exact_point_count += 1;
             try out.print(
-                "  {d:10}   {d:11}   {d:13}   {d:12}   {d:12}  {d:7}  {d:7}  {d:9}   {d:9}   {s}\n",
+                "  {d:10}   {d:11}   {d:13}   {d:12}   {d:12}  {d:7}  {d:7}  {d:9}   {d:9}   {d:10}  {d:7.2}\n",
                 .{
                     usable_length,
                     stack_count,
@@ -347,11 +391,43 @@ fn sweepRegion(out: anytype) !void {
                     shipping_max,
                     model,
                     decommits,
-                    if (shipping_median > model + 4 * page) "OVER" else "within",
+                    residual,
+                    residual_quanta,
                 },
             );
         }
     }
+
+    // The TWO-SIDED envelope, derived from the rows above rather than asserted
+    // ahead of them (P0-14 round 8). Round 7's verdict claimed the model was
+    // "within one page-quantum of every one of the 16 measured points"; the
+    // rows above show that is false at most of them, in both directions. What
+    // a residency bound actually requires is the UNDER-prediction side — how
+    // far measured residency can exceed what the model predicts — and that is
+    // reported first and separately, not averaged with the slack.
+    const under_quanta: f64 =
+        @as(f64, @floatFromInt(worst_under_prediction)) / @as(f64, @floatFromInt(page));
+    const over_quanta: f64 =
+        @as(f64, @floatFromInt(-worst_over_prediction)) / @as(f64, @floatFromInt(page));
+    try out.print(
+        "\nRESIDUAL ENVELOPE over {d} measured points (page = {d} B), derived from\n" ++
+            "the rows above, NOT asserted:\n" ++
+            "  worst UNDER-prediction (measured exceeds model):  {d:10} B  {d:.2} quanta\n" ++
+            "  worst OVER-prediction  (model exceeds measured):  {d:10} B  {d:.2} quanta\n" ++
+            "  points where the model is exact:                  {d:10}\n\n" ++
+            "The under-prediction figure is the one that bounds residency. The\n" ++
+            "over-prediction figure is slack — the model is conservative there —\n" ++
+            "and is published so no reader mistakes the bound for a tight fit.\n",
+        .{
+            measured_point_count,
+            page,
+            worst_under_prediction,
+            under_quanta,
+            -worst_over_prediction,
+            over_quanta,
+            exact_point_count,
+        },
+    );
 }
 
 fn printRatio(out: anytype, label: []const u8, value: usize, baseline: usize) !void {

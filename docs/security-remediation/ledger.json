@@ -5420,7 +5420,8 @@
             "dispersion": "zero — min == max == median in all three arms across all 7 samples",
             "verdict": "NO RESIDUAL REGRESSION. The release-time decommit returns the probed residency completely: REMEDIATED matches W0 byte for byte. The saving is 4603928 - 147480 = 4,456,448 bytes = 8 x 557,056 — exactly one probed frame per retained stack, which independently reproduces the re-critic's corrected cache-only A/B.",
             "supersedes": "The round-2 figure of 54.58x (w0 163888 / probed 8945712 / remediated 163888) is WITHDRAWN. It was wrong in two independent ways, both of which yield a plausible number: (1) the PROBED arm sampled phys_footprint while still HOLDING all 16 stacks, so it measured 16 LIVE stacks against the other arms' CACHE — and `release` is where the remediation acts, so the ratio compared a live working set with a cache; (2) the 16-stack working set exceeded cacheCapacity (live_peak/2 = 8), so half the population was munmapped and an unmapped stack's residency is zero under every arm, muting the difference being measured.",
-            "cost_accepted": "One madvise per pooled release BEYOND the hot reserve, reversing the P6-J4 zero-syscall release-path invariant only where P6-J4's own reasoning does not apply. Releases inside the reserve keep the invariant intact — see P0-14-PERF-LATENCY-01."
+            "cost_accepted": "One madvise per pooled release BEYOND the hot reserve, reversing the P6-J4 zero-syscall release-path invariant only where P6-J4's own reasoning does not apply. Releases inside the reserve keep the invariant intact — see P0-14-PERF-LATENCY-01.",
+            "evidence_provenance": "Regenerated in ROUND 8: three fresh runs of the corrected harness (signed per-point residual + derived two-sided envelope), executed for that file. The header names the round and the harness commit."
           },
           {
             "id": "P0-14-PERF-LATENCY-01",
@@ -5491,7 +5492,8 @@
               "e9_fresh_mapping_ns": 1646
             },
             "verdict": "REGRESSION RESOLVED ON THE PATH THE FLOOR DESCRIBES. The tight pooled spawn/die cycle — the shape E9's 8.99 ns floor was measured on — returns to 5-8 ns under the shipping policy, against 2918-3293 ns unconditional. The round-3 finding's headline (26 ns to 3857 ns, a 2.68x pessimization against the 1646 ns fresh-mmap path) no longer holds: the conditional policy is 0.6-0.9x of the floor at working sets 1-2 and never worse than the unconditional arm at any point measured.",
-            "honest_limits": "The reserve is a CONSTANT, so its advantage shrinks as the working set exceeds it: 1.1-1.3x at 16 stacks, not 400x. The whole curve is published rather than the favourable end. At working sets past the reserve the deep arm still costs 5074-7510 ns/cycle — that is the decommit doing the work the RSS remediation requires, and it is the accepted cost, not a hidden one. A workload that genuinely oscillates over many deep stacks pays it, and P0-14-PERF-RSS-01 is what it buys."
+            "honest_limits": "The reserve is a CONSTANT, so its advantage shrinks as the working set exceeds it: 1.1-1.3x at 16 stacks, not 400x. The whole curve is published rather than the favourable end. At working sets past the reserve the deep arm still costs 5074-7510 ns/cycle — that is the decommit doing the work the RSS remediation requires, and it is the accepted cost, not a hidden one. A workload that genuinely oscillates over many deep stacks pays it, and P0-14-PERF-RSS-01 is what it buys.",
+            "evidence_provenance": "Runs CAPTURED IN ROUND 6 (harness executed 2026-08-07T17:11:05Z) and unchanged since; the file's header says so explicitly as of round 8. Round 7 rewrote the citing ledger block without re-running the harness, and the file's old 'round 6 — regenerated' header contradicted the round-7 framing. The round-8 block is derived from these rows mechanically rather than restated."
           },
           {
             "id": "P0-14-PERF-LATENCY-02",
@@ -5573,7 +5575,8 @@
             },
             "verdict": "THE TRUE COST, STATED. At working sets at or below DECOMMIT_HOT_RESERVE the shipping policy is free (1.00x, 0.95x) because it decommits nothing there. Beyond the reserve it costs 70x-222x the pre-P0-14 baseline. It remains a large improvement on the unconditional form (112x-574x), and the worst measured cell is ~519 ns per stack, still under the 1646 ns fresh mapping the pool exists to avoid.",
             "supersedes": "P0-14-PERF-LATENCY-01's speedup column and its verdict string. Those numbers were measured correctly and read against the wrong reference: both of its arms decommit, so its 411x-583x 'speedups' compare two remediations. The same measurements read against a no-decommit arm are the 70x-222x slowdowns above. Nothing was re-measured to make the number worse; a missing arm was added.",
-            "superseded_by": "P0-14-PERF-LATENCY-03"
+            "superseded_by": "P0-14-PERF-LATENCY-03",
+            "evidence_provenance": "Runs CAPTURED IN ROUND 6 (harness executed 2026-08-07T17:11:05Z) and unchanged since; the file's header says so explicitly as of round 8. Round 7 rewrote the citing ledger block without re-running the harness, and the file's old 'round 6 — regenerated' header contradicted the round-7 framing. The round-8 block is derived from these rows mechanically rather than restated."
           },
           {
             "id": "P0-14-PERF-RSS-02",
@@ -5597,7 +5600,8 @@
             },
             "verdict": "THE RESIDUAL, DISCLOSED IN BYTES. At a working set at or below the reserve the shipping policy decommits NOTHING, so a probed tenant's committed frame is retained for the lifetime of the cache entry: up to 1163288 B at the 1 MiB production stack. That is the same order as the 557056-byte frame P0-14 exists to bound. What makes it acceptable is that it is bounded BY A CONSTANT — at most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size or process lifetime — pinned by a byte-shaped regression cell in stack_pool.zig with a non-vacuity floor and mutation-checked.",
             "supersedes": "P0-14-PERF-RSS-01's '1.00x, no residual regression' as the WHOLE claim. That row is true and is measured past the reserve, where the policy acts. Publishing it alone was the selective reading round 4 rejected; the region inside the reserve is where the residual lives and it is now published in bytes.",
-            "superseded_by": "P0-14-PERF-RSS-03"
+            "superseded_by": "P0-14-PERF-RSS-03",
+            "evidence_provenance": "Regenerated in ROUND 8: three fresh runs of the corrected harness (signed per-point residual + derived two-sided envelope), executed for that file. The header names the round and the harness commit."
           },
           {
             "id": "P0-14-PERF-LATENCY-03",
@@ -5658,23 +5662,56 @@
               },
               "shallow_3_pages": {
                 "working_set_1": {
-                  "none_ns": "6-7",
-                  "conditional_ns": "6-7",
-                  "unconditional_ns": "3319-3587",
-                  "fresh_ns": "4224-4688",
-                  "fresh_first_page_ns": "2890-3106"
+                  "none_ns": "6",
+                  "conditional_ns": "6",
+                  "unconditional_ns": "2865-3587",
+                  "fresh_ns": "3989-6752",
+                  "fresh_first_page_ns": "2819-5200",
+                  "conditional_vs_none": "1.00x",
+                  "conditional_vs_fresh1p": "0.00x"
+                },
+                "working_set_2": {
+                  "none_ns": "6",
+                  "conditional_ns": "6",
+                  "unconditional_ns": "2902-3359",
+                  "fresh_ns": "4023-6685",
+                  "fresh_first_page_ns": "2890-5383",
+                  "conditional_vs_none": "1.00x",
+                  "conditional_vs_fresh1p": "0.00x"
+                },
+                "working_set_4": {
+                  "none_ns": "10-11",
+                  "conditional_ns": "1583-1659",
+                  "unconditional_ns": "3041-3305",
+                  "fresh_ns": "4080-6791",
+                  "fresh_first_page_ns": "2876-5410",
+                  "conditional_vs_none": "150.82x-159.50x",
+                  "conditional_vs_fresh1p": "0.31x-0.55x"
+                },
+                "working_set_8": {
+                  "none_ns": "13-17",
+                  "conditional_ns": "2314-2921",
+                  "unconditional_ns": "2988-3876",
+                  "fresh_ns": "4149-7662",
+                  "fresh_first_page_ns": "2838-6172",
+                  "conditional_vs_none": "171.82x-184.92x",
+                  "conditional_vs_fresh1p": "0.47x-0.82x"
                 },
                 "working_set_16": {
-                  "none_ns": "18-23",
-                  "conditional_ns": "3272-3498",
-                  "unconditional_ns": "3813-4070",
-                  "fresh_ns": "4167-4796",
-                  "fresh_first_page_ns": "3106-3383"
+                  "none_ns": "19-23",
+                  "conditional_ns": "2709-3272",
+                  "unconditional_ns": "3047-3813",
+                  "fresh_ns": "4124-6911",
+                  "fresh_first_page_ns": "2920-5518",
+                  "conditional_vs_none": "142.26x-146.30x",
+                  "conditional_vs_fresh1p": "0.53x-0.97x"
                 }
-              }
+              },
+              "shallow_3_pages_note": "ROUND 8: this block is RE-DERIVED from the three published runs in the evidence file, mechanically, at all FIVE working sets. The round-7 form published only ws=1 and ws=16 and its figures were a UNION of round-5 point estimates with round-7 extremes rather than a derivation: it gave ws=1 unconditional as 3319-3587 (runs 1-2 only; run 3 reads 3204, so the true range is 2865-3587) and ws=1 fresh as 4224-4688 (run 3 reads 6752). Both under-stated the spread of the arm that moves. Every figure here is min-max over the three runs' PRODUCTION-geometry rows (usable=1048576); the ratio columns are min-max of the per-run printed ratios, the same convention deep_557056_bytes uses, so a ratio is always one run's numerator over its own denominator and never a cross-run pairing."
             },
             "verdict": "PAST THE RESERVE, POOLED REUSE IS SLOWER THAN NOT POOLING FOR A DEEP TENANT. That is the DIRECTION, and it is stable across all three runs at the production geometry: conditional exceeds the same-machine first-page fresh mapping at every working set from 4 up. The MAGNITUDE is a RANGE, not a point: 1.95x-3.51x at ws=4, 2.93x-5.19x at ws=8, 3.47x-6.36x at ws=16 over three runs. The round-5 point estimates 4.84x / 6.44x / 8.39x are RETRACTED - they were one run's numbers stated as settled, and they do not reproduce; the corrected harness's own runs bracket them without centring on them. At or below the reserve the policy is free (169-213 ns conditional against 169-212 ns none, and 2847-6429 ns fresh_first_page) and pooling clearly wins. Both halves are stated; neither is netted out. Accepted because the unconditional alternative is worse in the same region (18882-25585 ns) and gives up the free region, and because such a workload is better served by not pooling - which the ledger says rather than implying the pool helps it.",
-            "supersedes": "P0-14-PERF-LATENCY-02 in full, and P0-14-PERF-LATENCY-03's own round-5 form. LATENCY-02's numbers were measured at 256 KiB while production is 1 MiB (clamping the deep arm to less than half the modelled frame), its per-stack figures were divided a second time before publication, and its 'still under a fresh mapping' conclusion compared against E9's 1646 ns constant from a different host. That conclusion is RETRACTED. The round-5 form of THIS row published 4.84x / 6.44x / 8.39x as the deep-tenant cost; two defects produced them - the FRESH arms omitted the miss path's guard readback syscall, understating the ratio's denominator, and a single run's point estimates were stated as the finding. Both are corrected: the readback is performed, sample_count is 11, three runs are published, and the verdict is worded to the range."
+            "supersedes": "P0-14-PERF-LATENCY-02 in full, and P0-14-PERF-LATENCY-03's own round-5 form. LATENCY-02's numbers were measured at 256 KiB while production is 1 MiB (clamping the deep arm to less than half the modelled frame), its per-stack figures were divided a second time before publication, and its 'still under a fresh mapping' conclusion compared against E9's 1646 ns constant from a different host. That conclusion is RETRACTED. The round-5 form of THIS row published 4.84x / 6.44x / 8.39x as the deep-tenant cost; two defects produced them - the FRESH arms omitted the miss path's guard readback syscall, understating the ratio's denominator, and a single run's point estimates were stated as the finding. Both are corrected: the readback is performed, sample_count is 11, three runs are published, and the verdict is worded to the range.",
+            "evidence_provenance": "Runs CAPTURED IN ROUND 6 (harness executed 2026-08-07T17:11:05Z) and unchanged since; the file's header says so explicitly as of round 8. Round 7 rewrote the citing ledger block without re-running the harness, and the file's old 'round 6 — regenerated' header contradicted the round-7 framing. The round-8 block is derived from these rows mechanically rather than restated."
           },
           {
             "id": "P0-14-PERF-RSS-03",
@@ -5690,7 +5727,7 @@
                 "working_set_2": 524288,
                 "working_set_3": 524288,
                 "working_set_4": 524288,
-                "working_set_6": 540696,
+                "working_set_6": 524288,
                 "working_set_8": 540696,
                 "working_set_12": 540696,
                 "working_set_16": 540696
@@ -5702,14 +5739,37 @@
                 "working_set_4": 1163288,
                 "working_set_6": 1179672,
                 "working_set_8": 1196056,
-                "working_set_12": 1228824,
-                "working_set_16": 1261592
+                "working_set_12": 1245232,
+                "working_set_16": 1278000
               }
             },
             "claimed_bound_bytes": 1114112,
             "true_bound": "min(cached_stack_count, DECOMMIT_HOT_RESERVE) * committed_depth + cached_stack_count * page_size",
-            "verdict": "THE ROUND-4 BOUND WAS FALSE AND THE ROUND-5 CORRECTION WAS STILL WRONG AT ONE END. Round 4 claimed 'at most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size' = 1114112 B; the 1 MiB row exceeds it at every working set from 2 up (1163288 B at ws=2) and grows monotonically to 1261592 B at ws=16. MECHANISM: FreeNode is stored in the cached stack's own lowest usable page, so release re-faults one page immediately after decommitCachedStack returns the range; every cached stack keeps a page and cached_stack_count is bounded by cacheCapacity (live_peak/2, clamped to 256), not by the reserve. At the ceiling that term is 4 MiB on a 16 KiB-page host. Round 5 wrote the first term as DECOMMIT_HOT_RESERVE x depth UNCONDITIONALLY and called the fit exact at all 16 points; at ws=1 the cache holds ONE stack, so that form over-predicts by a whole 557056 B frame. The EXACTNESS claim is RETRACTED. The bound as stated in true_bound - with the first term clamped by the cache's own occupancy - is within one page-quantum of every one of the 16 measured points at 7 samples each, and the sweep prints the residual per point rather than asserting a fit.",
-            "supersedes": "P0-14-PERF-RSS-02's bound claim, and P0-14-PERF-RSS-03's own round-5 form. RSS-02's retained-bytes measurements are reproduced here; what changed is that the sweep covers enough of the range to show the trend. The round-5 form of THIS row was recorded with samples=1 - below the program's own budget.minimum_samples of 5 - which round 6 fixed in the harness and left standing in the artifact. It is regenerated here at 7 samples per point across three runs, and a standing validator (tools/ledger_sample_floor_gate_test.zig, wired into zig build test) now fails the build when any non-superseded result sits below its program's floor, so the harness-fixed-artifact-stale combination cannot recur silently."
+            "verdict": "THE ROUND-4 BOUND WAS FALSE AND THE ROUND-5 CORRECTION WAS STILL WRONG AT ONE END. Round 4 claimed 'at most DECOMMIT_HOT_RESERVE stacks' committed depth, independent of cache size' = 1114112 B; the 1 MiB row exceeds it at every working set from 2 up (1163288 B at ws=2) and grows monotonically to 1261592 B at ws=16. MECHANISM: FreeNode is stored in the cached stack's own lowest usable page, so release re-faults one page immediately after decommitCachedStack returns the range; every cached stack keeps a page and cached_stack_count is bounded by cacheCapacity (live_peak/2, clamped to 256), not by the reserve. At the ceiling that term is 4 MiB on a 16 KiB-page host. Round 5 wrote the first term as DECOMMIT_HOT_RESERVE x depth UNCONDITIONALLY and called the fit exact at all 16 points; at ws=1 the cache holds ONE stack, so that form over-predicts by a whole 557056 B frame. The EXACTNESS claim is RETRACTED. ROUND 8 RETRACTS THE REMAINING FIT CLAIM AND RE-MEASURES. The round-7 text said the true_bound form is 'within one page-quantum of every one of the 16 measured points'. That is FALSE at 14 of the 16 — and the sweep's own marker could not have caught it, because it tested only `median > model + 4 pages` and was therefore blind to OVER-prediction, printing 'within' for a point where the model exceeds the measurement by SEVEN quanta. Three fresh runs of the corrected harness give a TWO-SIDED, asymmetric envelope. OVER-prediction: every usable=262144 point, 1 quantum at ws=1 growing to 7 quanta (114664 B) at ws=16 — the model is conservative there, which is slack rather than error. UNDER-prediction: every usable=1048576 point from ws=2 up, +16408 B (1 quantum) at most of them and +32816 B (2 quanta) at the largest working sets, with WHICH of ws=8/12/16 reaches two quanta varying between runs. One point is exact (1 MiB, ws=1) and only 2 of 16 lie within one quantum. The claim that survives is the one a residency bound needs, stated as such: on the UNDER-prediction side the envelope is AT MOST TWO page quanta. The sweep now prints the signed residual per point and DERIVES the envelope from its own rows, so the published summary cannot drift from the data the way the round-7 fit claim did.",
+            "supersedes": "P0-14-PERF-RSS-02's bound claim, and P0-14-PERF-RSS-03's own round-5 form. RSS-02's retained-bytes measurements are reproduced here; what changed is that the sweep covers enough of the range to show the trend. The round-5 form of THIS row was recorded with samples=1 - below the program's own budget.minimum_samples of 5 - which round 6 fixed in the harness and left standing in the artifact. It is regenerated here at 7 samples per point across three runs, and a standing validator (tools/ledger_sample_floor_gate_test.zig, wired into zig build test) now fails the build when any non-superseded result sits below its program's floor, so the harness-fixed-artifact-stale combination cannot recur silently.",
+            "residual_envelope": {
+              "basis": "signed residual = measured median - [min(cached, DECOMMIT_HOT_RESERVE) * committed_depth + cached * page_size], 16384-byte pages, 16 swept points (8 working sets x 2 stack sizes), 7 paired interleaved samples per point, THREE runs. The harness DERIVES and prints this envelope from its own rows; the figures here are read off those three runs.",
+              "under_prediction_max_quanta": 2,
+              "under_prediction_max_bytes": 32816,
+              "under_prediction_per_run_bytes": [
+                32816,
+                32816,
+                32816
+              ],
+              "under_prediction_points": "every usable=1048576 row from working_set_2 up: +16408 B (1 quantum) at most of them, reaching +32816 B (2 quanta) at the largest working sets — and WHICH of ws=8/12/16 shows two quanta varies between runs, so 2 quanta is the envelope, not a per-point constant",
+              "over_prediction_max_quanta": 7,
+              "over_prediction_max_bytes": 114664,
+              "over_prediction_per_run_bytes": [
+                -114664,
+                -114664,
+                -114664
+              ],
+              "over_prediction_points": "every usable=262144 row; magnitude grows with working set (1 quantum at ws=1, 2 at ws=2..4, 3 at ws=6..8, 5 at ws=12, 7 at ws=16)",
+              "exact_points": "usable=1048576, working_set_1",
+              "points_within_one_quantum": "2 of 16",
+              "note": "On the side a residency bound lives on — measured exceeding predicted — the envelope is AT MOST TWO page quanta (32816 B) across three runs. The model is NOT a one-quantum fit and NOT tight; round 7's claim that it was within one quantum at every point is retracted. The over-prediction side is slack, not error."
+            },
+            "evidence_provenance": "Regenerated in ROUND 8: three fresh runs of the corrected harness (signed per-point residual + derived two-sided envelope), executed for that file. The header names the round and the harness commit."
           }
         ],
         "verdict_basis": "Earned back, not asserted. The round-2 verdict of measured_no_regression was FALSE while the unconditional decommit stood: deep_frame_latency_ns was declared required and never captured, and the metric that WAS captured (fiber_stack_rss_bytes) could not see the latency cost at all. Both metrics are now captured. The pooled reuse path — the one the E9 floor describes and the one the pool exists to serve — is at the floor. The residual cost is confined to releases that sink past the hot reserve, is the mechanism the RSS remediation requires, and is published as a full curve rather than a single favourable point. Reviewer acceptance is still required for the deep-idle arm.",

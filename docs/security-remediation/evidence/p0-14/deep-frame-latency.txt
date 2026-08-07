@@ -1,5 +1,18 @@
-P0-14 round 6 — regenerated 2026-08-07T17:11:05Z
+P0-14 latency evidence — RUNS CAPTURED IN ROUND 6 (harness run 2026-08-07T17:11:05Z)
+provenance restamped in ROUND 8; the three runs below are UNCHANGED round-6 harness output
 aarch64-macos, ReleaseFast, -fstack-check, fork compiler 0.16.0
+
+PROVENANCE (round 8). This file previously opened "P0-14 round 6 — regenerated
+..." while the ledger presented it as a round-7 artifact. The rows were never
+re-run for round 7; only the ledger block that cites them was rewritten. Rather
+than restamp the header to a round these runs did not belong to, the header now
+states plainly WHEN the runs were captured: the measurements are round-6 harness
+output and nothing below this line has been regenerated since. They are still the
+authoritative source for P0-14-PERF-LATENCY-03 — the round-8 ledger block is
+DERIVED from these rows mechanically, at all five working sets, replacing a
+round-7 block that was a union of round-5 point estimates with round-7 extremes
+and did not follow from any run published here. A reader comparing the ledger to
+this file can now reproduce every figure in it from the tables below.
 
 THREE independent runs, published in full. Round 6's finding is that the
 round-5 deep-tenant verdict (cond/fresh1p 4.84 / 6.44 / 8.39 at ws=4/8/16)
