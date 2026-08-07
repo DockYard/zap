@@ -443,6 +443,25 @@ pub fn build(b: *std.Build) void {
     test_kernel_step.dependOn(&run_kernel_tests_release_fast.step);
     test_step.dependOn(&run_kernel_tests.step);
 
+    // P0-14 ROUND 6. Every kernel cell must EXECUTE in the suite that
+    // reports it, and the round-5 decommit cells did not: each opened
+    // with `if (poison_on_release) return error.SkipZigTest` while
+    // `poison_on_release` was `builtin.mode == .Debug`, and only the
+    // Debug artifact above is wired here — so six standing assertions
+    // about the shipping decommit policy skipped in every `zig build
+    // test` run that called them green.
+    //
+    // The primary fix is in the kernel: poisoning is now a per-pool
+    // option (`stack_pool.Options.poison_on_release`), so those cells
+    // construct the policy they need and run in ANY optimize mode. This
+    // wiring is the second half — the ReleaseFast artifact is the one
+    // whose codegen the production kernel object actually ships, and a
+    // gate that only ever builds Debug cannot see an optimized-only
+    // regression at all. The ReleaseFast half requires the fork
+    // compiler (see the x30/lr clobber note above), which is the
+    // documented toolchain for this repository's own gate.
+    test_step.dependOn(&run_kernel_tests_release_fast.step);
+
     // -----------------------------------------------------------------------
     // Dependency paths
     // -----------------------------------------------------------------------

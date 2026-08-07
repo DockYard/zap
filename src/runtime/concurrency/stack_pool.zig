@@ -187,21 +187,31 @@
 //!     figure (1196056 B) was already over it; the sweep stopped at
 //!     three points, which is not enough to show a trend.
 //!
-//!     THE TRUE BOUND, fitted to the measurements and exact at every one
-//!     of the 16 points:
+//!     THE BOUND:
 //!
-//!       retained <= DECOMMIT_HOT_RESERVE x committed_depth
+//!       retained <= min(cached_stack_count, DECOMMIT_HOT_RESERVE)
+//!                     x committed_depth
 //!                 + cached_stack_count x page_size
-//!                 + one page of harness overhead
+//!                 + a few pages of harness overhead
 //!
-//!     The first term is the constant the reserve retains — that part of
-//!     the round-4 claim survives. The second is the part it missed:
-//!     every cached stack keeps its `FreeNode` page resident, because
-//!     the node lives IN the stack's own lowest usable page and writing
-//!     it re-faults that page immediately after the decommit. So the
-//!     retention grows by ONE PAGE per cached stack, and
-//!     `cached_stack_count` is bounded by `cacheCapacity` (`live_peak /
-//!     2`, clamped to 256), not by the reserve.
+//!     The first term is what the reserve retains — that part of the
+//!     round-4 claim survives, with the round-6 correction that the
+//!     reserve cannot retain more stacks than the CACHE holds. Round 5
+//!     wrote it as `DECOMMIT_HOT_RESERVE x depth` unconditionally and
+//!     called the model "exact at all 16 points"; at ws=1 the cache
+//!     holds one stack and that form over-predicts by a whole 557056 B
+//!     frame, which made the bound unfalsifiable there. THE EXACTNESS
+//!     CLAIM IS RETRACTED — the model is an upper bound, tight at some
+//!     points and not at others, and the residual column below now
+//!     includes ws=1 so a reader can see where.
+//!
+//!     The second term is the part round 4 missed: every cached stack
+//!     keeps its `FreeNode` page resident, because the node lives IN the
+//!     stack's own lowest usable page and writing it re-faults that page
+//!     immediately after the decommit. So the retention grows by ONE
+//!     PAGE per cached stack, and `cached_stack_count` is bounded by
+//!     `cacheCapacity` (`live_peak / 2`, clamped to 256), not by the
+//!     reserve.
 //!
 //!     At the 256-stack cache ceiling that second term is 4 MiB on a
 //!     16 KiB-page host. It is bounded, it is disclosed, and it is not
@@ -244,12 +254,36 @@ const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 
-/// Whether `release` fills the usable range with `poison_byte` before the
-/// stack enters the cache (or is unmapped). Debug-only: the memset commits
-/// every page of the released stack, which is exactly the diagnostic
-/// trade-off wanted in Debug (use-after-release of a cached stack reads
-/// poison and fails loudly) and exactly wrong for optimized builds.
-pub const poison_on_release = builtin.mode == .Debug;
+/// DEFAULT for `Options.poison_on_release`: whether `release` fills the
+/// usable range with `poison_byte` before the stack enters the cache (or
+/// is unmapped). Debug-only: the memset commits every page of the
+/// released stack, which is exactly the diagnostic trade-off wanted in
+/// Debug (use-after-release of a cached stack reads poison and fails
+/// loudly) and exactly wrong for optimized builds.
+///
+/// A DEFAULT rather than the policy itself, since P0-14 round 6. Poison
+/// and decommit are mutually exclusive over the same range — decommitting
+/// the poison would defeat the check it exists for — so a pool that
+/// poisons never decommits, and while this was a compile-time global that
+/// made the entire decommit policy unreachable in Debug. Every round-5
+/// decommit cell opened with `if (poison_on_release) return
+/// error.SkipZigTest`, and `build.zig` wires only the DEBUG kernel test
+/// into `test_step`: six standing assertions about the shipping policy,
+/// none of them executing in the suite that reports them green.
+///
+/// Making it a per-pool option is the same move `decommit_hot_reserve`
+/// already made, for the same reason: a policy the cells must be able to
+/// vary without rebuilding the kernel in another optimize mode.
+pub const default_poison_on_release = builtin.mode == .Debug;
+
+/// Whether the PROCESS-DEFAULT pool poisons on release.
+///
+/// Kept as the name the kernel's other modules already gate their own
+/// Debug-only cells on (`fiber_context.zig`, `panic_guards.zig`), and as
+/// what `p014_latency_measure.zig` reads to decide whether its arms are
+/// measurable at all — those are genuinely questions about the build, not
+/// about a particular pool.
+pub const poison_on_release = default_poison_on_release;
 
 /// Fill byte for released stacks in Debug builds. Distinct from common
 /// sentinel values (0x00, 0xFF) and from `undefined`'s 0xAA-adjacent
@@ -575,9 +609,9 @@ fn decommitRange(address: usize, length: usize) void {
 /// dominate spawn/die storms, is a small fraction of what the deepest
 /// tenant committed.
 ///
-/// Poisoned builds skip it: `poison_on_release` writes a byte to every
-/// page precisely to detect use-after-release, and decommitting the
-/// poison would defeat the check it exists for.
+/// Poisoning pools skip it: the poison fill writes a byte to every page
+/// precisely to detect use-after-release, and decommitting the poison
+/// would defeat the check it exists for.
 /// Return the departing tenant's committed pages to the OS as a stack
 /// enters the pool cache, UNLESS the stack is landing inside the hot
 /// reserve — the shallowest `DECOMMIT_HOT_RESERVE` free-list slots,
@@ -587,14 +621,25 @@ fn decommitRange(address: usize, length: usize) void {
 /// the depth this one is about to occupy. Returns whether the syscall
 /// was actually spent, so `release` can count it.
 ///
+/// `poisoning` comes from the POOL rather than from `builtin.mode`
+/// (P0-14 round 6): the exclusion between poison and decommit is real,
+/// but while it was compile-time it made this whole policy — and the six
+/// cells asserting it — unreachable in the only optimize mode `zig build
+/// test` wires the kernel into. See `Options.poison_on_release`.
+///
 /// See `DECOMMIT_HOT_RESERVE` for the measurements behind the policy,
 /// including the two commit-depth instruments that were built and
 /// rejected before this one.
-fn decommitCachedStack(stack: Stack, cached_depth: u32, hot_reserve: u32) bool {
-    // Debug fills the released range with poison precisely to catch
+fn decommitCachedStack(
+    stack: Stack,
+    cached_depth: u32,
+    hot_reserve: u32,
+    poisoning: bool,
+) bool {
+    // A poisoning pool fills the released range precisely to catch
     // use-after-release, and decommitting the poison would defeat that
     // check.
-    if (poison_on_release) return false;
+    if (poisoning) return false;
     const usable_bytes = stack.usable();
     if (usable_bytes.len == 0) return false;
     // Inside the reserve: this stack is about to be handed straight
@@ -672,6 +717,26 @@ pub const StackPool = struct {
         /// mmap/munmap traffic and attributing the difference to the
         /// decommit.
         decommit_hot_reserve: u32 = DECOMMIT_HOT_RESERVE,
+        /// Whether `release` fills the usable range with `poison_byte`
+        /// before the stack enters the cache (P0-14 round 6). Defaults to
+        /// `default_poison_on_release` — Debug-only, the mode where the
+        /// diagnostic is worth committing every page for.
+        ///
+        /// Poison and decommit are mutually exclusive over the same
+        /// range, since decommitting the poison would defeat the
+        /// use-after-release check it exists for. While this was a
+        /// compile-time global, that exclusion made the entire decommit
+        /// policy unreachable in Debug — and `build.zig` wires only the
+        /// Debug kernel test into `test_step`, so six standing round-5
+        /// assertions about the shipping policy skipped in the suite that
+        /// reported them green.
+        ///
+        /// The exclusion is real and stays; what changed is that it is
+        /// now a property of the POOL, so a cell can construct a
+        /// non-poisoning pool and exercise the shipping decommit in
+        /// whatever mode it is running in. Same move
+        /// `decommit_hot_reserve` already made, for the same reason.
+        poison_on_release: bool = default_poison_on_release,
     };
 
     /// Usable bytes per stack (page-multiple, fixed for the pool's
@@ -697,6 +762,9 @@ pub const StackPool = struct {
     /// Free-list depth below which `release` skips the decommit syscall
     /// (see `Options.decommit_hot_reserve`).
     decommit_hot_reserve: u32,
+    /// Whether `release` poisons the usable range, which also suppresses
+    /// the decommit (see `Options.poison_on_release`).
+    poison_on_release: bool,
     /// Spinlock guarding the free list and counters when `thread_safe`
     /// (`std.atomic.Mutex`, kernel convention). Untouched otherwise.
     lock: std.atomic.Mutex,
@@ -716,6 +784,7 @@ pub const StackPool = struct {
             .release_decommit_count = 0,
             .thread_safe = options.thread_safe,
             .decommit_hot_reserve = options.decommit_hot_reserve,
+            .poison_on_release = options.poison_on_release,
             .lock = .unlocked,
         };
     }
@@ -750,7 +819,7 @@ pub const StackPool = struct {
             pool.free_list_head = cached_node.next;
             pool.cached_stack_count -= 1;
             const stack = pool.stackFromFreeNode(cached_node);
-            if (poison_on_release) verifyPoisonIntegrity(stack);
+            if (pool.poison_on_release) verifyPoisonIntegrity(stack);
             pool.noteStackEnteredService();
             // NO guard re-verification here, deliberately — see
             // `verifyGuardProtection`'s doc for why once per mapping is
@@ -864,7 +933,7 @@ pub const StackPool = struct {
                 "(fiber-stack-lifetime invariant violation)");
         }
 
-        if (poison_on_release) {
+        if (pool.poison_on_release) {
             pool.assertNotAlreadyCached(stack);
             @memset(stack.usable(), poison_byte);
         }
@@ -876,7 +945,12 @@ pub const StackPool = struct {
             // Return the departing tenant's committed pages to the OS
             // BEFORE writing the free-list node — see
             // `decommitCachedStack` for why the order is load-bearing.
-            if (decommitCachedStack(stack, pool.cached_stack_count, pool.decommit_hot_reserve)) {
+            if (decommitCachedStack(
+                stack,
+                pool.cached_stack_count,
+                pool.decommit_hot_reserve,
+                pool.poison_on_release,
+            )) {
                 pool.release_decommit_count += 1;
             }
             const node: *FreeNode = @ptrCast(@alignCast(stack.usable().ptr));
@@ -1423,10 +1497,17 @@ test "StackPool: guard verification fits in a fiber stack's frame budget" {
     try testing.expect(maps_read_chunk_bytes >= maps_line_prefix_bytes);
 }
 
-test "StackPool: poison-on-release fills the usable range in debug builds" {
-    if (!poison_on_release) return error.SkipZigTest;
-
-    var pool = StackPool.init(.{ .usable_size = 32 * 1024 });
+test "StackPool: poison-on-release fills the usable range" {
+    // The mirror of the decommit cells' round-6 correction: this one
+    // skipped in every OPTIMIZED build for the same structural reason
+    // the others skipped in Debug. Asking the pool for the poisoning
+    // policy runs it in whatever mode this binary was built in, so both
+    // halves of the exclusion are exercised by every kernel test run
+    // rather than one half per mode.
+    var pool = StackPool.init(.{
+        .usable_size = 32 * 1024,
+        .poison_on_release = true,
+    });
     defer pool.deinit();
 
     const stack = try pool.acquire();
@@ -1600,17 +1681,26 @@ test "P0-14: a released stack returns its probed pages to the lazy state" {
     // the next tenant re-faults them exactly as a fresh mapping would.
     // The mapping and the guard survive: only the residency goes.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
-    // Debug fills the released range with poison precisely to catch
-    // use-after-release, and decommitting the poison would defeat that
-    // check — so `decommitCachedStack` deliberately does nothing there.
-    // The regression this cell measures is a SHIPPING-BUILD property,
-    // and the shipping builds are the optimized ones.
-    if (poison_on_release) return error.SkipZigTest;
 
     // Large enough that the delta dwarfs allocator noise, matching the
     // hibernate cell above.
+    //
+    // `poison_on_release = false` is not a weakening: poisoning and
+    // decommitting are mutually exclusive over the same range (the
+    // poison is what the use-after-release check reads back), so a
+    // poisoning pool never decommits and this cell would have nothing
+    // to measure. Round 5 expressed that as
+    // `if (poison_on_release) return error.SkipZigTest`, which coupled
+    // the cell to the BUILD MODE — and since `build.zig` wires only the
+    // Debug kernel test into `test_step`, the cell never ran in the
+    // suite that reported it green. Asking the POOL for the
+    // non-poisoning policy runs the shipping code path in whatever mode
+    // this binary was built in.
     const usable_length: usize = 32 * 1024 * 1024;
-    var pool = StackPool.init(.{ .usable_size = usable_length });
+    var pool = StackPool.init(.{
+        .usable_size = usable_length,
+        .poison_on_release = false,
+    });
     defer pool.deinit();
 
     // A working set LARGER than the hot reserve, so the stack under
@@ -1684,9 +1774,15 @@ test "P0-14: a release into the hot reserve skips the decommit syscall" {
     // Asserted by COUNTING the syscall rather than timing it: a timing
     // assertion on a loaded machine is a flake, and the policy is about
     // whether the call happens at all.
-    if (poison_on_release) return error.SkipZigTest;
-
-    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    //
+    // A NON-POISONING pool, because poison and decommit exclude each
+    // other and round 5 spelled that exclusion as a build-mode skip that
+    // stopped this cell running at all. See
+    // `Options.poison_on_release`.
+    var pool = StackPool.init(.{
+        .usable_size = 256 * 1024,
+        .poison_on_release = false,
+    });
     defer pool.deinit();
 
     // A working set that fits inside the reserve: acquire one, drive it
@@ -1724,9 +1820,10 @@ test "P0-14: a release BEYOND the hot reserve still decommits" {
     // genuinely idle ones, whose residency is what accumulates — still
     // hand their pages back. A conditional decommit that never fires is
     // the original defect with extra steps.
-    if (poison_on_release) return error.SkipZigTest;
-
-    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    var pool = StackPool.init(.{
+        .usable_size = 256 * 1024,
+        .poison_on_release = false,
+    });
     defer pool.deinit();
 
     // Build a live set large enough that the cache capacity admits more
@@ -1768,11 +1865,15 @@ test "P0-14: the reserve is a CONSTANT, not a fraction of the cache" {
     //
     // Driving the peak up by 4x must leave the retained set the same
     // size: every additional cached stack beyond the reserve pays.
-    if (poison_on_release) return error.SkipZigTest;
-
-    var small_pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    var small_pool = StackPool.init(.{
+        .usable_size = 256 * 1024,
+        .poison_on_release = false,
+    });
     defer small_pool.deinit();
-    var large_pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    var large_pool = StackPool.init(.{
+        .usable_size = 256 * 1024,
+        .poison_on_release = false,
+    });
     defer large_pool.deinit();
 
     for ([_]struct { pool: *StackPool, live: usize }{
@@ -1793,6 +1894,76 @@ test "P0-14: the reserve is a CONSTANT, not a fraction of the cache" {
             @as(u32, @intCast(statistics.release_decommit_count)),
         );
     }
+}
+
+test "P0-14: the decommit policy is exercisable in the build mode this test runs in" {
+    // ROUND 6, and it is a cell about the CELLS.
+    //
+    // Every round-5 decommit cell opened with
+    // `if (poison_on_release) return error.SkipZigTest`, and
+    // `poison_on_release` was `builtin.mode == .Debug`. `build.zig` wires
+    // the DEBUG kernel test into `test_step` and the ReleaseFast one only
+    // into `test-kernel`, so in the suite the ledger calls green, NONE of
+    // those cells executed. Six standing assertions about the shipping
+    // decommit policy, all skipped, all reported as passing.
+    //
+    // The coupling was never a property of the POLICY — it was a property
+    // of the build mode, because poisoning was a compile-time global. A
+    // pool can perfectly well run the shipping decommit while the process
+    // around it is a Debug build; what it cannot do is poison AND
+    // decommit the same range, since the poison is what the
+    // use-after-release check reads back. So poisoning became a per-pool
+    // option (`Options.poison_on_release`, defaulting to the same
+    // build-mode-derived constant), exactly as `decommit_hot_reserve`
+    // already is and for the same reason: a policy the cells must be able
+    // to vary without rebuilding the kernel in another mode.
+    //
+    // This cell fails if that ever regresses — if a future change
+    // re-couples the decommit to the build mode, the six cells would go
+    // back to skipping silently and this one would not.
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var pool = StackPool.init(.{
+        .usable_size = 256 * 1024,
+        .poison_on_release = false,
+        .decommit_hot_reserve = 0,
+    });
+    defer pool.deinit();
+
+    const stack = try pool.acquire();
+    const usable_bytes = stack.usable();
+    var offset: usize = 0;
+    while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
+        usable_bytes[usable_bytes.len - 1 - offset] = 0xA5;
+    }
+    pool.release(stack);
+
+    // THE PROPERTY: the release spent a decommit, in WHATEVER mode this
+    // binary was built in. Under the round-5 coupling this assertion was
+    // unreachable in Debug and the cells that made it never ran.
+    try testing.expect(pool.statistics().release_decommit_count >= 1);
+
+    // And the OTHER half of the option is still honoured: a poisoning
+    // pool does NOT decommit, because decommitting the poison would
+    // defeat the use-after-release check it exists for.
+    var poisoning_pool = StackPool.init(.{
+        .usable_size = 256 * 1024,
+        .poison_on_release = true,
+        .decommit_hot_reserve = 0,
+    });
+    defer poisoning_pool.deinit();
+    const poisoned_stack = try poisoning_pool.acquire();
+    poisoning_pool.release(poisoned_stack);
+    try testing.expectEqual(
+        @as(u64, 0),
+        poisoning_pool.statistics().release_decommit_count,
+    );
+    // Non-vacuously poisoning: the range reads back the fill byte, past
+    // the intrusive free-list node the release writes into its base.
+    const poisoned_bytes = poisoned_stack.usable();
+    const node_length = @sizeOf(FreeNode);
+    try testing.expectEqual(poison_byte, poisoned_bytes[node_length]);
+    try testing.expectEqual(poison_byte, poisoned_bytes[poisoned_bytes.len - 1]);
 }
 
 test "P0-14: the release decommit preserves the free-list node it writes" {
@@ -1867,13 +2038,21 @@ test "P0-14: the release decommit preserves the free-list node it writes" {
 //        16 pages      1822 ns          362 ns   5.03x
 //        64 pages      3170 ns         2932 ns   1.08x
 //
-//     THE PREMISE WAS WRONG: the call does scale with range for a
-//     shallow tenant. The CONCLUSION survives for the refutation's other
-//     reason — `mincore` over the same range costs 15537-19352 ns, so
-//     discovering the prefix is 13x more expensive than the ~1200 ns it
-//     could save. The replacement cell pins THAT comparison, because a
-//     cell pinning the wrong half would stay green through a kernel
-//     change that invalidated the real reason.
+//     ROUND 6 RETRACTS THAT READING. The 7-8x figures were an artefact:
+//     the harness committed the mapping's TOP pages (correct — a stack
+//     grows down) and timed the decommit from the mapping BASE, so the
+//     "commit-prefix" arm decommitted an untouched range at the opposite
+//     end and measured the syscall's empty-range floor. Re-measured with
+//     both anchored at the same end, the ratio is 0.78x-2.05x across
+//     three runs — the ROUND-4 PREMISE STANDS at roughly its original
+//     magnitude.
+//
+//     The CONCLUSION is unchanged and rests where it always did:
+//     `mincore` over the same range costs ~16 microseconds against a
+//     saving of at most ~0.5, so discovering the prefix is ~30x more
+//     expensive than narrowing could save. The cell pins THAT
+//     comparison, because it is the half that decides the design and it
+//     survives either reading of the range term.
 
 test "P0-14: retained bytes are bounded by the STATED model across the whole cache range" {
     // The BYTE-SHAPED regression cell, rewritten in round 5.
@@ -1901,8 +2080,16 @@ test "P0-14: retained bytes are bounded by the STATED model across the whole cac
     // `cacheCapacity` — `live_peak / 2`, clamped to 256 — not by the
     // reserve. That is why the retention grows with the cache and the
     // "independent of cache size" claim was false.
+    //
+    // ROUND 6 corrects the first term. `DECOMMIT_HOT_RESERVE * depth`
+    // over-predicts wherever the CACHE holds fewer stacks than the
+    // reserve: at ws=1 exactly one stack is cached, so at most one
+    // stack's depth can be retained, and the model predicted two —
+    // 557056 B of headroom that made the bound unfalsifiable at that
+    // point. The "exact at all 16 points" claim was false there, and it
+    // is retracted; the residual column below now includes ws=1 and the
+    // model reads `min(cached, DECOMMIT_HOT_RESERVE) * depth`.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
-    if (poison_on_release) return error.SkipZigTest;
 
     const probed_depth: usize = 557056; // the crypto.tls.Server.init frame
     const page = std.heap.pageSize();
@@ -1927,7 +2114,24 @@ test "P0-14: retained bytes are bounded by the STATED model across the whole cac
             );
             const cached = @min(working_set, capacity);
 
-            const bound = DECOMMIT_HOT_RESERVE * committed_depth + cached * page;
+            // ROUND 6: the reserve can only retain stacks the cache
+            // actually holds. At ws=1 the cache holds ONE stack, so at
+            // most one stack's depth is retained — the round-5 model
+            // predicted `DECOMMIT_HOT_RESERVE * depth` = two, which
+            // over-predicts by a whole 557056-byte frame and made the
+            // bound unfalsifiable at that point.
+            //
+            // The `@as(usize, ...)` on the product is load-bearing, not
+            // decoration: `@min` NARROWS its result type to the tighter
+            // operand's range, so `@min(cached, 2)` is a `u2` and
+            // `committed_depth` (from `@min(probed_depth, usable_size)`)
+            // is a `u20`. Their product resolves to `u20`, and
+            // 2 * 557056 wraps to 65536 there — which reads as a bound
+            // of 98304 B and fails every point of the sweep. Caught by
+            // this cell on the first run after the model change.
+            const retained_depth_slots: usize = @min(cached, @as(usize, DECOMMIT_HOT_RESERVE));
+            const bound: usize =
+                retained_depth_slots * @as(usize, committed_depth) + cached * page;
             const slack = 4 * page;
             if (measured > bound + slack) {
                 std.debug.print(
@@ -1935,7 +2139,7 @@ test "P0-14: retained bytes are bounded by the STATED model across the whole cac
                         "usable={d} working_set={d} cached={d}\n" ++
                         "  measured {d} B against bound {d} B (+{d} B slack)\n" ++
                         "The module doc's model is\n" ++
-                        "  DECOMMIT_HOT_RESERVE*depth + cached*page\n" ++
+                        "  min(cached, DECOMMIT_HOT_RESERVE)*depth + cached*page\n" ++
                         "and this point exceeds it. Either the mechanism changed or\n" ++
                         "the model is wrong; both need the doc updated, not the slack.\n",
                     .{ usable_size, working_set, cached, measured, bound, slack },
@@ -1972,7 +2176,6 @@ test "P0-14: the retention bound FAILS when the working set is raised past the m
     // omission matters. If that model still held at ws=16, the round-5
     // correction would be describing a difference that does not exist.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
-    if (poison_on_release) return error.SkipZigTest;
 
     const probed_depth: usize = 557056;
     const usable_size: usize = 1024 * 1024;
@@ -1987,26 +2190,83 @@ test "P0-14: the retention bound FAILS when the working set is raised past the m
     // revisited rather than left in place.
     try testing.expect(measured > round_four_bound);
 
-    // And the round-5 model must cover the same point, so the failure
+    // And the CURRENT model must cover the same point, so the failure
     // above is attributable to the missing term rather than to noise.
+    // At ws=16 the cache holds 8, so `min(cached, reserve)` is the
+    // reserve and this point does not distinguish the round-6 first-term
+    // correction — the point that does is ws=1, checked by the sweep.
     const page = std.heap.pageSize();
     const capacity: usize = @min(
         @max(working_set / CACHE_PEAK_DIVISOR, CACHE_RETAIN_FLOOR),
         CACHE_RETAIN_CEILING,
     );
     const cached = @min(working_set, capacity);
-    try testing.expect(measured <= DECOMMIT_HOT_RESERVE * probed_depth + cached * page + 4 * page);
+    const retained_depth_slots: usize = @min(cached, @as(usize, DECOMMIT_HOT_RESERVE));
+    const bound: usize =
+        retained_depth_slots * probed_depth + @as(usize, cached) * page + 4 * page;
+    try testing.expect(measured <= bound);
+}
+
+test "P0-14: the round-5 retention model over-predicts where the cache is smaller than the reserve" {
+    // ROUND 6, and the MUTATION CHECK for the first-term correction —
+    // the counterpart to the cell above, which mutates the second term.
+    //
+    // The round-5 model's first term was `DECOMMIT_HOT_RESERVE * depth`,
+    // unconditionally. The reserve is a bound on how many CACHED stacks
+    // skip the decommit, so it cannot retain more stacks than the cache
+    // holds — and at ws=1 the cache holds exactly one. The round-5 doc
+    // called the model "exact at all 16 points"; at ws=1 it over-predicts
+    // by a whole 557056-byte frame, which is what made the bound
+    // unfalsifiable there.
+    //
+    // Asserted as a MEASURED gap rather than as arithmetic on the
+    // constants, so it fails if the mechanism changes rather than only
+    // if somebody edits the formula.
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+
+    const probed_depth: usize = 557056;
+    const usable_size: usize = 1024 * 1024;
+    const page = std.heap.pageSize();
+
+    const measured = try measureRetainedBytes(usable_size, 1, probed_depth);
+
+    // At ws=1: peak 1 -> capacity clamp(0, 2, 256) = 2, cache holds
+    // min(1, 2) = 1.
+    const cached: usize = 1;
+    const round_five_bound: usize =
+        @as(usize, DECOMMIT_HOT_RESERVE) * probed_depth + cached * page;
+    const retained_depth_slots: usize = @min(cached, @as(usize, DECOMMIT_HOT_RESERVE));
+    const round_six_bound: usize = retained_depth_slots * probed_depth + cached * page;
+
+    // The round-6 bound is STRICTLY tighter, by one stack's depth.
+    try testing.expect(round_six_bound < round_five_bound);
+    try testing.expectEqual(probed_depth, round_five_bound - round_six_bound);
+
+    // And the measurement fits the tighter one — so the loosening was
+    // headroom, not a description of anything the mechanism does.
+    try testing.expect(measured <= round_six_bound + 4 * page);
+    // Non-vacuous: the point retained a real frame rather than nothing.
+    try testing.expect(measured >= probed_depth / 2);
 }
 
 /// Retained `phys_footprint` after a working set of `working_set` stacks
 /// at `usable_size`, each driven to `depth`, is released into the pool
 /// cache under the SHIPPING policy.
 ///
-/// Shared by the bound cell and its mutation check so both measure the
-/// same quantity the same way; a second copy would let them drift and
-/// the mutation check would stop checking the bound cell.
+/// Shared by the bound cell and its mutation checks so all three measure
+/// the same quantity the same way; a second copy would let them drift and
+/// the mutation checks would stop checking the bound cell.
+///
+/// `poison_on_release = false` asks for the SHIPPING policy explicitly
+/// rather than inheriting it from the build mode — see
+/// `Options.poison_on_release` for why round 6 moved it there. A
+/// poisoning pool commits every page of every released stack, which would
+/// make this function measure a memset rather than a retention policy.
 fn measureRetainedBytes(usable_size: usize, working_set: usize, depth: usize) !usize {
-    var pool = StackPool.init(.{ .usable_size = usable_size });
+    var pool = StackPool.init(.{
+        .usable_size = usable_size,
+        .poison_on_release = false,
+    });
     defer pool.deinit();
 
     var held: [16]Stack = undefined;
@@ -2063,36 +2323,64 @@ test "P0-14: narrowing the decommit to the commit prefix is not worth the prefix
     // The refutation is what kept the reserve, so it needs a standing
     // cell over the same range in one process.
     //
-    // WHAT THAT CELL MEASURES NOW, and it is not 1.39x. Full-range
-    // against commit-prefix madvise over the SAME 1 MiB mapping,
-    // 400 iterations, aarch64 macOS:
+    // ROUND 5 GOT THE ANSWER WRONG, AND ROUND 6 RETRACTS IT. The round-5
+    // version reported 7.13x / 8.39x / 5.03x and concluded the round-4
+    // premise was refuted — madvise "does scale with the range". That
+    // conclusion was an artefact of a bug in the harness, not a
+    // measurement.
+    //
+    // `measureMadviseNanoseconds` commits the TOP `commit_bytes` of the
+    // mapping — correct, since a stack grows downward and the tenant's
+    // committed prefix is at the top. It then timed
+    // `decommitRange(mapping.ptr, madvise_length)`, from the mapping
+    // BASE. So the "commit-prefix" arm decommitted the BOTTOM
+    // `madvise_length` bytes: a range at the opposite end of the mapping
+    // from every page the tenant touched, with nothing resident in it.
+    // That is not a narrower version of the same call — it is a
+    // different call, and what it measured was the syscall's empty-range
+    // floor. Hence 170-200 ns, hence 7-8x.
+    //
+    // RE-MEASURED with the timed range anchored at the same end the
+    // tenant commits (1 MiB mapping, 200 iterations, aarch64 macOS,
+    // 16 KiB pages, three independent runs):
     //
     //   committed   full-range   commit-prefix   ratio
-    //     1 page       1425 ns          200 ns   7.13x
-    //     4 pages      1427 ns          170 ns   8.39x
-    //    16 pages      1822 ns          362 ns   5.03x
-    //    64 pages      3170 ns         2932 ns   1.08x
+    //     1 page     760-990 ns     385-935 ns   0.94-2.05x
+    //     4 pages    910-1425 ns    545-735 ns   1.34-1.94x
+    //    16 pages   1545-1750 ns   990-1230 ns   1.30-1.56x
+    //    64 pages   3085-3440 ns  2975-3950 ns   0.78-1.10x
     //
-    // So the round-4 refutation's PREMISE was wrong: madvise cost does
-    // scale with the range for a shallow tenant, and narrowing it would
-    // save ~1200 ns of a ~1425 ns call, not ~300 ns.
+    // and the same harness with the BASE anchoring, reproducing the
+    // round-5 artefact so the difference is attributable:
     //
-    // AND THE CONCLUSION SURVIVES ANYWAY, for the OTHER reason the
-    // refutation gave and which this cell now pins: DISCOVERING the
-    // prefix costs more than the whole call. `mincore` over the same
-    // 1 MiB range, measured in the same harness:
+    //   committed   full-range   commit-prefix   ratio
+    //     1 page        905 ns         155 ns    5.84x
+    //     4 pages      1110 ns         175 ns    6.34x
+    //    16 pages      1510 ns         310 ns    4.87x
+    //    64 pages      2955 ns        2795 ns    1.06x
+    //
+    // So the ROUND-4 PREMISE STANDS, at roughly its original magnitude:
+    // the call is dominated by a syscall floor plus a modest range term
+    // (~1.4-2x for a shallow tenant, not ~7x), and narrowing would save
+    // a few hundred nanoseconds rather than ~1200. Round 5's "the
+    // premise was wrong" is retracted.
+    //
+    // THE CONCLUSION IS UNCHANGED AND HELD FOR THE SAME REASON IT ALWAYS
+    // WAS: DISCOVERING the prefix costs more than the whole call.
+    // `mincore` over the same 1 MiB range, measured in the same harness:
     //
     //   committed   mincore(full range)
-    //     1 page              18792 ns
-    //     4 pages             19352 ns
-    //    16 pages             17787 ns
-    //    64 pages             15537 ns
+    //     1 page          15425-16220 ns
+    //     4 pages         15525-15895 ns
+    //    16 pages         15940-16310 ns
+    //    64 pages         15645-16075 ns
     //
-    // 15-19 microseconds to save at most 1.2. The narrowing is 13x
+    // ~16 microseconds to save at most ~0.5. The narrowing is ~30x
     // net-negative. The reserve is kept because the prefix cannot be
-    // discovered cheaply, not because the call does not scale — and a
-    // cell that pinned the wrong half would go green through a kernel
-    // change that invalidated the real reason.
+    // discovered cheaply — which is what the assertion below pins, and
+    // why it is the right thing to pin: it is the half of the argument
+    // that actually decides the design, and it survives either reading
+    // of the range term.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
 
     const usable_size: usize = 1024 * 1024;
@@ -2136,11 +2424,18 @@ test "P0-14: narrowing the decommit to the commit prefix is not worth the prefix
     try testing.expect(commit_prefix >= 50);
     try testing.expect(prefix_discovery >= 1000);
 
-    // And the round-4 PREMISE is recorded as refuted, executably: the
-    // full-range call must cost meaningfully MORE than the prefix one at
-    // a shallow commit. If this ever stopped holding, the doc's account
-    // of why the narrowing was declined would need correcting again.
-    try testing.expect(full_range > commit_prefix * 2);
+    // AND THE SAVING IS BOUNDED, executably. Round 5 asserted
+    // `full_range > commit_prefix * 2` here — a claim that the range
+    // term DOMINATES, which the corrected measurement does not support
+    // (0.78x-2.05x across three runs, straddling 1.0 at 64 pages). It is
+    // replaced by the claim the design actually rests on and which every
+    // run of the corrected harness satisfies by a factor of ~30: the
+    // saving is small against the discovery.
+    //
+    // A margin rather than a bare inequality, so a run where the two
+    // happened to land close together would fail here rather than
+    // quietly weaken the argument.
+    try testing.expect(prefix_discovery > saving * 4);
 }
 
 /// Median nanoseconds for one `decommitRange` call of `madvise_length`
@@ -2150,6 +2445,29 @@ test "P0-14: narrowing the decommit to the commit prefix is not worth the prefix
 /// Deliberately calls `decommitRange` — the pool's own decommit — rather
 /// than `madvise` directly, so the cell measures the code path that
 /// ships, including its macOS `FREE_REUSABLE`-then-`FREE` fallback.
+///
+/// ## Which END of the mapping, and why round 5 got it wrong
+///
+/// A stack grows DOWNWARD, so a tenant's committed prefix is the TOP
+/// `commit_bytes` of the usable range — which is where the commit loop
+/// below writes. The round-5 version then timed
+/// `decommitRange(mapping.ptr, madvise_length)`, always from the mapping
+/// BASE, so the "commit-prefix" arm decommitted the BOTTOM
+/// `madvise_length` bytes: a range with nothing resident in it, at the
+/// opposite end of the mapping from the pages the tenant touched.
+///
+/// That is not a narrower version of the same call, it is a different
+/// call. A decommit over an untouched range has no resident pages to
+/// unmap, so it measured the syscall's empty-range floor and reported it
+/// as the cost of narrowing — which is why the arm read 170-200 ns and
+/// the ratio came out at 7-8x. The round-4 premise ("madvise is dominated
+/// by a fixed syscall floor, not by range length") was recorded as
+/// REFUTED on the strength of that number, and the refutation was an
+/// artefact of the bug.
+///
+/// The timed range now starts at the same end the tenant committed:
+/// `mapping.ptr + (len - madvise_length)`, the TOP `madvise_length`
+/// bytes. See the cost cell for the re-measured table.
 fn measureMadviseNanoseconds(
     usable_size: usize,
     commit_bytes: usize,
@@ -2167,6 +2485,12 @@ fn measureMadviseNanoseconds(
     ) catch return error.SkipZigTest;
     defer posix.munmap(mapping);
 
+    // The range the timed call covers, anchored at the TOP of the
+    // mapping — the end a downward-growing stack commits from, and the
+    // end `commit_bytes` below faults in.
+    std.debug.assert(madvise_length <= mapping.len);
+    const decommit_start = @intFromPtr(mapping.ptr) + (mapping.len - madvise_length);
+
     var total: u64 = 0;
     var round: usize = 0;
     while (round < rounds) : (round += 1) {
@@ -2178,7 +2502,7 @@ fn measureMadviseNanoseconds(
             mapping[mapping.len - 1 - offset] = 0xA5;
         }
         const started = testMonotonicNanoseconds();
-        decommitRange(@intFromPtr(mapping.ptr), madvise_length);
+        decommitRange(decommit_start, madvise_length);
         total += testMonotonicNanoseconds() - started;
     }
     return total / rounds;
