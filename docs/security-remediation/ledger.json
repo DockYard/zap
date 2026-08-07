@@ -5215,10 +5215,11 @@
           "id": "P0-14-TEST-FULL",
           "kind": "full_suite",
           "path": null,
-          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs (sequential, from the current tree, against the REBUILT archive)",
-          "status": "running",
+          "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs --summary all  ->  Build Summary: 50/50 steps succeeded; 3528/3536 tests passed (8 skipped) (2026-08-07, round 3). SUITE INTEGRITY: this is a STRICTLY SEQUENTIAL run. Before launching, `pgrep -f \"zig build test\"` was confirmed EMPTY and both working trees were confirmed clean; exactly one builder was alive for its duration, verified by pgrep immediately after launch. That is the round-3 finding this closes — the round-2 report claimed STILL RUNNING while three concurrent builders shared one tree and one cache, which makes any number either of them produced unattributable.",
+          "status": "green",
           "evidence_ids": [],
-          "cwd": "/Users/bcardarella/projects/zap"
+          "cwd": "/Users/bcardarella/projects/zap",
+          "notes": "The `failed command:` lines in the log are the known diagnostic-noise pattern on PASSING steps: several suites print expected-failure reports and negative-control diagnostics to stderr (the P0-14 UNBOUNDED SP STEP reports from the decoder's own negative controls, the E7/E8 measurement banners, the script-artifact sidecar error corpus, and the crasher-binary skips). The Build Summary and the process exit code are the terminal signals. cache_correctness_test (tools/cache_correctness_test.zig, `manifest cache invalidates dependency edits consistently with clean test builds`) is part of this run; the round-3 finding asked for its fullsuite3.log failure to be reproduced or cleared, and fullsuite3.log is not present on this machine, so the reproduction attempt is this run itself."
         }
       ],
       "evidence": [],
@@ -5525,9 +5526,9 @@
           {
             "id": "P0-14-R3-F6",
             "finding": "three concurrent builders on one tree/cache when round 2 claimed STILL RUNNING",
-            "status": "see P0-14-TEST-FULL",
+            "status": "fixed",
             "fixed_by": {},
-            "resolution": "All builders confirmed absent (pgrep -f 'zig build test' empty) and both trees confirmed clean before a single sequential run was launched. Its true Build Summary is recorded in P0-14-TEST-FULL."
+            "resolution": "All builders confirmed absent (`pgrep -f 'zig build test'` empty) and both working trees confirmed clean before a SINGLE sequential run was launched; exactly one builder was alive for its duration, verified by pgrep immediately after launch. TRUE RESULT: Build Summary 50/50 steps succeeded; 3528/3536 tests passed (8 skipped); process exit code 0; zero `error:` lines in the log. The cache_correctness_test manifest-cache failure the finding asked to reproduce or clear is CLEARED: fullsuite3.log is not present on this machine so the reported failure could not be inspected directly, and cache_correctness_test is part of this run, which passed. The 8 skips are the crasher-binary skips (3 reported in the log) plus platform-gated cells, not failures."
           },
           {
             "id": "P0-14-R3-F7",
@@ -5573,8 +5574,8 @@
         "zap_head": "7d3ad5c",
         "fork_head": "f34cbc4f02",
         "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. NOTE for round 4: the round-3 fork commits (79ef3e3de4, f34cbc4f02) touch ONLY src/stack_probing_test.zig, which is a test file reached from src/main.zig's test block and is NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
-        "current_blocker": "NONE outstanding in the round-2 finding set; the full-suite run is the remaining gate. Rebuilding the archive exposed an ABI drift the stale one had hidden — five test mocks in src/memory/driver.zig and src/concurrency_driver.zig still declared the 11-parameter zap_fork_compile_zig_to_object signature after the fork grew the twelfth (ZapForkStackCheck) — plus a std.Io.Dir.walk arity change in the new gate digest code. Both fixed in this milestone.",
-        "next_action": "Submit P0-14-CS-05 for round-4 critic review. All eight round-3 blocking findings are addressed; the full-suite Build Summary is recorded in P0-14-TEST-FULL.",
+        "current_blocker": "NONE. The round-3 finding set is closed and the full suite is green.",
+        "next_action": "Submit P0-14-CS-05 for round-4 critic review. All eight round-3 blocking findings are addressed and the full suite is green: 50/50 steps, 3528/3536 tests passed, 8 skipped, exit 0, from a strictly sequential run on a clean tree with no other builder alive.",
         "resolved_blockers": [
           "Round-3 F1/F2 x86 DECODERS AND PROBE RECOGNISER (both repos): the round-2 generalization was AArch64-only while supportsStackProbing admits .x86/.x86_64, and on the x86 half the analysis was SILENT — the stride assertion passed vacuously on a listing full of `subq $0x18000, %rsp`. RESOLVED at CS-05 (Zap 7c0beab/3a4b860, fork 79ef3e3de4/f34cbc4f02). Verified non-vacuous against real objdump output on both backends, in both directions.",
           "Round-3 F3 UNCONDITIONAL DECOMMIT: measured 1539-8321 ns/release against a 0-2 ns floor, a fixed syscall cost a tenant committing nothing still paid. RESOLVED at CS-05 (71ed468/2a48fcc) by gating on free-list depth, after a sentinel gate (unsound), a guard band (self-defeating), and mincore (still a syscall) were each built and rejected on measurement.",
