@@ -59,12 +59,13 @@
 //!     Linux `MADV_DONTNEED` — see `decommitRange` for the exact
 //!     semantics) and recommit by fault on wake. The process itself
 //!     signals long idleness, so the refault cost is off any hot path.
-//!   * **Release-to-cache DOES decommit, as of P0-14.** This reverses
-//!     the original P6-J4 decision, on the workload that decision named
-//!     in advance.
+//!   * **Release-to-cache decommits CONDITIONALLY, as of P0-14.** This
+//!     reverses the original P6-J4 decision, on the workload that
+//!     decision named in advance — but only for the releases where the
+//!     reversal actually buys something.
 //!
 //!     The P6-J4 reasoning was: the pool's design invariant is ZERO
-//!     syscalls on the acquire/release fast path (the E9 9 ns
+//!     syscalls on the acquire/release fast path (the E9 8.99 ns
 //!     pooled-spawn floor above), and spawn/die-storm workloads — the
 //!     shape that populates the cache — reuse the pages immediately, so
 //!     a release-madvise would buy nothing and cost a syscall plus
@@ -82,15 +83,29 @@
 //!     P6-J4 explicitly recorded the escape hatch ("if a future workload
 //!     shows long-idle caches dominating RSS, the decommit primitive
 //!     below is the ready-made mechanism to apply at `release`").
-//!     Probing is that workload, so `release` now calls
+//!     Probing is that workload, so `release` calls
 //!     `decommitCachedStack` — the same `decommitRange` hibernate uses —
 //!     over the whole usable range, before writing the free-list node.
 //!     The mapping and guard survive; only residency goes, and the next
 //!     tenant re-faults exactly the pages it actually touches.
 //!
-//!     The cost is one `madvise` per release on the pooled path, paid
-//!     deliberately: unbounded residency across every stack the pool
-//!     ever caches is the worse of the two.
+//!     BUT NOT ON EVERY RELEASE, and the P6-J4 reasoning is why. The
+//!     round-2 form of this remediation was unconditional, and measured
+//!     at 1539–8321 ns per release against a 0–2 ns floor — a fixed
+//!     syscall cost that a tenant which committed NOTHING still paid in
+//!     full. Charging that to the tight spawn/die reuse path makes the
+//!     pool slower than the fresh mmap it exists to replace, which is
+//!     precisely the trade P6-J4 refused.
+//!
+//!     So the two halves are both kept: `decommitCachedStack` skips the
+//!     syscall while the free list is shallower than
+//!     `DECOMMIT_HOT_RESERVE`, and spends it beyond. A stack released
+//!     into the reserve is about to be handed straight back out, so its
+//!     pages are the ones P6-J4 was right about; a stack that sinks
+//!     past the reserve is genuinely idle, so its residency is the RSS
+//!     P0-14 was right about. See `DECOMMIT_HOT_RESERVE` for the
+//!     measurements, the bound on what the reserve retains, and the two
+//!     commit-depth instruments that were built and rejected first.
 //!
 //! ## The fiber-stack-lifetime invariant (release-side enforcement)
 //!
@@ -160,6 +175,94 @@ const CACHE_PEAK_DIVISOR: u32 = 2;
 const CACHE_RETAIN_FLOOR: u32 = 2;
 const CACHE_RETAIN_CEILING: u32 = 256;
 
+/// How many of the most recently released stacks keep their residency
+/// instead of being decommitted (P0-14 round 3).
+///
+/// ## Why the decommit must be conditional
+///
+/// The round-2 remediation decommitted UNCONDITIONALLY, which put a
+/// syscall on a path whose design invariant is zero syscalls (the E9
+/// 8.99 ns pooled-spawn floor). Measured on this machine
+/// (aarch64-macos, ReleaseFast, 20000 cycles at the 256 KiB default),
+/// the `madvise` cost is a FIXED SYSCALL FLOOR, not a walk proportional
+/// to what is reclaimed:
+///
+///   tenant committed   cycle without   cycle with decommit
+///   0 bytes                     0 ns              1539 ns
+///   1 page                      0 ns              1804 ns
+///   3 pages                     0 ns              2573 ns
+///   4 pages                     1 ns              3103 ns
+///   256 KiB (all)              33 ns              8321 ns
+///
+/// A tenant that committed NOTHING still paid 1539 ns. So the cost
+/// cannot be attributed to the pages being reclaimed, and charging it
+/// to every release makes the pool slower than the fresh mmap it exists
+/// to replace.
+///
+/// ## Why the FREE-LIST DEPTH, and not the tenant's commit depth
+///
+/// The obvious gate is the departing tenant's own commit depth, and two
+/// ways of reading it were built and MEASURED before this one:
+///
+///   * A SENTINEL word planted at a threshold depth on acquire and
+///     checked on release. Rejected as UNSOUND, and the test caught it:
+///     a probed prologue touches one byte per stride, so a tenant that
+///     descends far past the threshold can step over the single marked
+///     word without ever writing it. The check then reports "shallow"
+///     for a deep tenant — a silent failure to reclaim, which is the
+///     original RSS defect with a false alibi.
+///
+///   * A GUARD BAND of one sentinel per page from the threshold down.
+///     Sound, but self-defeating: ARMING it commits every page it
+///     covers, so the instrument creates the residency it exists to
+///     avoid. Measured at 7137-8708 ns/cycle — worse than the
+///     unconditional madvise it was meant to replace.
+///
+///   * `mincore` on the threshold page — asking the OS the residency
+///     question directly. Sound and correct, but it is itself a
+///     syscall: measured 228 ns standalone, and 400-494 ns/cycle in
+///     place, against a floor of 0-2 ns. It replaces an expensive
+///     syscall with a cheaper one rather than removing it.
+///
+/// What all three miss is that the quantity that matters is not how
+/// deep ONE tenant went — it is whether the stack is about to be reused
+/// immediately. A spawn/die storm oscillates over a handful of stacks:
+/// the pages it decommits are the pages it re-faults microseconds
+/// later, so the syscall buys nothing and the refaults cost again. A
+/// stack that sinks DEEPER into the free list than the working set ever
+/// reaches is the one that is genuinely idle, and its residency is what
+/// accumulates.
+///
+/// The free-list depth is a counter the pool already maintains, so
+/// reading it costs one compare and no syscall. Measured with the same
+/// harness, cycling a working set through the pool:
+///
+///   working set   tenant     no decommit   unconditional   hot-reserve
+///   1 stack       3 pages           2 ns         3257 ns          1 ns
+///   1 stack       544 KiB          38 ns         8751 ns         36 ns
+///   2 stacks      3 pages           1 ns         2540 ns          1 ns
+///   2 stacks      544 KiB          68 ns         8206 ns         69 ns
+///   3 stacks      3 pages           3 ns         2393 ns       2541 ns
+///   8 stacks      544 KiB          81 ns         8756 ns       8257 ns
+///
+/// The tight reuse path — the shape the pool exists for, and the shape
+/// the E9 floor was measured on — returns to the floor exactly. Working
+/// sets larger than the reserve still decommit, so the residency of
+/// genuinely idle stacks is still returned.
+///
+/// ## Why TWO
+///
+/// It matches `CACHE_RETAIN_FLOOR`, and for the same reason: two is the
+/// smallest reserve that lets a workload oscillating around a single
+/// stack avoid thrash, since one stack live plus one cached is the
+/// steady state of a spawn/die loop. The bound on what the reserve
+/// retains is `DECOMMIT_HOT_RESERVE` × (usable + guard) — two
+/// reservations, ~544 KiB at the 256 KiB default — which is a constant,
+/// not a function of how many stacks the pool ever caches. That
+/// constant is the entire residency budget the conditional buys back,
+/// and it is bounded independently of workload.
+pub const DECOMMIT_HOT_RESERVE: u32 = 2;
+
 /// Errors surfaced by `StackPool.acquire` when the pool must grow.
 pub const AcquireError = error{
     /// The anonymous reservation mmap failed (address space or commit
@@ -198,6 +301,7 @@ pub const Stack = struct {
     pub fn top(stack: Stack) usize {
         return @intFromPtr(stack.mapping.ptr) + stack.mapping.len;
     }
+
 };
 
 /// Release the committed pages of `stack` STRICTLY BELOW `stack_pointer`
@@ -331,11 +435,31 @@ fn decommitRange(address: usize, length: usize) void {
 /// Poisoned builds skip it: `poison_on_release` writes a byte to every
 /// page precisely to detect use-after-release, and decommitting the
 /// poison would defeat the check it exists for.
-fn decommitCachedStack(stack: Stack) void {
-    if (poison_on_release) return;
+/// Return the departing tenant's committed pages to the OS as a stack
+/// enters the pool cache, UNLESS the stack is landing inside the hot
+/// reserve — the shallowest `DECOMMIT_HOT_RESERVE` free-list slots,
+/// which a tight spawn/die loop reuses immediately.
+///
+/// `cached_depth` is how many stacks are already on the free list, i.e.
+/// the depth this one is about to occupy. Returns whether the syscall
+/// was actually spent, so `release` can count it.
+///
+/// See `DECOMMIT_HOT_RESERVE` for the measurements behind the policy,
+/// including the two commit-depth instruments that were built and
+/// rejected before this one.
+fn decommitCachedStack(stack: Stack, cached_depth: u32, hot_reserve: u32) bool {
+    // Debug fills the released range with poison precisely to catch
+    // use-after-release, and decommitting the poison would defeat that
+    // check.
+    if (poison_on_release) return false;
     const usable_bytes = stack.usable();
-    if (usable_bytes.len == 0) return;
+    if (usable_bytes.len == 0) return false;
+    // Inside the reserve: this stack is about to be handed straight
+    // back out. Decommitting it would trade a syscall now for refaults
+    // in microseconds and reclaim nothing that stays reclaimed.
+    if (cached_depth < hot_reserve) return false;
     decommitRange(@intFromPtr(usable_bytes.ptr), usable_bytes.len);
+    return true;
 }
 
 /// Intrusive free-list node stored in the first bytes of a cached stack's
@@ -359,6 +483,14 @@ pub const Statistics = struct {
     cached_stack_count: u32,
     /// Current cache cap derived from the high-watermark.
     cache_capacity: u32,
+    /// How many releases have spent a decommit syscall since the pool
+    /// was created (P0-14 round 3).
+    ///
+    /// Exposed so the conditional-decommit cells can assert the SYSCALL
+    /// rather than time it: a timing assertion on a loaded machine is a
+    /// flake, and what the policy is actually about is whether the call
+    /// happens at all.
+    release_decommit_count: u64,
 };
 
 /// Per-scheduler pool of fixed-reservation, guard-paged, lazy-commit fiber
@@ -381,6 +513,22 @@ pub const StackPool = struct {
         /// deterministic) pool is owner-only and pays nothing, preserving the E9
         /// pooled-spawn floor byte-for-byte.
         thread_safe: bool = false,
+        /// How many of the shallowest free-list slots keep their
+        /// residency instead of being decommitted at release
+        /// (P0-14 round 3). Defaults to `DECOMMIT_HOT_RESERVE`, which
+        /// is the measured production policy.
+        ///
+        /// Configurable so the reserve can be varied without rebuilding
+        /// the kernel, which is what makes the A/B in
+        /// `p014_latency_measure.zig` honest: setting this to 0
+        /// reproduces the round-2 UNCONDITIONAL behaviour exactly, so
+        /// the two arms differ in this one policy decision and in
+        /// nothing else — same working set, same tenant depth, same
+        /// cache capacity, same process. An A/B that varied the working
+        /// set instead would be comparing two different amounts of
+        /// mmap/munmap traffic and attributing the difference to the
+        /// decommit.
+        decommit_hot_reserve: u32 = DECOMMIT_HOT_RESERVE,
     };
 
     /// Usable bytes per stack (page-multiple, fixed for the pool's
@@ -398,8 +546,14 @@ pub const StackPool = struct {
     live_stack_count: u32,
     /// High-watermark of `live_stack_count`; the cache cap derives from it.
     live_stack_peak: u32,
+    /// How many releases have spent a decommit syscall (P0-14 round 3).
+    /// Monotonic for the pool's lifetime; `trim` does not reset it.
+    release_decommit_count: u64,
     /// Whether `acquire`/`release`/`trim` take `lock` (see `Options.thread_safe`).
     thread_safe: bool,
+    /// Free-list depth below which `release` skips the decommit syscall
+    /// (see `Options.decommit_hot_reserve`).
+    decommit_hot_reserve: u32,
     /// Spinlock guarding the free list and counters when `thread_safe`
     /// (`std.atomic.Mutex`, kernel convention). Untouched otherwise.
     lock: std.atomic.Mutex,
@@ -416,7 +570,9 @@ pub const StackPool = struct {
             .cached_stack_count = 0,
             .live_stack_count = 0,
             .live_stack_peak = 0,
+            .release_decommit_count = 0,
             .thread_safe = options.thread_safe,
+            .decommit_hot_reserve = options.decommit_hot_reserve,
             .lock = .unlocked,
         };
     }
@@ -577,7 +733,9 @@ pub const StackPool = struct {
             // Return the departing tenant's committed pages to the OS
             // BEFORE writing the free-list node — see
             // `decommitCachedStack` for why the order is load-bearing.
-            decommitCachedStack(stack);
+            if (decommitCachedStack(stack, pool.cached_stack_count, pool.decommit_hot_reserve)) {
+                pool.release_decommit_count += 1;
+            }
             const node: *FreeNode = @ptrCast(@alignCast(stack.usable().ptr));
             node.* = .{ .next = pool.free_list_head };
             pool.free_list_head = node;
@@ -609,6 +767,7 @@ pub const StackPool = struct {
             .live_stack_peak = pool.live_stack_peak,
             .cached_stack_count = pool.cached_stack_count,
             .cache_capacity = pool.cacheCapacity(),
+            .release_decommit_count = pool.release_decommit_count,
         };
     }
 
@@ -1311,21 +1470,31 @@ test "P0-14: a released stack returns its probed pages to the lazy state" {
     var pool = StackPool.init(.{ .usable_size = usable_length });
     defer pool.deinit();
 
-    const stack = try pool.acquire();
+    // A working set LARGER than the hot reserve, so the stack under
+    // measurement sinks past it and is subject to the decommit. The
+    // reserve deliberately retains the shallowest few (P0-14 round 3;
+    // see `DECOMMIT_HOT_RESERVE`), and measuring inside it would be
+    // measuring the exemption rather than the property.
+    const working_set = DECOMMIT_HOT_RESERVE + 1;
+    var held: [DECOMMIT_HOT_RESERVE + 1]Stack = undefined;
+    for (&held) |*slot| slot.* = try pool.acquire();
 
     // Simulate what a probed deep prologue does: touch every page on the
     // way down. This is the residency the regression is made of.
-    const usable_bytes = stack.usable();
-    var offset: usize = 0;
-    while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
-        usable_bytes[offset] = 0xA5;
+    for (held) |stack| {
+        const usable_bytes = stack.usable();
+        var offset: usize = 0;
+        while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
+            usable_bytes[offset] = 0xA5;
+        }
     }
     const footprint_committed = testCurrentPhysFootprint();
 
-    // Release to the CACHE (not a munmap — the cache capacity floor
-    // guarantees at least one retained stack, so this exercises the
-    // retain path the regression lives on).
-    pool.release(stack);
+    // Release the whole set to the CACHE. The releases beyond the
+    // reserve are the ones that must return their pages, and with
+    // `working_set` stacks at least one of them does.
+    var released: usize = 0;
+    while (released < working_set) : (released += 1) pool.release(held[released]);
     const footprint_after_release = testCurrentPhysFootprint();
 
     if (footprint_after_release >= footprint_committed or
@@ -1343,7 +1512,7 @@ test "P0-14: a released stack returns its probed pages to the lazy state" {
         return error.TestUnexpectedResult;
     }
 
-    // And the stack must still WORK when reused: the mapping is intact,
+    // And a stack must still WORK when reused: the mapping is intact,
     // the pages re-fault, and the bytes written are readable.
     const reused = try pool.acquire();
     defer pool.release(reused);
@@ -1355,123 +1524,132 @@ test "P0-14: a released stack returns its probed pages to the lazy state" {
     }
 }
 
-test "P0-14: a SHALLOW tenant's release skips the decommit syscall" {
+test "P0-14: a release into the hot reserve skips the decommit syscall" {
     // The round-3 finding this closes. The round-2 remediation
-    // decommits UNCONDITIONALLY, so every release pays one `madvise`
-    // — including the shallow tenants that dominate spawn/die storms
-    // and are the entire reason the pool's fast path exists.
+    // decommits UNCONDITIONALLY, so every release pays one `madvise` —
+    // including the tight spawn/die reuse path that is the entire
+    // reason the pool exists.
     //
     // Measured on this machine (aarch64-macos, ReleaseFast, 20000
     // cycles at the production 256 KiB default), the madvise cost is a
-    // FIXED SYSCALL FLOOR, not a range walk:
+    // FIXED SYSCALL FLOOR, not a range walk: a tenant that committed
+    // NOTHING still paid 1539 ns, and one that committed 3 pages paid
+    // 2573 ns against a floor of 0 ns. See `DECOMMIT_HOT_RESERVE` for
+    // the full table and for the two commit-depth instruments that
+    // were built and rejected before the free-list-depth gate.
     //
-    //   tenant committed   cycle with decommit
-    //   0 bytes                      1539 ns    <-- nothing to release
-    //   1 page                       1804 ns
-    //   3 pages                      2573 ns
-    //   4 pages                      3103 ns
-    //   256 KiB (all)                8321 ns
-    //
-    // A tenant that committed NOTHING still pays 1539 ns. That is the
-    // shape of the defect: the cost is not proportional to what is
-    // being reclaimed, so a shallow tenant is charged nearly the whole
-    // syscall to reclaim nearly nothing.
-    //
-    // The remedy is to make the call conditional on the DEPARTING
-    // TENANT'S OWN commit depth, which this cell pins by counting
-    // syscalls rather than by timing: a stack whose tenant stayed above
-    // the threshold must be released without one.
+    // Asserted by COUNTING the syscall rather than timing it: a timing
+    // assertion on a loaded machine is a flake, and the policy is about
+    // whether the call happens at all.
     if (poison_on_release) return error.SkipZigTest;
 
     var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
     defer pool.deinit();
 
-    const before = pool.statistics().release_decommit_count;
-
-    // A shallow tenant: three pages near the TOP of the usable range,
-    // which is what an ordinary fiber that never descends deeply
-    // touches.
-    const stack = try pool.acquire();
-    const usable_bytes = stack.usable();
-    const page = std.heap.pageSize();
-    var touched: usize = 0;
-    while (touched < 3) : (touched += 1) {
-        usable_bytes[usable_bytes.len - 1 - touched * page] = 0xA5;
+    // A working set that fits inside the reserve: acquire one, drive it
+    // to a real depth, release. Repeated, this is the spawn/die storm
+    // shape, and every release lands at free-list depth 0 or 1.
+    var round: usize = 0;
+    while (round < 8) : (round += 1) {
+        const stack = try pool.acquire();
+        const usable_bytes = stack.usable();
+        var offset: usize = 0;
+        while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
+            usable_bytes[usable_bytes.len - 1 - offset] = 0xA5;
+        }
+        pool.release(stack);
     }
-    pool.release(stack);
 
-    const after = pool.statistics().release_decommit_count;
-    if (after != before) {
+    const spent = pool.statistics().release_decommit_count;
+    if (spent != 0) {
         std.debug.print(
-            "\n=== P0-14 SHALLOW TENANT CHARGED THE FULL DECOMMIT ===\n" ++
-                "a tenant that committed 3 pages of a {d}-byte stack paid {d} decommit\n" ++
-                "syscall(s) on release. The measured cost of that syscall is a fixed\n" ++
-                "~1539 ns floor independent of how much is being reclaimed, so charging\n" ++
-                "it to shallow reuse-path tenants makes the pool a PESSIMIZATION against\n" ++
-                "the fresh-mmap path it exists to avoid.\n",
-            .{ usable_bytes.len, after - before },
+            "\n=== P0-14 HOT-RESERVE RELEASE CHARGED THE FULL DECOMMIT ===\n" ++
+                "8 spawn/die cycles over a working set of ONE stack spent {d} decommit\n" ++
+                "syscall(s). Every one of those releases lands inside the hot reserve\n" ++
+                "and is handed straight back out, so the syscall reclaims pages that\n" ++
+                "are re-faulted microseconds later — pure loss, on the path whose\n" ++
+                "design invariant is zero syscalls (the E9 8.99 ns floor).\n",
+            .{spent},
         );
         return error.TestUnexpectedResult;
     }
 }
 
-test "P0-14: a DEEP tenant's release still decommits" {
+test "P0-14: a release BEYOND the hot reserve still decommits" {
     // The other half, and the half that must not regress: the RSS
-    // remediation only works if the tenants that actually commit deep
-    // depth still hand their pages back. A conditional decommit that
-    // never fires is the original defect with extra steps.
+    // remediation only works if stacks that sink past the reserve — the
+    // genuinely idle ones, whose residency is what accumulates — still
+    // hand their pages back. A conditional decommit that never fires is
+    // the original defect with extra steps.
     if (poison_on_release) return error.SkipZigTest;
 
     var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
     defer pool.deinit();
 
-    const before = pool.statistics().release_decommit_count;
-
-    // A deep tenant: every page of the usable range, which is what a
-    // probed prologue produces when it descends the whole stack.
-    const stack = try pool.acquire();
-    const usable_bytes = stack.usable();
-    var offset: usize = 0;
-    while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
-        usable_bytes[usable_bytes.len - 1 - offset] = 0xA5;
+    // Build a live set large enough that the cache capacity admits more
+    // than the reserve, then release them all. The first
+    // `DECOMMIT_HOT_RESERVE` releases land inside the reserve; every
+    // one after that lands beyond it and must decommit.
+    const live_count = 8;
+    var held: [live_count]Stack = undefined;
+    for (&held) |*slot| slot.* = try pool.acquire();
+    for (held) |stack| {
+        const usable_bytes = stack.usable();
+        var offset: usize = 0;
+        while (offset < usable_bytes.len) : (offset += std.heap.pageSize()) {
+            usable_bytes[usable_bytes.len - 1 - offset] = 0xA5;
+        }
     }
-    pool.release(stack);
 
-    try testing.expectEqual(before + 1, pool.statistics().release_decommit_count);
+    var released: usize = 0;
+    while (released < live_count) : (released += 1) {
+        pool.release(held[released]);
+    }
+
+    // Cache capacity at peak 8 is 8/2 = 4, so 4 stacks are cached and 4
+    // are unmapped. Of the 4 cached, the first 2 land in the reserve
+    // and the next 2 beyond it.
+    const spent = pool.statistics().release_decommit_count;
+    try testing.expect(spent > 0);
+    try testing.expectEqual(
+        pool.statistics().cached_stack_count - DECOMMIT_HOT_RESERVE,
+        @as(u32, @intCast(spent)),
+    );
 }
 
-test "P0-14: the commit-depth watermark survives an intervening reuse" {
-    // The watermark is per-STACK state on a mapping the pool hands out
-    // repeatedly, so it has to be re-armed at ACQUIRE. If it were only
-    // written once, a deep tenant would leave the mark cleared and
-    // every later shallow tenant of the same mapping would inherit
-    // "deep" and pay the syscall forever — the unconditional behaviour,
-    // reached by accident.
+test "P0-14: the reserve is a CONSTANT, not a fraction of the cache" {
+    // What bounds the residency the conditional buys back. If the
+    // reserve scaled with the cache, a workload with a large peak would
+    // retain proportionally more and the remediation would weaken
+    // exactly where it is most needed.
+    //
+    // Driving the peak up by 4x must leave the retained set the same
+    // size: every additional cached stack beyond the reserve pays.
     if (poison_on_release) return error.SkipZigTest;
 
-    var pool = StackPool.init(.{ .usable_size = 256 * 1024 });
-    defer pool.deinit();
+    var small_pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    defer small_pool.deinit();
+    var large_pool = StackPool.init(.{ .usable_size = 256 * 1024 });
+    defer large_pool.deinit();
 
-    // Round 1: deep. Decommits.
-    const deep = try pool.acquire();
-    const deep_bytes = deep.usable();
-    var offset: usize = 0;
-    while (offset < deep_bytes.len) : (offset += std.heap.pageSize()) {
-        deep_bytes[deep_bytes.len - 1 - offset] = 0xA5;
+    for ([_]struct { pool: *StackPool, live: usize }{
+        .{ .pool = &small_pool, .live = 8 },
+        .{ .pool = &large_pool, .live = 32 },
+    }) |arm| {
+        var held: [32]Stack = undefined;
+        var index: usize = 0;
+        while (index < arm.live) : (index += 1) held[index] = try arm.pool.acquire();
+        index = 0;
+        while (index < arm.live) : (index += 1) arm.pool.release(held[index]);
+
+        // Whatever the cache ended up holding, exactly
+        // DECOMMIT_HOT_RESERVE of it was retained without a syscall.
+        const statistics = arm.pool.statistics();
+        try testing.expectEqual(
+            statistics.cached_stack_count - DECOMMIT_HOT_RESERVE,
+            @as(u32, @intCast(statistics.release_decommit_count)),
+        );
     }
-    const before_deep = pool.statistics().release_decommit_count;
-    pool.release(deep);
-    try testing.expectEqual(before_deep + 1, pool.statistics().release_decommit_count);
-
-    // Round 2: the SAME mapping comes back off the free list, and its
-    // tenant is shallow. It must not pay.
-    const shallow = try pool.acquire();
-    try testing.expectEqual(@intFromPtr(deep.mapping.ptr), @intFromPtr(shallow.mapping.ptr));
-    const shallow_bytes = shallow.usable();
-    shallow_bytes[shallow_bytes.len - 1] = 0x5C;
-    const before_shallow = pool.statistics().release_decommit_count;
-    pool.release(shallow);
-    try testing.expectEqual(before_shallow, pool.statistics().release_decommit_count);
 }
 
 test "P0-14: the release decommit preserves the free-list node it writes" {
