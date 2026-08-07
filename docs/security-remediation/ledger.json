@@ -5288,7 +5288,17 @@
           "cwd": "/Users/bcardarella/projects/zap"
         }
       ],
-      "evidence": [],
+      "evidence": [
+        {
+          "id": "P0-14-EV-SWEEP-R7",
+          "kind": "measurement",
+          "uri": "docs/security-remediation/evidence/p0-14/probe-operand-sweep.txt",
+          "tool": "tools/p014_probe_operand_sweep.py",
+          "fixture": "tools/p014_frame_fixture.zig",
+          "captured_at": "2026-08-07",
+          "summary": "The 16-cell probe-operand emission sweep RE-RUN under the round-7 tightened rule, over the fork's frame_fixture_source verbatim, on every admitted target at every optimize mode. MEASURED: every cell keeps at least two operands in the ADMITTED classes, so no target/mode combination loses its probed classification; both newly-rejecting columns (probe-shaped bare-indexed, and negative with sub-stride magnitude or a scale other than 1) are ZERO in all sixteen cells. Totals empty=401 neg=63 neg+idx=9 | bare-idx=0 neg-bad=0 positive=1601. Two runs, byte-identical. The classifier is written from the AT&T operand grammar INDEPENDENTLY of both Zig implementations, so a disagreement between the sweep and a recogniser would show rather than cancel. CORRECTION: x86_64-linux-gnu Debug's POSITIVE column reads 589 against the 980 round 6 recorded; the round-6 count did not gate on probe SHAPE before classifying the displacement, so it swept ordinary indexed SP loads and stores into that bucket. Positive operands are rejected under both rules, so the rule's cost is unaffected."
+        }
+      ],
       "matrix": {
         "specification_status": "pending",
         "required_values": {

@@ -3416,7 +3416,7 @@ test "P0-14 gate: a zero-init store at a positive offset does not launder an unb
 //   aarch64-linux-gnu ReleaseSafe     4    0        0 |        0        0         0
 //   aarch64-linux-gnu ReleaseFast     4    0        0 |        0        0         0
 //   aarch64-linux-gnu ReleaseSmall    4    0        0 |        0        0         0
-//   x86_64-linux-gnu  Debug           5   63        9 |        0        0       980
+//   x86_64-linux-gnu  Debug           5   63        9 |        0        0       589
 //   x86_64-linux-gnu  ReleaseSafe     2    0        0 |        0        0         0
 //   x86_64-linux-gnu  ReleaseFast     2    0        0 |        0        0         0
 //   x86_64-linux-gnu  ReleaseSmall    2    0        0 |        0        0         0
@@ -3424,6 +3424,7 @@ test "P0-14 gate: a zero-init store at a positive offset does not launder an unb
 //   x86-linux-gnu     ReleaseSafe     3    0        0 |        0        0         0
 //   x86-linux-gnu     ReleaseFast     2    0        0 |        0        0         0
 //   x86-linux-gnu     ReleaseSmall    2    0        0 |        0        0         0
+//   TOTAL                           401   63        9 |        0        0      1601
 //
 // MEASURED, not assumed: every one of the sixteen cells keeps at least
 // two accesses in the admitted classes, so NO target/mode combination
@@ -3432,6 +3433,15 @@ test "P0-14 gate: a zero-init store at a positive offset does not launder an unb
 // terminates are not emitted by any admitted backend today, which is
 // what makes the tightening free on real output and why the cells that
 // pin it are synthetic listings rather than compiler output.
+//
+// One figure MOVED against the round-6 table and is published as
+// measured rather than carried forward: x86_64-linux-gnu Debug's
+// POSITIVE column reads 589 here against the 980 round 6 recorded. The
+// round-6 count came from a classifier that did not gate on probe SHAPE
+// before counting the displacement class, so it swept ordinary indexed
+// loads and stores off SP into the positive bucket. The column that the
+// rule's cost depends on is unaffected — positive operands are rejected
+// under both rules — but the number is corrected rather than restated.
 //
 // The x86_64 Debug row is the one that proves the negative-with-index
 // arm is load-bearing rather than lenient: its 9 `-0x1000(%rsp,%rax)`
