@@ -104,6 +104,166 @@ fn resolveRepositoryRoot(allocator: std.mem.Allocator) ![:0]u8 {
     return std.Io.Dir.cwd().realPathFileAlloc(std.Options.debug_io, ".", allocator);
 }
 
+// ---------------------------------------------------------------------------
+// Verdict cache
+// ---------------------------------------------------------------------------
+//
+// The gate compiles the 7.7 MB concurrency-kernel object from source and
+// disassembles it. Measured on this machine: ~25 s to compile (the Zig
+// compiler does NOT cache this build — three consecutive identical
+// invocations against a stable `--cache-dir` took 23.6 s, 32.8 s, and
+// 32.1 s) plus ~11 s to disassemble a 232576-line listing. That is ~36 s
+// added to EVERY `zig build test`, on a gate whose answer changes only
+// when the kernel sources or the compiler change.
+//
+// So the VERDICT is cached against a digest of everything that can
+// change it, and the expensive work runs only on a miss.
+//
+// ## Why caching a verdict here is sound
+//
+// The temptation with a slow security gate is to weaken it. This does
+// not: on a miss it performs exactly the work it always did and reaches
+// the answer the same way. Only the recomputation is skipped, and only
+// when the inputs are byte-identical.
+//
+// The key covers, and must cover, every input to the verdict:
+//
+//   * every `.zig` file in the kernel unit's directory — the unit is
+//     self-contained (no `@import` escapes `src/runtime/concurrency`),
+//     verified by a cell below so the closure claim cannot rot;
+//   * the COMPILER BINARY's own digest — a compiler change is exactly
+//     the case the gate exists to catch (a backend that stops emitting
+//     probes), and a key blind to it would serve a stale PASS across
+//     precisely that regression;
+//   * the optimize mode and the stack-check flag, the two knobs that
+//     decide what gets emitted;
+//   * this gate file's own source — a decoder change (the `mov sp`
+//     work above is one) alters the verdict without touching any other
+//     input, and a key blind to it would serve a verdict the current
+//     analysis never produced;
+//   * a format version, so a change to what is STORED invalidates
+//     mechanically rather than by remembering to bump something.
+//
+// A miss on any of those recompiles. The failure mode of a
+// too-CONSERVATIVE key is a slow run; of a too-loose one, a false PASS —
+// so anything doubtful goes in.
+//
+// Only a PASS is cached. A failing verdict re-runs every time: a gate
+// that remembered a failure would report violations without the listing
+// that produced them, and the report is the useful part.
+
+/// Bumped when the stored format changes, so old entries miss rather
+/// than deserialize into something they no longer mean.
+const verdict_cache_format_version = "p0-14-gate-v1";
+
+/// Where the cached verdict lives: under `.zig-cache`, which is already
+/// git-ignored and already the tree's build-artifact location.
+const verdict_cache_relative_dir = ".zig-cache/p0-14-fiber-stack-probing-gate";
+
+/// Hex SHA-256 of the gate's inputs — see the block comment for what
+/// goes in and why each ingredient is load-bearing.
+fn computeInputDigest(
+    allocator: std.mem.Allocator,
+    repository_root: []const u8,
+    zig_executable: []const u8,
+) ![64]u8 {
+    const io = std.testing.io;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+
+    hasher.update(verdict_cache_format_version);
+    hasher.update(gate_optimize_mode);
+    hasher.update("-fstack-check");
+    // The stride the verdict is evaluated against.
+    hasher.update(std.mem.asBytes(&probe_stride_bytes));
+
+    // This gate file's own source: the analysis IS an input.
+    hasher.update(@embedFile("fiber_stack_probing_gate_test.zig"));
+
+    // The compiler binary. Digesting the whole file (193 MB) measured
+    // 0.4 s — cheap next to the 36 s it guards, and unlike mtime it
+    // cannot be fooled by a rebuild that produces different code.
+    {
+        const compiler_bytes = try std.Io.Dir.cwd().readFileAlloc(io, zig_executable, allocator, .unlimited);
+        defer allocator.free(compiler_bytes);
+        hasher.update(compiler_bytes);
+    }
+
+    // Every kernel source, in a DETERMINISTIC order: directory iteration
+    // order is a filesystem detail, and hashing in it would produce a
+    // different digest for identical inputs on a different machine —
+    // which is only a spurious miss, but a name-sorted walk costs
+    // nothing and removes the question.
+    const kernel_directory_path = try std.fs.path.join(allocator, &.{
+        repository_root,
+        kernel_unit_relative_dir,
+    });
+    defer allocator.free(kernel_directory_path);
+
+    var kernel_directory = try std.Io.Dir.cwd().openDir(io, kernel_directory_path, .{ .iterate = true });
+    defer kernel_directory.close(io);
+
+    var source_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (source_names.items) |name| allocator.free(name);
+        source_names.deinit(allocator);
+    }
+    var directory_iterator = kernel_directory.iterate();
+    while (try directory_iterator.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        try source_names.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    std.mem.sort([]u8, source_names.items, {}, struct {
+        fn byName(_: void, left: []u8, right: []u8) bool {
+            return std.mem.lessThan(u8, left, right);
+        }
+    }.byName);
+
+    for (source_names.items) |name| {
+        hasher.update(name);
+        const source_bytes = try kernel_directory.readFileAlloc(io, name, allocator, .unlimited);
+        defer allocator.free(source_bytes);
+        hasher.update(source_bytes);
+    }
+
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    var hex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&hex, "{x}", .{&digest}) catch unreachable;
+    return hex;
+}
+
+/// Whether a PASS is already recorded for `digest`.
+fn cachedPassExists(allocator: std.mem.Allocator, repository_root: []const u8, digest: [64]u8) bool {
+    const io = std.testing.io;
+    const marker_path = std.fs.path.join(allocator, &.{
+        repository_root,
+        verdict_cache_relative_dir,
+        &digest,
+    }) catch return false;
+    defer allocator.free(marker_path);
+    const contents = std.Io.Dir.cwd().readFileAlloc(io, marker_path, allocator, .limited(64)) catch return false;
+    defer allocator.free(contents);
+    return std.mem.eql(u8, std.mem.trim(u8, contents, " \n\r"), "pass");
+}
+
+/// Record a PASS for `digest`. Best-effort: a cache that cannot be
+/// written costs time on the next run and nothing else, so every failure
+/// here is swallowed rather than turned into a gate failure.
+fn recordPass(allocator: std.mem.Allocator, repository_root: []const u8, digest: [64]u8) void {
+    const io = std.testing.io;
+    const cache_directory_path = std.fs.path.join(allocator, &.{
+        repository_root,
+        verdict_cache_relative_dir,
+    }) catch return;
+    defer allocator.free(cache_directory_path);
+    std.Io.Dir.cwd().createDirPath(io, cache_directory_path) catch return;
+
+    var cache_directory = std.Io.Dir.cwd().openDir(io, cache_directory_path, .{}) catch return;
+    defer cache_directory.close(io);
+    cache_directory.writeFile(io, .{ .sub_path = &digest, .data = "pass" }) catch return;
+}
+
 /// Compile the concurrency-kernel unit to an object, returning its
 /// path (owned by the caller, inside `tmp`).
 fn buildKernelObject(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
@@ -677,6 +837,19 @@ test "P0-14 gate: no fiber-executed function steps SP past the guard unprobed" {
     }
     const allocator = std.testing.allocator;
 
+    const repository_root = try resolveRepositoryRoot(allocator);
+    defer allocator.free(repository_root);
+    const zig_executable = try resolveZigExecutable(allocator);
+    defer allocator.free(zig_executable);
+
+    // The ~36 s compile+disassemble runs only when something that can
+    // change the verdict has changed. See the verdict-cache block
+    // comment for what the digest covers and why each ingredient is
+    // load-bearing; on a miss the gate does exactly the work it always
+    // did.
+    const input_digest = try computeInputDigest(allocator, repository_root, zig_executable);
+    if (cachedPassExists(allocator, repository_root, input_digest)) return;
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -689,7 +862,13 @@ test "P0-14 gate: no fiber-executed function steps SP past the guard unprobed" {
     var violations = try findGuardViolations(allocator, listing);
     defer violations.deinit(allocator);
 
-    if (violations.items.len == 0) return;
+    if (violations.items.len == 0) {
+        // Only a PASS is recorded. A failing verdict re-runs every time
+        // so the report always arrives with the listing that produced
+        // it.
+        recordPass(allocator, repository_root, input_digest);
+        return;
+    }
 
     std.debug.print(
         "\n=== P0-14 STACK-CLASH GATE: {d} unprobed over-guard SP steps in the concurrency-kernel object ===\n" ++
@@ -824,6 +1003,156 @@ test "P0-14 gate: a probed prologue passes and an unprobed one fails" {
     var small_violations = try findGuardViolations(allocator, small_listing);
     defer small_violations.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), small_violations.items.len);
+}
+
+test "P0-14 gate: the kernel unit imports nothing outside its own directory" {
+    // The verdict cache keys on every `.zig` file in
+    // `src/runtime/concurrency`, which is only the complete input set
+    // while the unit is SELF-CONTAINED. If a kernel source ever gained
+    // an `@import("../something.zig")`, that file would be outside the
+    // digest and a change to it would serve a STALE PASS — a security
+    // gate reporting a verdict for code that is no longer there.
+    //
+    // The claim is therefore checked rather than assumed, and checked
+    // cheaply (a text scan of 37 small files, no compile), so it cannot
+    // rot silently the way the comment alone would.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const repository_root = try resolveRepositoryRoot(allocator);
+    defer allocator.free(repository_root);
+    const kernel_directory_path = try std.fs.path.join(allocator, &.{
+        repository_root,
+        kernel_unit_relative_dir,
+    });
+    defer allocator.free(kernel_directory_path);
+
+    var kernel_directory = try std.Io.Dir.cwd().openDir(io, kernel_directory_path, .{ .iterate = true });
+    defer kernel_directory.close(io);
+
+    var escaping_imports: usize = 0;
+    var scanned_files: usize = 0;
+    var directory_iterator = kernel_directory.iterate();
+    while (try directory_iterator.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        const source = try kernel_directory.readFileAlloc(io, entry.name, allocator, .unlimited);
+        defer allocator.free(source);
+        scanned_files += 1;
+
+        var search_from: usize = 0;
+        while (std.mem.indexOfPos(u8, source, search_from, "@import(\"")) |import_at| {
+            const path_start = import_at + "@import(\"".len;
+            const path_end = std.mem.indexOfScalarPos(u8, source, path_start, '"') orelse break;
+            const imported = source[path_start..path_end];
+            search_from = path_end;
+            // `std` and `builtin` are compiler-provided, not files in
+            // the tree; a plain relative name stays in this directory.
+            if (std.mem.eql(u8, imported, "std") or std.mem.eql(u8, imported, "builtin")) continue;
+            if (std.mem.indexOf(u8, imported, "/") == null) continue;
+            std.debug.print(
+                "\n=== P0-14 GATE CACHE: {s} imports `{s}`, outside the kernel unit ===\n" ++
+                    "The verdict cache digests only `{s}`, so a change to that file would\n" ++
+                    "serve a STALE PASS. Add its directory to `computeInputDigest`.\n",
+                .{ entry.name, imported, kernel_unit_relative_dir },
+            );
+            escaping_imports += 1;
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), escaping_imports);
+    // Non-vacuous: a broken path or an empty directory would otherwise
+    // report zero escapes just as happily.
+    try std.testing.expect(scanned_files >= 10);
+}
+
+test "P0-14 gate: the verdict cache key covers the compiler, sources, and the analysis" {
+    // The cache is only sound while its key moves whenever the verdict
+    // can. Each ingredient here is one whose OMISSION would produce a
+    // stale PASS across exactly the regression the gate exists to
+    // catch, so each is perturbed and the digest must change.
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const repository_root = try resolveRepositoryRoot(allocator);
+    defer allocator.free(repository_root);
+    const zig_executable = try resolveZigExecutable(allocator);
+    defer allocator.free(zig_executable);
+
+    const baseline = try computeInputDigest(allocator, repository_root, zig_executable);
+
+    // Stable: the same inputs give the same digest. Without this, every
+    // comparison below would "pass" trivially on a digest that was
+    // simply random.
+    const repeated = try computeInputDigest(allocator, repository_root, zig_executable);
+    try std.testing.expectEqualSlices(u8, &baseline, &repeated);
+
+    // A KERNEL SOURCE change moves the digest. Perturbed in a scratch
+    // copy of the tree rather than in place, so a failure here cannot
+    // leave the real sources modified.
+    var scratch = std.testing.tmpDir(.{});
+    defer scratch.cleanup();
+    // Sentinel-terminated on purpose: `realPathFileAlloc` returns a
+    // `dupeZ` allocation, and `allocator.free` must see the sentinel in
+    // the slice type to release the full buffer (the same convention
+    // `resolveRepositoryRoot` documents above; typing this `[]u8` frees
+    // one byte short and the test allocator reports a size mismatch).
+    const scratch_root: [:0]u8 = try scratch.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(scratch_root);
+
+    const scratch_kernel_path = try std.fs.path.join(allocator, &.{ scratch_root, kernel_unit_relative_dir });
+    defer allocator.free(scratch_kernel_path);
+    try std.Io.Dir.cwd().createDirPath(io, scratch_kernel_path);
+
+    const real_kernel_path = try std.fs.path.join(allocator, &.{ repository_root, kernel_unit_relative_dir });
+    defer allocator.free(real_kernel_path);
+    var real_kernel = try std.Io.Dir.cwd().openDir(io, real_kernel_path, .{ .iterate = true });
+    defer real_kernel.close(io);
+    var scratch_kernel = try std.Io.Dir.cwd().openDir(io, scratch_kernel_path, .{});
+    defer scratch_kernel.close(io);
+
+    var copy_iterator = real_kernel.iterate();
+    while (try copy_iterator.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        const source = try real_kernel.readFileAlloc(io, entry.name, allocator, .unlimited);
+        defer allocator.free(source);
+        try scratch_kernel.writeFile(io, .{ .sub_path = entry.name, .data = source });
+    }
+
+    const scratch_baseline = try computeInputDigest(allocator, scratch_root, zig_executable);
+
+    const original = try scratch_kernel.readFileAlloc(io, kernel_root_basename, allocator, .unlimited);
+    defer allocator.free(original);
+    const perturbed = try std.fmt.allocPrint(allocator, "{s}\n// P0-14 cache-key probe\n", .{original});
+    defer allocator.free(perturbed);
+    try scratch_kernel.writeFile(io, .{ .sub_path = kernel_root_basename, .data = perturbed });
+
+    const after_source_change = try computeInputDigest(allocator, scratch_root, zig_executable);
+    try std.testing.expect(!std.mem.eql(u8, &scratch_baseline, &after_source_change));
+
+    // A COMPILER change moves the digest — the case a mtime- or
+    // version-string-keyed cache would miss, and the one that matters
+    // most: a backend that stops emitting probes is precisely what this
+    // gate is for.
+    const scratch_compiler_path = try std.fs.path.join(allocator, &.{ scratch_root, "pretend-zig" });
+    defer allocator.free(scratch_compiler_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = scratch_compiler_path, .data = "not the real compiler" });
+    const after_compiler_change = try computeInputDigest(allocator, scratch_root, scratch_compiler_path);
+    try std.testing.expect(!std.mem.eql(u8, &scratch_baseline, &after_compiler_change));
+    try std.testing.expect(!std.mem.eql(u8, &after_source_change, &after_compiler_change));
+
+    // And the ANALYSIS itself is in the key: this file's source is
+    // hashed, so a decoder change (the `mov sp` work is exactly one)
+    // invalidates rather than serving a verdict the current analysis
+    // never produced. Asserted by construction — the digest above
+    // consumed `@embedFile` of this file — and pinned here so deleting
+    // that line fails a test rather than passing silently.
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        @embedFile("fiber_stack_probing_gate_test.zig"),
+        "hasher.update(@embedFile(\"fiber_stack_probing_gate_test.zig\"));",
+    ) != null);
 }
 
 test "P0-14 gate: the `mov sp, xN` dynamic frame is caught" {
