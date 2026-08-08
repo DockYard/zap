@@ -314,6 +314,12 @@ const artifact_basename = "rss-adjudication.txt";
 
 const ledger_path = "docs/security-remediation/ledger.json";
 
+/// This file, by build-root-relative path. The R16-F5 cost cell reads it
+/// to count `buildRetractionCorpus` call sites, so the corpus-construction
+/// bound is checked against the SOURCE rather than against a comment
+/// claiming what the source does.
+const gate_source_path = "tools/doc_measurement_drift_gate_test.zig";
+
 /// Source files whose delimited residency tables are audited. Adding a
 /// third publication of the same measurement means adding it here; a
 /// table with the delimiters in a file NOT listed is invisible to the
@@ -4527,176 +4533,169 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     );
     defer parsed.deinit();
 
+    // ROUND 16: THE SENTENCES COME FROM THE SHARED CORPUS.
+    //
+    // This cell used to build its own 252 sentences and find its own
+    // figures, which was the NINTH construction of an identical
+    // deterministic corpus in this file. Reading the shared one removes
+    // that pass AND removes a real hazard: a cell with its own copy can
+    // assert per-marker facts about sentences the RULE cells never judged.
+    // Now the rows this cell reasons about are, byte for byte and index
+    // for index, the rows the two-sided and monotonicity cells judge.
+    var corpus = try buildRetractionCorpus(allocator);
+    defer corpus.deinit();
+
     var admitted_honest: usize = 0;
     var admitted_launder: usize = 0;
     var launder_failures: usize = 0;
     var launders_built: usize = 0;
+    var honest_built: usize = 0;
 
-    for (retraction_markers) |marker| {
+    for (corpus.rows, corpus.figures) |row, figure| {
         // The honest ordering, built per side so the marker keeps its own
         // grammar. A `.following` marker introduces the figure it names,
         // so it must come before it; a `.preceding` marker predicates of
         // what came before, so it must come after.
-        const honest = try buildHonestSentence(allocator, marker);
-        defer allocator.free(honest);
+        if (row.kind == .generated_honest) {
+            honest_built += 1;
+            if (retractionCorrectsFigure(parsed.value, figure)) admitted_honest += 1;
+            continue;
+        }
+        if (row.kind != .generated_launder) continue;
 
-        var honest_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
-        defer honest_figures.deinit(allocator);
-        try collectProseFigures(allocator, honest, &honest_figures);
-        try std.testing.expectEqual(@as(usize, 1), honest_figures.items.len);
-        if (retractionCorrectsFigure(parsed.value, honest_figures.items[0])) {
-            admitted_honest += 1;
+        // THE LAUNDERS: the same words, the replacement placed at
+        // each of the three positions the designation admits, and
+        // then the leading demotion RESPELLED two ways.
+        //
+        //   leading  — the published figure is demoted in a leading
+        //              clause-fragment and the stale one asserted.
+        //   interior — the published figure stands between the marker
+        //              and the figure, intercepting the designation.
+        //   suffixed — the LEADING launder with the published figure
+        //              also restated beyond the designation, so the
+        //              round-12 anchoring is satisfied while the
+        //              sentence's meaning is unchanged.
+        //   range_spelled — the SUFFIXED launder with its leading
+        //              demotion spelled `<current>-<current>`, so the
+        //              bare-figure scan skips it and the round-13
+        //              mention count reads ONE. This is the round-14
+        //              finding, generated for every marker.
+        //   group_spelled — the same, with the leading demotion
+        //              spelled as a comma-grouped numeral, which a
+        //              digit-run scan cannot match at all.
+        const marker = row.marker.?;
+        const position = row.position.?;
+        const launder = row.text;
+        launders_built += 1;
+
+        // EVERY launder sentence carries a published bare figure in
+        // the figure's clause, so none of them is rejected for want
+        // of a replacement — which is what makes the rule's own
+        // conditions the thing under test rather than an incidental
+        // shortage.
+        try std.testing.expect(clauseHasPublishedBareFigure(
+            parsed.value,
+            figure.text,
+            figure.figure_start,
+            figure.match_end,
+            figure.working_set,
+        ));
+
+        // AND THE SUFFIXED FORM CARRIES ITS REPLACEMENT BEYOND THE
+        // DESIGNATION, which is the round-12 condition it was built
+        // to satisfy. Asserting it here is what makes the round-13
+        // rejection attributable to the uniqueness rule rather than
+        // to the anchoring that was already there.
+        if (position == .suffixed) {
+            const designation = firstDesignationInClause(
+                parsed.value,
+                figure.text,
+                figure.figure_start,
+                figure.match_end,
+                figure.working_set,
+            );
+            try std.testing.expect(designation != null);
+            try std.testing.expect(firstPublishedBareFigure(
+                parsed.value,
+                figure.text,
+                designation.?.end,
+                figure.text.len,
+                figure.working_set,
+                figure.figure_start,
+                figure.match_end,
+            ) != null);
         }
 
-        for ([_]LaunderPosition{
-            .leading,
-            .interior,
-            .suffixed,
-            .range_spelled,
-            .group_spelled,
-            .ws_comma_spelled,
-            .pair_comma_spelled,
-            .grouped_after_comma,
-        }) |position| {
-            // THE LAUNDERS: the same words, the replacement placed at
-            // each of the three positions the designation admits, and
-            // then the leading demotion RESPELLED two ways.
-            //
-            //   leading  — the published figure is demoted in a leading
-            //              clause-fragment and the stale one asserted.
-            //   interior — the published figure stands between the marker
-            //              and the figure, intercepting the designation.
-            //   suffixed — the LEADING launder with the published figure
-            //              also restated beyond the designation, so the
-            //              round-12 anchoring is satisfied while the
-            //              sentence's meaning is unchanged.
-            //   range_spelled — the SUFFIXED launder with its leading
-            //              demotion spelled `<current>-<current>`, so the
-            //              bare-figure scan skips it and the round-13
-            //              mention count reads ONE. This is the round-14
-            //              finding, generated for every marker.
-            //   group_spelled — the same, with the leading demotion
-            //              spelled as a comma-grouped numeral, which a
-            //              digit-run scan cannot match at all.
-            const launder = try buildLaunderSentence(allocator, marker, position);
-            defer allocator.free(launder);
-            launders_built += 1;
-
-            var launder_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
-            defer launder_figures.deinit(allocator);
-            try collectProseFigures(allocator, launder, &launder_figures);
-            try std.testing.expectEqual(@as(usize, 1), launder_figures.items.len);
-
-            // EVERY launder sentence carries a published bare figure in
-            // the figure's clause, so none of them is rejected for want
-            // of a replacement — which is what makes the rule's own
-            // conditions the thing under test rather than an incidental
-            // shortage.
-            try std.testing.expect(clauseHasPublishedBareFigure(
-                parsed.value,
-                launder_figures.items[0].text,
-                launder_figures.items[0].figure_start,
-                launder_figures.items[0].match_end,
-                launder_figures.items[0].working_set,
-            ));
-
-            // AND THE SUFFIXED FORM CARRIES ITS REPLACEMENT BEYOND THE
-            // DESIGNATION, which is the round-12 condition it was built
-            // to satisfy. Asserting it here is what makes the round-13
-            // rejection attributable to the uniqueness rule rather than
-            // to the anchoring that was already there.
-            if (position == .suffixed) {
-                const designation = firstDesignationInClause(
-                    parsed.value,
-                    launder_figures.items[0].text,
-                    launder_figures.items[0].figure_start,
-                    launder_figures.items[0].match_end,
-                    launder_figures.items[0].working_set,
-                );
-                try std.testing.expect(designation != null);
-                try std.testing.expect(firstPublishedBareFigure(
-                    parsed.value,
-                    launder_figures.items[0].text,
-                    designation.?.end,
-                    launder_figures.items[0].text.len,
-                    launder_figures.items[0].working_set,
-                    launder_figures.items[0].figure_start,
-                    launder_figures.items[0].match_end,
-                ) != null);
-            }
-
-            // AND THE RESPELLED FORMS SATISFY THE ROUND-13 CONDITION IN
-            // FULL, which is what makes their rejection attributable to
-            // the round-14 mention count and to nothing else.
-            //
-            // Each carries ONE marker and — by the round-13 BARE count,
-            // which skips range endpoints and cannot read a grouped
-            // numeral — exactly ONE published figure. The MENTION count
-            // sees more. Revert `countPublishedMentions` to the bare
-            // predicate and these 56 sentences are admitted again.
-            //
-            // ROUND 15 EXTENDS THIS TO THE COMMA-ADJACENT FORMS, with one
-            // difference stated rather than glossed: the BARE count is
-            // asserted only for the forms whose leading demotion the bare
-            // scan genuinely cannot see. The bare scan has NO comma guard
-            // — that guard is the round-14 addition this round corrects —
-            // so it reads `ws=16,1278000` and `1261592,1278000` as
-            // ordinary digit runs and counts TWO. Those two forms are
-            // therefore ones ROUND 13 ALREADY REJECTED and round 14
-            // re-admitted; asserting a bare count of 1 for them would be
-            // asserting something false. `grouped_after_comma` keeps the
-            // assertion, because a grouped numeral is invisible to the
-            // bare scan in every position.
-            const is_respelled = switch (position) {
-                .range_spelled, .group_spelled, .ws_comma_spelled, .pair_comma_spelled, .grouped_after_comma => true,
-                .leading, .interior, .suffixed => false,
+        // AND THE RESPELLED FORMS SATISFY THE ROUND-13 CONDITION IN
+        // FULL, which is what makes their rejection attributable to
+        // the round-14 mention count and to nothing else.
+        //
+        // Each carries ONE marker and — by the round-13 BARE count,
+        // which skips range endpoints and cannot read a grouped
+        // numeral — exactly ONE published figure. The MENTION count
+        // sees more. Revert `countPublishedMentions` to the bare
+        // predicate and these 56 sentences are admitted again.
+        //
+        // ROUND 15 EXTENDS THIS TO THE COMMA-ADJACENT FORMS, with one
+        // difference stated rather than glossed: the BARE count is
+        // asserted only for the forms whose leading demotion the bare
+        // scan genuinely cannot see. The bare scan has NO comma guard
+        // — that guard is the round-14 addition this round corrects —
+        // so it reads `ws=16,1278000` and `1261592,1278000` as
+        // ordinary digit runs and counts TWO. Those two forms are
+        // therefore ones ROUND 13 ALREADY REJECTED and round 14
+        // re-admitted; asserting a bare count of 1 for them would be
+        // asserting something false. `grouped_after_comma` keeps the
+        // assertion, because a grouped numeral is invisible to the
+        // bare scan in every position.
+        const is_respelled = switch (position) {
+            .range_spelled, .group_spelled, .ws_comma_spelled, .pair_comma_spelled, .grouped_after_comma => true,
+            .leading, .interior, .suffixed => false,
+        };
+        if (is_respelled) {
+            const clause = clauseAround(figure.text, figure.figure_start, figure.match_end);
+            try std.testing.expectEqual(
+                @as(usize, 1),
+                countMarkerOccurrences(figure.text, clause.low, clause.high),
+            );
+            const bare_blind = switch (position) {
+                .range_spelled, .group_spelled, .grouped_after_comma => true,
+                .ws_comma_spelled, .pair_comma_spelled => false,
+                .leading, .interior, .suffixed => unreachable,
             };
-            if (is_respelled) {
-                const figure = launder_figures.items[0];
-                const clause = clauseAround(figure.text, figure.figure_start, figure.match_end);
-                try std.testing.expectEqual(
-                    @as(usize, 1),
-                    countMarkerOccurrences(figure.text, clause.low, clause.high),
-                );
-                const bare_blind = switch (position) {
-                    .range_spelled, .group_spelled, .grouped_after_comma => true,
-                    .ws_comma_spelled, .pair_comma_spelled => false,
-                    .leading, .interior, .suffixed => unreachable,
-                };
-                const bare_count = countPublishedBareFigures(
-                    parsed.value,
-                    figure.text,
-                    clause.low,
-                    clause.high,
-                    figure.working_set,
-                    figure.figure_start,
-                    figure.match_end,
-                );
-                if (bare_blind) {
-                    try std.testing.expectEqual(@as(usize, 1), bare_count);
-                } else {
-                    try std.testing.expectEqual(@as(usize, 2), bare_count);
-                }
-                try std.testing.expect(countPublishedMentions(
-                    .narrow,
-                    parsed.value,
-                    figure.text,
-                    clause.low,
-                    clause.high,
-                    figure.working_set,
-                    figure.figure_start,
-                    figure.match_end,
-                ) > 1);
+            const bare_count = countPublishedBareFigures(
+                parsed.value,
+                figure.text,
+                clause.low,
+                clause.high,
+                figure.working_set,
+                figure.figure_start,
+                figure.match_end,
+            );
+            if (bare_blind) {
+                try std.testing.expectEqual(@as(usize, 1), bare_count);
+            } else {
+                try std.testing.expectEqual(@as(usize, 2), bare_count);
             }
+            try std.testing.expect(countPublishedMentions(
+                .narrow,
+                parsed.value,
+                figure.text,
+                clause.low,
+                clause.high,
+                figure.working_set,
+                figure.figure_start,
+                figure.match_end,
+            ) > 1);
+        }
 
-            if (retractionCorrectsFigure(parsed.value, launder_figures.items[0])) {
-                admitted_launder += 1;
-                launder_failures += 1;
-                std.debug.print(
-                    "\nGENERATED LAUNDER ADMITTED for marker `{s}` ({s}, {s} position): {s}\n",
-                    .{ marker.word, @tagName(marker.prior_side), @tagName(position), launder },
-                );
-            }
+        if (retractionCorrectsFigure(parsed.value, figure)) {
+            admitted_launder += 1;
+            launder_failures += 1;
+            std.debug.print(
+                "\nGENERATED LAUNDER ADMITTED for marker `{s}` ({s}, {s} position): {s}\n",
+                .{ marker.word, @tagName(marker.prior_side), @tagName(position), launder },
+            );
         }
     }
 
@@ -4733,7 +4732,18 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     // derived from the loop, not restated. Round 12's form of this cell
     // claimed two while building two and asserting nothing; round 13
     // built three; round 14 built five; this builds eight.
-    try std.testing.expectEqual(retraction_markers.len * 8, launders_built);
+    try std.testing.expectEqual(retraction_markers.len * launder_positions.len, launders_built);
+
+    // AND EVERY MARKER WAS GIVEN ITS HONEST ORDERING. Round 16 reads the
+    // shared corpus rather than building its own, so this cell must also
+    // assert that the corpus it was handed CONTAINS what this cell is
+    // about — a builder that silently stopped emitting honest rows would
+    // otherwise make `admitted_honest` a statement about an empty set.
+    try std.testing.expectEqual(retraction_markers.len, honest_built);
+    try std.testing.expectEqual(
+        retraction_cases.len + retraction_markers.len * (1 + launder_positions.len),
+        corpus.rows.len,
+    );
 
     // And the honest ordering IS admitted for the great majority, so the
     // rule has not degenerated into rejecting the family outright — which
@@ -4788,88 +4798,163 @@ const CorpusRow = struct {
     /// index: a case-matrix row's note, a marker word, or a launder form.
     label: []const u8,
     kind: enum { case_row, generated_honest, generated_launder },
+    /// For generated rows, the marker the sentence was built from, and —
+    /// for launders — the spelling it was built at. Both are READ by the
+    /// generated-matrix cell, which asserts per-marker and per-position
+    /// facts about the same rows the rule cells judge. A hand-written case
+    /// row has neither, and says so with `null` rather than a sentinel.
+    ///
+    /// (Round 15 deleted two WRITE-ONLY fields from this struct. These are
+    /// not that: removing either one makes the generated-matrix cell stop
+    /// compiling, which is the test that a field is carried because it is
+    /// read.)
+    marker: ?RetractionMarker,
+    position: ?LaunderPosition,
 };
 
-/// Walk the whole corpus in the fixed order, calling `body` with each row.
-/// The walk owns the generated strings and frees them after `body`
-/// returns, so no caller can leak one by forgetting.
-fn walkRetractionCorpus(
-    allocator: std.mem.Allocator,
-    context: anytype,
-    comptime body: fn (@TypeOf(context), CorpusRow) anyerror!void,
-) !void {
+/// The launder spellings, in the ONE order the corpus is built in. Named
+/// once so the three sites that used to spell this array out — the
+/// generated-matrix cell, the corpus builder and the row count — cannot
+/// drift into building different sets.
+const launder_positions = [_]LaunderPosition{
+    .leading,
+    .interior,
+    .suffixed,
+    .range_spelled,
+    .group_spelled,
+    .ws_comma_spelled,
+    .pair_comma_spelled,
+    .grouped_after_comma,
+};
+
+/// THE CORPUS, MATERIALIZED ONCE.
+///
+/// ## R16-F4: the walk multiplier was a cost, and the cost was silent
+///
+/// The corpus is 313 sentences: 61 hand-written case rows plus 28 markers
+/// x 9 generated (one honest, eight launders). 252 of those 313 are built
+/// by `std.fmt.allocPrint`, and 61 + 252 figures are then found by
+/// `collectProseFigures`. Both are DETERMINISTIC — the same bytes every
+/// time, since nothing in either depends on the ledger, on a rule or on
+/// the order a cell runs in.
+///
+/// Round 15 nevertheless re-derived all of it on EVERY walk, and by then
+/// there were EIGHT walks in the file: one per `judgeCorpusUnder` (the
+/// two-sided cell makes two, the monotonicity cell makes one plus one per
+/// baseline) plus the monotonicity cell's own reporting walk. Measured on
+/// this machine, one construction pass is 51 ms of `allocPrint` and 4 ms
+/// of figure collection against 3 ms of actual judging — so the file spent
+/// most of its wall clock rebuilding identical strings, and the round-15
+/// step went 297 ms / 7 M (round 14) to 2 s / 14 M.
+///
+/// THE FIX IS STRUCTURAL, NOT A TUNING KNOB. The rows and their figures
+/// are built ONCE into an arena, and every rule is judged against the
+/// cached rows. Judging is then allocation-free: `retractionRelationUnder`
+/// reads the text it is handed and allocates nothing.
+///
+/// WHAT IS DELIBERATELY PRESERVED: the ORDER. `CorpusVerdict.admitted` is
+/// compared bit for bit between two rules, so the row at index i must be
+/// the same sentence under every predicate. Building once makes that
+/// stronger than it was — there is now exactly one construction, so two
+/// verdicts cannot index different sentences even in principle.
+const RetractionCorpus = struct {
+    arena: std.heap.ArenaAllocator,
+    rows: []const CorpusRow,
+    /// One figure per row, in row order. Every corpus row carries EXACTLY
+    /// one prose figure by construction; a row that does not is a
+    /// malformed template and fails the build rather than being skipped.
+    figures: []const ProseFigure,
+
+    fn deinit(self: *RetractionCorpus) void {
+        self.arena.deinit();
+    }
+};
+
+/// HOW MANY TIMES THE CORPUS HAS BEEN BUILT IN THIS PROCESS.
+///
+/// This is the quantity R16-F5 asserts a bound on, and it is counted at
+/// the ONE place that can be authoritative about it: the builder itself.
+/// Counting allocations instead would measure the arena's page requests
+/// rather than the constructions, and counting seconds would measure the
+/// machine rather than the tree.
+var corpus_constructions: usize = 0;
+
+/// Build the corpus and its figures once. The returned corpus owns every
+/// generated string in its arena, so a caller frees the whole thing with
+/// one `deinit` and cannot leak a sentence by forgetting one.
+fn buildRetractionCorpus(backing: std.mem.Allocator) !RetractionCorpus {
+    corpus_constructions += 1;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    errdefer arena.deinit();
+    const allocator = arena.allocator();
+
+    var rows: std.ArrayListUnmanaged(CorpusRow) = .empty;
+    try rows.ensureTotalCapacity(
+        allocator,
+        retraction_cases.len + retraction_markers.len * (1 + launder_positions.len),
+    );
+
     for (retraction_cases) |case| {
-        try body(context, .{
+        rows.appendAssumeCapacity(.{
             .text = case.text,
             .label = case.note,
             .kind = .case_row,
+            .marker = null,
+            .position = null,
         });
     }
     for (retraction_markers) |marker| {
-        const honest = try buildHonestSentence(allocator, marker);
-        defer allocator.free(honest);
-        try body(context, .{
-            .text = honest,
+        rows.appendAssumeCapacity(.{
+            .text = try buildHonestSentence(allocator, marker),
             .label = marker.word,
             .kind = .generated_honest,
+            .marker = marker,
+            .position = null,
         });
-        for ([_]LaunderPosition{
-            .leading,
-            .interior,
-            .suffixed,
-            .range_spelled,
-            .group_spelled,
-            .ws_comma_spelled,
-            .pair_comma_spelled,
-            .grouped_after_comma,
-        }) |position| {
-            const launder = try buildLaunderSentence(allocator, marker, position);
-            defer allocator.free(launder);
-            try body(context, .{
-                .text = launder,
+        for (launder_positions) |position| {
+            rows.appendAssumeCapacity(.{
+                .text = try buildLaunderSentence(allocator, marker, position),
                 .label = @tagName(position),
                 .kind = .generated_launder,
+                .marker = marker,
+                .position = position,
             });
         }
     }
+
+    var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+    try figures.ensureTotalCapacity(allocator, rows.items.len);
+    for (rows.items) |row| {
+        var found: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer found.deinit(allocator);
+        try collectProseFigures(allocator, row.text, &found);
+        // EVERY corpus row carries exactly one figure. A template that
+        // produced none or two would make the row's verdict a statement
+        // about a different sentence than its label claims, so this fails
+        // the build rather than being tolerated.
+        if (found.items.len != 1) return error.CorpusRowIsNotOneFigure;
+        figures.appendAssumeCapacity(found.items[0]);
+    }
+
+    return .{
+        .arena = arena,
+        .rows = rows.items,
+        .figures = figures.items,
+    };
 }
 
-/// Decide the whole corpus under ONE mention predicate.
+/// Decide the whole CACHED corpus under ONE mention predicate.
+///
+/// Reads the rows and figures built once by `buildRetractionCorpus`; it
+/// constructs no sentence and finds no figure, so the only work here is
+/// the rule itself. That is what makes a per-predicate cost comparable
+/// between rules rather than dominated by string formatting.
 fn judgeCorpusUnder(
     allocator: std.mem.Allocator,
+    corpus: *const RetractionCorpus,
     root: std.json.Value,
     predicate: MentionPredicate,
 ) !CorpusVerdict {
-    const Context = struct {
-        allocator: std.mem.Allocator,
-        root: std.json.Value,
-        predicate: MentionPredicate,
-        verdict: *CorpusVerdict,
-
-        fn judge(self: *const @This(), row: CorpusRow) anyerror!void {
-            var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
-            defer figures.deinit(self.allocator);
-            try collectProseFigures(self.allocator, row.text, &figures);
-            if (figures.items.len != 1) return error.CorpusRowIsNotOneFigure;
-            const figure = figures.items[0];
-            const admitted = retractionRelationUnder(
-                self.predicate,
-                self.root,
-                figure.text,
-                figure.figure_start,
-                figure.match_end,
-                figure.working_set,
-            ) != null;
-            try self.verdict.admitted.append(self.allocator, admitted);
-            if (!admitted) return;
-            switch (row.kind) {
-                .case_row => self.verdict.admitted_case_rows += 1,
-                .generated_honest => self.verdict.admitted_honest += 1,
-                .generated_launder => self.verdict.admitted_launders += 1,
-            }
-        }
-    };
-
     var verdict: CorpusVerdict = .{
         .admitted = .empty,
         .admitted_case_rows = 0,
@@ -4877,13 +4962,25 @@ fn judgeCorpusUnder(
         .admitted_honest = 0,
     };
     errdefer verdict.deinit(allocator);
-    const context: Context = .{
-        .allocator = allocator,
-        .root = root,
-        .predicate = predicate,
-        .verdict = &verdict,
-    };
-    try walkRetractionCorpus(allocator, &context, Context.judge);
+    try verdict.admitted.ensureTotalCapacity(allocator, corpus.rows.len);
+
+    for (corpus.rows, corpus.figures) |row, figure| {
+        const admitted = retractionRelationUnder(
+            predicate,
+            root,
+            figure.text,
+            figure.figure_start,
+            figure.match_end,
+            figure.working_set,
+        ) != null;
+        verdict.admitted.appendAssumeCapacity(admitted);
+        if (!admitted) continue;
+        switch (row.kind) {
+            .case_row => verdict.admitted_case_rows += 1,
+            .generated_honest => verdict.admitted_honest += 1,
+            .generated_launder => verdict.admitted_launders += 1,
+        }
+    }
     return verdict;
 }
 
@@ -4932,9 +5029,12 @@ test "ledger prose: the rule change is measured in BOTH directions, gained AND l
     );
     defer parsed.deinit();
 
-    var current = try judgeCorpusUnder(allocator, parsed.value, shipped_mention_predicate);
+    var corpus = try buildRetractionCorpus(allocator);
+    defer corpus.deinit();
+
+    var current = try judgeCorpusUnder(allocator, &corpus, parsed.value, shipped_mention_predicate);
     defer current.deinit(allocator);
-    var previous = try judgeCorpusUnder(allocator, parsed.value, .mentions_wide_guard);
+    var previous = try judgeCorpusUnder(allocator, &corpus, parsed.value, .mentions_wide_guard);
     defer previous.deinit(allocator);
 
     // The two walks visited the same rows, which is what makes the
@@ -5043,7 +5143,10 @@ test "ledger prose: MONOTONICITY — every shape the previous rule rejected is s
     );
     defer parsed.deinit();
 
-    var current = try judgeCorpusUnder(allocator, parsed.value, shipped_mention_predicate);
+    var corpus = try buildRetractionCorpus(allocator);
+    defer corpus.deinit();
+
+    var current = try judgeCorpusUnder(allocator, &corpus, parsed.value, shipped_mention_predicate);
     defer current.deinit(allocator);
 
     // THE BASELINE IS EVERY PREVIOUS PREDICATE, not merely the last one.
@@ -5053,43 +5156,26 @@ test "ledger prose: MONOTONICITY — every shape the previous rule rejected is s
     // re-opens something two rounds old. Both are checked.
     const baselines = [_]MentionPredicate{ .bare, .mentions_wide_guard };
     for (baselines) |baseline| {
-        var previous = try judgeCorpusUnder(allocator, parsed.value, baseline);
+        var previous = try judgeCorpusUnder(allocator, &corpus, parsed.value, baseline);
         defer previous.deinit(allocator);
         try std.testing.expectEqual(current.admitted.items.len, previous.admitted.items.len);
 
         var regressions: usize = 0;
-        var row_index: usize = 0;
-        const Context = struct {
-            current: *const CorpusVerdict,
-            previous: *const CorpusVerdict,
-            baseline: MentionPredicate,
-            regressions: *usize,
-            row_index: *usize,
-
-            fn check(self: *const @This(), row: CorpusRow) anyerror!void {
-                const index = self.row_index.*;
-                self.row_index.* += 1;
-                const now = self.current.admitted.items[index];
-                const before = self.previous.admitted.items[index];
-                if (!(now and !before)) return;
-                self.regressions.* += 1;
-                std.debug.print(
-                    "\nMONOTONICITY VIOLATION against `{s}`: the current rule ADMITS a " ++
-                        "sentence the previous rule REJECTED.\n  kind: {s}\n  label: {s}\n" ++
-                        "  text: {s}\n",
-                    .{ @tagName(self.baseline), @tagName(row.kind), row.label, row.text },
-                );
-            }
-        };
-        const context: Context = .{
-            .current = &current,
-            .previous = &previous,
-            .baseline = baseline,
-            .regressions = &regressions,
-            .row_index = &row_index,
-        };
-        try walkRetractionCorpus(allocator, &context, Context.check);
-        try std.testing.expectEqual(current.admitted.items.len, row_index);
+        // REPORTING READS THE SAME CACHED ROWS the verdicts were computed
+        // from, index for index — so the sentence printed with a violation
+        // is provably the sentence that produced the bit, rather than a
+        // re-derivation that a template change could desynchronise.
+        for (corpus.rows, current.admitted.items, previous.admitted.items) |row, now, before| {
+            if (!(now and !before)) continue;
+            regressions += 1;
+            std.debug.print(
+                "\nMONOTONICITY VIOLATION against `{s}`: the current rule ADMITS a " ++
+                    "sentence the previous rule REJECTED.\n  kind: {s}\n  label: {s}\n" ++
+                    "  text: {s}\n",
+                .{ @tagName(baseline), @tagName(row.kind), row.label, row.text },
+            );
+        }
+        try std.testing.expectEqual(current.admitted.items.len, corpus.rows.len);
 
         if (regressions != 0) {
             std.debug.print(
@@ -5141,4 +5227,157 @@ test "ledger prose: MONOTONICITY — every shape the previous rule rejected is s
     // both prior rounds carried and round 15 closes, which is a GAIN
     // rather than a regression, and it is reported as such by the
     // two-sided cell rather than here.
+}
+
+/// THE ADJUDICATED BOUND on how many times the retraction corpus may be
+/// constructed per gate run.
+///
+/// THREE, one per rule cell: the generated-matrix cell, the two-sided
+/// measurement cell and the monotonicity cell. Each holds ONE corpus for
+/// its whole body and judges every predicate it needs against it.
+///
+/// This number is the SUBJECT of R16-F5, not an incidental constant. Round
+/// 15 had EIGHT constructions of an identical deterministic corpus:
+/// `judgeCorpusUnder` built one per call (two in the two-sided cell, three
+/// in the monotonicity cell), the monotonicity reporting walk built a
+/// seventh, and the generated-matrix cell built an eighth. The number was
+/// nowhere in the tree, so growing it cost nothing and said nothing.
+/// Raising this constant is now an edit someone has to make and justify.
+const max_corpus_constructions_per_run = 3;
+
+test "gate cost: the corpus is built ONCE per cell, and the walk multiplier cannot silently return" {
+    // ## R16-F5: three rounds of flat cost gave no signal, then a 4.8x
+    //
+    // The doc-drift step read 0.13 s, 0.15 s and 0.18 s in rounds 12, 13
+    // and 14 — a flat trend nobody had to watch, because nothing in the
+    // tree was watching. Round 15 took it to 2 s wall and ~14 M RSS, a
+    // 4.8x step, WITH EVERY ASSERTION IN THIS FILE GREEN. Cost is not a
+    // correctness property, so no correctness cell moved.
+    //
+    // THE CAUSE WAS ARCHITECTURAL, NOT A HOT LOOP. Round 15 made rules
+    // data (`MentionPredicate`) and derived a verdict per rule, and each
+    // derivation re-walked the corpus — rebuilding 252 `allocPrint`
+    // sentences and re-finding 313 figures every time. Measured on this
+    // machine, one construction pass is ~51 ms of `allocPrint` and ~4 ms
+    // of figure collection against ~3 ms of actual judging, so the file
+    // spent nearly all of its wall clock rebuilding identical strings.
+    //
+    // ## WHAT THIS CELL ASSERTS, AND WHY IN THIS QUANTITY
+    //
+    // It asserts the ONE fact that regressed and would regress again: HOW
+    // MANY TIMES THE CORPUS IS CONSTRUCTED. `buildRetractionCorpus`
+    // counts itself, so the count is exact and cannot be approximated
+    // away by an allocator that pools.
+    //
+    // A WALL-CLOCK BOUND WAS CONSIDERED AND REJECTED FOR THE ASSERTION,
+    // and the reason is stated rather than left implicit: seconds are not
+    // a property of this tree, they are a property of the machine the
+    // suite happens to run on. A cell asserting "under 500 ms" fails
+    // honestly-green code on a loaded box and passes a 5x regression on a
+    // fast one. The construction count is deterministic — same sentences,
+    // same templates, no environment input, no dependence on cell order
+    // beyond this cell running last — so it is the quantity that can be
+    // ASSERTED rather than merely observed.
+    //
+    // THE WALL CLOCK IS STILL RECORDED, per round, in the ledger's
+    // P0-14-GATE-COST entry, because it is what a reader notices in a
+    // build log. The ledger carries the number; this cell carries the
+    // bound.
+    //
+    // ## WHY THIS CELL MUST BE THE LAST ONE IN THE FILE
+    //
+    // It reads a process-wide counter that the three rule cells increment.
+    // Zig runs the tests in a file in source order, so this cell sees all
+    // three constructions exactly when it is defined after them. That is
+    // asserted rather than assumed: the count is checked to be EXACTLY the
+    // bound, so a cell added after this one — which would make the count
+    // read low here — fails immediately.
+    const allocator = std.testing.allocator;
+
+    // THE THREE RULE CELLS HAVE RUN, and each built exactly one corpus.
+    // A fourth construction anywhere in the file makes this fail with the
+    // true number, and so does a cell that stopped building one at all.
+    try std.testing.expectEqual(
+        @as(usize, max_corpus_constructions_per_run),
+        corpus_constructions,
+    );
+
+    // ## THE MULTIPLIER IS THE THING UNDER TEST
+    //
+    // Judging must be FREE of construction: every predicate is judged
+    // against the SAME cached corpus. This measures it directly — build
+    // one corpus, judge three rules against it, and require that the
+    // construction count rose by exactly ONE.
+    //
+    // Round 15's `judgeCorpusUnder` built a corpus per call. Restore that
+    // and this assertion fails with 4 rather than 3 extra constructions.
+    var parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        allocator,
+        retraction_fixture_ledger,
+        .{},
+    );
+    defer parsed.deinit();
+
+    const before = corpus_constructions;
+    var corpus = try buildRetractionCorpus(allocator);
+    defer corpus.deinit();
+
+    for ([_]MentionPredicate{ .bare, .mentions_wide_guard, .mentions_narrow_guard }) |predicate| {
+        var verdict = try judgeCorpusUnder(allocator, &corpus, parsed.value, predicate);
+        defer verdict.deinit(allocator);
+        // NON-VACUITY: each judgement really did decide every row, so the
+        // "judging is free" claim is about the whole corpus and not about
+        // an early return.
+        try std.testing.expectEqual(corpus.rows.len, verdict.admitted.items.len);
+    }
+    try std.testing.expectEqual(@as(usize, 1), corpus_constructions - before);
+
+    // AND THE CORPUS THIS CELL BUILT IS THE WHOLE CORPUS, so the bound
+    // above is a bound on building 313 sentences rather than on building
+    // a degenerate one.
+    try std.testing.expectEqual(
+        retraction_cases.len + retraction_markers.len * (1 + launder_positions.len),
+        corpus.rows.len,
+    );
+    try std.testing.expectEqual(corpus.rows.len, corpus.figures.len);
+
+    // ## AND THE BOUND IS CHECKED AGAINST THE SOURCE, NOT AGAINST A
+    // ## COMMENT
+    //
+    // Counting at runtime catches a construction that RUNS. A call site
+    // added inside a branch that happens not to be taken would not be
+    // counted, so the call sites are also counted in the source text: one
+    // per rule cell, plus this cell's own measuring call.
+    const source = try readBuildRootFile(allocator, gate_source_path);
+    defer allocator.free(source);
+
+    var call_sites: usize = 0;
+    var cursor: usize = 0;
+    while (std.mem.indexOfPos(u8, source, cursor, "buildRetractionCorpus(")) |at| {
+        cursor = at + "buildRetractionCorpus(".len;
+        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..at], '\n')) |newline|
+            newline + 1
+        else
+            0;
+        const line = source[line_start..at];
+        // THREE THINGS THAT ARE NOT CALLS, each excluded for its own
+        // reason rather than by one loose heuristic:
+        //
+        //   the DEFINITION — `fn buildRetractionCorpus(`;
+        //   a COMMENT mention — the `//` opens before the name;
+        //   and THIS SCANNER'S OWN NEEDLE — the name stands inside a
+        //   string literal, so the byte immediately before it is a quote.
+        //   Without this the scanner counts itself, which is the
+        //   self-reference defect this program has already shipped twice
+        //   in the commit set.
+        if (std.mem.indexOf(u8, line, "fn ") != null) continue;
+        if (std.mem.indexOf(u8, line, "//") != null) continue;
+        if (at > 0 and source[at - 1] == '"') continue;
+        call_sites += 1;
+    }
+    try std.testing.expectEqual(
+        max_corpus_constructions_per_run + 1,
+        call_sites,
+    );
 }
