@@ -100,3 +100,31 @@ WHAT IS NOT CLAIMED. This does not assert a build-log figure. No claim
 about `--summary all` is derivable from a binary-only measurement, and
 the build-log number for the shipped tree is whatever the round-16
 re-attestation reports — recorded there, not predicted here.
+
+DETECTION IS UNCHANGED BY THE REFACTOR — RE-VERIFIED, NOT ASSUMED
+=================================================================
+
+A cost fix that quietly narrowed detection would be the round-14 defect
+in a new costume: every cell green, coverage silently smaller. The
+round-15 plant matrix was therefore re-run at the round-16 HEAD through
+the committed harness, on fresh `git archive` extractions outside the
+repository:
+
+  ZAP_GATE_ZIG_EXE=<fork>/zig-out/bin/zig \
+    python3 tools/p014_retraction_plant_matrix.py 5cd35b6 none,H,J,K
+
+  PLANT none @ 5cd35b6 -> exit 0 | All 13 tests passed.
+  PLANT H    @ 5cd35b6 -> exit 1 | 11 passed; 0 skipped; 2 failed.
+  PLANT J    @ 5cd35b6 -> exit 1 | 11 passed; 0 skipped; 2 failed.
+  PLANT K    @ 5cd35b6 -> exit 1 | 11 passed; 0 skipped; 2 failed.
+
+All three comma-adjacent laundering plants are still CAUGHT, on the same
+two cells they failed at 8634f5b, and the unplanted tree still passes —
+at 13 cells now rather than 12.
+
+WHAT THIS DOES NOT SHOW, so a green table is not over-read: it shows the
+three axes round 15 closed are still closed. It says nothing about the
+three RESIDUAL families — the synonym-demoting suffix, the negated
+replacement and the adjacent-clause demotion — which remain admitted,
+remain pinned as nine `corrected = true` rows, and are untouched by
+round 16.
