@@ -5273,7 +5273,9 @@
             "zap_commits": [
               "94c0e52",
               "5e8d732",
-              "THIS_COMMIT"
+              "d3a3c14",
+              "5a04d26",
+              "cdd9188"
             ],
             "fork_commits": [],
             "dependency_commits": [],
@@ -6591,7 +6593,7 @@
             "resolution": "The derivation is corrected in the row: one new cell, wired once, therefore +1 test. Round 13 adds NO new cells (the two round-13 binding blocks live inside the existing case-matrix cell), so the round-13 count is expected to equal the round-12 count, and the row states the true measured figures rather than a predicted delta.",
             "fixed_by": {
               "zap": [
-                "THIS_COMMIT"
+                "cdd9188"
               ]
             }
           },
@@ -6603,7 +6605,7 @@
             "resolution": "Each plant is caught under the corrected rule, and plant D's round-12 result is kept beside it, since a plant that is caught now is only evidence if it is known to have walked past the previous rule.",
             "fixed_by": {
               "zap": [
-                "THIS_COMMIT"
+                "cdd9188"
               ]
             }
           },
@@ -6615,7 +6617,7 @@
             "resolution": "P0-14-TEST-FULL records BOTH runs and names the failing cell rather than reporting the greener of the two. The row's status is `red`, not `green`, because the last run against the shipped bytes exited non-zero — a suite that fails is recorded as failing even when the failure is understood. The flake is characterised (load-sensitive median-latency comparison, 6-of-6 isolated passes) so a reviewer can weigh it, and it is left OPEN as the round's one unresolved item rather than closed by assertion.",
             "fixed_by": {
               "zap": [
-                "THIS_COMMIT"
+                "cdd9188"
               ]
             }
           },
@@ -6627,7 +6629,7 @@
             "resolution": "Reconciled here, with commit set P0-14-CS-14 recording the true commit list and why the split falls on the red/green boundary.",
             "fixed_by": {
               "zap": [
-                "THIS_COMMIT"
+                "cdd9188"
               ]
             }
           }
