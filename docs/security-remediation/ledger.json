@@ -5217,11 +5217,25 @@
             "compatibility_state": "green_both_repos. No source outside doc comments changed, so libzap_compiler.a needs no rebuild and no runtime behaviour moves. The additions are one standing gate in tools/ plus its build.zig test wiring; the edits are doc-comment tables in src/runtime/concurrency/stack_pool.zig and prose in this ledger.",
             "summary": "P0-14 round-9 remediation: the published numbers, and the loop state that describes them.\n\nR9-F1 RSS-03 VERDICT FIGURE. The verdict said the 1 MiB row grows monotonically to 1261592 B at ws=16 — run 1's value alone, the low end of a 1261592-1278000 cross-run range, quoted as settled beside a table whose own design field declares median-of-medians and whose own cell says 1278000. Corrected in both the result verdict and performance.verdict_note.\n\nR9-F2 STACK_POOL DOC TABLES. Round 8 regenerated rss-adjudication.txt from three fresh runs and never touched stack_pool.zig. Both of its residency tables kept round-6 figures and CONTRADICTED EACH OTHER at 1 MiB / ws=8 (1196056 in the module doc, 1212464 on DECOMMIT_HOT_RESERVE). Both re-derived from the artifact in the same commit; the three points where the runs disagreed are now RANGES, matching the convention the other cells use, so neither end ships as a settled point.\n\nR9-F3 STANDING GATE. Nothing in the tree read the artifact, so the next regeneration would re-break the same tables — the third recurrence of the stale-published-number class in this campaign. tools/doc_measurement_drift_gate_test.zig parses the artifact and checks the source doc tables against the cross-run range, the live ledger map against median-of-medians, and the ledger's prose figures against the ledger's own table. It found R9-F1 against the PRE-CORRECTION text, and it fails on planted drift in the real tree. (BOTH clauses are qualified in round 10: the gate did not re-detect that defect on the corrected row — see R10-F1 — and the ledger-map plant kills the MAP cell only, not the prose cell.)\n\nR9-F4/F5/F7 LEDGER. The checkpoint fields reconciled from round 3 to the true current state, the R7-F7 THIS_COMMIT placeholder resolved to real SHAs, and this round-9 reconciliation.",
             "verification": "Recorded at P0-14-TEST-FULL after the run that post-dates these commits."
+          },
+          {
+            "id": "P0-14-CS-11",
+            "created_at": "2026-08-07",
+            "zap_commits": [
+              "092cff3",
+              "8934de8"
+            ],
+            "fork_commits": [],
+            "dependency_commits": [],
+            "atomicity": "Round-10 remediation. NO fork commit: the single blocking finding was in a Zap-side gate, and the fork tree is byte-identical to rounds 7, 8 and 9 at df2d0b0c4a. NO kernel behaviour change: nothing outside tools/doc_measurement_drift_gate_test.zig and this ledger moved, so libzap_compiler.a needs no rebuild. 092cff3 carries the rule change and every cell that pins it TOGETHER — the syntactic carve-out, the real-sentence mutation cell, the eight new case-matrix rows and the census assertions — because a rule landing without the cell that proves it has teeth is exactly the shape round 9 shipped. 8934de8 is separate because it changes no code: it corrects two false statements in the round-9 record, and a correction to the record should be reviewable on its own.",
+            "compatibility_state": "green_both_repos. One tools/ test file and one JSON document changed; no source outside them, no build.zig change (the gate was already wired into `zig build test` in round 9), no fork change, no ABI movement.",
+            "summary": "P0-14 round-10 remediation: the gate that passed while its own defect walked past it.\n\nR10-F1 THE PROSE CARVE-OUT WAS A DISTANCE, NOT A RELATION. Round 9 admitted a stale figure whenever a published figure appeared within 240 bytes after it. The RSS-03 verdict's corrective clause carries the range token `1261592-1278000`, so reverting that verdict's headline back to 1261592 — corrective clause intact, map untouched — put `1278000` in the window and PASSED. Measured: the figure ends at byte 315, the range's high end begins at +237, and the round-9 scan read that digit run whole without re-checking the window bound. The rule is now syntactic and conjunctive: a retraction marker in the figure's OWN CLAUSE, and a BARE (non-range-endpoint) published replacement within the window. Neither half alone admits anything, and both are pinned on cases the other passes.\n\nTHE METHODOLOGICAL HALF, which is the durable part. Round 9's mutation cell for this rule PASSED against the broken rule, because its fixture was a synthetic one-clause sentence too short to carry the adjacent range text that does the laundering. The new cell plants into the REAL shipped verdict string read from ledger.json and runs it through the SHARED audit. Grafted onto the unmodified round-9 rule it fails with 0 offenders where 1 was expected — the launder reproduced rather than argued.\n\nR10-F2 TWO FALSE STATEMENTS IN THE ROUND-9 RECORD, corrected in place. The ledger-map plant fails the MAP cell only, not 'both the map and prose cells'; and 'found R9-F1 independently' is true only of the PRE-CORRECTION text — the gate did not re-detect that defect on the corrected row, which is what R10-F1 closes.\n\nR10-F3 THE FIGURE CENSUS, counted rather than assumed. Six prose figures in the subtree; four published directly; two admitted as retractions; and EXACTLY ONE whose round-9 admission first landed on a range endpoint — the CS-10 summary — which survives the corrected rule on an independent bare restatement 181 bytes out. No ledger prose needed changing. The counts are now standing assertions in the gate.\n\nR10-F4 MUTATION MATRIX on four fresh `git archive` extractions outside the repo, both rule versions, each kill attributed by cell name and error identity.",
+            "verification": "Recorded at P0-14-TEST-FULL after the run that post-dates these commits."
           }
         ],
-        "active_commit_set_id": "P0-14-CS-10",
-        "last_good_commit_set_id": "P0-14-CS-09",
-        "checkpoint_state": "critic_review_round_9_submitted",
+        "active_commit_set_id": "P0-14-CS-11",
+        "last_good_commit_set_id": "P0-14-CS-10",
+        "checkpoint_state": "critic_review_round_10_submitted",
         "checkpoint_required_before_context_boundary": true,
         "checkpoint_state_note": "RECONCILED IN ROUND 9. These three fields still read active=P0-14-CS-05, last_good=P0-14-CS-04, state=critic_review_round_3_submitted while the commit_sets array below carried nine sets and `restart.last_good_commit_set` said P0-14-CS-09. Five rounds of remediation updated the restart block and left the checkpoint block behind, so the document described two different positions in the loop at once and a reader restarting from the checkpoint fields would have resumed at round 3. The round-9 instruction was to reconcile to P0-14-CS-09 and the round-8 state; that was the true state AT THE ROUND-9 REJECTION (Zap ee0e70e). Round 9's own remediation adds a tenth commit set, so writing CS-09 here now would re-create the identical defect one round later — the fields are therefore reconciled to the TRUE CURRENT state: active is the round-9 set under review, last_good is CS-09 (the last set that left both repos green, which is what `last_good` tracks here — CS-09 was green and was then REJECTED in round 9, and those are different questions), and both agree with the restart block below."
       },
@@ -5819,7 +5833,7 @@
         "historical_jobs_are_remediation_approval": false,
         "status": "pending_review",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 9,
+        "current_iteration": 10,
         "iterations": [
           {
             "iteration": 1,
@@ -5880,12 +5894,19 @@
           {
             "iteration": 9,
             "commit_set_id": "P0-14-CS-10",
+            "verdict": "rejected",
+            "resolved_by": "P0-14-CS-11",
+            "summary": "Round-9 remediation submitted, and REJECTED at Zap 03af5b7 / fork df2d0b0c4a on ONE blocking finding, which lands where the round claimed its durable outcome. R10-F1: the drift gate's PROSE arm did not catch the defect it was built for, on the row it was built for. Round 9's retraction carve-out was a DISTANCE — 'a published figure appears within 240 bytes after the stale one' — and the sentence it exists to protect defeats it, because that sentence's corrective clause carries the cross-run range token `1261592-1278000`. Reverting the RSS-03 verdict headline back to 1261592 with the corrective clause intact and the retained-bytes map untouched therefore PASSED. Round 9's own mutation cell for the rule could not see this: its fixture was a synthetic one-clause sentence with nothing after the figure, too short to carry the adjacent range text that does the laundering. The lesson round 9 drew — mechanise the reviewer's habit — was right; what it got wrong is that a gate written against a paraphrase of the shipped text is not a gate over the shipped text. Two statements in the round-9 record were also false and are corrected rather than deleted (R10-F2)."
+          },
+          {
+            "iteration": 10,
+            "commit_set_id": "P0-14-CS-11",
             "verdict": "pending_review",
             "resolved_by": null,
-            "summary": "Round-9 remediation submitted. No kernel or fork change: the round's whole subject is the distance between what the tree measured and what it published. The durable outcome is tools/doc_measurement_drift_gate_test.zig, which makes the artifact readable by the build so a regeneration cannot leave a shipped table behind again — the mechanical answer to a class that recurred in rounds 6, 7 and 8 and was caught each time by a reviewer rather than by a gate."
+            "summary": "Round-10 remediation submitted. No kernel change and no fork change: the fork tree is byte-identical to rounds 7-9 at df2d0b0c4a, and nothing outside tools/ and the ledger moved. The round's subject is a GATE that passed while the defect it was written for walked past it. The durable outcome is that the retraction carve-out is now a SYNTACTIC RELATION rather than a byte distance — a retraction marker in the figure's own clause AND a bare, non-range-endpoint replacement — and that its mutation cell now plants into the REAL shipped verdict string read from the ledger instead of into a literal. That second half is the methodological correction: round 9's cell passed because its fixture could not carry the text that laundered the plant, so a mutation cell must be fed the document under test, not a paraphrase of it."
           }
         ],
-        "verdict": "round_8_findings_closed_round_9_pending_review",
+        "verdict": "round_9_findings_closed_round_10_pending_review",
         "verdict_refs": [],
         "blocking_findings": [
           {
@@ -5985,7 +6006,7 @@
           }
         ],
         "adjudication": null,
-        "commit_set_id": "P0-14-CS-10",
+        "commit_set_id": "P0-14-CS-11",
         "stale_on_relevant_change": true,
         "blocking_findings_round_7": [
           {
@@ -6151,6 +6172,75 @@
               ]
             }
           }
+        ],
+        "blocking_findings_round_10": [
+          {
+            "id": "P0-14-R10-F1",
+            "status": "fixed",
+            "finding": "tools/doc_measurement_drift_gate_test.zig's ledger-PROSE arm did not catch the defect it was built for, on the row it was built for. The round-9 retraction carve-out admitted a stale figure whenever a figure the ledger publishes at that working set appeared within 240 bytes after it. That is a byte DISTANCE, not a relation between the two figures, and the corrective clause the round-9 fix added to the RSS-03 verdict contains the cross-run RANGE token `1261592-1278000`. So planting 1261592 back into the verdict headline — corrective clause intact, retained-bytes map untouched — PASSED the gate.",
+            "measured_evidence": "BYTE OFFSETS, on the real ledger string. The planted verdict said `1261592 B at ws=16` where the row's own table says 1278000, and that figure match ends at byte 315 of the verdict; the round-9 window runs to +240 (byte 555). Within that window the scan sees, in order: `8` at +155 (from 'round-8'), `1261592` at +170 (the retraction clause restating the stale figure — unpublished, rejected), `1` at +192, `1261592` at +229 (the range's LOW end), and then the range's HIGH end `1278000` beginning at +237. The window's last byte falls INSIDE that final digit run — the window text ends `...the low end of a 1261592-127` — but that did not save the rule: the round-9 scan admitted any digit run whose FIRST digit lay within the window and then read the run to its end WITHOUT re-checking the bound, so `1278000` was parsed whole and accepted as the correcting figure. A window-narrowing fix cannot close this, and no window can, because the launder comes from the corrective clause an honest retraction needs. THE FOUR PLANTS, each applied to its own fresh `git archive HEAD` extraction OUTSIDE the repo (/tmp/p014-r10-matrix/<plant>), gate run standalone via `zig test tools/doc_measurement_drift_gate_test.zig` from that copy's root. PRE-FIX, at Zap 03af5b7 (8 cells): none -> 8/8 pass, exit 0. prose-single (RSS-03 verdict headline only) -> 8/8 PASS, exit 0 — THE DEFECT: the shipped defect reinstated and the gate green. prose-both (verdict + performance.verdict_note) -> 7 passed, 1 failed, exit 1; the kill is cell 3 'every prose residency figure appears in the ledger's own table' — and it fires only because verdict_note's restatement has no range token near its figure, i.e. the gate caught the COPY, not the original. map-only -> 7 passed, 1 failed, exit 1; the kill is cell 2 'the live retained-bytes table matches the artifact's median of medians' (LedgerMeasurementDrift) — the MAP cell ONLY, which is the point R10-F2 corrects in the round-9 record. combined -> 6 passed, 2 failed, exit 1 (cells 2 and 3). POST-FIX, at Zap 092cff3 (9 cells), same four extractions: none -> 9/9 pass, exit 0. prose-single -> 7 passed, 2 failed, exit 1: cell 3 (LedgerProseFigureDrift) and cell 4, the new real-sentence cell, which reports ShippedLedgerAlreadyDrifted — its baseline arm correctly declining to measure its own plant on a tree that is already drifted, and naming cell 3 as carrying the diagnosis. prose-both -> 7 passed, 2 failed, exit 1 (cells 3 and 4, same identities). map-only -> 6 passed, 3 failed, exit 1: cell 2 (LedgerMeasurementDrift), cell 3, cell 4. combined -> 6 passed, 3 failed, exit 1: cell 2 (LedgerMeasurementDrift), cell 3 (TestUnexpectedResult on the census assertion), cell 4 (TestExpectedEqual, expected 2 retractions found 0). RED-FIRST PROOF FOR THE NEW CELL. The round-10 real-sentence cell was grafted onto the UNMODIFIED round-9 rule (windowCorrectsFigure) in a separate HEAD extraction: it FAILED with PlantedProseFigureNotCaught, reporting 0 offenders where 1 was expected — the launder, reproduced through the shipped audit rather than argued.",
+            "resolution": "THE RULE IS NOW SYNTACTIC AND CONJUNCTIVE. A stale figure is admissible only when BOTH hold: (1) a retraction marker — an attribution to an earlier text (said/stated/read/claimed/...) or an explicit withdrawal (retracted/superseded/formerly/...) — occurs in the figure's OWN CLAUSE, delimited by `.`, `;` or an em dash; and (2) a figure the ledger's table publishes at that working set appears within retraction_window_bytes AS A BARE FIGURE, not as an endpoint of a `<digits>-<digits>` range literal. Clause membership is the mechanised form of 'names THIS figure as prior'; the endpoint exclusion is what stops a token naming a spread from being read as a value that supersedes one. The endpoint scan CONTINUES rather than stops, so the shape both real retractions in this ledger use — state the range, then name the replacement — still passes. Markers are matched whole-word and case-insensitively. THE MUTATION CELL NOW READS THE DOCUMENT. 'ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit' loads docs/security-remediation/ledger.json, asserts the tree is clean first (so a drifted tree is diagnosed by the standing cell rather than misreported as a regression here), asserts the headline phrase occurs exactly twice (verdict + verdict_note) so a document that gains or loses a restatement fails loudly instead of silently changing which sentence is under test, plants the revert into the first, and runs it through the SHARED auditLedgerProse. It asserts exactly one offender, that offender's identity, that the map still publishes 1278000 at ws=16 (so the failure is attributable to the prose arm alone), that BOTH conditions reject it, and that the laundering range token is still present and still begins inside the window — that last assertion is what fails if someone 'fixes' this by shrinking the window instead of anchoring the relation. Six new case-matrix rows pin the halves: round 10's plant in miniature; a marker with only a range endpoint; the state-then-name shape that must pass; a marker one clause too late; a replacement with no marker; and whole-word matching ('already' is not 'read', 'restated' is not 'stated'). Two further cells assert each condition is the DECIDING one on a case the other passes, so the conjunction is not a conjunction in name only. The prose audit is now shared between the standing cell and the plant cell, as the two table rules already were. Gate 8/8 -> 9/9.",
+            "fixed_by": {
+              "zap": [
+                "092cff3"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R10-F2",
+            "status": "fixed",
+            "finding": "Two statements in the round-9 record were false. (a) critic.blocking_findings_round_9[R9-F3].resolution said the planted drift kill covered 'a source cell reverted to the settled 1212464, and the ledger map reverted to 1261592, each naming the file, point and both sides' — implying the map plant exercised both the map and the prose arms. (b) The same field, and the CS-10 commit-set summary, said the gate 'found R9-F1 independently' without qualification.",
+            "measured_evidence": "(a) Measured on a pristine git-archive HEAD copy: the map-only plant produces exactly ONE failing cell, 'ledger: the live retained-bytes table matches the artifact's median of medians', with error.LedgerMeasurementDrift. The round-9 prose cell PASSED that plant. The map plant therefore fails the map cell ONLY. (b) The gate found R9-F1 against the PRE-CORRECTION text — the round-8 verdict, which asserted 1261592 with no corrective clause after it. Against the CORRECTED row it no longer re-detects the defect: the prose-single plant at Zap 03af5b7 gave 8/8 PASS, exit 0. Both facts are now stated with their true scope.",
+            "resolution": "Corrected in place rather than deleted, at all three sites that carried the claims: the R9-F3 resolution, the P0-14-CS-10 commit-set summary, and restart.round_9_attestation. The R9-F3 entry now states which cell each plant kills and confines the 'found it independently' claim to the pre-correction text, adding that the gate did NOT re-detect that defect on the corrected row and pointing at R10-F1 as the closure.",
+            "fixed_by": {
+              "zap": [
+                "8934de8"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R10-F3",
+            "status": "fixed",
+            "finding": "the figure census was asserted to be a single defect rather than counted: every other prose figure in the P0-14 subtree had to be re-checked under the corrected rule, and the number that passed only because a nearby range literal or restatement covered them had to be PUBLISHED.",
+            "measured_evidence": "SWEPT: `git grep -n \"B at ws=\"` over the whole tree finds the pattern in exactly two files — docs/security-remediation/ledger.json and the gate's own source (its doc comments and test fixtures). THE CENSUS, over every `<n> B at ws=<k>` in the P0-14 subtree including superseded rows: SIX figures, zero of them in superseded rows. FOUR are published directly by the ledger's own live table — 1163288 at ws=2 and 1278000 at ws=16, each appearing twice (in the RSS-03 verdict and in performance.verdict_note) — and are decided without reaching the carve-out at all. TWO are unpublished and admitted as retractions: the stale 1261592 at ws=16 in the P0-14-CS-10 commit-set summary and in the R9-F1 finding. OF THOSE TWO, EXACTLY ONE had its round-9 admission land first on a RANGE ENDPOINT: the CS-10 summary, where the range token `1261592-1278000` sits 43-51 bytes after the figure and the round-9 scan accepted its high end at +49. That figure survives the corrected rule for an INDEPENDENT and sufficient reason — the same sentence goes on to name 1278000 BARE at +181 — so no ledger prose needed changing. The R9-F1 finding's admission was already on a bare restatement at +106 and is unaffected. THE ROUND-10 RECONCILIATION THEN ADDED A SEVENTH FIGURE, and the gate enforced the new rule against the commit that introduced it: this finding's own R10-F1 measured_evidence quotes the planted sentence in order to report its byte offsets; as first written that text ASSERTED `1261592 B at ws=16` — a figure the table retracted in favour of 1278000 — with no marker in its own clause. The standing cell REJECTED IT (LedgerProseFigureDrift, 1 offender) until it was reworded to name the figure as prior and name its replacement — 'The planted verdict said `1261592 B at ws=16` where the row's own table says 1278000'. So the final census is SEVEN figures: four published directly, three admitted as retractions (the CS-10 summary, the R9-F1 finding, and the R10-F1 evidence). COUNT PUBLISHED: exactly 1 of 7 had its round-9 admission land first on a range endpoint, and it needed no rewriting. The count is not assumed to be one; it is measured and now pinned as standing assertions (figure_count == 7, retracted_count == 3).",
+            "resolution": "The census is a STANDING ASSERTION rather than a paragraph: the cell 'every prose residency figure appears in the ledger's own table' now asserts figure_count == 7 and retracted_count == 3 with the derivation in the comment, so a document that gains an unpublished figure, loses a retraction, or changes which figures are admitted fails the build instead of quietly invalidating the count.",
+            "fixed_by": {
+              "zap": [
+                "092cff3"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R10-F4",
+            "status": "fixed",
+            "finding": "the mutation matrix had to be run on a pristine copy OUTSIDE the repo, publishing which cell kills which arm, without re-deriving the pass from cells that share a fixture with the code under test.",
+            "measured_evidence": "Four plants x two rules (pre-fix at 03af5b7, post-fix at 092cff3), each on its own fresh `git archive` extraction under /tmp/p014-r10-matrix. The full per-cell attribution and the exit codes are recorded in R10-F1.measured_evidence. The kills are attributed BY CELL NAME and BY ERROR IDENTITY, not by counting failures, so a plant that killed the wrong cell would be visible. Note that the round-9 map arm and prose arm each have their own kill and neither covers the other, which is what R10-F2(a) corrects.",
+            "resolution": "The matrix is reported above with the four plants named, both rule versions run, and each kill identified by cell and error. The new real-sentence cell is deliberately NOT the only evidence for its own claim: it was additionally grafted onto the unmodified round-9 rule and observed to FAIL there (PlantedProseFigureNotCaught, 0 offenders where 1 expected), which is the arm that cannot be satisfied by a cell agreeing with its own fixture.",
+            "fixed_by": {
+              "zap": [
+                "092cff3"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R10-F5",
+            "status": "pending",
+            "finding": "the full suite must be re-run after the gate change, sequential-solo, with --summary all AND 2>&1, content-hashed on both sides, in a commit that POST-DATES the ledger edits — because `zig build test` runs both tools/ gates and both read ledger.json.",
+            "measured_evidence": "Recorded at P0-14-TEST-FULL once the run completes.",
+            "resolution": "Pending the round-10 re-attestation.",
+            "fixed_by": {
+              "zap": []
+            }
+          },
+          {
+            "id": "P0-14-R10-F6",
+            "status": "fixed",
+            "finding": "ledger not reconciled to round 10",
+            "resolution": "This reconciliation: the critic loop advanced 9 -> 10 with iteration 9's verdict recorded as REJECTED and resolved_by P0-14-CS-11, iteration 10 opened, commit set P0-14-CS-11 added with its true commit list, the checkpoint and restart blocks made to agree, and blocking_findings_round_10 recording R10-F1 through R10-F6 with their true states and the MEASURED evidence — byte offsets and the four plants under both rule versions — rather than a summary of them.",
+            "fixed_by": {
+              "zap": []
+            }
+          }
         ]
       },
       "closure": {
@@ -6166,12 +6256,12 @@
       "restart": {
         "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
         "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
-        "last_good_commit_set": "P0-14-CS-09",
-        "zap_head": "83ca16e",
+        "last_good_commit_set": "P0-14-CS-10",
+        "zap_head": "8934de8",
         "fork_head": "df2d0b0c4a",
         "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
-        "current_blocker": "NONE. All seven round-9 findings are closed and the attestation post-dates the ledger edits it attests. NOTE FOR THE NEXT RUNNER, learned the hard way this round: `zap __manifest-incremental-daemon` processes outlive the test that spawned them, and a stray one makes tools/cache_correctness_test.zig fail in the full suite while passing in isolation. Check for them — not just for a running `zig build test` — before treating a suite run as solo.",
-        "next_action": "Submit P0-14-CS-10 for round-9 critic review. The round-8 rejection did not dispute the security substance — 132 adversarial operands, 0 recogniser/tally mismatches in both repos — and round 9 changes no probing rule and no kernel behaviour at all. What changed is the distance between what the tree measured and what it published: one verdict figure that was a single run's value, two module doc tables the round-8 artifact regeneration left behind (which had drifted into contradicting each other), the checkpoint fields, and a literal THIS_COMMIT. The durable outcome is the drift gate: the artifact is now read by the build, so the next regeneration fails rather than shipping a stale table.",
+        "current_blocker": "NONE outstanding except the round-10 re-attestation (R10-F5), which is recorded as PENDING until the suite run that post-dates these ledger edits completes and its true Build Summary is written to P0-14-TEST-FULL. Round 9's note still applies and was learned the hard way: `zap __manifest-incremental-daemon` processes outlive the test that spawned them, and a stray one makes tools/cache_correctness_test.zig fail in the full suite while passing in isolation. Check for them — not just for a running `zig build test` — before treating a suite run as solo.",
+        "next_action": "Submit P0-14-CS-11 for round-10 critic review. The round-9 rejection did not dispute the security substance and round 10 changes no probing rule, no kernel behaviour and nothing in the fork. What it changes is a GATE that reported a clean pass on the exact defect it was written to catch: the retraction carve-out compared a byte distance where it needed a syntactic relation, and its own mutation cell could not see the hole because that cell was written against a paraphrase of the shipped sentence rather than the sentence. Both are fixed, the figure census is counted and pinned, and two false statements in the round-9 record now carry their true states.",
         "resolved_blockers": [
           "Round-4 F1 LEA DESCENT (both repos): `leaq -0x18000(%rsp), %rsp` — 24 guard pages in one unprobed instruction — decoded as ZERO steps by both decoders. Reproduced live in this tree at -march=atom, where the default -march emits `subq $0x18000, %rsp`. RESOLVED at CS-06 (Zap 09b07f0, fork e8762de77d): decoded as a first-class SP step, with the sign of the displacement separating descent from epilogue and an index register making it unbounded.",
           "Round-4 F2 MEMORY-OPERAND PROVENANCE (both repos): instructionReadsStackPointer blanket-skipped memory-reference fields, so the two-instruction descent `leaq -0x18000(%rsp), %r11` + `movq %r11, %rsp` classified as stack_switch. RESOLVED at CS-06: the skip applies only to DEREFERENCING mnemonics. Negative controls keep every real load and every fiber context switch classified as before.",
@@ -6209,7 +6299,8 @@
         "fork_unchanged_in_round_8": "The fork tree did not move in round 8: HEAD is df2d0b0c4a, clean, the same commit round 7 was rejected at. Every round-8 finding was in the Zap repo or in the published evidence. The fork focused run is re-executed anyway (P0-14-TEST-03) so the attestation covers both repos at the same moment rather than carrying a fork number forward.",
         "round_8_attestation": "Zap full suite: 54/54 steps succeeded, 3982/3990 tests passed (8 skipped), exit 0, at Zap c46d4bb / fork df2d0b0c4a, sequential-solo on clean trees, run AFTER the round-8 commits so the samples gate read the shipped ledger. Fork focused (`zig build test-unit -Dtest-filter=P0-14 --summary all`): 4/4 steps succeeded, 38/47 tests passed (9 skipped), exit 0 — the fork tree is unchanged in round 8 and this run confirms it did not move. Zap focused probing gate: 30/30. Ledger sample-floor gate: 3/3, and each of its three mutations of the shipped auditLedger function was verified to fail all three cells.",
         "fork_unchanged_in_round_9": "The fork tree did not move in round 9: HEAD is df2d0b0c4a, clean — the same commit rounds 7 and 8 were reviewed at. No round-9 finding was fork-side. The fork focused run is re-executed anyway (P0-14-TEST-03) so the attestation covers both repos at the same moment rather than carrying a number forward.",
-        "round_9_attestation": "Zap full suite: 56/56 steps succeeded, 3990/3998 tests passed (8 skipped), exit 0, at Zap bd72408 / fork df2d0b0c4a, sequential-solo on clean trees, run AFTER the round-9 commits so both ledger-reading gates read the shipped document, with the tree content-hashed before and after and the hashes identical. Fork focused (`zig build test-unit -Dtest-filter=P0-14 --summary all`): 4/4 steps, 38/47 tests passed (9 skipped), exit 0 — unchanged from round 8 because the fork tree is unchanged. Standing gates at this tree: doc-measurement drift 8/8 (including a planted-drift kill in the real tree on the source-table arm and on the ledger-MAP arm — each killing its OWN cell, the map plant killing the map cell only — and three self-mutations that each kill a cell). ROUND-10 CORRECTION: at this same tree the prose arm did NOT kill the round-9 defect replanted into the corrected RSS-03 verdict; see R10-F1., ledger sample floor 3/3. The FIRST full-suite attempt failed at 54/56 with the cache_correctness_test manifest cell; root-caused to cross-process manifest-daemon interference (the cell passes 1/1 alone at the same commit) and reported in P0-14-TEST-FULL rather than dropped."
+        "round_9_attestation": "Zap full suite: 56/56 steps succeeded, 3990/3998 tests passed (8 skipped), exit 0, at Zap bd72408 / fork df2d0b0c4a, sequential-solo on clean trees, run AFTER the round-9 commits so both ledger-reading gates read the shipped document, with the tree content-hashed before and after and the hashes identical. Fork focused (`zig build test-unit -Dtest-filter=P0-14 --summary all`): 4/4 steps, 38/47 tests passed (9 skipped), exit 0 — unchanged from round 8 because the fork tree is unchanged. Standing gates at this tree: doc-measurement drift 8/8 (including a planted-drift kill in the real tree on the source-table arm and on the ledger-MAP arm — each killing its OWN cell, the map plant killing the map cell only — and three self-mutations that each kill a cell). ROUND-10 CORRECTION: at this same tree the prose arm did NOT kill the round-9 defect replanted into the corrected RSS-03 verdict; see R10-F1., ledger sample floor 3/3. The FIRST full-suite attempt failed at 54/56 with the cache_correctness_test manifest cell; root-caused to cross-process manifest-daemon interference (the cell passes 1/1 alone at the same commit) and reported in P0-14-TEST-FULL rather than dropped.",
+        "round_10_attestation": "PENDING at the time of writing: the full suite re-run post-dating these ledger edits. Recorded at P0-14-TEST-FULL with its true Build Summary, and R10-F5 flips from pending to fixed only when it has been executed. Standing gates measured at this tree so far: doc-measurement drift 9/9 standalone (was 8/8 in round 9; the ninth cell is the real-sentence plant over the shipped RSS-03 verdict)."
       }
     },
     {

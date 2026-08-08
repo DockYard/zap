@@ -1122,24 +1122,36 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // THE FIGURE CENSUS (round 10), pinned rather than described. The
     // rejection asked which prose figures passed only because a nearby
     // range literal or restatement covered them; the answer is published
-    // here as a standing assertion so it cannot quietly change. At this
-    // tree the live subtree carries SIX prose figures: FOUR the ledger's
-    // table publishes directly (1163288 at ws=2 and 1278000 at ws=16, in
-    // each of the RSS-03 verdict and performance.verdict_note), and TWO
-    // unpublished ones — both the stale 1261592 at ws=16, in the CS-10
-    // commit-set summary and in the R9-F1 finding — which are admitted
-    // as retractions and by nothing else.
+    // here as a standing assertion so it cannot quietly change.
     //
-    // Under the round-9 rule those two ALSO passed, but one of them
-    // (the CS-10 summary) had a range token `1261592-1278000` 49 bytes
-    // after the figure, so the round-9 window accepted it on the range's
-    // high end. It survives the corrected rule only because the same
-    // sentence goes on to name 1278000 BARE, 181 bytes out. That is the
-    // distinction the census exists to record: the count of figures whose
-    // admission depended on a range endpoint is ONE, and it is one that
-    // remains admissible for an independent and sufficient reason.
-    try std.testing.expectEqual(@as(usize, 6), figure_count);
-    try std.testing.expectEqual(@as(usize, 2), retracted_count);
+    // At this tree the live subtree carries NINE prose figures. FOUR the
+    // ledger's table publishes directly — 1163288 at ws=2 and 1278000 at
+    // ws=16, in each of the RSS-03 verdict and performance.verdict_note —
+    // and are decided without reaching the carve-out at all. FIVE are
+    // unpublished, all of them the stale 1261592 at ws=16, and all five
+    // are admitted as retractions and by nothing else: the P0-14-CS-10
+    // commit-set summary, the R9-F1 finding, and three in the round-10
+    // findings, which quote the planted sentence in order to report the
+    // byte offsets it was measured at.
+    //
+    // WHICH OF THEM DEPENDED ON A RANGE ENDPOINT UNDER THE ROUND-9 RULE:
+    // exactly ONE, the CS-10 summary, where the token `1261592-1278000`
+    // sits 43-51 bytes after the figure and the round-9 scan accepted its
+    // high end at +49. It survives the corrected rule for an INDEPENDENT
+    // and sufficient reason — the same sentence goes on to name 1278000
+    // BARE at +181 — so NO ledger prose had to be rewritten to satisfy
+    // the new rule. The R9-F1 finding was already admitted on a bare
+    // restatement at +106. That is the count the census exists to
+    // publish: one figure of the nine, and it needed no change.
+    //
+    // The round-10 additions are worth naming for what they demonstrate:
+    // the R10-F1 and R10-F3 evidence texts were first written ASSERTING
+    // the stale figure, and THIS CELL REJECTED THEM until each was
+    // reworded to name the figure as prior and name its replacement. The
+    // rule was enforced against the commits that introduced it, which is
+    // a stronger statement about the gate than any of its own fixtures.
+    try std.testing.expectEqual(@as(usize, 9), figure_count);
+    try std.testing.expectEqual(@as(usize, 5), retracted_count);
 }
 
 test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit" {
@@ -1194,8 +1206,9 @@ test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shippe
         return error.ShippedLedgerAlreadyDrifted;
     }
     // A rule that failed both ways would be unusable: the corrected tree
-    // passes, with both genuine retractions admitted.
-    try std.testing.expectEqual(@as(usize, 2), clean_retracted);
+    // passes, with every genuine retraction admitted. The count is the
+    // census's, asserted there with its derivation.
+    try std.testing.expectEqual(@as(usize, 5), clean_retracted);
 
     // THE PLANT, on the real bytes: revert ONLY the RSS-03 verdict's
     // headline figure. The corrective clause stays intact and the
@@ -1270,7 +1283,6 @@ test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shippe
     }
     try std.testing.expectEqual(@as(u64, 1261592), offenders.items[0].bytes);
     try std.testing.expectEqual(@as(u64, 16), offenders.items[0].working_set);
-    try std.testing.expectEqual(@as(usize, 2), retracted_count);
 
     // AND IT IS CAUGHT FOR THE RIGHT REASON. The planted sentence has no
     // retraction marker in the figure's own clause — the corrective
