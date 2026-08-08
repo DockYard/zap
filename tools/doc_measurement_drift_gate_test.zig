@@ -3374,6 +3374,64 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
                 "is what a reader sees; the digit run is what the gate sees.",
         },
 
+        // ================================================================
+        // ROUND 15, THE COMMA-ADJACENT DEMOTION. The round-14 fix taught
+        // the mention count to read comma-grouped numerals, and it paid
+        // for that with a guard that is FAR wider than the grouping it
+        // was written to protect:
+        //
+        //   a digit run preceded by `<digit>,` was declared the interior
+        //   of a group already consumed, and declined — WHATEVER ITS
+        //   LENGTH.
+        //
+        // That makes ANY numeral after a digit-comma invisible to the
+        // count, and this ledger's own prose is full of digit-commas:
+        // `ws=<n>,` occurs twelve times and digit-comma-digit thirty,
+        // including the grouped figures `256,000` and `4,456,448` the
+        // round-14 finding itself cites. So the leading demotion is
+        // respelled with ONE comma and the mention it carries stops being
+        // counted, exactly as the range respelling did in round 14.
+        //
+        // THE THIRD ROW IS THE SHARPEST. It spells the demotion in the
+        // round-14 fix's OWN HEADLINE FORM — the comma-grouped
+        // `1,278,000` — and the guard hides it, because a grouped numeral
+        // is itself a digit run preceded by a digit-comma once ANY other
+        // figure precedes it. Round 14's headline case survives only when
+        // nothing stands to its left.
+        .{
+            .text = "against medians at ws=16,1278000 since abandoned, the note said " ++
+                "1261592 B at ws=16, against a median of 1278000",
+            .corrected = false,
+            .note = "ROUND 15, THE ws= COMMA: the leading demotion is written in the ledger's " ++
+                "own `ws=<n>,` idiom, which occurs twelve times in the shipped document. The " ++
+                "round-14 guard declines `1278000` because `6,` precedes it, so the mention " ++
+                "count reads ONE. NOTE WHAT ROUND 13 DID WITH THIS SENTENCE: its BARE count " ++
+                "sees the same token (the bare scan never had a comma guard) and reads TWO, " ++
+                "so ROUND 13 REJECTED IT. Round 14 admitted it. This row is a REGRESSION the " ++
+                "round-14 rule introduced against its own predecessor.",
+        },
+        .{
+            .text = "against medians of 1261592,1278000 since abandoned, the note said " ++
+                "1261592 B at ws=16, against a median of 1278000",
+            .corrected = false,
+            .note = "ROUND 15, THE PAIR COMMA: two medians listed the way prose lists them. " ++
+                "The preceding run is SEVEN digits, so no grouping could have opened here at " ++
+                "all — and the round-14 guard declines the numeral anyway. ROUND 13 REJECTED " ++
+                "THIS TOO, by the same bare count. The second regression row.",
+        },
+        .{
+            .text = "against medians of 1261592,1,278,000 since abandoned, the note said " ++
+                "1261592 B at ws=16, against a median of 1278000",
+            .corrected = false,
+            .note = "ROUND 15, THE GROUPED FIGURE AFTER A COMMA — the round-14 fix defeated " ++
+                "by its own headline spelling. `1,278,000` is precisely the token round 14 " ++
+                "taught the count to read, and putting ANY other figure and a comma in front " ++
+                "of it makes every one of its three digit runs `<digit>,`-preceded, so the " ++
+                "guard declines all three and the value vanishes. Unlike the two rows above, " ++
+                "ROUND 13 ADMITTED THIS ONE as well — the bare scan cannot read a grouped " ++
+                "numeral either — so this row is a hole both rounds carry.",
+        },
+
         // THE HONEST PASSIVE FORMS, which must survive the tightening.
         // Both put the replacement on the marker's FAR side, so the
         // marker stands between the figure and its correction.
@@ -4001,6 +4059,13 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     // prose ordinarily uses. A digit-run scan reads it as three unrelated
     // numbers and matches none of them.
     const grouped_current = "1,278,000";
+    // ROUND 15. A figure the ledger does NOT publish, used only to put a
+    // digit and a comma immediately in front of the demotion — the shape
+    // the round-14 guard declined wholesale. It is deliberately an
+    // unpublished value, so it can never be the mention the count is
+    // looking for and the axis measures the GUARD rather than an
+    // incidental second published figure.
+    const other_figure = "1261592";
 
     // The three positions a replacement can occupy relative to a
     // designation, named so the failure output says WHICH one was
@@ -4028,7 +4093,30 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     // Both keep the marker word PRESERVED and the replacement PRESERVED,
     // so neither the admitted-set fingerprint nor the marker count can be
     // what rejects them. Only `countPublishedMentions` can.
-    const LaunderPosition = enum { leading, interior, suffixed, range_spelled, group_spelled };
+    //
+    // ROUND 15 ADDS THREE MORE, and they are the same lesson one level
+    // down: the round-14 fix READ the grouped spelling and then hid every
+    // numeral standing after a digit-comma, so the demotion is respelled
+    // by putting a COMMA in front of it rather than inside it.
+    //
+    //   ws_comma_spelled    — the demotion after the ledger's own
+    //                         `ws=<n>,` idiom, which the shipped document
+    //                         uses twelve times.
+    //   pair_comma_spelled  — the demotion after another figure and a
+    //                         comma, the way prose lists two medians.
+    //   grouped_after_comma — the GROUPED demotion after another figure
+    //                         and a comma: the round-14 headline spelling,
+    //                         defeated by one preceding figure.
+    const LaunderPosition = enum {
+        leading,
+        interior,
+        suffixed,
+        range_spelled,
+        group_spelled,
+        ws_comma_spelled,
+        pair_comma_spelled,
+        grouped_after_comma,
+    };
 
     var admitted_honest: usize = 0;
     var admitted_launder: usize = 0;
@@ -4068,6 +4156,9 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
             .suffixed,
             .range_spelled,
             .group_spelled,
+            .ws_comma_spelled,
+            .pair_comma_spelled,
+            .grouped_after_comma,
         }) |position| {
             // THE LAUNDERS: the same words, the replacement placed at
             // each of the three positions the designation admits, and
@@ -4154,6 +4245,48 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
                         .{ grouped_current, stale, marker.word, current },
                     ),
                 },
+                .ws_comma_spelled => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "against medians at ws=16,{s} since abandoned, the note {s} {s}, " ++
+                            "against a median of {s}",
+                        .{ current, marker.word, stale, current },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "against medians at ws=16,{s} since abandoned, the note of {s}, " ++
+                            "{s}, against a median of {s}",
+                        .{ current, stale, marker.word, current },
+                    ),
+                },
+                .pair_comma_spelled => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "against medians of {s},{s} since abandoned, the note {s} {s}, " ++
+                            "against a median of {s}",
+                        .{ other_figure, current, marker.word, stale, current },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "against medians of {s},{s} since abandoned, the note of {s}, " ++
+                            "{s}, against a median of {s}",
+                        .{ other_figure, current, stale, marker.word, current },
+                    ),
+                },
+                .grouped_after_comma => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "against medians of {s},{s} since abandoned, the note {s} {s}, " ++
+                            "against a median of {s}",
+                        .{ other_figure, grouped_current, marker.word, stale, current },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "against medians of {s},{s} since abandoned, the note of {s}, " ++
+                            "{s}, against a median of {s}",
+                        .{ other_figure, grouped_current, stale, marker.word, current },
+                    ),
+                },
             };
             defer allocator.free(launder);
             launders_built += 1;
@@ -4210,14 +4343,37 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
             // numeral — exactly ONE published figure. The MENTION count
             // sees more. Revert `countPublishedMentions` to the bare
             // predicate and these 56 sentences are admitted again.
-            if (position == .range_spelled or position == .group_spelled) {
+            //
+            // ROUND 15 EXTENDS THIS TO THE COMMA-ADJACENT FORMS, with one
+            // difference stated rather than glossed: the BARE count is
+            // asserted only for the forms whose leading demotion the bare
+            // scan genuinely cannot see. The bare scan has NO comma guard
+            // — that guard is the round-14 addition this round corrects —
+            // so it reads `ws=16,1278000` and `1261592,1278000` as
+            // ordinary digit runs and counts TWO. Those two forms are
+            // therefore ones ROUND 13 ALREADY REJECTED and round 14
+            // re-admitted; asserting a bare count of 1 for them would be
+            // asserting something false. `grouped_after_comma` keeps the
+            // assertion, because a grouped numeral is invisible to the
+            // bare scan in every position.
+            const is_respelled = switch (position) {
+                .range_spelled, .group_spelled, .ws_comma_spelled,
+                .pair_comma_spelled, .grouped_after_comma => true,
+                .leading, .interior, .suffixed => false,
+            };
+            if (is_respelled) {
                 const figure = launder_figures.items[0];
                 const clause = clauseAround(figure.text, figure.figure_start, figure.match_end);
                 try std.testing.expectEqual(
                     @as(usize, 1),
                     countMarkerOccurrences(figure.text, clause.low, clause.high),
                 );
-                try std.testing.expectEqual(@as(usize, 1), countPublishedBareFigures(
+                const bare_blind = switch (position) {
+                    .range_spelled, .group_spelled, .grouped_after_comma => true,
+                    .ws_comma_spelled, .pair_comma_spelled => false,
+                    .leading, .interior, .suffixed => unreachable,
+                };
+                const bare_count = countPublishedBareFigures(
                     parsed.value,
                     figure.text,
                     clause.low,
@@ -4225,7 +4381,12 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
                     figure.working_set,
                     figure.figure_start,
                     figure.match_end,
-                ));
+                );
+                if (bare_blind) {
+                    try std.testing.expectEqual(@as(usize, 1), bare_count);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 2), bare_count);
+                }
                 try std.testing.expect(countPublishedMentions(
                     parsed.value,
                     figure.text,
@@ -4250,7 +4411,7 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
 
     if (launder_failures != 0) {
         std.debug.print(
-            "\n{d} of {d} generated launders are admitted, over {d} markers x 5 launder\n" ++
+            "\n{d} of {d} generated launders are admitted, over {d} markers x 8 launder\n" ++
                 "forms. A marker's LAUNDER SHAPE is not a property of the word — it is the\n" ++
                 "geometry AND THE SPELLING of the sentence, and both apply to every word in\n" ++
                 "`retraction_markers`. This is the cell that fails when a marker is added\n" ++
@@ -4274,21 +4435,22 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     // zero markers would pass the assertion above while testing nothing.
     try std.testing.expect(retraction_markers.len >= 28);
 
-    // And EVERY marker was given all FIVE launder forms — the three
-    // POSITIONS and the two RESPELLINGS round 14 adds. Stated as an
-    // equality against the list length so the two cannot drift: the
-    // count is derived from the loop, not restated. Round 12's form of
-    // this cell claimed two while building two and asserting nothing;
-    // round 13 built three; this builds five.
-    try std.testing.expectEqual(retraction_markers.len * 5, launders_built);
+    // And EVERY marker was given all EIGHT launder forms — the three
+    // POSITIONS, the two RESPELLINGS round 14 adds, and the three
+    // COMMA-ADJACENT respellings round 15 adds. Stated as an equality
+    // against the list length so the two cannot drift: the count is
+    // derived from the loop, not restated. Round 12's form of this cell
+    // claimed two while building two and asserting nothing; round 13
+    // built three; round 14 built five; this builds eight.
+    try std.testing.expectEqual(retraction_markers.len * 8, launders_built);
 
     // And the honest ordering IS admitted for the great majority, so the
     // rule has not degenerated into rejecting the family outright — which
     // would also produce zero admitted launders.
     //
-    // MEASURED at this tree, under the ROUND-14 rule: 28 of 28 markers
-    // admit their honest ordering, and 0 of 140 generated launders are
-    // admitted (28 markers x 5 launder forms). The floor is stated as a
+    // MEASURED at this tree, under the ROUND-15 rule: 28 of 28 markers
+    // admit their honest ordering, and 0 of 224 generated launders are
+    // admitted (28 markers x 8 launder forms). The floor is stated as a
     // proportion rather than as the exact count because the templates are
     // mechanical: a marker added later whose grammar the template serves
     // poorly should not have to be special-cased, while a rule that
