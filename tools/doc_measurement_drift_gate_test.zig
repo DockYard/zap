@@ -113,6 +113,46 @@
 //! waived: three sentences that stated their correction one clause past
 //! an em dash were rewritten to state it inside the clause.
 //!
+//! ## Round 12: round 11 was a NET REGRESSION, and the split is why
+//!
+//! Round 11's direction rule closed the `.following` launder — `<stale>
+//! supersedes <current>` — and OPENED SIX MORE, all measured. Against
+//! the six sentences below, ROUND 10 REJECTS ALL SIX and ROUND 11 ADMITS
+//! ALL SIX, so on this axis the round that was supposed to tighten the
+//! rule made it strictly weaker. That is recorded rather than smoothed
+//! over, because a round whose net effect was negative is the most
+//! important thing a maintainer of this gate can know.
+//!
+//! THE MECHANISM WAS THE SPLIT. Round 11 bound the FIGURE to the marker
+//! (condition 1) and left the REPLACEMENT to an independent, clause-wide,
+//! bidirectional scan (condition 2). Two conditions reading two
+//! geometries can both hold while the sentence asserts their inversion:
+//!
+//!   `against the <current> its own table publishes, the row's <stale>
+//!   is a correction` — a `.preceding` marker with nothing published on
+//!   its far side. The stale figure claims to BE the correction.
+//!
+//!   `<current>, previously the bound, is now wrong: the row reaches
+//!   <stale>` — a `.following` marker whose figure genuinely follows it,
+//!   while the only published figure stands BEFORE the marker.
+//!
+//! THE FIX IS ONE DERIVATION, NOT A THIRD CONDITION. A retraction names
+//! a figure as prior and then asserts what replaced it. The marker and
+//! the figure form a DESIGNATION — in either order, since that order is
+//! the marker's own direction — and the replacement must stand BEYOND
+//! the whole of it. `retractionRelationFor` computes the designation and
+//! seeks the replacement from its end; there is no second scan to
+//! disagree with the first. See `relateMarkerToFigure`.
+//!
+//! WHAT IT COSTS, stated plainly: the subject-first active voice
+//! (`<current> supersedes <stale>`), which round 11 admitted, is now
+//! REJECTED. It is honest English, and it is geometrically identical to
+//! one of the six launders — replacement, marker, figure in both — so no
+//! byte-level rule can admit one and reject the other. The gate takes
+//! the conservative side and the case matrix says so in the row itself.
+//! The ledger's five real retractions are unaffected, which the census
+//! measures rather than assumes.
+//!
 //! Superseded ledger rows are exempt, for the reason the sample-floor
 //! gate exempts them: they are lineage. A row kept to show how a figure
 //! was corrected must be allowed to hold the old figure, and its
@@ -942,55 +982,22 @@ fn isWordCharacter(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
-/// The marker inside `text[low..high]` that names the figure at
-/// `[figure_start, match_end)` as prior, or null.
+/// A marker that names THIS figure as prior, together with the span the
+/// two of them occupy.
 ///
-/// This half does the LEXICAL work only: find a marker word inside the
-/// clause, matched whole-word and case-insensitively, which is what keeps
-/// `read` from firing on `already` and `stated` from firing on
-/// `restated`.
-///
-/// Whether a marker so found actually DESIGNATES this figure is a
-/// separate question with its own answer in `markerReachesFigure`, and
-/// keeping the two apart is deliberate: round 10's rule was exactly this
-/// function without that call, and a lexical hit was taken for a
-/// relation. The loop continues past a marker that does not reach the
-/// figure, because a clause may hold several — `the verdict said X, since
-/// superseded` has two, and only one of them may point the right way.
-fn clauseNamesFigureAsPrior(
-    text: []const u8,
-    low: usize,
-    high: usize,
-    figure_start: usize,
-    match_end: usize,
-    root: std.json.Value,
-    working_set: u64,
-) ?RetractionMarker {
-    for (retraction_markers) |marker| {
-        var cursor = low;
-        while (cursor + marker.word.len <= high) : (cursor += 1) {
-            if (!std.ascii.eqlIgnoreCase(text[cursor .. cursor + marker.word.len], marker.word)) continue;
-            const opens = cursor == 0 or !isWordCharacter(text[cursor - 1]);
-            const closes_at = cursor + marker.word.len;
-            const closes = closes_at == text.len or !isWordCharacter(text[closes_at]);
-            if (!opens or !closes) continue;
-            if (markerReachesFigure(
-                root,
-                text,
-                marker,
-                cursor,
-                closes_at,
-                figure_start,
-                match_end,
-                working_set,
-            )) return marker;
-        }
-    }
-    return null;
-}
+/// `end` is the DESIGNATION'S END — the last byte of whichever of the
+/// marker and the figure comes second. It is the anchor the replacement
+/// is sought beyond, and having it on this struct is what keeps the two
+/// halves of the rule reading the same geometry.
+const Designation = struct {
+    marker: RetractionMarker,
+    marker_start: usize,
+    marker_end: usize,
+    end: usize,
+};
 
 /// Whether the marker at `[marker_start, marker_end)` designates THIS
-/// figure as prior — the relation round 11 added, in one place.
+/// figure as prior.
 ///
 /// Two things must hold, and the second is what makes this a relation
 /// rather than a coincidence of side.
@@ -1002,21 +1009,19 @@ fn clauseNamesFigureAsPrior(
 ///     as a retraction — the stale figure laundering itself by claiming
 ///     to be the replacement.
 ///
-///  2. NOTHING ELSE INTERCEPTS THE DESIGNATION. Between the marker and
-///     the figure there must be no OTHER figure the ledger publishes at
-///     this working set, named bare. A marker points at the nearest
-///     thing on its prior side; if a published figure stands in the way,
-///     the marker is naming THAT one and this figure is being asserted
-///     alongside it. `the verdict said 1278000 is right, not <stale>`
-///     satisfies side alone — the marker is in the clause, the figure
-///     follows it, and a bare 1278000 is present for condition 2 — and
-///     it is precisely a sentence that attributes the CURRENT figure to
-///     the earlier text while asserting the stale one.
+///  2. NOTHING ELSE INTERCEPTS. Between the marker and the figure there
+///     must be no OTHER figure the ledger publishes at this working set,
+///     named bare. A marker points at the nearest thing on its prior
+///     side; if a published figure stands in the way, the marker is
+///     naming THAT one and this figure is being asserted alongside it.
+///     `the verdict said 1278000 is right, not <stale>` satisfies side
+///     alone, and it is precisely a sentence that attributes the CURRENT
+///     figure to the earlier text while asserting the stale one.
 ///
-/// Together these two put the marker BETWEEN the figure and its
-/// replacement, which is what "the marker relates THIS figure to THAT
-/// one" means when written down mechanically.
-fn markerReachesFigure(
+/// This function decides ONLY the designation. Where the replacement may
+/// stand is decided by `relateMarkerToFigure` from the `end` computed
+/// here, so there is one geometry rather than two.
+fn markerDesignatesFigure(
     root: std.json.Value,
     text: []const u8,
     marker: RetractionMarker,
@@ -1025,18 +1030,18 @@ fn markerReachesFigure(
     figure_start: usize,
     match_end: usize,
     working_set: u64,
-) bool {
+) ?Designation {
     const span_low, const span_high = switch (marker.prior_side) {
         .following => blk: {
-            if (marker_end > figure_start) return false;
+            if (marker_end > figure_start) return null;
             break :blk .{ marker_end, figure_start };
         },
         .preceding => blk: {
-            if (marker_start < match_end) return false;
+            if (marker_start < match_end) return null;
             break :blk .{ match_end, marker_start };
         },
     };
-    return firstPublishedBareFigure(
+    if (firstPublishedBareFigure(
         root,
         text,
         span_low,
@@ -1044,7 +1049,224 @@ fn markerReachesFigure(
         working_set,
         figure_start,
         match_end,
-    ) == null;
+    ) != null) return null;
+    return .{
+        .marker = marker,
+        .marker_start = marker_start,
+        .marker_end = marker_end,
+        .end = @max(marker_end, match_end),
+    };
+}
+
+/// The complete relation: a marker designating this figure as prior, AND
+/// the replacement that designation introduces.
+///
+/// `offset` is the distance from the DESIGNATION'S END to the
+/// replacement, which is the quantity `retraction_window_bytes` bounds.
+/// Round 11 measured it from the figure; that was the wrong anchor for
+/// `.preceding` markers, where the marker itself stands past the figure.
+const RetractionRelation = struct {
+    designation: Designation,
+    replacement: u64,
+    replacement_position: usize,
+    offset: usize,
+};
+
+/// Whether the marker at `[marker_start, marker_end)` both designates
+/// this figure AND introduces a replacement — the WHOLE rule, in one
+/// derivation.
+///
+/// ## Round 12: the replacement stands BEYOND the designation
+///
+/// Round 11 bound the FIGURE to the marker and left the replacement to
+/// an independent, bidirectional, clause-wide scan. The split is the
+/// defect: a sentence could satisfy both halves while asserting their
+/// inversion, because the two halves were reading different geometries.
+/// Six sentences were measured passing under it, in two families that
+/// share one shape — the replacement standing on the marker's NEAR side,
+/// so the marker trails the pair instead of separating them:
+///
+///   `against the <current> its own table publishes, the row's <stale>
+///   is a correction` — a `.preceding` marker with nothing published on
+///   its far side. The stale figure claims to BE the correction.
+///
+///   `<current>, previously the bound, is now wrong: the row reaches
+///   <stale>` — a `.following` marker whose figure does follow it, while
+///   the only published figure in the clause stands BEFORE the marker.
+///   The sentence demotes the current value and asserts the stale one.
+///
+/// A retraction sentence has three elements and they have an order: the
+/// figure is NAMED AS PRIOR, and then what replaced it is asserted. The
+/// marker and the figure form the DESIGNATION — in either order, since
+/// that order is the marker's own direction — and the replacement stands
+/// BEYOND the whole of it. So the replacement is sought from
+/// `designation.end` forward, and from nowhere else.
+///
+/// THIS REJECTS THE SUBJECT-FIRST ACTIVE VOICE, and that is stated
+/// plainly rather than hidden: `<current> supersedes <stale>` is an
+/// honest sentence and this rule does not admit it, because it is
+/// geometrically INDISTINGUISHABLE from `<current> was formerly the
+/// table's value and the correct residency is <stale>` — replacement,
+/// marker, figure, in both. Nothing but the marker's grammatical valence
+/// separates them, and valence cannot be read from the byte stream. Round
+/// 11 admitted the pair together, which is how it bought one honest form
+/// at the price of six launders. The gate takes the conservative side of
+/// that trade: an author who wants the active voice writes the passive,
+/// or appends the replacement. A rewrite costs a sentence; an admitted
+/// launder costs a published figure.
+///
+/// The five retractions the shipped ledger actually carries are all in
+/// the admitted shape already — every one puts its replacement past both
+/// the marker and the figure — so this costs the document nothing, which
+/// the census cell measures rather than assumes.
+fn relateMarkerToFigure(
+    root: std.json.Value,
+    text: []const u8,
+    clause_high: usize,
+    marker: RetractionMarker,
+    marker_start: usize,
+    marker_end: usize,
+    figure_start: usize,
+    match_end: usize,
+    working_set: u64,
+) ?RetractionRelation {
+    const designation = markerDesignatesFigure(
+        root,
+        text,
+        marker,
+        marker_start,
+        marker_end,
+        figure_start,
+        match_end,
+        working_set,
+    ) orelse return null;
+    const scan_high = @min(clause_high, designation.end + retraction_window_bytes);
+    if (designation.end >= scan_high) return null;
+    const found = firstPublishedBareFigure(
+        root,
+        text,
+        designation.end,
+        scan_high,
+        working_set,
+        figure_start,
+        match_end,
+    ) orelse return null;
+    return .{
+        .designation = designation,
+        .replacement = found.value,
+        .replacement_position = found.position,
+        .offset = found.position - designation.end,
+    };
+}
+
+/// Walk the clause in TEXT ORDER and return the first marker that carries
+/// the whole relation.
+///
+/// The walk continues past a marker that designates the figure but
+/// introduces no replacement, because a clause may hold several and only
+/// one of them may be the retracting one: `the verdict said X, since
+/// superseded, against a median of Y` has two markers and the relation
+/// belongs to whichever completes.
+fn retractionRelationFor(
+    root: std.json.Value,
+    text: []const u8,
+    figure_start: usize,
+    match_end: usize,
+    working_set: u64,
+) ?RetractionRelation {
+    const clause = clauseAround(text, figure_start, match_end);
+    var cursor = clause.low;
+    while (cursor < clause.high) : (cursor += 1) {
+        for (retraction_markers) |marker| {
+            if (cursor + marker.word.len > clause.high) continue;
+            if (!std.ascii.eqlIgnoreCase(text[cursor .. cursor + marker.word.len], marker.word)) continue;
+            const opens = cursor == 0 or !isWordCharacter(text[cursor - 1]);
+            const marker_end = cursor + marker.word.len;
+            const closes = marker_end == text.len or !isWordCharacter(text[marker_end]);
+            if (!opens or !closes) continue;
+            if (relateMarkerToFigure(
+                root,
+                text,
+                clause.high,
+                marker,
+                cursor,
+                marker_end,
+                figure_start,
+                match_end,
+                working_set,
+            )) |relation| return relation;
+        }
+    }
+    return null;
+}
+
+/// THE DESIGNATION HALF, ALONE — for TEST WITNESSES ONLY.
+///
+/// The shipped rule never calls this: it calls `retractionRelationFor`,
+/// which derives both halves from one geometry. This exists so a cell can
+/// state WHICH binding rejected a sentence — "the designation holds and
+/// only the replacement anchoring rejects" is a much stronger claim than
+/// "the rule rejects" — without the rule itself having a second entry
+/// point that could drift from the first. It is the same
+/// `markerDesignatesFigure` the rule uses, walked over the same clause in
+/// the same order.
+fn firstDesignationInClause(
+    root: std.json.Value,
+    text: []const u8,
+    figure_start: usize,
+    match_end: usize,
+    working_set: u64,
+) ?Designation {
+    const clause = clauseAround(text, figure_start, match_end);
+    var cursor = clause.low;
+    while (cursor < clause.high) : (cursor += 1) {
+        for (retraction_markers) |marker| {
+            if (cursor + marker.word.len > clause.high) continue;
+            if (!std.ascii.eqlIgnoreCase(text[cursor .. cursor + marker.word.len], marker.word)) continue;
+            const opens = cursor == 0 or !isWordCharacter(text[cursor - 1]);
+            const marker_end = cursor + marker.word.len;
+            const closes = marker_end == text.len or !isWordCharacter(text[marker_end]);
+            if (!opens or !closes) continue;
+            if (markerDesignatesFigure(
+                root,
+                text,
+                marker,
+                cursor,
+                marker_end,
+                figure_start,
+                match_end,
+                working_set,
+            )) |designation| return designation;
+        }
+    }
+    return null;
+}
+
+/// A published bare figure ANYWHERE in the figure's clause — for TEST
+/// WITNESSES ONLY, and never part of the rule.
+///
+/// This is round 11's condition 2, preserved as exactly what it was: an
+/// independent clause-wide scan. A cell uses it to prove that a rejected
+/// sentence was NOT rejected for want of a published figure — the
+/// laundering rows all satisfy it — which is the assertion that makes the
+/// anchoring load-bearing rather than incidental.
+fn clauseHasPublishedBareFigure(
+    root: std.json.Value,
+    text: []const u8,
+    figure_start: usize,
+    match_end: usize,
+    working_set: u64,
+) bool {
+    const clause = clauseAround(text, figure_start, match_end);
+    return firstPublishedBareFigure(
+        root,
+        text,
+        clause.low,
+        clause.high,
+        working_set,
+        figure_start,
+        match_end,
+    ) != null;
 }
 
 /// The end of the clause the figure's match runs into: the first
@@ -1143,111 +1365,18 @@ fn clauseAround(text: []const u8, figure_start: usize, match_end: usize) struct 
     return .{ .low = low, .high = clauseEndAfter(text, match_end) };
 }
 
-/// CONDITION 1: the sentence names this figure as prior, in its own
-/// clause, with a marker that points AT it and reaches it.
+/// THE RETRACTION RULE, in exactly one place — ONE derivation, not a
+/// conjunction of two independent scans.
 ///
-/// Takes `root` and `working_set` because "reaches it" is defined against
-/// the same set of published figures condition 2 uses — see
-/// `markerReachesFigure`. The alternative, a purely lexical direction
-/// check, is what admitted `the verdict said 1278000 is right, not
-/// <stale>`.
-fn sentenceNamesFigureAsPrior(
-    root: std.json.Value,
-    text: []const u8,
-    figure_start: usize,
-    match_end: usize,
-    working_set: u64,
-) ?RetractionMarker {
-    const clause = clauseAround(text, figure_start, match_end);
-    return clauseNamesFigureAsPrior(
-        text,
-        clause.low,
-        clause.high,
-        figure_start,
-        match_end,
-        root,
-        working_set,
-    );
-}
-
-/// CONDITION 2: a figure the ledger's table publishes at `working_set`
-/// appears IN THE FIGURE'S OWN CLAUSE, AS A BARE FIGURE, within the byte
-/// window.
-///
-/// A digit run that is an endpoint of `<digits>-<digits>` is skipped: a
-/// range literal names a spread, not a value, and round 10 found the gate
-/// accepting the high end of `1261592-1278000` as the figure that
-/// superseded a planted 1261592. The scan continues past a rejected
-/// endpoint rather than stopping, so a sentence that states the range AND
-/// then names the replacement — which is the shape the real retractions
-/// in this ledger use — still passes on the bare restatement.
-///
-/// ROUND 11: THE SCAN IS CLAUSE-BOUNDED, AND THEREFORE BIDIRECTIONAL.
-///
-/// Round 10 scanned a flat 240-byte window FORWARD from the figure. Both
-/// properties were wrong, and correcting either alone would be incoherent:
-///
-///   The window crossed clause terminators freely, so `the text stated X;
-///   Y` was admitted — the marker was held to the figure's clause while
-///   the replacement was not. Two different units of adjacency for the two
-///   halves of one conjunction, and the looser one decides. The clause is
-///   the unit for BOTH halves now, with the byte window kept as a second
-///   bound because a clause has no length limit.
-///
-///   The scan was forward-only, which was tolerable while markers had no
-///   direction — every admitted sentence happened to put its replacement
-///   after the figure. Once condition 1 admits `1278000 supersedes
-///   <stale>` (subject-first, the honest active voice), the replacement
-///   is BEFORE the figure, and a forward-only scan would reject the very
-///   sentence the direction rule exists to allow. The clause is a
-///   region, not a ray: the scan covers all of it.
-///
-/// Bidirectionality costs nothing in laxity, and that is measured rather
-/// than assumed: the round-10 plant's clause is 265 bytes of the RSS-03
-/// verdict and contains no `1278000` on EITHER side of the planted
-/// figure, which the plant cell pins directly.
-///
-/// The returned `offset` is the DISTANCE from the figure — from
-/// `match_end` for a replacement that follows, from `figure_start` for
-/// one that precedes — so it remains the quantity the window bounds.
-fn bareReplacementInWindow(
-    root: std.json.Value,
-    text: []const u8,
-    figure_start: usize,
-    match_end: usize,
-    working_set: u64,
-) ?struct { value: u64, offset: usize } {
-    const clause = clauseAround(text, figure_start, match_end);
-    const scan_low = @max(clause.low, figure_start -| retraction_window_bytes);
-    const scan_high = @min(clause.high, match_end + retraction_window_bytes);
-    const found = firstPublishedBareFigure(
-        root,
-        text,
-        scan_low,
-        scan_high,
-        working_set,
-        figure_start,
-        match_end,
-    ) orelse return null;
-    const offset = if (found.position >= match_end)
-        found.position - match_end
-    else
-        figure_start - found.end;
-    return .{ .value = found.value, .offset = offset };
-}
-
-/// THE RETRACTION RULE, in exactly one place: both conditions, together.
+/// Round 10 asked two questions and ANDed them; round 11 bound each more
+/// tightly but kept them independent, and that independence is what six
+/// laundering sentences walked through. There is now one question with
+/// one geometry: `retractionRelationFor` finds a marker that designates
+/// this figure as prior and then seeks the replacement BEYOND that whole
+/// designation. A sentence cannot satisfy the two halves in different
+/// places, because there are no longer two halves to satisfy.
 fn retractionCorrectsFigure(root: std.json.Value, figure: ProseFigure) bool {
-    if (sentenceNamesFigureAsPrior(
-        root,
-        figure.text,
-        figure.figure_start,
-        figure.match_end,
-        figure.working_set,
-    ) == null) {
-        return false;
-    }
-    return bareReplacementInWindow(
+    return retractionRelationFor(
         root,
         figure.text,
         figure.figure_start,
@@ -1640,26 +1769,27 @@ test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shippe
     try std.testing.expectEqual(@as(u64, 16), offenders.items[0].working_set);
 
     // AND IT IS CAUGHT FOR THE RIGHT REASON. The planted sentence has no
-    // retraction marker in the figure's own clause — the corrective
-    // clause's `said` is past a `;` — while the range-endpoint 1278000
-    // that the round-9 rule accepted IS still there in the window. Both
-    // halves are asserted so the cell cannot pass on a rule that happened
+    // marker DESIGNATING the figure in its own clause — the corrective
+    // clause's `said` is past a `;` — and no published bare figure stands
+    // anywhere in that clause either, while the range-endpoint 1278000
+    // that the round-9 rule accepted IS still there in the window. All
+    // three are asserted so the cell cannot pass on a rule that happened
     // to reject for some other cause.
     const offender = offenders.items[0];
-    try std.testing.expect(sentenceNamesFigureAsPrior(
+    try std.testing.expect(firstDesignationInClause(
         planted.value,
         offender.text,
         offender.figure_start,
         offender.match_end,
         offender.working_set,
     ) == null);
-    try std.testing.expect(bareReplacementInWindow(
+    try std.testing.expect(!clauseHasPublishedBareFigure(
         planted.value,
         offender.text,
         offender.figure_start,
         offender.match_end,
         offender.working_set,
-    ) == null);
+    ));
     // THE LAUNDERING TOKEN IS STILL THERE, AND STILL REACHABLE. This is
     // the assertion that fails if someone "fixes" the rule by shrinking
     // the window instead of anchoring the relation — and it is stated as
@@ -1960,23 +2090,24 @@ test "ledger drift: a planted median mismatch and a planted prose figure are bot
 
     // THE CARVE-OUT IS NOT AN ESCAPE HATCH. The bare sentence above —
     // an unpublished figure asserted with nothing to correct it — is
-    // still an offender, and it fails BOTH conditions: no retraction
-    // marker names it as prior, and no replacement follows it.
+    // still an offender, and it fails at every point of the relation: no
+    // marker designates it as prior, and no published bare figure stands
+    // anywhere in its clause.
     try std.testing.expect(!retractionCorrectsFigure(corrected_parsed.value, figures.items[0]));
-    try std.testing.expect(sentenceNamesFigureAsPrior(
-        parsed.value,
-        figures.items[0].text,
-        figures.items[0].figure_start,
-        figures.items[0].match_end,
-        figures.items[0].working_set,
-    ) == null);
-    try std.testing.expect(bareReplacementInWindow(
+    try std.testing.expect(firstDesignationInClause(
         corrected_parsed.value,
         figures.items[0].text,
         figures.items[0].figure_start,
         figures.items[0].match_end,
         figures.items[0].working_set,
     ) == null);
+    try std.testing.expect(!clauseHasPublishedBareFigure(
+        corrected_parsed.value,
+        figures.items[0].text,
+        figures.items[0].figure_start,
+        figures.items[0].match_end,
+        figures.items[0].working_set,
+    ));
 }
 
 test "ledger prose: a retraction passes, and every weaker form of it still fails" {
@@ -2106,10 +2237,22 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         },
         .{
             .text = "1278000 supersedes 1261592 B at ws=16",
-            .corrected = true,
-            .note = "the same verb pointed the honest way: the current figure is the subject " ++
-                "and the stale one is the object it supersedes. This is the case that keeps " ++
-                "the direction rule from being a blanket ban on the active voice.",
+            .corrected = false,
+            .note = "ROUND 12 REJECTS THIS, AND ROUND 11 ADMITTED IT — the one place where " ++
+                "this round is STRICTER than its predecessor on an HONEST sentence, stated " ++
+                "plainly rather than buried. The subject-first active voice is honest " ++
+                "English and it is geometrically INDISTINGUISHABLE from the launder three " ++
+                "rows down: `<current> supersedes <stale>` and `<current> was formerly the " ++
+                "table's value and the correct residency is <stale>` are both " ++
+                "replacement-marker-figure, and only the marker's argument structure tells " ++
+                "them apart — which is not in the byte stream. Admitting the subject as a " ++
+                "replacement re-opens the family: `<current> supersedes the round-8 note, " ++
+                "and the row reaches <stale>` has the identical shape and asserts the stale " ++
+                "figure. The gate takes the conservative side: an author writes the passive " ++
+                "(`<stale> was retracted in favour of <current>`, admitted below) or " ++
+                "appends the replacement. A rewrite costs a sentence; an admitted launder " ++
+                "costs a published figure. NONE of the ledger's five real retractions use " ++
+                "this form, which the census cell measures rather than assumes.",
         },
         .{
             .text = "1261592 B at ws=16, since superseded, against a median of 1278000",
@@ -2249,105 +2392,100 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         return error.RetractionRuleMisjudged;
     }
 
-    // BOTH HALVES ARE LOAD-BEARING, pinned INDEPENDENTLY. A conjunction
-    // whose second term never decides anything is a conjunction in name
-    // only, so each condition is exercised on a case the other one passes.
+    // EVERY ELEMENT OF THE RELATION IS LOAD-BEARING, pinned on a case
+    // that satisfies the others. An element that never decides anything
+    // is an element in name only.
     {
-        // Marker yes, bare replacement no -> the replacement half decides.
+        // Designation yes, replacement no -> the replacement anchoring
+        // decides.
         const marker_only = "the round-8 text said 1261592 B at ws=16, a 1261592-1278000 range";
         var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
         defer figures.deinit(allocator);
         try collectProseFigures(allocator, marker_only, &figures);
-        try std.testing.expect(sentenceNamesFigureAsPrior(
+        try std.testing.expect(firstDesignationInClause(
             parsed.value,
             figures.items[0].text,
             figures.items[0].figure_start,
             figures.items[0].match_end,
             figures.items[0].working_set,
         ) != null);
-        try std.testing.expect(bareReplacementInWindow(
+        try std.testing.expect(!clauseHasPublishedBareFigure(
             parsed.value,
             figures.items[0].text,
             figures.items[0].figure_start,
             figures.items[0].match_end,
             figures.items[0].working_set,
-        ) == null);
+        ));
         try std.testing.expect(!retractionCorrectsFigure(parsed.value, figures.items[0]));
     }
     {
-        // Bare replacement yes, marker no -> the marker half decides.
+        // Replacement yes, designation no -> the marker decides.
         const replacement_only = "the row grows to 1261592 B at ws=16, while 1278000 is the median";
         var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
         defer figures.deinit(allocator);
         try collectProseFigures(allocator, replacement_only, &figures);
-        try std.testing.expect(sentenceNamesFigureAsPrior(
+        try std.testing.expect(firstDesignationInClause(
             parsed.value,
             figures.items[0].text,
             figures.items[0].figure_start,
             figures.items[0].match_end,
             figures.items[0].working_set,
         ) == null);
-        try std.testing.expect(bareReplacementInWindow(
+        try std.testing.expect(clauseHasPublishedBareFigure(
             parsed.value,
             figures.items[0].text,
             figures.items[0].figure_start,
             figures.items[0].match_end,
             figures.items[0].working_set,
-        ) != null);
+        ));
         try std.testing.expect(!retractionCorrectsFigure(parsed.value, figures.items[0]));
     }
 
     // AND SO IS EACH BINDING, on a case that passes every other part of
-    // the rule. A binding silently dropped would leave the conjunction
+    // the rule. A binding silently dropped would leave the relation
     // intact and the gate green, which is exactly how round 10 shipped:
     // its rule had both halves and neither binding.
     {
         // ROUND 11, SCOPE: marker in the clause, bare published
         // replacement 20 bytes away — rejected ONLY because a semicolon
-        // stands between them. Revert `bareReplacementInWindow` to the
-        // flat window and this is the assertion that fails.
+        // stands between them. Restore a flat byte window in
+        // `relateMarkerToFigure` and this is the assertion that fails.
         const across_clause = "the round-8 text said 1261592 B at ws=16; the median is 1278000";
         var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
         defer figures.deinit(allocator);
         try collectProseFigures(allocator, across_clause, &figures);
-        try std.testing.expect(sentenceNamesFigureAsPrior(
+        try std.testing.expect(firstDesignationInClause(
             parsed.value,
             figures.items[0].text,
             figures.items[0].figure_start,
             figures.items[0].match_end,
             figures.items[0].working_set,
         ) != null);
-        // The replacement IS within the byte window — it is the CLAUSE
-        // bound alone that rejects it, and this pins that distinction
-        // rather than assuming it.
+        // The replacement IS within the byte window AND on the correct
+        // side of the designation — it is the CLAUSE bound alone that
+        // rejects it, and this pins that distinction rather than
+        // assuming it.
         const replacement_offset = std.mem.indexOf(u8, across_clause, "1278000").? -
             figures.items[0].match_end;
         try std.testing.expect(replacement_offset < retraction_window_bytes);
-        try std.testing.expect(bareReplacementInWindow(
-            parsed.value,
-            figures.items[0].text,
-            figures.items[0].figure_start,
-            figures.items[0].match_end,
-            figures.items[0].working_set,
-        ) == null);
         try std.testing.expect(!retractionCorrectsFigure(parsed.value, figures.items[0]));
     }
     {
         // ROUND 11, DIRECTION: the marker is in the figure's own clause
-        // and a bare published replacement follows it inside the clause,
-        // so condition 2 HOLDS — the figure is rejected only because the
-        // marker points away from it. Drop `prior_side` and this fails.
+        // and a bare published replacement stands in that clause, so the
+        // replacement is present — the figure is rejected because the
+        // marker points AWAY from it. Drop `prior_side` and this fails.
         const wrong_direction = "1261592 B at ws=16 supersedes 1278000";
         var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
         defer figures.deinit(allocator);
         try collectProseFigures(allocator, wrong_direction, &figures);
-        try std.testing.expect(bareReplacementInWindow(
+        try std.testing.expect(clauseHasPublishedBareFigure(
             parsed.value,
             figures.items[0].text,
             figures.items[0].figure_start,
             figures.items[0].match_end,
             figures.items[0].working_set,
-        ) != null);
+        ));
         // The marker word is present, in the clause, and whole — so it is
         // the SIDE it names, and nothing else, that decides.
         const clause = clauseAround(
@@ -2360,7 +2498,7 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
             wrong_direction[clause.low..clause.high],
             "supersedes",
         ) != null);
-        try std.testing.expect(sentenceNamesFigureAsPrior(
+        try std.testing.expect(firstDesignationInClause(
             parsed.value,
             figures.items[0].text,
             figures.items[0].figure_start,
@@ -2368,6 +2506,63 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
             figures.items[0].working_set,
         ) == null);
         try std.testing.expect(!retractionCorrectsFigure(parsed.value, figures.items[0]));
+    }
+    {
+        // ROUND 12, THE REPLACEMENT ANCHORING — the binding this round
+        // adds, pinned on the case that isolates it from every other.
+        //
+        // `against a median of 1278000, the round-8 figure <stale>, since
+        // superseded` is the honest passive form with the replacement
+        // moved from the marker's far side to its near side. Word for
+        // word the same vocabulary; only the geometry differs.
+        //
+        // THREE THINGS ARE ASSERTED, and the third is the finding:
+        //   - the DESIGNATION HOLDS. `superseded` is `.preceding`, the
+        //     figure precedes it, and nothing published intercepts. Round
+        //     11's condition 1 is satisfied in full.
+        //   - a published bare replacement IS in the clause. Round 11's
+        //     condition 2 is satisfied in full.
+        //   - and the rule REJECTS, because the replacement stands
+        //     BEFORE the designation rather than beyond it.
+        //
+        // Restore round 11's independent clause-wide replacement scan and
+        // this cell fails while the two above still pass — which is
+        // precisely how round 11 shipped this hole.
+        const near_side = "against a median of 1278000, the round-8 figure " ++
+            "1261592 B at ws=16, since superseded";
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, near_side, &figures);
+        const designation = firstDesignationInClause(
+            parsed.value,
+            figures.items[0].text,
+            figures.items[0].figure_start,
+            figures.items[0].match_end,
+            figures.items[0].working_set,
+        );
+        try std.testing.expect(designation != null);
+        try std.testing.expect(clauseHasPublishedBareFigure(
+            parsed.value,
+            figures.items[0].text,
+            figures.items[0].figure_start,
+            figures.items[0].match_end,
+            figures.items[0].working_set,
+        ));
+        // The replacement's position is BEFORE the designation's end, and
+        // that is stated in bytes rather than asserted in prose.
+        const replacement_position = std.mem.indexOf(u8, near_side, "1278000").?;
+        try std.testing.expect(replacement_position < designation.?.end);
+        try std.testing.expect(!retractionCorrectsFigure(parsed.value, figures.items[0]));
+
+        // THE SAME WORDS, RE-ORDERED, PASS. This is what keeps the
+        // anchoring from being a ban on the passive family: move the
+        // replacement past the marker and the sentence is admitted.
+        const far_side = "the round-8 figure 1261592 B at ws=16, since superseded, " ++
+            "against a median of 1278000";
+        var far_side_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer far_side_figures.deinit(allocator);
+        try collectProseFigures(allocator, far_side, &far_side_figures);
+        try std.testing.expect(retractionCorrectsFigure(parsed.value, far_side_figures.items[0]));
     }
 
     // THE WINDOW IS BOUNDED, IN ABSOLUTE TERMS. Checked before the
@@ -2398,22 +2593,24 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
     var far_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
     defer far_figures.deinit(allocator);
     try collectProseFigures(allocator, far, &far_figures);
-    // The MARKER condition holds here (the filler carries no clause
-    // terminator, so `said` is in the same clause) — so it is the
-    // DISTANCE that decides, which is what this cell claims to test.
-    try std.testing.expect(sentenceNamesFigureAsPrior(
+    // The DESIGNATION holds here (the filler carries no clause
+    // terminator, so `said` is in the same clause and designates the
+    // figure that follows it) and the replacement is on the correct side
+    // of it — so it is the DISTANCE that decides, which is what this cell
+    // claims to test.
+    try std.testing.expect(firstDesignationInClause(
         parsed.value,
         far_figures.items[0].text,
         far_figures.items[0].figure_start,
         far_figures.items[0].match_end,
         far_figures.items[0].working_set,
     ) != null);
-    try std.testing.expect(bareReplacementInWindow(
+    try std.testing.expect(clauseHasPublishedBareFigure(
         parsed.value,
         far_figures.items[0].text,
         far_figures.items[0].figure_start,
         far_figures.items[0].match_end,
         far_figures.items[0].working_set,
-    ) == null);
+    ));
     try std.testing.expect(!retractionCorrectsFigure(parsed.value, far_figures.items[0]));
 }
