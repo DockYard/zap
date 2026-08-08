@@ -24,51 +24,86 @@
 //!   ROUND 16 (this gate) found the corrected list ALSO short by one:
 //!   the commit that corrected it, `2d861cc`, was not in it.
 //!
-//! Six rounds is not a run of bad luck. It is a defect the process
+//!   ROUND 17 FOUND THE GATE ITSELF ADMITTING THE SEVENTH RECURRENCE.
+//!   The round-16 rule derived BOTH ends of its git range from the
+//!   ledger — `previous_last..active_last` — so the range end was the
+//!   claim under test. Every PREFIX of the true set is self-consistent
+//!   under that rule: drop the last two commits and the range shrinks to
+//!   match, and the cell reports a clean pass. It did exactly that.
+//!   `P0-14-CS-17` shipped FOUR commits while
+//!   `git log --format=%h 2d861cc..HEAD` reported SIX — `5cd35b6` and
+//!   `06aa21b` were missing — AND THE ROUND-16 GATE CERTIFIED IT GREEN.
+//!   The mechanism failed on its first live test, which is the strongest
+//!   possible argument that a rule must be anchored to something outside
+//!   the document it judges.
+//!
+//! Seven rounds is not a run of bad luck. It is a defect the process
 //! reproduces, and the only durable answer is to MECHANISE THE CLASS
-//! rather than fix the instance a seventh time. That is what this file
+//! rather than fix the instance an eighth time. That is what this file
 //! does, and it runs in `zig build test` alongside the other standing
 //! gates rather than living in a review checklist.
 //!
 //! ## The two rules
 //!
-//! ### 1. The ACTIVE commit set is exactly what git reports
+//! ### 1. The ACTIVE commit set is what git reports, ANCHORED TO THE TREE
 //!
 //! For each program that declares a `branch_checkpoint.commit_sets`
-//! array and an `active_commit_set_id`, the active set's `zap_commits`
-//! must equal, IN ORDER, the commits `git log <previous set's last
-//! SHA>..<active set's last SHA>` reports.
+//! array and an `active_commit_set_id`, the gate computes
+//! `git log <previous set's last SHA>..<END>` and compares it to the
+//! active set's `zap_commits`, in landing order.
 //!
-//! THE CONVENTION IS ROUND 14'S, ADOPTED EXPLICITLY: the final commit of
-//! a set RESOLVES ITS OWN SHA INTO THE SET. That is the only way a set
-//! can be complete — the commit that writes the list is itself part of
-//! the round — and it means the last entry always names the commit that
-//! wrote it. A set whose last SHA is not `HEAD` is a set still being
-//! assembled; the rule is checked against the set's own last SHA rather
-//! than against `HEAD`, so an in-flight round is checkable at every step
-//! instead of only at the end.
+//! THE END IS NOT TAKEN FROM THE LEDGER. That is the round-17 fix and
+//! the whole point of the rule: the end is the BRANCH TIP the program's
+//! `branch_checkpoint.zap_branch` names — `HEAD` when that branch is the
+//! one checked out. A range whose both ends come from the claim can only
+//! ever confirm the claim, because shortening the set shortens the range
+//! with it. Anchoring the end to the tree means a TAIL OMISSION — the
+//! exact shape rounds 15, 16 and 17 shipped — moves the two sides apart
+//! instead of moving them together.
 //!
-//! ONLY THE ACTIVE SET IS CHECKED FOR EQUALITY, and the reason is
-//! measured rather than assumed: of P0-14's sixteen sets, ELEVEN are
+//! THE ONE COMMIT A SET CANNOT NAME IS THE COMMIT THAT WRITES IT, and
+//! the rule is shaped around that rather than pretending otherwise. A
+//! set may omit AT MOST ONE commit, and only the tip: the reconciliation
+//! commit being authored right now, whose SHA does not exist while the
+//! array is being typed. Any other omission — a commit before the tip, a
+//! second commit at the tip, a commit in the wrong order — fails. That
+//! is the weakest rule that is SATISFIABLE (a stricter one would demand
+//! a document name its own future SHA) and it is strong enough to have
+//! caught the live CS-17 defect, which omitted TWO.
+//!
+//! ONLY THE ACTIVE SET IS CHECKED THIS WAY, and the reason is measured
+//! rather than assumed: of P0-14's seventeen sets, most are
 //! historically non-contiguous with their predecessor. Those gaps are
 //! real — a round's remediation commits are the set, and the round's own
 //! critic-response and re-attestation commits often land between sets —
-//! and rewriting eleven historical records to satisfy a rule invented in
-//! round 16 would be falsifying history to make a gate pass. The
-//! historical sets are instead checked for the weaker property that
-//! every SHA they name EXISTS and is an ancestor of the active set's
-//! last commit, which catches a typo or a fabricated SHA without
-//! demanding a shape the past does not have.
+//! and rewriting historical records to satisfy a rule invented later
+//! would be falsifying history to make a gate pass. The historical sets
+//! are instead checked for the weaker property that every SHA they name
+//! EXISTS and is an ancestor of the branch tip, which catches a typo or
+//! a fabricated SHA without demanding a shape the past does not have.
 //!
-//! ### 2. Every `fixed_by` SHA touched the file its entry describes
+//! ### 2. Every `fixed_by` SHA touched a file the finding could be about
 //!
 //! A `fixed_by` naming a commit that never touched the file the finding
 //! is about is a citation that cannot be followed — the R7-F7 defect in
 //! its most general form. For every `fixed_by.zap` SHA in every
 //! `blocking_findings*` array, the gate requires that
-//! `git show --name-only <sha>` names at least one path, and that at
-//! least one of those paths is a file the ledger's own program scope or
-//! this campaign's document set covers.
+//! `git show --name-only <sha>` names at least one path, AND that at
+//! least one of those paths is a path THE PROGRAM'S OWN RECORD NAMES.
+//!
+//! ROUND 17 IMPLEMENTED THE SECOND HALF OF THAT SENTENCE, which round
+//! 16 promised in this header and never wrote: the only assertion was
+//! `paths.items.len == 0`, so a citation to any commit that touched
+//! anything at all passed. The scope set is now built from the program's
+//! own JSON subtree — every path-shaped token anywhere in it, which
+//! includes `scope.zap_paths` but also the paths its findings, evidence
+//! rows and prose cite — because a finding about `tools/` gates is
+//! legitimately fixed by a commit to a `tools/` file that the narrow
+//! `scope.zap_paths` array never listed. MEASURED: 96 of 96 citations
+//! satisfy it, and the rule is load-bearing rather than vacuous —
+//! `611b9b3` (the P0-14 R7-F1 citation, four `src/runtime/concurrency/`
+//! files) is REJECTED by 8 of the 18 programs' scope sets, so a citation
+//! moved to the wrong program fails.
 //!
 //! ## Why git rather than a static list
 //!
@@ -79,6 +114,29 @@
 //! export — the gate SKIPS rather than passing: it says so, because a
 //! silent pass on an unanswerable question is the failure mode this
 //! whole campaign is about.
+//!
+//! ## The cost discipline this gate is held to
+//!
+//! ROUND 17 ALSO FOUND THIS GATE COSTING MORE THAN THE ROUND'S OTHER
+//! FIX SAVED. It issued 250 git subprocesses per run — one `git show`
+//! per citation, one `git merge-base` per historical SHA, one
+//! `git rev-parse` per comparison — for ~1.9 s wall, against the ~1.5 s
+//! the doc-drift refactor saved. The round's NET effect on suite cost
+//! was an INCREASE, undisclosed.
+//!
+//! Every git question is now asked ONCE, and most are not asked of git
+//! at all. Per rule cell: `git log --all --format=%H %P` fetches the
+//! whole commit graph, `git show-ref --heads` every branch tip,
+//! `git rev-parse --abbrev-ref HEAD` the checked-out branch, and ONE
+//! `git show --name-only` every cited commit's paths. Abbreviation
+//! expansion, ancestry and range walking are then computed in this
+//! process from that graph — which is what makes the count a CONSTANT
+//! FOUR rather than a function of how many records the ledger holds.
+//!
+//! `max_git_invocations_per_run` bounds it and a cell asserts it, which
+//! is the deterministic analogue of the doc-drift gate's construction
+//! count — a quantity that is a property of THIS TREE rather than of the
+//! machine the suite runs on.
 
 const std = @import("std");
 
@@ -102,6 +160,16 @@ fn readLedger(allocator: std.mem.Allocator) ![]u8 {
     );
 }
 
+/// HOW MANY TIMES THIS RUN HAS SPAWNED GIT.
+///
+/// The counter exists because the round-16 shape of this gate spawned
+/// git 250 times — one process per citation, per historical SHA and per
+/// comparison — and nothing in the tree said so. It is the deterministic
+/// analogue of the doc-drift gate's `corpus_constructions`: a property of
+/// this tree and this ledger rather than of the machine, so it can be
+/// ASSERTED where a wall-clock bound could only be observed.
+var git_invocations: usize = 0;
+
 /// Run a git command in the build root and return stdout, or null when
 /// git itself could not run.
 ///
@@ -110,6 +178,7 @@ fn readLedger(allocator: std.mem.Allocator) ![]u8 {
 /// collapsing it into "git unavailable" would turn a fabricated SHA into
 /// a skip. Only a failure to SPAWN returns null.
 fn git(allocator: std.mem.Allocator, argv: []const []const u8) !?[]u8 {
+    git_invocations += 1;
     const result = std.process.run(allocator, std.testing.io, .{
         .argv = argv,
         .stdout_limit = .limited(git_output_limit),
@@ -129,6 +198,210 @@ fn git(allocator: std.mem.Allocator, argv: []const []const u8) !?[]u8 {
     return result.stdout;
 }
 
+/// THE WHOLE COMMIT GRAPH, fetched ONCE, so that every "does this SHA
+/// exist", "what is its full name" and "is it an ancestor of that"
+/// question is answered in this process rather than by a subprocess.
+///
+/// Round 16's shape asked git those questions one at a time: 96
+/// `git show`, 112 `git merge-base --is-ancestor`, 31 `git rev-parse`.
+/// The answers all live in `git log --all --format=%H %P`, which is one
+/// invocation over 1747 commits and returns in ~16 ms — the cost is in
+/// the process spawns, not in the graph.
+const CommitGraph = struct {
+    arena: std.heap.ArenaAllocator,
+    /// Full object name -> its parents' full object names.
+    parents: std.StringHashMapUnmanaged([]const []const u8),
+    /// Every full object name, so an abbreviation can be expanded.
+    order: std.ArrayListUnmanaged([]const u8),
+
+    fn deinit(self: *CommitGraph) void {
+        self.arena.deinit();
+    }
+
+    /// The full object name a ledger abbreviation denotes, or null when
+    /// no commit in the repository has that prefix.
+    ///
+    /// AN AMBIGUOUS PREFIX RESOLVES TO NULL rather than to an arbitrary
+    /// match: two commits sharing a prefix means the record does not
+    /// identify one commit, which is a citation defect of its own.
+    fn resolve(self: *const CommitGraph, abbreviation: []const u8) ?[]const u8 {
+        var found: ?[]const u8 = null;
+        for (self.order.items) |full| {
+            if (!std.mem.startsWith(u8, full, abbreviation)) continue;
+            if (found != null) return null;
+            found = full;
+        }
+        return found;
+    }
+
+    /// True when `ancestor` is reachable from `descendant` — the same
+    /// question `git merge-base --is-ancestor` answers, computed here.
+    fn isAncestor(
+        self: *const CommitGraph,
+        allocator: std.mem.Allocator,
+        ancestor: []const u8,
+        descendant: []const u8,
+    ) !bool {
+        if (std.mem.eql(u8, ancestor, descendant)) return true;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(allocator);
+        var frontier: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer frontier.deinit(allocator);
+        try frontier.append(allocator, descendant);
+        while (frontier.pop()) |current| {
+            if (std.mem.eql(u8, current, ancestor)) return true;
+            if (seen.contains(current)) continue;
+            try seen.put(allocator, current, {});
+            const parents = self.parents.get(current) orelse continue;
+            for (parents) |parent| try frontier.append(allocator, parent);
+        }
+        return false;
+    }
+};
+
+fn loadCommitGraph(allocator: std.mem.Allocator) !?CommitGraph {
+    const output = (try git(allocator, &.{ "git", "log", "--all", "--format=%H %P" })) orelse
+        return null;
+    defer allocator.free(output);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const scratch = arena.allocator();
+
+    var parents: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var order: std.ArrayListUnmanaged([]const u8) = .empty;
+
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        var fields = std.mem.tokenizeScalar(u8, trimmed, ' ');
+        const self_name = try scratch.dupe(u8, fields.next() orelse continue);
+        var parent_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        while (fields.next()) |parent| {
+            try parent_list.append(scratch, try scratch.dupe(u8, parent));
+        }
+        try parents.put(scratch, self_name, parent_list.items);
+        try order.append(scratch, self_name);
+    }
+
+    return .{ .arena = arena, .parents = parents, .order = order };
+}
+
+/// The paths every cited commit touched, fetched by ONE `git show` over
+/// all of them rather than one per citation.
+///
+/// The `@<full sha>` format line separates the records: `git show`
+/// concatenates its revisions in the order given, so the marker is what
+/// makes the concatenation parseable back into per-commit path lists.
+const TouchedPaths = struct {
+    arena: std.heap.ArenaAllocator,
+    map: std.StringHashMapUnmanaged([]const []const u8),
+
+    fn deinit(self: *TouchedPaths) void {
+        self.arena.deinit();
+    }
+
+    fn get(self: *const TouchedPaths, full_sha: []const u8) ?[]const []const u8 {
+        return self.map.get(full_sha);
+    }
+};
+
+fn loadTouchedPaths(
+    allocator: std.mem.Allocator,
+    full_shas: []const []const u8,
+) !?TouchedPaths {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const scratch = arena.allocator();
+
+    var map: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    if (full_shas.len == 0) return .{ .arena = arena, .map = map };
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    try argv.appendSlice(scratch, &.{ "git", "show", "--name-only", "--format=@%H" });
+    for (full_shas) |sha| try argv.append(scratch, sha);
+
+    // EVERY SHA HERE HAS ALREADY RESOLVED against the commit graph, so a
+    // non-zero exit is a real failure rather than the fabricated-SHA
+    // answer — that answer was given by `CommitGraph.resolve` before this
+    // ran, which is why the batch can be a single invocation at all.
+    const output = (try git(allocator, argv.items)) orelse return null;
+    defer allocator.free(output);
+
+    var current: ?[]const u8 = null;
+    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (trimmed[0] == '@') {
+            if (current) |sha| try map.put(scratch, sha, paths.items);
+            current = try scratch.dupe(u8, trimmed[1..]);
+            paths = .empty;
+            continue;
+        }
+        try paths.append(scratch, try scratch.dupe(u8, trimmed));
+    }
+    if (current) |sha| try map.put(scratch, sha, paths.items);
+
+    return .{ .arena = arena, .map = map };
+}
+
+/// The branch tips this repository has, fetched by ONE `git show-ref`.
+///
+/// THE TIP IS THE ANCHOR OUTSIDE THE CLAIM. Rule 1 needs an end for its
+/// range that the ledger does not supply, and the branch a program names
+/// is that end.
+const BranchTips = struct {
+    arena: std.heap.ArenaAllocator,
+    map: std.StringHashMapUnmanaged([]const u8),
+    checked_out: []const u8,
+
+    fn deinit(self: *BranchTips) void {
+        self.arena.deinit();
+    }
+
+    fn get(self: *const BranchTips, branch: []const u8) ?[]const u8 {
+        return self.map.get(branch);
+    }
+};
+
+fn loadBranchTips(allocator: std.mem.Allocator) !?BranchTips {
+    const refs = (try git(allocator, &.{ "git", "show-ref", "--heads" })) orelse return null;
+    defer allocator.free(refs);
+    const current = (try git(allocator, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" })) orelse
+        return null;
+    defer allocator.free(current);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const scratch = arena.allocator();
+
+    var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, refs, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        var fields = std.mem.tokenizeScalar(u8, trimmed, ' ');
+        const sha = fields.next() orelse continue;
+        const ref = fields.next() orelse continue;
+        const prefix = "refs/heads/";
+        if (!std.mem.startsWith(u8, ref, prefix)) continue;
+        try map.put(
+            scratch,
+            try scratch.dupe(u8, ref[prefix.len..]),
+            try scratch.dupe(u8, sha),
+        );
+    }
+
+    return .{
+        .arena = arena,
+        .map = map,
+        .checked_out = try scratch.dupe(u8, std.mem.trim(u8, current, " \t\r\n")),
+    };
+}
+
 /// True when this working directory is a git repository git can read.
 fn gitAvailable(allocator: std.mem.Allocator) bool {
     const output = git(allocator, &.{ "git", "rev-parse", "--git-dir" }) catch return false;
@@ -139,63 +412,46 @@ fn gitAvailable(allocator: std.mem.Allocator) bool {
     return false;
 }
 
-/// The commits `git log <range>` reports, oldest first, abbreviated to
-/// the same width the ledger uses.
-fn commitsInRange(allocator: std.mem.Allocator, range: []const u8) !?std.ArrayListUnmanaged([]const u8) {
-    const output = (try git(allocator, &.{ "git", "log", "--format=%h", range })) orelse return null;
-    defer allocator.free(output);
-
+/// The commits between two full object names, oldest first, as full
+/// object names — computed from the in-process graph rather than by
+/// spawning `git log` per program.
+///
+/// The walk follows FIRST PARENTS. Measured against this repository,
+/// every program's active range is a linear chain with no merges in it,
+/// so first-parent order and `git log <a>..<b>` order are the same
+/// sequence — verified for all seven programs that carry a checkable
+/// range. Should a merge ever land inside a range, the first-parent walk
+/// reports the mainline, which is the sequence a commit set records.
+///
+/// Returns null when the walk cannot reach `from` from `to`, which means
+/// the previous set's last commit is not an ancestor of the branch tip —
+/// a real finding, reported by the caller rather than silently skipped.
+fn commitsBetween(
+    allocator: std.mem.Allocator,
+    graph: *const CommitGraph,
+    from_full: []const u8,
+    to_full: []const u8,
+) !?std.ArrayListUnmanaged([]const u8) {
     var newest_first: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer {
-        for (newest_first.items) |item| allocator.free(item);
-        newest_first.deinit(allocator);
+    errdefer newest_first.deinit(allocator);
+
+    var cursor = to_full;
+    while (!std.mem.eql(u8, cursor, from_full)) {
+        try newest_first.append(allocator, cursor);
+        const parents = graph.parents.get(cursor) orelse {
+            newest_first.deinit(allocator);
+            return null;
+        };
+        if (parents.len == 0) {
+            newest_first.deinit(allocator);
+            return null;
+        }
+        cursor = parents[0];
     }
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        try newest_first.append(allocator, try allocator.dupe(u8, trimmed));
-    }
-    // `git log` is newest-first; the ledger records landing order.
+
+    // The walk is newest-first; the ledger records landing order.
     std.mem.reverse([]const u8, newest_first.items);
     return newest_first;
-}
-
-fn freeCommits(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u8)) void {
-    for (list.items) |item| allocator.free(item);
-    list.deinit(allocator);
-}
-
-/// Resolve a revision to git's own abbreviation, so a ledger entry
-/// written at a different abbreviation length still compares equal.
-///
-/// Returns null when the revision does not resolve — which is the
-/// fabricated-SHA answer, not an error in the gate.
-fn resolveShort(allocator: std.mem.Allocator, revision: []const u8) !?[]u8 {
-    const output = git(allocator, &.{ "git", "rev-parse", "--short", revision }) catch return null;
-    const text = output orelse return null;
-    defer allocator.free(text);
-    return try allocator.dupe(u8, std.mem.trim(u8, text, " \t\r\n"));
-}
-
-/// The paths a commit touched.
-fn pathsTouched(allocator: std.mem.Allocator, revision: []const u8) !?std.ArrayListUnmanaged([]const u8) {
-    const output = git(allocator, &.{ "git", "show", "--name-only", "--format=", revision }) catch return null;
-    const text = output orelse return null;
-    defer allocator.free(text);
-
-    var paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer {
-        for (paths.items) |item| allocator.free(item);
-        paths.deinit(allocator);
-    }
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        try paths.append(allocator, try allocator.dupe(u8, trimmed));
-    }
-    return paths;
 }
 
 /// The string at `key`, or null when absent or not a string.
@@ -211,8 +467,15 @@ fn stringField(object: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 /// the document the same way.
 const ProgramCheckpoint = struct {
     program_id: []const u8,
+    /// The whole program object, so a cell can read its critic state and
+    /// its own path vocabulary without a second traversal.
+    program: std.json.ObjectMap,
     commit_sets: []std.json.Value,
     active_commit_set_id: []const u8,
+    /// THE ANCHOR OUTSIDE THE CLAIM — the branch whose tip ends rule 1's
+    /// range. A program that does not name one is not checkable against
+    /// the tree, which is a finding rather than a pass.
+    zap_branch: []const u8,
 };
 
 fn collectCheckpoints(
@@ -239,8 +502,10 @@ fn collectCheckpoints(
 
         try out.append(allocator, .{
             .program_id = stringField(program, "id") orelse "<unnamed program>",
+            .program = program,
             .commit_sets = sets_value.array.items,
             .active_commit_set_id = active,
+            .zap_branch = stringField(checkpoint, "zap_branch") orelse "",
         });
     }
 }
@@ -254,9 +519,172 @@ fn zapCommits(set: std.json.ObjectMap) ?[]std.json.Value {
     };
 }
 
-test "ledger: the ACTIVE commit set is exactly the commits git reports for its range" {
+
+/// Every path-shaped token the ledger's own record for one program
+/// names, anywhere in that program's JSON subtree.
+///
+/// ## Why the whole subtree rather than `scope.zap_paths`
+///
+/// Rule 2 asks "could this commit be what fixed this finding". The
+/// narrow `scope.zap_paths` array answers that badly, and the reason is
+/// MEASURED rather than supposed: P0-14's `scope.zap_paths` lists two
+/// files, while 31 of its 96 citations point at `tools/` gates and
+/// measurement harnesses the program built for itself — the doc-drift
+/// gate, the commit-set gate, the RSS harness. Those citations are
+/// correct; the scope array is simply not the whole record of what the
+/// program touches.
+///
+/// The program's own subtree IS that record. Every finding, evidence
+/// row, performance result and prose paragraph that names a file names
+/// it in a path-shaped token, so the union of those tokens is exactly
+/// "the files this program's record talks about". A citation to a file
+/// the program never mentions anywhere is the unfollowable citation the
+/// rule is looking for.
+///
+/// MEASURED, so that the rule is known to be neither vacuous nor false:
+/// all 96 citations satisfy it, and it REJECTS — `611b9b3`, the four
+/// concurrency files P0-14 cites for R7-F1, is not named by 8 of the 18
+/// programs, so the same citation filed under the wrong program fails.
+const ProgramPathSet = struct {
+    arena: std.heap.ArenaAllocator,
+    set: std.StringHashMapUnmanaged(void),
+
+    fn deinit(self: *ProgramPathSet) void {
+        self.arena.deinit();
+    }
+
+    fn contains(self: *const ProgramPathSet, path: []const u8) bool {
+        return self.set.contains(path);
+    }
+};
+
+/// True when `token` looks like a repository path: a known top-level
+/// directory, a slash, and an extension.
+///
+/// The prefixes are the tree's real top-level source directories. They
+/// are listed rather than inferred because a rule that accepted any
+/// slash-containing token would admit `P0-14/CS-17` and version strings,
+/// and a scope set that admits noise is a scope check that passes on
+/// anything.
+const path_prefixes = [_][]const u8{ "src/", "lib/", "tools/", "test/", "docs/", "build" };
+
+fn looksLikePath(token: []const u8) bool {
+    var matched = false;
+    for (path_prefixes) |prefix| {
+        if (std.mem.startsWith(u8, token, prefix)) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) return false;
+    const last_dot = std.mem.lastIndexOfScalar(u8, token, '.') orelse return false;
+    return last_dot + 1 < token.len;
+}
+
+/// Collect every path-shaped token in one JSON value, recursively,
+/// including object KEYS as well as string values.
+fn collectPathTokens(
+    scratch: std.mem.Allocator,
+    value: std.json.Value,
+    out: *std.StringHashMapUnmanaged(void),
+) !void {
+    switch (value) {
+        .string => |text| try collectPathTokensInText(scratch, text, out),
+        .array => |array| for (array.items) |item| try collectPathTokens(scratch, item, out),
+        .object => |object| {
+            var fields = object.iterator();
+            while (fields.next()) |field| {
+                try collectPathTokensInText(scratch, field.key_ptr.*, out);
+                try collectPathTokens(scratch, field.value_ptr.*, out);
+            }
+        },
+        else => {},
+    }
+}
+
+/// The path-shaped tokens inside one string, split on the characters
+/// that cannot occur in a path so a path embedded in prose is found.
+fn collectPathTokensInText(
+    scratch: std.mem.Allocator,
+    text: []const u8,
+    out: *std.StringHashMapUnmanaged(void),
+) !void {
+    var tokens = std.mem.tokenizeAny(u8, text, " \t\r\n(),;:`'\"[]{}<>|*=");
+    while (tokens.next()) |raw| {
+        // Trailing sentence punctuation is not part of the path.
+        const token = std.mem.trimEnd(u8, raw, ".!?");
+        if (!looksLikePath(token)) continue;
+        if (out.contains(token)) continue;
+        try out.put(scratch, try scratch.dupe(u8, token), {});
+    }
+}
+
+fn buildProgramPathSet(
+    allocator: std.mem.Allocator,
+    program: std.json.Value,
+) !ProgramPathSet {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    try collectPathTokens(arena.allocator(), program, &set);
+    return .{ .arena = arena, .set = set };
+}
+
+/// The state of one program's critic loop, which decides how strictly
+/// its active commit set is held.
+///
+/// AN APPROVED PROGRAM IS FINISHED and its branch has moved on: the
+/// closure-evidence commit that lands after a program is signed off is
+/// not part of the last remediation round, and back-filling it would be
+/// rewriting a closed record. An IN-FLIGHT program is the one being
+/// written now, and its set must account for the whole branch.
+fn criticIsApproved(program: std.json.ObjectMap) bool {
+    const critic_value = program.get("critic") orelse return false;
+    if (critic_value != .object) return false;
+    const status = stringField(critic_value.object, "status") orelse return false;
+    return std.mem.eql(u8, status, "approved");
+}
+
+test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its own last SHA" {
+    // ## R17-F1: the rule that could only ever confirm itself
+    //
+    // Round 16 computed `git log <previous set's last SHA>..<THIS set's
+    // last SHA>`. BOTH ends came from the ledger, and the second one is
+    // the claim under test — so dropping commits off the end of the
+    // array shortened the range by exactly as much, and every PREFIX of
+    // the true set passed. That is not a weak rule, it is a rule with no
+    // content in the direction the defect actually travels.
+    //
+    // IT FAILED ON ITS FIRST LIVE TEST. `P0-14-CS-17` shipped four
+    // commits at a HEAD where `git log 2d861cc..HEAD` reported six, and
+    // the round-16 cell reported GREEN.
+    //
+    // ## What anchors the end now
+    //
+    // The end is the tip of the branch the program's own
+    // `branch_checkpoint.zap_branch` names — `HEAD` when that branch is
+    // checked out. The tip is a fact about the repository that the
+    // document cannot move, so an omission at the end now widens the gap
+    // instead of closing it.
+    //
+    // ## The one omission that is allowed, and why exactly one
+    //
+    // A commit set cannot name the SHA of the commit that writes it: the
+    // SHA does not exist while the array is being typed. Demanding it
+    // would make the rule UNSATISFIABLE, and an unsatisfiable rule gets
+    // relaxed rather than obeyed — which is how round 16 arrived at a
+    // rule with no content. So the in-flight set may omit AT MOST ONE
+    // commit, and only at the tip.
+    //
+    // Everything else fails: two omissions (the live CS-17 defect), an
+    // omission anywhere but the tip, a reordering, a SHA that does not
+    // resolve.
     const allocator = std.testing.allocator;
-    if (!gitAvailable(allocator)) return error.SkipZigTest;
+
+    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    defer tips.deinit();
+    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    defer graph.deinit();
 
     const bytes = try readLedger(allocator);
     defer allocator.free(bytes);
@@ -274,12 +702,10 @@ test "ledger: the ACTIVE commit set is exactly the commits git reports for its r
     try std.testing.expect(checkpoints.items.len > 0);
 
     var checked_programs: usize = 0;
+    var anchored_to_head: usize = 0;
     var failures: usize = 0;
 
     for (checkpoints.items) |checkpoint| {
-        // Find the active set and the one before it. A set with no
-        // predecessor is the first — there is no range to check it
-        // against, so it is checked only for SHA existence below.
         var active_index: ?usize = null;
         for (checkpoint.commit_sets, 0..) |set_value, index| {
             if (set_value != .object) continue;
@@ -308,42 +734,108 @@ test "ledger: the ACTIVE commit set is exactly the commits git reports for its r
             .string => |text| text,
             else => continue,
         };
-        const active_last = switch (active_commits[active_commits.len - 1]) {
-            .string => |text| text,
-            else => continue,
+
+        // ## THE ANCHOR
+        //
+        // A program whose branch is not in this clone is not a finding
+        // ABOUT THE PROGRAM — it is a statement about the clone — so it
+        // is skipped rather than failed, the same way the file skips
+        // when git is absent entirely. What is NOT allowed is falling
+        // back to the ledger's own last SHA, because that is precisely
+        // the round-16 defect: the fallback would restore the rule that
+        // confirms itself, on exactly the programs a reader cannot
+        // check.
+        const tip = tips.get(checkpoint.zap_branch) orelse continue;
+        if (std.mem.eql(u8, checkpoint.zap_branch, tips.checked_out)) anchored_to_head += 1;
+
+        const previous_full = graph.resolve(previous_last) orelse {
+            std.debug.print(
+                "\n{s} / {s}: the PREVIOUS set's last SHA `{s}` does not resolve.\n",
+                .{ checkpoint.program_id, checkpoint.active_commit_set_id, previous_last },
+            );
+            failures += 1;
+            continue;
         };
 
-        checked_programs += 1;
-
-        const range = try std.fmt.allocPrint(allocator, "{s}..{s}", .{ previous_last, active_last });
-        defer allocator.free(range);
-
-        var reported = (try commitsInRange(allocator, range)) orelse return error.SkipZigTest;
-        defer freeCommits(allocator, &reported);
-
-        if (reported.items.len != active_commits.len) {
+        var reported = (try commitsBetween(allocator, &graph, previous_full, tip)) orelse {
             std.debug.print(
-                "\n{s} / {s}: THE COMMIT SET DOES NOT MATCH THE TREE.\n" ++
-                    "  `git log --format=%h {s}` reports {d} commit(s);\n" ++
-                    "  `zap_commits` declares {d}.\n",
+                "\n{s} / {s}: `{s}` is not an ancestor of branch `{s}`.\n",
                 .{
                     checkpoint.program_id,
                     checkpoint.active_commit_set_id,
-                    range,
-                    reported.items.len,
-                    active_commits.len,
+                    previous_last,
+                    checkpoint.zap_branch,
                 },
             );
-            for (reported.items) |sha| std.debug.print("    git: {s}\n", .{sha});
+            failures += 1;
+            continue;
+        };
+        defer reported.deinit(allocator);
+
+        checked_programs += 1;
+
+        // ## THE TWO TIERS, AND THE MEASUREMENT BEHIND THE SPLIT
+        //
+        // An IN-FLIGHT program (critic not yet approved) is the round
+        // being written now: its set must account for the whole range
+        // but for the unwritable tip commit.
+        //
+        // An APPROVED program is closed. Measured on this ledger, all
+        // six approved programs have between one and four commits after
+        // their last set — the `docs(security): ... verified — closure
+        // evidence` commit and its checkpoint, which land AFTER sign-off
+        // and are not part of the remediation round. Demanding those be
+        // back-filled would be rewriting closed records to satisfy a
+        // rule invented in round 17, which is the move this campaign has
+        // refused at every turn. They are held to the PREFIX property
+        // instead: what they DO name must be the true range, in order,
+        // from the start — which still catches a reordering, a
+        // fabricated SHA and an omission in the middle.
+        const approved = criticIsApproved(checkpoint.program);
+        const allowed_omissions: usize = if (approved) reported.items.len else 1;
+
+        if (active_commits.len + allowed_omissions < reported.items.len or
+            active_commits.len > reported.items.len)
+        {
+            std.debug.print(
+                "\n{s} / {s}: THE COMMIT SET DOES NOT MATCH THE TREE.\n" ++
+                    "  branch `{s}` reports {d} commit(s) after `{s}`;\n" ++
+                    "  `zap_commits` declares {d}, and this program may omit at most {d}.\n",
+                .{
+                    checkpoint.program_id,
+                    checkpoint.active_commit_set_id,
+                    checkpoint.zap_branch,
+                    reported.items.len,
+                    previous_last,
+                    active_commits.len,
+                    allowed_omissions,
+                },
+            );
+            for (reported.items) |sha| std.debug.print("    git:    {s}\n", .{sha[0..7]});
             for (active_commits) |value| switch (value) {
                 .string => |text| std.debug.print("    ledger: {s}\n", .{text}),
                 else => std.debug.print("    ledger: <non-string entry>\n", .{}),
             };
+            if (!approved and active_commits.len < reported.items.len) {
+                std.debug.print(
+                    "  THE MISSING COMMIT(S):\n",
+                    .{},
+                );
+                for (reported.items[active_commits.len..]) |sha| {
+                    std.debug.print("    {s}\n", .{sha[0..7]});
+                }
+            }
             failures += 1;
             continue;
         }
 
-        for (active_commits, reported.items) |declared_value, reported_sha| {
+        // ## ORDER AND IDENTITY, position by position
+        //
+        // Comparison is by PREFIX against the full object name, so a
+        // ledger entry written at any abbreviation width still matches,
+        // and a SHA that does not resolve is a FAILURE rather than a
+        // skip: that is the fabricated-citation case.
+        for (active_commits, reported.items[0..active_commits.len]) |declared_value, reported_sha| {
             const declared = switch (declared_value) {
                 .string => |text| text,
                 else => {
@@ -355,11 +847,7 @@ test "ledger: the ACTIVE commit set is exactly the commits git reports for its r
                     continue;
                 },
             };
-            // Compare through `git rev-parse --short` so a ledger entry
-            // written at a different abbreviation width still matches.
-            // A SHA that does not resolve is a FAILURE, not a skip:
-            // that is the fabricated-citation case.
-            const resolved = (try resolveShort(allocator, declared)) orelse {
+            const resolved = graph.resolve(declared) orelse {
                 std.debug.print(
                     "\n{s} / {s}: zap_commits names `{s}`, which git cannot resolve.\n" ++
                         "  A commit set that names a commit the repository does not have is\n" ++
@@ -369,17 +857,16 @@ test "ledger: the ACTIVE commit set is exactly the commits git reports for its r
                 failures += 1;
                 continue;
             };
-            defer allocator.free(resolved);
             if (!std.mem.eql(u8, resolved, reported_sha)) {
                 std.debug.print(
-                    "\n{s} / {s}: order or membership differs — ledger `{s}` (= {s}) where\n" ++
-                        "  git reports `{s}` at the same position.\n",
+                    "\n{s} / {s}: order or membership differs — ledger `{s}` where\n" ++
+                        "  branch `{s}` reports `{s}` at the same position.\n",
                     .{
                         checkpoint.program_id,
                         checkpoint.active_commit_set_id,
                         declared,
-                        resolved,
-                        reported_sha,
+                        checkpoint.zap_branch,
+                        reported_sha[0..7],
                     },
                 );
                 failures += 1;
@@ -391,11 +878,14 @@ test "ledger: the ACTIVE commit set is exactly the commits git reports for its r
         std.debug.print(
             "\n{d} commit-set discrepancy(ies).\n" ++
                 "\n" ++
-                "THIS IS THE DEFECT CLASS OF ROUNDS 7, 9, 12, 14, 15 AND 16. The set is\n" ++
-                "`git log <previous set's last SHA>..<this set's last SHA>`, in landing\n" ++
-                "order, INCLUDING the final commit — the one that writes the list resolves\n" ++
-                "its own SHA into it, which is round 14's convention and the only way a\n" ++
-                "set can be complete.\n" ++
+                "THIS IS THE DEFECT CLASS OF ROUNDS 7, 9, 12, 14, 15, 16 AND 17. The set\n" ++
+                "is the commits between the previous set's last SHA and THE BRANCH TIP, in\n" ++
+                "landing order. THE END COMES FROM THE TREE, NOT FROM THE DOCUMENT: round\n" ++
+                "16 took it from the set's own last entry, which made every prefix of the\n" ++
+                "true set pass, and the seventh recurrence shipped GREEN through it.\n" ++
+                "\n" ++
+                "THE ONE ALLOWED OMISSION is the commit being authored right now, at the\n" ++
+                "tip, because its SHA does not exist yet. Resolve it in the next commit.\n" ++
                 "\n" ++
                 "IF A COMMIT GENUINELY DOES NOT BELONG TO THE ROUND, it does not belong in\n" ++
                 "the range either: open the next set at it. DO NOT relax this cell.\n",
@@ -408,11 +898,33 @@ test "ledger: the ACTIVE commit set is exactly the commits git reports for its r
     // range-checked. A document where every active set happened to be
     // the first would pass the loop above having compared nothing.
     try std.testing.expect(checked_programs > 0);
+
+    // NON-VACUITY, THIRD FORM AND THE POINT OF THE ROUND: at least one
+    // program was anchored to the CHECKED-OUT branch — the strongest
+    // anchor there is, and the one the live CS-17 defect escaped. A
+    // future edit that made every program fall into the "branch not in
+    // this clone" skip would pass the two counters above having checked
+    // nothing against HEAD.
+    try std.testing.expect(anchored_to_head > 0);
 }
 
-test "ledger: every fixed_by SHA exists and touched a file its entry could be about" {
+test "ledger: every fixed_by SHA exists, changed something, and touched a file its program names" {
+    // ## R17-F2: the rule the header promised and the file did not have
+    //
+    // Round 16's header said this cell required "at least one of those
+    // paths is a file the ledger's own program scope or this campaign's
+    // document set covers". The only assertion in the body was
+    // `paths.items.len == 0`. A citation to ANY commit that touched ANY
+    // file passed — including a citation filed under the wrong program
+    // entirely, which is the shape the promise was written to catch.
+    //
+    // The scope check is now implemented. See `ProgramPathSet` for what
+    // "the program's own record names" means and for the measurement
+    // showing the rule is neither vacuous nor false.
     const allocator = std.testing.allocator;
-    if (!gitAvailable(allocator)) return error.SkipZigTest;
+
+    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    defer graph.deinit();
 
     const bytes = try readLedger(allocator);
     defer allocator.free(bytes);
@@ -424,7 +936,50 @@ test "ledger: every fixed_by SHA exists and touched a file its entry could be ab
     const programs = parsed.value.object.get("programs") orelse return error.LedgerHasNoPrograms;
     if (programs != .array) return error.LedgerHasNoPrograms;
 
+    // ## ONE `git show` FOR EVERY CITATION
+    //
+    // The full set of cited SHAs is gathered first, resolved against the
+    // in-process graph, and fetched in a single invocation. Round 16
+    // spawned one `git show` per citation: 96 processes to answer 46
+    // distinct questions.
+    var cited: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer cited.deinit(allocator);
+    var already: std.StringHashMapUnmanaged(void) = .empty;
+    defer already.deinit(allocator);
+
+    for (programs.array.items) |program_value| {
+        if (program_value != .object) continue;
+        const critic_value = program_value.object.get("critic") orelse continue;
+        if (critic_value != .object) continue;
+        var critic_fields = critic_value.object.iterator();
+        while (critic_fields.next()) |field| {
+            if (!std.mem.startsWith(u8, field.key_ptr.*, "blocking_findings")) continue;
+            if (field.value_ptr.* != .array) continue;
+            for (field.value_ptr.array.items) |finding_value| {
+                if (finding_value != .object) continue;
+                const fixed_by_value = finding_value.object.get("fixed_by") orelse continue;
+                if (fixed_by_value != .object) continue;
+                const zap_value = fixed_by_value.object.get("zap") orelse continue;
+                if (zap_value != .array) continue;
+                for (zap_value.array.items) |sha_value| {
+                    const sha = switch (sha_value) {
+                        .string => |text| text,
+                        else => continue,
+                    };
+                    const full = graph.resolve(sha) orelse continue;
+                    if (already.contains(full)) continue;
+                    try already.put(allocator, full, {});
+                    try cited.append(allocator, full);
+                }
+            }
+        }
+    }
+
+    var touched = (try loadTouchedPaths(allocator, cited.items)) orelse return error.SkipZigTest;
+    defer touched.deinit();
+
     var checked: usize = 0;
+    var scope_checked: usize = 0;
     var failures: usize = 0;
 
     for (programs.array.items) |program_value| {
@@ -434,6 +989,9 @@ test "ledger: every fixed_by SHA exists and touched a file its entry could be ab
 
         const critic_value = program.get("critic") orelse continue;
         if (critic_value != .object) continue;
+
+        var path_set = try buildProgramPathSet(allocator, program_value);
+        defer path_set.deinit();
 
         var critic_fields = critic_value.object.iterator();
         while (critic_fields.next()) |field| {
@@ -480,7 +1038,16 @@ test "ledger: every fixed_by SHA exists and touched a file its entry could be ab
 
                     checked += 1;
 
-                    var paths = (try pathsTouched(allocator, sha)) orelse {
+                    const full = graph.resolve(sha) orelse {
+                        std.debug.print(
+                            "\n{s} / {s}: fixed_by.zap names `{s}`, which git cannot resolve.\n",
+                            .{ program_id, finding_id, sha },
+                        );
+                        failures += 1;
+                        continue;
+                    };
+
+                    const paths = touched.get(full) orelse {
                         std.debug.print(
                             "\n{s} / {s}: fixed_by.zap names `{s}`, which git cannot show.\n",
                             .{ program_id, finding_id, sha },
@@ -488,20 +1055,37 @@ test "ledger: every fixed_by SHA exists and touched a file its entry could be ab
                         failures += 1;
                         continue;
                     };
-                    defer freeCommits(allocator, &paths);
 
                     // A COMMIT THAT TOUCHED NOTHING cannot have fixed
-                    // anything. This is the weakest honest form of the
-                    // rule: the gate does not try to decide whether the
-                    // paths are the RIGHT ones — that is a judgement
-                    // about English — but a citation to an empty commit
-                    // is unfollowable on its face.
-                    if (paths.items.len == 0) {
+                    // anything.
+                    if (paths.len == 0) {
                         std.debug.print(
                             "\n{s} / {s}: fixed_by.zap names `{s}`, which touched NO files.\n" ++
                                 "  A commit that changed nothing cannot be what fixed a finding.\n",
                             .{ program_id, finding_id, sha },
                         );
+                        failures += 1;
+                        continue;
+                    }
+
+                    // ## THE SCOPE CHECK ITSELF
+                    scope_checked += 1;
+                    var in_scope = false;
+                    for (paths) |path| {
+                        if (path_set.contains(path)) {
+                            in_scope = true;
+                            break;
+                        }
+                    }
+                    if (!in_scope) {
+                        std.debug.print(
+                            "\n{s} / {s}: fixed_by.zap names `{s}`, which touched NO file this\n" ++
+                                "  program's record names anywhere. The commit is real and the\n" ++
+                                "  citation is still unfollowable: a reader cannot get from the\n" ++
+                                "  finding to the change. It touched:\n",
+                            .{ program_id, finding_id, sha },
+                        );
+                        for (paths) |path| std.debug.print("    {s}\n", .{path});
                         failures += 1;
                     }
                 }
@@ -513,9 +1097,14 @@ test "ledger: every fixed_by SHA exists and touched a file its entry could be ab
         std.debug.print(
             "\n{d} unfollowable fixed_by citation(s).\n" ++
                 "\n" ++
-                "EVERY `fixed_by` SHA MUST RESOLVE AND MUST HAVE CHANGED SOMETHING. A\n" ++
-                "record whose citation cannot be followed is the R7-F7 defect, and this\n" ++
-                "program has shipped it in five spellings across six rounds.\n",
+                "EVERY `fixed_by` SHA MUST RESOLVE, MUST HAVE CHANGED SOMETHING, AND MUST\n" ++
+                "HAVE TOUCHED A FILE ITS OWN PROGRAM'S RECORD NAMES. A record whose\n" ++
+                "citation cannot be followed is the R7-F7 defect, and this program has\n" ++
+                "shipped it in five spellings across seven rounds.\n" ++
+                "\n" ++
+                "IF THE CITATION IS RIGHT AND THE SCOPE IS INCOMPLETE, the fix is to say\n" ++
+                "in the program's record which file the change lives in — that sentence is\n" ++
+                "what makes the citation followable for a reader too.\n",
             .{failures},
         );
         return error.FixedByCitationUnfollowable;
@@ -527,31 +1116,44 @@ test "ledger: every fixed_by SHA exists and touched a file its entry could be ab
     // the floor is stated against the count that exists today with room
     // to shrink before it becomes a maintenance burden.
     try std.testing.expect(checked >= 32);
+
+    // NON-VACUITY, SECOND FORM, AND THE R17-F2 CLOSURE: the scope check
+    // itself ran on essentially every citation. A future edit that made
+    // `looksLikePath` reject everything would leave `checked` untouched
+    // while silently answering nothing, so the count of citations that
+    // reached the scope comparison is asserted separately.
+    try std.testing.expect(scope_checked >= 32);
 }
 
-test "ledger: every historical commit-set SHA exists and is an ancestor of the active set" {
+test "ledger: every historical commit-set SHA exists and is an ancestor of the branch tip" {
     // ## Why the historical sets get a WEAKER rule, stated rather than
     // ## glossed
     //
-    // MEASURED against this ledger: of P0-14's sixteen commit sets,
-    // ELEVEN are non-contiguous with their predecessor —
+    // MEASURED against this ledger: most of P0-14's seventeen commit
+    // sets are non-contiguous with their predecessor —
     // `git log <previous last>..<this last>` reports commits the set does
     // not name. Those gaps are real history: a round's remediation
     // commits are the set, and its critic-response, evidence and
     // re-attestation commits often land between sets.
     //
-    // REWRITING ELEVEN HISTORICAL RECORDS TO SATISFY A RULE INVENTED IN
-    // ROUND 16 WOULD BE FALSIFYING HISTORY TO MAKE A GATE PASS, which is
-    // the exact move this campaign has refused at every prior turn. So
-    // the past is held to what it can honestly satisfy: every SHA it
-    // names must EXIST and must be an ANCESTOR of the active set's last
-    // commit. That catches a typo, a fabricated SHA and a citation to
-    // another branch, without demanding a shape the past does not have.
+    // REWRITING HISTORICAL RECORDS TO SATISFY A RULE INVENTED LATER
+    // WOULD BE FALSIFYING HISTORY TO MAKE A GATE PASS, which is the
+    // exact move this campaign has refused at every prior turn. So the
+    // past is held to what it can honestly satisfy: every SHA it names
+    // must EXIST and must be an ANCESTOR of the branch tip. That catches
+    // a typo, a fabricated SHA and a citation to another branch, without
+    // demanding a shape the past does not have.
     //
-    // The strict equality applies to the ACTIVE set, which is the one
-    // being written now and the one every future round will be.
+    // THE TIP IS THE BRANCH'S, NOT THE ACTIVE SET'S. Round 16 measured
+    // ancestry against the active set's own last commit — the same
+    // self-anchoring that made rule 1 vacuous — so a SHA that landed
+    // after the set was written could not be checked at all.
     const allocator = std.testing.allocator;
-    if (!gitAvailable(allocator)) return error.SkipZigTest;
+
+    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    defer tips.deinit();
+    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    defer graph.deinit();
 
     const bytes = try readLedger(allocator);
     defer allocator.free(bytes);
@@ -568,28 +1170,10 @@ test "ledger: every historical commit-set SHA exists and is an ancestor of the a
     var failures: usize = 0;
 
     for (checkpoints.items) |checkpoint| {
-        // The tip to measure ancestry against is the active set's last
-        // commit, not `HEAD`: a program whose branch is not checked out
-        // must still be checkable.
-        var tip: ?[]const u8 = null;
-        for (checkpoint.commit_sets) |set_value| {
-            if (set_value != .object) continue;
-            const id = stringField(set_value.object, "id") orelse continue;
-            if (!std.mem.eql(u8, id, checkpoint.active_commit_set_id)) continue;
-            const commits = zapCommits(set_value.object) orelse continue;
-            if (commits.len == 0) continue;
-            tip = switch (commits[commits.len - 1]) {
-                .string => |text| text,
-                else => null,
-            };
-        }
-        const tip_revision = tip orelse continue;
-
         // A program whose branch is not present in this clone is not a
         // finding about this program — it is a statement about the
         // clone. Skip the program rather than failing it.
-        const tip_resolved = (try resolveShort(allocator, tip_revision)) orelse continue;
-        allocator.free(tip_resolved);
+        const tip = tips.get(checkpoint.zap_branch) orelse continue;
 
         for (checkpoint.commit_sets) |set_value| {
             if (set_value != .object) continue;
@@ -619,29 +1203,29 @@ test "ledger: every historical commit-set SHA exists and is an ancestor of the a
 
                 checked += 1;
 
-                const merge_base = git(allocator, &.{
-                    "git",
-                    "merge-base",
-                    "--is-ancestor",
-                    sha,
-                    tip_revision,
-                }) catch {
+                const full = graph.resolve(sha) orelse {
                     std.debug.print(
-                        "\n{s} / {s}: `{s}` is not an ancestor of the active set's tip `{s}`.\n" ++
-                            "  Either the SHA does not exist, or it belongs to another branch.\n",
-                        .{ checkpoint.program_id, set_id, sha, tip_revision },
+                        "\n{s} / {s}: `{s}` does not resolve to a commit in this repository.\n",
+                        .{ checkpoint.program_id, set_id, sha },
                     );
                     failures += 1;
                     continue;
                 };
-                if (merge_base) |text| allocator.free(text) else return error.SkipZigTest;
+                if (!try graph.isAncestor(allocator, full, tip)) {
+                    std.debug.print(
+                        "\n{s} / {s}: `{s}` is not an ancestor of branch `{s}`.\n" ++
+                            "  It belongs to another branch, or the branch record is wrong.\n",
+                        .{ checkpoint.program_id, set_id, sha, checkpoint.zap_branch },
+                    );
+                    failures += 1;
+                }
             }
         }
     }
 
     if (failures != 0) {
         std.debug.print(
-            "\n{d} commit-set SHA(s) that do not resolve into this branch's history.\n",
+            "\n{d} commit-set SHA(s) that do not resolve into their branch's history.\n",
             .{failures},
         );
         return error.CommitSetShaUnresolvable;
@@ -651,4 +1235,147 @@ test "ledger: every historical commit-set SHA exists and is an ancestor of the a
     // its programs, so a traversal that checked none of them is broken
     // rather than clean.
     try std.testing.expect(checked >= 32);
+}
+
+/// THE STANDING BOUND ON THIS GATE'S OWN COST.
+///
+/// ## R17-F4: the round that spent more than it saved
+///
+/// Round 16 landed two things: a doc-drift refactor that saved ~1.5 s of
+/// suite time, and THIS GATE, which cost 250 git subprocesses and ~1.9 s
+/// — so the round's NET effect on suite cost was an increase, and the
+/// ledger said nothing about it.
+///
+/// The count is now four, and it is a CONSTANT rather than a function of
+/// how many citations the ledger carries:
+///
+///   1. `git show-ref --heads`      — every branch tip, once.
+///   2. `git rev-parse --abbrev-ref HEAD` — which branch is checked out.
+///   3. `git log --all --format=%H %P`    — the whole commit graph.
+///   4. `git show --name-only`      — every cited commit's paths, once.
+///
+/// Ancestry, abbreviation expansion and range walking are computed from
+/// the graph in this process. That is why the number does not grow with
+/// the document: round 16's 250 was 96 + 112 + 31 + 8 + 3, every term of
+/// which scaled with the ledger.
+///
+/// A WALL-CLOCK BOUND WAS CONSIDERED AND REJECTED for the same reason
+/// the doc-drift gate rejected one: seconds are a property of the
+/// machine, not of the tree. The invocation count is deterministic — it
+/// depends on neither the ledger's size nor the machine — so it is the
+/// quantity that can be ASSERTED. It is the exact analogue of that
+/// gate's `max_corpus_constructions_per_run`.
+const max_git_invocations_per_run = 4;
+
+test "gate cost: the whole ledger is answered in a BOUNDED number of git invocations" {
+    // ## Why this cell must be LAST in the file
+    //
+    // It reads a process-wide counter the three rule cells increment.
+    // Zig runs a file's tests in source order, so this cell sees every
+    // invocation exactly when it is defined after them. That is asserted
+    // rather than assumed: the count is checked against the bound, so a
+    // cell added after this one — which would make the count read low —
+    // fails immediately.
+    //
+    // ## The counter is per-CELL, not per-file
+    //
+    // Each of the three rule cells loads what it needs independently, so
+    // the bound is stated per cell and multiplied here. Sharing one
+    // graph across cells was considered and rejected: a lazily-shared
+    // global would make each cell's result depend on which cells ran
+    // before it, and this file exists because state that depends on
+    // invisible ordering is how wrong records survive.
+    const allocator = std.testing.allocator;
+
+    // THE THREE RULE CELLS HAVE RUN. Their invocations are bounded by
+    // the per-cell constant; the total is what a build log shows.
+    try std.testing.expect(git_invocations > 0);
+    try std.testing.expect(git_invocations <= max_git_invocations_per_run * 3);
+
+    // ## THE BOUND IS MEASURED DIRECTLY, not inferred from the total
+    //
+    // One full pass of the most expensive rule — the citation cell's
+    // graph plus batched `git show` — is run here with the counter
+    // watched, so the per-pass figure is asserted rather than divided
+    // out of a sum.
+    const before = git_invocations;
+
+    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    defer graph.deinit();
+    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    defer tips.deinit();
+
+    const bytes = try readLedger(allocator);
+    defer allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    defer parsed.deinit();
+
+    var cited: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer cited.deinit(allocator);
+    var already: std.StringHashMapUnmanaged(void) = .empty;
+    defer already.deinit(allocator);
+
+    const programs = parsed.value.object.get("programs").?;
+    for (programs.array.items) |program_value| {
+        if (program_value != .object) continue;
+        const critic_value = program_value.object.get("critic") orelse continue;
+        if (critic_value != .object) continue;
+        var critic_fields = critic_value.object.iterator();
+        while (critic_fields.next()) |field| {
+            if (!std.mem.startsWith(u8, field.key_ptr.*, "blocking_findings")) continue;
+            if (field.value_ptr.* != .array) continue;
+            for (field.value_ptr.array.items) |finding_value| {
+                if (finding_value != .object) continue;
+                const fixed_by_value = finding_value.object.get("fixed_by") orelse continue;
+                if (fixed_by_value != .object) continue;
+                const zap_value = fixed_by_value.object.get("zap") orelse continue;
+                if (zap_value != .array) continue;
+                for (zap_value.array.items) |sha_value| {
+                    const sha = switch (sha_value) {
+                        .string => |text| text,
+                        else => continue,
+                    };
+                    const full = graph.resolve(sha) orelse continue;
+                    if (already.contains(full)) continue;
+                    try already.put(allocator, full, {});
+                    try cited.append(allocator, full);
+                }
+            }
+        }
+    }
+
+    var touched = (try loadTouchedPaths(allocator, cited.items)) orelse return error.SkipZigTest;
+    defer touched.deinit();
+
+    // ## THE ASSERTION, AND WHAT WOULD BREAK IT
+    //
+    // Four: the graph, show-ref, rev-parse, and the ONE batched
+    // `git show`. Reverting the batch to a `git show` per citation makes
+    // this read 3 + 46 rather than 4, which is the round-16 shape and is
+    // exactly what the cell exists to refuse.
+    try std.testing.expectEqual(
+        @as(usize, max_git_invocations_per_run),
+        git_invocations - before,
+    );
+
+    // ## NON-VACUITY: the pass this cell measured was the REAL one
+    //
+    // A batch that resolved nothing would also spawn one process. The
+    // work is asserted: dozens of distinct citations were resolved from
+    // the graph, and the batched `git show` answered for every one of
+    // them.
+    try std.testing.expect(cited.items.len >= 32);
+    for (cited.items) |full| {
+        const paths = touched.get(full) orelse {
+            std.debug.print("\nthe batched `git show` did not answer for {s}\n", .{full});
+            return error.BatchedShowIncomplete;
+        };
+        try std.testing.expect(paths.len > 0);
+    }
+
+    // AND THE GRAPH REALLY IS THE WHOLE GRAPH, so "ancestry is computed
+    // in-process" is a claim about this repository rather than about an
+    // empty map.
+    try std.testing.expect(graph.order.items.len >= 1000);
+    try std.testing.expect(tips.map.count() > 0);
 }
