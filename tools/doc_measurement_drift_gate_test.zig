@@ -2104,33 +2104,37 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // in this cell, in the same commit. The assertions were the measured
     // values and the prose was not; the prose is now the measurement.
     //
-    // MEASURED, at this tree: the live subtree carries NINE prose
-    // figures.
+    // MEASURED, at this tree: the live subtree carries TEN prose
+    // figures. (Round 13 measured NINE; round 14's reconciliation adds
+    // one, re-derived under the contract below rather than bumped.)
     //
     //   FOUR are published directly by the ledger's own live table —
     //   1163288 at ws=2 and 1278000 at ws=16, each appearing twice (in
     //   the RSS-03 verdict and in performance.verdict_note) — and are
     //   decided without reaching the carve-out at all.
     //
-    //   FIVE are unpublished, every one of them the stale 1261592 at
+    //   SIX are unpublished, every one of them the stale 1261592 at
     //   ws=16, and every one is admitted as a retraction: the P0-14-CS-10
-    //   commit-set summary, the R9-F1 finding, one in the R10-F1 evidence
-    //   and TWO in the R10-F3 evidence, the latter three quoting the
-    //   planted sentence in order to report the offsets it was measured
-    //   at.
+    //   commit-set summary, the R9-F1 finding, one in the R10-F1
+    //   evidence, TWO in the R10-F3 evidence — the latter three quoting
+    //   the planted sentence in order to report the offsets it was
+    //   measured at — and the R14-F2 evidence, which reports what the
+    //   round-13 rule did with the range-respelled launder.
     //
-    // NO OFFENDERS: 4 + 5 = 9 exactly, so the two counts asserted below
+    // NO OFFENDERS: 4 + 6 = 10 exactly, so the two counts asserted below
     // determine the third.
     //
     // WHICH OF THEM DEPENDED ON A RANGE ENDPOINT UNDER THE ROUND-9 RULE:
-    // exactly ONE of the FIVE unpublished figures — the CS-10 summary,
-    // where the token `1261592-1278000` sits 43-51 bytes after the figure
-    // and the round-9 scan accepted its high end at +49. The denominator
-    // is five, not two: round 10 stated this ratio against a census that
-    // undercounted the unpublished figures by three. The other four never
-    // touched an endpoint — every one was admitted on a bare restatement
-    // under the round-9 scan, and all five sit at +34, +38, +39, +48 and
-    // +137 under the round-13 rule, measured from the designation's end.
+    // exactly ONE — the CS-10 summary, where the token
+    // `1261592-1278000` sat 43-51 bytes after the figure and the round-9
+    // scan accepted its high end at +49. Round 10 stated this ratio
+    // against a census that undercounted the unpublished figures. THAT
+    // SENTENCE NO LONGER HAS THE SHAPE: round 14's mention count reads
+    // range endpoints, so the CS-10 summary was rewritten to state the
+    // range in a separate clause from its correction, and no admitted
+    // retraction in this document now carries a range token in the
+    // figure's clause at all. The six sit at +34, +38, +39, +41, +48 and
+    // +84 under the round-14 rule, measured from the designation's end.
     //
     // The round-10 and round-11 additions are worth naming for what they
     // demonstrate. The R10-F1 and R10-F3 evidence texts were first
@@ -2165,8 +2169,43 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // So the constants are kept for what they do detect, and the
     // ADMITTED-SET FINGERPRINT below carries what they cannot: not how
     // MANY sentences are admitted, but WHICH, and ON WHAT GROUNDS.
-    try std.testing.expectEqual(@as(usize, 9), figure_count);
-    try std.testing.expectEqual(@as(usize, 5), retracted_count);
+    //
+    // ## ROUND 14: 9/5 -> 10/6, WITH THE GROUNDS RE-DERIVED FIRST
+    //
+    // The round-14 reconciliation added ONE prose figure to this
+    // document, and the contract's four steps were followed in order
+    // rather than the constants being bumped to make the cell pass.
+    //
+    //   1. THE SENTENCE: the R14-F2 finding's measured_evidence, which
+    //      records what the round-13 rule did with the range-respelled
+    //      launder.
+    //   2. WHY IT IS ADMITTED: marker `said`, occurring once in the
+    //      clause; replacement 1278000, mentioned once and standing
+    //      beyond the designation at +41.
+    //   3. DOES IT RETRACT OR ASSERT? It RETRACTS. The clause reads
+    //      "Under the round-13 rule the note said <stale> was ADMITTED
+    //      there, against a median of <current>" — it reports that a
+    //      PRIOR RULE admitted the figure and names the published value
+    //      it should have yielded to.
+    //   4. ONLY THEN the constants moved.
+    //
+    // STEP 3 FIRED TWICE DURING THIS ROUND, and both times the fix was
+    // to the SENTENCE rather than to this cell — the fifth consecutive
+    // round in which that has happened. The R14-F2 evidence first quoted
+    // the range launder verbatim, putting three mentions of 1278000 in
+    // one clause; it was rewritten to state the shape and designate
+    // once. The R14-F4 evidence first quoted PLANT E verbatim, which
+    // would have placed an admitted NON-RETRACTION in this document's
+    // own admitted set — the gate's own residual, laundered into the
+    // ledger by the finding that describes it — and it was rewritten to
+    // describe the plant without reproducing it.
+    //
+    // MEASURED, at this tree: TEN figures. FOUR published directly
+    // (1163288 at ws=2 and 1278000 at ws=16, each twice). SIX
+    // unpublished, every one the stale 1261592 at ws=16, every one
+    // admitted as a retraction.
+    try std.testing.expectEqual(@as(usize, 10), figure_count);
+    try std.testing.expectEqual(@as(usize, 6), retracted_count);
 
     // ## THE ADMITTED-SET FINGERPRINT
     //
@@ -2195,13 +2234,18 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // pinned as nine `corrected = true` rows in the case matrix. See
     // `AdmittedRetraction` and `retractionRelationFor`.
     //
-    // MEASURED, at this tree, over all five:
+    // MEASURED, at this tree, over all six:
     //
-    //   1261592 B at ws=16   marker `said`       replacement 1278000   +137
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +84
     //   1261592 B at ws=16   marker `said`       replacement 1278000   +34
     //   1261592 B at ws=16   marker `said`       replacement 1278000   +38
     //   1261592 B at ws=16   marker `asserted`   replacement 1278000   +48
     //   1261592 B at ws=16   marker `said`       replacement 1278000   +39
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +41
+    //
+    // The first offset was +137 through round 13 and is +84 now: that is
+    // the CS-10 summary, rewritten this round so its correction stands in
+    // a clause that does not also carry the range token.
     //
     // Every one is the same stale figure corrected by the same published
     // figure, which is the substantive claim: this document withdrew ONE
@@ -2213,7 +2257,7 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // teaches maintainers to weaken it. The FIGURES and the MARKER SET
     // are asserted, because those cannot change without the document's
     // meaning changing.
-    try std.testing.expectEqual(@as(usize, 5), admitted.items.len);
+    try std.testing.expectEqual(@as(usize, 6), admitted.items.len);
     var marker_said: usize = 0;
     var marker_asserted: usize = 0;
     for (admitted.items) |entry| {
@@ -2239,7 +2283,7 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
             return error.AdmittedRetractionGroundsChanged;
         }
     }
-    try std.testing.expectEqual(@as(usize, 4), marker_said);
+    try std.testing.expectEqual(@as(usize, 5), marker_said);
     try std.testing.expectEqual(@as(usize, 1), marker_asserted);
 
     // ## THE MAINTENANCE CONTRACT
@@ -2342,7 +2386,7 @@ test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shippe
     // A rule that failed both ways would be unusable: the corrected tree
     // passes, with every genuine retraction admitted. The count is the
     // census's, asserted there with its derivation.
-    try std.testing.expectEqual(@as(usize, 5), clean_retracted);
+    try std.testing.expectEqual(@as(usize, 6), clean_retracted);
 
     // THE PLANT, on the real bytes: revert ONLY the RSS-03 verdict's
     // headline figure. The corrective clause stays intact and the
@@ -3823,10 +3867,10 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
     // sentence-sized scope it documents. This assertion is the one that
     // fails on that mutation.
     //
-    // MEASURED against the real retractions, of which there are FIVE, not
-    // two: their bare correcting figures sit at +34, +38, +39, +48 and
-    // +137 bytes past the designation's end, so the bound is generous by a
-    // factor of nearly two
+    // MEASURED against the real retractions, of which there are SIX at
+    // this tree: their bare correcting figures sit at +34, +38, +39, +41,
+    // +48 and +84 bytes past the designation's end, so the bound is
+    // generous by a factor of nearly three
     // against the worst real case while staying far below the length of a
     // verdict — the scale at which an unrelated claim's figure could
     // start laundering a stale one. (Round 10's comment here cited "the

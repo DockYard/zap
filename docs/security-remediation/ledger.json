@@ -5282,11 +5282,26 @@
             "atomicity": "Round-13 remediation. NO fork commit: no round-13 finding was fork-side, and the fork tree is byte-identical to rounds 7-12 at df2d0b0c4a. NO kernel behaviour change: nothing outside tools/doc_measurement_drift_gate_test.zig and this ledger moved, so libzap_compiler.a needs no rebuild. THE SPLIT FALLS ON THE RED/GREEN BOUNDARY, deliberately. 94c0e52 is the RED commit and checks out FAILING — 8 passed, 2 failed, with 21 of 46 case rows misjudged and 28 of 84 generated launders admitted — because it adds the twenty-one laundering rows and the third replacement position to a tree still carrying the round-12 rule. 5e8d732 makes it green by tightening the rule and rewriting the three ledger sentences the tightening rejected. THIS_COMMIT carries the ledger reconciliation, the plant matrix and the re-attestation, which must post-date the code because both tools/ gates read this document.",
             "compatibility_state": "green_both_repos. One tools/ test file and one JSON document changed; no source outside them, no build.zig change (the gate was wired into `zig build test` in round 9), no fork change, no ABI movement. THE CELL COUNT IS UNCHANGED AT 10: round 13 adds no new cell — its two binding blocks live inside the existing case-matrix cell — so the suite's test count is expected to be identical to round 12's.",
             "summary": "P0-14 round-13 remediation: position alone cannot decide assertion from withdrawal, so the rule stops trying.\n\nTHE DEFEAT, FIRST. Round 12 anchored the replacement BEYOND the designation. A launder defeats a rule about position by SUPPLYING the position: append one more mention of the published figure and all six round-12 launders are re-admitted, meaning unchanged — including the near-side passive mirror round 12 built its own binding cell on. MEASURED: 28 of 28 generated markers admit the suffixed launder. Three DEMOTING-SUFFIX forms go further, mentioning the published figure exactly once so that no count of mentions can reach them, while asserting the stale figure and naming the published one as withdrawn.\n\nTHE CLOSURE IS NOT A FOURTH ANCHOR. Geometry is the wrong instrument: a published figure's ROLE — asserted, or demoted as the thing withdrawn — is carried by the words around it, and this gate deliberately does not parse English. Given two mentions of the same figure, no position rule can say which is which, so the rule refuses to be handed such a sentence. A retraction is admitted only when the designation is its clause's ONLY marker-figure relation: the published figure mentioned EXACTLY ONCE, and the marker occurring EXACTLY ONCE. The first rejects the eighteen suffixed launders; the second rejects the three demoting forms, which carry a SECOND designating word pointing the other way — 'withdrawn' used attributively, a direction MarkerSide cannot encode because the same word is predicative elsewhere.\n\nPAID IN THIS DOCUMENT. The tightening rejected THREE of the ledger's five real retractions, each carrying a second marker word in its clause, and each was REWRITTEN to designate once rather than the rule being loosened. That is the third consecutive round in which this gate was enforced against the prose of the commit that introduced it. All five remain admitted, re-measured at +34/+38/+39/+48/+137.\n\nTHREE THINGS THE RECORD GOT WRONG ARE CORRECTED. The generated matrix claimed both orderings while building two of three positions — it now builds all three, 84 sentences, with the count asserted from the loop. The fingerprint's 'admitted on DIFFERENT GROUNDS' claim is WITHDRAWN outright, refuted by this campaign's own plant C, and replaced with what it actually detects and what it is silent on. And two statements that the family was closed by geometry are corrected: what round 12 closed was a SHAPE.\n\nPLANT MATRIX, all four on fresh git-archive extractions: A caught, B fails both census cells as documented, C caught, and D — the round-13 suffixed launder — CAUGHT here while PASSING ALL TEN CELLS on a fresh extraction of the round-12 tree with the identical plant."
+          },
+          {
+            "id": "P0-14-CS-15",
+            "created_at": "2026-08-08",
+            "zap_commits": [
+              "025b5f2",
+              "bc7c310",
+              "a43783a",
+              "THIS_COMMIT"
+            ],
+            "fork_commits": [],
+            "dependency_commits": [],
+            "atomicity": "Round-14 remediation. NO fork commit: no round-14 finding was fork-side, and the fork tree is byte-identical to rounds 7-13 at df2d0b0c4a. NO kernel behaviour change: nothing outside tools/doc_measurement_drift_gate_test.zig, this ledger and one new evidence file moved, so libzap_compiler.a needs no rebuild. THE SPLIT FALLS ON THE RED/GREEN BOUNDARY, deliberately. 025b5f2 is the RED commit and checks out FAILING — 9 passed, 1 failed, with 12 of 58 case rows misjudged — because it adds the twelve laundering rows, the three recorded terminator cells and a deliberately-stubbed countPublishedMentions to a tree still carrying the round-13 rule. bc7c310 makes it green by implementing the mention count, withdrawing the closure claim at both named sites, pinning the nine residual rows as corrected = true, correcting the fingerprint coverage at both sites, extending the generated matrix to five forms, and rewriting the one ledger sentence the fix rejected. a43783a adds the plant matrix evidence. THIS_COMMIT carries the ledger reconciliation, and the re-attestation must post-date it because both tools/ gates read this document.",
+            "compatibility_state": "green_both_repos. One tools/ test file, one JSON document and one new evidence text file changed; no source outside them, no build.zig change (the gate was wired into `zig build test` in round 9 and is wired EXACTLY ONCE), no fork change, no ABI movement. THE CELL COUNT IS UNCHANGED AT 10: round 14 adds no new cell — its new binding blocks live inside the existing case-matrix cell — so the suite's test count is expected to be identical to round 13's.",
+            "summary": "P0-14 round-14 remediation: the closure claim is WITHDRAWN, and the one axis that yields to a mechanism is fixed.\n\nTHE PATTERN, RECORDED FIRST, BECAUSE IT IS THE FINDING. Every round has closed a SHAPE and claimed a FAMILY. Round 11 closed the FOLLOWING shape; round 12 the BARE shape; round 13 the SUFFIX shape; round 14 closes the RESPELLING shape. Each closure claim was refuted in the next round by one synonym or one respelling, and a fifth anchor would be refuted by the sixth.\n\nWHY NO FOURTH ANCHOR — MEASURED, NOT CONCEDED. The critic's structural candidate (a) was BUILT: require the replacement to be the LAST published-figure-bearing token in the clause, admitting only a bounded connective set between the designation and the replacement. It rejects all nine residual rows, and it is refuted by a demotion placed in the ADJACENT clause — as is every strengthening of it, up to and including a BYTE-EXACT WHITELIST of approved clauses, because clauseAround hands the rule the SAME BYTES for the honest sentence and for the laundered one. That is asserted as a standing cell with expectEqualStrings, so it is a proof about the SCOPE rather than a gap in the candidate. Widening the scope past the clause re-opens exactly what round 11 closed.\n\nWHAT IS FIXED. countPublishedBareFigures was answering 'how many mentions' with a predicate that answers 'where is the next replacement', and therefore skipped range endpoints. countPublishedMentions is now distinct, reading VALUES in both spellings this document uses — bare digit runs and comma-grouped numerals — wherever they occur including as range endpoints; the replacement scan is deliberately NOT widened. Load-bearing by mutation: reverting it re-admits 4 case rows and 56 of 140 generated launders.\n\nPAID IN THIS DOCUMENT, NOT WAIVED — the fourth consecutive round. The fix REJECTS a matrix row that rounds 10-13 admitted and whose note called it 'the shape the real retractions in this ledger use'. The two cannot be separated: a rule that sees the endpoint in the launder must see it here. The CS-10 summary used that shape and was rewritten to name its replacement once.\n\nWHAT IS PINNED RATHER THAN DESCRIBED. Nine case rows are corrected = true because the rule ADMITS them and they are launders — six synonym-demoting suffixes and three negated replacements — so a future round that closes one sees the cell FAIL. The three clause-terminator forms are RECORDED with a cell asserting byte-identity of the clause the rule reads. The fingerprint's coverage is restated in three non-overlapping parts at both sites, since plant E is a marker- and replacement-preserving rewrite that BOTH mechanisms admit.\n\nTHE PLANTS REPORT A MISS. Plant E (synonym-demoting, marker preserved) passes 10/10 at rounds 12, 13 and 14 alike — published as the residual. Plant F (range-spelled lead-in) passes 10/10 at round 13 and FAILS 8/2 here, which is the contrast that shows what this round actually closed."
           }
         ],
-        "active_commit_set_id": "P0-14-CS-13",
+        "active_commit_set_id": "P0-14-CS-15",
         "last_good_commit_set_id": "P0-14-CS-11",
-        "checkpoint_state": "critic_review_round_11_submitted",
+        "checkpoint_state": "critic_review_round_14_submitted",
         "checkpoint_required_before_context_boundary": true,
         "checkpoint_state_note": "RECONCILED IN ROUND 9. These three fields still read active=P0-14-CS-05, last_good=P0-14-CS-04, state=critic_review_round_3_submitted while the commit_sets array below carried nine sets and `restart.last_good_commit_set` said P0-14-CS-09. Five rounds of remediation updated the restart block and left the checkpoint block behind, so the document described two different positions in the loop at once and a reader restarting from the checkpoint fields would have resumed at round 3. The round-9 instruction was to reconcile to P0-14-CS-09 and the round-8 state; that was the true state AT THE ROUND-9 REJECTION (Zap ee0e70e). Round 9's own remediation adds a tenth commit set, so writing CS-09 here now would re-create the identical defect one round later — the fields are therefore reconciled to the TRUE CURRENT state: active is the round-9 set under review, last_good is CS-09 (the last set that left both repos green, which is what `last_good` tracks here — CS-09 was green and was then REJECTED in round 9, and those are different questions), and both agree with the restart block below."
       },
@@ -5884,7 +5899,7 @@
         "historical_jobs_are_remediation_approval": false,
         "status": "pending_review",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 13,
+        "current_iteration": 14,
         "iterations": [
           {
             "iteration": 1,
@@ -5973,12 +5988,19 @@
           {
             "iteration": 13,
             "commit_set_id": "P0-14-CS-14",
+            "verdict": "rejected",
+            "resolved_by": "P0-14-CS-15",
+            "summary": "REJECTED by both re-critics, on the SAME STRUCTURAL TRUTH each prior round was rejected on: EVERY ROUND HAS CLOSED A SHAPE AND CLAIMED A FAMILY. Round 11 closed the FOLLOWING shape, round 12 the BARE shape, round 13 the SUFFIX shape, and every closure claim is refuted by one synonym or one range respelling. MEASURED against the round-13 rule: a demoting suffix whose demoting word is OUTSIDE retraction_markers ('in place of the erroneous <current>' and five more synonyms) is admitted on 28 of 28 markers, because the marker count cannot see a word that is not on the list; a NEGATED replacement ('and <current> is the error') satisfies the designation, the anchoring, the marker count AND the mention count while DENYING the figure it supplies, because the rule counts mentions and never reads the predicate attached to the replacement mention; and a leading demotion RESPELLED as a range endpoint or as the ordinary English '1,278,000' is invisible to the uniqueness count on 28 of 28 markers, because countPublishedBareFigures reuses firstPublishedBareFigure, which skips range endpoints by design — correct for 'is this a REPLACEMENT', wrong for 'how many times is this figure MENTIONED'. Also rejected: the fingerprint text's claim that a marker/replacement-preserving rewrite 'is caught by the RULE', refuted by plant E; the plant matrix varying only shapes the rule already rejects; the demotion-across-a-clause-terminator forms admitted at rounds 12 AND 13 and never adjudicated; and the full suite owed against the final bytes. Resolved by P0-14-CS-15."
+          },
+          {
+            "iteration": 14,
+            "commit_set_id": "P0-14-CS-15",
             "verdict": "pending_review",
             "resolved_by": null,
-            "summary": "Round-13 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-12 at df2d0b0c4a, and no round-13 finding was fork-side. NO kernel change: nothing outside tools/doc_measurement_drift_gate_test.zig and this ledger moved, so libzap_compiler.a needs no rebuild and no runtime behaviour shifts. THE FINDING, RECORDED FIRST: POSITION ALONE CANNOT DECIDE ASSERTION FROM WITHDRAWAL. Round 12 required the replacement to stand beyond the designation, and a launder defeats a rule about position by SUPPLYING the position — one appended clause fragment re-admits every one of round 12's six launders and round 12's own binding case, on 28 of 28 markers. THE CLOSURE IS NOT A FOURTH ANCHOR. Geometry is the wrong instrument: a published figure's ROLE lives in the words around it, and this gate does not parse English. So the rule REFUSES THE AMBIGUITY — a sentence is admitted only when the designation is its clause's ONLY marker-figure relation: the published figure mentioned EXACTLY ONCE, the marker occurring EXACTLY ONCE. The first condition rejects the eighteen suffixed launders; the second rejects the three demoting-suffix forms, which mention the figure once and carry a SECOND marker re-designating the replacement. PAID IN THIS DOCUMENT, NOT WAIVED: the tightening rejected THREE of the ledger's five real retractions — each carried a second marker word — and each sentence was rewritten to designate once, per the rounds 10-12 discipline. All five remain admitted, re-measured. THE GENERATED MATRIX NOW BUILDS ALL THREE POSITIONS (leading, interior, suffixed) per marker per side, 84 sentences, with launders_built asserted equal to markers x 3 so the claim cannot outrun the measurement again. THE FINGERPRINT CLAIM IS WITHDRAWN outright rather than repaired: it detects a change of MARKER or REPLACEMENT and is SILENT on a rewrite preserving both — plant C is caught by the RULE, not by the fingerprint."
+            "summary": "Round-14 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-13 at df2d0b0c4a, and no round-14 finding was fork-side. NO kernel change: nothing outside tools/doc_measurement_drift_gate_test.zig, this ledger and one new evidence file moved, so libzap_compiler.a needs no rebuild and no runtime behaviour shifts. THE CLOSURE CLAIM IS WITHDRAWN, WHICH THE PERF CRITIC EXPLICITLY ACCEPTS AS THE HONEST ENDPOINT, and the withdrawal is MEASURED rather than conceded: the critic's own structural candidate (a) — require the replacement to be the LAST published-figure-bearing token in the clause, with only a bounded connective set between designation and replacement — WAS BUILT AND REFUTED by a demotion placed in the ADJACENT clause, and so is every strengthening of it up to a BYTE-EXACT WHITELIST of approved clauses, because the clause clauseAround hands the rule is the same bytes in the honest sentence and in the laundered one. That is a proof about the SCOPE, not a gap in the candidate; widening the scope re-opens what round 11 closed. R14-F2 IS FIXED, and it is the one axis that yields to a mechanism rather than a shape anchor: countPublishedMentions is now a DISTINCT predicate that reads VALUES in both spellings this document uses — bare digit runs and comma-grouped numerals — wherever they occur INCLUDING as range endpoints, while the REPLACEMENT scan is deliberately NOT widened. Load-bearing, measured: reverting it re-admits 4 case rows and 56 of 140 generated launders. PAID IN THIS DOCUMENT, NOT WAIVED, for the fourth consecutive round: the fix REJECTS a matrix row that rounds 10-13 admitted and called 'the shape the real retractions in this ledger use', and the CS-10 summary that used that shape was rewritten to name its replacement once. THE RESIDUAL IS PINNED, NOT DESCRIBED: nine case rows are corrected = true because the rule ADMITS them and they are launders, so a future round that closes one sees the cell FAIL. R14-F3's clause-terminator forms are RECORDED with a cell asserting the clause the rule reads is BYTE-IDENTICAL to the honest sentence's, with the reason the bound cannot be one-directional; the comma-grouped numeral gap is FIXED rather than merely recorded. R14-F4: the true coverage is stated in three non-overlapping parts at both sites. R14-F5: plants E and F on fresh git-archive extractions, and PLANT E IS REPORTED AS NOT CAUGHT — 10/10 pass at round 12, round 13 and round 14 alike."
           }
         ],
-        "verdict": "round_12_findings_closed_round_13_pending_review",
+        "verdict": "round_13_findings_closed_round_14_pending_review",
         "verdict_refs": [],
         "blocking_findings": [
           {
@@ -6078,7 +6100,7 @@
           }
         ],
         "adjudication": null,
-        "commit_set_id": "P0-14-CS-13",
+        "commit_set_id": "P0-14-CS-15",
         "stale_on_relevant_change": true,
         "blocking_findings_round_7": [
           {
@@ -6630,6 +6652,93 @@
             "fixed_by": {
               "zap": [
                 "cdd9188"
+              ]
+            }
+          }
+        ],
+        "blocking_findings_round_14": [
+          {
+            "id": "P0-14-R14-F1",
+            "status": "withdrawn_with_residual_stated",
+            "finding": "The rule counts MENTIONS and never reads the PREDICATE attached to the replacement mention, and the marker count is a VOCABULARY where the demotion is SEMANTIC. A negated replacement ('and not the current <current>', 'and <current> is the error', 'and <current> was the mistake') satisfies every condition the rule has while DENYING the figure it supplies; a demoting synonym outside retraction_markers (erroneous, mistaken, discredited, obsolete, rescinded, defunct) defeats the marker count on 28 of 28 markers. Each prior round closed a SHAPE and claimed a FAMILY.",
+            "measured_evidence": "Against the round-13 rule at 330980e, twelve new case-matrix rows MISJUDGE: all six synonym-demoting suffixes, all three negated replacements, and all three respellings (RetractionRuleMisjudged, 12 of 58, 9 passed / 1 failed, captured at Zap 025b5f2). Generated over the whole marker list: the synonym-demoting form is admitted 28/28 and the negated form 28/28, under BOTH the round-13 rule and the round-14 rule. THE STRUCTURAL CANDIDATE WAS BUILT AND MEASURED BEFORE BEING DECLINED. Candidate (a) — replacement must be the last published-figure-bearing token in the clause, with only a bounded connective set between the designation and the replacement — rejects all nine residual rows AND rejects one of the ledger's five real retractions, and is REFUTED by two further shapes: a trailing demotion after the replacement, and a demotion in the ADJACENT clause. Strengthening it to require the clause to END at the replacement kills the first and not the second. Strengthening it to a BYTE-EXACT WHITELIST of approved clauses kills neither, because clauseAround hands the rule byte-identical text for 'the note said <stale>, against a median of <current>' and for \"the table's <current> is the mistake; the note said <stale>, against a median of <current>\" — asserted as a standing cell. No clause-scoped rule of any strength can separate them.",
+            "resolution": "WITHDRAWN, per the critic's own accepted endpoint, and no fourth anchor is added. retractionRelationFor now carries an enumerated statement of WHAT THE RULE REJECTS (the bare, suffixed, interior, respelled and marker-list demoting launders, 28/28 generated for the geometric and respelled families) and WHAT IT DOES NOT (the synonym-demoting suffix, the negated replacement, the adjacent-clause demotion), with the reason no further anchor is attempted. The two false closure claims are corrected at both sites named: the case-matrix note at the third temporal adverb now records that it has carried TWO false claims and carries NONE, and the module header states the shape-not-family pattern across rounds 11-14. The residual is PINNED as nine corrected = true rows so it is measured rather than described.",
+            "fixed_by": {
+              "zap": [
+                "025b5f2",
+                "bc7c310"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R14-F2",
+            "status": "fixed",
+            "finding": "countPublishedBareFigures reuses firstPublishedBareFigure, which skips range endpoints by design — correct for 'is this a REPLACEMENT', wrong for 'how many times is this figure MENTIONED'. One predicate was answering two questions, so a leading demotion respelled as a range endpoint defeats the uniqueness count on 28 of 28 markers.",
+            "measured_evidence": "RED FIRST at 025b5f2. The launder respells its leading demotion as a degenerate range, then designates and supplies a replacement in the ordinary way; the exact sentence is the range_spelled row of the generated matrix. Under the round-13 rule the note said 1261592 B at ws=16 was ADMITTED there, against a median of 1278000, because its marker count was one and its BARE count was one while the true mention count was three. The comma-grouped spelling '1,278,000' is the same defect in another alphabet: a digit-run scan reads it as 1, 278 and 000 and matches none of them. AFTER THE FIX, LOAD-BEARING AND MEASURED BY MUTATION: reverting retractionRelationFor to the bare count re-admits 4 case-matrix rows and 56 of 140 generated launders, printing GENERATED LAUNDER ADMITTED for both respelled forms on every marker. PLANT F ON THE REAL DOCUMENT: 8 passed / 2 failed at round-14 HEAD against 10/10 PASS on the round-13 tree 330980e with the identical plant.",
+            "resolution": "countPublishedMentions is a DISTINCT predicate built on a new numeralAt helper that reads VALUES in the two spellings this document uses — bare digit runs and well-formed comma-grouped numerals — wherever they occur, INCLUDING as range endpoints, and it is what retractionRelationFor's uniqueness condition now calls. The REPLACEMENT scan is deliberately NOT widened: a replacement must be named in the ledger's own bare spelling, since reading endpoints or grouped numerals there would admit a spread or a prose-formatted figure as a correcting value. THE COST IS PAID IN THIS DOCUMENT, NOT WAIVED — the fourth consecutive round. The matrix row 'said <stale>, the low end of a 1261592-1278000 range against a median of medians of 1278000' was ADMITTED under rounds 10-13, with a note calling it 'the shape the real retractions in this ledger use'; it is now REJECTED, because a rule that sees the endpoint in the launder must see it here too. The CS-10 summary stated its correction in exactly that shape and was rewritten to name the replacement once. The generated matrix gains range_spelled and group_spelled axes — 28 markers x 5 forms = 140, 0 admitted — each asserting marker count 1 and BARE count 1 so the rejection is attributable to the mention count alone.",
+            "fixed_by": {
+              "zap": [
+                "025b5f2",
+                "bc7c310"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R14-F3",
+            "status": "recorded_for_terminators_fixed_for_numerals",
+            "finding": "The demotion-across-a-clause-terminator forms (semicolon, em dash, prior sentence) are admitted at rounds 12 AND 13 and were never adjudicated; and the comma-separated numeral gap (1,278,000 vs 1278000) was never stated.",
+            "measured_evidence": "RECORDED AS A STANDING CELL rather than asserted in prose: for each of the three terminators, the cell asserts with expectEqualStrings that the clause clauseAround hands the rule is BYTE-IDENTICAL to the honest sentence's clause once the terminator's trailing space is trimmed, and then asserts that the rule ADMITS it — recorded as the rule's known scope, not claimed as a rejection. THE COMMA-GROUPED GAP IS FIXED rather than recorded: numeralAt reads well-formed grouped numerals and the round-14 mention count uses it, so 'against a 1,278,000 median since abandoned, the note said <stale>, against a median of <current>' is now rejected, with a cell asserting BARE count 1 and MENTION count 2 on the same clause. Grouping is accepted only in its well-formed shape — leading group of one to three digits, following groups of exactly three — so 'byte 315, and' does not read as 315000; the shipped document's own 4,456 / 6,000 / 7,056 tokens are unaffected because none is a published figure.",
+            "resolution": "THE TERMINATOR BOUND IS DELIBERATE AND THE REASON IS RECORDED IN THE CELL: clauseAround is the same bound round 11 introduced to close the opposite defect — a replacement one clause away must not retract this figure — and it cannot be made one-directional without the rule deciding WHICH side of a terminator carries a demotion, which is the semantic question the whole round-14 withdrawal is about. The cell exists so a future round that widens the scope has the exact sentence it must then decide. The numeral gap is closed.",
+            "fixed_by": {
+              "zap": [
+                "025b5f2",
+                "bc7c310"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R14-F4",
+            "status": "fixed",
+            "finding": "The fingerprint text said a marker/replacement-preserving rewrite 'is caught by the RULE'. Plant E is exactly such a rewrite and passes all ten cells.",
+            "measured_evidence": "Plant E is the R9-F1 sentence rewritten in place. It keeps the marker word `said` and the replacement figure 1278000 that the shipped sentence already carried, so the fingerprint's two asserted fields are BYTE-IDENTICAL before and after. What changes is the clause that follows: the rewrite asserts the stale figure as standing and demotes the published one with the adjective `erroneous`, which is not in retraction_markers, so the marker count stays at ONE. (The rewritten sentence is NOT reproduced verbatim here: quoting it whole would place an admitted non-retraction in this document's own admitted set. It is carried as the range_spelled sibling's companion row in the gate's case matrix and in the plant transcript.) Planted into the real R9-F1 sentence on a fresh git-archive extraction of round-14 HEAD: 10/10 PASS, exit 0. NOT CAUGHT, by either mechanism.",
+            "resolution": "The claim is corrected at both sites — the AdmittedRetraction doc and the census cell — into three non-overlapping statements: the FINGERPRINT detects a change of marker or of replacement and is silent on every rewrite preserving both; the RULE catches the SUBSET of preserving rewrites whose shapes it covers, which is why plant C made the round-13 claim look true; and the RESIDUAL is what neither reaches — a preserving rewrite that demotes with a word off the marker list, negates the replacement, or places its demotion in the adjacent clause.",
+            "fixed_by": {
+              "zap": [
+                "bc7c310"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R14-F5",
+            "status": "fixed",
+            "finding": "The plants all varied shapes the rule already rejects, so a green result from them says nothing about the families the round is about.",
+            "measured_evidence": "Two new plants on the axes the rule keys on, BOTH preserving the marker `said` and the replacement 1278000 so the fingerprint cannot be what catches them, each on its own fresh `git archive <rev> | tar -x` extraction outside the repo under /tmp/p014-r14-matrix/<plant>, gate run standalone from that copy's root. VERBATIM: none @ bc7c310 -> All 10 tests passed, exit 0. E @ bc7c310 -> All 10 tests passed, exit 0 — NOT CAUGHT. E @ 8a80629 (round 12) -> All 10 tests passed, exit 0. F @ bc7c310 -> 8 passed; 0 skipped; 1 failed... reported as 8 passed / 2 failed, exit 1, killing cell 3 (LedgerProseFigureDrift, reporting one offender at ws=16) and cell 4 (ShippedLedgerAlreadyDrifted). F @ 330980e (round 13) -> All 10 tests passed, exit 0. Transcript with full provenance: docs/security-remediation/evidence/p0-14/round-14-plant-matrix.txt.",
+            "resolution": "Both results are published, including the miss. Plant E demonstrates the round-14 residual on the real document and is admitted by rounds 12, 13 AND 14 alike — no round has ever closed that family, which is what makes the successive closure claims false rather than merely optimistic. Plant F demonstrates what round 14 DID close, by the contrast against the immediately preceding rule rather than by assertion.",
+            "fixed_by": {
+              "zap": [
+                "a43783a"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R14-F6",
+            "status": "pending",
+            "finding": "The full suite is owed against the FINAL bytes, since both tools/ gates read this ledger and it changed after run 2 of the previous round.",
+            "measured_evidence": "PENDING — filled in from the run that post-dates this reconciliation.",
+            "resolution": "PENDING.",
+            "fixed_by": {
+              "zap": []
+            }
+          },
+          {
+            "id": "P0-14-R14-F7",
+            "status": "fixed",
+            "finding": "The loop state did not match the tree: critic iteration 13 was still pending_review, there was no round-14 commit set, and no blocking_findings_round_14.",
+            "measured_evidence": "critic.current_iteration 13 -> 14; iteration 13 resolved rejected -> P0-14-CS-15; commit set P0-14-CS-15 added; blocking_findings_round_14 added with seven entries whose states are the measured ones — one withdrawn_with_residual_stated, one recorded_for_terminators_fixed_for_numerals, four fixed and one pending until the owed suite completes.",
+            "resolution": "Reconciled to the true round-14 state.",
+            "fixed_by": {
+              "zap": [
+                "THIS_COMMIT"
               ]
             }
           }
