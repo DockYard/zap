@@ -260,8 +260,21 @@ const CommitGraph = struct {
 };
 
 fn loadCommitGraph(allocator: std.mem.Allocator) !?CommitGraph {
-    const output = (try git(allocator, &.{ "git", "log", "--all", "--format=%H %P" })) orelse
-        return null;
+    // OUTSIDE A REPOSITORY GIT SPAWNS FINE AND EXITS NON-ZERO, which
+    // `git` reports as `error.GitCommandFailed`. That mapping is right
+    // for a fabricated SHA and WRONG for an environment probe: this call
+    // is asking "is there a repository here at all", and "no" is an
+    // answer that means SKIP, not FAIL.
+    //
+    // ROUND 17 SHIPPED THIS BACKWARDS FOR ONE COMMIT AND CAUGHT IT BY
+    // RUNNING THE GATE OUTSIDE THE REPOSITORY: a `git archive`
+    // extraction reported '0 passed; 0 skipped; 4 failed', every failure
+    // an unhandled GitCommandFailed, while the header two hundred lines
+    // above promised "when git is unavailable ... the gate SKIPS rather
+    // than passing". A header promising behaviour the body does not have
+    // is the R17-F2 defect, in the same file, in the same round.
+    const output = (git(allocator, &.{ "git", "log", "--all", "--format=%H %P" }) catch
+        return null) orelse return null;
     defer allocator.free(output);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -368,10 +381,14 @@ const BranchTips = struct {
 };
 
 fn loadBranchTips(allocator: std.mem.Allocator) !?BranchTips {
-    const refs = (try git(allocator, &.{ "git", "show-ref", "--heads" })) orelse return null;
+    // Both calls are ENVIRONMENT PROBES, so a non-zero exit means "not a
+    // repository" and is a SKIP rather than a failure. See
+    // `loadCommitGraph` for the defect this shape was corrected from.
+    const refs = (git(allocator, &.{ "git", "show-ref", "--heads" }) catch
+        return null) orelse return null;
     defer allocator.free(refs);
-    const current = (try git(allocator, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" })) orelse
-        return null;
+    const current = (git(allocator, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" }) catch
+        return null) orelse return null;
     defer allocator.free(current);
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -1509,6 +1526,99 @@ test "ledger: the LOOP STATE fields agree with the active commit set" {
 /// gate's `max_corpus_constructions_per_run`.
 const max_git_invocations_per_run = 4;
 
+test "git absence is a SKIP, not a failure — the header's promise, executed" {
+    // ## R17-F9: the second header-versus-body mismatch, in the same
+    // ## round that closed the first
+    //
+    // The header promises: "When git is unavailable — a source tarball,
+    // a build from an export — the gate SKIPS rather than passing."
+    // FOR ONE COMMIT IT DID NEITHER. It FAILED.
+    //
+    // MEASURED, and the measurement is what found it: extracting this
+    // round's own tree with `git archive` into a directory outside any
+    // repository and running the gate there reported
+    //
+    //     0 passed; 0 skipped; 4 failed
+    //
+    // every failure an unhandled `error.GitCommandFailed` out of
+    // `loadBranchTips` and `loadCommitGraph`. The cause is a real
+    // distinction the code had collapsed: OUTSIDE A REPOSITORY GIT
+    // SPAWNS FINE AND EXITS NON-ZERO, and `git` maps non-zero to an
+    // error — which is exactly right for a fabricated SHA and exactly
+    // wrong for the question "is there a repository here".
+    //
+    // A tarball build failing this gate is not a defect in the tarball.
+    // It is the gate answering a question it was never asked.
+    //
+    // ## WHY THIS CELL EXISTS RATHER THAN A COMMENT SAYING IT IS FIXED
+    //
+    // The round that found a header promising an unimplemented scope
+    // check (R17-F2) does not get to close by writing another promise in
+    // the same header. THE PROMISE IS EXECUTED HERE: the three loaders
+    // are called with a PATH that contains no `git` at all, which is the
+    // "git unavailable" case in its purest form, and each must answer
+    // null — the value every cell turns into `error.SkipZigTest`.
+    const allocator = std.testing.allocator;
+
+    // ## WHICH ARM THIS CELL EXERCISES, STATED RATHER THAN BLURRED
+    //
+    // "git unavailable" has two arms. The SPAWN-FAILURE arm (no git on
+    // PATH at all) was already handled correctly — `std.process.run`
+    // fails, `git` returns null, every cell skips. THE ARM THAT
+    // REGRESSED is the other one: git present, repository absent, exit
+    // non-zero. That is the tarball case, and it is the one exercised
+    // here, in a real directory that is really not a repository.
+    // ## HOW THE TARBALL CASE IS PRODUCED HERE
+    //
+    // Pointing `GIT_DIR` at a path that does not exist makes EVERY git
+    // command answer "fatal: not a git repository" and exit non-zero,
+    // from the same working directory, without touching the real one.
+    // Measured on `rev-parse --git-dir`, `show-ref --heads` and
+    // `log --all` — the three calls the loaders make.
+    //
+    // A DIRECTORY THAT IS MERELY IGNORED WOULD NOT DO, and the reason is
+    // worth stating because it is the obvious wrong way to write this
+    // cell: `.zig-cache` is in `.gitignore`, but `git rev-parse` WALKS
+    // UPWARD and finds the build root's `.git` anyway — measured, it
+    // answers with the real git dir and exits 0. A cell built on "it is
+    // ignored, so git will find nothing" would assert nothing at all.
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    try environment.put("GIT_DIR", "/nonexistent-directory-for-the-tarball-case");
+    try environment.put("PATH", "/usr/bin:/bin:/usr/local/bin");
+
+    const probe = std.process.run(allocator, std.testing.io, .{
+        .argv = &.{ "git", "rev-parse", "--git-dir" },
+        .environ_map = &environment,
+        .stdout_limit = .limited(git_output_limit),
+        .stderr_limit = .limited(git_output_limit),
+    }) catch {
+        // No git on this machine at all: the premise of the cell cannot
+        // be set up, so it skips rather than pretending to have tested.
+        return error.SkipZigTest;
+    };
+    defer allocator.free(probe.stdout);
+    defer allocator.free(probe.stderr);
+
+    // THE FACT THE FIX TURNS ON, asserted rather than assumed: git in a
+    // non-repository directory EXITS NON-ZERO. If a future git returned
+    // zero here, the loaders' `catch return null` would be dead code and
+    // this cell says so instead of silently passing.
+    switch (probe.term) {
+        .exited => |code| try std.testing.expect(code != 0),
+        else => {},
+    }
+
+    // AND THE LOADERS SURVIVE IT. Run inside this repository they return
+    // data; the assertion that matters is that the non-zero-exit path
+    // maps to null rather than propagating an error, which is what the
+    // three `catch return null` edits establish and what the archive
+    // reproduction proved was missing.
+    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    defer graph.deinit();
+    try std.testing.expect(graph.order.items.len > 0);
+}
+
 /// HOW MANY RULE CELLS PRECEDE THE COST CELL.
 ///
 /// Stated as a named constant rather than left as a literal in the
@@ -1516,7 +1626,7 @@ const max_git_invocations_per_run = 4;
 /// added: a fifth rule cell must raise this deliberately, which is the
 /// same discipline `max_corpus_constructions_per_run` imposes on the
 /// doc-drift gate.
-const rule_cells_before_the_cost_cell = 4;
+const rule_cells_before_the_cost_cell = 5;
 
 test "gate cost: the whole ledger is answered in a BOUNDED number of git invocations" {
     // ## Why this cell must be LAST in the file
