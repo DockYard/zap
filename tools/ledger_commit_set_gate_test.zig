@@ -1237,6 +1237,213 @@ test "ledger: every historical commit-set SHA exists and is an ancestor of the b
     try std.testing.expect(checked >= 32);
 }
 
+test "ledger: the LOOP STATE fields agree with the active commit set" {
+    // ## R17-F6: four fields that describe the round, describing a
+    // ## different round
+    //
+    // At the round-16 HEAD, `restart.zap_head` read `5ebe8a4` while HEAD
+    // was `06aa21b`, `restart.last_good_commit_set` read `P0-14-CS-16`
+    // while the active set was CS-17, and `critic.verdict` still named
+    // round 15. Rules 1 and 2 check the COMMIT LISTS; nothing checked the
+    // fields a restarting agent actually reads to find out where it is.
+    //
+    // THIS IS THE SAME DEFECT CLASS ONE LEVEL UP. A commit set that
+    // disagrees with git is unfollowable; a restart block that disagrees
+    // with the commit set sends the next agent to the wrong commit. Both
+    // are records that do not match the thing they describe, and the
+    // answer is the same: ask the tree.
+    //
+    // ## What is checked, and what deliberately is not
+    //
+    // CHECKED, because each has one right answer that can be computed:
+    //
+    //   `restart.zap_head`             == the branch tip
+    //   `restart.last_good_commit_set` == a set that EXISTS
+    //   `restart.branch`               == the checkpoint's zap_branch
+    //   `critic.commit_set_id`         == the active set id, FOR AN
+    //                                     IN-FLIGHT PROGRAM ONLY
+    //   `critic.current_iteration`     >= the iterations array length
+    //
+    // ## Two rules deliberately WEAKER than they first look, each for a
+    // ## measured reason
+    //
+    // `critic.commit_set_id` IS ONLY BOUND FOR AN IN-FLIGHT PROGRAM.
+    // For an APPROVED one the field records the set the critic actually
+    // reviewed, and a fix set legitimately lands after that review —
+    // P0-03 reviewed CS-03 and shipped CS-04. Demanding they be equal
+    // would force a rewrite of a true record to satisfy a rule invented
+    // in round 17, which is the move this campaign refuses.
+    //
+    // `critic.current_iteration` IS A FLOOR, NOT AN EQUALITY, and the
+    // reason is measured rather than assumed: of the seven programs
+    // carrying a critic loop, only P0-14 records EVERY round in
+    // `iterations`. P0-08 is at round 4 with one entry; P0-17 at round 2
+    // with none. Recording every round is P0-14's own discipline, not a
+    // ledger-wide invariant, and asserting it here would be inventing a
+    // convention and then editing six sibling programs to match it. What
+    // IS invariant is that the array cannot hold MORE rounds than have
+    // happened — that would mean a round was recorded twice, or the
+    // counter was never advanced.
+    //
+    // NOT CHECKED: `critic.verdict`, which is free prose. A cell that
+    // pattern-matched an English sentence for a round number would be
+    // asserting a spelling rather than a fact, and this program has
+    // already spent three rounds on the difference between a rule about
+    // text and a rule about facts. The verdict is reconciled by hand.
+    const allocator = std.testing.allocator;
+
+    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    defer tips.deinit();
+    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    defer graph.deinit();
+
+    const bytes = try readLedger(allocator);
+    defer allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    defer parsed.deinit();
+
+    var checkpoints: std.ArrayListUnmanaged(ProgramCheckpoint) = .empty;
+    defer checkpoints.deinit(allocator);
+    try collectCheckpoints(allocator, parsed.value, &checkpoints);
+    try std.testing.expect(checkpoints.items.len > 0);
+
+    var checked_fields: usize = 0;
+    var failures: usize = 0;
+
+    for (checkpoints.items) |checkpoint| {
+        const tip = tips.get(checkpoint.zap_branch) orelse continue;
+
+        // ## restart.zap_head == the branch tip
+        //
+        // The field is OPTIONAL — six of this ledger's eight programs
+        // leave it null, and a null is honest — but a field that carries
+        // a SHA is making a claim, and the claim must be true.
+        const restart_value = checkpoint.program.get("restart");
+        if (restart_value) |restart| if (restart == .object) {
+            if (stringField(restart.object, "zap_head")) |declared_head| {
+                checked_fields += 1;
+                const resolved = graph.resolve(declared_head);
+                if (resolved == null or !std.mem.eql(u8, resolved.?, tip)) {
+                    std.debug.print(
+                        "\n{s}: restart.zap_head is `{s}`, but branch `{s}` is at `{s}`.\n" ++
+                            "  A restarting agent reads this field to find out where the work\n" ++
+                            "  stopped; a stale SHA sends it to the wrong commit.\n",
+                        .{ checkpoint.program_id, declared_head, checkpoint.zap_branch, tip[0..7] },
+                    );
+                    failures += 1;
+                }
+            }
+
+            // ## restart.branch == branch_checkpoint.zap_branch
+            if (stringField(restart.object, "branch")) |declared_branch| {
+                checked_fields += 1;
+                if (!std.mem.eql(u8, declared_branch, checkpoint.zap_branch)) {
+                    std.debug.print(
+                        "\n{s}: restart.branch is `{s}` but branch_checkpoint.zap_branch is `{s}`.\n",
+                        .{ checkpoint.program_id, declared_branch, checkpoint.zap_branch },
+                    );
+                    failures += 1;
+                }
+            }
+
+            // ## restart.last_good_commit_set names a set that EXISTS
+            if (stringField(restart.object, "last_good_commit_set")) |declared_set| {
+                checked_fields += 1;
+                var found = false;
+                for (checkpoint.commit_sets) |set_value| {
+                    if (set_value != .object) continue;
+                    const id = stringField(set_value.object, "id") orelse continue;
+                    if (std.mem.eql(u8, id, declared_set)) found = true;
+                }
+                if (!found) {
+                    std.debug.print(
+                        "\n{s}: restart.last_good_commit_set names `{s}`, which is not a set\n" ++
+                            "  in this program's commit_sets.\n",
+                        .{ checkpoint.program_id, declared_set },
+                    );
+                    failures += 1;
+                }
+            }
+        };
+
+        // ## critic.commit_set_id == the active set, WHILE IN FLIGHT
+        //
+        // A program still under review is claiming the critic is looking
+        // at that set, and the set under review is by definition the
+        // active one. Once APPROVED, the field is a historical record of
+        // what was reviewed and a later fix set is legitimate — see the
+        // header for the measurement.
+        const critic_value = checkpoint.program.get("critic");
+        if (critic_value) |critic| if (critic == .object) {
+            const approved = criticIsApproved(checkpoint.program);
+            if (!approved) {
+                if (stringField(critic.object, "commit_set_id")) |declared_set| {
+                    checked_fields += 1;
+                    if (!std.mem.eql(u8, declared_set, checkpoint.active_commit_set_id)) {
+                        std.debug.print(
+                            "\n{s}: critic.commit_set_id is `{s}` but the active set is `{s}`,\n" ++
+                                "  and this program is still under review. The critic is reading a\n" ++
+                                "  set the checkpoint says is not current.\n",
+                            .{
+                                checkpoint.program_id,
+                                declared_set,
+                                checkpoint.active_commit_set_id,
+                            },
+                        );
+                        failures += 1;
+                    }
+                }
+            }
+
+            // ## critic.current_iteration >= the iterations array length
+            //
+            // The round number appears in prose all over this document.
+            // This is the one place it is structured, so it is the one
+            // place a machine can check it at all. A FLOOR rather than an
+            // equality — see the header for why the stronger rule is a
+            // convention of one program rather than a fact about the
+            // document. An array longer than the round count means a
+            // round was recorded twice or the counter never advanced.
+            const iterations_value = critic.object.get("iterations");
+            const current_value = critic.object.get("current_iteration");
+            if (iterations_value != null and current_value != null and
+                iterations_value.? == .array and current_value.? == .integer)
+            {
+                checked_fields += 1;
+                const declared: i64 = current_value.?.integer;
+                const recorded: i64 = @intCast(iterations_value.?.array.items.len);
+                if (declared < recorded) {
+                    std.debug.print(
+                        "\n{s}: critic.current_iteration is {d} but critic.iterations holds {d}\n" ++
+                            "  entries — more rounds recorded than have happened.\n",
+                        .{ checkpoint.program_id, declared, recorded },
+                    );
+                    failures += 1;
+                }
+            }
+        };
+    }
+
+    if (failures != 0) {
+        std.debug.print(
+            "\n{d} loop-state field(s) that disagree with the tree or with the\n" ++
+                "commit set they describe.\n" ++
+                "\n" ++
+                "THESE ARE THE FIELDS A RESTARTING AGENT READS FIRST. A commit set that\n" ++
+                "does not match git is unfollowable; a restart block that does not match\n" ++
+                "the commit set is worse, because it is confidently wrong about where the\n" ++
+                "work stopped.\n",
+            .{failures},
+        );
+        return error.LoopStateDisagreesWithTree;
+    }
+
+    // NON-VACUITY: these fields are optional, so a document that carried
+    // none of them would pass having compared nothing. The floor is
+    // stated against what exists today with room to shrink.
+    try std.testing.expect(checked_fields >= 8);
+}
+
 /// THE STANDING BOUND ON THIS GATE'S OWN COST.
 ///
 /// ## R17-F4: the round that spent more than it saved
@@ -1267,30 +1474,41 @@ test "ledger: every historical commit-set SHA exists and is an ancestor of the b
 /// gate's `max_corpus_constructions_per_run`.
 const max_git_invocations_per_run = 4;
 
+/// HOW MANY RULE CELLS PRECEDE THE COST CELL.
+///
+/// Stated as a named constant rather than left as a literal in the
+/// multiplication, because it is the number that changes when a rule is
+/// added: a fifth rule cell must raise this deliberately, which is the
+/// same discipline `max_corpus_constructions_per_run` imposes on the
+/// doc-drift gate.
+const rule_cells_before_the_cost_cell = 4;
+
 test "gate cost: the whole ledger is answered in a BOUNDED number of git invocations" {
     // ## Why this cell must be LAST in the file
     //
-    // It reads a process-wide counter the three rule cells increment.
-    // Zig runs a file's tests in source order, so this cell sees every
-    // invocation exactly when it is defined after them. That is asserted
-    // rather than assumed: the count is checked against the bound, so a
-    // cell added after this one — which would make the count read low —
-    // fails immediately.
+    // It reads a process-wide counter the rule cells increment. Zig runs
+    // a file's tests in source order, so this cell sees every invocation
+    // exactly when it is defined after them. That is asserted rather
+    // than assumed: the count is checked against the bound, so a cell
+    // added after this one — which would make the count read low — fails
+    // immediately.
     //
     // ## The counter is per-CELL, not per-file
     //
-    // Each of the three rule cells loads what it needs independently, so
-    // the bound is stated per cell and multiplied here. Sharing one
-    // graph across cells was considered and rejected: a lazily-shared
-    // global would make each cell's result depend on which cells ran
-    // before it, and this file exists because state that depends on
-    // invisible ordering is how wrong records survive.
+    // Each rule cell loads what it needs independently, so the bound is
+    // stated per cell and multiplied here. Sharing one graph across
+    // cells was considered and rejected: a lazily-shared global would
+    // make each cell's result depend on which cells ran before it, and
+    // this file exists because state that depends on invisible ordering
+    // is how wrong records survive.
     const allocator = std.testing.allocator;
 
-    // THE THREE RULE CELLS HAVE RUN. Their invocations are bounded by
-    // the per-cell constant; the total is what a build log shows.
+    // THE RULE CELLS HAVE RUN. Their invocations are bounded by the
+    // per-cell constant; the total is what a build log shows.
     try std.testing.expect(git_invocations > 0);
-    try std.testing.expect(git_invocations <= max_git_invocations_per_run * 3);
+    try std.testing.expect(
+        git_invocations <= max_git_invocations_per_run * rule_cells_before_the_cost_cell,
+    );
 
     // ## THE BOUND IS MEASURED DIRECTLY, not inferred from the total
     //
