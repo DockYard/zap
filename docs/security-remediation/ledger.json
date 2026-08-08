@@ -5359,7 +5359,9 @@
        "9780d18",
        "e244b82",
        "359c8b3",
-       "c6295ff"
+       "c6295ff",
+       "43dd031",
+       "b7ac4d8"
       ],
       "fork_commits": [],
       "dependency_commits": [],
@@ -7224,7 +7226,7 @@
     "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
     "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
     "last_good_commit_set": "P0-14-CS-17",
-    "zap_head": "c6295ff",
+    "zap_head": "b7ac4d8",
     "fork_head": "df2d0b0c4a",
     "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
     "current_blocker": null,
