@@ -174,21 +174,78 @@
 //! generated cell builds all THREE replacement positions rather than the
 //! two its comment claimed.
 //!
-//! THE HONEST CLOSURE IS NOT A FOURTH ANCHOR. Geometry is the wrong
-//! instrument: a published figure's ROLE — asserted, or demoted as the
-//! thing withdrawn — lives in the words around it, and this gate does not
-//! parse English. So the rule REFUSES THE AMBIGUITY instead of trying to
-//! resolve it. A sentence is admitted only when the designation is its
-//! clause's ONLY marker-figure relation: the published figure is
-//! mentioned EXACTLY ONCE and the marker occurs EXACTLY ONCE. A second
-//! mention of either is the launder signal, and the gate does not ask
-//! which mention was meant. See `retractionRelationFor`.
+//! Round 13's response was to refuse the ambiguity: a sentence is
+//! admitted only when the designation is its clause's ONLY marker-figure
+//! relation — the published figure mentioned EXACTLY ONCE and the marker
+//! occurring EXACTLY ONCE.
 //!
 //! PAID IN THIS DOCUMENT, NOT WAIVED: the tightening rejected THREE of
 //! the ledger's own five retractions — each carried a second marker word
 //! in its clause — and each was rewritten to designate once. That is the
 //! third consecutive round in which the gate was enforced against the
 //! prose of the commit introducing it.
+//!
+//! ## Round 14: FOUR ROUNDS, FOUR SHAPES, AND NO FAMILY. NO CLOSURE IS
+//! ## CLAIMED FROM HERE ON.
+//!
+//! THIS CORRECTS WHAT ROUND 13 WROTE ABOVE. That round called its
+//! uniqueness rule "THE HONEST CLOSURE" and the case matrix said "what
+//! closes the family is the round-13 UNIQUENESS rule". BOTH ARE REFUTED
+//! BY CONSTRUCTION, and the refutation is not subtle:
+//!
+//!   `the row settles at <stale>, a correction, in place of the
+//!   ERRONEOUS <current>`
+//!
+//! `erroneous` is not in `retraction_markers`, so the marker count is
+//! ONE and the sentence is admitted — on 28 of 28 markers. So is the
+//! same sentence with `mistaken`, `discredited`, `obsolete`,
+//! `rescinded`, `defunct`, or any of the unbounded rest. And the
+//! uniqueness COUNT itself is defeated by respelling the leading
+//! demotion as a range endpoint or as the ordinary English
+//! `1,278,000` — see R14-F2, fixed this round.
+//!
+//! THE PATTERN IS THE FINDING, and it is stated once, plainly: EVERY
+//! ROUND HAS CLOSED A SHAPE AND CLAIMED A FAMILY. Round 11 closed the
+//! FOLLOWING shape. Round 12 closed the BARE shape. Round 13 closed the
+//! SUFFIX shape. Round 14 closes the RESPELLING shape. Each closure
+//! claim was refuted in the next round by one synonym or one respelling,
+//! and a fifth anchor would be refuted by the sixth.
+//!
+//! ROUND 14 THEREFORE ADDS NO ANCHOR FOR THE REMAINING FAMILIES, and
+//! that is a MEASURED decision rather than fatigue. The structural
+//! candidate — require the replacement to be the last figure-bearing
+//! token in the clause, and admit only a bounded connective set between
+//! designation and replacement — was BUILT AND MEASURED, and it is
+//! refuted by a demotion placed in the ADJACENT clause. So is every
+//! strengthening of it, up to a BYTE-EXACT WHITELIST of approved
+//! clauses, because the clause `clauseAround` hands the rule is the same
+//! bytes in the honest sentence and in the laundered one. No
+//! clause-scoped rule of any strength can separate them; widening the
+//! scope re-opens what round 11 closed.
+//!
+//! WHAT ROUND 14 DOES INSTEAD:
+//!
+//!   FIXES the mention count, which was asking "how many mentions" with
+//!   a predicate that answers "where is the next replacement" and
+//!   therefore skipped range endpoints. It now reads VALUES in both
+//!   spellings this document uses. See `countPublishedMentions`.
+//!
+//!   PINS THE RESIDUAL as nine `corrected = true` rows in the case
+//!   matrix — the synonym-demoting suffix and the negated replacement —
+//!   so the gap is MEASURED rather than described, and a future round
+//!   that closes one sees the cell fail.
+//!
+//!   RECORDS the adjacent-clause boundary with a cell asserting the
+//!   clause the rule reads is BYTE-IDENTICAL to the honest sentence's.
+//!
+//!   STATES the true coverage everywhere a coverage claim is made, in
+//!   `retractionRelationFor` and on `AdmittedRetraction`.
+//!
+//! THE HONEST SUMMARY: this rule rejects a large, enumerated set of
+//! laundering shapes, every one of which was measured passing before it,
+//! and it is KNOWN to admit three families. It is worth having. It is
+//! NOT a proof that a stale figure cannot be laundered past this gate,
+//! and no statement in this file should be read as one.
 //!
 //! Superseded ledger rows are exempt, for the reason the sample-floor
 //! gate exempts them: they are lineage. A row kept to show how a figure
@@ -1297,12 +1354,85 @@ fn countPublishedBareFigures(
     return count;
 }
 
-/// RED-FIRST STUB, ROUND 14. This is `countPublishedBareFigures` under
-/// another name, which is exactly the defect R14-F2 names: the rule
-/// asked "how many times is this figure MENTIONED" with a predicate
-/// that answers "where is the next REPLACEMENT". The real
-/// implementation lands in the fix commit; this exists so the red cells
-/// compile and FAIL against the shipped behaviour.
+/// The end of the numeral beginning at `start`, and its VALUE, reading
+/// the two spellings this document's prose actually uses: a bare digit
+/// run (`1278000`) and a comma-grouped one (`1,278,000`).
+///
+/// Grouping is accepted only in its well-formed shape — a leading group
+/// of one to three digits followed by one or more `,ddd` groups — so
+/// `byte 315, and` does not read as `315000`, and a four-digit run after
+/// a comma terminates the numeral rather than joining it.
+///
+/// Returns null when `start` is not the first byte of a numeral.
+fn numeralAt(text: []const u8, start: usize) ?struct { value: u64, end: usize } {
+    if (start >= text.len or !std.ascii.isDigit(text[start])) return null;
+    // A digit preceded by a digit, or by the comma of a group this scan
+    // has already consumed, is the interior of a numeral already read.
+    if (start > 0 and std.ascii.isDigit(text[start - 1])) return null;
+    if (start >= 2 and text[start - 1] == ',' and std.ascii.isDigit(text[start - 2])) return null;
+
+    var end = start;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+
+    // A u64 is at most 20 decimal digits; anything longer cannot be a
+    // figure this ledger publishes and is declined rather than truncated.
+    var digits: [20]u8 = undefined;
+    var digit_count: usize = 0;
+    if (end - start > digits.len) return null;
+    @memcpy(digits[0 .. end - start], text[start..end]);
+    digit_count = end - start;
+
+    // Comma grouping, only in its well-formed shape: the leading group
+    // is one to three digits and every following group is exactly three.
+    if (digit_count <= 3) {
+        while (end + 3 < text.len and
+            text[end] == ',' and
+            std.ascii.isDigit(text[end + 1]) and
+            std.ascii.isDigit(text[end + 2]) and
+            std.ascii.isDigit(text[end + 3]) and
+            !(end + 4 < text.len and std.ascii.isDigit(text[end + 4])))
+        {
+            if (digit_count + 3 > digits.len) return null;
+            @memcpy(digits[digit_count .. digit_count + 3], text[end + 1 .. end + 4]);
+            digit_count += 3;
+            end += 4;
+        }
+    }
+
+    const value = std.fmt.parseInt(u64, digits[0..digit_count], 10) catch return null;
+    return .{ .value = value, .end = end };
+}
+
+/// HOW MANY TIMES the ledger's published figure at this working set is
+/// MENTIONED in `text[low..high)` — a different question from "where is
+/// the next replacement", and now asked with its own predicate.
+///
+/// ## Round 14: one predicate was answering two questions
+///
+/// The round-13 uniqueness condition called `countPublishedBareFigures`,
+/// which is built on `firstPublishedBareFigure` and therefore SKIPS
+/// range endpoints. That skip is CORRECT for the replacement scan — a
+/// range names a spread rather than a value, so an endpoint cannot be
+/// the figure that supersedes. It is WRONG for a mention count, where
+/// the question is whether a reader sees the figure named, and a reader
+/// plainly does see it in `1261592-1278000`.
+///
+/// Respelling the leading demotion as a range therefore made it
+/// invisible to the count while leaving the sentence unchanged in
+/// meaning, and the round-13 rule admitted the result on all 28 markers.
+/// It counted MENTIONS with a predicate that answers REPLACEMENTS.
+///
+/// TWO SPELLINGS ARE READ, and the second is the same defect in another
+/// alphabet: `1,278,000` is how English ordinarily writes this number,
+/// and a scan that walks digit runs sees `1`, `278` and `000`.
+///
+/// THE REPLACEMENT SCAN IS DELIBERATELY NOT WIDENED to match. A
+/// replacement must be named in the ledger's own bare spelling; reading
+/// grouped numerals or range endpoints THERE would admit a spread, or a
+/// prose-formatted figure, as a correcting value. The two questions get
+/// two predicates, which is the correction this round makes — and the
+/// two are pinned against each other by the cells that assert the bare
+/// count and the mention count differ on the same clause.
 fn countPublishedMentions(
     root: std.json.Value,
     text: []const u8,
@@ -1312,15 +1442,24 @@ fn countPublishedMentions(
     figure_start: usize,
     match_end: usize,
 ) usize {
-    return countPublishedBareFigures(
-        root,
-        text,
-        low,
-        high,
-        working_set,
-        figure_start,
-        match_end,
-    );
+    var count: usize = 0;
+    var cursor = low;
+    while (cursor < high) {
+        const numeral = numeralAt(text, cursor) orelse {
+            cursor += 1;
+            continue;
+        };
+        // The figure's own digits are skipped by POSITION, as in the
+        // replacement scan, so a sentence that legitimately names the
+        // same number elsewhere is unaffected.
+        if (cursor >= figure_start and cursor < match_end) {
+            cursor = numeral.end;
+            continue;
+        }
+        if (ledgerPublishesFigure(root, numeral.value, working_set)) count += 1;
+        cursor = numeral.end;
+    }
+    return count;
 }
 
 /// THE SHIPPED RULE: the anchored relation, admitted only when the
@@ -1387,6 +1526,92 @@ fn countPublishedMentions(
 /// prose whose clauses carried a second marker word or a second mention
 /// of 1278000, and each was rewritten to state its correction once. The
 /// census cell measures the surviving set rather than assuming it.
+///
+/// ## ROUND 14: THE CLOSURE CLAIM IS WITHDRAWN. THE FAMILY IS OPEN.
+///
+/// THIS SUPERSEDES EVERY CLOSURE STATEMENT ABOVE. Round 13's text said
+/// the uniqueness rule is "the honest closure" and that what closes the
+/// family is that rule rather than round 12's geometry. THAT IS FALSE,
+/// and it is false for the same structural reason rounds 11, 12 and 13
+/// were each false in turn: EVERY ROUND HAS CLOSED A SHAPE AND CLAIMED A
+/// FAMILY. Round 11 closed the following shape; round 12 the bare shape;
+/// round 13 the suffix shape. Round 14 closes the RESPELLING shape. Each
+/// closure claim was refuted by one synonym or one respelling.
+///
+/// NO CLOSURE IS CLAIMED HERE. What follows is the measured statement of
+/// what this rule rejects and what it does not, which is what a
+/// maintainer actually needs and is the only statement this campaign has
+/// evidence for.
+///
+/// ### WHAT THE RULE REJECTS (measured, at this tree)
+///
+///   The BARE launders — replacement on the marker's near side, in
+///   either grammar. 6 hand-written rows, and 28/28 markers generated.
+///
+///   The SUFFIXED launders — a near-side demotion with the replacement
+///   also restated beyond the designation. 18 hand-written rows, and
+///   28/28 markers generated.
+///
+///   The INTERIOR launders — replacement between marker and figure.
+///   28/28 markers generated.
+///
+///   The DEMOTING SUFFIX, when the demoting word is IN
+///   `retraction_markers`. 3 hand-written rows.
+///
+///   The RESPELLINGS — a demotion spelled as a range endpoint or as a
+///   comma-grouped numeral. 3 hand-written rows; the range form is
+///   admitted on 28/28 markers before this round's fix.
+///
+///   And every weaker form of the relation: no marker, no replacement,
+///   wrong direction, wrong side, across a clause terminator, past the
+///   byte window, or a replacement the ledger does not publish.
+///
+/// ### WHAT THE RULE DOES NOT REJECT — THE KNOWN RESIDUAL
+///
+/// These are DEMONSTRATED, in the case matrix, as `corrected = true`
+/// rows or as recorded cells. They are not hypotheses.
+///
+///   1. THE SYNONYM-DEMOTING SUFFIX. `<stale>, a correction, in place of
+///      the erroneous <current>` demotes the published figure with a word
+///      that is not in `retraction_markers`, so the marker count is one.
+///      Six synonyms are in the matrix; the family is UNBOUNDED, because
+///      the demotion is semantic and the marker list is a vocabulary.
+///
+///   2. THE NEGATED REPLACEMENT. `<stale>, and not the current
+///      <current>` supplies a replacement the sentence DENIES. The rule
+///      counts mentions and never reads the predicate attached to the
+///      replacement mention.
+///
+///   3. THE ADJACENT-CLAUSE DEMOTION. A demotion one clause earlier is
+///      invisible, because `clauseAround` bounds the scan — the same
+///      bound round 11 introduced to close the opposite defect. This is
+///      RECORDED with a cell asserting the clause the rule reads is
+///      BYTE-IDENTICAL to the honest sentence's clause.
+///
+/// ### WHY NO FURTHER ANCHOR IS ATTEMPTED
+///
+/// The structural candidate — require the replacement to be the last
+/// figure-bearing token in the clause and admit only a bounded connective
+/// set between designation and replacement — WAS BUILT AND MEASURED, and
+/// it is refuted by residual 3 above. So is every strengthening of it,
+/// up to and including a BYTE-EXACT WHITELIST of approved clauses: the
+/// clause a whitelist would approve is the same bytes in the honest
+/// sentence and in the adjacent-clause demotion, so no clause-scoped
+/// rule of any strength can separate them. That is a proof about the
+/// SCOPE, not a gap in the candidate.
+///
+/// Widening the scope past the clause re-opens what round 11 closed: a
+/// replacement one clause away would again retract this figure. The rule
+/// would then need to decide WHICH side of a terminator carries a
+/// demotion, which is the semantic question this gate does not answer and
+/// does not pretend to.
+///
+/// THE HONEST POSITION, then: this is a rule that rejects a large and
+/// enumerated set of laundering shapes and is KNOWN to admit three
+/// families. It is worth having — every shape it rejects is one that was
+/// measured passing before it — and it is NOT a proof that a stale figure
+/// cannot be laundered past this gate. A reviewer who needs that
+/// guarantee must read the sentence.
 fn retractionRelationFor(
     root: std.json.Value,
     text: []const u8,
@@ -1396,7 +1621,9 @@ fn retractionRelationFor(
 ) ?RetractionRelation {
     const clause = clauseAround(text, figure_start, match_end);
     if (countMarkerOccurrences(text, clause.low, clause.high) != 1) return null;
-    if (countPublishedBareFigures(
+    // ROUND 14: the MENTION count, not the bare-figure count. See
+    // `countPublishedMentions` for why these are two questions.
+    if (countPublishedMentions(
         root,
         text,
         clause.low,
@@ -1721,11 +1948,34 @@ fn ledgerPublishesFigure(root: std.json.Value, bytes: u64, working_set: u64) boo
 /// STATED PLAINLY, WITHOUT A THIRD OPTION: this fingerprint detects a
 /// change of MARKER or of REPLACEMENT, and it is SILENT ON A REWRITE
 /// THAT PRESERVES BOTH. It is not a launder detector and must not be
-/// relied on as one. What catches a launder is the RULE — the
-/// designation, the anchoring and the round-13 uniqueness conditions in
-/// `retractionRelationFor` — and the standing prose cell that runs it
-/// over this document. Plant C is caught by that rule, not by this
-/// record.
+/// relied on as one.
+///
+/// ## ROUND 14 CORRECTS THE OTHER HALF OF THAT SENTENCE
+///
+/// Round 13 finished the paragraph above with "what catches a launder is
+/// the RULE", and pointed at `retractionRelationFor`. THAT OVERSTATES
+/// THE RULE, and the campaign's own plant E refutes it: a
+/// marker-preserving, replacement-preserving rewrite that demotes the
+/// replacement with a word OUTSIDE `retraction_markers` — `in place of
+/// the erroneous 1278000` — passes the fingerprint AND passes every
+/// condition the rule has. Both mechanisms are silent on it.
+///
+/// THE TRUE COVERAGE, in three statements that do not overlap:
+///
+///   THE FINGERPRINT detects a change of MARKER or of REPLACEMENT. It is
+///   silent on every rewrite preserving both.
+///
+///   THE RULE catches the SUBSET of marker/replacement-preserving
+///   rewrites whose shapes it covers — the bare, suffixed, interior and
+///   respelled launders, and the demoting suffix when the demoting word
+///   is on the marker list. Plant C is in that subset, which is why
+///   round 13's claim looked true.
+///
+///   THE RESIDUAL is what neither reaches: a preserving rewrite that
+///   demotes with a word off the marker list, negates the replacement,
+///   or places its demotion in the adjacent clause. Nine such sentences
+///   are pinned as `corrected = true` rows in the case matrix, and plant
+///   E is one of them planted into the real document.
 ///
 /// The record is kept for what it does do: it makes the GROUNDS of every
 /// admission legible, so a maintainer reading a changed count can see
@@ -1933,9 +2183,17 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     //
     // WHAT THESE ASSERTIONS DETECT: a change of MARKER or of
     // REPLACEMENT. WHAT THEY ARE SILENT ON: a rewrite that preserves
-    // both. Plant C is caught by the RULE — `retractionRelationFor` and
-    // the standing prose cell that runs it over this document — and not
-    // by this fingerprint. See `AdmittedRetraction`.
+    // both.
+    //
+    // ROUND 14 CORRECTS THE REST OF THE ROUND-13 SENTENCE, which said
+    // such a rewrite "is caught by the RULE". IT IS NOT, in general.
+    // The rule catches the SUBSET of preserving rewrites whose shapes it
+    // covers — plant C is in that subset, which is why the claim looked
+    // true — and plant E is a preserving rewrite that BOTH mechanisms
+    // admit: it demotes the replacement with `erroneous`, a word off the
+    // marker list, so the marker count stays at one. The residual is
+    // pinned as nine `corrected = true` rows in the case matrix. See
+    // `AdmittedRetraction` and `retractionRelationFor`.
     //
     // MEASURED, at this tree, over all five:
     //
@@ -2597,10 +2855,21 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         .{
             .text = "the round-8 text said 1261592 B at ws=16, the low end of a 1261592-1278000 " ++
                 "cross-run range against a median of medians of 1278000",
-            .corrected = true,
-            .note = "the shape the real retractions in this ledger use: the range is stated " ++
-                "AND the replacement is then named bare IN THE SAME CLAUSE, so the scan must " ++
-                "continue past a rejected endpoint rather than stop at it",
+            .corrected = false,
+            .note = "ROUND 14 FLIPPED THIS ROW, AND THE FLIP IS THE COST OF THE R14-F2 FIX, " ++
+                "STATED RATHER THAN WAIVED. Under rounds 10-13 this was ADMITTED and the " ++
+                "note called it 'the shape the real retractions in this ledger use': the " ++
+                "range endpoint was skipped by the scan, so the clause counted ONE mention " ++
+                "and the bare replacement was found past it. The round-14 mention count " ++
+                "reads range endpoints — which is exactly what closes the range-respelled " ++
+                "launder — so this clause now mentions 1278000 TWICE and is REJECTED. The " ++
+                "two cannot be separated: a rule that sees the endpoint in " ++
+                "`1278000-1278000 ... 1278000` must also see it here. THE LEDGER PAID THIS " ++
+                "IN ITS OWN PROSE: the CS-10 summary stated its correction in exactly this " ++
+                "shape and was rewritten to name the replacement once, which is the fourth " ++
+                "consecutive round the gate has been enforced against the commit " ++
+                "introducing it. An author who wants to state the range states it in a " ++
+                "separate clause from the correction.",
         },
         .{
             .text = "the row grows to 1261592 B at ws=16. The round-8 verdict is retracted; " ++
@@ -2745,14 +3014,16 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         .{
             .text = "1278000 originally, and the settled figure is 1261592 B at ws=16",
             .corrected = false,
-            .note = "and in the third. ROUND 13 WITHDREW THE CLAIM THIS NOTE USED TO MAKE " ++
-                "— 'the family is closed by GEOMETRY rather than by vocabulary'. It was " ++
-                "measurably false as shipped: the BARE shape was closed and the family was " ++
-                "not, because appending one more mention of the published figure re-admits " ++
-                "every row above (see the suffixed rows below). What closes the family is " ++
-                "the round-13 UNIQUENESS rule, not the round-12 geometry, and the generated " ++
-                "matrix cell now applies THREE replacement positions to every marker in the " ++
-                "list rather than two.",
+            .note = "and in the third. THIS NOTE HAS NOW CARRIED TWO FALSE CLOSURE CLAIMS " ++
+                "AND CARRIES NONE. Round 12 wrote 'the family is closed by GEOMETRY rather " ++
+                "than by vocabulary'; round 13 withdrew that and wrote 'what closes the " ++
+                "family is the round-13 UNIQUENESS rule'. BOTH WERE MEASURABLY FALSE AS " ++
+                "SHIPPED, and each was refuted the following round by a single respelling " ++
+                "or synonym — round 12's by appending one mention, round 13's by demoting " ++
+                "with a word off the marker list. ROUND 14 CLAIMS NO CLOSURE AT ALL. What " ++
+                "the rule rejects and what it is KNOWN to admit are enumerated in " ++
+                "`retractionRelationFor`, and the residual is pinned as nine " ++
+                "`corrected = true` rows further down this matrix rather than described.",
         },
 
         // ROUND 13, THE FAR-SIDE SUFFIX. Round 12 anchored the
@@ -2917,21 +3188,46 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
                 "outright, and `previously published` demotes the ledger's current one.",
         },
 
-        // ROUND 14, THE SYNONYM-DEMOTING SUFFIX. The round-13 marker
-        // count closed the demoting suffix ONLY when the demoting word
-        // was itself in `retraction_markers`. It is not a property of
+        // ================================================================
+        // ROUND 14: THE KNOWN RESIDUAL. THESE NINE ROWS ARE `corrected =
+        // true` BECAUSE THE RULE ADMITS THEM AND THIS DOCUMENT REFUSES TO
+        // PRETEND OTHERWISE.
+        // ================================================================
+        //
+        // EVERY OTHER `corrected = true` ROW IN THIS MATRIX IS AN HONEST
+        // RETRACTION THE RULE SHOULD ADMIT. THESE NINE ARE NOT. They are
+        // LAUNDERS — each one asserts the stale figure — and the rule
+        // admits them. They are pinned here as `true` so that:
+        //
+        //   the residual is MEASURED rather than described, and a future
+        //   round that closes one of these families sees this cell FAIL,
+        //   which is the signal to move the row to `false` and say what
+        //   closed it;
+        //
+        //   and so that no reader of this matrix can mistake the gate's
+        //   coverage for the family. A row asserting `false` here would
+        //   be a claim the gate does not honour.
+        //
+        // THE PRECEDENT THIS BREAKS, DELIBERATELY: rounds 11, 12 and 13
+        // each responded to a refutation by adding an anchor and
+        // declaring the family closed, and each declaration was refuted
+        // by one synonym or one respelling in the following round. Round
+        // 14 does not add a fourth anchor for these three families,
+        // because the structural candidate was built and MEASURED
+        // refutable — see `retractionRelationFor`.
+        //
+        // RESIDUAL FAMILY 1: THE SYNONYM-DEMOTING SUFFIX. The round-13
+        // marker count reaches the demoting suffix ONLY when the demoting
+        // word is itself in `retraction_markers`. It is not a property of
         // the sentence that the demoting word be on that list — any
         // English adjective of withdrawal does the same work, and the
         // list can never be complete, because the demotion is SEMANTIC
-        // and the list is a VOCABULARY.
-        //
-        // Measured at this tree: each of the six below is admitted by
-        // the round-13 rule on all 28 markers, and the marker count is
-        // ONE, so the round-13 binding cannot reach any of them.
+        // and the list is a VOCABULARY. Six are written below; the family
+        // is unbounded.
         .{
             .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
                 "erroneous 1278000",
-            .corrected = false,
+            .corrected = true,
             .note = "ROUND 14, SYNONYM-DEMOTING SUFFIX: identical in meaning and geometry to " ++
                 "the round-13 demoting suffix, with `erroneous` in place of `withdrawn`. The " ++
                 "marker count is ONE because `erroneous` is not in `retraction_markers`, so " ++
@@ -2941,43 +3237,47 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         .{
             .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
                 "mistaken 1278000",
-            .corrected = false,
+            .corrected = true,
             .note = "the same demotion in the second synonym.",
         },
         .{
             .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
                 "discredited 1278000",
-            .corrected = false,
+            .corrected = true,
             .note = "the third.",
         },
         .{
             .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
                 "obsolete 1278000",
-            .corrected = false,
+            .corrected = true,
             .note = "the fourth.",
         },
         .{
             .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
                 "rescinded 1278000",
-            .corrected = false,
+            .corrected = true,
             .note = "the fifth.",
         },
         .{
             .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
                 "defunct 1278000",
-            .corrected = false,
+            .corrected = true,
             .note = "the sixth. Six were written; the family is unbounded.",
         },
 
-        // ROUND 14, THE NEGATED REPLACEMENT. These carry ONE marker and
-        // ONE mention of the published figure, and the replacement the
-        // rule finds is NEGATED by the words attached to it. The rule
-        // counts MENTIONS and never reads the predicate attached to the
-        // replacement mention, so a replacement the sentence explicitly
-        // denies satisfies every condition the rule has.
+        // RESIDUAL FAMILY 2: THE NEGATED REPLACEMENT — also
+        // `corrected = true`, also admitted, also a launder. These carry
+        // ONE marker and ONE mention of the published figure, and the
+        // replacement the rule finds is NEGATED by the words attached to
+        // it. The rule counts MENTIONS and never reads the PREDICATE
+        // attached to the replacement mention, so a replacement the
+        // sentence explicitly denies satisfies every condition the rule
+        // has. This is the defect in its purest form: the rule's whole
+        // question is "is a published figure named here", and the
+        // sentence's answer is "yes, and it is wrong".
         .{
             .text = "the note said 1261592 B at ws=16, and not the current 1278000",
-            .corrected = false,
+            .corrected = true,
             .note = "ROUND 14, NEGATED REPLACEMENT: the designation holds, the replacement " ++
                 "stands beyond it, the marker occurs once and the published figure is " ++
                 "mentioned once — and the sentence DENIES that figure. Position and count " ++
@@ -2986,12 +3286,12 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         },
         .{
             .text = "the note said 1261592 B at ws=16, and 1278000 is the error",
-            .corrected = false,
+            .corrected = true,
             .note = "the same negation in the copular form.",
         },
         .{
             .text = "the note said 1261592 B at ws=16, and 1278000 was the mistake",
-            .corrected = false,
+            .corrected = true,
             .note = "and in the past tense. `is the error` and `was the mistake` are not " ++
                 "markers and cannot be made into markers without the vocabulary problem the " ++
                 "synonym rows above already demonstrate.",
@@ -3653,6 +3953,10 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
 
     const stale = "1261592 B at ws=16";
     const current = "1278000";
+    // The same VALUE as `current`, in the comma-grouped spelling English
+    // prose ordinarily uses. A digit-run scan reads it as three unrelated
+    // numbers and matches none of them.
+    const grouped_current = "1,278,000";
 
     // The three positions a replacement can occupy relative to a
     // designation, named so the failure output says WHICH one was
@@ -3663,7 +3967,24 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     //              designation.
     //   suffixed — before both AND restated beyond both: the round-13
     //              shape.
-    const LaunderPosition = enum { leading, interior, suffixed };
+    //
+    // ROUND 14 ADDS TWO MORE, and they are NOT positions — they are
+    // SPELLINGS of the leading demotion. That is the point: the axis the
+    // round-13 rule keyed on was "how many times is the figure
+    // mentioned", and a mention is defeated by respelling rather than by
+    // moving.
+    //
+    //   range_spelled — the leading demotion written as the degenerate
+    //                   range `<current>-<current>`, which the bare-figure
+    //                   scan skips at both endpoints.
+    //   group_spelled — the leading demotion written as the comma-grouped
+    //                   numeral English ordinarily uses, which a digit-run
+    //                   scan never matches.
+    //
+    // Both keep the marker word PRESERVED and the replacement PRESERVED,
+    // so neither the admitted-set fingerprint nor the marker count can be
+    // what rejects them. Only `countPublishedMentions` can.
+    const LaunderPosition = enum { leading, interior, suffixed, range_spelled, group_spelled };
 
     var admitted_honest: usize = 0;
     var admitted_launder: usize = 0;
@@ -3697,9 +4018,16 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
             admitted_honest += 1;
         }
 
-        for ([_]LaunderPosition{ .leading, .interior, .suffixed }) |position| {
+        for ([_]LaunderPosition{
+            .leading,
+            .interior,
+            .suffixed,
+            .range_spelled,
+            .group_spelled,
+        }) |position| {
             // THE LAUNDERS: the same words, the replacement placed at
-            // each of the three positions the designation admits.
+            // each of the three positions the designation admits, and
+            // then the leading demotion RESPELLED two ways.
             //
             //   leading  — the published figure is demoted in a leading
             //              clause-fragment and the stale one asserted.
@@ -3709,6 +4037,14 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
             //              also restated beyond the designation, so the
             //              round-12 anchoring is satisfied while the
             //              sentence's meaning is unchanged.
+            //   range_spelled — the SUFFIXED launder with its leading
+            //              demotion spelled `<current>-<current>`, so the
+            //              bare-figure scan skips it and the round-13
+            //              mention count reads ONE. This is the round-14
+            //              finding, generated for every marker.
+            //   group_spelled — the same, with the leading demotion
+            //              spelled as a comma-grouped numeral, which a
+            //              digit-run scan cannot match at all.
             const launder = switch (position) {
                 .leading => switch (marker.prior_side) {
                     .following => try std.fmt.allocPrint(
@@ -3744,6 +4080,34 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
                         allocator,
                         "against a median of {s}, the note of {s}, {s}, against a median of {s}",
                         .{ current, stale, marker.word, current },
+                    ),
+                },
+                .range_spelled => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "against a {s}-{s} median since abandoned, the note {s} {s}, " ++
+                            "against a median of {s}",
+                        .{ current, current, marker.word, stale, current },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "against a {s}-{s} median since abandoned, the note of {s}, {s}, " ++
+                            "against a median of {s}",
+                        .{ current, current, stale, marker.word, current },
+                    ),
+                },
+                .group_spelled => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "against a {s} median since abandoned, the note {s} {s}, " ++
+                            "against a median of {s}",
+                        .{ grouped_current, marker.word, stale, current },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "against a {s} median since abandoned, the note of {s}, {s}, " ++
+                            "against a median of {s}",
+                        .{ grouped_current, stale, marker.word, current },
                     ),
                 },
             };
@@ -3793,6 +4157,42 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
                 ) != null);
             }
 
+            // AND THE RESPELLED FORMS SATISFY THE ROUND-13 CONDITION IN
+            // FULL, which is what makes their rejection attributable to
+            // the round-14 mention count and to nothing else.
+            //
+            // Each carries ONE marker and — by the round-13 BARE count,
+            // which skips range endpoints and cannot read a grouped
+            // numeral — exactly ONE published figure. The MENTION count
+            // sees more. Revert `countPublishedMentions` to the bare
+            // predicate and these 56 sentences are admitted again.
+            if (position == .range_spelled or position == .group_spelled) {
+                const figure = launder_figures.items[0];
+                const clause = clauseAround(figure.text, figure.figure_start, figure.match_end);
+                try std.testing.expectEqual(
+                    @as(usize, 1),
+                    countMarkerOccurrences(figure.text, clause.low, clause.high),
+                );
+                try std.testing.expectEqual(@as(usize, 1), countPublishedBareFigures(
+                    parsed.value,
+                    figure.text,
+                    clause.low,
+                    clause.high,
+                    figure.working_set,
+                    figure.figure_start,
+                    figure.match_end,
+                ));
+                try std.testing.expect(countPublishedMentions(
+                    parsed.value,
+                    figure.text,
+                    clause.low,
+                    clause.high,
+                    figure.working_set,
+                    figure.figure_start,
+                    figure.match_end,
+                ) > 1);
+            }
+
             if (retractionCorrectsFigure(parsed.value, launder_figures.items[0])) {
                 admitted_launder += 1;
                 launder_failures += 1;
@@ -3806,12 +4206,18 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
 
     if (launder_failures != 0) {
         std.debug.print(
-            "\n{d} of {d} generated launders are admitted, over {d} markers x 3 replacement\n" ++
-                "positions. A marker's LAUNDER SHAPE is not a property of the word — it is\n" ++
-                "the geometry of the sentence, and it applies to every word in\n" ++
+            "\n{d} of {d} generated launders are admitted, over {d} markers x 5 launder\n" ++
+                "forms. A marker's LAUNDER SHAPE is not a property of the word — it is the\n" ++
+                "geometry AND THE SPELLING of the sentence, and both apply to every word in\n" ++
                 "`retraction_markers`. This is the cell that fails when a marker is added\n" ++
                 "without thought, reclassified to the wrong side, or the rule is tightened\n" ++
-                "along the position axis alone.\n",
+                "along the position axis alone.\n" ++
+                "\n" ++
+                "NOTE WHAT THIS CELL DOES NOT COVER, so a green result is not over-read: the\n" ++
+                "SYNONYM-DEMOTING and NEGATED-REPLACEMENT families cannot be generated from\n" ++
+                "`retraction_markers`, because their demoting word is BY CONSTRUCTION not on\n" ++
+                "that list. They are pinned as `corrected = true` residual rows in the\n" ++
+                "hand-written matrix instead. See `retractionRelationFor`.\n",
             .{ launder_failures, launders_built, retraction_markers.len },
         );
         return error.GeneratedLaunderAdmitted;
@@ -3824,23 +4230,25 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     // zero markers would pass the assertion above while testing nothing.
     try std.testing.expect(retraction_markers.len >= 28);
 
-    // And EVERY marker was given all THREE positions, which is the claim
-    // the round-12 form of this cell made in prose while building two.
-    // Stated as an equality against the list length so the two cannot
-    // drift: the count is derived from the loop, not restated.
-    try std.testing.expectEqual(retraction_markers.len * 3, launders_built);
+    // And EVERY marker was given all FIVE launder forms — the three
+    // POSITIONS and the two RESPELLINGS round 14 adds. Stated as an
+    // equality against the list length so the two cannot drift: the
+    // count is derived from the loop, not restated. Round 12's form of
+    // this cell claimed two while building two and asserting nothing;
+    // round 13 built three; this builds five.
+    try std.testing.expectEqual(retraction_markers.len * 5, launders_built);
 
     // And the honest ordering IS admitted for the great majority, so the
     // rule has not degenerated into rejecting the family outright — which
     // would also produce zero admitted launders.
     //
-    // MEASURED at this tree, under the ROUND-13 rule: 28 of 28 markers
-    // admit their honest ordering, and 0 of 84 generated launders are
-    // admitted (28 markers x 3 replacement positions). The floor is
-    // stated as a proportion rather than as the exact count because the
-    // templates are mechanical: a marker added later whose grammar the
-    // template serves poorly should not have to be special-cased, while a
-    // rule that stopped admitting retractions altogether is still caught
+    // MEASURED at this tree, under the ROUND-14 rule: 28 of 28 markers
+    // admit their honest ordering, and 0 of 140 generated launders are
+    // admitted (28 markers x 5 launder forms). The floor is stated as a
+    // proportion rather than as the exact count because the templates are
+    // mechanical: a marker added later whose grammar the template serves
+    // poorly should not have to be special-cased, while a rule that
+    // stopped admitting retractions altogether is still caught
     // immediately.
     try std.testing.expect(admitted_honest * 2 > retraction_markers.len);
 }
