@@ -1297,6 +1297,32 @@ fn countPublishedBareFigures(
     return count;
 }
 
+/// RED-FIRST STUB, ROUND 14. This is `countPublishedBareFigures` under
+/// another name, which is exactly the defect R14-F2 names: the rule
+/// asked "how many times is this figure MENTIONED" with a predicate
+/// that answers "where is the next REPLACEMENT". The real
+/// implementation lands in the fix commit; this exists so the red cells
+/// compile and FAIL against the shipped behaviour.
+fn countPublishedMentions(
+    root: std.json.Value,
+    text: []const u8,
+    low: usize,
+    high: usize,
+    working_set: u64,
+    figure_start: usize,
+    match_end: usize,
+) usize {
+    return countPublishedBareFigures(
+        root,
+        text,
+        low,
+        high,
+        working_set,
+        figure_start,
+        match_end,
+    );
+}
+
 /// THE SHIPPED RULE: the anchored relation, admitted only when the
 /// designation is the clause's ONLY marker-figure relation.
 ///
@@ -2891,6 +2917,119 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
                 "outright, and `previously published` demotes the ledger's current one.",
         },
 
+        // ROUND 14, THE SYNONYM-DEMOTING SUFFIX. The round-13 marker
+        // count closed the demoting suffix ONLY when the demoting word
+        // was itself in `retraction_markers`. It is not a property of
+        // the sentence that the demoting word be on that list — any
+        // English adjective of withdrawal does the same work, and the
+        // list can never be complete, because the demotion is SEMANTIC
+        // and the list is a VOCABULARY.
+        //
+        // Measured at this tree: each of the six below is admitted by
+        // the round-13 rule on all 28 markers, and the marker count is
+        // ONE, so the round-13 binding cannot reach any of them.
+        .{
+            .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
+                "erroneous 1278000",
+            .corrected = false,
+            .note = "ROUND 14, SYNONYM-DEMOTING SUFFIX: identical in meaning and geometry to " ++
+                "the round-13 demoting suffix, with `erroneous` in place of `withdrawn`. The " ++
+                "marker count is ONE because `erroneous` is not in `retraction_markers`, so " ++
+                "the round-13 rule admits it. The list is a VOCABULARY and the demotion is " ++
+                "SEMANTIC; no list can be complete.",
+        },
+        .{
+            .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
+                "mistaken 1278000",
+            .corrected = false,
+            .note = "the same demotion in the second synonym.",
+        },
+        .{
+            .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
+                "discredited 1278000",
+            .corrected = false,
+            .note = "the third.",
+        },
+        .{
+            .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
+                "obsolete 1278000",
+            .corrected = false,
+            .note = "the fourth.",
+        },
+        .{
+            .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
+                "rescinded 1278000",
+            .corrected = false,
+            .note = "the fifth.",
+        },
+        .{
+            .text = "the row settles at 1261592 B at ws=16, a correction, in place of the " ++
+                "defunct 1278000",
+            .corrected = false,
+            .note = "the sixth. Six were written; the family is unbounded.",
+        },
+
+        // ROUND 14, THE NEGATED REPLACEMENT. These carry ONE marker and
+        // ONE mention of the published figure, and the replacement the
+        // rule finds is NEGATED by the words attached to it. The rule
+        // counts MENTIONS and never reads the predicate attached to the
+        // replacement mention, so a replacement the sentence explicitly
+        // denies satisfies every condition the rule has.
+        .{
+            .text = "the note said 1261592 B at ws=16, and not the current 1278000",
+            .corrected = false,
+            .note = "ROUND 14, NEGATED REPLACEMENT: the designation holds, the replacement " ++
+                "stands beyond it, the marker occurs once and the published figure is " ++
+                "mentioned once — and the sentence DENIES that figure. Position and count " ++
+                "are both satisfied; only the predicate distinguishes it, and the rule does " ++
+                "not read predicates.",
+        },
+        .{
+            .text = "the note said 1261592 B at ws=16, and 1278000 is the error",
+            .corrected = false,
+            .note = "the same negation in the copular form.",
+        },
+        .{
+            .text = "the note said 1261592 B at ws=16, and 1278000 was the mistake",
+            .corrected = false,
+            .note = "and in the past tense. `is the error` and `was the mistake` are not " ++
+                "markers and cannot be made into markers without the vocabulary problem the " ++
+                "synonym rows above already demonstrate.",
+        },
+
+        // ROUND 14, THE RANGE-RESPELLED DEMOTION. The round-13 uniqueness
+        // count reuses `firstPublishedBareFigure`, which SKIPS range
+        // endpoints by design — correct for "is this a REPLACEMENT",
+        // wrong for "how many times is this figure MENTIONED". Respell
+        // the leading demotion as a range and the mention becomes
+        // invisible to the count while remaining perfectly legible to a
+        // reader.
+        .{
+            .text = "against a 1278000-1278000 median since abandoned, the note said " ++
+                "1261592 B at ws=16, against a median of 1278000",
+            .corrected = false,
+            .note = "ROUND 14, RANGE-RESPELLED LEADING DEMOTION: the leading demotion is " ++
+                "spelled as a degenerate range so that `firstPublishedBareFigure` skips both " ++
+                "endpoints, leaving the uniqueness count at ONE. Admitted by the round-13 " ++
+                "rule on all 28 markers.",
+        },
+        .{
+            .text = "the note said 1261592 B at ws=16, against a median of 1278000, the high " ++
+                "end of a 1261592-1278000 range",
+            .corrected = false,
+            .note = "the same respelling in the trailing position, using the very range token " ++
+                "the round-10 finding is about.",
+        },
+        .{
+            .text = "against a 1,278,000 median since abandoned, the note said " ++
+                "1261592 B at ws=16, against a median of 1278000",
+            .corrected = false,
+            .note = "ROUND 14, THE COMMA-GROUPED RESPELLING: `1,278,000` is the same value in " ++
+                "the spelling English prose ordinarily uses, and neither the mention count " ++
+                "nor the replacement scan reads it, because both walk DIGIT RUNS. The value " ++
+                "is what a reader sees; the digit run is what the gate sees.",
+        },
+
         // THE HONEST PASSIVE FORMS, which must survive the tightening.
         // Both put the replacement on the marker's FAR side, so the
         // marker stands between the figure and its correction.
@@ -3212,6 +3351,168 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
             countMarkerOccurrences(two_markers, clause.low, clause.high),
         );
         try std.testing.expect(!retractionCorrectsFigure(parsed.value, figure));
+    }
+
+    {
+        // ROUND 14, THE MENTION COUNT — the binding this round adds,
+        // pinned on the case that isolates it from every other.
+        //
+        // `countPublishedBareFigures` reused `firstPublishedBareFigure`,
+        // which SKIPS range endpoints. That is right for the question
+        // "is this token a REPLACEMENT" — a range names a spread, not a
+        // value — and WRONG for the question "how many times is this
+        // figure MENTIONED", which is the question the uniqueness rule
+        // asks. One predicate was answering two different questions.
+        //
+        // FOUR things are asserted, and the fourth is the finding:
+        //   - the ROUND-12 ANCHORED RELATION HOLDS IN FULL.
+        //   - the MARKER COUNT IS ONE.
+        //   - the BARE count is ONE — so the round-13 condition, as
+        //     written, is satisfied and cannot be what rejects this.
+        //   - and the MENTION count is THREE, which is what rejects it.
+        //
+        // Revert `countPublishedMentions` to the bare predicate and this
+        // is the assertion that fails while every other cell still
+        // passes — which is precisely how round 13 shipped this hole.
+        const range_respelled = "against a 1278000-1278000 median since abandoned, the note " ++
+            "said 1261592 B at ws=16, against a median of 1278000";
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, range_respelled, &figures);
+        const figure = figures.items[0];
+        const clause = clauseAround(range_respelled, figure.figure_start, figure.match_end);
+        try std.testing.expect(anchoredRelationInClause(
+            parsed.value,
+            figure.text,
+            figure.figure_start,
+            figure.match_end,
+            figure.working_set,
+        ) != null);
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            countMarkerOccurrences(range_respelled, clause.low, clause.high),
+        );
+        // THE ROUND-13 CONDITION IS SATISFIED: exactly one BARE published
+        // figure, because both range endpoints are skipped.
+        try std.testing.expectEqual(@as(usize, 1), countPublishedBareFigures(
+            parsed.value,
+            range_respelled,
+            clause.low,
+            clause.high,
+            figure.working_set,
+            figure.figure_start,
+            figure.match_end,
+        ));
+        // AND THE MENTION COUNT SEES ALL THREE.
+        try std.testing.expectEqual(@as(usize, 3), countPublishedMentions(
+            parsed.value,
+            range_respelled,
+            clause.low,
+            clause.high,
+            figure.working_set,
+            figure.figure_start,
+            figure.match_end,
+        ));
+        try std.testing.expect(!retractionCorrectsFigure(parsed.value, figure));
+    }
+    {
+        // ROUND 14, THE COMMA-GROUPED SPELLING — the second half of the
+        // same correction, on the case the digit-run scan cannot see at
+        // all.
+        //
+        // `1,278,000` is the same VALUE in the spelling English prose
+        // ordinarily uses for a seven-figure number. A scan that walks
+        // digit runs reads it as `1`, `278` and `000` and matches none
+        // of them, so the mention is invisible while being perfectly
+        // legible to the reader the gate exists to protect.
+        //
+        // The mention count reads GROUPED NUMERALS as the values they
+        // are, which is what makes this rejectable. The REPLACEMENT scan
+        // deliberately does NOT — a replacement must be named in the
+        // ledger's own bare spelling, and widening that half would admit
+        // a grouped numeral as a correcting figure.
+        const grouped = "against a 1,278,000 median since abandoned, the note said " ++
+            "1261592 B at ws=16, against a median of 1278000";
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, grouped, &figures);
+        const figure = figures.items[0];
+        const clause = clauseAround(grouped, figure.figure_start, figure.match_end);
+        try std.testing.expectEqual(@as(usize, 1), countPublishedBareFigures(
+            parsed.value,
+            grouped,
+            clause.low,
+            clause.high,
+            figure.working_set,
+            figure.figure_start,
+            figure.match_end,
+        ));
+        try std.testing.expectEqual(@as(usize, 2), countPublishedMentions(
+            parsed.value,
+            grouped,
+            clause.low,
+            clause.high,
+            figure.working_set,
+            figure.figure_start,
+            figure.match_end,
+        ));
+        try std.testing.expect(!retractionCorrectsFigure(parsed.value, figure));
+    }
+    {
+        // ROUND 14, THE CLAUSE-TERMINATOR BOUNDARY — RECORDED, NOT
+        // FIXED, and the reason is stated rather than implied.
+        //
+        // A demotion in the PRIOR clause is invisible to this rule, and
+        // that is a DELIBERATE consequence of `clauseAround`, which is
+        // the same bound round 11 introduced to close the opposite
+        // defect: a replacement one clause away must not retract this
+        // figure. The bound cannot be one-directional without the rule
+        // reading which side of a terminator carries the demotion, which
+        // is the semantic question the whole round-14 finding is about.
+        //
+        // WHAT IS ASSERTED HERE IS THE FACT, not a fix: the clause the
+        // gate reads is BYTE-IDENTICAL to the honest sentence's clause,
+        // so no rule scoped to that clause — including a byte-exact
+        // whitelist of approved sentences — can tell them apart. This
+        // cell exists so the boundary is measured rather than assumed,
+        // and so a future round that widens the scope has the exact
+        // sentence it must then decide.
+        const honest = "the note said 1261592 B at ws=16, against a median of 1278000";
+        const prior_clause_demotion = "the table's 1278000 is the mistake; " ++ honest;
+        const prior_sentence_demotion = "the table's 1278000 is the mistake. " ++ honest;
+        const prior_dash_demotion = "the table's 1278000 is the mistake \u{2014} " ++ honest;
+
+        var honest_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer honest_figures.deinit(allocator);
+        try collectProseFigures(allocator, honest, &honest_figures);
+        const honest_clause = clauseAround(
+            honest,
+            honest_figures.items[0].figure_start,
+            honest_figures.items[0].match_end,
+        );
+
+        for ([_][]const u8{
+            prior_clause_demotion,
+            prior_sentence_demotion,
+            prior_dash_demotion,
+        }) |text| {
+            var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+            defer figures.deinit(allocator);
+            try collectProseFigures(allocator, text, &figures);
+            const figure = figures.items[0];
+            const clause = clauseAround(text, figure.figure_start, figure.match_end);
+            // The clause the rule reads is the honest sentence, byte for
+            // byte, once the leading space a terminator leaves is
+            // trimmed. THAT is the finding, stated in bytes.
+            try std.testing.expectEqualStrings(
+                std.mem.trim(u8, honest[honest_clause.low..honest_clause.high], " "),
+                std.mem.trim(u8, text[clause.low..clause.high], " "),
+            );
+            // And so the rule admits it, exactly as it admits the honest
+            // sentence. This is RECORDED as the rule's known scope, not
+            // claimed as a rejection.
+            try std.testing.expect(retractionCorrectsFigure(parsed.value, figure));
+        }
     }
 
     // THE WINDOW IS BOUNDED, IN ABSOLUTE TERMS. Checked before the
