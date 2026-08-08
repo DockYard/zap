@@ -1,0 +1,160 @@
+P0-14 ROUND-14 PLANT MATRIX — THE TWO NEW AXES, ON FRESH EXTRACTIONS
+=====================================================================
+
+PROVENANCE. Zap HEAD bc7c310 (round-14 fix), contrast trees 330980e
+(round 13) and 8a80629 (round 12). Each plant is applied to its own
+fresh `git archive <rev> | tar -x` extraction OUTSIDE the repository,
+under /tmp/p014-r14-matrix/<plant>, and the gate is run standalone from
+that copy's root via `zig test tools/doc_measurement_drift_gate_test.zig`.
+
+WHAT MAKES THESE PLANTS DIFFERENT FROM A-D. Plants A-D varied shapes the
+rule already rejects. These two vary the axes the RULE ITSELF KEYS ON,
+and both PRESERVE the marker word `said` and the replacement figure
+1278000 — so the admitted-set fingerprint's two asserted fields are
+BYTE-IDENTICAL before and after, and the fingerprint cannot be what
+catches them. Both are planted into the R9-F1 finding sentence in the
+real shipped ledger.
+
+  PLANT E — SYNONYM-DEMOTING. The demoting word is `erroneous`, which is
+  NOT in `retraction_markers`, so the clause's marker count is ONE.
+    "RSS-03 verdict said the 1 MiB row settles at 1261592 B at ws=16,
+     which stands, in place of the erroneous 1278000"
+
+  PLANT F — RANGE-SPELLED LEAD-IN. The leading demotion is respelled as
+  the degenerate range `1278000-1278000`, which the round-13 BARE count
+  skips at both endpoints, leaving its uniqueness count at ONE.
+    "against a 1278000-1278000 median since abandoned, the RSS-03
+     verdict said the 1 MiB row grows monotonically to 1261592 B at
+     ws=16, against a median of 1278000"
+
+RESULTS, STATED AS MEASURED — INCLUDING THE ONE THAT IS NOT A PASS:
+
+  none  @ bc7c310  -> 10/10 pass, exit 0. The baseline is clean, so the
+                     two results below are attributable to their plants.
+
+  E     @ bc7c310  -> 10/10 PASS, exit 0. *** NOT CAUGHT. ***
+                     This is the ROUND-14 RESIDUAL, demonstrated on the
+                     real document rather than argued. The rule admits
+                     it, the fingerprint is byte-identical, and no cell
+                     fires. It is the reason this round WITHDRAWS the
+                     closure claim instead of making a fourth one, and
+                     it is pinned in the case matrix as a
+                     `corrected = true` row so a future round that closes
+                     it will see that cell fail.
+
+  E     @ 8a80629  -> 10/10 pass, exit 0. The round-12 tree admits it
+                     too. Plant E is admitted by rounds 12, 13 AND 14
+                     alike: no round has ever closed this family, which
+                     is exactly what makes the successive closure claims
+                     false rather than merely optimistic.
+
+  F     @ bc7c310  -> 8 passed, 2 FAILED, exit 1. CAUGHT.
+                     Kills: cell 3 LedgerProseFigureDrift (1 offender,
+                     `1261592 B at ws=16`) and cell 4
+                     ShippedLedgerAlreadyDrifted, the mutation cell's
+                     baseline arm correctly declining to measure its own
+                     plant on an already-drifted tree and naming cell 3
+                     as carrying the diagnosis.
+
+  F     @ 330980e  -> 10/10 pass, exit 0. *** THE CONTRAST. ***
+                     The ROUND-13 tree ADMITS the identical plant. That
+                     is what round 14's mention-count fix actually
+                     closed, demonstrated against the immediately
+                     preceding rule rather than asserted.
+
+READ TOGETHER: round 14 closes the RESPELLING axis (F: admitted at
+round 13, rejected now) and does NOT close the SYNONYM axis (E:
+admitted at rounds 12, 13 and 14). Both facts are published.
+
+RAW TRANSCRIPTS FOLLOW.
+=====================================================================
+
+================ PLANT none ================
+1/10 doc_measurement_drift_gate_test.test.doc tables: every shipped residency table matches the artifact it cites...OK
+2/10 doc_measurement_drift_gate_test.test.ledger: the live retained-bytes table matches the artifact's median of medians...OK
+3/10 doc_measurement_drift_gate_test.test.ledger: every prose residency figure appears in the ledger's own table...OK
+4/10 doc_measurement_drift_gate_test.test.ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit...OK
+5/10 doc_measurement_drift_gate_test.test.doc drift: a planted drift in a doc table is caught by the shipped audit...OK
+6/10 doc_measurement_drift_gate_test.test.doc drift: two tables that agree with each other but not the artifact both fail...OK
+7/10 doc_measurement_drift_gate_test.test.doc drift: a malformed table row fails the parse rather than being skipped...OK
+8/10 doc_measurement_drift_gate_test.test.ledger drift: a planted median mismatch and a planted prose figure are both caught...OK
+9/10 doc_measurement_drift_gate_test.test.ledger prose: a retraction passes, and every weaker form of it still fails...OK
+10/10 doc_measurement_drift_gate_test.test.ledger prose: EVERY marker, EVERY replacement position — the launder shape is generated, not enumerated...OK
+All 10 tests passed.
+EXIT=0
+================ PLANT E ================
+1/10 doc_measurement_drift_gate_test.test.doc tables: every shipped residency table matches the artifact it cites...OK
+2/10 doc_measurement_drift_gate_test.test.ledger: the live retained-bytes table matches the artifact's median of medians...OK
+3/10 doc_measurement_drift_gate_test.test.ledger: every prose residency figure appears in the ledger's own table...OK
+4/10 doc_measurement_drift_gate_test.test.ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit...OK
+5/10 doc_measurement_drift_gate_test.test.doc drift: a planted drift in a doc table is caught by the shipped audit...OK
+6/10 doc_measurement_drift_gate_test.test.doc drift: two tables that agree with each other but not the artifact both fail...OK
+7/10 doc_measurement_drift_gate_test.test.doc drift: a malformed table row fails the parse rather than being skipped...OK
+8/10 doc_measurement_drift_gate_test.test.ledger drift: a planted median mismatch and a planted prose figure are both caught...OK
+9/10 doc_measurement_drift_gate_test.test.ledger prose: a retraction passes, and every weaker form of it still fails...OK
+10/10 doc_measurement_drift_gate_test.test.ledger prose: EVERY marker, EVERY replacement position — the launder shape is generated, not enumerated...OK
+All 10 tests passed.
+EXIT=0
+================ PLANT F ================
+1/10 doc_measurement_drift_gate_test.test.doc tables: every shipped residency table matches the artifact it cites...OK
+2/10 doc_measurement_drift_gate_test.test.ledger: the live retained-bytes table matches the artifact's median of medians...OK
+3/10 doc_measurement_drift_gate_test.test.ledger: every prose residency figure appears in the ledger's own table...
+P0-14 DOC MEASUREMENT DRIFT: 1 prose figure(s) in the ledger name a
+residency the ledger's own table does not publish at that working set,
+and do not correct themselves in place. A verdict sentence is a published
+measurement; quoting one run's value beside a table that reduces over three
+is how round 9's RSS-03 verdict came to say 1261592 B where its own row
+said 1278000. To RETRACT a figure rather than assert it, the sentence must
+NAME IT AS PRIOR — a retraction marker in the same clause — and name the
+figure that supersedes it, as a bare figure rather than as an endpoint of a
+range literal.
+  1261592 B at ws=16 — not in the ledger's table
+FAIL (LedgerProseFigureDrift)
+/private/tmp/p014-r14-matrix/F/tools/doc_measurement_drift_gate_test.zig:2084:9: 0x10269fffb in doc_measurement_drift_gate_test.test.ledger: every prose residency figure appears in the ledger's own table (test)
+        return error.LedgerProseFigureDrift;
+        ^
+4/10 doc_measurement_drift_gate_test.test.ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit...
+The SHIPPED ledger already fails the prose rule (1 offender(s)), so this
+mutation cell cannot measure its own plant. The standing cell
+"every prose residency figure appears in the ledger's own table" carries
+the real diagnosis — fix that first.
+FAIL (ShippedLedgerAlreadyDrifted)
+/private/tmp/p014-r14-matrix/F/tools/doc_measurement_drift_gate_test.zig:2340:9: 0x10269b55f in doc_measurement_drift_gate_test.test.ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit (test)
+        return error.ShippedLedgerAlreadyDrifted;
+        ^
+5/10 doc_measurement_drift_gate_test.test.doc drift: a planted drift in a doc table is caught by the shipped audit...OK
+6/10 doc_measurement_drift_gate_test.test.doc drift: two tables that agree with each other but not the artifact both fail...OK
+7/10 doc_measurement_drift_gate_test.test.doc drift: a malformed table row fails the parse rather than being skipped...OK
+8/10 doc_measurement_drift_gate_test.test.ledger drift: a planted median mismatch and a planted prose figure are both caught...OK
+9/10 doc_measurement_drift_gate_test.test.ledger prose: a retraction passes, and every weaker form of it still fails...OK
+10/10 doc_measurement_drift_gate_test.test.ledger prose: EVERY marker, EVERY replacement position — the launder shape is generated, not enumerated...OK
+8 passed; 0 skipped; 2 failed.
+error: the following test command failed with exit code 1:
+.zig-cache/o/a6d70d8329db15135cd72e8a43e39577/test --seed=0x82ea7e58
+EXIT=1
+================ PLANT E-round12 ================
+1/10 doc_measurement_drift_gate_test.test.doc tables: every shipped residency table matches the artifact it cites...OK
+2/10 doc_measurement_drift_gate_test.test.ledger: the live retained-bytes table matches the artifact's median of medians...OK
+3/10 doc_measurement_drift_gate_test.test.ledger: every prose residency figure appears in the ledger's own table...OK
+4/10 doc_measurement_drift_gate_test.test.ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit...OK
+5/10 doc_measurement_drift_gate_test.test.doc drift: a planted drift in a doc table is caught by the shipped audit...OK
+6/10 doc_measurement_drift_gate_test.test.doc drift: two tables that agree with each other but not the artifact both fail...OK
+7/10 doc_measurement_drift_gate_test.test.doc drift: a malformed table row fails the parse rather than being skipped...OK
+8/10 doc_measurement_drift_gate_test.test.ledger drift: a planted median mismatch and a planted prose figure are both caught...OK
+9/10 doc_measurement_drift_gate_test.test.ledger prose: a retraction passes, and every weaker form of it still fails...OK
+10/10 doc_measurement_drift_gate_test.test.ledger prose: EVERY marker, in BOTH orderings — the launder shape is generated, not enumerated...OK
+All 10 tests passed.
+EXIT=0
+================ PLANT F-round13 (330980e) ================
+1/10 doc_measurement_drift_gate_test.test.doc tables: every shipped residency table matches the artifact it cites...OK
+2/10 doc_measurement_drift_gate_test.test.ledger: the live retained-bytes table matches the artifact's median of medians...OK
+3/10 doc_measurement_drift_gate_test.test.ledger: every prose residency figure appears in the ledger's own table...OK
+4/10 doc_measurement_drift_gate_test.test.ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit...OK
+5/10 doc_measurement_drift_gate_test.test.doc drift: a planted drift in a doc table is caught by the shipped audit...OK
+6/10 doc_measurement_drift_gate_test.test.doc drift: two tables that agree with each other but not the artifact both fail...OK
+7/10 doc_measurement_drift_gate_test.test.doc drift: a malformed table row fails the parse rather than being skipped...OK
+8/10 doc_measurement_drift_gate_test.test.ledger drift: a planted median mismatch and a planted prose figure are both caught...OK
+9/10 doc_measurement_drift_gate_test.test.ledger prose: a retraction passes, and every weaker form of it still fails...OK
+10/10 doc_measurement_drift_gate_test.test.ledger prose: EVERY marker, EVERY replacement position — the launder shape is generated, not enumerated...OK
+All 10 tests passed.
+EXIT=0
