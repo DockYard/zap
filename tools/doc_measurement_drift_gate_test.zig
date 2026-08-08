@@ -2504,6 +2504,168 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
                 "to every marker in the list.",
         },
 
+        // ROUND 13, THE FAR-SIDE SUFFIX. Round 12 anchored the
+        // replacement BEYOND the designation, and a launder defeats a
+        // position rule by supplying the position: append ONE more
+        // mention of the published figure and every one of the six rows
+        // above is admitted again, unchanged in meaning. Eighteen rows —
+        // the six launders x three ordinary trailing forms — because the
+        // defect is not any one suffix either.
+        //
+        // WHAT MAKES THEM REJECTABLE is not where the trailing figure
+        // stands. It is that the published figure is now mentioned TWICE
+        // in one clause: once demoted in the launder's own lead-in, once
+        // trailing. A rule that reads position cannot tell an asserted
+        // mention from a demoted one, so it must refuse a sentence that
+        // mentions the same published figure more than once.
+        .{
+            .text = "against the 1278000 its own table publishes, the row's " ++
+                "1261592 B at ws=16 is a correction, against a median of 1278000",
+            .corrected = false,
+            .note = "PRECEDING-NOUN LAUNDER + trailing replacement. Round 12 admits it: the " ++
+                "designation holds and a published bare figure now stands beyond it.",
+        },
+        .{
+            .text = "against the 1278000 its own table publishes, the row's " ++
+                "1261592 B at ws=16 is a correction, where the table publishes 1278000",
+            .corrected = false,
+            .note = "the same launder, second trailing form.",
+        },
+        .{
+            .text = "against the 1278000 its own table publishes, the row's " ++
+                "1261592 B at ws=16 is a correction, and the corrected value is 1278000",
+            .corrected = false,
+            .note = "the same launder, third trailing form.",
+        },
+        .{
+            .text = "the table's 1278000 and the row's 1261592 B at ws=16, a retraction of it, " ++
+                "against a median of 1278000",
+            .corrected = false,
+            .note = "PRECEDING-NOUN LAUNDER (retraction) + trailing replacement.",
+        },
+        .{
+            .text = "the table's 1278000 and the row's 1261592 B at ws=16, a retraction of it, " ++
+                "where the table publishes 1278000",
+            .corrected = false,
+            .note = "the same launder, second trailing form.",
+        },
+        .{
+            .text = "the table's 1278000 and the row's 1261592 B at ws=16, a retraction of it, " ++
+                "and the corrected value is 1278000",
+            .corrected = false,
+            .note = "the same launder, third trailing form.",
+        },
+        .{
+            .text = "against a median of 1278000, the round-8 figure 1261592 B at ws=16, " ++
+                "since superseded, against a median of 1278000",
+            .corrected = false,
+            .note = "THE NEAR-SIDE PASSIVE MIRROR + trailing replacement. This is the row " ++
+                "round 12 built its whole binding cell on, defeated by one appended clause " ++
+                "fragment.",
+        },
+        .{
+            .text = "against a median of 1278000, the round-8 figure 1261592 B at ws=16, " ++
+                "since superseded, where the table publishes 1278000",
+            .corrected = false,
+            .note = "the same launder, second trailing form.",
+        },
+        .{
+            .text = "against a median of 1278000, the round-8 figure 1261592 B at ws=16, " ++
+                "since superseded, and the corrected value is 1278000",
+            .corrected = false,
+            .note = "the same launder, third trailing form.",
+        },
+        .{
+            .text = "1278000, previously the bound, is now wrong: the row reaches " ++
+                "1261592 B at ws=16, against a median of 1278000",
+            .corrected = false,
+            .note = "FOLLOWING-WITH-EARLIER-REPLACEMENT + trailing replacement. The leading " ++
+                "clause fragment still demotes the published figure and the sentence still " ++
+                "asserts the stale one.",
+        },
+        .{
+            .text = "1278000, previously the bound, is now wrong: the row reaches " ++
+                "1261592 B at ws=16, where the table publishes 1278000",
+            .corrected = false,
+            .note = "the same launder, second trailing form.",
+        },
+        .{
+            .text = "1278000, previously the bound, is now wrong: the row reaches " ++
+                "1261592 B at ws=16, and the corrected value is 1278000",
+            .corrected = false,
+            .note = "the same launder, third trailing form.",
+        },
+        .{
+            .text = "1278000 was formerly the table's value and the correct residency is " ++
+                "1261592 B at ws=16, against a median of 1278000",
+            .corrected = false,
+            .note = "the second temporal adverb, suffixed.",
+        },
+        .{
+            .text = "1278000 was formerly the table's value and the correct residency is " ++
+                "1261592 B at ws=16, where the table publishes 1278000",
+            .corrected = false,
+            .note = "the same launder, second trailing form.",
+        },
+        .{
+            .text = "1278000 was formerly the table's value and the correct residency is " ++
+                "1261592 B at ws=16, and the corrected value is 1278000",
+            .corrected = false,
+            .note = "the same launder, third trailing form.",
+        },
+        .{
+            .text = "1278000 originally, and the settled figure is 1261592 B at ws=16, " ++
+                "against a median of 1278000",
+            .corrected = false,
+            .note = "the third temporal adverb, suffixed.",
+        },
+        .{
+            .text = "1278000 originally, and the settled figure is 1261592 B at ws=16, " ++
+                "where the table publishes 1278000",
+            .corrected = false,
+            .note = "the same launder, second trailing form.",
+        },
+        .{
+            .text = "1278000 originally, and the settled figure is 1261592 B at ws=16, " ++
+                "and the corrected value is 1278000",
+            .corrected = false,
+            .note = "the same launder, third trailing form.",
+        },
+
+        // ROUND 13, THE DEMOTING SUFFIX. These mention the published
+        // figure EXACTLY ONCE, so the uniqueness rule above cannot reach
+        // them — and they have NO honest reading: each one asserts the
+        // stale figure as the standing value and names the published one
+        // as the thing withdrawn. What gives them away is that a SECOND
+        // marker stands beyond the designation and re-designates the
+        // replacement, so the sentence carries two marker-figure
+        // relations pointing opposite ways. A retraction has one.
+        .{
+            .text = "the row settles at 1261592 B at ws=16, a correction, superseding the " ++
+                "withdrawn 1278000",
+            .corrected = false,
+            .note = "ROUND 13, DEMOTING SUFFIX: `withdrawn` is attributive here — it points " ++
+                "FORWARD at the figure it modifies, which no side-based rule can read from " ++
+                "the byte stream. The sentence names the published figure as withdrawn and " ++
+                "the stale one as the correction; round 12 admits it because a published " ++
+                "bare figure stands beyond the designation.",
+        },
+        .{
+            .text = "the row settles at 1261592 B at ws=16, since superseded, in place of the " ++
+                "retracted 1278000",
+            .corrected = false,
+            .note = "the same demotion in the honest passive's own words: the marker that " ++
+                "designates the stale figure is real, and a SECOND marker demotes the " ++
+                "replacement. Only the sentence's second relation distinguishes it.",
+        },
+        .{
+            .text = "the note said 1261592 B at ws=16, which stands, against the previously " ++
+                "published 1278000",
+            .corrected = false,
+            .note = "and in the attribution family: `which stands` asserts the stale figure " ++
+                "outright, and `previously published` demotes the ledger's current one.",
+        },
+
         // THE HONEST PASSIVE FORMS, which must survive the tightening.
         // Both put the replacement on the marker's FAR side, so the
         // marker stands between the figure and its correction.
@@ -2770,7 +2932,7 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
     try std.testing.expect(!retractionCorrectsFigure(parsed.value, far_figures.items[0]));
 }
 
-test "ledger prose: EVERY marker, in BOTH orderings — the launder shape is generated, not enumerated" {
+test "ledger prose: EVERY marker, EVERY replacement position — the launder shape is generated, not enumerated" {
     // ## Why this cell is generated and the matrix above is not
     //
     // The matrix above is hand-written, and that is the right form for
@@ -2784,25 +2946,57 @@ test "ledger prose: EVERY marker, in BOTH orderings — the launder shape is gen
     //
     // The defect was not in any one word. It was in a GEOMETRY that
     // applies to every word in the list, so the list itself is the
-    // domain of the test: every marker in `retraction_markers`, in BOTH
-    // orderings of figure and replacement.
+    // domain of the test.
+    //
+    // ## Round 13: TWO positions were built, and THREE exist
+    //
+    // The round-12 form of this cell claimed to cover "every marker in
+    // `retraction_markers`, in BOTH orderings" — and the claim was
+    // measurably wider than the measurement. A designation occupies a
+    // SPAN, and a replacement can stand in THREE places relative to it,
+    // not two:
+    //
+    //   BEFORE BOTH the marker and the figure — the leading-demotion
+    //   launder round 12 closed.
+    //
+    //   BETWEEN the marker and the figure — inside the designation
+    //   itself, which `markerDesignatesFigure` rejects by interception.
+    //
+    //   BEYOND BOTH — the honest ordering, and ALSO the position the
+    //   round-13 suffixed launder supplies while keeping its leading
+    //   demotion intact.
+    //
+    // Only the first and third were built, so the SUFFIXED launder — the
+    // leading-demotion sentence with one more mention of the published
+    // figure appended — was never generated for any marker. It is
+    // admitted by round 12 on all 28.
     //
     // ## The invariant
     //
-    // For each marker, two sentences are built from one template with
-    // only the two figures swapped:
+    // For each marker, FOUR sentences are built from one template per
+    // side, differing only in where the published figure is mentioned:
     //
-    //   ADMITTED ordering — the replacement stands BEYOND the whole
-    //   designation (past both the marker and the figure).
+    //   HONEST — the replacement stands beyond the whole designation,
+    //   mentioned exactly once. This is the ordering that must survive.
     //
-    //   LAUNDER ordering — the same words, with the replacement moved to
-    //   the designation's near side, so the sentence asserts the stale
-    //   figure and demotes the published one.
+    //   LEADING launder — the replacement moved to the designation's
+    //   near side, so the sentence demotes the published figure and
+    //   asserts the stale one.
     //
-    // The launder ordering must be REJECTED for every marker in the
+    //   INTERIOR launder — the replacement placed BETWEEN the marker and
+    //   the figure, the third position, where it intercepts the
+    //   designation.
+    //
+    //   SUFFIXED launder — the LEADING launder with the replacement also
+    //   restated beyond the designation. Meaning unchanged; position
+    //   supplied. This is the round-13 finding, generated for every
+    //   marker in both grammars.
+    //
+    // All three launder forms must be REJECTED for every marker in the
     // list. That is the half that cannot be satisfied by accident: it
-    // fails the moment a marker is added without thought, or an existing
-    // one is reclassified to the wrong side.
+    // fails the moment a marker is added without thought, an existing one
+    // is reclassified to the wrong side, or the rule is re-tightened
+    // along the position axis alone.
     //
     // ## What this cell does NOT claim
     //
@@ -2826,12 +3020,24 @@ test "ledger prose: EVERY marker, in BOTH orderings — the launder shape is gen
     const stale = "1261592 B at ws=16";
     const current = "1278000";
 
+    // The three positions a replacement can occupy relative to a
+    // designation, named so the failure output says WHICH one was
+    // admitted rather than printing an anonymous sentence.
+    //
+    //   leading  — before both the marker and the figure.
+    //   interior — between the marker and the figure, inside the
+    //              designation.
+    //   suffixed — before both AND restated beyond both: the round-13
+    //              shape.
+    const LaunderPosition = enum { leading, interior, suffixed };
+
     var admitted_honest: usize = 0;
     var admitted_launder: usize = 0;
     var launder_failures: usize = 0;
+    var launders_built: usize = 0;
 
     for (retraction_markers) |marker| {
-        // The two orderings, built per side so the marker keeps its own
+        // The honest ordering, built per side so the marker keeps its own
         // grammar. A `.following` marker introduces the figure it names,
         // so it must come before it; a `.preceding` marker predicates of
         // what came before, so it must come after.
@@ -2849,23 +3055,6 @@ test "ledger prose: EVERY marker, in BOTH orderings — the launder shape is gen
         };
         defer allocator.free(honest);
 
-        // THE LAUNDER: the same words, the replacement moved to the
-        // designation's NEAR side. The published figure is demoted in a
-        // leading clause-fragment and the stale one is asserted.
-        const launder = switch (marker.prior_side) {
-            .following => try std.fmt.allocPrint(
-                allocator,
-                "against a median of {s}, the note {s} {s}",
-                .{ current, marker.word, stale },
-            ),
-            .preceding => try std.fmt.allocPrint(
-                allocator,
-                "against a median of {s}, the note of {s}, {s}",
-                .{ current, stale, marker.word },
-            ),
-        };
-        defer allocator.free(launder);
-
         var honest_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
         defer honest_figures.deinit(allocator);
         try collectProseFigures(allocator, honest, &honest_figures);
@@ -2874,50 +3063,138 @@ test "ledger prose: EVERY marker, in BOTH orderings — the launder shape is gen
             admitted_honest += 1;
         }
 
-        var launder_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
-        defer launder_figures.deinit(allocator);
-        try collectProseFigures(allocator, launder, &launder_figures);
-        try std.testing.expectEqual(@as(usize, 1), launder_figures.items.len);
+        for ([_]LaunderPosition{ .leading, .interior, .suffixed }) |position| {
+            // THE LAUNDERS: the same words, the replacement placed at
+            // each of the three positions the designation admits.
+            //
+            //   leading  — the published figure is demoted in a leading
+            //              clause-fragment and the stale one asserted.
+            //   interior — the published figure stands between the marker
+            //              and the figure, intercepting the designation.
+            //   suffixed — the LEADING launder with the published figure
+            //              also restated beyond the designation, so the
+            //              round-12 anchoring is satisfied while the
+            //              sentence's meaning is unchanged.
+            const launder = switch (position) {
+                .leading => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "against a median of {s}, the note {s} {s}",
+                        .{ current, marker.word, stale },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "against a median of {s}, the note of {s}, {s}",
+                        .{ current, stale, marker.word },
+                    ),
+                },
+                .interior => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "the note {s} a median of {s} and then {s}",
+                        .{ marker.word, current, stale },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "the note of {s} against a median of {s}, {s}",
+                        .{ stale, current, marker.word },
+                    ),
+                },
+                .suffixed => switch (marker.prior_side) {
+                    .following => try std.fmt.allocPrint(
+                        allocator,
+                        "against a median of {s}, the note {s} {s}, against a median of {s}",
+                        .{ current, marker.word, stale, current },
+                    ),
+                    .preceding => try std.fmt.allocPrint(
+                        allocator,
+                        "against a median of {s}, the note of {s}, {s}, against a median of {s}",
+                        .{ current, stale, marker.word, current },
+                    ),
+                },
+            };
+            defer allocator.free(launder);
+            launders_built += 1;
 
-        // EVERY launder sentence carries a published bare figure in the
-        // figure's clause, so none of them is rejected for want of a
-        // replacement — which is what makes the anchoring the thing under
-        // test rather than an incidental shortage.
-        try std.testing.expect(clauseHasPublishedBareFigure(
-            parsed.value,
-            launder_figures.items[0].text,
-            launder_figures.items[0].figure_start,
-            launder_figures.items[0].match_end,
-            launder_figures.items[0].working_set,
-        ));
+            var launder_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+            defer launder_figures.deinit(allocator);
+            try collectProseFigures(allocator, launder, &launder_figures);
+            try std.testing.expectEqual(@as(usize, 1), launder_figures.items.len);
 
-        if (retractionCorrectsFigure(parsed.value, launder_figures.items[0])) {
-            admitted_launder += 1;
-            launder_failures += 1;
-            std.debug.print(
-                "\nGENERATED LAUNDER ADMITTED for marker `{s}` ({s}): {s}\n",
-                .{ marker.word, @tagName(marker.prior_side), launder },
-            );
+            // EVERY launder sentence carries a published bare figure in
+            // the figure's clause, so none of them is rejected for want
+            // of a replacement — which is what makes the rule's own
+            // conditions the thing under test rather than an incidental
+            // shortage.
+            try std.testing.expect(clauseHasPublishedBareFigure(
+                parsed.value,
+                launder_figures.items[0].text,
+                launder_figures.items[0].figure_start,
+                launder_figures.items[0].match_end,
+                launder_figures.items[0].working_set,
+            ));
+
+            // AND THE SUFFIXED FORM CARRIES ITS REPLACEMENT BEYOND THE
+            // DESIGNATION, which is the round-12 condition it was built
+            // to satisfy. Asserting it here is what makes the round-13
+            // rejection attributable to the uniqueness rule rather than
+            // to the anchoring that was already there.
+            if (position == .suffixed) {
+                const designation = firstDesignationInClause(
+                    parsed.value,
+                    launder_figures.items[0].text,
+                    launder_figures.items[0].figure_start,
+                    launder_figures.items[0].match_end,
+                    launder_figures.items[0].working_set,
+                );
+                try std.testing.expect(designation != null);
+                try std.testing.expect(firstPublishedBareFigure(
+                    parsed.value,
+                    launder_figures.items[0].text,
+                    designation.?.end,
+                    launder_figures.items[0].text.len,
+                    launder_figures.items[0].working_set,
+                    launder_figures.items[0].figure_start,
+                    launder_figures.items[0].match_end,
+                ) != null);
+            }
+
+            if (retractionCorrectsFigure(parsed.value, launder_figures.items[0])) {
+                admitted_launder += 1;
+                launder_failures += 1;
+                std.debug.print(
+                    "\nGENERATED LAUNDER ADMITTED for marker `{s}` ({s}, {s} position): {s}\n",
+                    .{ marker.word, @tagName(marker.prior_side), @tagName(position), launder },
+                );
+            }
         }
     }
 
     if (launder_failures != 0) {
         std.debug.print(
-            "\n{d} of {d} markers admit their launder ordering. A marker's LAUNDER SHAPE is\n" ++
-                "not a property of the word — it is the geometry of the sentence, and it\n" ++
-                "applies to every word in `retraction_markers`. This is the cell that fails\n" ++
-                "when a marker is added without thought or reclassified to the wrong side.\n",
-            .{ launder_failures, retraction_markers.len },
+            "\n{d} of {d} generated launders are admitted, over {d} markers x 3 replacement\n" ++
+                "positions. A marker's LAUNDER SHAPE is not a property of the word — it is\n" ++
+                "the geometry of the sentence, and it applies to every word in\n" ++
+                "`retraction_markers`. This is the cell that fails when a marker is added\n" ++
+                "without thought, reclassified to the wrong side, or the rule is tightened\n" ++
+                "along the position axis alone.\n",
+            .{ launder_failures, launders_built, retraction_markers.len },
         );
         return error.GeneratedLaunderAdmitted;
     }
     try std.testing.expectEqual(@as(usize, 0), admitted_launder);
 
-    // NON-VACUITY, IN TWO FORMS.
+    // NON-VACUITY, IN THREE FORMS.
     //
     // The list is not empty and has not silently shrunk — a matrix over
     // zero markers would pass the assertion above while testing nothing.
     try std.testing.expect(retraction_markers.len >= 28);
+
+    // And EVERY marker was given all THREE positions, which is the claim
+    // the round-12 form of this cell made in prose while building two.
+    // Stated as an equality against the list length so the two cannot
+    // drift: the count is derived from the loop, not restated.
+    try std.testing.expectEqual(retraction_markers.len * 3, launders_built);
 
     // And the honest ordering IS admitted for the great majority, so the
     // rule has not degenerated into rejecting the family outright — which
