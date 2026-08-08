@@ -64,9 +64,30 @@ are diagnostic output from THREE OF THE FIVE 430-cell skips above —
 they are not a fourth group, and adding them to the 5 + 3 would
 over-count.
 
-THE ONE `failed command:` LINE is the build runner's per-step
-diagnostic echo on a step that then succeeded. The Build Summary is the
+THE FIVE `failed command:` LINES are the build runner's per-step
+diagnostic echo on steps that then succeeded. The Build Summary is the
 authority and it reports 56/56 steps succeeded, exit 0.
+
+  A CORRECTION, RECORDED RATHER THAN MADE QUIETLY. This paragraph
+  shipped reading "THE ONE `failed command:` LINE ... on a step that
+  then succeeded". The count was FALSE and it shipped in the round-15
+  record. MEASURED against this file:
+
+      $ grep -c '^failed command:' round-15-full-suite.txt
+      5
+
+  They stood at lines 108, 119, 130, 139 and 146 of the file AS
+  SHIPPED at ba95173; adding this paragraph moves them down, so a
+  reader checking today should use `grep -n` rather than those
+  numbers — which is itself the reason the COUNT, not the line list,
+  is what this paragraph asserts.
+
+  The round-14 transcript carries the same five and its own paragraph
+  already said FIVE — so this document contradicted its predecessor as
+  well as itself. The number is now taken by grepping the file being
+  described, which is what should have produced it the first time.
+  Recorded here per the P0-14-R15-F4 precedent: a correction that
+  erased its own history would be the same defect in a quieter form.
 
 WHAT CHANGED AFTER THIS RUN, STATED RATHER THAN GLOSSED. This run was
 taken at aaaaa9c, which already carried the round-15 reconciliation
