@@ -62,6 +62,28 @@
 //!      that point, which is enough to catch a number lifted from a
 //!      single run.
 //!
+//! ## Round 10: the prose rule's carve-out was a distance, not a relation
+//!
+//! Link 3 admits a stale figure that the sentence RETRACTS, because this
+//! ledger is required to record corrections rather than erase them. Round
+//! 9 mechanised that as "a figure the ledger publishes at this working
+//! set appears within 240 bytes after". Round 10 found that this is not a
+//! relation between the two figures at all, and that the sentence it was
+//! written to protect defeats it: the RSS-03 verdict's corrective clause
+//! contains the cross-run range token `1261592-1278000`, so reverting the
+//! verdict's headline back to 1261592 — the round-9 defect, reinstated,
+//! with the corrective clause intact and the map untouched — placed the
+//! substring `1278000` inside the window and PASSED.
+//!
+//! Worse, round 9's mutation cell for this rule could not see it. Its
+//! fixture was a synthetic one-clause sentence with nothing after the
+//! figure, so it never carried the adjacent range text that does the
+//! laundering. The rule is now SYNTACTIC and conjunctive — a retraction
+//! marker in the figure's own clause AND a bare (non-range-endpoint)
+//! replacement within the window — and the mutation cell for it plants
+//! the defect into the REAL shipped verdict string read from the ledger,
+//! not into a literal. See `retractionCorrectsFigure`.
+//!
 //! Superseded ledger rows are exempt, for the reason the sample-floor
 //! gate exempts them: they are lineage. A row kept to show how a figure
 //! was corrected must be allowed to hold the old figure, and its
@@ -705,45 +727,179 @@ test "ledger: the live retained-bytes table matches the artifact's median of med
 /// deleting its own history to satisfy a gate, which is a worse outcome
 /// than the drift.
 ///
-/// So an unpublished figure is admissible on ONE condition: the sentence
-/// must CORRECT it, in place, with a figure the ledger's own table does
-/// publish at that same working set, within a bounded window after it.
-/// That is the retraction discipline itself, mechanised — not an opt-out.
-/// A stale figure standing alone still fails; a stale figure with a
-/// hand-waving apology and no replacement still fails; only a stale
-/// figure sitting next to the number that supersedes it passes, which is
-/// precisely the shape a reader needs in order not to be misled.
+/// ## Round 10: PROXIMITY IS NOT A RELATION
+///
+/// The round-9 form of the carve-out asked only whether a figure the
+/// ledger publishes at that working set appeared within 240 bytes after
+/// the stale one. That is a question about DISTANCE, and the sentence it
+/// was built to protect answers it by accident twice over. The RSS-03
+/// verdict's corrective clause contains the cross-run RANGE token
+/// `1261592-1278000`; the substring `1278000` sits inside it. So reverting
+/// the verdict's headline figure to 1261592 — the exact round-9 defect,
+/// with the corrective clause left intact and the retained-bytes map
+/// untouched — put a stale assertion 237 bytes in front of the high end
+/// of a range that was describing a DIFFERENT figure, and the rule called
+/// it a retraction. The defect the gate exists for walked past the gate,
+/// on the row the gate was written for.
+///
+/// A window cannot be narrowed out of this. The launder came from the
+/// corrective clause the honest retraction needs, so any window wide
+/// enough to admit the real retractions admits the plant.
+///
+/// The rule is therefore SYNTACTIC, and conjunctive. A stale figure is
+/// admissible only when BOTH hold:
+///
+///   1. THE SENTENCE NAMES IT AS PRIOR. A retraction marker — an
+///      attribution of the figure to an earlier text (`said`, `stated`,
+///      `read`, `claimed`, ...) or an explicit withdrawal (`retracted`,
+///      `superseded`, `formerly`, ...) — must occur in the SAME CLAUSE as
+///      the figure, where a clause is delimited by `.`, `;` or an em
+///      dash. Clause membership is the mechanised form of "adjacent":
+///      it is what distinguishes "the round-8 text SAID 1261592 B at
+///      ws=16" from a verdict that asserts 1261592 in its headline and
+///      happens to discuss a retraction two clauses later.
+///
+///   2. A REPLACEMENT IS NAMED IN ITS OWN RIGHT. A figure the ledger's
+///      table publishes at that same working set must appear within
+///      `retraction_window_bytes` after it, AS A BARE FIGURE — not as an
+///      endpoint of a range literal. An endpoint of `1261592-1278000` is
+///      part of a token naming a spread; it does not assert a value, so
+///      it cannot supersede one.
+///
+/// Each half alone still fails, and both halves are pinned separately by
+/// the case matrix below, because a conjunction whose second term is
+/// never the deciding one is a conjunction in name only.
 const ProseFigure = struct {
     bytes: u64,
     working_set: u64,
-    /// The string the figure was found in, and the offset just past it.
+    /// The string the figure was found in, with both ends of the match.
     /// Kept so the retraction check reads the SENTENCE the figure lives
-    /// in rather than a reconstruction of it.
+    /// in rather than a reconstruction of it: the clause is measured
+    /// outward from `figure_start`, and the replacement is sought from
+    /// `match_end`.
     text: []const u8,
-    offset: usize,
+    figure_start: usize,
+    match_end: usize,
 };
 
 /// How far after an unpublished figure the correcting one must appear.
 ///
 /// Sized to a sentence, not to a paragraph: the two retractions in this
-/// ledger place the correction 49 and 106 bytes after the figure. A
-/// window wide enough to span a whole verdict would let an unrelated
-/// number several claims away launder a stale figure, which is the
-/// escape hatch this carve-out must not become.
+/// ledger place their BARE correcting figure 181 and 106 bytes after the
+/// figure. A window wide enough to span a whole verdict would let an
+/// unrelated number several claims away launder a stale figure, which is
+/// the escape hatch this carve-out must not become.
 const retraction_window_bytes = 240;
 
-/// True when `text[start..]` corrects the figure at `start` — that is,
-/// when a figure the ledger's table publishes at `working_set` appears
-/// within the window, as a whole number rather than as a digit run
-/// inside a longer one.
-fn windowCorrectsFigure(
+/// The clause delimiters. A clause is the unit of "adjacent" here: an
+/// em dash, a semicolon and a full stop each end the thought a figure was
+/// asserted in, so a marker on the far side of one is describing
+/// something else. The em dash is three UTF-8 bytes and is matched as
+/// the byte sequence it is.
+const clause_terminators = [_][]const u8{ ".", ";", "\u{2014}" };
+
+/// Words that name a figure as PRIOR rather than assert it. Two families,
+/// both of which a real retraction uses: attribution to an earlier text
+/// (the figure is being quoted, not claimed), and explicit withdrawal.
+///
+/// The list is deliberately generous, because it is only ever half of a
+/// conjunction — a marker with no bare replacement beside it admits
+/// nothing. Being generous here costs nothing and keeps the gate from
+/// dictating one phrasing to a document whose whole purpose is to explain
+/// itself in prose.
+const retraction_markers = [_][]const u8{
+    "said",       "says",       "stated",     "states",
+    "read",       "reads",      "wrote",      "quoted",
+    "quotes",     "reported",   "reports",    "claimed",
+    "claims",     "asserted",   "asserts",    "formerly",
+    "previously", "originally", "retracted",  "retracts",
+    "retraction", "withdrawn",  "withdraws",  "superseded",
+    "supersedes", "corrected",  "corrects",   "correction",
+};
+
+fn isWordCharacter(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// The retraction marker `segment` contains, matched whole-word and
+/// case-insensitively, or null. Whole-word matching is what keeps `read`
+/// from firing on `already` and `states` from firing on `restatements`.
+fn segmentNamesFigureAsPrior(segment: []const u8) ?[]const u8 {
+    for (retraction_markers) |marker| {
+        if (marker.len > segment.len) continue;
+        var cursor: usize = 0;
+        while (cursor + marker.len <= segment.len) : (cursor += 1) {
+            if (!std.ascii.eqlIgnoreCase(segment[cursor .. cursor + marker.len], marker)) continue;
+            const opens = cursor == 0 or !isWordCharacter(segment[cursor - 1]);
+            const closes_at = cursor + marker.len;
+            const closes = closes_at == segment.len or !isWordCharacter(segment[closes_at]);
+            if (opens and closes) return marker;
+        }
+    }
+    return null;
+}
+
+/// The clause the figure at `[figure_start, match_end)` lives in, as the
+/// two segments around it. Bounded by `clause_terminators` in both
+/// directions and by the string's ends otherwise — a string with no
+/// terminator IS one clause, which is the honest reading.
+fn clauseAround(text: []const u8, figure_start: usize, match_end: usize) struct {
+    before: []const u8,
+    after: []const u8,
+} {
+    var low: usize = 0;
+    var backward = figure_start;
+    outer: while (backward > 0) : (backward -= 1) {
+        for (clause_terminators) |terminator| {
+            if (backward < terminator.len) continue;
+            if (std.mem.eql(u8, text[backward - terminator.len .. backward], terminator)) {
+                low = backward;
+                break :outer;
+            }
+        }
+    }
+
+    var high: usize = text.len;
+    var forward = match_end;
+    while (forward < text.len) : (forward += 1) {
+        for (clause_terminators) |terminator| {
+            if (std.mem.startsWith(u8, text[forward..], terminator)) {
+                high = forward;
+                break;
+            }
+        } else continue;
+        break;
+    }
+
+    return .{ .before = text[low..figure_start], .after = text[match_end..high] };
+}
+
+/// CONDITION 1: the sentence names this figure as prior, in its own
+/// clause.
+fn sentenceNamesFigureAsPrior(text: []const u8, figure_start: usize, match_end: usize) ?[]const u8 {
+    const clause = clauseAround(text, figure_start, match_end);
+    return segmentNamesFigureAsPrior(clause.before) orelse
+        segmentNamesFigureAsPrior(clause.after);
+}
+
+/// CONDITION 2: a figure the ledger's table publishes at `working_set`
+/// appears within the window after `match_end`, AS A BARE FIGURE.
+///
+/// A digit run that is an endpoint of `<digits>-<digits>` is skipped: a
+/// range literal names a spread, not a value, and round 10 found the gate
+/// accepting the high end of `1261592-1278000` as the figure that
+/// superseded a planted 1261592. The scan continues past a rejected
+/// endpoint rather than stopping, so a sentence that states the range AND
+/// then names the replacement — which is what both real retractions in
+/// this ledger do — still passes on the bare restatement.
+fn bareReplacementInWindow(
     root: std.json.Value,
     text: []const u8,
-    start: usize,
+    match_end: usize,
     working_set: u64,
-) bool {
-    const limit = @min(text.len, start + retraction_window_bytes);
-    var cursor = start;
+) ?struct { value: u64, offset: usize } {
+    const limit = @min(text.len, match_end + retraction_window_bytes);
+    var cursor = match_end;
     while (cursor < limit) {
         if (!std.ascii.isDigit(text[cursor])) {
             cursor += 1;
@@ -761,12 +917,31 @@ fn windowCorrectsFigure(
             cursor = end;
             continue;
         };
-        if (ledgerPublishesFigure(root, candidate, working_set)) {
-            return true;
+        const is_range_high_end = cursor >= 2 and
+            text[cursor - 1] == '-' and std.ascii.isDigit(text[cursor - 2]);
+        const is_range_low_end = end + 1 < text.len and
+            text[end] == '-' and std.ascii.isDigit(text[end + 1]);
+        if (!is_range_high_end and !is_range_low_end and
+            ledgerPublishesFigure(root, candidate, working_set))
+        {
+            return .{ .value = candidate, .offset = cursor - match_end };
         }
         cursor = end;
     }
-    return false;
+    return null;
+}
+
+/// THE RETRACTION RULE, in exactly one place: both conditions, together.
+fn retractionCorrectsFigure(root: std.json.Value, figure: ProseFigure) bool {
+    if (sentenceNamesFigureAsPrior(figure.text, figure.figure_start, figure.match_end) == null) {
+        return false;
+    }
+    return bareReplacementInWindow(
+        root,
+        figure.text,
+        figure.match_end,
+        figure.working_set,
+    ) != null;
 }
 
 /// Scan `text` for `<number> B at ws=<n>` occurrences.
@@ -794,7 +969,8 @@ fn collectProseFigures(
             .bytes = try std.fmt.parseInt(u64, text[start..position], 10),
             .working_set = try std.fmt.parseInt(u64, text[cursor..end], 10),
             .text = text,
-            .offset = end,
+            .figure_start = start,
+            .match_end = end,
         });
     }
 }
@@ -866,6 +1042,41 @@ fn ledgerPublishesFigure(root: std.json.Value, bytes: u64, working_set: u64) boo
     return false;
 }
 
+/// THE LEDGER-PROSE AUDIT, in exactly one place.
+///
+/// Shared by the standing cell and by the round-10 plant cell, for the
+/// reason the other two rules are shared: a mutation cell that
+/// re-implements the audit verifies the specification and leaves the
+/// shipped path unguarded. Round 10 exists because a cell that ALMOST
+/// reproduced the shipped question — on a synthetic fixture too short to
+/// carry the real sentence's range token — reported a rule with teeth it
+/// did not have.
+fn auditLedgerProse(
+    allocator: std.mem.Allocator,
+    root: std.json.Value,
+    offenders: *std.ArrayListUnmanaged(ProseFigure),
+    figure_count: *usize,
+    retracted_count: *usize,
+) !void {
+    var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+    defer figures.deinit(allocator);
+    try collectProseFiguresRecursively(allocator, root, &figures);
+
+    figure_count.* = figures.items.len;
+    retracted_count.* = 0;
+    for (figures.items) |figure| {
+        if (ledgerPublishesFigure(root, figure.bytes, figure.working_set)) continue;
+        // Not a figure the ledger's table publishes. Admissible only if
+        // the sentence RETRACTS it in place — names it as prior AND names
+        // its bare replacement. See `retractionCorrectsFigure`.
+        if (retractionCorrectsFigure(root, figure)) {
+            retracted_count.* += 1;
+            continue;
+        }
+        try offenders.append(allocator, figure);
+    }
+}
+
 test "ledger: every prose residency figure appears in the ledger's own table" {
     const allocator = std.testing.allocator;
 
@@ -874,24 +1085,11 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, ledger_text, .{});
     defer parsed.deinit();
 
-    var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
-    defer figures.deinit(allocator);
-    try collectProseFiguresRecursively(allocator, parsed.value, &figures);
-
     var offenders: std.ArrayListUnmanaged(ProseFigure) = .empty;
     defer offenders.deinit(allocator);
+    var figure_count: usize = 0;
     var retracted_count: usize = 0;
-    for (figures.items) |figure| {
-        if (ledgerPublishesFigure(parsed.value, figure.bytes, figure.working_set)) continue;
-        // Not a figure the ledger's table publishes. Admissible only if
-        // the sentence CORRECTS it in place — the retraction discipline,
-        // mechanised. See `windowCorrectsFigure`.
-        if (windowCorrectsFigure(parsed.value, figure.text, figure.offset, figure.working_set)) {
-            retracted_count += 1;
-            continue;
-        }
-        try offenders.append(allocator, figure);
-    }
+    try auditLedgerProse(allocator, parsed.value, &offenders, &figure_count, &retracted_count);
 
     if (offenders.items.len != 0) {
         std.debug.print(
@@ -900,8 +1098,10 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
                 "and do not correct themselves in place. A verdict sentence is a published\n" ++
                 "measurement; quoting one run's value beside a table that reduces over three\n" ++
                 "is how round 9's RSS-03 verdict came to say 1261592 B where its own row\n" ++
-                "said 1278000. To RETRACT a figure rather than assert it, name the figure\n" ++
-                "that supersedes it in the same sentence.\n",
+                "said 1278000. To RETRACT a figure rather than assert it, the sentence must\n" ++
+                "NAME IT AS PRIOR — a retraction marker in the same clause — and name the\n" ++
+                "figure that supersedes it, as a bare figure rather than as an endpoint of a\n" ++
+                "range literal.\n",
             .{offenders.items.len},
         );
         for (offenders.items) |offender| {
@@ -916,8 +1116,214 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // retractions — this document names the figures it withdrew — so a
     // zero there would mean the carve-out never executes, and a rule
     // whose exemption is never taken is untested.
-    try std.testing.expect(figures.items.len >= 2);
+    try std.testing.expect(figure_count >= 2);
     try std.testing.expect(retracted_count >= 1);
+
+    // THE FIGURE CENSUS (round 10), pinned rather than described. The
+    // rejection asked which prose figures passed only because a nearby
+    // range literal or restatement covered them; the answer is published
+    // here as a standing assertion so it cannot quietly change. At this
+    // tree the live subtree carries SIX prose figures: FOUR the ledger's
+    // table publishes directly (1163288 at ws=2 and 1278000 at ws=16, in
+    // each of the RSS-03 verdict and performance.verdict_note), and TWO
+    // unpublished ones — both the stale 1261592 at ws=16, in the CS-10
+    // commit-set summary and in the R9-F1 finding — which are admitted
+    // as retractions and by nothing else.
+    //
+    // Under the round-9 rule those two ALSO passed, but one of them
+    // (the CS-10 summary) had a range token `1261592-1278000` 49 bytes
+    // after the figure, so the round-9 window accepted it on the range's
+    // high end. It survives the corrected rule only because the same
+    // sentence goes on to name 1278000 BARE, 181 bytes out. That is the
+    // distinction the census exists to record: the count of figures whose
+    // admission depended on a range endpoint is ONE, and it is one that
+    // remains admissible for an independent and sufficient reason.
+    try std.testing.expectEqual(@as(usize, 6), figure_count);
+    try std.testing.expectEqual(@as(usize, 2), retracted_count);
+}
+
+test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit" {
+    // THE ROUND-10 FINDING, AS A STANDING CELL, OVER THE REAL SENTENCE.
+    //
+    // Round 9 shipped a mutation cell for this rule, and it passed while
+    // the rule had a hole big enough for the exact defect it was written
+    // for. The reason is that its fixture was SYNTHETIC and short: a
+    // one-clause `"grows monotonically to 1261592 B at ws=16"` with
+    // nothing after it. The real RSS-03 verdict is not that sentence. It
+    // carries, 155 to 244 bytes past the figure, the corrective clause
+    // the round-9 fix added — including the cross-run RANGE token
+    // `1261592-1278000`. Reverting only the headline figure therefore put
+    // the substring `1278000` inside the window, and the round-9 rule
+    // accepted a range endpoint as the correcting figure.
+    //
+    // So this cell plants the defect in the REAL string, read from the
+    // shipped ledger, and runs it through the SHIPPED audit. A fixture
+    // that cannot carry the adjacent range text cannot observe this
+    // defect class, which is why the cell below is written against the
+    // document rather than against a literal.
+    const allocator = std.testing.allocator;
+
+    const ledger_text = try readBuildRootFile(allocator, ledger_path);
+    defer allocator.free(ledger_text);
+
+    // BASELINE FIRST, so a failure below is attributable to the PLANT.
+    // If the shipped tree is itself drifted, the standing cell above is
+    // the one with the real diagnosis; this cell must say so rather than
+    // report its own mutation as a regression.
+    var clean = try std.json.parseFromSlice(std.json.Value, allocator, ledger_text, .{});
+    defer clean.deinit();
+    var clean_offenders: std.ArrayListUnmanaged(ProseFigure) = .empty;
+    defer clean_offenders.deinit(allocator);
+    var clean_figures: usize = 0;
+    var clean_retracted: usize = 0;
+    try auditLedgerProse(
+        allocator,
+        clean.value,
+        &clean_offenders,
+        &clean_figures,
+        &clean_retracted,
+    );
+    if (clean_offenders.items.len != 0) {
+        std.debug.print(
+            "\nThe SHIPPED ledger already fails the prose rule ({d} offender(s)), so this\n" ++
+                "mutation cell cannot measure its own plant. The standing cell\n" ++
+                "\"every prose residency figure appears in the ledger's own table\" carries\n" ++
+                "the real diagnosis — fix that first.\n",
+            .{clean_offenders.items.len},
+        );
+        return error.ShippedLedgerAlreadyDrifted;
+    }
+    // A rule that failed both ways would be unusable: the corrected tree
+    // passes, with both genuine retractions admitted.
+    try std.testing.expectEqual(@as(usize, 2), clean_retracted);
+
+    // THE PLANT, on the real bytes: revert ONLY the RSS-03 verdict's
+    // headline figure. The corrective clause stays intact and the
+    // retained-bytes map is untouched — exactly the mutation the round-10
+    // critics ran.
+    //
+    // The phrase occurs TWICE in the shipped document — once in the
+    // RSS-03 verdict and once in `performance.verdict_note`, which
+    // restates it — and this cell plants into the FIRST, the verdict.
+    // The count is asserted so that a document which grows or loses a
+    // restatement fails here rather than silently changing which sentence
+    // is under test.
+    const shipped_headline = "grows monotonically to 1278000 B at ws=16";
+    const planted_headline = "grows monotonically to 1261592 B at ws=16";
+    var headline_occurrences: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, ledger_text, scan, shipped_headline)) |found| {
+        headline_occurrences += 1;
+        scan = found + shipped_headline.len;
+    }
+    if (headline_occurrences != 2) {
+        std.debug.print(
+            "\nThe RSS-03 verdict headline this cell plants into occurs {d} time(s) in {s},\n" ++
+                "expected 2 (the verdict and performance.verdict_note). That is a real change\n" ++
+                "to the subject under test, not a formatting drift: re-derive the plant from\n" ++
+                "the current sentences rather than deleting the cell.\n",
+            .{ headline_occurrences, ledger_path },
+        );
+        return error.ShippedVerdictHeadlineNotFound;
+    }
+    const headline_position = std.mem.indexOf(u8, ledger_text, shipped_headline).?;
+
+    const planted_text = try allocator.dupe(u8, ledger_text);
+    defer allocator.free(planted_text);
+    @memcpy(
+        planted_text[headline_position .. headline_position + planted_headline.len],
+        planted_headline,
+    );
+
+    var planted = try std.json.parseFromSlice(std.json.Value, allocator, planted_text, .{});
+    defer planted.deinit();
+
+    // THE MAP IS UNTOUCHED, so the table arm cannot be what fails: the
+    // ledger still publishes 1278000 at ws=16 and the planted figure is
+    // still unpublished. Establishing this HERE is what makes the failure
+    // below attributable to the prose rule alone.
+    try std.testing.expect(ledgerPublishesFigure(planted.value, 1278000, 16));
+    try std.testing.expect(!ledgerPublishesFigure(planted.value, 1261592, 16));
+
+    var offenders: std.ArrayListUnmanaged(ProseFigure) = .empty;
+    defer offenders.deinit(allocator);
+    var figure_count: usize = 0;
+    var retracted_count: usize = 0;
+    try auditLedgerProse(allocator, planted.value, &offenders, &figure_count, &retracted_count);
+
+    // THE PLANT IS CAUGHT, and caught as ONE offender: the verdict
+    // headline. The two genuine retractions elsewhere in the document are
+    // still admitted, so this is not a rule that fails everything.
+    if (offenders.items.len != 1) {
+        std.debug.print(
+            "\nROUND-10 REGRESSION: the planted RSS-03 verdict figure produced {d} offender(s),\n" ++
+                "expected exactly 1. This is the defect the round-10 critics found: the\n" ++
+                "retraction carve-out admitted a stale figure because the corrective clause's\n" ++
+                "RANGE token `1261592-1278000` put the substring `1278000` inside the byte\n" ++
+                "window. Proximity is not a syntactic relation.\n",
+            .{offenders.items.len},
+        );
+        for (offenders.items) |offender| {
+            std.debug.print("  offender: {d} B at ws={d}\n", .{ offender.bytes, offender.working_set });
+        }
+        return error.PlantedProseFigureNotCaught;
+    }
+    try std.testing.expectEqual(@as(u64, 1261592), offenders.items[0].bytes);
+    try std.testing.expectEqual(@as(u64, 16), offenders.items[0].working_set);
+    try std.testing.expectEqual(@as(usize, 2), retracted_count);
+
+    // AND IT IS CAUGHT FOR THE RIGHT REASON. The planted sentence has no
+    // retraction marker in the figure's own clause — the corrective
+    // clause's `said` is past a `;` — while the range-endpoint 1278000
+    // that the round-9 rule accepted IS still there in the window. Both
+    // halves are asserted so the cell cannot pass on a rule that happened
+    // to reject for some other cause.
+    const offender = offenders.items[0];
+    try std.testing.expect(sentenceNamesFigureAsPrior(
+        offender.text,
+        offender.figure_start,
+        offender.match_end,
+    ) == null);
+    try std.testing.expect(bareReplacementInWindow(
+        planted.value,
+        offender.text,
+        offender.match_end,
+        offender.working_set,
+    ) == null);
+    // THE LAUNDERING TOKEN IS STILL THERE, AND STILL REACHABLE. This is
+    // the assertion that fails if someone "fixes" the rule by shrinking
+    // the window instead of anchoring the relation — and it is stated as
+    // the round-9 scan actually behaved, which is the only honest form.
+    //
+    // The window is 240 bytes and the range token `1261592-1278000`
+    // starts at +229, so the window's last byte falls INSIDE the high
+    // end's digit run: the window text ends `...a 1261592-127`. That did
+    // not save the round-9 rule. Its scan admitted any digit run whose
+    // FIRST digit lay within the window and then read the run to its end
+    // WITHOUT re-checking the bound, so a `1278000` beginning at +237
+    // was parsed whole and accepted. Both facts are pinned: the high
+    // end begins inside the window, and it extends past it.
+    const window_end = @min(offender.text.len, offender.match_end + retraction_window_bytes);
+    const window = offender.text[offender.match_end..window_end];
+    const range_low_end = std.mem.indexOf(u8, window, "1261592-127") orelse
+        return error.LaunderingRangeTokenNotFound;
+    const high_end_start = range_low_end + "1261592-".len;
+    try std.testing.expect(high_end_start < window.len);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        offender.text[offender.match_end + high_end_start ..],
+        "1278000",
+    ));
+    // ... and it runs past the window's end, which is why a
+    // window-narrowing "fix" cannot close this.
+    try std.testing.expect(high_end_start + "1278000".len > window.len);
+
+    // THE PLANT IS THE ONLY DIFFERENCE. One more figure than the clean
+    // tree carries offenders, and the same two retractions survive: the
+    // corrected rule rejects the plant WITHOUT rejecting the discipline
+    // the carve-out exists to protect.
+    try std.testing.expectEqual(clean_figures, figure_count);
+    try std.testing.expectEqual(clean_retracted, retracted_count);
 }
 
 test "doc drift: a planted drift in a doc table is caught by the shipped audit" {
@@ -1184,13 +1590,20 @@ test "ledger drift: a planted median mismatch and a planted prose figure are bot
 
     // THE CARVE-OUT IS NOT AN ESCAPE HATCH. The bare sentence above —
     // an unpublished figure asserted with nothing to correct it — is
-    // still an offender.
-    try std.testing.expect(!windowCorrectsFigure(
+    // still an offender, and it fails BOTH conditions: no retraction
+    // marker names it as prior, and no replacement follows it.
+    try std.testing.expect(!retractionCorrectsFigure(corrected_parsed.value, figures.items[0]));
+    try std.testing.expect(sentenceNamesFigureAsPrior(
+        figures.items[0].text,
+        figures.items[0].figure_start,
+        figures.items[0].match_end,
+    ) == null);
+    try std.testing.expect(bareReplacementInWindow(
         corrected_parsed.value,
         figures.items[0].text,
-        figures.items[0].offset,
+        figures.items[0].match_end,
         figures.items[0].working_set,
-    ));
+    ) == null);
 }
 
 test "ledger prose: a retraction passes, and every weaker form of it still fails" {
@@ -1243,6 +1656,55 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
             .corrected = false,
             .note = "1278000 appears only INSIDE a longer number; digit runs are matched whole",
         },
+
+        // ROUND 10. The cases above all vary the REPLACEMENT half. Every
+        // one of them also happens to carry a retraction marker, so the
+        // round-9 rule could pass them all while having no marker
+        // condition at all. These vary the OTHER half, and pin the two
+        // ways round 10's plant laundered itself.
+        .{
+            .text = "the row grows monotonically to 1261592 B at ws=16 (the MEDIAN OF THE " ++
+                "THREE RUNS' medians, which its own table publishes; the round-8 verdict " ++
+                "said 1261592, the low end of a 1261592-1278000 cross-run range)",
+            .corrected = false,
+            .note = "ROUND 10'S PLANT, in miniature: the figure is ASSERTED in its own clause " ++
+                "and the only nearby 1278000 is the high end of a range describing a " ++
+                "different figure. Proximity is not a relation.",
+        },
+        .{
+            .text = "the round-8 text said 1261592 B at ws=16 — the low end of a 1261592-1278000 " ++
+                "cross-run range",
+            .corrected = false,
+            .note = "marker present, but the replacement appears ONLY as a range endpoint; a " ++
+                "range names a spread, not the value that supersedes",
+        },
+        .{
+            .text = "the round-8 text said 1261592 B at ws=16 — the low end of a 1261592-1278000 " ++
+                "cross-run range; the median of medians is 1278000",
+            .corrected = true,
+            .note = "the shape BOTH real retractions in this ledger use: the range is stated " ++
+                "AND the replacement is then named bare, so the scan must continue past a " ++
+                "rejected endpoint rather than stop at it",
+        },
+        .{
+            .text = "the row grows to 1261592 B at ws=16. The round-8 verdict is retracted; " ++
+                "the median is 1278000",
+            .corrected = false,
+            .note = "the marker and the replacement are BOTH there, but on the far side of a " ++
+                "full stop — a later clause's retraction does not retract this assertion",
+        },
+        .{
+            .text = "the row grows to 1261592 B at ws=16 — the median is 1278000",
+            .corrected = false,
+            .note = "a replacement with no marker: the sentence never says this figure was " ++
+                "ever claimed, so it reads as two competing assertions rather than a retraction",
+        },
+        .{
+            .text = "the already-restated 1261592 B at ws=16 stands, and 1278000 is elsewhere",
+            .corrected = false,
+            .note = "markers are matched WHOLE-WORD: 'already' does not contain the marker " ++
+                "'read', and 'restated' does not contain 'stated'",
+        },
     };
 
     for (cases) |case| {
@@ -1257,16 +1719,53 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
             figures.items[0].bytes,
             figures.items[0].working_set,
         ));
-        const corrected = windowCorrectsFigure(
-            parsed.value,
-            figures.items[0].text,
-            figures.items[0].offset,
-            figures.items[0].working_set,
-        );
+        const corrected = retractionCorrectsFigure(parsed.value, figures.items[0]);
         if (corrected != case.corrected) {
             std.debug.print("\nretraction case misjudged ({s}): {s}\n", .{ case.note, case.text });
             return error.RetractionRuleMisjudged;
         }
+    }
+
+    // BOTH HALVES ARE LOAD-BEARING, pinned INDEPENDENTLY. A conjunction
+    // whose second term never decides anything is a conjunction in name
+    // only, so each condition is exercised on a case the other one passes.
+    {
+        // Marker yes, bare replacement no -> the replacement half decides.
+        const marker_only = "the round-8 text said 1261592 B at ws=16, a 1261592-1278000 range";
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, marker_only, &figures);
+        try std.testing.expect(sentenceNamesFigureAsPrior(
+            figures.items[0].text,
+            figures.items[0].figure_start,
+            figures.items[0].match_end,
+        ) != null);
+        try std.testing.expect(bareReplacementInWindow(
+            parsed.value,
+            figures.items[0].text,
+            figures.items[0].match_end,
+            figures.items[0].working_set,
+        ) == null);
+        try std.testing.expect(!retractionCorrectsFigure(parsed.value, figures.items[0]));
+    }
+    {
+        // Bare replacement yes, marker no -> the marker half decides.
+        const replacement_only = "the row grows to 1261592 B at ws=16, while 1278000 is the median";
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, replacement_only, &figures);
+        try std.testing.expect(sentenceNamesFigureAsPrior(
+            figures.items[0].text,
+            figures.items[0].figure_start,
+            figures.items[0].match_end,
+        ) == null);
+        try std.testing.expect(bareReplacementInWindow(
+            parsed.value,
+            figures.items[0].text,
+            figures.items[0].match_end,
+            figures.items[0].working_set,
+        ) != null);
+        try std.testing.expect(!retractionCorrectsFigure(parsed.value, figures.items[0]));
     }
 
     // THE WINDOW IS BOUNDED, IN ABSOLUTE TERMS. Checked before the
@@ -1285,14 +1784,24 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
     // DISTANCE MATTERS. The same correcting figure, pushed past the
     // window by filler, no longer retracts — otherwise an unrelated
     // number several claims away could launder a stale figure.
-    const far = "1261592 B at ws=16." ++ ("x" ** (retraction_window_bytes + 8)) ++ "1278000";
+    const far = "the text said 1261592 B at ws=16, " ++
+        ("x " ** (retraction_window_bytes / 2 + 8)) ++ "1278000";
     var far_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
     defer far_figures.deinit(allocator);
     try collectProseFigures(allocator, far, &far_figures);
-    try std.testing.expect(!windowCorrectsFigure(
+    // The MARKER condition holds here (the filler carries no clause
+    // terminator, so `said` is in the same clause) — so it is the
+    // DISTANCE that decides, which is what this cell claims to test.
+    try std.testing.expect(sentenceNamesFigureAsPrior(
+        far_figures.items[0].text,
+        far_figures.items[0].figure_start,
+        far_figures.items[0].match_end,
+    ) != null);
+    try std.testing.expect(bareReplacementInWindow(
         parsed.value,
         far_figures.items[0].text,
-        far_figures.items[0].offset,
+        far_figures.items[0].match_end,
         far_figures.items[0].working_set,
-    ));
+    ) == null);
+    try std.testing.expect(!retractionCorrectsFigure(parsed.value, far_figures.items[0]));
 }
