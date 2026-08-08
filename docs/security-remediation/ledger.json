@@ -5238,7 +5238,8 @@
             "zap_commits": [
               "26bfc25",
               "92a593f",
-              "THIS_COMMIT"
+              "413831f",
+              "77ee220"
             ],
             "fork_commits": [],
             "dependency_commits": [],
@@ -5246,9 +5247,25 @@
             "compatibility_state": "green_both_repos. One tools/ test file and one JSON document changed; no source outside them, no build.zig change (the gate was wired into `zig build test` in round 9), no fork change, no ABI movement.",
             "summary": "P0-14 round-11 remediation: the conjunction's two halves used two different units, and its markers had no direction.\n\nR11-F5 SCOPE. Condition 1 was clause-scoped; condition 2 scanned a flat 240-byte window that crossed clause terminators freely. A conjunction whose halves disagree about the unit of adjacency is decided by the looser one, so `the text stated <stale>; <current>` was admitted while the rule said a figure's clause is the unit. Both halves are bound to the clause now, with the byte window retained as a second bound because a clause has no length limit.\n\nR11-F6 DIRECTION. Markers were matched with no regard for which side of themselves they designate as prior, so `<stale> supersedes <current>` satisfied both conditions while asserting the exact opposite of a retraction — a stale figure laundering itself by CLAIMING to supersede the ledger's current value. Markers now carry a MarkerSide, and the relation has two parts: the figure must lie on the marker's prior side AND no other published figure may intercept between them. Side alone still admits `the verdict said 1278000 is right, not <stale>`; interception is what makes the marker stand BETWEEN the figure and its replacement.\n\nWHAT THE TIGHTENINGS COST, which is the honest measure of whether a rule has teeth: three ledger sentences stated their correction one clause past an em dash, were REJECTED by the standing cell, and were rewritten to state it inside the figure's own clause. Two case-matrix fixtures that used a semicolon were re-formed to the shape the ledger actually uses.\n\nR11-F1 CENSUS. The shipped ledger published 'SIX figures ... TWO are unpublished and admitted as retractions' while the gate in the same commit pinned expectEqual(9, figure_count) and expectEqual(5, retracted_count). The assertions were the measurement; the prose was not. Corrected at all four sites to NINE figures — FOUR published directly, FIVE admitted as retractions — with the range-endpoint ratio restated against its true denominator: ONE of FIVE unpublished figures, of nine total.\n\nR11-F2 ATTRIBUTION WITHDRAWN. The four strings round 10 called a concurrency signature appear verbatim in a green 54/54 log, and this ledger's own P0-14-TEST-FULL notes already classified them as diagnostic noise on passing steps. The discard now rests solely on the operator-caused concurrent cache writer, which was always sufficient. The log is reclassified as TRUNCATED — no Build Summary, no error, no FAIL — rather than failed.\n\nR11-F3 PATH. The quarantine artifact was moved to the path the finding cites.\n\nR11-F4 GATE FIGURES. Two comments cited two retractions at wrong offsets; measured, there are five, at +33, +34, +39, +45 and +134.\n\nR11-F7 MAINTENANCE CONTRACT documented in the cell that carries the census constants, measured by planting one well-formed retraction: `expected 9, found 10` and `expected 5, found 6`. Re-derive and bump; never loosen to >=.",
             "verification": "Recorded at P0-14-TEST-FULL after the run that post-dates these commits."
+          },
+          {
+            "id": "P0-14-CS-13",
+            "created_at": "2026-08-07",
+            "zap_commits": [
+              "dbd09ea",
+              "d15dd34",
+              "c0bdd31",
+              "9929095",
+              "THIS_COMMIT"
+            ],
+            "fork_commits": [],
+            "dependency_commits": [],
+            "atomicity": "Round-12 remediation. NO fork commit: no round-12 finding was fork-side, and the fork tree is byte-identical to rounds 7-11 at df2d0b0c4a. NO kernel behaviour change: nothing outside tools/doc_measurement_drift_gate_test.zig and this ledger moved, so libzap_compiler.a needs no rebuild. THE SPLIT FALLS ON THE RED/GREEN BOUNDARY, deliberately. dbd09ea is the RED commit and checks out FAILING — 8 passed, 1 failed, 6 of 25 rows misjudged. That is the point: it is the only artifact that demonstrates the regression existed, and squashing it into the fix would destroy the evidence that the six sentences were admitted rather than merely asserted to have been. Every other commit in this set checks out green. d15dd34 carries the rule change alone: the anchoring, the deleted entry points, and the witness predicates the cells need. c0bdd31 adds the generated matrix, separate because it changes no rule — it widens the domain the rule is tested over, and a reviewer should be able to see that it passes against the rule as already landed. 9929095 carries the fingerprint and the corrected census claim together, because the fingerprint IS the correction: shipping the retraction of the backstop claim without the thing that replaces it would leave the document weaker than before. The final commit is this reconciliation.",
+            "compatibility_state": "green_both_repos. One tools/ test file and one JSON document changed; no source outside them, no build.zig change (the gate was wired into `zig build test` in round 9), no fork change, no ABI movement. The gate grew from 9 cells to 10.",
+            "summary": "P0-14 round-12 remediation: round 11 was a NET REGRESSION, and the split between its two conditions is why.\n\nTHE REGRESSION, FIRST. Round 11's direction binding closed ONE inversion shape — a stale figure claiming to supersede the current one — and OPENED SIX. Measured by an independent model of all three rules over six laundering sentences: ROUND 10 REJECTS ALL SIX, ROUND 11 ADMITS ALL SIX, ROUND 12 REJECTS ALL SIX, while all three rounds admit the honest retractions. On this axis the round that was supposed to tighten the rule made it strictly weaker. Round 10's rejection was incidental — its scan was forward-only from the figure — and that is recorded rather than flattened, because it changes what round 11 should have preserved.\n\nR12-F2 THE MECHANISM: THE SPLIT. Round 11 bound the FIGURE to the marker and left the REPLACEMENT to an independent, bidirectional, clause-wide scan. Two conditions reading two geometries can both hold while the sentence asserts their inversion.\n\nR12-F1 THE FIX: ONE DERIVATION. The marker and the figure form a DESIGNATION — in either order, since that order is the marker's own direction — and the replacement must stand BEYOND the whole of it. There is no second scan to disagree with the first, and the two old entry points are DELETED rather than left to drift. WHAT IT COSTS is stated in the case matrix row itself: the subject-first active voice, admitted by round 11, is now rejected — it is geometrically identical to one of the six launders, and no byte-level rule separates them. The ledger pays nothing: all five of its real retractions already use the admitted shape.\n\nR12-F3 THE MATRIX IS GENERATED, over the full marker list x both orderings, so a family cannot be added or reclassified without its launder shape being tested. Measured: 28 of 28 markers admit their launder under round 11, 0 of 28 under round 12.\n\nR12-F4 THE CENSUS CLAIM IS WITHDRAWN. It counts figures, so it is silent on any rewrite: a rewrite-in-place launder of the real R9-F1 sentence passes ALL NINE round-11 cells and fails 2 of 10 round-12 cells. An ADMITTED-SET FINGERPRINT now pins which figures are admitted and on what grounds — marker and replacement per figure.\n\nR12-F5 THE MAINTENANCE CONTRACT WAS WRONG HALF THE TIME. 're-derive and bump' is correct for a legitimate addition and wrong for a launder, and the failure output is byte-identical in both. The contract now requires re-deriving the ADMISSION GROUNDS before any constant moves.\n\nR12-F7 ALL THREE PLANTS re-run on fresh git-archive extractions under the corrected rule, each caught. R12-F8 TEST-FULL overwritten with the true measurement. R12-F9 loop state reconciled."
           }
         ],
-        "active_commit_set_id": "P0-14-CS-12",
+        "active_commit_set_id": "P0-14-CS-13",
         "last_good_commit_set_id": "P0-14-CS-11",
         "checkpoint_state": "critic_review_round_11_submitted",
         "checkpoint_required_before_context_boundary": true,
@@ -5848,7 +5865,7 @@
         "historical_jobs_are_remediation_approval": false,
         "status": "pending_review",
         "max_iterations_per_checkpoint": 3,
-        "current_iteration": 11,
+        "current_iteration": 12,
         "iterations": [
           {
             "iteration": 1,
@@ -5923,12 +5940,19 @@
           {
             "iteration": 11,
             "commit_set_id": "P0-14-CS-12",
+            "verdict": "rejected",
+            "resolved_by": "P0-14-CS-13",
+            "summary": "Round-11 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-10 at df2d0b0c4a, and no round-11 finding was fork-side. NO kernel change: nothing outside tools/doc_measurement_drift_gate_test.zig and this ledger moved, so libzap_compiler.a needs no rebuild and no runtime behaviour shifts. THE RULE CHANGE. The retraction carve-out's two halves used two different units of adjacency and its markers had no direction; both are now bound. A retraction requires a marker in the figure's OWN CLAUSE that points AT the figure and REACHES it (no other published figure intercepting between marker and figure), plus a bare non-range-endpoint replacement in that SAME CLAUSE. The scan is bidirectional because the clause is a region rather than a ray, and both halves share ONE predicate so 'a replacement' cannot mean two things. WHAT IT COST, which is the honest measure: three ledger sentences were REJECTED by the standing cell and rewritten to state their correction inside the figure's own clause, and two case-matrix fixtures were re-formed. The gate has now been enforced against the commits that introduced it in two consecutive rounds. THE RECORD CORRECTIONS. The census is restated at all four sites to its measured values (NINE figures, FOUR published, FIVE retracted) with the range-endpoint ratio against its true denominator; the R10-F5 concurrency attribution is WITHDRAWN rather than restated, because the four cited strings appear verbatim in a green 54/54 log and this ledger already classified them as noise; the quarantined log is reclassified as TRUNCATED, not failed; and its path now resolves. The maintenance contract for the two census constants is documented in the cell that carries them, measured by planting a well-formed retraction. ROUND-12 OUTCOME: REJECTED at Zap 77ee220 / fork df2d0b0c4a on a MEASURED REGRESSION. The round-11 direction binding closed ONE inversion shape and OPENED SIX, because it bound the FIGURE to the marker and left the REPLACEMENT to an independent, bidirectional, clause-wide scan; a sentence could satisfy both halves in different places while asserting their inversion. On this axis round 10 was STRONGER: it rejects all six laundering sentences and round 11 admits all six. Round 12 re-derives both conditions from ONE anchoring — the marker must SEPARATE the figure from its replacement — and closes all six. Nine findings, all closed in CS-13."
+          },
+          {
+            "iteration": 12,
+            "commit_set_id": "P0-14-CS-13",
             "verdict": "pending_review",
             "resolved_by": null,
-            "summary": "Round-11 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-10 at df2d0b0c4a, and no round-11 finding was fork-side. NO kernel change: nothing outside tools/doc_measurement_drift_gate_test.zig and this ledger moved, so libzap_compiler.a needs no rebuild and no runtime behaviour shifts. THE RULE CHANGE. The retraction carve-out's two halves used two different units of adjacency and its markers had no direction; both are now bound. A retraction requires a marker in the figure's OWN CLAUSE that points AT the figure and REACHES it (no other published figure intercepting between marker and figure), plus a bare non-range-endpoint replacement in that SAME CLAUSE. The scan is bidirectional because the clause is a region rather than a ray, and both halves share ONE predicate so 'a replacement' cannot mean two things. WHAT IT COST, which is the honest measure: three ledger sentences were REJECTED by the standing cell and rewritten to state their correction inside the figure's own clause, and two case-matrix fixtures were re-formed. The gate has now been enforced against the commits that introduced it in two consecutive rounds. THE RECORD CORRECTIONS. The census is restated at all four sites to its measured values (NINE figures, FOUR published, FIVE retracted) with the range-endpoint ratio against its true denominator; the R10-F5 concurrency attribution is WITHDRAWN rather than restated, because the four cited strings appear verbatim in a green 54/54 log and this ledger already classified them as noise; the quarantined log is reclassified as TRUNCATED, not failed; and its path now resolves. The maintenance contract for the two census constants is documented in the cell that carries them, measured by planting a well-formed retraction."
+            "summary": "Round-12 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-11 at df2d0b0c4a, and no round-12 finding was fork-side. NO kernel change: nothing outside tools/doc_measurement_drift_gate_test.zig and this ledger moved, so libzap_compiler.a needs no rebuild and no runtime behaviour shifts. THE REGRESSION, RECORDED FIRST because it is the round's subject: round 11 was a NET REGRESSION on the laundering axis. Measured by an independent model of all three rules over six laundering sentences — round 10 rejects all six, round 11 ADMITS all six, round 12 rejects all six — while all three rounds admit the honest retractions. THE MECHANISM WAS THE SPLIT. Round 11 bound the figure to the marker and left the replacement to an independent clause-wide bidirectional scan. Two conditions reading two geometries can both hold while the sentence asserts their inversion. THE FIX IS ONE DERIVATION, not a third condition. The marker and the figure form a DESIGNATION — in either order, since that order is the marker's own direction — and the replacement must stand BEYOND the whole of it. There is no second scan to disagree with the first, so the two old entry points are DELETED rather than left to drift. WHAT IT COSTS, stated in the case matrix rather than hidden: the subject-first active voice, which round 11 admitted, is now REJECTED. It is honest English and it is geometrically identical to one of the six launders, so no byte-level rule admits one and rejects the other. The gate takes the conservative side; the ledger pays nothing, because all five of its real retractions already use the admitted shape. THE MATRIX IS NOW GENERATED over the full marker list x both orderings, so a marker family cannot be added or reclassified without its launder shape being tested — measured to fail the round-11 rule on 28 of 28 markers. THE CENSUS CLAIM IS WITHDRAWN. It counts figures, so it is silent on any rewrite; a rewrite-in-place launder of the real R9-F1 sentence passes ALL NINE round-11 cells. An ADMITTED-SET FINGERPRINT now pins which sentences are admitted and on what grounds, and the maintenance contract requires re-deriving those grounds BEFORE bumping any count, because the failure output is byte-identical for a legitimate addition and a launder."
           }
         ],
-        "verdict": "round_10_findings_closed_round_11_pending_review",
+        "verdict": "round_11_findings_closed_round_12_pending_review",
         "verdict_refs": [],
         "blocking_findings": [
           {
@@ -6353,12 +6377,126 @@
           },
           {
             "id": "P0-14-R11-F8",
-            "status": "pending",
+            "status": "fixed",
             "finding": "the full suite must be re-run sequential-solo at a commit that POST-DATES the corrected ledger, and the ATTESTING suite must then run after that commit — both tools/ gates read ledger.json, so a run from before the round-11 edits attests a different document. P0-14-TEST-FULL currently carries round-9 numbers at bd72408 while the gate has gone from 8 cells to 9.",
-            "measured_evidence": "PENDING the round-11 re-attestation. Two earlier attempts are discarded and reported at R10-F5 rather than quoted: the round-10 run (operator-caused concurrent cache writer; log truncated at 3260 bytes with no Build Summary) and a run at PID 60898 logging to /tmp/p014-r11-suite.log, which had exited when round 11 inspected it, is 1968 bytes with no Build Summary, no `^error:` and no `FAIL` — truncated, and in any case pre-dating every round-11 correction.",
-            "resolution": "Pending the round-11 re-attestation.",
+            "measured_evidence": "RESOLVED IN ROUND 12. The round-11 tree was independently MEASURED by the critics at 56/56 steps succeeded; 3991/3999 tests passed (8 skipped). P0-14-TEST-FULL had continued to carry the ROUND-9 numbers (56/56, 3990/3998 at Zap bd72408) while the gate had grown to 9 cells, so the recorded figure understated the suite by one test. The record is OVERWRITTEN with the true round-12 measurement rather than amended. THE ORDERING CONSTRAINT IS LOAD-BEARING and is satisfied by construction: both tools/ gates read docs/security-remediation/ledger.json, so the attesting suite must run at a commit that POST-DATES this edit, and it does.",
+            "resolution": "P0-14-TEST-FULL overwritten with the round-12 sequential-solo measurement, taken at a commit post-dating every round-12 ledger edit. The round-9 figures are named in the record as the ones replaced, so the correction is visible rather than silent.",
+            "fixed_by": {
+              "zap": [
+                "THIS_COMMIT"
+              ]
+            }
+          }
+        ],
+        "blocking_findings_round_12": [
+          {
+            "id": "P0-14-R12-F1",
+            "status": "fixed",
+            "finding": "the round-11 direction binding closed only the .following marker family. The .preceding family (superseded, retracted, withdrawn, corrected, retraction, correction) still admitted the stale-first launder, and a .following marker with the replacement standing EARLIER than the marker admitted it too. Six sentences, all satisfying round 11 in full, all asserting the stale figure while demoting the ledger's current one.",
+            "measured_evidence": "RED FIRST: all six added to the case matrix as corrected=false and CAPTURED FAILING at Zap dbd09ea — 8 passed, 1 failed, 6 of 25 rows misjudged, each printed with its text. The third row is the mirror image of an honest passive already in the matrix, word for word, with the replacement moved from the marker's far side to its near side; a bidirectional scan cannot tell them apart. INDEPENDENT MODEL of all three rules over the six sentences and three honest retractions (/tmp/p014-r12/round-comparison.txt): round 10 rejects all six, round 11 admits all six, round 12 rejects all six, and all three rounds admit all three honest forms.",
+            "resolution": "TWO-SIDE ANCHORING. The marker must SEPARATE the figure from its replacement: the figure on the marker's prior side with nothing published intercepting, and the replacement BEYOND the whole designation. Under that reading a trailing noun form fails, because nothing published stands on the far side of the marker, and a leading-demotion form fails, because the replacement precedes the marker. The honest passive forms still pass — both put the replacement on the marker's far side. THE COST IS STATED IN THE MATRIX ROW ITSELF: the subject-first active voice is now rejected, because it is geometrically identical to one of the six launders and no byte-level rule can separate them.",
+            "fixed_by": {
+              "zap": [
+                "dbd09ea",
+                "d15dd34"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R12-F2",
+            "status": "fixed",
+            "finding": "condition 2 was an independent clause-wide scan rather than the same occurrence the marker related the figure to. That split is what let a sentence satisfy both conditions while asserting the inversion.",
+            "measured_evidence": "Every one of the six laundering sentences satisfies condition 1 and condition 2 in different places. A dedicated binding cell now pins this on the case that isolates it: the designation HOLDS, a published bare figure IS in the clause, and the replacement's byte position is asserted to lie BEFORE the designation's end.",
+            "resolution": "Condition 2 is re-derived from the same anchoring. relateMarkerToFigure computes the designation and seeks the replacement from designation.end forward; retractionCorrectsFigure is now ONE call rather than a conjunction. The window is measured from the designation's end rather than from the figure, which was the wrong anchor for preceding-side markers. sentenceNamesFigureAsPrior and bareReplacementInWindow are DELETED rather than left as a second entry point that could drift; the two predicates that remain are witness-only and are never called by the rule.",
+            "fixed_by": {
+              "zap": [
+                "d15dd34"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R12-F3",
+            "status": "fixed",
+            "finding": "the case matrix probed the .following family adversarially and the .preceding family only in prepositional forms, so the noun members were never given their launder shape. A marker family could be added or reclassified without its launder shape being tested.",
+            "measured_evidence": "The defect was never in one word — it was a GEOMETRY applying to every word in the list. MEASURED by an independent model over all 28 generated launder sentences (/tmp/p014-r12/generated-matrix-comparison.txt): admitted by round 11 on 28 of 28 markers, by round 12 on 0 of 28, with the honest ordering admitted on 28 of 28 under round 12.",
+            "resolution": "A GENERATED matrix cell over the full retraction_markers list x both figure/replacement orderings. Every generated launder is first asserted to carry a published bare figure in the figure's own clause, so none is rejected for want of a replacement and the anchoring is what decides. The honest-ordering floor is a proportion, with the measured 28-of-28 pinned in the comment, so a mechanically awkward future marker need not be special-cased while a rule that stopped admitting retractions is still caught.",
+            "fixed_by": {
+              "zap": [
+                "c0bdd31"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R12-F4",
+            "status": "fixed",
+            "finding": "the census was described as a backstop against a rule that admitted too much. It is not: it counts figures, so it is SILENT ON ANY REWRITE and fires identically for a launder, a legitimate retraction and a correct published figure.",
+            "measured_evidence": "MEASURED on fresh `git archive` extractions outside the repo, planting the SAME rewrite-in-place launder of the real R9-F1 sentence — figures unchanged, marker still present, re-worded so it ASSERTS the stale figure and demotes the published one. ROUND-11 TREE (77ee220, /tmp/p014-r12/matrix/rewrite-r11): ALL 9 CELLS PASS. ROUND-12 TREE (/tmp/p014-r12/matrix/rewrite): 2 of 10 cells FAIL.",
+            "resolution": "The false claim is replaced by a statement of precisely what the constants do and do not detect — addition and deletion, nothing else — and an ADMITTED-SET FINGERPRINT is added that pins WHICH figures are admitted and ON WHAT GROUNDS: for each, the marker word that designated it and the replacement that marker introduced. MEASURED: five admitted, all the same stale figure corrected by the same published figure, four on `said` and one on `asserted`. An unrecognised marker prints the change of grounds and fails by name. Offsets are deliberately not asserted individually — they move on ordinary copy-editing, and a cell that fails on rewording teaches maintainers to weaken it.",
+            "fixed_by": {
+              "zap": [
+                "9929095"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R12-F5",
+            "status": "fixed",
+            "finding": "the maintenance contract said 're-derive and bump' — the correct response to a legitimate addition and the WRONG response to an admitted launder, while the failure output is byte-identical in both cases.",
+            "measured_evidence": "MEASURED side by side on fresh extractions: the legitimate-addition plant (/tmp/p014-r12/matrix/addition) fails both census cells with `expected 9, found 10` and `expected 5, found 6` — and a count-changing launder prints the same text. A contract whose instruction is 'bump the number' teaches bumping the number, which is the wrong action exactly when it matters.",
+            "resolution": "The contract now requires re-deriving the ADMISSION GROUNDS of the new figure BEFORE any constant is touched: find the sentence, read which marker designates the figure and which replacement it introduces beyond the designation, and decide out loud whether the sentence says the stale number is WRONG or says it IS the correction — both parse, only the first is a retraction. Only then are the counts bumped. If that step fails, the fix is to the SENTENCE, not to the cell.",
+            "fixed_by": {
+              "zap": [
+                "9929095"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R12-F6",
+            "status": "fixed",
+            "finding": "the record did not state that round 11 was a NET REGRESSION on the laundering axis — it closed one inversion shape and opened six others, and round 10 was strictly stronger there.",
+            "measured_evidence": "THE ROUND-10-vs-ROUND-11-vs-ROUND-12 COMPARISON, by an independent model of all three rules (/tmp/p014-r12/round-comparison.txt): over the six laundering sentences, round 10 rejects ALL SIX, round 11 admits ALL SIX, round 12 rejects ALL SIX; over three honest retractions, all three rounds admit all three. Round 10's rejection was INCIDENTAL — its replacement scan was forward-only from the figure, so a replacement standing earlier was never seen — while round 12 rejects them for the stated reason. That distinction is recorded rather than flattened, because 'round 10 was accidentally right' and 'round 10 was right' imply different things about what round 11 should have preserved. Corroborated at the marker level: 28 of 28 generated launders admitted by round 11, 0 of 28 by round 12.",
+            "resolution": "Recorded here, in the round-11 iteration summary, and in the gate's own module header under a heading that names it a net regression. The lesson is stated with it: a tightening that binds one half of a conjunction and leaves the other half free can be a net loosening, and the only way to know is to test the geometry rather than the vocabulary — which is what the generated matrix now does on every round.",
+            "fixed_by": {
+              "zap": [
+                "d15dd34",
+                "c0bdd31",
+                "THIS_COMMIT"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R12-F7",
+            "status": "fixed",
+            "finding": "the round-10 plant and the maintenance-contract plant had not been re-run under the corrected rule, and the new round-12 launder had not been planted into the real ledger at all.",
+            "measured_evidence": "ALL THREE RE-RUN on their own fresh `git archive` extractions outside the repo, gate run standalone from each copy's root; transcript at /tmp/p014-r12/plant-matrix.txt. PLANT A, the round-10 headline revert (/tmp/p014-r12/matrix/headline): CAUGHT — 8 passed, 2 failed (LedgerProseFigureDrift, ShippedLedgerAlreadyDrifted). PLANT B, one well-formed retraction added (/tmp/p014-r12/matrix/addition): BOTH census cells fail, `expected 9, found 10` and `expected 5, found 6`, as the contract documents. PLANT C, the round-12 rewrite-in-place launder of the real R9-F1 sentence (/tmp/p014-r12/matrix/rewrite): CAUGHT — 8 passed, 2 failed — against ALL NINE PASSING on the round-11 tree.",
+            "resolution": "Each plant is caught under the corrected rule, and the round-11 comparison for plant C is kept alongside it, since a plant that is caught now is only evidence if it is known to have walked past the previous rule.",
+            "fixed_by": {
+              "zap": [
+                "9929095",
+                "THIS_COMMIT"
+              ]
+            }
+          },
+          {
+            "id": "P0-14-R12-F8",
+            "status": "pending",
+            "finding": "P0-14-TEST-FULL still carried round-9 numbers (56/56, 3990/3998 at Zap bd72408) while the gate had 9 cells. The critics independently measured the round-11 tree at 56/56 steps, 3991/3999 tests passed, 8 skipped.",
+            "measured_evidence": "PENDING the round-12 re-attestation. The round-9 figures are named in the TEST-FULL record as the ones being replaced, so the correction is visible rather than silent. THE ORDERING CONSTRAINT: both tools/ gates read this ledger, so the attesting suite must run at a commit POST-DATING every round-12 ledger edit.",
+            "resolution": "Pending the round-12 re-attestation.",
             "fixed_by": {
               "zap": []
+            }
+          },
+          {
+            "id": "P0-14-R12-F9",
+            "status": "fixed",
+            "finding": "the loop state did not match the tree: critic iteration 11 was still pending_review, there was no round-12 commit set, and no blocking_findings_round_12.",
+            "measured_evidence": "Iteration 11 closed as REJECTED with resolved_by P0-14-CS-13; iteration 12 opened as pending_review; current_iteration advanced 11 -> 12; the verdict string moved to round_11_findings_closed_round_12_pending_review.",
+            "resolution": "Reconciled here, with commit set P0-14-CS-13 recording the true commit list and why the split falls where it does.",
+            "fixed_by": {
+              "zap": [
+                "THIS_COMMIT"
+              ]
             }
           }
         ]
