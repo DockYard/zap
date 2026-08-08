@@ -4527,7 +4527,6 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     );
     defer parsed.deinit();
 
-
     var admitted_honest: usize = 0;
     var admitted_launder: usize = 0;
     var launder_failures: usize = 0;
@@ -4649,8 +4648,7 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
             // assertion, because a grouped numeral is invisible to the
             // bare scan in every position.
             const is_respelled = switch (position) {
-                .range_spelled, .group_spelled, .ws_comma_spelled,
-                .pair_comma_spelled, .grouped_after_comma => true,
+                .range_spelled, .group_spelled, .ws_comma_spelled, .pair_comma_spelled, .grouped_after_comma => true,
                 .leading, .interior, .suffixed => false,
             };
             if (is_respelled) {
