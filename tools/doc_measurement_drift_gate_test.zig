@@ -1483,6 +1483,35 @@ fn ledgerPublishesFigure(root: std.json.Value, bytes: u64, working_set: u64) boo
     return false;
 }
 
+/// ONE ADMITTED RETRACTION, with the GROUNDS on which it was admitted.
+///
+/// ## Why the grounds and not just the count
+///
+/// Round 12 found that the census — `expectEqual(9, figure_count)` and
+/// `expectEqual(5, retracted_count)` — is SILENT ON ANY REWRITE. It
+/// counts figures, so re-wording an existing admitted sentence into a
+/// launder leaves both constants at 9 and 5 and every cell passing. The
+/// census fires identically for a launder, a legitimate retraction and a
+/// correct published figure; it detects ADDITION and DELETION, and
+/// nothing else.
+///
+/// So the admitted SET is pinned, not just its size: for each admitted
+/// figure, the marker word that admitted it and the replacement that
+/// marker introduced. A rewrite that turns `<stale>, since superseded,
+/// against a median of <current>` into its launder either stops being
+/// admitted — caught by `retracted_count` — or is admitted on DIFFERENT
+/// grounds, which is what this record makes visible.
+const AdmittedRetraction = struct {
+    bytes: u64,
+    working_set: u64,
+    /// The marker word that designated this figure as prior.
+    marker: []const u8,
+    /// The figure that marker introduced as the replacement.
+    replacement: u64,
+    /// Bytes from the designation's end to the replacement.
+    offset: usize,
+};
+
 /// THE LEDGER-PROSE AUDIT, in exactly one place.
 ///
 /// Shared by the standing cell and by the round-10 plant cell, for the
@@ -1498,6 +1527,7 @@ fn auditLedgerProse(
     offenders: *std.ArrayListUnmanaged(ProseFigure),
     figure_count: *usize,
     retracted_count: *usize,
+    admitted: ?*std.ArrayListUnmanaged(AdmittedRetraction),
 ) !void {
     var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
     defer figures.deinit(allocator);
@@ -1509,9 +1539,23 @@ fn auditLedgerProse(
         if (ledgerPublishesFigure(root, figure.bytes, figure.working_set)) continue;
         // Not a figure the ledger's table publishes. Admissible only if
         // the sentence RETRACTS it in place — names it as prior AND names
-        // its bare replacement. See `retractionCorrectsFigure`.
-        if (retractionCorrectsFigure(root, figure)) {
+        // its bare replacement, in the one geometry. See
+        // `retractionCorrectsFigure`.
+        if (retractionRelationFor(
+            root,
+            figure.text,
+            figure.figure_start,
+            figure.match_end,
+            figure.working_set,
+        )) |relation| {
             retracted_count.* += 1;
+            if (admitted) |list| try list.append(allocator, .{
+                .bytes = figure.bytes,
+                .working_set = figure.working_set,
+                .marker = relation.designation.marker.word,
+                .replacement = relation.replacement,
+                .offset = relation.offset,
+            });
             continue;
         }
         try offenders.append(allocator, figure);
@@ -1528,9 +1572,18 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
 
     var offenders: std.ArrayListUnmanaged(ProseFigure) = .empty;
     defer offenders.deinit(allocator);
+    var admitted: std.ArrayListUnmanaged(AdmittedRetraction) = .empty;
+    defer admitted.deinit(allocator);
     var figure_count: usize = 0;
     var retracted_count: usize = 0;
-    try auditLedgerProse(allocator, parsed.value, &offenders, &figure_count, &retracted_count);
+    try auditLedgerProse(
+        allocator,
+        parsed.value,
+        &offenders,
+        &figure_count,
+        &retracted_count,
+        &admitted,
+    );
 
     if (offenders.items.len != 0) {
         std.debug.print(
@@ -1612,28 +1665,122 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // introduced it in two consecutive rounds, which is a stronger
     // statement about the gate than any of its own fixtures.
     //
-    // ## THE MAINTENANCE CONTRACT FOR THESE TWO CONSTANTS
+    // ## WHAT THE CENSUS DETECTS, AND WHAT IT DOES NOT
     //
-    // These are EXACT equalities, deliberately, and they are the kind
-    // that fails on legitimate work: adding one well-formed retraction to
-    // this ledger — a new finding that quotes the stale figure and names
-    // its replacement — makes BOTH of them fail, with `expected 9, found
+    // ROUND 12 CORRECTED A CLAIM MADE FOR THESE CONSTANTS. They were
+    // described as the backstop that would catch a rule which admitted
+    // too much. THEY ARE NOT, and the counterexample is exact: REWRITE an
+    // existing admitted sentence in place, turning a genuine retraction
+    // into a launder, and `figure_count` stays 9 and `retracted_count`
+    // stays 5. Every cell passes. The census counts FIGURES, so it
+    // detects ADDITION and DELETION and is SILENT ON ANY REWRITE — and it
+    // fires identically for a launder, a legitimate retraction and a
+    // correct published figure, because all three change the count the
+    // same way or not at all.
+    //
+    // So the constants are kept for what they do detect, and the
+    // ADMITTED-SET FINGERPRINT below carries what they cannot: not how
+    // MANY sentences are admitted, but WHICH, and ON WHAT GROUNDS.
+    try std.testing.expectEqual(@as(usize, 9), figure_count);
+    try std.testing.expectEqual(@as(usize, 5), retracted_count);
+
+    // ## THE ADMITTED-SET FINGERPRINT
+    //
+    // For each admitted figure the audit records the MARKER that
+    // designated it as prior and the REPLACEMENT that marker introduced.
+    // A rewrite that turns an admitted sentence into a launder must
+    // either stop being admitted — caught by `retracted_count` above — or
+    // be admitted on DIFFERENT GROUNDS, which is what these assertions
+    // make visible.
+    //
+    // MEASURED, at this tree, over all five:
+    //
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +134
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +34
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +33
+    //   1261592 B at ws=16   marker `asserted`   replacement 1278000   +45
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +39
+    //
+    // Every one is the same stale figure corrected by the same published
+    // figure, which is the substantive claim: this document withdrew ONE
+    // number, and every sentence that mentions it says so.
+    //
+    // The OFFSETS are deliberately NOT asserted individually. They move
+    // whenever a sentence is reworded for reasons that have nothing to do
+    // with the rule, and a cell that fails on ordinary copy-editing
+    // teaches maintainers to weaken it. The FIGURES and the MARKER SET
+    // are asserted, because those cannot change without the document's
+    // meaning changing.
+    try std.testing.expectEqual(@as(usize, 5), admitted.items.len);
+    var marker_said: usize = 0;
+    var marker_asserted: usize = 0;
+    for (admitted.items) |entry| {
+        try std.testing.expectEqual(@as(u64, 1261592), entry.bytes);
+        try std.testing.expectEqual(@as(u64, 16), entry.working_set);
+        try std.testing.expectEqual(@as(u64, 1278000), entry.replacement);
+        // Every admitted retraction's replacement lies within the window
+        // it is measured against, which is what the constant bounds.
+        try std.testing.expect(entry.offset <= retraction_window_bytes);
+        if (std.mem.eql(u8, entry.marker, "said")) {
+            marker_said += 1;
+        } else if (std.mem.eql(u8, entry.marker, "asserted")) {
+            marker_asserted += 1;
+        } else {
+            std.debug.print(
+                "\nA ledger retraction is admitted on a marker the census does not record: " ++
+                    "`{s}` ({d} B at ws={d}, replacement {d}, +{d}).\n" ++
+                    "That is not necessarily wrong — but it is a CHANGE OF GROUNDS, and the\n" ++
+                    "grounds are what this fingerprint exists to pin. Re-derive the set below\n" ++
+                    "and say why the new marker admits the sentence.\n",
+                .{ entry.marker, entry.bytes, entry.working_set, entry.replacement, entry.offset },
+            );
+            return error.AdmittedRetractionGroundsChanged;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), marker_said);
+    try std.testing.expectEqual(@as(usize, 1), marker_asserted);
+
+    // ## THE MAINTENANCE CONTRACT
+    //
+    // The counts are EXACT equalities, deliberately, and they are the
+    // kind that fails on legitimate work: adding one well-formed
+    // retraction to this ledger makes BOTH fail, with `expected 9, found
     // 10` and `expected 5, found 6`. That has been measured, by planting
     // exactly such a sentence.
     //
-    // THE CORRECT RESPONSE IS TO RE-DERIVE AND BUMP THEM, restating the
-    // paragraph above from the new measurement — which figure was added,
-    // where, and on what grounds it is admitted. The census is a claim
-    // about the document, so a document that changes must restate it.
+    // ROUND 12 CORRECTED THE CONTRACT ITSELF. It previously said "the
+    // correct response is to RE-DERIVE AND BUMP THEM". That is right for
+    // a legitimate addition and WRONG for an admitted launder, and THE
+    // FAILURE OUTPUT IS BYTE-IDENTICAL IN BOTH CASES — `expected 9, found
+    // 10` is what a new honest finding prints and what a laundering
+    // sentence prints. A contract whose instruction is "bump the number"
+    // teaches the maintainer to bump the number, which is precisely the
+    // wrong action half the time.
     //
-    // NEVER LOOSEN THEM to `>=`, and never delete them. A `>=` census
-    // cannot distinguish a retraction that was added from an offender
-    // that was admitted, which is the entire question this cell exists to
-    // answer — and the non-vacuity floors immediately above already carry
-    // the weaker `>=` claim, so a loosened census would assert nothing
-    // the cell did not already assert.
-    try std.testing.expectEqual(@as(usize, 9), figure_count);
-    try std.testing.expectEqual(@as(usize, 5), retracted_count);
+    // THE CORRECT RESPONSE IS TO RE-DERIVE THE ADMISSION GROUNDS OF THE
+    // NEW FIGURE, BEFORE TOUCHING ANY CONSTANT:
+    //
+    //   1. Find the sentence that added the figure.
+    //   2. Read WHY the rule admits it — which marker designates the
+    //      figure as prior, and which replacement that marker
+    //      introduces BEYOND the designation. The fingerprint above
+    //      prints exactly these three fields for every admitted figure;
+    //      the new one must be justifiable in the same terms.
+    //   3. Satisfy yourself the sentence RETRACTS the figure rather than
+    //      ASSERTING it. Say it out loud: does the sentence claim the
+    //      stale number is wrong, or does it claim the stale number is
+    //      the correction? Both parse; only the first is a retraction.
+    //   4. ONLY THEN bump the counts and restate the derivation
+    //      paragraphs above, naming the figure, its location and its
+    //      grounds.
+    //
+    // If step 3 fails, the fix is to the SENTENCE, not to this cell.
+    //
+    // NEVER LOOSEN THE COUNTS to `>=`, and never delete them. A `>=`
+    // census cannot distinguish a retraction that was added from an
+    // offender that was admitted — and the non-vacuity floors above
+    // already carry the weaker `>=` claim, so a loosened census would
+    // assert nothing the cell did not already assert.
 }
 
 test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shipped audit" {
@@ -1676,6 +1823,7 @@ test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shippe
         &clean_offenders,
         &clean_figures,
         &clean_retracted,
+        null,
     );
     if (clean_offenders.items.len != 0) {
         std.debug.print(
@@ -1744,7 +1892,14 @@ test "ledger prose: reverting the SHIPPED RSS-03 verdict figure fails the shippe
     defer offenders.deinit(allocator);
     var figure_count: usize = 0;
     var retracted_count: usize = 0;
-    try auditLedgerProse(allocator, planted.value, &offenders, &figure_count, &retracted_count);
+    try auditLedgerProse(
+        allocator,
+        planted.value,
+        &offenders,
+        &figure_count,
+        &retracted_count,
+        null,
+    );
 
     // THE PLANT IS CAUGHT, and caught as ONE offender: the verdict
     // headline. The FIVE genuine retractions elsewhere in the document
