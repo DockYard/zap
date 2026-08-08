@@ -945,15 +945,18 @@ fn isWordCharacter(byte: u8) bool {
 /// The marker inside `text[low..high]` that names the figure at
 /// `[figure_start, match_end)` as prior, or null.
 ///
-/// Two things must hold, and round 11 added the second. The word must
-/// occur in the clause, matched whole-word and case-insensitively — which
-/// is what keeps `read` from firing on `already` and `stated` from firing
-/// on `restated`. And THE FIGURE MUST LIE ON THE MARKER'S PRIOR SIDE: a
-/// `.following` marker names what comes after it, so the figure must
-/// follow; a `.preceding` marker names what comes before it, so the
-/// figure must precede. A marker that points the other way is describing
-/// the OTHER figure in the sentence, and round 11 exists because pointing
-/// it the other way is how a stale figure launders itself.
+/// This half does the LEXICAL work only: find a marker word inside the
+/// clause, matched whole-word and case-insensitively, which is what keeps
+/// `read` from firing on `already` and `stated` from firing on
+/// `restated`.
+///
+/// Whether a marker so found actually DESIGNATES this figure is a
+/// separate question with its own answer in `markerReachesFigure`, and
+/// keeping the two apart is deliberate: round 10's rule was exactly this
+/// function without that call, and a lexical hit was taken for a
+/// relation. The loop continues past a marker that does not reach the
+/// figure, because a clause may hold several — `the verdict said X, since
+/// superseded` has two, and only one of them may point the right way.
 fn clauseNamesFigureAsPrior(
     text: []const u8,
     low: usize,
