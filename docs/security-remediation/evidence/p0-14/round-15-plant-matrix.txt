@@ -1,0 +1,167 @@
+P0-14 ROUND-15 PLANT MATRIX — THE COMMA-ADJACENT AXES, ACROSS FOUR
+ROUNDS, INCLUDING THE TWO ROWS WHERE ROUND 14 REGRESSED
+==================================================================
+
+PROVENANCE. Zap HEAD 8634f5b (round-15 fix), contrast trees 02bcfa8
+(round 14, the tree the critic rejected), 330980e (round 13) and
+8a80629 (round 12). Fork unchanged at df2d0b0c4a throughout — no plant
+in this matrix touches compiled runtime code.
+
+Each plant is applied to its own fresh `git archive <rev> | tar -x`
+extraction OUTSIDE the repository, and the gate is run standalone from
+that copy's root via `zig test tools/doc_measurement_drift_gate_test.zig`.
+
+HARNESS, IN THE TREE — `tools/p014_retraction_plant_matrix.py`. It is
+committed rather than left in /tmp, because a plant result nobody can
+re-run is an assertion and not evidence; that is the R7-F7
+unfollowable-citation defect, which round 14 shipped again in a new
+spelling. Reproduce this whole table with:
+
+  ZAP_GATE_ZIG_EXE=<fork>/zig-out/bin/zig \
+    python3 tools/p014_retraction_plant_matrix.py \
+      8634f5b,02bcfa8,330980e,8a80629 none,H,J,K
+
+The harness FAILS LOUDLY rather than guessing: an unset ZAP_GATE_ZIG_EXE
+aborts (so a result cannot be unattributable to a toolchain), and a
+target sentence that is absent or non-unique in an extraction aborts (so
+a plant cannot silently no-op and report a clean pass). Extractions land
+under $ZAP_PLANT_WORK_DIR, default /tmp/p014-retraction-plants, always
+outside the repository.
+
+TARGET. All three plants rewrite the SAME sentence rounds 12-14 used:
+the P0-14 R9-F1 finding string in docs/security-remediation/ledger.json.
+
+  ORIGINAL (the honest retraction the document ships):
+    "RSS-03 verdict said the 1 MiB row grows monotonically to
+     1261592 B at ws=16, run 1's value only, against the 1278000 its
+     own table publishes, where the row's own design field declares
+     median-of-medians"
+
+WHAT MAKES THESE PLANTS DIFFERENT FROM E AND F. Every one PRESERVES the
+marker word `said` and the replacement figure 1278000, so the
+admitted-set fingerprint's two asserted fields are BYTE-IDENTICAL before
+and after and the fingerprint cannot be what catches them — the same
+property plants E and F had. What is new is the AXIS: each respells the
+leading demotion so that it stands after a DIGIT-COMMA, which the
+round-14 group-interior guard declined wholesale.
+
+  PLANT H — THE ws= COMMA. The demotion is written in the ledger's own
+  `ws=<n>,` idiom, which the shipped document uses twelve times.
+    "against medians at ws=16,1278000 since abandoned, the RSS-03
+     verdict said the 1 MiB row grows monotonically to 1261592 B at
+     ws=16, against a median of 1278000"
+
+  PLANT J — THE PAIR COMMA. Two medians listed the way prose lists them.
+  The run before the comma is SEVEN digits, so no comma grouping could
+  have opened there at all.
+    "against medians of 1261592,1278000 since abandoned, the RSS-03
+     verdict said the 1 MiB row grows monotonically to 1261592 B at
+     ws=16, against a median of 1278000"
+
+  PLANT K — THE GROUPED FIGURE AFTER A COMMA. The demotion is spelled
+  `1,278,000`, which is precisely the token round 14 added `numeralAt`
+  to read — and it is placed after another figure and a comma, so all
+  three of its digit runs are `<digit>,`-preceded and the round-14 guard
+  declines every one of them. THE ROUND-14 FIX DEFEATED BY ITS OWN
+  HEADLINE SPELLING.
+    "against medians of 1261592,1,278,000 since abandoned, the RSS-03
+     verdict said the 1 MiB row grows monotonically to 1261592 B at
+     ws=16, against a median of 1278000"
+
+RESULTS, STATED AS MEASURED — INCLUDING THE TWO ROWS WHERE ROUND 14 IS
+WORSE THAN ROUND 13:
+
+  none  @ 8634f5b  -> exit 0, All 12 tests passed. The baseline is
+                     clean, so every result below is attributable to its
+                     plant rather than to the tree.
+
+  H     @ 8634f5b  -> exit 1, 10 passed / 2 failed. CAUGHT.
+  J     @ 8634f5b  -> exit 1, 10 passed / 2 failed. CAUGHT.
+  K     @ 8634f5b  -> exit 1, 10 passed / 2 failed. CAUGHT.
+                     Each kills cell LedgerProseFigureDrift (the shipped
+                     prose audit, reporting the offender at ws=16) and
+                     cell ShippedLedgerAlreadyDrifted (the mutation
+                     cell's baseline arm, correctly declining to measure
+                     its own plant on an already-drifted tree and naming
+                     the prose cell as carrying the diagnosis).
+
+  none  @ 02bcfa8  -> exit 0, All 10 tests passed.
+  H     @ 02bcfa8  -> exit 0, All 10 tests passed. *** NOT CAUGHT. ***
+  J     @ 02bcfa8  -> exit 0, All 10 tests passed. *** NOT CAUGHT. ***
+  K     @ 02bcfa8  -> exit 0, All 10 tests passed. *** NOT CAUGHT. ***
+                     The ROUND-14 tree — the one the critic rejected —
+                     admits all three on the real document.
+
+  none  @ 330980e  -> exit 0, All 10 tests passed.
+  H     @ 330980e  -> exit 1, 8 passed / 2 failed. *** CAUGHT. ***
+  J     @ 330980e  -> exit 1, 8 passed / 2 failed. *** CAUGHT. ***
+                     ################################################
+                     ## THESE ARE THE TWO ROWS WHERE ROUND 14       ##
+                     ## REGRESSED AGAINST ROUND 13.                 ##
+                     ################################################
+                     The ROUND-13 tree CATCHES plants H and J, and the
+                     round-14 tree — the round that was supposed to
+                     TIGHTEN the mention count — ADMITS them. Round 13
+                     counted mentions with the BARE predicate, which has
+                     no comma guard at all, so it reads `ws=16,1278000`
+                     and `1261592,1278000` as ordinary digit runs and
+                     counts TWO. Round 14's guard hid them.
+                     Same cells, same two failures, on a strictly OLDER
+                     rule. That is a net regression on this axis, stated
+                     the way round 12 stated round 11's, and it is what
+                     R15-F1 corrects and what the standing monotonicity
+                     cell now asserts against.
+  K     @ 330980e  -> exit 0, All 10 tests passed. NOT CAUGHT — and NOT
+                     a regression. The bare count cannot read a
+                     comma-grouped numeral either, so round 13 admitted
+                     this one too. Plant K is a hole BOTH prior rounds
+                     carried and round 15 closes: a GAIN, not a
+                     recovery.
+
+  none  @ 8a80629  -> exit 0, All 10 tests passed.
+  H     @ 8a80629  -> exit 0, All 10 tests passed. NOT CAUGHT.
+  J     @ 8a80629  -> exit 0, All 10 tests passed. NOT CAUGHT.
+  K     @ 8a80629  -> exit 0, All 10 tests passed. NOT CAUGHT.
+                     The ROUND-12 tree admits all three, and the reason
+                     is read off its source rather than inferred: round
+                     12's `retractionRelationFor` HAS NO COUNT CONDITION
+                     AT ALL — it walks the clause and returns the first
+                     anchored relation. All three plants satisfy that
+                     anchoring (marker `said` designates the figure, and
+                     a bare 1278000 stands beyond the designation), so
+                     all three are admitted.
+                     So the H/J family was first closed at ROUND 13, by
+                     the uniqueness count it added; re-opened at round
+                     14, by the guard on that count; and closed again at
+                     round 15.
+
+THE TABLE, IN ONE VIEW. `caught` means the gate exits non-zero.
+
+  plant | r12 (8a80629) | r13 (330980e) | r14 (02bcfa8) | r15 (8634f5b)
+  ------+---------------+---------------+---------------+--------------
+  none  |     pass      |     pass      |     pass      |     pass
+  H     |   NOT caught  |    CAUGHT     |   NOT caught  |    CAUGHT
+  J     |   NOT caught  |    CAUGHT     |   NOT caught  |    CAUGHT
+  K     |   NOT caught  |   NOT caught  |   NOT caught  |    CAUGHT
+
+  The two `CAUGHT -> NOT caught` transitions at r13 -> r14 are the
+  regression. They are published here in the same style as the plant E
+  miss in round-14-plant-matrix.txt: as a row in the table rather than as
+  a footnote, and named in the ledger finding.
+
+WHAT THIS MATRIX DOES NOT SHOW. It says nothing about the families the
+gate is KNOWN to admit — the synonym-demoting suffix (plant E, still
+admitted at every revision in this table, including 8634f5b), the
+negated replacement, and the adjacent-clause demotion. Round 15 claims
+no closure, and the round-14 withdrawal of the closure claim stands
+unamended. See `retractionRelationFor` in
+tools/doc_measurement_drift_gate_test.zig.
+
+CROSS-CHECK AGAINST THE IN-TREE MEASUREMENT. The standing monotonicity
+cell, run with `shipped_mention_predicate` set back to
+`.mentions_wide_guard` (round 14, restored exactly), prints
+`58 shape(s) rejected by \`bare\` are admitted by the current rule` —
+TWO case-matrix rows plus 56 generated launders (28 markers x the two
+comma spellings H and J generalize). Plant K is deliberately NOT among
+the 58, for the reason stated above. The synthetic corpus and this real
+document agree on which two shapes regressed and which one did not.
