@@ -4784,13 +4784,9 @@ const CorpusVerdict = struct {
 /// with the sentence that produced it rather than as an index.
 const CorpusRow = struct {
     text: []const u8,
-    /// Whether the text was allocated by the walk and must be freed.
-    owned: bool,
-    /// What the row is, for the failure output.
+    /// What the row is, so a failure names the sentence rather than an
+    /// index: a case-matrix row's note, a marker word, or a launder form.
     label: []const u8,
-    /// For a case-matrix row, what the SHIPPED rule must answer. Null for
-    /// generated rows, whose expectation lives in the generated cell.
-    shipped_expectation: ?bool,
     kind: enum { case_row, generated_honest, generated_launder },
 };
 
@@ -4805,9 +4801,7 @@ fn walkRetractionCorpus(
     for (retraction_cases) |case| {
         try body(context, .{
             .text = case.text,
-            .owned = false,
             .label = case.note,
-            .shipped_expectation = case.corrected,
             .kind = .case_row,
         });
     }
@@ -4816,9 +4810,7 @@ fn walkRetractionCorpus(
         defer allocator.free(honest);
         try body(context, .{
             .text = honest,
-            .owned = true,
             .label = marker.word,
-            .shipped_expectation = null,
             .kind = .generated_honest,
         });
         for ([_]LaunderPosition{
@@ -4835,9 +4827,7 @@ fn walkRetractionCorpus(
             defer allocator.free(launder);
             try body(context, .{
                 .text = launder,
-                .owned = true,
                 .label = @tagName(position),
-                .shipped_expectation = null,
                 .kind = .generated_launder,
             });
         }
