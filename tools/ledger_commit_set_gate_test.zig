@@ -1257,7 +1257,11 @@ test "ledger: the LOOP STATE fields agree with the active commit set" {
     //
     // CHECKED, because each has one right answer that can be computed:
     //
-    //   `restart.zap_head`             == the branch tip
+    //   `restart.zap_head`             == the branch tip, or its parent
+    //                                     (the commit writing the field
+    //                                     cannot name its own SHA — the
+    //                                     same one-commit allowance rule
+    //                                     1 makes, spelled the same way)
     //   `restart.last_good_commit_set` == a set that EXISTS
     //   `restart.branch`               == the checkpoint's zap_branch
     //   `critic.commit_set_id`         == the active set id, FOR AN
@@ -1313,22 +1317,53 @@ test "ledger: the LOOP STATE fields agree with the active commit set" {
     for (checkpoints.items) |checkpoint| {
         const tip = tips.get(checkpoint.zap_branch) orelse continue;
 
-        // ## restart.zap_head == the branch tip
+        // ## restart.zap_head == the branch tip, or its immediate parent
         //
         // The field is OPTIONAL — six of this ledger's eight programs
         // leave it null, and a null is honest — but a field that carries
         // a SHA is making a claim, and the claim must be true.
+        //
+        // ## THE SAME ONE-COMMIT ALLOWANCE AS THE COMMIT-SET RULE, AND
+        // ## FOR THE IDENTICAL REASON
+        //
+        // The commit that WRITES this field cannot name its own SHA, so
+        // a strict `== tip` rule is UNSATISFIABLE for the reconciliation
+        // commit itself — exactly the trap round 16 fell into by
+        // building a rule nothing could satisfy and then relaxing it
+        // into vacuity. The parent is admitted, and NOTHING FURTHER: two
+        // commits behind is a stale field, which is the defect.
+        //
+        // The allowance is spelled the same way in both rules on
+        // purpose. A reader who has understood one has understood both,
+        // and a future round that changes the convention has to change
+        // it in two places that say the same sentence.
         const restart_value = checkpoint.program.get("restart");
         if (restart_value) |restart| if (restart == .object) {
             if (stringField(restart.object, "zap_head")) |declared_head| {
                 checked_fields += 1;
                 const resolved = graph.resolve(declared_head);
-                if (resolved == null or !std.mem.eql(u8, resolved.?, tip)) {
+                const tip_parents = graph.parents.get(tip);
+                const tip_parent: ?[]const u8 = if (tip_parents) |parents|
+                    (if (parents.len > 0) parents[0] else null)
+                else
+                    null;
+                const at_tip = resolved != null and std.mem.eql(u8, resolved.?, tip);
+                const at_parent = resolved != null and tip_parent != null and
+                    std.mem.eql(u8, resolved.?, tip_parent.?);
+                if (!at_tip and !at_parent) {
                     std.debug.print(
-                        "\n{s}: restart.zap_head is `{s}`, but branch `{s}` is at `{s}`.\n" ++
-                            "  A restarting agent reads this field to find out where the work\n" ++
-                            "  stopped; a stale SHA sends it to the wrong commit.\n",
-                        .{ checkpoint.program_id, declared_head, checkpoint.zap_branch, tip[0..7] },
+                        "\n{s}: restart.zap_head is `{s}`, but branch `{s}` is at `{s}`\n" ++
+                            "  and its parent is `{s}`. A restarting agent reads this field to\n" ++
+                            "  find out where the work stopped; a stale SHA sends it to the\n" ++
+                            "  wrong commit. ONE commit behind is allowed, because the commit\n" ++
+                            "  that writes this field cannot name its own SHA; two is stale.\n",
+                        .{
+                            checkpoint.program_id,
+                            declared_head,
+                            checkpoint.zap_branch,
+                            tip[0..7],
+                            if (tip_parent) |parent| parent[0..7] else "<root>",
+                        },
                     );
                     failures += 1;
                 }
