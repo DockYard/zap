@@ -2614,3 +2614,165 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
     ));
     try std.testing.expect(!retractionCorrectsFigure(parsed.value, far_figures.items[0]));
 }
+
+test "ledger prose: EVERY marker, in BOTH orderings — the launder shape is generated, not enumerated" {
+    // ## Why this cell is generated and the matrix above is not
+    //
+    // The matrix above is hand-written, and that is the right form for
+    // it: each row carries the SENTENCE a real defect took and the note
+    // explaining what it laundered. But a hand-written matrix tests the
+    // markers someone thought to write down. Round 12 exists because
+    // round 11 probed the `.following` family adversarially and the
+    // `.preceding` family only in prepositional forms, so the noun
+    // members — `retraction`, `correction` — were never given their
+    // launder shape at all, and six sentences walked through.
+    //
+    // The defect was not in any one word. It was in a GEOMETRY that
+    // applies to every word in the list, so the list itself is the
+    // domain of the test: every marker in `retraction_markers`, in BOTH
+    // orderings of figure and replacement.
+    //
+    // ## The invariant
+    //
+    // For each marker, two sentences are built from one template with
+    // only the two figures swapped:
+    //
+    //   ADMITTED ordering — the replacement stands BEYOND the whole
+    //   designation (past both the marker and the figure).
+    //
+    //   LAUNDER ordering — the same words, with the replacement moved to
+    //   the designation's near side, so the sentence asserts the stale
+    //   figure and demotes the published one.
+    //
+    // The launder ordering must be REJECTED for every marker in the
+    // list. That is the half that cannot be satisfied by accident: it
+    // fails the moment a marker is added without thought, or an existing
+    // one is reclassified to the wrong side.
+    //
+    // ## What this cell does NOT claim
+    //
+    // It does not claim every marker admits its honest ordering — the
+    // templates are mechanical, and a mechanical sentence for one word
+    // may read as nonsense. The admitted count is asserted as a FLOOR
+    // with the measured value pinned below, so a change that quietly
+    // stopped admitting anything is caught while a genuinely awkward
+    // word does not have to be special-cased into the template.
+    const allocator = std.testing.allocator;
+
+    const ledger =
+        \\{"programs":[{"id":"P","performance":{"results":[
+        \\  {"id":"R","retained_bytes_under_shipping_policy":
+        \\    {"usable_1048576":{"working_set_16":1278000,"working_set_8":1196056}}}
+        \\]}}]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, ledger, .{});
+    defer parsed.deinit();
+
+    const stale = "1261592 B at ws=16";
+    const current = "1278000";
+
+    var admitted_honest: usize = 0;
+    var admitted_launder: usize = 0;
+    var launder_failures: usize = 0;
+
+    for (retraction_markers) |marker| {
+        // The two orderings, built per side so the marker keeps its own
+        // grammar. A `.following` marker introduces the figure it names,
+        // so it must come before it; a `.preceding` marker predicates of
+        // what came before, so it must come after.
+        const honest = switch (marker.prior_side) {
+            .following => try std.fmt.allocPrint(
+                allocator,
+                "the note {s} {s}, against a median of {s}",
+                .{ marker.word, stale, current },
+            ),
+            .preceding => try std.fmt.allocPrint(
+                allocator,
+                "the note of {s}, {s}, against a median of {s}",
+                .{ stale, marker.word, current },
+            ),
+        };
+        defer allocator.free(honest);
+
+        // THE LAUNDER: the same words, the replacement moved to the
+        // designation's NEAR side. The published figure is demoted in a
+        // leading clause-fragment and the stale one is asserted.
+        const launder = switch (marker.prior_side) {
+            .following => try std.fmt.allocPrint(
+                allocator,
+                "against a median of {s}, the note {s} {s}",
+                .{ current, marker.word, stale },
+            ),
+            .preceding => try std.fmt.allocPrint(
+                allocator,
+                "against a median of {s}, the note of {s}, {s}",
+                .{ current, stale, marker.word },
+            ),
+        };
+        defer allocator.free(launder);
+
+        var honest_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer honest_figures.deinit(allocator);
+        try collectProseFigures(allocator, honest, &honest_figures);
+        try std.testing.expectEqual(@as(usize, 1), honest_figures.items.len);
+        if (retractionCorrectsFigure(parsed.value, honest_figures.items[0])) {
+            admitted_honest += 1;
+        }
+
+        var launder_figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer launder_figures.deinit(allocator);
+        try collectProseFigures(allocator, launder, &launder_figures);
+        try std.testing.expectEqual(@as(usize, 1), launder_figures.items.len);
+
+        // EVERY launder sentence carries a published bare figure in the
+        // figure's clause, so none of them is rejected for want of a
+        // replacement — which is what makes the anchoring the thing under
+        // test rather than an incidental shortage.
+        try std.testing.expect(clauseHasPublishedBareFigure(
+            parsed.value,
+            launder_figures.items[0].text,
+            launder_figures.items[0].figure_start,
+            launder_figures.items[0].match_end,
+            launder_figures.items[0].working_set,
+        ));
+
+        if (retractionCorrectsFigure(parsed.value, launder_figures.items[0])) {
+            admitted_launder += 1;
+            launder_failures += 1;
+            std.debug.print(
+                "\nGENERATED LAUNDER ADMITTED for marker `{s}` ({s}): {s}\n",
+                .{ marker.word, @tagName(marker.prior_side), launder },
+            );
+        }
+    }
+
+    if (launder_failures != 0) {
+        std.debug.print(
+            "\n{d} of {d} markers admit their launder ordering. A marker's LAUNDER SHAPE is\n" ++
+                "not a property of the word — it is the geometry of the sentence, and it\n" ++
+                "applies to every word in `retraction_markers`. This is the cell that fails\n" ++
+                "when a marker is added without thought or reclassified to the wrong side.\n",
+            .{ launder_failures, retraction_markers.len },
+        );
+        return error.GeneratedLaunderAdmitted;
+    }
+    try std.testing.expectEqual(@as(usize, 0), admitted_launder);
+
+    // NON-VACUITY, IN TWO FORMS.
+    //
+    // The list is not empty and has not silently shrunk — a matrix over
+    // zero markers would pass the assertion above while testing nothing.
+    try std.testing.expect(retraction_markers.len >= 28);
+
+    // And the honest ordering IS admitted for the great majority, so the
+    // rule has not degenerated into rejecting the family outright — which
+    // would also produce zero admitted launders.
+    //
+    // MEASURED at this tree: 28 of 28 markers admit their honest
+    // ordering. The floor is stated as a proportion rather than as the
+    // exact count because the templates are mechanical: a marker added
+    // later whose grammar the template serves poorly should not have to
+    // be special-cased, while a rule that stopped admitting retractions
+    // altogether is still caught immediately.
+    try std.testing.expect(admitted_honest * 2 > retraction_markers.len);
+}
