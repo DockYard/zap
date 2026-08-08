@@ -153,6 +153,43 @@
 //! The ledger's five real retractions are unaffected, which the census
 //! measures rather than assumes.
 //!
+//! ## Round 13: the round-12 tightening CLOSED A SHAPE, NOT A FAMILY
+//!
+//! THIS CORRECTS WHAT ROUND 12 WROTE HERE. That round's text said the
+//! anchoring closed the laundering family, and the case matrix carried a
+//! note reading "the family is closed by GEOMETRY rather than by
+//! vocabulary". BOTH WERE MEASURABLY FALSE AS SHIPPED. What round 12
+//! closed was the BARE shape of each launder. The family survived,
+//! because a rule about POSITION is defeated by SUPPLYING the position:
+//! append one more mention of the published figure and all six launders
+//! are admitted again with their meaning unchanged.
+//!
+//!   `against the <current> its own table publishes, the row's <stale>
+//!   is a correction, against a median of <current>`
+//!
+//! Round 12's own binding cell — the near-side passive mirror — falls to
+//! the same appended fragment, and the generated matrix admitted the
+//! suffixed launder on 28 of 28 markers. Eighteen such sentences and
+//! three demoting-suffix forms are now in the case matrix, and the
+//! generated cell builds all THREE replacement positions rather than the
+//! two its comment claimed.
+//!
+//! THE HONEST CLOSURE IS NOT A FOURTH ANCHOR. Geometry is the wrong
+//! instrument: a published figure's ROLE — asserted, or demoted as the
+//! thing withdrawn — lives in the words around it, and this gate does not
+//! parse English. So the rule REFUSES THE AMBIGUITY instead of trying to
+//! resolve it. A sentence is admitted only when the designation is its
+//! clause's ONLY marker-figure relation: the published figure is
+//! mentioned EXACTLY ONCE and the marker occurs EXACTLY ONCE. A second
+//! mention of either is the launder signal, and the gate does not ask
+//! which mention was meant. See `retractionRelationFor`.
+//!
+//! PAID IN THIS DOCUMENT, NOT WAIVED: the tightening rejected THREE of
+//! the ledger's own five retractions — each carried a second marker word
+//! in its clause — and each was rewritten to designate once. That is the
+//! third consecutive round in which the gate was enforced against the
+//! prose of the commit introducing it.
+//!
 //! Superseded ledger rows are exempt, for the reason the sample-floor
 //! gate exempts them: they are lineage. A row kept to show how a figure
 //! was corrected must be allowed to hold the old figure, and its
@@ -884,15 +921,18 @@ const ProseFigure = struct {
 /// become.
 ///
 /// MEASURED, at this tree: the FIVE figures the ledger admits as
-/// retractions place their bare correcting figure at +33, +34, +39, +45
-/// and +134 bytes past the figure, so the worst real case uses 134 of the
-/// 240 available. Round 10 shipped "the two retractions ... 181 and 106
-/// bytes" here and "the two real retractions (49 and 106 bytes)" in the
-/// bound assertion below. Both counts and both figure sets were wrong:
-/// there were five retractions, not two; 49 was a RANGE-ENDPOINT offset
-/// the corrected rule no longer accepts at all; and the 181/106 pair was
-/// measured before round 11 bound the scan to the clause, which moved
-/// three of these sentences and so moved their offsets.
+/// retractions place their bare correcting figure at +34, +38, +39, +48
+/// and +137 bytes past the DESIGNATION'S END, so the worst real case uses
+/// 137 of the 240 available. Round 10 shipped "the two retractions ... 181
+/// and 106 bytes" here and "the two real retractions (49 and 106 bytes)"
+/// in the bound assertion below. Both counts and both figure sets were
+/// wrong: there were five retractions, not two; 49 was a RANGE-ENDPOINT
+/// offset the corrected rule no longer accepts at all; and the 181/106
+/// pair was measured before round 11 bound the scan to the clause. Round
+/// 12 re-anchored the measurement from the figure to the designation's
+/// end, and round 13's uniqueness rule then required three of these five
+/// sentences to be reworded — each carried a second marker word — which
+/// moved their offsets again. These are the round-13 figures.
 const retraction_window_bytes = 240;
 
 /// The clause delimiters. A clause is the unit of "adjacent" here: an
@@ -1159,15 +1199,20 @@ fn relateMarkerToFigure(
     };
 }
 
-/// Walk the clause in TEXT ORDER and return the first marker that carries
-/// the whole relation.
+/// THE ROUND-12 GEOMETRY, ALONE: walk the clause in TEXT ORDER and
+/// return the first marker that carries the anchored relation.
 ///
 /// The walk continues past a marker that designates the figure but
 /// introduces no replacement, because a clause may hold several and only
-/// one of them may be the retracting one: `the verdict said X, since
-/// superseded, against a median of Y` has two markers and the relation
-/// belongs to whichever completes.
-fn retractionRelationFor(
+/// one of them may be the retracting one.
+///
+/// This is NOT the shipped rule — `retractionRelationFor` gates it behind
+/// the round-13 uniqueness conditions. It is separated so that those
+/// conditions can be pinned as the thing that decides a sentence round 12
+/// admitted, and so a cell can say "the round-12 relation holds in full
+/// and only the count rejects" against the SAME code the rule runs rather
+/// than a re-implementation of it.
+fn anchoredRelationInClause(
     root: std.json.Value,
     text: []const u8,
     figure_start: usize,
@@ -1198,6 +1243,143 @@ fn retractionRelationFor(
         }
     }
     return null;
+}
+
+/// How many whole-word retraction markers occur in `text[low..high)`.
+///
+/// Occurrences are counted by POSITION, and at most one marker can match
+/// at a position: two marker words that matched the same span would have
+/// to be the same length, and a shorter one that is a prefix of a longer
+/// fails its closing word boundary.
+fn countMarkerOccurrences(text: []const u8, low: usize, high: usize) usize {
+    var count: usize = 0;
+    var cursor = low;
+    while (cursor < high) : (cursor += 1) {
+        for (retraction_markers) |marker| {
+            if (cursor + marker.word.len > high) continue;
+            if (!std.ascii.eqlIgnoreCase(text[cursor .. cursor + marker.word.len], marker.word)) continue;
+            if (cursor != 0 and isWordCharacter(text[cursor - 1])) continue;
+            const marker_end = cursor + marker.word.len;
+            if (marker_end != text.len and isWordCharacter(text[marker_end])) continue;
+            count += 1;
+            break;
+        }
+    }
+    return count;
+}
+
+/// How many published bare figures occur in `text[low..high)`, by the
+/// same predicate the replacement is found with.
+fn countPublishedBareFigures(
+    root: std.json.Value,
+    text: []const u8,
+    low: usize,
+    high: usize,
+    working_set: u64,
+    figure_start: usize,
+    match_end: usize,
+) usize {
+    var count: usize = 0;
+    var cursor = low;
+    while (cursor < high) {
+        const found = firstPublishedBareFigure(
+            root,
+            text,
+            cursor,
+            high,
+            working_set,
+            figure_start,
+            match_end,
+        ) orelse break;
+        count += 1;
+        cursor = found.end;
+    }
+    return count;
+}
+
+/// THE SHIPPED RULE: the anchored relation, admitted only when the
+/// designation is the clause's ONLY marker-figure relation.
+///
+/// ## Round 13: position cannot decide assertion from withdrawal
+///
+/// Round 12 required the replacement to stand BEYOND the designation, and
+/// a launder defeats a rule about position by SUPPLYING the position.
+/// Append one more mention of the published figure to any of round 12's
+/// six launders and every one is admitted again, its meaning unchanged:
+///
+///   `against the <current> its own table publishes, the row's <stale>
+///   is a correction, against a median of <current>`
+///
+/// The designation holds, a published bare figure now stands beyond it,
+/// and the sentence still asserts the stale figure. Round 12's own
+/// binding cell — the near-side passive mirror — falls to the same one
+/// appended fragment. Eighteen such sentences were measured passing, and
+/// the generated matrix admitted the suffixed launder on 28 of 28
+/// markers.
+///
+/// The round-12 tightening cannot be repaired by moving the anchor again,
+/// and the reason is not a gap in the geometry — it is that GEOMETRY IS
+/// THE WRONG INSTRUMENT for this question. A published figure's ROLE in a
+/// sentence — asserted as the truth, or demoted as the thing withdrawn —
+/// is carried by the words around it, and this gate deliberately does not
+/// parse English. Given two mentions of the same published figure, no
+/// position rule can say which is which, so a rule that reads position
+/// must not be handed a sentence that contains two.
+///
+/// ## The two conditions, and why they are counts
+///
+/// THE PUBLISHED FIGURE IS MENTIONED ONCE. Exactly one published bare
+/// figure stands in the clause, and — by the round-12 anchoring — it
+/// stands beyond the designation. A second mention is the launder
+/// signal, whichever side it falls on: the eighteen suffixed sentences
+/// each demote the published figure in a lead-in and restate it in a
+/// trailing fragment, and nothing in the byte stream separates that from
+/// an author restating a correction twice. The gate refuses both. An
+/// author who restated the replacement rewrites the sentence to state it
+/// once, which is what the ledger's own retractions do.
+///
+/// THE MARKER OCCURS ONCE. A second marker is a second potential
+/// relation, and a sentence with two relations pointing opposite ways is
+/// exactly the demoting form the count above cannot reach:
+///
+///   `the row settles at <stale>, a correction, superseding the
+///   withdrawn <current>`
+///
+/// One mention of the published figure, so the first condition passes;
+/// and the sentence asserts the stale figure while naming the published
+/// one as withdrawn. `withdrawn` is ATTRIBUTIVE there — it modifies the
+/// noun phrase that FOLLOWS it — which is a direction no `MarkerSide`
+/// can encode, because the same word is predicative (`<figure> was
+/// withdrawn`) three words later in another sentence. So the marker
+/// count decides it: a retraction designates ONE figure as prior, with
+/// ONE word, and a clause carrying two designating words is not one.
+///
+/// ## What this costs, stated rather than implied
+///
+/// It costs sentences, and it was paid in this ledger rather than
+/// waived: the tightening REJECTED legitimate retractions in the shipped
+/// prose whose clauses carried a second marker word or a second mention
+/// of 1278000, and each was rewritten to state its correction once. The
+/// census cell measures the surviving set rather than assuming it.
+fn retractionRelationFor(
+    root: std.json.Value,
+    text: []const u8,
+    figure_start: usize,
+    match_end: usize,
+    working_set: u64,
+) ?RetractionRelation {
+    const clause = clauseAround(text, figure_start, match_end);
+    if (countMarkerOccurrences(text, clause.low, clause.high) != 1) return null;
+    if (countPublishedBareFigures(
+        root,
+        text,
+        clause.low,
+        clause.high,
+        working_set,
+        figure_start,
+        match_end,
+    ) != 1) return null;
+    return anchoredRelationInClause(root, text, figure_start, match_end, working_set);
 }
 
 /// THE DESIGNATION HALF, ALONE — for TEST WITNESSES ONLY.
@@ -1497,10 +1679,32 @@ fn ledgerPublishesFigure(root: std.json.Value, bytes: u64, working_set: u64) boo
 ///
 /// So the admitted SET is pinned, not just its size: for each admitted
 /// figure, the marker word that admitted it and the replacement that
-/// marker introduced. A rewrite that turns `<stale>, since superseded,
-/// against a median of <current>` into its launder either stops being
-/// admitted — caught by `retracted_count` — or is admitted on DIFFERENT
-/// grounds, which is what this record makes visible.
+/// marker introduced.
+///
+/// ## WHAT THE FINGERPRINT DETECTS, AND WHAT IT IS SILENT ON
+///
+/// ROUND 13 CORRECTED THE CLAIM MADE FOR THIS RECORD. It said a rewrite
+/// must "either stop being admitted or be admitted on DIFFERENT GROUNDS,
+/// which is what this record makes visible". THAT IS FALSE, and the
+/// campaign's own plant C refutes it: a rewrite-in-place launder of the
+/// R9-F1 sentence keeps the same marker word and the same replacement,
+/// so the fingerprint's two asserted fields are BYTE-IDENTICAL before
+/// and after. Only the offset moves, and the offset is deliberately not
+/// asserted.
+///
+/// STATED PLAINLY, WITHOUT A THIRD OPTION: this fingerprint detects a
+/// change of MARKER or of REPLACEMENT, and it is SILENT ON A REWRITE
+/// THAT PRESERVES BOTH. It is not a launder detector and must not be
+/// relied on as one. What catches a launder is the RULE — the
+/// designation, the anchoring and the round-13 uniqueness conditions in
+/// `retractionRelationFor` — and the standing prose cell that runs it
+/// over this document. Plant C is caught by that rule, not by this
+/// record.
+///
+/// The record is kept for what it does do: it makes the GROUNDS of every
+/// admission legible, so a maintainer reading a changed count can see
+/// which sentence admits on which word rather than re-deriving it, and a
+/// marker the census does not recognise fails by name.
 const AdmittedRetraction = struct {
     bytes: u64,
     working_set: u64,
@@ -1649,8 +1853,8 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // is five, not two: round 10 stated this ratio against a census that
     // undercounted the unpublished figures by three. The other four never
     // touched an endpoint — every one was admitted on a bare restatement
-    // under the round-9 scan, and all five sit at +33, +34, +39, +45 and
-    // +134 under the round-11 rule.
+    // under the round-9 scan, and all five sit at +34, +38, +39, +48 and
+    // +137 under the round-13 rule, measured from the designation's end.
     //
     // The round-10 and round-11 additions are worth naming for what they
     // demonstrate. The R10-F1 and R10-F3 evidence texts were first
@@ -1661,8 +1865,12 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     // summary, the R9-F1 finding and one R10-F3 sentence, each of which
     // stated its correcting figure one clause past an em dash — and each
     // was rewritten to state the correction inside the figure's own
-    // clause. The rule has been enforced against the commits that
-    // introduced it in two consecutive rounds, which is a stronger
+    // clause. ROUND 13's uniqueness rule then rejected THREE of them
+    // again — the CS-10 summary, the R10-F1 evidence and one R10-F3
+    // sentence, each of which carried a SECOND marker word in the same
+    // clause ('quoted', 'says', 'retracted') — and each was rewritten to
+    // designate once. The rule has now been enforced against the commits
+    // that introduced it in THREE consecutive rounds, which is a stronger
     // statement about the gate than any of its own fixtures.
     //
     // ## WHAT THE CENSUS DETECTS, AND WHAT IT DOES NOT
@@ -1688,17 +1896,27 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     //
     // For each admitted figure the audit records the MARKER that
     // designated it as prior and the REPLACEMENT that marker introduced.
-    // A rewrite that turns an admitted sentence into a launder must
-    // either stop being admitted — caught by `retracted_count` above — or
-    // be admitted on DIFFERENT GROUNDS, which is what these assertions
-    // make visible.
+    //
+    // ROUND 13 WITHDREW THE CLAIM PREVIOUSLY MADE HERE. It said a
+    // rewrite must "either stop being admitted or be admitted on
+    // DIFFERENT GROUNDS, which is what these assertions make visible" —
+    // refuted by this campaign's own plant C, whose rewrite-in-place
+    // launder keeps the same marker and the same replacement, leaving
+    // both asserted fields byte-identical and moving only the
+    // deliberately unasserted offset.
+    //
+    // WHAT THESE ASSERTIONS DETECT: a change of MARKER or of
+    // REPLACEMENT. WHAT THEY ARE SILENT ON: a rewrite that preserves
+    // both. Plant C is caught by the RULE — `retractionRelationFor` and
+    // the standing prose cell that runs it over this document — and not
+    // by this fingerprint. See `AdmittedRetraction`.
     //
     // MEASURED, at this tree, over all five:
     //
-    //   1261592 B at ws=16   marker `said`       replacement 1278000   +134
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +137
     //   1261592 B at ws=16   marker `said`       replacement 1278000   +34
-    //   1261592 B at ws=16   marker `said`       replacement 1278000   +33
-    //   1261592 B at ws=16   marker `asserted`   replacement 1278000   +45
+    //   1261592 B at ws=16   marker `said`       replacement 1278000   +38
+    //   1261592 B at ws=16   marker `asserted`   replacement 1278000   +48
     //   1261592 B at ws=16   marker `said`       replacement 1278000   +39
     //
     // Every one is the same stale figure corrected by the same published
@@ -1763,9 +1981,11 @@ test "ledger: every prose residency figure appears in the ledger's own table" {
     //   1. Find the sentence that added the figure.
     //   2. Read WHY the rule admits it — which marker designates the
     //      figure as prior, and which replacement that marker
-    //      introduces BEYOND the designation. The fingerprint above
-    //      prints exactly these three fields for every admitted figure;
-    //      the new one must be justifiable in the same terms.
+    //      introduces BEYOND the designation, with that marker and that
+    //      published figure each occurring EXACTLY ONCE in the clause
+    //      (the round-13 conditions). The fingerprint above prints the
+    //      first three fields for every admitted figure; the new one
+    //      must be justifiable in the same terms.
     //   3. Satisfy yourself the sentence RETRACTS the figure rather than
     //      ASSERTING it. Say it out loud: does the sentence claim the
     //      stale number is wrong, or does it claim the stale number is
@@ -2499,9 +2719,14 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         .{
             .text = "1278000 originally, and the settled figure is 1261592 B at ws=16",
             .corrected = false,
-            .note = "and in the third. The family is closed by GEOMETRY rather than by " ++
-                "vocabulary — see the generated matrix cell, which applies both orderings " ++
-                "to every marker in the list.",
+            .note = "and in the third. ROUND 13 WITHDREW THE CLAIM THIS NOTE USED TO MAKE " ++
+                "— 'the family is closed by GEOMETRY rather than by vocabulary'. It was " ++
+                "measurably false as shipped: the BARE shape was closed and the family was " ++
+                "not, because appending one more mention of the published figure re-admits " ++
+                "every row above (see the suffixed rows below). What closes the family is " ++
+                "the round-13 UNIQUENESS rule, not the round-12 geometry, and the generated " ++
+                "matrix cell now applies THREE replacement positions to every marker in the " ++
+                "list rather than two.",
         },
 
         // ROUND 13, THE FAR-SIDE SUFFIX. Round 12 anchored the
@@ -2881,6 +3106,113 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         try collectProseFigures(allocator, far_side, &far_side_figures);
         try std.testing.expect(retractionCorrectsFigure(parsed.value, far_side_figures.items[0]));
     }
+    {
+        // ROUND 13, THE REPLACEMENT-MENTION COUNT — the first of the two
+        // bindings this round adds, pinned on the case that isolates it
+        // from every other, INCLUDING round 12's own.
+        //
+        // The sentence is round 12's binding case with one trailing
+        // fragment appended. FOUR things are asserted, and the fourth is
+        // the finding:
+        //   - the DESIGNATION HOLDS, exactly as in round 12's cell.
+        //   - the ROUND-12 ANCHORED RELATION HOLDS IN FULL: a published
+        //     bare replacement now stands BEYOND the designation, which
+        //     is measured by calling the round-12 geometry directly
+        //     rather than by re-deriving it here.
+        //   - the MARKER COUNT IS ONE, so the second round-13 condition
+        //     is not what rejects this sentence.
+        //   - and the rule REJECTS, because the published figure is
+        //     mentioned TWICE in the clause.
+        //
+        // Delete the published-figure count from `retractionRelationFor`
+        // and this is the assertion that fails while every other cell in
+        // this file still passes — which is precisely how round 12
+        // shipped this hole.
+        const suffixed = "against a median of 1278000, the round-8 figure " ++
+            "1261592 B at ws=16, since superseded, against a median of 1278000";
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, suffixed, &figures);
+        const figure = figures.items[0];
+        try std.testing.expect(firstDesignationInClause(
+            parsed.value,
+            figure.text,
+            figure.figure_start,
+            figure.match_end,
+            figure.working_set,
+        ) != null);
+        const anchored = anchoredRelationInClause(
+            parsed.value,
+            figure.text,
+            figure.figure_start,
+            figure.match_end,
+            figure.working_set,
+        );
+        try std.testing.expect(anchored != null);
+        try std.testing.expect(anchored.?.replacement_position > anchored.?.designation.end);
+        const clause = clauseAround(suffixed, figure.figure_start, figure.match_end);
+        try std.testing.expectEqual(
+            @as(usize, 1),
+            countMarkerOccurrences(suffixed, clause.low, clause.high),
+        );
+        try std.testing.expectEqual(@as(usize, 2), countPublishedBareFigures(
+            parsed.value,
+            suffixed,
+            clause.low,
+            clause.high,
+            figure.working_set,
+            figure.figure_start,
+            figure.match_end,
+        ));
+        try std.testing.expect(!retractionCorrectsFigure(parsed.value, figure));
+    }
+    {
+        // ROUND 13, THE MARKER COUNT — the second binding, on the case
+        // the first cannot reach.
+        //
+        // `the row settles at <stale>, a correction, superseding the
+        // withdrawn <current>` mentions the published figure EXACTLY
+        // ONCE, so the count above passes it, and it asserts the stale
+        // figure while naming the published one as withdrawn. What gives
+        // it away is a SECOND marker standing beyond the designation and
+        // re-designating the replacement — two relations pointing
+        // opposite ways, where a retraction has one.
+        //
+        // Delete the marker count and this is the assertion that fails
+        // while the cell above still passes.
+        const two_markers = "the row settles at 1261592 B at ws=16, a correction, " ++
+            "superseding the withdrawn 1278000";
+        var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
+        defer figures.deinit(allocator);
+        try collectProseFigures(allocator, two_markers, &figures);
+        const figure = figures.items[0];
+        const clause = clauseAround(two_markers, figure.figure_start, figure.match_end);
+        // The published figure is mentioned ONCE, so the count binding
+        // above is satisfied and cannot be what rejects this.
+        try std.testing.expectEqual(@as(usize, 1), countPublishedBareFigures(
+            parsed.value,
+            two_markers,
+            clause.low,
+            clause.high,
+            figure.working_set,
+            figure.figure_start,
+            figure.match_end,
+        ));
+        // The round-12 anchored relation holds in full.
+        try std.testing.expect(anchoredRelationInClause(
+            parsed.value,
+            figure.text,
+            figure.figure_start,
+            figure.match_end,
+            figure.working_set,
+        ) != null);
+        // And the clause carries TWO designating words.
+        try std.testing.expectEqual(
+            @as(usize, 2),
+            countMarkerOccurrences(two_markers, clause.low, clause.high),
+        );
+        try std.testing.expect(!retractionCorrectsFigure(parsed.value, figure));
+    }
 
     // THE WINDOW IS BOUNDED, IN ABSOLUTE TERMS. Checked before the
     // relative cell below, because that one derives its filler FROM the
@@ -2891,8 +3223,9 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
     // fails on that mutation.
     //
     // MEASURED against the real retractions, of which there are FIVE, not
-    // two: their bare correcting figures sit at +33, +34, +39, +45 and
-    // +134 bytes, so the bound is generous by a factor of nearly two
+    // two: their bare correcting figures sit at +34, +38, +39, +48 and
+    // +137 bytes past the designation's end, so the bound is generous by a
+    // factor of nearly two
     // against the worst real case while staying far below the length of a
     // verdict — the scale at which an unrelated claim's figure could
     // start laundering a stale one. (Round 10's comment here cited "the
@@ -3200,11 +3533,13 @@ test "ledger prose: EVERY marker, EVERY replacement position — the launder sha
     // rule has not degenerated into rejecting the family outright — which
     // would also produce zero admitted launders.
     //
-    // MEASURED at this tree: 28 of 28 markers admit their honest
-    // ordering. The floor is stated as a proportion rather than as the
-    // exact count because the templates are mechanical: a marker added
-    // later whose grammar the template serves poorly should not have to
-    // be special-cased, while a rule that stopped admitting retractions
-    // altogether is still caught immediately.
+    // MEASURED at this tree, under the ROUND-13 rule: 28 of 28 markers
+    // admit their honest ordering, and 0 of 84 generated launders are
+    // admitted (28 markers x 3 replacement positions). The floor is
+    // stated as a proportion rather than as the exact count because the
+    // templates are mechanical: a marker added later whose grammar the
+    // template serves poorly should not have to be special-cased, while a
+    // rule that stopped admitting retractions altogether is still caught
+    // immediately.
     try std.testing.expect(admitted_honest * 2 > retraction_markers.len);
 }
