@@ -2132,8 +2132,93 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
                 "and asserts the stale one. The marker is in the clause and a bare 1278000 " ++
                 "is present, so only direction rejects this.",
         },
+
+        // ROUND 12. Round 11's direction rule closed ONE inversion shape —
+        // the stale figure claiming to supersede the current one — and
+        // opened six others, because it bound only the FIGURE to the
+        // marker and left the replacement to an independent clause-wide
+        // scan that reaches BOTH ways. Every row below satisfies round
+        // 11 in full: a marker in the figure's own clause, the figure on
+        // that marker's prior side with nothing intercepting, and a bare
+        // published 1278000 somewhere in the clause. Every one of them
+        // asserts the stale figure and demotes the ledger's current one.
+        //
+        // What they share is a GEOMETRY: the replacement stands on the
+        // marker's near side, so the marker does not SEPARATE the figure
+        // from its replacement — it trails behind both, or leads both.
+        //
+        // FAMILY ONE: `.preceding` markers with the replacement EARLIER
+        // than the figure. The noun forms are the sharpest, because
+        // `<figure>, a correction` reads far more naturally as "this
+        // figure IS the correction" than as "this figure HAS BEEN
+        // corrected", and the first reading is the launder.
+        .{
+            .text = "against the 1278000 its own table publishes, the row's " ++
+                "1261592 B at ws=16 is a correction",
+            .corrected = false,
+            .note = "ROUND 12, PRECEDING-NOUN LAUNDER: the stale figure claims to BE the " ++
+                "correction to the published one. Nothing stands on the far side of " ++
+                "`correction`, so the marker introduces no replacement — it only trails a " ++
+                "figure that was asserted against an earlier one.",
+        },
+        .{
+            .text = "the table's 1278000 and the row's 1261592 B at ws=16, a retraction of it",
+            .corrected = false,
+            .note = "the same shape in the other noun: `a retraction OF IT` names the " ++
+                "published figure as the thing retracted, by the stale one.",
+        },
+        .{
+            .text = "against a median of 1278000, the round-8 figure 1261592 B at ws=16, " ++
+                "since superseded",
+            .corrected = false,
+            .note = "THE MIRROR OF THE HONEST PASSIVE, one row below in this matrix and " ++
+                "identical in every word: the replacement has moved from the marker's far " ++
+                "side to its near side. Round 11 could not tell them apart, because its " ++
+                "replacement scan was bidirectional over the whole clause.",
+        },
+
+        // FAMILY TWO: `.following` markers with the replacement EARLIER
+        // than the marker. The figure is genuinely on the marker's prior
+        // side and nothing intercepts, so round 11's condition 1 holds
+        // exactly as designed — the sentence demotes the published figure
+        // in a leading clause and then asserts the stale one as the
+        // current truth.
+        .{
+            .text = "1278000, previously the bound, is now wrong: the row reaches " ++
+                "1261592 B at ws=16",
+            .corrected = false,
+            .note = "ROUND 12, FOLLOWING-WITH-EARLIER-REPLACEMENT: `previously` designates " ++
+                "what follows it as prior, and the stale figure does follow it — but the " ++
+                "only published figure in the clause PRECEDES the marker, so the marker " ++
+                "introduces no correction. It demotes the current value instead.",
+        },
+        .{
+            .text = "1278000 was formerly the table's value and the correct residency is " ++
+                "1261592 B at ws=16",
+            .corrected = false,
+            .note = "the same inversion in the second temporal adverb.",
+        },
+        .{
+            .text = "1278000 originally, and the settled figure is 1261592 B at ws=16",
+            .corrected = false,
+            .note = "and in the third. The family is closed by GEOMETRY rather than by " ++
+                "vocabulary — see the generated matrix cell, which applies both orderings " ++
+                "to every marker in the list.",
+        },
+
+        // THE HONEST PASSIVE FORMS, which must survive the tightening.
+        // Both put the replacement on the marker's FAR side, so the
+        // marker stands between the figure and its correction.
+        .{
+            .text = "1261592 B at ws=16 was retracted in favour of 1278000",
+            .corrected = true,
+            .note = "the canonical passive retraction: figure, marker, replacement, in that " ++
+                "order. The marker separates the two figures, which is what a retraction " ++
+                "sentence does and what a launder cannot do.",
+        },
     };
 
+    var misjudged: usize = 0;
     for (cases) |case| {
         var figures: std.ArrayListUnmanaged(ProseFigure) = .empty;
         defer figures.deinit(allocator);
@@ -2148,9 +2233,20 @@ test "ledger prose: a retraction passes, and every weaker form of it still fails
         ));
         const corrected = retractionCorrectsFigure(parsed.value, figures.items[0]);
         if (corrected != case.corrected) {
-            std.debug.print("\nretraction case misjudged ({s}): {s}\n", .{ case.note, case.text });
-            return error.RetractionRuleMisjudged;
+            // EVERY misjudgement IS REPORTED, not just the first. A rule
+            // change that opens a family of holes should print the family,
+            // and a loop that returns on the first row turns a six-row
+            // regression into a one-row one.
+            std.debug.print(
+                "\nretraction case misjudged: expected corrected={}, measured {}\n  text: {s}\n  {s}\n",
+                .{ case.corrected, corrected, case.text, case.note },
+            );
+            misjudged += 1;
         }
+    }
+    if (misjudged != 0) {
+        std.debug.print("\n{d} of {d} retraction cases misjudged.\n", .{ misjudged, cases.len });
+        return error.RetractionRuleMisjudged;
     }
 
     // BOTH HALVES ARE LOAD-BEARING, pinned INDEPENDENTLY. A conjunction
