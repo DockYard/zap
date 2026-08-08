@@ -305,6 +305,30 @@ pub fn build(b: *std.Build) void {
     run_doc_measurement_drift_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
     test_step.dependOn(&run_doc_measurement_drift_gate_tests.step);
 
+    // Ledger commit-set gate (security remediation, P0-14 round 16):
+    // a published commit set must be the commits git reports, and a
+    // `fixed_by` citation must name a commit that exists and changed
+    // something. P0-14 hit this same class in rounds 7, 9, 12, 14, 15
+    // and 16 — a placeholder, a self-referential token, a list resolved
+    // one commit late, a set published with six commits when git
+    // reported ten, and that correction itself short by one. Six rounds
+    // of fixing the instance is the argument for mechanising the class.
+    // The gate shells out to git, because only the repository can answer
+    // "does this record match the repository"; where git is unavailable
+    // it SKIPS rather than passing.
+    const ledger_commit_set_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/ledger_commit_set_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ledger_commit_set_gate_tests = b.addRunArtifact(ledger_commit_set_gate_tests);
+    // Reads the ledger by build-root-relative path AND runs git in the
+    // build root, so the working directory is load-bearing twice over.
+    run_ledger_commit_set_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
+    test_step.dependOn(&run_ledger_commit_set_gate_tests.step);
+
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
     // real, separately-compilable Zig — they are `@embedFile`'d into the
