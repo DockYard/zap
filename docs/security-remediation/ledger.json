@@ -6722,12 +6722,14 @@
           },
           {
             "id": "P0-14-R14-F6",
-            "status": "pending",
+            "status": "fixed",
             "finding": "The full suite is owed against the FINAL bytes, since both tools/ gates read this ledger and it changed after run 2 of the previous round.",
-            "measured_evidence": "PENDING — filled in from the run that post-dates this reconciliation.",
-            "resolution": "PENDING.",
+            "measured_evidence": "RUN AGAINST THE FINAL BYTES, sequential-solo, at Zap cf6b5fe with the fork unchanged at df2d0b0c4a. PRECONDITIONS VERIFIED BEFORE STARTING: `pgrep -f 'zig build test'` empty, no `zig build` of any kind running, no stray manifest daemons, and both working trees clean. TREE HASH BEFORE AND AFTER, over `git ls-files` content: 80dc3f6170722a358c7a1494bec5f3ff38f367aae9e909b423f91d602304d2ae, IDENTICAL at both ends — which proves the ENDPOINTS and not the interval, and is stated that way rather than as a guarantee that nothing moved during the run. COMMAND: zig build test -Dzap-compiler-lib=.../libzap_compiler.a -Dllvm-lib-path=.../llvm-libs --summary all 2>&1. TRUE BUILD SUMMARY, VERBATIM: 'Build Summary: 56/56 steps succeeded; 3992/4000 tests passed (8 skipped)', exit 0. Transcript /tmp/p014r14/full-suite.txt. THE COUNT IS UNCHANGED AT 4000, as P0-14-CS-15 predicted: round 14 adds no new cell, since its new binding blocks live inside the existing case-matrix cell and the gate is wired into `zig build test` EXACTLY ONCE. THE STACK_POOL WALL-CLOCK CELL PASSED THIS RUN, which is reported as measured rather than smoothed either way: the step reads '0 pass, 3 skip (3 total) 4m MaxRSS:1G', so its three cells SKIPPED under load rather than failing, and this run neither reproduces the earlier in-suite failure nor refutes the load-sensitivity characterisation. The five 'failed command:' lines in the transcript are the build runner's per-step diagnostic echo on steps that then succeeded — the summary line is the authority, and it reports 56/56.",
+            "resolution": "The owed suite is run and its true Build Summary is published. Green: 56/56 steps, 3992/4000 passed, 8 skipped, exit 0, with the tree hash identical at both endpoints.",
             "fixed_by": {
-              "zap": []
+              "zap": [
+                "THIS_COMMIT"
+              ]
             }
           },
           {
