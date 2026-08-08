@@ -1364,12 +1364,81 @@ fn countPublishedBareFigures(
 /// a comma terminates the numeral rather than joining it.
 ///
 /// Returns null when `start` is not the first byte of a numeral.
+///
+/// ## THE GROUP-INTERIOR GUARD, AND BOTH DIRECTIONS OF ITS COST
+///
+/// A numeral is DECLINED when it is the interior of one already read.
+/// There are two such shapes and they are not the same size.
+///
+/// A DIGIT PRECEDED BY A DIGIT is unambiguous: a digit run is maximal, so
+/// `start` in the middle of one is always interior. That guard costs
+/// nothing.
+///
+/// A DIGIT PRECEDED BY `<digit>,` IS NOT. Round 14 declined this shape
+/// WHATEVER THE LENGTHS INVOLVED, and stated only the false positive it
+/// prevents. THE FALSE NEGATIVE IT CREATED WAS NOT STATED AT ANY SITE,
+/// and it was the larger of the two: EVERY numeral standing after a
+/// digit-comma became invisible to `countPublishedMentions`, in a
+/// document whose own prose writes `ws=<n>,` twelve times and
+/// digit-comma-digit thirty. A demotion spelled `at ws=16,1278000` or
+/// `medians of 1261592,1278000` carried a mention the count could not
+/// see — and, worst of all, `medians of 1261592,1,278,000` hid the very
+/// comma-grouped spelling round 14 added this function to read, since
+/// putting any other figure and a comma in front of a grouped numeral
+/// makes all three of its runs `<digit>,`-preceded.
+///
+/// SO THE GUARD IS NARROWED TO THE CASE IT WAS WRITTEN FOR: a numeral is
+/// declined only when the comma ACTUALLY OPENED A GROUP THIS SCAN WOULD
+/// HAVE CONSUMED, which is the conjunction of two length facts:
+///
+///   the run BEFORE the comma is one to three digits — the only leading
+///   group a well-formed grouped numeral can have; and
+///
+///   the run AT `start` is EXACTLY three digits. A digit run is maximal,
+///   so "exactly three" already says a fourth digit does not follow;
+///   `1261592,1278000` and `ws=16,1278000` both have a seven-digit run
+///   here and are therefore distinct numerals, not group interiors.
+///
+/// ### WHAT THE NARROWED GUARD STILL COSTS — the false negative that
+/// ### REMAINS, stated rather than implied
+///
+/// A THREE-DIGIT NUMERAL STANDING AFTER `<one to three digits>,` IS
+/// STILL UNREADABLE AS ITS OWN VALUE. `16,000` is the well-formed
+/// grouped spelling of sixteen thousand AND a listing of `16` and `000`,
+/// in the same bytes, and this function reads the first. That is a
+/// DELIBERATE choice of reading and not an oversight: the grouped
+/// reading is what English means by those bytes, and declining to take
+/// it would re-open the round-14 hole in exchange for closing a shape no
+/// ledger figure has (no published residency figure is three digits).
+///
+/// The remaining cost is therefore bounded and named: a published figure
+/// of EXACTLY THREE DIGITS, written immediately after a one-to-three
+/// digit run and a comma, would be counted as part of the group rather
+/// than as its own mention. Should such a figure ever be published, this
+/// guard is the site to revisit, and the case matrix is where the new
+/// row belongs.
 fn numeralAt(text: []const u8, start: usize) ?struct { value: u64, end: usize } {
     if (start >= text.len or !std.ascii.isDigit(text[start])) return null;
-    // A digit preceded by a digit, or by the comma of a group this scan
-    // has already consumed, is the interior of a numeral already read.
+    // A digit preceded by a digit is the interior of a run already read.
     if (start > 0 and std.ascii.isDigit(text[start - 1])) return null;
-    if (start >= 2 and text[start - 1] == ',' and std.ascii.isDigit(text[start - 2])) return null;
+    // A digit preceded by `<digit>,` is interior ONLY when that comma
+    // opened a group this scan would have consumed. See the doc above
+    // for the two length facts and for what the narrowed guard still
+    // costs.
+    if (start >= 2 and text[start - 1] == ',' and std.ascii.isDigit(text[start - 2])) {
+        var preceding_run_start = start - 1;
+        while (preceding_run_start > 0 and std.ascii.isDigit(text[preceding_run_start - 1])) {
+            preceding_run_start -= 1;
+        }
+        const preceding_run_length = (start - 1) - preceding_run_start;
+        var current_run_end = start;
+        while (current_run_end < text.len and std.ascii.isDigit(text[current_run_end])) {
+            current_run_end += 1;
+        }
+        const current_run_length = current_run_end - start;
+        if (preceding_run_length >= 1 and preceding_run_length <= 3 and
+            current_run_length == 3) return null;
+    }
 
     var end = start;
     while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
