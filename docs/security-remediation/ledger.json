@@ -5292,7 +5292,7 @@
               "a43783a",
               "cf6b5fe",
               "a61d609",
-              "THIS_COMMIT"
+              "02bcfa8"
             ],
             "fork_commits": [],
             "dependency_commits": [],
@@ -5309,7 +5309,8 @@
               "8634f5b",
               "48eecf4",
               "cdfec76",
-              "THIS_COMMIT"
+              "64a5b88",
+              "SHA_UNKNOWABLE_AT_WRITE_TIME: the final commit of this set, whose subject is `docs(security): P0-14 round-15 R15-F8 \u2014 the owed suite against the final bytes, and the placeholder that is not a placeholder`. A commit cannot contain its own hash; ROUND 14 SHIPPED A LITERAL `THIS_COMMIT` HERE and it survived into the document, which is the R7-F7 unfollowable-citation defect one commit deep in every round of this program. Naming the SUBJECT is followable \u2014 `git log --oneline --grep` finds it \u2014 where the placeholder was not."
             ],
             "fork_commits": [],
             "dependency_commits": [],
@@ -6866,7 +6867,7 @@
             "resolution": "PLACEHOLDER_SUITE",
             "fixed_by": {
               "zap": [
-                "THIS_COMMIT"
+                "SHA_UNKNOWABLE_AT_WRITE_TIME: the commit whose subject is `docs(security): P0-14 round-15 R15-F8 \u2014 the owed suite against the final bytes, and the placeholder that is not a placeholder`"
               ]
             }
           },
@@ -6878,7 +6879,7 @@
             "resolution": "Reconciled to the true round-15 state.",
             "fixed_by": {
               "zap": [
-                "THIS_COMMIT"
+                "64a5b88"
               ]
             }
           }
