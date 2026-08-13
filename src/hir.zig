@@ -11936,6 +11936,212 @@ test "typeMentionsCallable preserves OutOfMemory from type walk stack allocation
     try std.testing.expectEqual(@as(usize, 0), builder.errors.items.len);
 }
 
+test "P0-07 HIR binding records carry canonical identities" {
+    try std.testing.expect(@hasField(Capture, "binding_id"));
+    try std.testing.expect(@hasField(TypedParam, "binding_id"));
+    try std.testing.expect(@hasField(TupleBinding, "binding_id"));
+    try std.testing.expect(@hasField(StructBinding, "binding_id"));
+    try std.testing.expect(@hasField(MapBinding, "binding_id"));
+    try std.testing.expect(@hasField(ListBinding, "binding_id"));
+    try std.testing.expect(@hasField(ConsTailBinding, "binding_id"));
+    try std.testing.expect(@hasField(BinaryBinding, "binding_id"));
+    try std.testing.expect(@hasField(CaseBinding, "binding_id"));
+    try std.testing.expect(@hasField(AssignmentBinding, "binding_id"));
+}
+
+test "P0-07 HIR distinguishes fresh repeats from lexical pins" {
+    const PatternTag = std.meta.Tag(MatchPattern);
+    try std.testing.expect(std.meta.stringToEnum(PatternTag, "fresh_bind") != null);
+    try std.testing.expect(std.meta.stringToEnum(PatternTag, "repeated_bind") != null);
+    try std.testing.expect(std.meta.stringToEnum(PatternTag, "lexical_pin") != null);
+}
+
+test "P0-07 HIR pattern compilation consumes collector-selected identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(allocator);
+    defer graph.deinit();
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .pattern_bind,
+        makeHirTestMeta().span,
+    );
+    _ = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .pattern_bind,
+        makeHirTestMeta().span,
+    );
+
+    var type_store = try types_mod.TypeStore.init(allocator, &interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const fresh_pattern = ast.Pattern{ .bind = .{
+        .meta = makeHirTestMeta(),
+        .name = value_name,
+    } };
+    const repeated_pattern = ast.Pattern{ .bind = .{
+        .meta = makeHirTestMeta(),
+        .name = value_name,
+    } };
+    const pin_pattern = ast.Pattern{ .pin = .{
+        .meta = makeHirTestMeta(),
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(
+        &fresh_pattern,
+        .{ .fresh_bind = canonical_binding },
+    );
+    try graph.recordPatternOccurrence(
+        &repeated_pattern,
+        .{ .repeated_bind = canonical_binding },
+    );
+    try graph.recordPatternOccurrence(
+        &pin_pattern,
+        .{ .lexical_pin = canonical_binding },
+    );
+
+    const fresh = (try builder.compilePattern(&fresh_pattern)) orelse
+        return error.TestUnexpectedResult;
+    const repeated = (try builder.compilePattern(&repeated_pattern)) orelse
+        return error.TestUnexpectedResult;
+    const lexical_pin = (try builder.compilePattern(&pin_pattern)) orelse
+        return error.TestUnexpectedResult;
+
+    try std.testing.expectEqualStrings("fresh_bind", @tagName(fresh.*));
+    try std.testing.expectEqualStrings("repeated_bind", @tagName(repeated.*));
+    try std.testing.expectEqualStrings("lexical_pin", @tagName(lexical_pin.*));
+
+    const PatternTag = std.meta.Tag(MatchPattern);
+    if (comptime std.meta.stringToEnum(PatternTag, "fresh_bind") != null and
+        std.meta.stringToEnum(PatternTag, "repeated_bind") != null and
+        std.meta.stringToEnum(PatternTag, "lexical_pin") != null)
+    {
+        try std.testing.expectEqual(
+            canonical_binding,
+            @field(fresh.*, "fresh_bind").binding_id,
+        );
+        try std.testing.expectEqual(
+            canonical_binding,
+            @field(repeated.*, "repeated_bind").binding_id,
+        );
+        try std.testing.expectEqual(
+            canonical_binding,
+            @field(lexical_pin.*, "lexical_pin").binding_id,
+        );
+    }
+}
+
+test "P0-07 capture deduplication uses canonical identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    const outer_scope = try graph.createScope(graph.prelude_scope, .function);
+    const first_binding = try graph.createBinding(
+        value_name,
+        outer_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    const second_binding = try graph.createBinding(
+        value_name,
+        outer_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    const closure_scope = try graph.createScope(outer_scope, .function);
+
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(std.testing.allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+    builder.current_function_root_scope = closure_scope;
+
+    const first_index = (try builder.captureIndexForBinding(first_binding)) orelse
+        return error.TestUnexpectedResult;
+    const second_index = (try builder.captureIndexForBinding(second_binding)) orelse
+        return error.TestUnexpectedResult;
+
+    try std.testing.expect(first_index != second_index);
+    try std.testing.expectEqual(@as(usize, 2), builder.current_capture_list.items.len);
+}
+
+test "P0-07 synthetic capture injection selects storage by canonical identity" {
+    if (comptime @hasField(Capture, "binding_id") and
+        @hasField(AssignmentBinding, "binding_id"))
+    {
+        var interner = ast.StringInterner.init(std.testing.allocator);
+        defer interner.deinit();
+        const value_name = try interner.intern("value");
+
+        var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+        const canonical_binding = try graph.createBinding(
+            value_name,
+            binding_scope,
+            .variable,
+            makeHirTestMeta().span,
+        );
+        const decoy_binding = try graph.createBinding(
+            value_name,
+            binding_scope,
+            .variable,
+            makeHirTestMeta().span,
+        );
+
+        var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+        defer type_store.deinit();
+        var builder = HirBuilder.init(std.testing.allocator, &interner, &graph, &type_store);
+        defer builder.deinit();
+
+        try builder.current_assignment_bindings.append(std.testing.allocator, .{
+            .binding_id = canonical_binding,
+            .name = value_name,
+            .local_index = 11,
+            .type_id = types_mod.TypeStore.I64,
+        });
+        try builder.current_assignment_bindings.append(std.testing.allocator, .{
+            .binding_id = decoy_binding,
+            .name = value_name,
+            .local_index = 22,
+            .type_id = types_mod.TypeStore.I64,
+        });
+        const captures = [_]Capture{.{
+            .binding_id = canonical_binding,
+            .name = value_name,
+            .type_id = types_mod.TypeStore.I64,
+            .ownership = .shared,
+        }};
+        try builder.group_captures.put(7, &captures);
+
+        const function_value = try builder.buildFunctionValueExpr(
+            7,
+            types_mod.TypeStore.UNKNOWN,
+            makeHirTestMeta().span,
+        );
+        try std.testing.expect(function_value.kind == .closure_create);
+        const capture_source = function_value.kind.closure_create.captures[0].expr;
+        try std.testing.expect(capture_source.kind == .local_get);
+        try std.testing.expectEqual(@as(u32, 11), capture_source.kind.local_get);
+    } else {
+        try std.testing.expect(false);
+    }
+}
+
 test "HIR build simple function" {
     const source =
         \\pub struct Test {

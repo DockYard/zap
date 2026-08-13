@@ -12295,6 +12295,262 @@ test "inferBodyBindings records assignment binding type" {
     try std.testing.expectEqual(Ownership.shared, ownership.qualified_type.ownership);
 }
 
+test "P0-07 inferBodyBindings records the collector-selected assignment identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const canonical_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        canonical_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+    const decoy_scope = try graph.createScope(canonical_scope, .block);
+    const decoy_binding = try graph.createBinding(
+        value_name,
+        decoy_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+
+    var checker = TypeChecker.initWithSharedStore(
+        std.testing.allocator,
+        &store,
+        &interner,
+        &graph,
+    );
+    defer checker.deinit();
+    checker.current_scope = decoy_scope;
+
+    const value_expr = ast.Expr{ .int_literal = .{
+        .meta = testNodeMeta(),
+        .value = 42,
+    } };
+    const pattern = ast.Pattern{ .bind = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(
+        &pattern,
+        .{ .fresh_bind = canonical_binding },
+    );
+    const assignment = ast.Assignment{
+        .meta = testNodeMeta(),
+        .pattern = &pattern,
+        .value = &value_expr,
+    };
+    const statements = [_]ast.Stmt{.{ .assignment = &assignment }};
+
+    try checker.inferBodyBindings(&statements);
+
+    const canonical_provenance = graph.bindings.items[canonical_binding].type_id orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(TypeStore.I64, canonical_provenance.type_id);
+    try std.testing.expect(graph.bindings.items[decoy_binding].type_id == null);
+}
+
+test "P0-07 case binding types use the collector-selected identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const canonical_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        canonical_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+    const decoy_scope = try graph.createScope(canonical_scope, .case_clause);
+    const decoy_binding = try graph.createBinding(
+        value_name,
+        decoy_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+
+    var checker = TypeChecker.initWithSharedStore(
+        std.testing.allocator,
+        &store,
+        &interner,
+        &graph,
+    );
+    defer checker.deinit();
+    checker.current_scope = decoy_scope;
+
+    const pattern = ast.Pattern{ .bind = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(
+        &pattern,
+        .{ .fresh_bind = canonical_binding },
+    );
+
+    try checker.recordCasePatternBindingTypesWithOwnership(
+        &pattern,
+        TypeStore.STRING,
+        .shared,
+        testNodeMeta().span,
+    );
+
+    const canonical_provenance = graph.bindings.items[canonical_binding].type_id orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(TypeStore.STRING, canonical_provenance.type_id);
+    try std.testing.expect(graph.bindings.items[decoy_binding].type_id == null);
+}
+
+test "P0-07 repeated binding occurrences do not overwrite the fresh binding type" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const binding_scope = try createBindingInferenceTestScope(&graph, value_name);
+    var checker = TypeChecker.initWithSharedStore(
+        std.testing.allocator,
+        &store,
+        &interner,
+        &graph,
+    );
+    defer checker.deinit();
+    checker.current_scope = binding_scope.scope_id;
+
+    const first_pattern = ast.Pattern{ .bind = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+    const repeated_pattern = ast.Pattern{ .bind = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(
+        &first_pattern,
+        .{ .fresh_bind = binding_scope.binding_id },
+    );
+    try graph.recordPatternOccurrence(
+        &repeated_pattern,
+        .{ .repeated_bind = binding_scope.binding_id },
+    );
+
+    const tuple_elements = [_]*const ast.Pattern{
+        &first_pattern,
+        &repeated_pattern,
+    };
+    const tuple_pattern = ast.Pattern{ .tuple = .{
+        .meta = testNodeMeta(),
+        .elements = &tuple_elements,
+    } };
+    const tuple_types = [_]TypeId{ TypeStore.I64, TypeStore.STRING };
+    const tuple_type = try store.addType(.{ .tuple = .{
+        .elements = &tuple_types,
+    } });
+
+    try checker.recordAssignmentBindingTypesWithOwnership(
+        &tuple_pattern,
+        tuple_type,
+        .shared,
+        testNodeMeta().span,
+    );
+
+    const provenance = graph.bindings.items[binding_scope.binding_id].type_id orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(TypeStore.I64, provenance.type_id);
+}
+
+test "P0-07 annotated parameters record type on the collector-selected identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const function_name = try interner.intern("identity");
+    const value_name = try interner.intern("value");
+    const i64_name = try interner.intern("i64");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const clause_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        clause_scope,
+        .parameter,
+        testNodeMeta().span,
+    );
+    const decoy_binding = try graph.createBinding(
+        value_name,
+        clause_scope,
+        .parameter,
+        testNodeMeta().span,
+    );
+
+    const pattern = ast.Pattern{ .bind = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(
+        &pattern,
+        .{ .fresh_bind = canonical_binding },
+    );
+    const type_expr = ast.TypeExpr{ .name = .{
+        .meta = testNodeMeta(),
+        .name = i64_name,
+        .args = &.{},
+    } };
+    const params = [_]ast.Param{.{
+        .meta = testNodeMeta(),
+        .pattern = &pattern,
+        .type_annotation = &type_expr,
+    }};
+    const clause = ast.FunctionClause{
+        .meta = .{
+            .span = testNodeMeta().span,
+            .scope_id = clause_scope,
+        },
+        .params = &params,
+        .return_type = null,
+        .refinement = null,
+        .body = null,
+    };
+    const clauses = [_]ast.FunctionClause{clause};
+    const function_decl = ast.FunctionDecl{
+        .meta = testNodeMeta(),
+        .name = function_name,
+        .clauses = &clauses,
+        .visibility = .public,
+    };
+
+    var checker = TypeChecker.initWithSharedStore(
+        std.testing.allocator,
+        &store,
+        &interner,
+        &graph,
+    );
+    defer checker.deinit();
+    try checker.checkFunctionClause(&function_decl, &clause);
+
+    const canonical_provenance = graph.bindings.items[canonical_binding].type_id orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(TypeStore.I64, canonical_provenance.type_id);
+    try std.testing.expect(graph.bindings.items[decoy_binding].type_id == null);
+}
+
 test "inferBodyBindings propagates inferExpr OutOfMemory" {
     var interner = ast.StringInterner.init(std.testing.allocator);
     defer interner.deinit();
