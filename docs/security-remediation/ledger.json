@@ -2513,9 +2513,9 @@
     {
      "program_id": "P1-02-A",
      "kind": "requires",
-     "state": "open",
+     "state": "verified",
      "rationale_ref": "docs/security-remediation/roadmap.md and audit program P0-07",
-     "summary": "Lexical pins require compiler-minted BindingId identity."
+     "summary": "Lexical pins require compiler-minted BindingId identity; P1-02-A was verified and closed on 2026-08-06."
     }
    ],
    "scope": {
@@ -2574,10 +2574,24 @@
       "atomicity": "implementation checkpoint repaired by the immediately following campaign-record commit: scope.zig first introduced strict hygienic outcomes plus generation-local PatternOccurrence storage; collector.zig then recorded canonical fresh, repeated, lexical-pin, and discard provenance with exact diagnostics. No Zig fork source changed.",
       "compatibility_state": "partial_implementation_green_for_scope_and_collector_only (14 focused P0-07 tests pass and the complete directly linked collector artifact passes 1695 tests; committed Zap/Zest pattern and binary suites remain red until TypeChecker/HIR/matrix/IR consume the recorded BindingId provenance)",
       "summary": "Canonical pattern identity substrate and production collection checkpoint. Strict hygiene distinguishes resolved, absent, and ambiguous and fails closed on ambiguity. The collector resolves lexical pins before same-compound binders, classifies repeated plain names row-locally by exact name-plus-hygiene key, shares sequential parameter identity within each function or macro clause, isolates rows, traverses nested map/struct/binary patterns, collects assignment RHS before LHS, and emits the exact missing-pin diagnostic at the pin span."
+     },
+     {
+      "id": "P0-07-CS-03",
+      "created_at": "2026-08-13",
+      "zap_commits": [
+       "261f1f9ed02d1d0523ad713571984c7861de404d"
+      ],
+      "fork_commits": [],
+      "dependency_commits": [
+       "174025876974abd619baa9b707f9b498238d8164"
+      ],
+      "atomicity": "test-red milestone: focused TypeChecker and HIR identity tests were committed before production behavior changes. The checkpoint changes only src/types.zig and src/hir.zig test declarations; no Zig fork source changed.",
+      "compatibility_state": "test_red_for_typechecker_and_hir_identity (the combined P0-07 filter passes the five existing scope substrate tests and fails the four new TypeChecker plus five new HIR tests for the intended name-authoritative behavior; no fixture compile error or allocator leak remains)",
+      "summary": "TypeChecker and HIR identity red checkpoint. The tests require occurrence-selected assignment, case, repeated-bind, and annotated-parameter typing; BindingId-bearing HIR records; distinct fresh_bind, repeated_bind, and lexical_pin variants; occurrence-aware pattern compilation; identity-keyed capture deduplication; and identity-based synthetic capture injection."
      }
     ],
-    "active_commit_set_id": "P0-07-CS-02",
-    "last_good_commit_set_id": "P0-07-CS-02",
+    "active_commit_set_id": "P0-07-CS-03",
+    "last_good_commit_set_id": "P0-07-CS-03",
     "checkpoint_state": "in_progress",
     "checkpoint_required_before_context_boundary": true
    },
@@ -2698,6 +2712,22 @@
       "All 5 tests passed.",
       "All 14 tests passed.",
       "All 1695 tests passed."
+     ]
+    },
+    {
+     "id": "P0-07-EV-TYPE-HIR-RED-01",
+     "kind": "test_red_verification",
+     "created_at": "2026-08-13",
+     "commit_set_id": "P0-07-CS-03",
+     "summary": "Committed TypeChecker/HIR red checkpoint verified directly with the local Zig fork. The combined P0-07 filter ran 14 tests: the five existing scope identity-substrate tests passed and nine new semantic-identity tests failed exactly as intended. TypeChecker selected nearer same-name bindings for assignment, case, and annotated-parameter typing and overwrote a fresh binding from a repeated occurrence (expected TypeStore.I64 id 5, found String id 1). HIR lacked BindingId fields and distinct fresh/repeated/lexical pattern variants, compiled a collector-recorded fresh occurrence as bind, collapsed two same-name BindingIds into one capture index, and could not perform identity-based synthetic capture injection. The final capture had no fixture compilation error and no allocator leak. No prohibited build step was run.",
+     "commands": [
+      "/Users/bcardarella/projects/zig/zig-out/bin/zig test src/types.zig --test-filter P0-07"
+     ],
+     "results": [
+      "5 passed; 0 skipped; 9 failed.",
+      "4 intended TypeChecker identity failures.",
+      "5 intended HIR identity failures.",
+      "No allocator leak report."
      ]
     }
    ],
@@ -3027,14 +3057,14 @@
    "restart": {
     "branch": "security/remediation-wave-4-p0-07-pattern-identity",
     "fork_branch": null,
-    "last_good_commit_set": "P0-07-CS-02",
-    "current_blocker": "None. Scope commit 08cd1fd3e48ef83f6c55b063d3ca3b3bc9e60482 and collector commit 174025876974abd619baa9b707f9b498238d8164 are committed. The identity substrate distinguishes hygienic resolution outcomes and stores generation-local PatternOccurrence values. The production collector records canonical fresh, repeated, lexical-pin, and discard provenance, applies resolve-before-bind compound timing and sequential parameter timing, isolates row contexts, traverses nested patterns including binary segments, and emits the exact source-span missing-pin diagnostic. Direct verification passed 5 scope tests, 14 linked focused tests, and all 1695 linked collector tests. End-to-end TypeChecker/HIR/matrix/IR consumers are not yet migrated, so TEST-01/02/03 remain open and no completion claim is valid.",
-    "next_action": "Start the next red-first checkpoint in TypeChecker/HIR. Add focused tests proving pattern-bound types, parameter/local storage, and captures are selected by ScopeGraph.patternOccurrence BindingId rather than ast.StringId; then migrate TypeChecker and HIR binding-bearing records plus capture deduplication to canonical BindingId. Represent lexical pins and repeated row-local equality as distinct variants before replacing the matrix's source-name-keyed BoundScrutinees. Do not change the committed Zap/Zest red contracts. After the HIR identity checkpoint, preserve row-local equality through submatrices and lower binary segment pin comparison through BinOffsetTracker.",
+    "last_good_commit_set": "P0-07-CS-03",
+    "current_blocker": "None. Scope commit 08cd1fd3e48ef83f6c55b063d3ca3b3bc9e60482 and collector commit 174025876974abd619baa9b707f9b498238d8164 remain green. Test commit 261f1f9ed02d1d0523ad713571984c7861de404d pins the TypeChecker/HIR identity migration before behavior changes. Its direct P0-07 run passes the five scope substrate tests and fails four TypeChecker plus five HIR tests for the intended name-authoritative defects, with no fixture error or allocator leak. P1-02-A is verified and is not a blocker. TypeChecker/HIR production migration remains open; matrix equality and binary lowering must not start first.",
+    "next_action": "Implement only the committed TypeChecker/HIR identity checkpoint. Make TypeChecker consume ScopeGraph.patternOccurrence: fresh_bind records type and ownership on that exact BindingId, repeated_bind does not overwrite it, and lexical_pin/discard do not create binding storage; required missing provenance must fail explicitly. Add BindingId to every HIR binding-bearing record, make parameter/local/destructuring/case/assignment/capture storage identity-selected, key capture deduplication by BindingId, inject synthetic captures directly from canonical storage identity, and compile fresh_bind, repeated_bind, and lexical_pin as distinct MatchPattern variants. Re-run the direct P0-07 command until all 14 tests pass, update ledger/evidence, and commit before task P0-07 matrix proof-state replacement.",
     "exact_commands": [
      "git -C /Users/bcardarella/projects/zap status --short --branch",
      "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
      "jq '.programs[] | select(.id == \"P0-07\")' /Users/bcardarella/projects/zap/docs/security-remediation/ledger.json",
-     "/Users/bcardarella/projects/zig/zig-out/bin/zig test src/collector.zig /Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -lc++ -I/opt/homebrew/opt/zstd/include -L/opt/homebrew/opt/zstd/lib -lz -lzstd -lxml2 -L /Users/bcardarella/projects/zig-bootstrap/out/host/lib --zig-lib-dir /Users/bcardarella/projects/zig/lib --test-filter P0-07"
+     "/Users/bcardarella/projects/zig/zig-out/bin/zig test src/types.zig --test-filter P0-07"
     ],
     "prerequisites": [
      "Read docs/security-remediation/README.md and the active wave document.",
@@ -3053,7 +3083,7 @@
      "The resolver already resolves pins hygienically and DISCARDS the BindingId (src/resolver.zig:487-492); the identity machinery exists end to end (scope.zig resolveBindingHygienic, macro.zig pin hygiene stamps) -- thread it, do not rebuild it.",
      "The open mechanism question for implementation: why a pin naming a NONEXISTENT variable also dies with a zero-byte exit 1 despite the resolver addError at src/resolver.zig:490 (stranded diagnostic vs non-visited arm). TEST-03 pins the required end state either way."
     ],
-    "expected_next_observation": "Focused TypeChecker/HIR tests first fail because binding types, storage, captures, lexical pins, and repeated equality still reconstruct authority from ast.StringId; the implementation then consumes the committed collector PatternOccurrence BindingIds and keeps lexical-pin and row-local-equality variants distinct without changing the established collector results."
+    "expected_next_observation": "The committed 5-pass/9-fail TypeChecker/HIR checkpoint becomes 14/14 green: assignment, case, repeated-bind, and annotated-parameter typing select canonical BindingIds; HIR records and captures carry identity; pattern compilation emits distinct fresh_bind, repeated_bind, and lexical_pin variants. Existing scope and collector results remain unchanged, while TEST-01/02/03 stay open until matrix and binary checkpoints land."
    }
   },
   {
