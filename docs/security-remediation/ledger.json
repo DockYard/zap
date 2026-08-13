@@ -5388,7 +5388,8 @@
        "b06e7d3",
        "8f0f6e6",
        "8e854b7",
-       "732c189"
+       "732c189",
+       "158dcd2"
       ],
       "fork_commits": [],
       "dependency_commits": [],
@@ -7305,7 +7306,9 @@
       "finding": "The full suite is owed against the FINAL round-18 bytes, with --summary all and 2>&1 under the sequential preconditions, since three gates read this ledger and both the ledger and the gate change in this round. This obligation is P0-14-R17-F7 carried forward: round 17's suite never ran.",
       "status": "fixed",
       "fixed_by": {
-       "zap": []
+       "zap": [
+        "158dcd2"
+       ]
       },
       "measured_evidence": "THE RUN COMPLETED GREEN AND WAS BANKED IN THE SAME ROUND. Its sentinel reads EXIT=0 and its transcript reads, verbatim, 'Build Summary: 58/58 steps succeeded; 4001/4009 tests passed (8 skipped)', taken at Zap 732c189 / fork df2d0b0c4a with tree hash 2209d1a705098e260bf74fc736ac9b90d6b6692c9e0b0c70a2891e96f608b70d identical before and after — the hash being `git ls-files -z | xargs -0 shasum -a 256 | shasum -a 256`, named because two other spellings of 'tree hash' over this same tree give different values. That proves the ENDPOINTS, not the interval. Transcript: docs/security-remediation/evidence/p0-14/round-18-final-full-suite.txt.\n\nTHE PREDICTION IS NOT REPEATED HERE, and that is deliberate: P0-14-R18-F3 exists because two records carried two different live predictions for one run. THE SINGLE LIVE PREDICTION IS IN P0-14-CS-19's compatibility_state and is scored there — RIGHT in both halves.\n\nTHE FIVE `failed command:` LINES IN THE TRANSCRIPT ARE NOT FAILURES: they are the stderr of tests that deliberately exercise failure paths inside a run whose every step succeeded; round 16's green transcript carries the same five shapes with exit 0. A round-18 misreading of a TRUNCATED log took four such lines for four failing steps; the correction is recorded in the banked transcript's header and the truncated log was discarded as evidence.\n\nTHE THREE-ENVIRONMENT ACCEPTANCE IS ALREADY BANKED, at docs/security-remediation/evidence/p0-14/round-18-gate-cost.txt PART 6: the working copy (All 6 tests passed), a fresh single-branch clone (All 6 tests passed), and a git archive extraction outside any repository (1 passed; 5 skipped; 0 failed — the one that passes is the git-absence cell, which forces its own environment and therefore answers the same way everywhere).\n\nTHE fixed_by ARRAY IS FILLED BY THE NEXT COMMIT, NOT THIS ONE: the commit that banks the transcript cannot name its own SHA, and the gate correctly refuses a placeholder token. It is resolved by the next commit, which is the one tail omission the rule allows — and under the round-18 path binding that next commit must touch only the campaign's document set, which a transcript-banking commit does.",
       "resolution": "EXECUTED. The full suite ran sequential-solo against the final round-18 bytes (Zap 732c189, fork df2d0b0c4a), detached so no harness timeout could truncate it, and finished GREEN: 58/58 steps, 4001/4009 tests (8 skipped), exit 0. The transcript is banked at docs/security-remediation/evidence/p0-14/round-18-final-full-suite.txt with the provenance header, and the single live prediction is scored RIGHT in both directions at P0-14-CS-19.compatibility_state."
@@ -7516,7 +7519,7 @@
     "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
     "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
     "last_good_commit_set": "P0-14-CS-18",
-    "zap_head": "732c189",
+    "zap_head": "158dcd2",
     "fork_head": "df2d0b0c4a",
     "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
     "current_blocker": null,
