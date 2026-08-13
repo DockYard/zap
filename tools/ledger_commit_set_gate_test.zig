@@ -71,6 +71,21 @@
 //! a document name its own future SHA) and it is strong enough to have
 //! caught the live CS-17 defect, which omitted TWO.
 //!
+//! ROUND 18 BOUND THAT ALLOWANCE TO THE COMMIT'S PATHS. A count-only
+//! allowance admits ANY commit at the tip, and the round-18 critic
+//! demonstrated it with one commit that both appended a SHA to a commit
+//! set AND edited `src/aarch64_cfg.zig` — reported OK. The unnamed tip
+//! commit must now touch only `docs/security-remediation/`, which is
+//! exactly the commit the allowance was invented for. Landing that rule
+//! immediately found a REAL instance: `d91c000`, a
+//! `src/aarch64_cfg.zig` fix, sitting unnamed in P0-03's active set
+//! since the program was signed off.
+//!
+//! AND THE STRICTNESS TIER IS NO LONGER READ FROM THE DOCUMENT. Round 17
+//! selected it with `criticIsApproved`, a field of the record under
+//! test; it is now the branch that is CHECKED OUT, which is a fact about
+//! the repository. See the cell.
+//!
 //! ONLY THE ACTIVE SET IS CHECKED THIS WAY, and the reason is measured
 //! rather than assumed: of P0-14's seventeen sets, most are
 //! historically non-contiguous with their predecessor. Those gaps are
@@ -146,14 +161,33 @@
 //! process from that graph — which is what makes the count a CONSTANT
 //! FOUR rather than a function of how many records the ledger holds.
 //!
-//! `max_git_invocations_per_run` bounds it and a cell asserts it, which
-//! is the deterministic analogue of the doc-drift gate's construction
-//! count — a quantity that is a property of THIS TREE rather than of the
-//! machine the suite runs on.
+//! `max_git_invocations_per_rule_cell` bounds it and a cell asserts it,
+//! which is the deterministic analogue of the doc-drift gate's
+//! construction count — a quantity that is a property of THIS TREE
+//! rather than of the machine the suite runs on.
+//!
+//! ROUND 18 RESTORED THE BOUND'S SEMANTICS TO ITS NAME. Round 17 raised
+//! the multiplier from four rule cells to five so the git-absence cell
+//! would fit under the ceiling — but that cell is not a rule cell, and
+//! the constant's doc and the ledger's standing-bound row both went on
+//! describing rule cells. The ceiling is now assembled from two
+//! separately-argued allowances: four per RULE cell times four rule
+//! cells, plus the git-absence cell's own enumerated six. The exact
+//! own-pass equality — the assertion that actually moves if the batching
+//! is reverted — is untouched.
 
 const std = @import("std");
 
 const ledger_relative_path = "docs/security-remediation/ledger.json";
+
+/// THE CAMPAIGN'S DOCUMENT SET — the ledger, the evidence transcripts,
+/// the roadmap and the README, all under one directory.
+///
+/// Rule 1's one allowed omission is bound to this prefix: the commit a
+/// set cannot name is the reconciliation commit, and a reconciliation
+/// commit edits records and nothing else. Anything else at the tip is a
+/// change a reader of the record would never see.
+const campaign_document_prefix = "docs/security-remediation/";
 
 /// The ledger is a few hundred KiB of JSON; the limit is generous enough
 /// that growth does not trip it and bounded so a corrupt or truncated
@@ -814,6 +848,36 @@ test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its ow
     // Everything else fails: two omissions (the live CS-17 defect), an
     // omission anywhere but the tip, a reordering, a SHA that does not
     // resolve.
+    //
+    // ## ROUND 18: THE ALLOWANCE IS BOUND TO THE COMMIT'S PATHS
+    //
+    // The round-17 allowance was a COUNT and nothing else, so it admitted
+    // ANY single commit at the tip — including one that changes the
+    // compiler. THE ROUND-18 CRITIC DEMONSTRATED IT: one commit that both
+    // appended a SHA to P0-14-CS-18 and edited `src/aarch64_cfg.zig`, and
+    // this cell reported OK. A reader of the ledger would have had no
+    // record that the source moved.
+    //
+    // The allowance now also constrains WHAT the unnamed commit may be:
+    // every path it touches must be inside this campaign's document set.
+    // That is exactly the commit the allowance was invented for — the
+    // reconciliation commit being authored right now, which by
+    // construction edits the ledger and the evidence files and nothing
+    // else. A source change at the tip is not unnameable; it is simply
+    // not yet named, and the next commit names it.
+    //
+    // ## AND THE STRICTNESS TIER IS NO LONGER READ FROM THE CLAIM
+    //
+    // Round 17 selected the tier with `criticIsApproved` — a field of the
+    // very document under test. Writing `"status": "approved"` into a
+    // program's own record downgraded its rule to prefix-only, which is
+    // the self-anchoring defect of round 16 in a second location.
+    //
+    // THE TIER IS NOW A FACT ABOUT THE REPOSITORY: the program whose
+    // branch is the CHECKED-OUT one is the program being written now, and
+    // it gets the strict rule. Every other program's branch is somewhere
+    // nobody is standing, and its set is held to the PREFIX property. No
+    // field of the ledger can move a program between tiers.
     const allocator = std.testing.allocator;
 
     var tips = (try loadBranchTips(allocator, null)) orelse return error.SkipZigTest;
@@ -839,6 +903,53 @@ test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its ow
     var checked_programs: usize = 0;
     var anchored_to_head: usize = 0;
     var failures: usize = 0;
+
+    // ## ONE `git show` FOR EVERY UNNAMED TAIL COMMIT, GATHERED FIRST
+    //
+    // The path rule needs to know what each unnamed commit touched, and
+    // the cost discipline says git is asked once. So the ranges are
+    // walked here first — entirely in-process, from the graph already
+    // loaded — the unnamed tails are collected, and ONE batched
+    // `git show` answers for all of them. This is the FOURTH and last
+    // git question this cell asks.
+    //
+    // The pre-pass reports nothing: every condition it steps over is
+    // reported by the main loop below, so a defect is printed once.
+    var unnamed_tail: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer unnamed_tail.deinit(allocator);
+    for (checkpoints.items) |checkpoint| {
+        var index: ?usize = null;
+        for (checkpoint.commit_sets, 0..) |set_value, position| {
+            if (set_value != .object) continue;
+            const id = stringField(set_value.object, "id") orelse continue;
+            if (std.mem.eql(u8, id, checkpoint.active_commit_set_id)) index = position;
+        }
+        const active_index = index orelse continue;
+        if (active_index == 0) continue;
+        const previous_value = checkpoint.commit_sets[active_index - 1];
+        const active_value = checkpoint.commit_sets[active_index];
+        if (previous_value != .object or active_value != .object) continue;
+        const previous_commits = zapCommits(previous_value.object) orelse continue;
+        const active_commits = zapCommits(active_value.object) orelse continue;
+        if (previous_commits.len == 0 or active_commits.len == 0) continue;
+        const previous_last = switch (previous_commits[previous_commits.len - 1]) {
+            .string => |text| text,
+            else => continue,
+        };
+        const tip = tips.get(checkpoint.zap_branch) orelse continue;
+        const previous_full = graph.resolve(previous_last) orelse continue;
+        var reported = (try commitsBetween(allocator, &graph, previous_full, tip)) orelse continue;
+        defer reported.deinit(allocator);
+        if (active_commits.len >= reported.items.len) continue;
+        // The SHAs belong to the graph's arena and outlive this list.
+        for (reported.items[active_commits.len..]) |sha| {
+            try unnamed_tail.append(allocator, sha);
+        }
+    }
+
+    var tail_paths = (try loadTouchedPaths(allocator, null, unnamed_tail.items)) orelse
+        return error.SkipZigTest;
+    defer tail_paths.deinit();
 
     for (checkpoints.items) |checkpoint| {
         var active_index: ?usize = null;
@@ -909,25 +1020,33 @@ test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its ow
 
         checked_programs += 1;
 
-        // ## THE TWO TIERS, AND THE MEASUREMENT BEHIND THE SPLIT
+        // ## THE TWO TIERS, SELECTED BY THE TREE RATHER THAN BY THE CLAIM
         //
-        // An IN-FLIGHT program (critic not yet approved) is the round
-        // being written now: its set must account for the whole range
-        // but for the unwritable tip commit.
+        // THE PROGRAM BEING WRITTEN NOW is the one whose branch is
+        // CHECKED OUT, and that is a fact about the repository. Its set
+        // must account for the whole range but for the unwritable tip
+        // commit.
         //
-        // An APPROVED program is closed. Measured on this ledger, all
-        // six approved programs have between one and four commits after
-        // their last set — the `docs(security): ... verified — closure
-        // evidence` commit and its checkpoint, which land AFTER sign-off
-        // and are not part of the remediation round. Demanding those be
-        // back-filled would be rewriting closed records to satisfy a
-        // rule invented in round 17, which is the move this campaign has
-        // refused at every turn. They are held to the PREFIX property
-        // instead: what they DO name must be the true range, in order,
-        // from the start — which still catches a reordering, a
-        // fabricated SHA and an omission in the middle.
-        const approved = criticIsApproved(checkpoint.program);
-        const allowed_omissions: usize = if (approved) reported.items.len else 1;
+        // EVERY OTHER PROGRAM'S branch is somewhere nobody is standing.
+        // Measured on this ledger, those programs have between one and
+        // four commits after their last set — the
+        // `docs(security): ... verified — closure evidence` commit and
+        // its checkpoint, which land after sign-off and are not part of
+        // any remediation round. Demanding those be back-filled would be
+        // rewriting closed records to satisfy a rule invented later,
+        // which is the move this campaign has refused at every turn.
+        // They are held to the PREFIX property instead: what they DO
+        // name must be the true range, in order, from the start — which
+        // still catches a reordering, a fabricated SHA and an omission
+        // in the middle.
+        //
+        // ROUND 17 SELECTED THIS TIER WITH `criticIsApproved`, a field of
+        // the document under test: writing `"status": "approved"` into a
+        // program's own record downgraded its own rule. That is the
+        // round-16 self-anchoring defect in a second location, and it is
+        // why the selector is now `tips.checked_out`.
+        const strict = std.mem.eql(u8, checkpoint.zap_branch, tips.checked_out);
+        const allowed_omissions: usize = if (strict) 1 else reported.items.len;
 
         if (active_commits.len + allowed_omissions < reported.items.len or
             active_commits.len > reported.items.len)
@@ -951,7 +1070,7 @@ test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its ow
                 .string => |text| std.debug.print("    ledger: {s}\n", .{text}),
                 else => std.debug.print("    ledger: <non-string entry>\n", .{}),
             };
-            if (!approved and active_commits.len < reported.items.len) {
+            if (strict and active_commits.len < reported.items.len) {
                 std.debug.print(
                     "  THE MISSING COMMIT(S):\n",
                     .{},
@@ -962,6 +1081,50 @@ test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its ow
             }
             failures += 1;
             continue;
+        }
+
+        // ## THE ALLOWANCE IS BOUND TO WHAT THE UNNAMED COMMIT TOUCHED
+        //
+        // See the cell header. An unnamed commit at the tip is admitted
+        // because a set cannot name the commit that writes it — and that
+        // argument only covers a commit whose whole content IS the
+        // reconciliation. A commit that also moves the compiler is a
+        // source change no reader of this record would ever see.
+        for (reported.items[active_commits.len..]) |unnamed_sha| {
+            const paths = tail_paths.get(unnamed_sha) orelse {
+                std.debug.print(
+                    "\n{s} / {s}: the unnamed tail commit `{s}` could not be shown.\n",
+                    .{ checkpoint.program_id, checkpoint.active_commit_set_id, unnamed_sha[0..7] },
+                );
+                failures += 1;
+                continue;
+            };
+            var outside: ?[]const u8 = null;
+            for (paths) |path| {
+                if (!std.mem.startsWith(u8, path, campaign_document_prefix)) {
+                    outside = path;
+                    break;
+                }
+            }
+            if (outside) |path| {
+                std.debug.print(
+                    "\n{s} / {s}: the commit set leaves `{s}` unnamed, and that commit\n" ++
+                        "  touches `{s}` — outside `{s}`.\n" ++
+                        "  THE ONE ALLOWED OMISSION IS THE RECONCILIATION COMMIT ITSELF,\n" ++
+                        "  whose SHA does not exist while the array is being typed. That\n" ++
+                        "  argument does not extend to a commit that changes source: a\n" ++
+                        "  source change at the tip is not unnameable, it is unnamed, and\n" ++
+                        "  the next commit must name it.\n",
+                    .{
+                        checkpoint.program_id,
+                        checkpoint.active_commit_set_id,
+                        unnamed_sha[0..7],
+                        path,
+                        campaign_document_prefix,
+                    },
+                );
+                failures += 1;
+            }
         }
 
         // ## ORDER AND IDENTITY, position by position
@@ -1762,7 +1925,16 @@ test "ledger: the LOOP STATE fields agree with the active commit set" {
 /// depends on neither the ledger's size nor the machine — so it is the
 /// quantity that can be ASSERTED. It is the exact analogue of that
 /// gate's `max_corpus_constructions_per_run`.
-const max_git_invocations_per_run = 4;
+///
+/// ## R18-P5: THE NAME SAYS PER RULE CELL BECAUSE THAT IS WHAT IT BOUNDS
+///
+/// Round 17 called this `max_git_invocations_per_run` and multiplied it
+/// by a "rule cells" count that had been raised to include a cell which
+/// is NOT a rule cell. Two of this file's cells now sit exactly at four
+/// — the active-set cell (tips, checked-out branch, graph, and the ONE
+/// batched `git show` for the unnamed tails) and the cost cell's own
+/// measured pass — so the allowance is tight where it matters.
+const max_git_invocations_per_rule_cell = 4;
 
 test "git absence is a SKIP, not a failure — the header's promise, executed" {
     // ## R17-F9: the second header-versus-body mismatch, in the same
@@ -1905,7 +2077,45 @@ test "git absence is a SKIP, not a failure — the header's promise, executed" {
 /// added: a fifth rule cell must raise this deliberately, which is the
 /// same discipline `max_corpus_constructions_per_run` imposes on the
 /// doc-drift gate.
-const rule_cells_before_the_cost_cell = 5;
+///
+/// ## R18-P5: RESTORED TO FOUR, BECAUSE FOUR IS HOW MANY RULE CELLS
+/// ## THERE ARE
+///
+/// Round 17 raised this 4 -> 5 to make room for the git-absence cell,
+/// which is not a rule cell — it is a cell about the gate's own
+/// behaviour outside a repository. The constant's name and its doc went
+/// on describing rule cells while its VALUE counted something else, and
+/// the standing bound in the ledger described the old semantics too.
+///
+/// The four rule cells are: the active-set cell, the fixed_by citation
+/// cell, the historical-SHA cell and the loop-state cell.
+const rule_cells_before_the_cost_cell = 4;
+
+/// THE GIT-ABSENCE CELL'S OWN ALLOWANCE, ACCOUNTED SEPARATELY AND
+/// ENUMERATED, because it is not a rule cell and folding it into the
+/// rule-cell multiplication is what made the round-17 bound describe
+/// something other than what it counted.
+///
+///   1  `git rev-parse --git-dir`  — the premise: git spawns and exits
+///                                   non-zero where there is no
+///                                   repository.
+///   1  `loadCommitGraph`          — `git log --all`.
+///   2  `loadBranchTips`           — `git show-ref` and `git rev-parse`.
+///   2  `loadTouchedPaths`         — the batched `git show`, plus the
+///                                   one probe that distinguishes "no
+///                                   repository" from a real failure.
+///   -
+///   6
+///
+/// Every one of them runs in the cell's own doctored environment, so
+/// none of them touches the repository this gate is judging.
+const git_invocations_by_the_git_absence_cell = 6;
+
+/// THE CEILING THE COST CELL ENFORCES, assembled from the two
+/// allowances above rather than from one number that means neither.
+const git_invocation_ceiling_before_the_cost_cell =
+    max_git_invocations_per_rule_cell * rule_cells_before_the_cost_cell +
+    git_invocations_by_the_git_absence_cell;
 
 test "gate cost: the whole ledger is answered in a BOUNDED number of git invocations" {
     // ## Why this cell must be LAST in the file
@@ -1927,12 +2137,19 @@ test "gate cost: the whole ledger is answered in a BOUNDED number of git invocat
     // is how wrong records survive.
     const allocator = std.testing.allocator;
 
-    // THE RULE CELLS HAVE RUN. Their invocations are bounded by the
-    // per-cell constant; the total is what a build log shows.
+    // THE CELLS BEFORE THIS ONE HAVE RUN, and the ceiling they are held
+    // to is assembled from two separately-argued allowances: four per
+    // RULE cell, times four rule cells, plus the git-absence cell's own
+    // enumerated six. See both constants.
+    //
+    // THE CEILING IS NOT TIGHT AND SAYING SO IS THE POINT. Three of the
+    // four rule cells ask fewer than four questions because their rules
+    // need fewer; the bound is per cell, and a cell under its allowance
+    // is a cell asking less rather than slack in the bound. The
+    // measurement that WOULD move if the batching were reverted is the
+    // exact own-pass equality below, which is where the tightness lives.
     try std.testing.expect(git_invocations > 0);
-    try std.testing.expect(
-        git_invocations <= max_git_invocations_per_run * rule_cells_before_the_cost_cell,
-    );
+    try std.testing.expect(git_invocations <= git_invocation_ceiling_before_the_cost_cell);
 
     // ## THE BOUND IS MEASURED DIRECTLY, not inferred from the total
     //
@@ -1996,7 +2213,7 @@ test "gate cost: the whole ledger is answered in a BOUNDED number of git invocat
     // this read 3 + 46 rather than 4, which is the round-16 shape and is
     // exactly what the cell exists to refuse.
     try std.testing.expectEqual(
-        @as(usize, max_git_invocations_per_run),
+        @as(usize, max_git_invocations_per_rule_cell),
         git_invocations - before,
     );
 
