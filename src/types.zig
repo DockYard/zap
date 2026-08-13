@@ -2822,15 +2822,15 @@ pub const TypeChecker = struct {
         }
     }
 
-    fn requirePatternNonBindingOccurrence(
+    fn requirePatternOccurrence(
         self: *const TypeChecker,
         pattern: *const ast.Pattern,
+        expected_tag: std.meta.Tag(scope_mod.PatternOccurrence),
     ) !void {
         const occurrence = self.graph.patternOccurrence(pattern) orelse
             return error.MissingPatternOccurrence;
-        switch (occurrence) {
-            .lexical_pin, .discard => {},
-            .fresh_bind, .repeated_bind => return error.InvalidNonBindingPatternOccurrence,
+        if (std.meta.activeTag(occurrence) != expected_tag) {
+            return error.InvalidNonBindingPatternOccurrence;
         }
     }
 
@@ -2895,8 +2895,9 @@ pub const TypeChecker = struct {
         source_span: ast.SourceSpan,
     ) !void {
         switch (pat.*) {
-            .wildcard, .literal => {},
-            .pin => try self.requirePatternNonBindingOccurrence(pat),
+            .wildcard => try self.requirePatternOccurrence(pat, .discard),
+            .literal => {},
+            .pin => try self.requirePatternOccurrence(pat, .lexical_pin),
             .paren => |inner| try self.recordAssignmentBindingTypesWithOwnership(inner.inner, parent_type, parent_ownership, source_span),
             .bind => try self.recordPatternBindingQualifiedType(
                 pat,
@@ -3008,8 +3009,9 @@ pub const TypeChecker = struct {
         if (parent_type == TypeStore.UNKNOWN or parent_type == TypeStore.ERROR) return;
         if (try self.store.containsTypeVars(parent_type)) return;
         switch (pat.*) {
-            .wildcard, .literal => {},
-            .pin => try self.requirePatternNonBindingOccurrence(pat),
+            .wildcard => try self.requirePatternOccurrence(pat, .discard),
+            .literal => {},
+            .pin => try self.requirePatternOccurrence(pat, .lexical_pin),
             .paren => |inner| try self.recordCasePatternBindingTypesWithOwnership(inner.inner, parent_type, parent_ownership, source_span),
             .bind => try self.recordPatternBindingQualifiedType(
                 pat,
@@ -12410,6 +12412,45 @@ test "P0-07 case binding types use the collector-selected identity" {
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(TypeStore.STRING, canonical_provenance.type_id);
     try std.testing.expect(graph.bindings.items[decoy_binding].type_id == null);
+}
+
+test "P0-07 wildcard patterns require collector-recorded discard provenance" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    var checker = TypeChecker.initWithSharedStore(
+        std.testing.allocator,
+        &store,
+        &interner,
+        &graph,
+    );
+    defer checker.deinit();
+
+    const wildcard_pattern = ast.Pattern{ .wildcard = .{
+        .meta = testNodeMeta(),
+    } };
+    try std.testing.expectError(
+        error.MissingPatternOccurrence,
+        checker.recordAssignmentBindingTypesWithOwnership(
+            &wildcard_pattern,
+            TypeStore.I64,
+            .shared,
+            testNodeMeta().span,
+        ),
+    );
+
+    try graph.recordPatternOccurrence(&wildcard_pattern, .discard);
+    try checker.recordAssignmentBindingTypesWithOwnership(
+        &wildcard_pattern,
+        TypeStore.I64,
+        .shared,
+        testNodeMeta().span,
+    );
 }
 
 test "P0-07 repeated binding occurrences do not overwrite the fresh binding type" {
