@@ -2478,9 +2478,9 @@
    "title": "Preserve lexical pin identity and row-local pattern equality",
    "priority": "P0",
    "wave": 4,
-   "status": "planned",
+   "status": "specifying",
    "owner": null,
-   "updated_at": "2026-07-31",
+   "updated_at": "2026-08-13",
    "audit_refs": {
     "roadmap_ids": [
      "RM13-03"
@@ -2704,8 +2704,8 @@
     "branch": "security/remediation-wave-4-p0-07-pattern-identity",
     "fork_branch": null,
     "last_good_commit_set": null,
-    "current_blocker": "Program specification, exact matrix cells, executable pre-fix reproducer, and compatible Wave 0 baseline evidence are not yet committed.",
-    "next_action": "Specify BindingId and row/path proof environments, then commit cross-row pin/guard authorization tests.",
+    "current_blocker": "None. Program selected 2026-08-13 as the first Wave 4 consumer of the verified P1-02-A canonical-identity substrate: the most contained of the unblocked wave-4 programs (fork_change_policy not_expected, no coordination edges), and its cross-row pin/guard authorization repro exercises compiler-minted BindingId identity on its first consumer before the larger P0-05/P0-15 witnesses/Term work.",
+    "next_action": "Read the six anchor sites (src/resolver.zig:487-491, src/hir.zig:850-862, src/hir.zig:2082-2182, src/ir.zig:11554-11587, src/ir.zig:12897-12931, src/scope.zig:994-1020), map the current pin capture and row-local equality lowering, then commit the specification (invariant set, exact matrix cells, test ownership, compatible Wave 0 baseline plan) and the failing cross-row pin/guard authorization tests.",
     "exact_commands": [
      "git -C /Users/bcardarella/projects/zap status --short",
      "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
