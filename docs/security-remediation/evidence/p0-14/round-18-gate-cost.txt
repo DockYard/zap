@@ -1,0 +1,381 @@
+P0-14 ROUND-18 GATE COST — THE SHIPPED SIX-CELL GATE, MEASURED, AND THE
+ROUND-17 ARM THAT EXISTS IN NO COMMIT, RETRACTED
+=======================================================================
+
+PROVENANCE. Zap b06e7d3 on branch
+security/remediation-wave-5-p0-14-fiber-stack-probing, fork df2d0b0c4a
+(unchanged since round 7). All measurements taken on one machine, one
+session, back to back, sequential-solo: no zig build of any kind was
+running for the duration, verified by pgrep before the first arm.
+
+MEASUREMENT PROTOCOL. BINARY-ONLY: each gate is compiled with
+zig test --test-no-exec -femit-bin=<path> and the BINARY is timed, so
+compilation and the build runner's step accounting are excluded from
+every arm. Arms are INTERLEAVED — one run of each, then the next run of
+each — so a change in machine load moves both arms together rather than
+one. Medians reported, all samples shown.
+
+A FIGURE IN THIS FILE IS A MEASUREMENT OF A NAMED TREE, NOT A STANDING
+CLAIM. See PART 5.
+
+
+PART 0 — WHAT ROUND 18 RETRACTS FROM round-17-gate-cost.txt
+===========================================================
+
+RETRACTED: THE "AFTER" ARM. That file published
+
+  AFTER (round-17 gate, 3 cells)
+    wall  0.40 / 0.40 / 0.40 / 0.40 / 0.40 s      median 0.40
+    RSS   21528576 bytes, byte-identical across all five
+    git subprocesses: 12 (shim-counted, = 4 x 3 cells)
+
+NO COMMIT CARRIES A THREE-CELL ROUND-17 COMMIT-SET GATE. The round-17
+rewrite (d1964f3) landed with three cells and the loop-state cell in the
+SAME commit sequence; by the time the file was published it had five,
+and by the end of the round six. The arm was timed against a working
+tree that was never committed, so it cannot be rebuilt and cannot be
+checked. R17-F5's own rule — a figure with no committed artifact is
+UNVERIFIABLE and is labelled so rather than presented as measured — is
+applied here to R17-F4's own arm.
+
+AND ITS RSS IS TWICE THE SHIPPED TREE'S. Measured below on the SHIPPED
+six-cell gate: MaxRSS median 10928128 bytes in a matching clone,
+10878976 in the full working repository. The published 21528576 is
+roughly 2x either figure. The trade was published as "9.2 MB -> 21.5 MB,
+2.3x"; the true trade, measured against the round-16 gate on identical
+input in interleaved runs, is 9814016 -> 10928128 bytes, +11.4%.
+
+WITHDRAWN, NOT DELETED. The 250-subprocess BEFORE figure reproduces
+exactly (PART 1), the batching fix is real, and it is LARGER than round
+17 claimed: 4.6x became 5.1x on this measurement. What was wrong was
+the arm the improvement was measured against and the memory price
+attached to it.
+
+ALSO CORRECTED: the shipped subprocess count. Round 17 published 15,
+and it was already wrong when it was published — see PART 1.
+
+
+PART 1 — THE SUBPROCESS COUNT, RE-DERIVED AT THE FINAL COMMIT
+=============================================================
+
+METHOD. A git wrapper on PATH that appends its argv to a log and execs
+the real git, so EVERY spawn is counted whether or not the gate's own
+counter sees it. Each cell is additionally isolated with
+--test-filter so the per-cell breakdown is measured rather than
+apportioned.
+
+  ROUND-16 GATE (06aa21b, 3 cells), in a clone reset to its own tree:
+    250 subprocesses.  Reproduces the round-17 figure exactly.
+
+  ROUND-17 SHIPPED GATE (f4cd131, 6 cells), on the round-18 ledger:
+     17 subprocesses.  THE LEDGER AND THE EVIDENCE FILE SAID 15.
+     16 of the 17 passed through the counting helper; the 17th was the
+     git-absence cell's own rev-parse --git-dir premise probe, which
+     called std.process.run directly and so was invisible to the
+     counter that the published figure was read from.
+
+  ROUND-18 SHIPPED GATE (b06e7d3, 6 cells), same repository, same
+  ledger:
+     21 subprocesses, ALL 21 COUNTED. The premise probe now goes
+     through the counting helper (R18-F1), so the shim total and the
+     gate's own counter agree.
+
+PER CELL, ROUND 18, EACH MEASURED IN ISOLATION:
+
+    active-set cell     4   show-ref, rev-parse --abbrev-ref, log --all,
+                            and ONE batched git show for every unnamed
+                            tail commit (new in round 18: the path rule)
+    fixed_by cell       2   log --all, batched git show
+    historical cell     3   show-ref, rev-parse --abbrev-ref, log --all
+    loop-state cell     3   show-ref, rev-parse --abbrev-ref, log --all
+    git-absence cell    5   rev-parse --git-dir (premise), log --all,
+                            show-ref, git show, rev-parse --git-dir
+                            (the no-repository disambiguation)
+    cost cell           4   log --all, show-ref, rev-parse --abbrev-ref,
+                            batched git show
+    -----
+                       21
+
+THE GIT-ABSENCE CELL IS FIVE AND NOT SIX, AND THE REASON IS MEASURED
+RATHER THAN REASONED: loadBranchTips makes its second call only if its
+first succeeded, and in that cell's doctored environment the first
+already answers null. show-ref runs; rev-parse --abbrev-ref never does.
+
+THE BOUND. 17 invocations occur before the cost cell reads the counter,
+against a ceiling of max_git_invocations_per_rule_cell(4) x
+rule_cells_before_the_cost_cell(4) + git_invocations_by_the_git_absence_cell(5)
+= 21. The ceiling is not tight and the constant's doc says so: three of
+the four rule cells ask fewer than four questions because their rules
+need fewer. The measurement that would MOVE if the batching were
+reverted is the cost cell's exact own-pass equality, which is asserted
+at 4 and is untouched by this round.
+
+WHERE ROUND 17 PUBLISHED 15, AND WHEN IT WENT STALE. 9780d18 published
+15 as the shipped five-cell count, and it was true for that commit.
+c6295ff — THREE COMMITS LATER, INSIDE THE SAME ROUND — added the
+R17-F9 git-absence cell, taking the file to six cells and the count to
+16 counted / 17 spawned. The figure was never revisited. The sites that
+carried it: round-17-gate-cost.txt lines 60, 67, the per-cell table at
+73-81 and the derived arithmetic at 83-87; and
+P0-14-R17-F4.measured_evidence. 9780d18's own subject line also carries
+it; commit subjects are history and are not rewritten, so the staleness
+is recorded here instead.
+
+
+PART 2 — THE COMMIT-SET GATE, ISOLATED: ROUND 16 vs THE SHIPPED TREE
+====================================================================
+
+Both arms run in a clone whose REPOSITORY MATCHES ITS TREE, because
+this gate reads the repository it is judging: a fresh
+git clone --local -b <branch>, reset to the arm's commit. Each arm is
+verified GREEN on its own tree before being timed — a gate that FAILS
+exits its cells early and is not doing comparable work.
+
+  ROUND 16 — Zap 06aa21b, 3 cells, "All 3 tests passed."
+    wall  3.87 / 5.30 / 4.50 / 3.92 / 5.53 / 3.80 / 4.62 s
+                                                median 4.50
+    RSS   9830400 / 9846784 / 9797632 / 9814016 / 9814016 /
+          9781248 / 9814016 bytes                median 9814016
+    git subprocesses: 250 (shim-counted)
+
+  ROUND 18 — Zap b06e7d3, 6 cells, "All 6 tests passed."
+    wall  1.06 / 0.95 / 0.99 / 0.88 / 0.78 / 0.77 / 0.85 s
+                                                median 0.88
+    RSS   10944512 / 10944512 / 10878976 / 10895360 / 10928128 /
+          10911744 / 10944512 bytes             median 10928128
+    git subprocesses: 21 (shim-counted)
+
+  WALL          4.50 -> 0.88 s   =  5.1x FASTER.
+  SUBPROCESSES  250 -> 21        = 11.9x FEWER.
+  MaxRSS        9814016 -> 10928128 bytes = +11.4% WORSE.
+
+THE RSS TRADE, RESTATED WITH THE SHIPPED NUMBERS. Round 17 published
+this trade as 2.3x — 12 MB of resident memory bought for 1.45 s of
+wall — from an arm that exists in no commit. On the shipped tree the
+price is 1114112 bytes, about 1.06 MB, for 3.62 s of wall and 229
+process spawns, WHILE DOUBLING THE CELL COUNT from three to six. The
+whole commit graph is resident, and it costs about one megabyte because
+1747 commits of object names and parent links is not a large structure.
+
+NEITHER ARM'S RSS IS BYTE-IDENTICAL ACROSS RUNS. The round-16 arm
+spans 9781248-9846784 and the round-18 arm 10878976-10944512, four
+distinct page-granular values each. Round 17 published its arms as
+"byte-identical across all five"; that is not a property this gate has
+on this machine, and PART 4 records the same correction for the sibling
+gate.
+
+
+PART 3 — WHAT ROUND 18 ITSELF COST, ON IDENTICAL INPUT
+=======================================================
+
+The comparison in PART 2 spans two rounds. Round 18's OWN delta is
+measured separately, by running the round-17 gate binary and the
+round-18 gate binary against THE SAME ledger in THE SAME repository —
+the full working copy at b06e7d3, fifteen local branches. Both are
+green on that input.
+
+  ROUND-17 GATE (f4cd131 source)
+    wall  0.44 / 0.52 / 0.58 / 0.55 / 0.53 / 0.52 / 0.52 s
+                                                median 0.52
+    RSS   10862592 / 10813440 / 10895360 / 10846208 / 10862592 /
+          10895360 / 10862592                   median 10862592
+    git subprocesses: 17
+
+  ROUND-18 GATE (b06e7d3 source)
+    wall  0.54 / 0.59 / 0.58 / 0.58 / 0.60 / 0.55 / 0.56 s
+                                                median 0.58
+    RSS   10829824 / 10895360 / 10878976 / 10813440 / 10895360 /
+          10862592 / 10878976                   median 10878976
+    git subprocesses: 21
+
+  WALL    0.52 -> 0.58 s  = +0.06 s, about +11%.
+  MaxRSS  10862592 -> 10878976 bytes = +16384 bytes, one page, +0.15%.
+  SUBPROCESSES 17 -> 21.
+
+ROUND 18 IS A NET COST OF ABOUT 60 MILLISECONDS AND FOUR SUBPROCESSES,
+and that is what the four new rules cost: the path rule's batched
+git show in the active-set cell, and the git-absence cell entering the
+environment it describes with all three loaders instead of one.
+
+THE ROUND'S NET SUITE EFFECT, STATED AGAINST THE STANDING BALANCE.
+Round 16 added a commit-set gate measured here at 4.50 s isolated while
+its doc-drift refactor saved ~1.5 s of build-log time, so round 16 was
+a net INCREASE of roughly 3 s. Round 17 took the gate to 0.52 s on this
+machine's working-copy measurement. Round 18 adds 0.06 s. The balance
+since round 15 is therefore a NET SAVING of roughly 1.5 s, and this
+round's own contribution to it is a 0.06 s cost. Both figures are wall
+clock on one machine and are reported as such: the quantity this
+campaign ASSERTS is the invocation count, which is a property of the
+tree.
+
+
+PART 4 — THE DOC-DRIFT GATE ARMS, RE-MEASURED
+==============================================
+
+Three arms, extracted with git archive outside any repository (this
+gate asks git nothing), each verified green on its own tree, eight
+interleaved runs each.
+
+  ROUND 14 — Zap cf6b5fe, 10 cells, "All 10 tests passed."
+    wall  0.35 / 0.30 / 0.34 / 0.41 / 0.40 / 0.75 / 0.46 / 0.46 s
+                                                median 0.405
+    RSS   7962624 bytes in ALL EIGHT runs
+
+  ROUND 16 — Zap 06aa21b, 13 cells, "All 13 tests passed."
+    wall  0.52 / 0.57 / 0.67 / 0.66 / 0.67 / 1.09 / 0.89 / 0.63 s
+                                                median 0.665
+    RSS   8339456 bytes in ALL EIGHT runs
+
+  ROUND 18 — Zap b06e7d3, 13 cells, "All 13 tests passed."
+    wall  0.47 / 0.63 / 0.61 / 0.69 / 0.56 / 0.95 / 0.71 / 0.50 s
+                                                median 0.62
+    RSS   8355840 bytes in ALL EIGHT runs
+
+TWO CORRECTIONS TO THE ROUND-17 ROW.
+
+  (a) THE ROUND-14 RSS IS 7962624, NOT 7979008. The round-17 row
+      published 7979008; eight runs here give 7962624 every time, and
+      the round-18 critic measured 7962624 on a different machine. The
+      published figure is not reproducible and is corrected. THE
+      RESIDUAL MOVES WITH IT: round 14 -> round 16 is +4.7%, not the
+      published +4.5%. The ADJUDICATION IS UNAFFECTED — three added
+      cells, each building its own corpus by construction, remains the
+      cause, and the residual is still stated in both directions.
+
+  (b) "BYTE-IDENTICAL ACROSS ALL FIVE" IS A PROPERTY OF A MACHINE, NOT
+      OF THE TREE. Here the round-16 arm IS byte-identical at 8339456
+      over eight runs. The round-18 critic measured 8323072 in seven of
+      eight runs and 8339456 in one, on their machine. Both
+      observations are real; the claim is restated as MEASURED HERE
+      rather than as a standing property, which is what a page-granular
+      RSS figure can honestly support.
+
+  ROUND 18 ADDS ONE PAGE. 8339456 -> 8355840 is 16384 bytes, exactly one
+  page on this machine, and no cell: the doc-drift gate is unchanged in
+  this round and the difference is the ledger it reads having grown.
+
+
+PART 5 — WHERE THESE FIGURES ARE, AND ARE NOT, PROTECTED
+=========================================================
+
+THE DOC-DRIFT GATE'S CORPUS DOES NOT COVER THIS FILE. That gate reads
+docs/security-remediation/evidence/p0-14/rss-adjudication.txt and the
+ledger's own prose. round-17-gate-cost.txt was outside it, and so is
+this file. Nothing mechanical was watching the 15, the 12, the
+21528576 or the 96-of-96 when they went stale, and that is why they
+did.
+
+THE STRUCTURAL REASON, STATED PLAINLY. Every figure about a
+ledger-reading gate goes stale the moment the ledger is edited, and the
+ledger is edited by the same round that publishes the figure. A gate
+cannot be made to verify a claim about its own cost on a tree that does
+not exist yet.
+
+THE MITIGATION CHOSEN, IN TWO PARTS.
+
+  1. WHERE A FIGURE CAN BE COMPUTED, IT IS NOT WRITTEN DOWN. Round 18
+     deleted the 96-of-96 citation figure from five sites and replaced
+     it with assertions the cell makes on every run: the number of
+     citations the document DECLARES is counted, the number CHECKED is
+     asserted equal to it, the number that reached the scope comparison
+     is asserted equal to that, and the count of (program, cited commit)
+     pairs the rule REFUSES is asserted non-zero. Those claims cannot go
+     stale because nothing states them.
+
+  2. WHERE A FIGURE IS A WALL-CLOCK OR RSS MEASUREMENT, IT CARRIES ITS
+     TREE. Every number in this file names the commit it was taken at.
+     A reader who wants to check one rebuilds that commit; a reader who
+     finds it disagrees with a later tree has found drift in the tree,
+     not an error in the record. The one thing this file does NOT do is
+     present such a figure as a standing property, which is exactly what
+     "byte-identical across all five" and "the shipped count is 15"
+     were.
+
+
+PART 6 — THE THREE-ENVIRONMENT ACCEPTANCE
+==========================================
+
+Taken at Zap b06e7d3 with a clean working tree. Verbatim.
+
+  ENVIRONMENT 1 — THE WORKING COPY (fifteen local branches)
+
+    1/6 ...the ACTIVE commit set is anchored to the BRANCH TIP...OK
+    2/6 ...every fixed_by SHA exists, changed something...OK
+    3/6 ...every historical commit-set SHA exists...OK
+    4/6 ...the LOOP STATE fields agree with the active commit set...OK
+    5/6 ...git absence is a SKIP, not a failure...OK
+    6/6 ...gate cost: ...a BOUNDED number of git invocations...OK
+    All 6 tests passed.
+
+  ENVIRONMENT 2 — FRESH SINGLE-BRANCH CLONE
+  git clone --local -b security/remediation-wave-5-p0-14-fiber-stack-probing
+  ONE local head: b06e7d3 refs/heads/security/remediation-wave-5-p0-14-fiber-stack-probing
+
+    1/6 ...OK   2/6 ...OK   3/6 ...OK
+    4/6 ...OK   5/6 ...OK   6/6 ...OK
+    All 6 tests passed.
+
+  THE SAME CLONE AT f4cd131, WITH THE ROUND-17 GATE, IS THE FINDING
+  R18-F6 REPORTED, REPRODUCED HERE BEFORE THE FIX:
+
+    4/6 ...the LOOP STATE fields agree...FAIL (TestUnexpectedResult)
+    tools/ledger_commit_set_gate_test.zig:1496:5:
+        try std.testing.expect(checked_fields >= 8);
+    5 passed; 0 skipped; 1 failed.
+
+  ENVIRONMENT 3 — GIT ARCHIVE EXTRACTION, OUTSIDE ANY REPOSITORY
+  git rev-parse --git-dir there:
+    fatal: not a git repository (or any of the parent directories): .git
+
+    1/6 ...the ACTIVE commit set is anchored...SKIP
+    2/6 ...every fixed_by SHA exists...SKIP
+    3/6 ...every historical commit-set SHA...SKIP
+    4/6 ...the LOOP STATE fields agree...SKIP
+    5/6 ...git absence is a SKIP, not a failure...OK
+    6/6 ...gate cost...SKIP
+    1 passed; 5 skipped; 0 failed.
+
+  THE ONE CELL THAT PASSES OUTSIDE A REPOSITORY IS THE RIGHT ONE. The
+  git-absence cell forces its own no-repository environment, so it
+  answers the same way everywhere; the five rule cells have nothing to
+  compare against and skip. Round 17 reported 0 passed / 6 skipped here
+  because its closure cell never entered the environment it described.
+
+
+PART 7 — THE R18-F1 ACCEPTANCE MUTATION
+========================================
+
+The R17-F9 fix is three catch-return-null edits in loadCommitGraph and
+loadBranchTips. The round-17 closure cell passed with all three
+REVERTED, which is what made it vacuous. With the round-18 cell in
+place, the same mutation gives:
+
+  5/6 ...git absence is a SKIP, not a failure — the header's promise,
+      executed...FAIL (GitCommandFailed)
+  5 passed; 0 skipped; 1 failed.
+
+and the unmutated file at the same commit is "All 6 tests passed." The
+ledger was not touched by the mutation and the file was restored
+byte-for-byte afterwards.
+
+
+REPRODUCE:
+  # PART 1, subprocess counts
+  printf '#!/bin/sh\necho "$@" >> /tmp/shim.log\nexec /usr/bin/git "$@"\n' > <dir>/git
+  chmod +x <dir>/git
+  PATH=<dir>:$PATH ./cs_gate            # then wc -l /tmp/shim.log
+  zig test tools/ledger_commit_set_gate_test.zig --test-filter '<cell>' \
+      --test-no-exec -femit-bin=./cell  # per-cell isolation
+
+  # PART 2, matching clones
+  git clone --local -b <branch> <zap> <dirN> && cd <dirN> && git reset --hard <sha>
+  <fork>/zig-out/bin/zig test tools/ledger_commit_set_gate_test.zig \
+      --test-no-exec -femit-bin=./cs_gate
+  ./cs_gate                              # verify GREEN first
+  /usr/bin/time -l ./cs_gate             # interleaved with the other arm
+
+  # PART 4, doc-drift arms
+  git archive <sha> | tar -x -C <dirN>
+  cd <dirN> && <fork>/zig-out/bin/zig test \
+      tools/doc_measurement_drift_gate_test.zig --test-no-exec -femit-bin=./dd_gate
+  ./dd_gate && /usr/bin/time -l ./dd_gate

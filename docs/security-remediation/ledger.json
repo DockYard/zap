@@ -5370,8 +5370,8 @@
       ],
       "fork_commits": [],
       "dependency_commits": [],
-      "atomicity": "Round-17 remediation. NO fork commit: no round-17 finding was fork-side, and the fork tree is byte-identical to rounds 7-16 at df2d0b0c4a. NO kernel behaviour change: nothing outside tools/, this ledger and one new evidence file moved, so libzap_compiler.a needs no rebuild.\n\nTHE SPLIT FALLS ON THE RED/GREEN BOUNDARY. d1964f3 lands the corrected commit-set gate and CHECKS OUT FAILING at the round-16 HEAD \u2014 naming 5cd35b6 and 06aa21b, the two commits the round-16 gate had certified as a complete set \u2014 because the gate lands BEFORE the records it judges are corrected. That is what makes it demonstrably load-bearing rather than written to fit. The reconciliation commit that follows makes it green.\n\nTHE TAIL IS A PROPERTY OF THE MECHANISM, NOT A GAP IN IT, and round 17 changed what the tail COSTS. Round 16's rule could not see past the set's own last SHA at all; round 17's rule sees the whole branch and allows exactly ONE unnamed commit \u2014 the one being authored. So this array names every commit that exists as it is written, and the reconciliation commit itself is the single allowed omission, resolved by round 18's first commit.\n\nTHE SET AS OF THE RE-ATTESTATION COMMIT: d1964f3 (the corrected gate, RED at the round-16 HEAD), 4baedb8 (the banked suite, the corrected baseline, the loop-state cell and the round-17 reconciliation), 6ca07e4 (the loop-state allowance corrected to match rule 1's, after 4baedb8's own landing proved the first spelling unsatisfiable), 9780d18 (the shipped five-cell invocation count, 15 rather than the 12 measured at three cells, plus the record of one abandoned re-attestation). The re-attestation commit that follows is the ONE unnamed tail the round-17 rule allows, resolved by round 18's first commit.\n\nAND THE SET WAS WRITTEN SHORT TWICE WHILE BEING WRITTEN, WHICH IS RECORDED BECAUSE IT IS THE STRONGEST EVIDENCE THE RULE WORKS. The first attempt named three commits and omitted 6756a1b, the commit that wrote the three; the second named four and omitted both 9780d18 and e244b82; a third pass had to add c6295ff, the R17-F9 fix. THE ROUND-16 RULE WOULD HAVE PASSED BOTH \u2014 every prefix is self-consistent when the range end comes from the array. The round-17 rule failed both, printed the missing SHAs by name, and the set is now the six commits `git log 06aa21b..<tip>` reports. The defect that took seven rounds to catch reproduced twice in one afternoon and was caught in seconds each time, by a machine rather than by a reader.\n\nROUND-18 RESOLUTION OF THE ONE ALLOWED TAIL. f4cd131 — the re-attestation-and-citation-correction commit that was the round-17 tail — is now named here, by round 18's first commit, exactly as the paragraph above said it would be. THE SET IS CLOSED AT ELEVEN COMMITS. ce176a7, which records the round-18 dual rejection, is a ROUND-18 commit and opens P0-14-CS-19 rather than extending this set: 'if a commit genuinely does not belong to the round, it does not belong in the range either — open the next set at it' is the gate's own instruction, and this is the first time it has been followed rather than quoted.",
-      "compatibility_state": "green_both_repos pending the round-17 re-attestation. Two tools/ files (the commit-set gate rewritten, no new file), this JSON document and one new evidence text file changed; no source outside them, no fork change, no ABI movement, NO build.zig change.\n\nTHE CELL COUNT RISES BY EXACTLY 2: the commit-set gate gains the R17-F6 loop-state cell and the R17-F4 cost cell (3 -> 5). The suite's test count is therefore expected to rise from 4006 to 4008. THE STEP COUNT IS EXPECTED TO BE UNCHANGED AT 58, and that prediction is made in the shape round 16 got wrong: no test file is added, so no compile step and no run step are added. Round 16 predicted 57 and measured 58 because it counted a new file as one step; the rule learned from that is written into round-16-final-full-suite.txt.\n\nROUND-18 CORRECTION (P0-14-R18-F3 / P0-14-R18-P4): THIS PREDICTION IS WITHDRAWN AND IT IS NOT A LIVE CLAIM. The paragraph above was written before c6295ff added the R17-F9 git-absence cell, so its 3 -> 5 arithmetic and its 4008 were already false when round 17 was submitted — and P0-14-R17-F7 was simultaneously predicting 4009 from the correct 3 -> 6. TWO CONTRADICTORY LIVE PREDICTIONS FOR ONE RUN is the finding; the shipped gate reports 'All 6 tests passed', so six cells and 4009 are the true arithmetic. Round 17's suite never ran, so neither figure was ever scored. THE SINGLE LIVE PREDICTION FOR THE ROUND-18 RE-ATTESTATION IS IN P0-14-CS-19's compatibility_state AND NOWHERE ELSE.",
+      "atomicity": "Round-17 remediation. NO fork commit: no round-17 finding was fork-side, and the fork tree is byte-identical to rounds 7-16 at df2d0b0c4a. NO kernel behaviour change: nothing outside tools/, this ledger and TWO new evidence files moved, so libzap_compiler.a needs no rebuild. (ROUND-18 CORRECTION: this sentence said ONE new evidence file. 4baedb8 added TWO — round-16-final-full-suite.txt and round-17-gate-cost.txt — in the same commit, which git show --name-only reports plainly. The compatibility_state field below carried the same undercount and is corrected with it.)\n\nTHE SPLIT FALLS ON THE RED/GREEN BOUNDARY. d1964f3 lands the corrected commit-set gate and CHECKS OUT FAILING at the round-16 HEAD \u2014 naming 5cd35b6 and 06aa21b, the two commits the round-16 gate had certified as a complete set \u2014 because the gate lands BEFORE the records it judges are corrected. That is what makes it demonstrably load-bearing rather than written to fit. The reconciliation commit that follows makes it green.\n\nTHE TAIL IS A PROPERTY OF THE MECHANISM, NOT A GAP IN IT, and round 17 changed what the tail COSTS. Round 16's rule could not see past the set's own last SHA at all; round 17's rule sees the whole branch and allows exactly ONE unnamed commit \u2014 the one being authored. So this array names every commit that exists as it is written, and the reconciliation commit itself is the single allowed omission, resolved by round 18's first commit.\n\nTHE SET AS OF THE RE-ATTESTATION COMMIT: d1964f3 (the corrected gate, RED at the round-16 HEAD), 4baedb8 (the banked suite, the corrected baseline, the loop-state cell and the round-17 reconciliation), 6ca07e4 (the loop-state allowance corrected to match rule 1's, after 4baedb8's own landing proved the first spelling unsatisfiable), 9780d18 (the shipped five-cell invocation count, 15 rather than the 12 measured at three cells, plus the record of one abandoned re-attestation). The re-attestation commit that follows is the ONE unnamed tail the round-17 rule allows, resolved by round 18's first commit.\n\nAND THE SET WAS WRITTEN SHORT TWICE WHILE BEING WRITTEN, WHICH IS RECORDED BECAUSE IT IS THE STRONGEST EVIDENCE THE RULE WORKS. The first attempt named three commits and omitted 6756a1b, the commit that wrote the three; the second named four and omitted both 9780d18 and e244b82; a third pass had to add c6295ff, the R17-F9 fix. THE ROUND-16 RULE WOULD HAVE PASSED BOTH \u2014 every prefix is self-consistent when the range end comes from the array. The round-17 rule failed both, printed the missing SHAs by name, and the set is now the six commits `git log 06aa21b..<tip>` reports. The defect that took seven rounds to catch reproduced twice in one afternoon and was caught in seconds each time, by a machine rather than by a reader.\n\nROUND-18 RESOLUTION OF THE ONE ALLOWED TAIL. f4cd131 — the re-attestation-and-citation-correction commit that was the round-17 tail — is now named here, by round 18's first commit, exactly as the paragraph above said it would be. THE SET IS CLOSED AT ELEVEN COMMITS. ce176a7, which records the round-18 dual rejection, is a ROUND-18 commit and opens P0-14-CS-19 rather than extending this set: 'if a commit genuinely does not belong to the round, it does not belong in the range either — open the next set at it' is the gate's own instruction, and this is the first time it has been followed rather than quoted.",
+      "compatibility_state": "green_both_repos pending the round-17 re-attestation. Two tools/ files (the commit-set gate rewritten, no new file), this JSON document and TWO new evidence text files changed (round-18 correction: this read 'one new evidence text file'; 4baedb8 added two); no source outside them, no fork change, no ABI movement, NO build.zig change.\n\nTHE CELL COUNT RISES BY EXACTLY 2: the commit-set gate gains the R17-F6 loop-state cell and the R17-F4 cost cell (3 -> 5). The suite's test count is therefore expected to rise from 4006 to 4008. THE STEP COUNT IS EXPECTED TO BE UNCHANGED AT 58, and that prediction is made in the shape round 16 got wrong: no test file is added, so no compile step and no run step are added. Round 16 predicted 57 and measured 58 because it counted a new file as one step; the rule learned from that is written into round-16-final-full-suite.txt.\n\nROUND-18 CORRECTION (P0-14-R18-F3 / P0-14-R18-P4): THIS PREDICTION IS WITHDRAWN AND IT IS NOT A LIVE CLAIM. The paragraph above was written before c6295ff added the R17-F9 git-absence cell, so its 3 -> 5 arithmetic and its 4008 were already false when round 17 was submitted — and P0-14-R17-F7 was simultaneously predicting 4009 from the correct 3 -> 6. TWO CONTRADICTORY LIVE PREDICTIONS FOR ONE RUN is the finding; the shipped gate reports 'All 6 tests passed', so six cells and 4009 are the true arithmetic. Round 17's suite never ran, so neither figure was ever scored. THE SINGLE LIVE PREDICTION FOR THE ROUND-18 RE-ATTESTATION IS IN P0-14-CS-19's compatibility_state AND NOWHERE ELSE.",
       "summary": "P0-14 round-17 remediation: the gate that mechanised the commit-set defect had certified the seventh recurrence GREEN, and the reason was that both ends of its range came from the document it was judging.\n\nR17-F1 THE ANCHOR. The range end is now the tip of the branch each program names, taken from `git show-ref --heads`, so a tail omission widens the gap instead of shrinking the range to match. One omission is allowed and only at the tip, because a set cannot name the SHA of the commit writing it and an unsatisfiable rule gets relaxed rather than obeyed.\n\nR17-F2 THE PROMISE KEPT. The header's scope rule is implemented against each program's own path vocabulary; 96 of 96 citations pass and the rule rejects a citation filed under the wrong program, verified by mutation.\n\nR17-F4 THE COST. 250 git subprocesses became 4 per rule cell by fetching the commit graph once and computing ancestry in-process; 1.85 s -> 0.40 s binary-only, with a standing bound.\n\nR17-F6 THE LOOP STATE. A fifth cell binds restart.zap_head to the branch tip and the branch names to each other, and it immediately found P0-08's zap_branch naming a branch that does not exist \u2014 wrong since round 1, invisible for four critic rounds."
      },
      {
@@ -5384,7 +5384,8 @@
        "259a0ad",
        "638f65b",
        "b97775b",
-       "ddd0afd"
+       "ddd0afd",
+       "b06e7d3"
       ],
       "fork_commits": [],
       "dependency_commits": [],
@@ -5395,7 +5396,7 @@
     ],
     "active_commit_set_id": "P0-14-CS-19",
     "last_good_commit_set_id": "P0-14-CS-18",
-    "checkpoint_state": "critic_review_round_18_remediation_in_progress",
+    "checkpoint_state": "critic_review_round_18_submitted",
     "checkpoint_required_before_context_boundary": true,
     "checkpoint_state_note": "RECONCILED IN ROUND 9. These three fields still read active=P0-14-CS-05, last_good=P0-14-CS-04, state=critic_review_round_3_submitted while the commit_sets array below carried nine sets and `restart.last_good_commit_set` said P0-14-CS-09. Five rounds of remediation updated the restart block and left the checkpoint block behind, so the document described two different positions in the loop at once and a reader restarting from the checkpoint fields would have resumed at round 3. The round-9 instruction was to reconcile to P0-14-CS-09 and the round-8 state; that was the true state AT THE ROUND-9 REJECTION (Zap ee0e70e). Round 9's own remediation adds a tenth commit set, so writing CS-09 here now would re-create the identical defect one round later \u2014 the fields are therefore reconciled to the TRUE CURRENT state: active is the round-9 set under review, last_good is CS-09 (the last set that left both repos green, which is what `last_good` tracks here \u2014 CS-09 was green and was then REJECTED in round 9, and those are different questions), and both agree with the restart block below."
    },
@@ -5982,7 +5983,7 @@
       "metric_id": "doc_drift_gate_step_wall_ns",
       "captured_at": "2026-08-08",
       "harness": "tools/doc_measurement_drift_gate_test.zig, compiled standalone and run as a bare binary",
-      "evidence_uri": "docs/security-remediation/evidence/p0-14/round-16-gate-cost.txt; docs/security-remediation/evidence/p0-14/round-17-gate-cost.txt",
+      "evidence_uri": "docs/security-remediation/evidence/p0-14/round-16-gate-cost.txt; docs/security-remediation/evidence/p0-14/round-17-gate-cost.txt; docs/security-remediation/evidence/p0-14/round-18-gate-cost.txt",
       "samples": 5,
       "design": "THIS ROW EXISTS BECAUSE THREE ROUNDS OF APPARENTLY FLAT COST GAVE NO SIGNAL AND THEN A 4.8x ARRIVED WITH EVERY ASSERTION GREEN (P0-14-R16-F5).\n\nTHE TREND FIGURES, WITH THEIR PROVENANCE STATED \u2014 ROUND-17 CORRECTION (P0-14-R17-F5). The round-16 version of this field read '0.13 s (round 12), 0.15 s (round 13) and 0.18 s (round 14)' as though all three were measured. They are not:\n  ROUND 12, 0.13 s \u2014 UNVERIFIABLE. No round-12 transcript exists in evidence/p0-14/. Observed in an uncommitted build log.\n  ROUND 13, 0.15 s \u2014 UNVERIFIABLE, same reason.\n  ROUND 14, 297ms \u2014 VERIFIABLE AND CORRECTED. The row said 0.18 s; round-14-full-suite.txt reads '+- run test 10 pass (10 total) 297ms MaxRSS:7M'.\n  ROUND 15, ~2 s / ~14 M \u2014 as reported by the build runner's `--summary all` line.\nTwo of the four figures have no artifact and are labelled so rather than deleted, because the observation was real and the RECORD of it is what is missing.\n\nMEASUREMENT PROTOCOL, chosen so the arms are comparable. BINARY-ONLY: the gate is compiled with `zig test --test-no-exec -femit-bin=<path>` and the BINARY is timed, so compilation and the build runner's own overhead are excluded from every arm. ISOLATED: sequential-solo, same machine, same session, back to back. FIVE runs per arm, `/usr/bin/time -l`.\n\nAND EACH ARM IS VERIFIED GREEN ON ITS OWN TREE BEFORE IT IS TIMED \u2014 a round-17 addition, learned the hard way: a gate that FAILS exits its cells early and is not doing comparable work. The first attempt at the round-14 arm used 025b5f2, whose binary fails on its own extracted tree; the round-14 attestation's provenance header names cf6b5fe, which is the arm reported below.\n\nWHY THE ROUND-15 BUILD-LOG FIGURE (2 s / 14 M) IS NOT A `before` NUMBER HERE: it includes the build runner's step accounting and a compile, and is not comparable to a bare binary run. Both are reported rather than one.",
       "measured": {
@@ -6020,7 +6021,8 @@
          0.3
         ],
         "median_wall_seconds": 0.3,
-        "max_rss_bytes": 7979008
+        "max_rss_bytes": 7962624,
+        "round_18_rss_correction": "PUBLISHED AS 7979008 IN ROUND 17 AND NOT REPRODUCIBLE. Round 18 re-measured this arm with EIGHT interleaved runs and got 7962624 every time; the round-18 perf critic independently measured 7962624 on a different machine. Corrected rather than given a tolerance: one page apart is a real difference and the arm is byte-identical on both machines that have measured it. THE RESIDUAL MOVES WITH IT — see residual_vs_round_14. THE ADJUDICATION IS UNAFFECTED. Round-18 wall on this arm, eight runs: 0.35/0.30/0.34/0.41/0.40/0.75/0.46/0.46 s, median 0.405, on a busier machine than round 17's."
        },
        "round_16_shipped_binary_only": {
         "commit": "06aa21b",
@@ -6034,18 +6036,38 @@
          0.47
         ],
         "median_wall_seconds": 0.47,
-        "max_rss_bytes": 8339456
+        "max_rss_bytes": 8339456,
+        "round_18_reproduction": "REPRODUCES HERE AND THE BYTE-IDENTICAL CLAIM DOES NOT TRANSFER. Eight interleaved runs in round 18 give 8339456 every time, so the figure itself is confirmed; the round-18 perf critic measured 8323072 in seven of eight runs and 8339456 in one, on their machine. BOTH OBSERVATIONS ARE REAL. 'Byte-identical across all five' is restated as MEASURED HERE rather than as a property of the tree \u2014 a page-granular RSS figure cannot honestly support more. Round-18 wall on this arm, eight runs: 0.52/0.57/0.67/0.66/0.67/1.09/0.89/0.63 s, median 0.665."
+       },
+       "round_18_shipped_binary_only": {
+        "commit": "b06e7d3",
+        "cells": 13,
+        "self_check": "All 13 tests passed",
+        "wall_seconds": [
+         0.47,
+         0.63,
+         0.61,
+         0.69,
+         0.56,
+         0.95,
+         0.71,
+         0.5
+        ],
+        "median_wall_seconds": 0.62,
+        "max_rss_bytes": 8355840,
+        "note": "ROUND 18 ADDS NO CELL TO THIS GATE. 8339456 -> 8355840 is 16384 bytes, exactly one page on this machine, and the cause is the ledger it reads having grown. Byte-identical across all eight runs here."
        },
        "residual_vs_round_14": {
         "wall_ratio": 1.6,
         "wall_direction": "WORSE \u2014 not restored",
-        "rss_delta_percent": 4.5,
-        "rss_direction": "WORSE by 4.5% \u2014 nearly restored, not within 1%",
+        "rss_delta_percent": 4.7,
+        "rss_direction": "WORSE by 4.7% \u2014 nearly restored, not within 1%",
+        "round_18_arithmetic_correction": "PUBLISHED AS 4.5% FROM A ROUND-14 BASELINE OF 7979008. With the corrected baseline of 7962624 the residual is (8339456 - 7962624) / 7962624 = +4.73%, stated as +4.7%. Against the round-18 tree (8355840) it is +4.9%. The adjudication is unaffected in either direction.",
         "cells_delta": 3
        }
       },
-      "verdict": "THE 4.8x STEP AGAINST ROUND 15 IS REVERSED, AND THE RESIDUAL AGAINST ROUND 14 IS NOT \u2014 BOTH ARE STATED. Against the round-15 file: median wall 0.87 s -> 0.30 s (2.9x faster), MaxRSS 14385152 -> 8077312 (1.78x smaller), while ADDING a cell (12 -> 13). The saving is not a tuning constant: the corpus is built ONCE per rule cell instead of eight times per run.\n\nAGAINST THE TRUE ROUND-14 BASELINE (cf6b5fe, 10 cells), RE-MEASURED IN ROUND 17 WITH BOTH ARMS VERIFIED GREEN ON THEIR OWN TREES: median wall 0.30 s -> 0.47 s, which is 1.6x WORSE AND NOT RESTORED; MaxRSS 7979008 -> 8339456 bytes, +4.5%, nearly restored but not within 1%. THE THREE ADDED CELLS ARE THE ADJUDICATED REASON: each rule cell builds its own corpus by construction \u2014 that is what max_corpus_constructions_per_run = 3 bounds \u2014 so 10 -> 13 cells is strictly more corpus work, and the wall figure is the price of the two-sided measurement cell and the monotonicity cell. Both are load-bearing and neither is proposed for removal.\n\nWHAT WAS WRONG WAS THE SENTENCE, NOT THE ENGINEERING. The round-16 verdict said the step was reversed and left the round-14 comparison unmade; 'the trend is restored' over a 1.6x wall step is the kind of claim rounds 10 through 14 were spent retracting.\n\nWHAT IS NOT CLAIMED: none of this returns the BUILD-LOG step to 297ms, and no claim about the build-log figure is derived from a binary-only measurement.",
-      "standing_bound": "THE COST IS NOW BOUNDED IN THE TREE, not merely recorded here. `tools/doc_measurement_drift_gate_test.zig` carries `max_corpus_constructions_per_run = 3` and a cell that asserts BOTH the runtime construction count and the source call-site count against it. A WALL-CLOCK ASSERTION WAS CONSIDERED AND REJECTED, and the reason is stated at the cell: seconds are a property of the machine the suite runs on, not of the tree, so a 500 ms bound fails honest code on a loaded box and passes a 5x on a fast one. The construction count is deterministic for this corpus. LOAD-BEARING, MEASURED BY MUTATION: adding one extra `buildRetractionCorpus` call inside the two-sided cell \u2014 which is exactly the round-15 shape \u2014 fails the cell with 'expected 3, found 4' (12 passed / 1 failed).\n\nTHE PER-ROUND WALL FIGURE STAYS IN THIS ROW because it is what a reader notices in a build log, and a future round that raises the bound must raise it here too. The row carries the number; the cell carries the bound.\n\nROUND-17 ADDITION \u2014 THE SECOND GATE IS NOW UNDER THE SAME DISCIPLINE. tools/ledger_commit_set_gate_test.zig carries `max_git_invocations_per_run = 4` and `rule_cells_before_the_cost_cell`, asserted by a cell that measures ONE full pass directly rather than dividing a total. GIT INVOCATION COUNT IS THE DETERMINISTIC ANALOGUE OF CONSTRUCTION COUNT: it depends on neither the ledger's size nor the machine, which is exactly the property that makes a quantity assertable rather than merely observable. The round-16 shape spawned 250 processes and nothing in the tree said so; reverting the batched `git show` to one call per citation makes the cell read 3 + 46 rather than 4."
+      "verdict": "THE 4.8x STEP AGAINST ROUND 15 IS REVERSED, AND THE RESIDUAL AGAINST ROUND 14 IS NOT \u2014 BOTH ARE STATED. Against the round-15 file: median wall 0.87 s -> 0.30 s (2.9x faster), MaxRSS 14385152 -> 8077312 (1.78x smaller), while ADDING a cell (12 -> 13). The saving is not a tuning constant: the corpus is built ONCE per rule cell instead of eight times per run.\n\nAGAINST THE TRUE ROUND-14 BASELINE (cf6b5fe, 10 cells), RE-MEASURED IN ROUND 17 WITH BOTH ARMS VERIFIED GREEN ON THEIR OWN TREES: median wall 0.30 s -> 0.47 s, which is 1.6x WORSE AND NOT RESTORED; MaxRSS 7979008 -> 8339456 bytes, +4.5%, nearly restored but not within 1%. THE THREE ADDED CELLS ARE THE ADJUDICATED REASON: each rule cell builds its own corpus by construction \u2014 that is what max_corpus_constructions_per_run = 3 bounds \u2014 so 10 -> 13 cells is strictly more corpus work, and the wall figure is the price of the two-sided measurement cell and the monotonicity cell. Both are load-bearing and neither is proposed for removal.\n\nWHAT WAS WRONG WAS THE SENTENCE, NOT THE ENGINEERING. The round-16 verdict said the step was reversed and left the round-14 comparison unmade; 'the trend is restored' over a 1.6x wall step is the kind of claim rounds 10 through 14 were spent retracting.\n\nWHAT IS NOT CLAIMED: none of this returns the BUILD-LOG step to 297ms, and no claim about the build-log figure is derived from a binary-only measurement.\n\nROUND-18 CORRECTIONS TO THIS PARAGRAPH (P0-14-R18-P3 and the small corrections). The round-14 MaxRSS is 7962624, not 7979008 — re-measured eight times here and independently on the critic's machine — so the residual is +4.7%, not +4.5%. The direction, the magnitude and the adjudication are unchanged. The round-16 arm's 8339456 reproduces here byte-identically over eight runs and did NOT on the critic's machine (8323072 in seven of eight), so 'byte-identical across all five' is restated as a measurement of this machine rather than a property of the tree.\n\nAND THE SECOND GATE'S ARMS ARE NOW MEASURED THE SAME WAY, which round 17 did not do. The commit-set gate is timed in a CLONE WHOSE REPOSITORY MATCHES ITS TREE, because it reads the repository it judges — an extraction outside a repository makes every rule cell SKIP, which is not comparable work. Interleaved, seven runs each: round-16 gate (06aa21b, 3 cells, green on its own tree) median wall 4.50 s / MaxRSS 9814016 / 250 subprocesses; round-18 gate (b06e7d3, 6 cells, green) median wall 0.88 s / MaxRSS 10928128 / 21 subprocesses. WALL 5.1x FASTER, SUBPROCESSES 11.9x FEWER, MaxRSS +11.4% — about 1.06 MB, for the whole 1747-commit graph being resident. ROUND 17 PUBLISHED THAT TRADE AS 2.3x FROM AN ARM THAT EXISTS IN NO COMMIT; see P0-14-R18-P3 and evidence/p0-14/round-18-gate-cost.txt PART 0.",
+      "standing_bound": "THE COST IS NOW BOUNDED IN THE TREE, not merely recorded here. `tools/doc_measurement_drift_gate_test.zig` carries `max_corpus_constructions_per_run = 3` and a cell that asserts BOTH the runtime construction count and the source call-site count against it. A WALL-CLOCK ASSERTION WAS CONSIDERED AND REJECTED, and the reason is stated at the cell: seconds are a property of the machine the suite runs on, not of the tree, so a 500 ms bound fails honest code on a loaded box and passes a 5x on a fast one. The construction count is deterministic for this corpus. LOAD-BEARING, MEASURED BY MUTATION: adding one extra `buildRetractionCorpus` call inside the two-sided cell \u2014 which is exactly the round-15 shape \u2014 fails the cell with 'expected 3, found 4' (12 passed / 1 failed).\n\nTHE PER-ROUND WALL FIGURE STAYS IN THIS ROW because it is what a reader notices in a build log, and a future round that raises the bound must raise it here too. The row carries the number; the cell carries the bound.\n\nROUND-17 ADDITION \u2014 THE SECOND GATE IS NOW UNDER THE SAME DISCIPLINE. tools/ledger_commit_set_gate_test.zig carries `max_git_invocations_per_run = 4` and `rule_cells_before_the_cost_cell`, asserted by a cell that measures ONE full pass directly rather than dividing a total. GIT INVOCATION COUNT IS THE DETERMINISTIC ANALOGUE OF CONSTRUCTION COUNT: it depends on neither the ledger's size nor the machine, which is exactly the property that makes a quantity assertable rather than merely observable. The round-16 shape spawned 250 processes and nothing in the tree said so; reverting the batched `git show` to one call per citation makes the cell read 3 + 46 rather than 4.\n\nROUND-18 CORRECTION (P0-14-R18-P5) \u2014 THE PARAGRAPH ABOVE DESCRIBED SEMANTICS THE CONSTANT NO LONGER HAD. c6295ff raised `rule_cells_before_the_cost_cell` from 4 to 5 so the R17-F9 git-absence cell would fit under the ceiling. THAT CELL IS NOT A RULE CELL \u2014 it is a cell about the gate's behaviour outside a repository \u2014 so the constant's name, its own doc comment and this row all went on saying 'rule cells' while the value counted something else. A bound whose documentation describes a different quantity is a bound a reader cannot check.\n\nTHE CEILING IS NOW ASSEMBLED FROM TWO SEPARATELY-ARGUED ALLOWANCES, each named in the source: `max_git_invocations_per_rule_cell` (4) times `rule_cells_before_the_cost_cell` (4, restored to the number of rule cells there are \u2014 active-set, fixed_by, historical, loop-state), PLUS `git_invocations_by_the_git_absence_cell` (5, enumerated invocation by invocation at the constant). Ceiling 21; measured before the cost cell, 17. THE CEILING IS NOT TIGHT AND THE CONSTANT SAYS SO: three of the four rule cells ask fewer than four questions because their rules need fewer, which is a cell asking less rather than slack in the bound. THE EXACT OWN-PASS EQUALITY IS UNTOUCHED \u2014 the cost cell still asserts its own full pass is EXACTLY 4, which is the assertion that moves if the batching is reverted.\n\nAND THE GIT-ABSENCE ALLOWANCE IS FIVE BECAUSE IT WAS MEASURED, NOT REASONED. It was first written as six by counting loadBranchTips as two calls; a PATH shim over that cell alone logs FIVE lines, because loadBranchTips makes its second call only when its first succeeded and in that cell's doctored environment the first already answers null.\n\nTHE SHIPPED COUNT IS 21 AND THE FIGURE ROUND 17 PUBLISHED WAS 15. See P0-14-R18-F2. 15 was true at 9780d18 and went stale at c6295ff, three commits later inside the same round."
      }
     ],
     "verdict_basis": "Earned back, not asserted. The round-2 verdict of measured_no_regression was FALSE while the unconditional decommit stood: deep_frame_latency_ns was declared required and never captured, and the metric that WAS captured (fiber_stack_rss_bytes) could not see the latency cost at all. Both metrics are now captured. The pooled reuse path \u2014 the one the E9 floor describes and the one the pool exists to serve \u2014 is at the floor. The residual cost is confined to releases that sink past the hot reserve, is the mechanism the RSS remediation requires, and is published as a full curve rather than a single favourable point. Reviewer acceptance is still required for the deep-idle arm.",
@@ -6065,7 +6087,7 @@
     "historical_jobs_are_remediation_approval": false,
     "status": "changes_requested",
     "max_iterations_per_checkpoint": 3,
-    "current_iteration": 17,
+    "current_iteration": 18,
     "iterations": [
      {
       "iteration": 1,
@@ -6184,11 +6206,18 @@
       "iteration": 17,
       "commit_set_id": "P0-14-CS-18",
       "verdict": "changes_requested",
-      "resolved_by": null,
+      "resolved_by": "P0-14-CS-19",
       "summary": "SUBMISSION RECORD (round 17), RESTORED AND CORRECTED — P0-14-R18-F5. This field is the submission record for iteration 17 and it was OVERWRITTEN by the outcome when the round-18 rejection was first written down, which is the opposite of the convention round 17 itself set ('iteration 16 resolved rejected with its OUTCOME appended rather than overwriting its submission record'). The submission record is restored here and the outcome follows it.\n\nAND THE RESTORED TEXT IS CORRECTED WHERE IT WAS FALSE. As shipped at f4cd131 it read 'Round-17 remediation submitted. Seven findings:' and enumerated R17-F1 through R17-F7, while critic.blocking_findings_round_17 held EIGHT entries. The eighth is P0-14-R17-F9 — SELF-FOUND, the gate ERRORING outside a git repository where its own header promised to SKIP — and a narrative that omits the finding the round found itself is the round under-reporting its own work. restart.next_action carried the identical false enumeration and is rewritten too.\n\nROUND-17 REMEDIATION SUBMITTED. EIGHT FINDINGS: the self-confirming range end, anchored to the branch tip and landed RED at the round-16 HEAD (R17-F1); the scope promise the header made and the body never implemented (R17-F2); the unbanked green suite and its two scored predictions (R17-F3); the undisclosed net cost increase, 250 git subprocesses batched down to a bounded per-cell count (R17-F4); the unverifiable doc-drift baseline and the unstated wall residual (R17-F5); the loop-state fields nothing checked (R17-F6); the owed re-attestation (R17-F7, which round 17 never ran — see its own record); and R17-F9, found by running the gate where it claims to skip (R17-F9). R17-F8 IS NOT A CRITIC FINDING AND NOW HAS A RECORD SAYING SO: four commit subjects cite it, and until round 18 the ledger held nothing by that name.\n\nOUTCOME. Round-18 DUAL REJECTION of the round-17 remediation (CS-18, Zap f4cd131 / fork df2d0b0c4a). Security critic REJECTED with six blocking findings: R18-F1 the R17-F9 closure cell is vacuous (git() takes no environ; only one of three loaders exercised; reverting the fix leaves the cell green); R18-F2 the shipped git-invocation count is 16/17 not 15, stale at four sites three commits after publication; R18-F3 two contradictory live suite predictions (CS-18 says 4008, R17-F7 says 4009; the gate's 6 cells make 4009 true); R18-F4 the load-bearing 96-of-96 citation figure is stale (true: 107 of 107, 52 distinct); R18-F5 the round-17 narrative says seven findings and omits R17-F9, and four CS-18 commit subjects cite an R17-F8 that exists nowhere in the ledger; R18-F6 the gate hard-fails on a fresh single-branch clone (floor of 8 checked fields against 5 checkable), the same clone-property-as-failure class R17-F9 closed. Observations: the one-commit tip allowance admits an unaccounted source change at HEAD (no path constraint); the strictness tier is read from the document under test (criticIsApproved degrades the rule to prefix-only); the aggregate invocation bound carries 8 units of slack; the round-16 RSS byte-identical claim did not reproduce (8323072 in 7 of 8). Verified holding: R17-F1 anchoring (tail omission, middle drop, reorder all fail; true membership passes), R17-F2 scope check (out-of-scope citation fails), R17-F3 banking, CS-18 membership, loop-state agreement; all four gates green at f4cd131. Perf critic REJECTED with six blocking findings: R18-P1/P2 the invocation count (17 shimmed, 16 counted) and bound arithmetic (12 before the cost cell, ceiling 20) are stale; R18-P3 the published AFTER arm describes a three-cell file existing in no commit and its MaxRSS 21528576 is 2x the shipped tree's measured ~10.9 MB (+11% vs the round-16 9.8 MB, not 2.3x); R18-P4 the contradictory predictions; R18-P5 the standing bound was loosened 25% for a non-rule cell while its doc still describes rule-cell semantics; R18-P6 the net suite effect for the shipped tree is nowhere measured (the 1.45s saving derives from the non-shipped arm). Confirmed: the batching fix is real and understated (6.57s median round-16 vs 1.06s shipped, interleaved A/B); no compiler/runtime source moved; the banked suite transcript is cited faithfully; the round-14 residual adjudication holds with a one-page RSS correction (7962624, not 7979008; residual +4.7% not +4.5%)."
+     },
+     {
+      "iteration": 18,
+      "commit_set_id": "P0-14-CS-19",
+      "verdict": "pending_review",
+      "resolved_by": null,
+      "summary": "Round-18 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-17 at df2d0b0c4a, and no round-18 finding was fork-side. NO kernel behaviour change: nothing outside tools/ledger_commit_set_gate_test.zig, this ledger and one new evidence file moved, so libzap_compiler.a needs no rebuild.\n\nTWELVE FINDINGS AND TWO OBSERVATIONS, ALL CLOSED, AND THE OBSERVATIONS WERE TAKEN AS BLOCKING RATHER THAN NOTED. R18-F1: the R17-F9 closure cell never entered the environment it described — git() took no environment, so the cell's single loader call ran in the real repository and asserted the opposite of its own comment. The environment is now a parameter and all three loaders are called under it; the critic's own mutation, which used to leave the cell green, now fails it. R18-F4: the load-bearing citation figure is DELETED rather than updated, and replaced by three assertions the cell makes on every run — the document's own declared count, the checked count, and a non-zero refusal count over the (program, commit) cross product. R18-F6: the gate hard-failed on a fresh single-branch clone, which is a property of the clone; the floor is now derived from what the clone can anchor, and the cell SKIPS when it can anchor nothing. R18-F2/P1/P2/P5: every published cost figure re-derived at the final commit with a PATH shim and per-cell isolation, and the standing bound restored to counting rule cells with the git-absence cell given its own enumerated allowance. R18-P3: the published AFTER arm is RETRACTED — no commit carries the three-cell file it describes — and replaced with an interleaved binary-only A/B of the shipped six-cell gate. R18-F3/P4: two contradictory live predictions retired, one live prediction left. R18-F5: the round-17 narrative counted seven findings where the record held eight, and the missing one was the finding round 17 found itself.\n\nTHE TWO OBSERVATIONS ARE THE ROUND'S STRONGEST RESULT. Binding the one allowed tail omission to document-only paths, and anchoring the strictness tier to the CHECKED-OUT BRANCH instead of to a status field in the document under test, landed RED at 638f65b — and the red output named a defect nobody had looked for: d91c000, a src/aarch64_cfg.zig fix, unnamed in P0-03's active commit set since that program was signed off. Corrected against git at b97775b.\n\nTHE GATE IS VERIFIED IN THREE ENVIRONMENTS, which round 17 promised and did not do: the working copy, a fresh single-branch clone, and a git archive extraction outside any repository. 6/6, 6/6, and 1 passed / 5 skipped."
      }
     ],
-    "verdict": "round_16_findings_closed_round_17_pending_review",
+    "verdict": "round_17_findings_closed_round_18_pending_review",
     "verdict_refs": [],
     "blocking_findings": [
      {
@@ -7133,6 +7162,152 @@
       "resolution": "Committed as docs/security-remediation/evidence/p0-14/round-16-final-full-suite.txt with a provenance header carrying the SHAs, the named hash formula, the command, the true Build Summary, the exit code, BOTH prediction outcomes and the two gate steps' measured costs (doc-drift 477ms/8M, commit-set 3s/9M) \u2014 the second of which round 16 never disclosed and which is the R17-F4 finding."
      }
     ],
+    "blocking_findings_round_18": [
+     {
+      "id": "P0-14-R18-F1",
+      "finding": "SECURITY, BLOCKING. The R17-F9 closure cell is VACUOUS. It builds an Environ.Map with GIT_DIR=/nonexistent and passes it ONLY to a local probe; git() takes no environ, so loadCommitGraph at the end of the cell runs in the REAL repository and asserts the OPPOSITE of what the cell's own comment promises. Only ONE of the three loaders is called. Mutation proof: reverting all three catch-return-null sites leaves the cell reporting OK.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "a2d3457"
+       ]
+      },
+      "measured_evidence": "THE ENVIRONMENT IS NOW A PARAMETER of git() and of all three loaders. `null` means inherit, which is what every rule cell wants; the git-absence cell passes its own doctored map, so the loaders are put where the claim is. All three are called under GIT_DIR=/nonexistent and each must answer null — loadCommitGraph, loadBranchTips, loadTouchedPaths.\n\nTHE ACCEPTANCE TEST IS THE CRITIC'S OWN MUTATION, RUN. With the three catch-return-null edits reverted:\n    5/6 ...git absence is a SKIP, not a failure — the header's promise, executed...FAIL (GitCommandFailed)\n    5 passed; 0 skipped; 1 failed.\nand the unmutated file at the same commit is 'All 6 tests passed.' The ledger was not touched and the source was restored byte-for-byte afterwards. Transcript: docs/security-remediation/evidence/p0-14/round-18-gate-cost.txt PART 7.\n\nTWO SECOND-ORDER FIXES CAME WITH IT. (1) loadTouchedPaths had no skip path at all — `try git(...)` propagated — so it is given the ONE shape that does not weaken the rule it serves: on failure it asks, in the same environment, whether a repository is there, and only then returns null. The in-repository failure mode the batch depends on is preserved. (2) The premise probe now goes through git() instead of std.process.run, so EVERY git spawn in the file passes the counter; that is the 17th subprocess round 17's published count could not see (P0-14-R18-F2).\n\nAND THE CELL IS NON-VACUOUS IN THE OTHER DIRECTION TOO: it asserts that git in a doctored environment really does exit non-zero, so if a future git returned zero the loaders' catch would be dead code and the cell says so rather than passing.",
+      "resolution": "git(), loadCommitGraph(), loadBranchTips(), loadTouchedPaths() and gitAvailable() all take a caller-supplied environment. The cell calls all three loaders in the environment it describes. Verified in three environments — see P0-14-R18-F7."
+     },
+     {
+      "id": "P0-14-R18-F2",
+      "finding": "SECURITY + PERF (R18-P1/R18-P2), BLOCKING. STALE INVOCATION COUNT AND BOUND ARITHMETIC. True at f4cd131: 17 git subprocesses (16 through the counting helper plus the git-absence cell's uncounted rev-parse --git-dir probe), 12 before the cost cell, ceiling 4 x 5 = 20. The records said 15 cells/invocations and 11/16 at round-17-gate-cost.txt lines 60, 67, 73-81 and 83-87, and at P0-14-R17-F4.measured_evidence. The file grew five cells to six at c6295ff, three commits into the same round.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "ddd0afd"
+       ]
+      },
+      "measured_evidence": "RE-DERIVED AT THE FINAL COMMIT OF THIS ROUND, WITH A PATH SHIM AND PER-CELL ISOLATION. The round-18 shipped gate spawns 21, ALL 21 COUNTED. Per cell, each measured in isolation with --test-filter: active-set 4, fixed_by 2, historical 3, loop-state 3, git-absence 5, cost 4. 17 occur before the cost cell reads the counter.\n\nTHE ACTIVE-SET CELL GAINED ITS FOURTH INVOCATION IN THIS ROUND — one batched git show for every unnamed tail commit, which is what the new path rule needs — and the git-absence cell went from 1 counted (of 2 spawned) to 5 counted, because it now enters the environment it describes with all three loaders.\n\nTHE GIT-ABSENCE ALLOWANCE IS FIVE AND NOT SIX, MEASURED RATHER THAN REASONED: loadBranchTips makes its second call only if its first succeeded, and in that cell's environment the first already answers null. It was first written as six and the shim corrected it.\n\nWHEN THE 15 WENT STALE, EXPLICITLY: 9780d18 published it and it was TRUE for that commit and that five-cell file. c6295ff — THREE COMMITS LATER, INSIDE THE SAME ROUND — added the sixth cell and took the count to 16 counted / 17 spawned. The figure was never revisited. 9780d18's own subject line carries 15 as well; commit subjects are history and are not rewritten, so the staleness is recorded here and in the evidence file instead of being erased.",
+      "resolution": "Every site restated: round-18-gate-cost.txt PART 1 carries the per-cell breakdown and the ceiling arithmetic; P0-14-PERF-GATE-COST-01's standing_bound carries the corrected constants. The evidence file also states which figures are and are not inside the doc-drift gate's corpus, and what the mitigation is."
+     },
+     {
+      "id": "P0-14-R18-F3",
+      "finding": "SECURITY + PERF (R18-P4), BLOCKING. TWO CONTRADICTORY LIVE PREDICTIONS. commit_sets[17] (CS-18).compatibility_state predicted 4008 from a 3 -> 5 cell count; P0-14-R17-F7.measured_evidence predicted 4009 from 3 -> 6. The gate reports 'All 6 tests passed', so 4009 is the true arithmetic.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "b06e7d3"
+       ]
+      },
+      "measured_evidence": "CS-18's field was written before c6295ff added the sixth cell and was never revisited — the same three-commit staleness as R18-F2, in a different field. BOTH ARE RETIRED IN PLACE with the reason at each, and neither is deleted: CS-18's paragraph is marked withdrawn and explains why its arithmetic was already false; R17-F7 is marked superseded_by_round_18 and explains that round 17's suite never ran at all, because the round-18 rejection arrived first.\n\nEXACTLY ONE LIVE PREDICTION NOW EXISTS AND IT IS IN P0-14-CS-19's compatibility_state: 4009 tests, 58 steps, derived from round 16's measured 4006 plus the three cells the commit-set gate gained since, with no test file added in this round. It is scored in both directions in that same field after the run.",
+      "resolution": "One prediction, one place, scored both ways. See P0-14-CS-19.compatibility_state and P0-14-R18-F7."
+     },
+     {
+      "id": "P0-14-R18-F4",
+      "finding": "SECURITY, BLOCKING. THE 96-OF-96 CITATION MEASUREMENT IS STALE. True at HEAD: 107 of 107 over 52 distinct commits. Stale at tools/ledger_commit_set_gate_test.zig:102, :548, :562, :960 and twice in the P0-14-R17-F2 record.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "259a0ad"
+       ]
+      },
+      "measured_evidence": "THE FIGURE IS NOT RESTATED, IT IS DELETED AND REPLACED BY ASSERTIONS THE CELL MAKES ON EVERY RUN — the critic's own recommendation, adopted. The fixed_by cell now counts the citations the document DECLARES as it walks it, and asserts:\n  declared_citations == checked          (every citation the document declares was checked)\n  checked == scope_checked               (every checked citation reached the scope comparison)\n  cross_rejections > 0                   (the rule REFUSES at least one (program, cited commit) pair)\nThe first two are produced by two separate traversals of the same JSON, so a traversal that quietly stopped descending moves one and not the other. The third replaces the prose sentence '611b9b3 is rejected by 8 of the 18 programs': every program's path vocabulary is tested against every cited commit as the loop goes past — 18 x 52 pairs at this HEAD, in-process and free — and the count of refusals is asserted non-zero.\n\nSO 'THE RULE IS LOAD-BEARING RATHER THAN VACUOUS' IS NOW A MEASUREMENT THIS RUN MADE, not a sentence a reader has to trust, and no sentence anywhere has to be updated when the ledger gains a finding.\n\nTHE TRUE FIGURES AT THIS HEAD, FOR THE RECORD AND NOT AS A STANDING CLAIM: 107 declared citations over 52 distinct commits. They are stated once, here, in a field that is about this round.",
+      "resolution": "Five prose sites deleted; three assertions added. The header now explains why the figure is gone rather than updated."
+     },
+     {
+      "id": "P0-14-R18-F5",
+      "finding": "SECURITY, BLOCKING. THE ROUND-17 NARRATIVE UNDER-REPORTS ITSELF. critic.blocking_findings_round_17 holds EIGHT entries (R17-F1..F7 plus R17-F9) while the iteration-17 summary and restart.next_action both said Seven findings and omitted R17-F9. Separately, four CS-18 commit subjects (6756a1b, e244b82, 43dd031, f4cd131) cite R17-F8 and grep finds no R17-F8 anywhere in the ledger.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "b06e7d3"
+       ]
+      },
+      "measured_evidence": "BOTH HALVES CONFIRMED AGAINST THE SHIPPED BYTES. `git show f4cd131:docs/security-remediation/ledger.json` gives an iteration-17 summary beginning 'Round-17 remediation submitted. Seven findings:' and a restart.next_action reading 'Seven findings closed:' followed by R17-F1 through R17-F7. R17-F9 — the finding the round found ITSELF, by running the gate where its header promised it would skip — appears in neither.\n\nA THIRD DEFECT WAS FOUND WHILE FIXING THE FIRST: the iteration-17 SUBMISSION record had been OVERWRITTEN by the round-18 outcome, which is the opposite of the convention round 17 set for iteration 16 ('with its OUTCOME appended rather than overwriting its submission record'). The submission record is restored, corrected to EIGHT findings enumerated, and the outcome follows it under its own heading.\n\nR17-F8 NOW EXISTS AS A RECORD. It was the round's own ledger-reconciliation work item, numbered alongside the seven critic findings in the working plan, and the numbering leaked into four commit subjects. The new P0-14-R17-F8 entry says that plainly and names the four commits, so the subject-line citations are followable. Commit subjects are in git history and cannot be edited; the record is what has to move to meet them.",
+      "resolution": "The iteration-17 summary carries the restored submission record with EIGHT findings and the outcome appended; restart.next_action is rewritten; P0-14-R17-F8 exists."
+     },
+     {
+      "id": "P0-14-R18-F6",
+      "finding": "SECURITY, BLOCKING. THE GATE HARD-FAILS ON A FRESH CLONE. git clone --local -b <branch> then zig test tools/ledger_commit_set_gate_test.zig gives 5 passed, 1 failed at :1496 (checked_fields >= 8). tips.get(checkpoint.zap_branch) orelse continue skips 17 of 18 programs in a single-branch clone; P0-14 alone contributes 5 fields against a floor of 8 — while the file's own two branch-absent sites state that a missing branch is a statement about the clone, skipped rather than failed.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "259a0ad"
+       ]
+      },
+      "measured_evidence": "REPRODUCED EXACTLY BEFORE THE FIX, in a clone reset to f4cd131 with ONE local head:\n    4/6 ...the LOOP STATE fields agree...FAIL (TestUnexpectedResult)\n    tools/ledger_commit_set_gate_test.zig:1496:5: try std.testing.expect(checked_fields >= 8);\n    5 passed; 0 skipped; 1 failed.\nThe same clone at the fixed commit is 'All 6 tests passed.'\n\nTHE FLOOR IS NOW DERIVED FROM THREE COUNTERS, each answering a different question and each stated at the cell:\n  declaring_programs   a DOCUMENT property — does this ledger carry loop-state fields at all? A renamed key drives it to zero in EVERY clone, so this is the assertion that catches a broken traversal.\n  anchorable_programs  a CLONE property — how many programs' branches does this clone have? Zero is a statement about the clone, so the cell SKIPS with a printed reason.\n  declared_fields      the floor itself — what the anchorable programs DECLARE, computed by a second independent traversal, asserted EQUAL to what was checked.\nThe duplication between declaredLoopStateFieldCount and the checking loop is deliberate and is what makes the assertion two-sided, exactly as the doc-drift gate's two-sided cell recomputes its corpus.\n\nTHIS IS THE SAME CLASS R17-F9 CLOSED ONE ROUND EARLIER — a property of the environment reported as a defect in the record — and the file already stated the doctrine twice without applying it here.",
+      "resolution": "declaredLoopStateFieldCount plus the three counters. Verified in a fresh single-branch clone; see P0-14-R18-F7."
+     },
+     {
+      "id": "P0-14-R18-P3",
+      "finding": "PERF, BLOCKING. THE AFTER ARM EXISTS IN NO COMMIT AND ITS RSS IS 2x WRONG. round-17-gate-cost.txt's headline 0.40 s / MaxRSS 21528576 / 12 invocations is attributed to a three-cell file; no commit carries a three-cell round-17 commit-set gate. Measured on the SHIPPED binary: MaxRSS ~10.9 MB, versus ~9.8 MB for round 16 — about +11%, not 2.3x.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "b06e7d3"
+       ]
+      },
+      "measured_evidence": "THE ARM IS RETRACTED UNDER R17-F5'S OWN RULE — a figure with no committed artifact is UNVERIFIABLE and is labelled so rather than presented as measured. That rule was invented in round 17 to correct the doc-drift baseline; it applies to round 17's own cost arm and was not applied.\n\nREPLACED WITH A BINARY-ONLY MEASUREMENT OF THE SHIPPED SIX-CELL FILE, both arms verified GREEN on their own trees and INTERLEAVED, seven runs each, in clones whose repository matches their tree (this gate reads the repository it judges, so an extraction outside a repository makes every rule cell SKIP and is not comparable work):\n  ROUND 16 (06aa21b, 3 cells, 'All 3 tests passed'): wall 3.87/5.30/4.50/3.92/5.53/3.80/4.62 s, median 4.50; MaxRSS median 9814016; 250 subprocesses.\n  ROUND 18 (b06e7d3, 6 cells, 'All 6 tests passed'): wall 1.06/0.95/0.99/0.88/0.78/0.77/0.85 s, median 0.88; MaxRSS median 10928128; 21 subprocesses.\n  WALL 5.1x FASTER. SUBPROCESSES 11.9x FEWER. MaxRSS +11.4%.\n\nTHE RSS TRADE, RESTATED WITH THE SHIPPED NUMBERS: 1114112 bytes — about 1.06 MB — for 3.62 s of wall and 229 process spawns, while DOUBLING the cell count from three to six. Round 17 published 12 MB for 1.45 s from an arm that cannot be rebuilt.\n\nAND NEITHER ARM IS BYTE-IDENTICAL ACROSS RUNS. Round 17 published both of its arms as byte-identical; the round-16 arm spans 9781248-9846784 here and the round-18 arm 10878976-10944512. That is a property of the machine, not of the tree, and it is now stated as such.",
+      "resolution": "round-18-gate-cost.txt PART 0 retracts the arm and PART 2 replaces it. P0-14-PERF-GATE-COST-01's verdict carries the corrected trade."
+     },
+     {
+      "id": "P0-14-R18-P5",
+      "finding": "PERF, BLOCKING. THE STANDING BOUND NO LONGER MEANS WHAT ITS DOC SAYS. c6295ff raised rule_cells_before_the_cost_cell 4 -> 5 for a cell that is NOT a rule cell; the constant's doc and PERF-GATE-COST-01's standing_bound still describe the old semantics.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "638f65b",
+        "ddd0afd"
+       ]
+      },
+      "measured_evidence": "THE FIRST OPTION IS TAKEN: the constant is RESTORED to counting rule cells (4 — active-set, fixed_by, historical, loop-state) and the git-absence cell is given its OWN accounted allowance, `git_invocations_by_the_git_absence_cell`, enumerated invocation by invocation at the constant. The ceiling is assembled from the two: 4 x 4 + 5 = 21, against 17 measured before the cost cell.\n\nTHE ALLOWANCE IS FIVE BECAUSE IT WAS MEASURED. Written as six by counting loadBranchTips as two calls; a PATH shim over that cell alone logs five, because the second call never happens once the first has answered null. Corrected in ddd0afd with the reason at the constant.\n\nTHE CEILING IS NOT TIGHT AND THE CONSTANT SAYS SO: three of the four rule cells ask fewer than four questions because their rules need fewer, which is a cell asking less rather than slack in the bound. THE EXACT OWN-PASS ASSERTION IS UNTOUCHED — the cost cell still asserts its own full pass is EXACTLY 4, and that is the measurement that moves if the batching is reverted.",
+      "resolution": "max_git_invocations_per_rule_cell, rule_cells_before_the_cost_cell = 4, git_invocations_by_the_git_absence_cell = 5, git_invocation_ceiling_before_the_cost_cell. Both documents rewritten to match."
+     },
+     {
+      "id": "P0-14-R18-P6",
+      "finding": "PERF, BLOCKING. THE NET SUITE EFFECT FOR THE SHIPPED TREE IS NOWHERE MEASURED. The 1.45 s saving derives from the non-shipped arm.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "b06e7d3"
+       ]
+      },
+      "measured_evidence": "TWO MEASUREMENTS, BECAUSE THE QUESTION HAS TWO HALVES.\n\n(1) THE SHIPPED GATE'S ISOLATED COST, against the round-16 arm rebuilt from 06aa21b, interleaved, seven runs each, each arm green on its own tree: median wall 4.50 s -> 0.88 s. The critic's load-normalized estimate was 6.57 s -> 1.06 s on their machine; re-measured here rather than adopted, same shape, different machine load.\n\n(2) ROUND 18'S OWN DELTA, ON IDENTICAL INPUT. The round-17 gate binary and the round-18 gate binary were run against THE SAME ledger in THE SAME repository, both green, interleaved, seven runs each: median wall 0.52 s -> 0.58 s, MaxRSS 10862592 -> 10878976 (one page), subprocesses 17 -> 21. ROUND 18 COSTS ABOUT 60 MILLISECONDS AND FOUR SUBPROCESSES, and that is what its four new rules buy.\n\nTHE NET, STATED AGAINST THE STANDING BALANCE. Round 16 added a gate measured here at 4.50 s isolated while its doc-drift refactor saved ~1.5 s of build-log time — a net INCREASE of roughly 3 s. Rounds 17 and 18 return 3.62 s of that isolated cost, so the balance since round 15 is now a NET SAVING of roughly 1.5 s, and THIS round's own contribution to it is a 0.06 s cost. Every figure here is wall clock on one machine and is reported as such; the quantity this campaign ASSERTS is the invocation count, which is a property of the tree.",
+      "resolution": "round-18-gate-cost.txt PARTS 2 and 3."
+     },
+     {
+      "id": "P0-14-R18-OBS1",
+      "finding": "OBSERVATION, TAKEN AS BLOCKING. THE ONE-COMMIT ALLOWANCE ADMITS AN UNACCOUNTED SOURCE CHANGE. The critic made a single commit that both appended f4cd131 to CS-18 and edited src/aarch64_cfg.zig; cell 1 reported OK.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "638f65b",
+        "b97775b"
+       ]
+      },
+      "measured_evidence": "THE BINDING IS TAKEN RATHER THAN THE DISCLAIMER. The one allowed tail omission must now touch ONLY docs/security-remediation/ — exactly the reconciliation commit the allowance was invented for. A source change at the tip is not UNNAMEABLE, it is UNNAMED, and the next commit names it.\n\nLANDED RED, AND IT FOUND A REAL INSTANCE THE CRITIC HAD NOT LOOKED FOR. 638f65b checks out FAILING with two findings printed: this round's own tip, and d91c000 — 'fix(runtime): P0-03 call-clobber cut in dominance provenance', which edits src/aarch64_cfg.zig — sitting unnamed after the end of P0-03-CS-04 since that program was signed off. A reader reconstructing P0-03 from its own commit sets would not have found the change. b97775b corrects P0-03-CS-04 against git rather than relaxing the rule, in the same shape as round 16's correction of eight sets, and records the correction at the set.\n\nTHE COST OF THE RULE IS STATED: a source commit is RED until the next commit names it, so this round's own history alternates. That is the discipline working rather than a defect in it, and it is the same red-first shape d1964f3 and 6ada3e1 used.",
+      "resolution": "campaign_document_prefix plus the path check in the active-set cell, and P0-03-CS-04 corrected."
+     },
+     {
+      "id": "P0-14-R18-OBS2",
+      "finding": "OBSERVATION, TAKEN AS BLOCKING. THE STRICTNESS TIER IS READ FROM THE DOCUMENT UNDER TEST. criticIsApproved selects allowed_omissions = reported.items.len for an approved program, degrading the active-set rule to prefix-only.",
+      "status": "fixed",
+      "fixed_by": {
+       "zap": [
+        "638f65b"
+       ]
+      },
+      "measured_evidence": "THE ANCHOR IS TAKEN RATHER THAN THE JUSTIFICATION. The strict tier is now selected by `tips.checked_out` — the program whose branch is CHECKED OUT is the program being written now — which is a fact about the repository that no ledger edit can move. Writing '\"status\": \"approved\"' into a program's own record now changes nothing about the rule that judges it.\n\nBEHAVIOUR IS UNCHANGED ON THIS TREE AND IN EVERY ENVIRONMENT TESTED: P0-14 is the checked-out program in the working copy and in a fresh single-branch clone, so it gets the strict tier in both, and the other seventeen get the prefix tier exactly as before. What changed is WHERE the answer comes from.\n\nTHIS IS THE ROUND-16 SELF-ANCHORING DEFECT IN A SECOND LOCATION, which is why it is treated as blocking rather than noted: round 17 anchored the range END outside the claim and left the STRICTNESS selector inside it.",
+      "resolution": "The tier is std.mem.eql(u8, checkpoint.zap_branch, tips.checked_out). criticIsApproved survives only where it is describing a genuine document property — the loop-state cell's in-flight rule."
+     },
+     {
+      "id": "P0-14-R18-F7",
+      "finding": "The full suite is owed against the FINAL round-18 bytes, with --summary all and 2>&1 under the sequential preconditions, since three gates read this ledger and both the ledger and the gate change in this round. This obligation is P0-14-R17-F7 carried forward: round 17's suite never ran.",
+      "status": "pending_suite",
+      "fixed_by": {
+       "zap": []
+      },
+      "measured_evidence": "PLACEHOLDER_SUITE — filled by the run itself. THE PREDICTION IS NOT REPEATED HERE, and that is deliberate: P0-14-R18-F3 exists because two records carried two different live predictions for one run. THE SINGLE LIVE PREDICTION IS IN P0-14-CS-19's compatibility_state and is scored there.\n\nTHE THREE-ENVIRONMENT ACCEPTANCE IS ALREADY BANKED, at docs/security-remediation/evidence/p0-14/round-18-gate-cost.txt PART 6: the working copy (All 6 tests passed), a fresh single-branch clone (All 6 tests passed), and a git archive extraction outside any repository (1 passed; 5 skipped; 0 failed — the one that passes is the git-absence cell, which forces its own environment and therefore answers the same way everywhere).\n\nTHE fixed_by ARRAY IS EMPTY AND THAT IS THE HONEST STATE: the commit that banks the transcript cannot name its own SHA, and the gate correctly refuses a placeholder token. It is resolved by the next commit, which is the one tail omission the rule allows — and under the round-18 path binding that next commit must touch only the campaign's document set, which a transcript-banking commit does.",
+      "resolution": "PENDING until the run completes against the final bytes."
+     }
+    ],
     "blocking_findings_round_17": [
      {
       "id": "P0-14-R17-F1",
@@ -7249,77 +7424,77 @@
       "resolution": "SUPERSEDED by the round-18 re-attestation. The obligation is not discharged, it is MOVED: it is now P0-14-R18-F7, against the round-18 final bytes, with its single prediction in P0-14-CS-19."
      }
     ],
-    "blocking_findings_round_18": [
+    "blocking_findings_round_18_as_filed": [
      {
       "id": "P0-14-R18-F1",
       "title": "R17-F9 closure cell is vacuous \u2014 git() takes no environ; only one loader exercised; revert-proof",
-      "status": "open",
+      "status": "fixed",
       "critic": "security"
      },
      {
       "id": "P0-14-R18-F2",
       "title": "Shipped git-invocation count is 16 counted / 17 shimmed, not 15; stale at four sites within the same round",
-      "status": "open",
+      "status": "fixed",
       "critic": "security"
      },
      {
       "id": "P0-14-R18-F3",
       "title": "Two contradictory live suite predictions (CS-18 4008 vs R17-F7 4009); 4009 is true",
-      "status": "open",
+      "status": "fixed",
       "critic": "security"
      },
      {
       "id": "P0-14-R18-F4",
       "title": "Load-bearing citation figure stale: true 107 of 107, 52 distinct, not 96 of 96 / 46",
-      "status": "open",
+      "status": "fixed",
       "critic": "security"
      },
      {
       "id": "P0-14-R18-F5",
       "title": "Round-17 narrative omits R17-F9 (eight findings, not seven); four CS-18 subjects cite nonexistent R17-F8",
-      "status": "open",
+      "status": "fixed",
       "critic": "security"
      },
      {
       "id": "P0-14-R18-F6",
       "title": "Gate hard-fails on a fresh single-branch clone \u2014 clone property turned into suite failure",
-      "status": "open",
+      "status": "fixed",
       "critic": "security"
      },
      {
       "id": "P0-14-R18-P1",
       "title": "Invocation count 17 shimmed / 16 counted, six cells not five (overlaps R18-F2)",
-      "status": "open",
+      "status": "fixed",
       "critic": "performance"
      },
      {
       "id": "P0-14-R18-P2",
       "title": "Bound arithmetic stale: 12 before the cost cell, ceiling 20, not 11 / 16",
-      "status": "open",
+      "status": "fixed",
       "critic": "performance"
      },
      {
       "id": "P0-14-R18-P3",
       "title": "Published AFTER arm is a three-cell file in no commit; MaxRSS 21528576 is 2x the shipped ~10.9 MB (+11% vs round-16, not 2.3x)",
-      "status": "open",
+      "status": "fixed",
       "critic": "performance"
      },
      {
       "id": "P0-14-R18-P4",
       "title": "Contradictory suite-count predictions (overlaps R18-F3)",
-      "status": "open",
+      "status": "fixed",
       "critic": "performance"
      },
      {
       "id": "P0-14-R18-P5",
       "title": "Standing bound loosened 25% for a non-rule cell while its doc still describes rule-cell semantics",
-      "status": "open",
+      "status": "fixed",
       "critic": "performance"
      },
      {
       "id": "P0-14-R18-P6",
       "title": "Net suite effect for the shipped tree nowhere measured; the 1.45s saving derives from the non-shipped arm",
-      "status": "open",
+      "status": "fixed",
       "critic": "performance"
      }
     ]
@@ -7338,11 +7513,11 @@
     "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
     "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
     "last_good_commit_set": "P0-14-CS-18",
-    "zap_head": "ddd0afd",
+    "zap_head": "b06e7d3",
     "fork_head": "df2d0b0c4a",
     "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
     "current_blocker": null,
-    "next_action": "Round-18 fix workflow wf_a4e93f3b-95a is RUNNING (launched 2026-08-08): one opus fix agent closing R18-F1..F6, R18-P1..P6, and the two anchored-allowance observations (bind the one-commit tip allowance to ledger/evidence-only paths; anchor the strictness selector outside the claim), then the owed full-suite re-attestation against the round-18 final bytes, then ledger reconciliation and a round-19 dual re-critic inside the same workflow. If the workflow died: resume with Workflow({scriptPath: '/Users/bcardarella/.claude/projects/-Users-bcardarella-projects-zap/1acb4af7-2ddd-47f3-9f19-7899c1af5e9e/workflows/scripts/p0-14-critic-fix-18-wf_a4e93f3b-95a.js', resumeFromRunId: 'wf_a4e93f3b-95a'}).",
+    "next_action": "ROUND-18 REMEDIATION IS SUBMITTED AND AWAITS THE ROUND-19 DUAL RE-CRITIC. TWELVE FINDINGS AND TWO OBSERVATIONS CLOSED, enumerated so the count in this field and the count in critic.blocking_findings_round_18 are the same number — that agreement is itself a round-18 finding (R18-F5), and the round-17 spelling of this field got it wrong. Security: R18-F1 the vacuous closure cell, R18-F2 the stale invocation count, R18-F3 the two contradictory live predictions, R18-F4 the stale 96-of-96 citation figure, R18-F5 the seven-versus-eight narrative and the missing R17-F8 record, R18-F6 the hard failure on a fresh clone. Performance: R18-P1 and R18-P2 (folded into R18-F2 as one measurement), R18-P3 the retracted AFTER arm, R18-P4 (folded into R18-F3), R18-P5 the bound whose doc described different semantics, R18-P6 the unmeasured net effect. Observations taken as blocking: R18-OBS1 the tip allowance bound to document-only paths, R18-OBS2 the strictness tier anchored to the checked-out branch. R18-F7, the owed full suite, is the one entry still pending_suite at the time this field is written.\n\nNOTE FOR THE NEXT AGENT, AND IT IS A CHANGE OF DISCIPLINE. Under the round-18 path binding, THE ONE UNNAMED TAIL COMMIT MUST TOUCH ONLY docs/security-remediation/. A source commit at the tip now leaves the gate RED until the next commit names it, which is why this round's history alternates between source and reconciliation commits. That is the rule working. When you land source, either name the previous commit in P0-14-CS-19 in the same commit and expect one red step, or follow it immediately with the reconciliation.\n\nAND restart.zap_head NAMES THE TIP'S PARENT until the next commit resolves it — the same one-commit allowance, spelled the same way in both rules, and the mechanism's stated boundary rather than a gap.",
     "resolved_blockers": [
      "Round-4 F1 LEA DESCENT (both repos): `leaq -0x18000(%rsp), %rsp` \u2014 24 guard pages in one unprobed instruction \u2014 decoded as ZERO steps by both decoders. Reproduced live in this tree at -march=atom, where the default -march emits `subq $0x18000, %rsp`. RESOLVED at CS-06 (Zap 09b07f0, fork e8762de77d): decoded as a first-class SP step, with the sign of the displacement separating descent from epilogue and an index register making it unbounded.",
      "Round-4 F2 MEMORY-OPERAND PROVENANCE (both repos): instructionReadsStackPointer blanket-skipped memory-reference fields, so the two-instruction descent `leaq -0x18000(%rsp), %r11` + `movq %r11, %rsp` classified as stack_switch. RESOLVED at CS-06: the skip applies only to DEREFERENCING mnemonics. Negative controls keep every real load and every fiber context switch classified as before.",
