@@ -1,0 +1,177 @@
+P0-14 ROUND-18 FINAL FULL SUITE — THE OWED RUN, AGAINST THE FINAL BYTES
+=======================================================================
+
+WHAT THIS FILE IS. P0-14-R18-F7 owed a full suite against the FINAL
+round-18 bytes, because three standing gates read the ledger and both
+the ledger and the commit-set gate changed in this round. The
+obligation is P0-14-R17-F7 carried forward one round: round 17's suite
+never ran. This is that run. It finished GREEN and was banked by the
+commit that adds this file, in the same round — the R16-F1 late-banking
+defect did not recur.
+
+PROVENANCE. Zap 732c189, fork df2d0b0c4a (unchanged since round 7).
+Sequential-solo. Preconditions verified before starting: `pgrep -f
+"zig build test"` empty, no `zig build` of any kind, no stray
+`zap __manifest-incremental-daemon`, and both working trees clean.
+
+THE RUN WAS DETACHED, and that is stated because it is a difference
+from the earlier rounds' harness: the suite ran under nohup with its
+own completion sentinel, so no agent-side timeout could truncate it.
+The first attempt under a harness-managed background task was killed
+by that harness's own ten-minute ceiling mid-run; its partial log was
+discarded as evidence and is NOT this file. A truncated log carries
+`failed command:` lines without their Build Summary, and reading one
+as four failing steps was a round-18 misreading corrected in the
+round's own record.
+
+TREE HASH over `git ls-files` content, BEFORE and AFTER:
+  2209d1a705098e260bf74fc736ac9b90d6b6692c9e0b0c70a2891e96f608b70d
+  2209d1a705098e260bf74fc736ac9b90d6b6692c9e0b0c70a2891e96f608b70d
+IDENTICAL, and the BEFORE value reproduces the figure the round-18
+remediation banked in round-18-gate-cost.txt. That proves the
+ENDPOINTS, not the interval, and is stated that way rather than as a
+guarantee that nothing moved during the run.
+
+The hash is
+  git ls-files -z | xargs -0 shasum -a 256 | shasum -a 256
+— the per-file digest list, hashed. Stated because a bare "tree hash"
+is not reproducible without knowing which one, and two other spellings
+of the same idea over the same tree give different values.
+
+COMMAND:
+  zig build test -Dzap-compiler-lib=<fork>/zig-out/lib/libzap_compiler.a \
+    -Dllvm-lib-path=<zap>/zap-deps/aarch64-macos-none/llvm-libs \
+    --summary all 2>&1
+
+TRUE RESULT, VERBATIM:
+  Build Summary: 58/58 steps succeeded; 4001/4009 tests passed (8 skipped)
+  exit 0
+
+The sentinel written by the runner reads EXIT=0.
+
+THE FIVE `failed command:` LINES BELOW ARE NOT FAILURES. They are the
+stderr of tests that deliberately exercise failure paths (guard
+diagnostics, memory-manager verdicts, sidecar error cases, crash-fixture
+skips) inside a run whose every step succeeded; round 16's green
+transcript carries the same five shapes with exit 0, and the round-18
+ledger record (P0-14-R15-F10, carried) forbids reading them as step
+failures.
+
+THE PREDICTION IS SCORED IN P0-14-CS-19.compatibility_state, in both
+directions, per the round-18 single-live-prediction rule (R18-F3).
+This file states only what ran.
+
+TRANSCRIPT, VERBATIM (the runner's own output, sentinel line last):
+====================================================================
+
+test
++- run test w
+guard: `AGGREGATOR for` declaration for `src/runtime/concurrency/concurrency.zig` has no backticked `src/<dir>/` subtree token after it
+guard: `AGGREGATOR for` declaration has no backticked `src/<path>.zig` root token before it
+failed command: ./.zig-cache/o/8439c196181b8c4a9f4d8a3e3482085b/test --cache-dir=./.zig-cache --seed=0x6d00bdcf --listen=-
+
+test
++- run test w
+
+[E8] span=66208 B  words=8276  scan=238000 ns  cost=3681.0 ns/KiB
+[E8] tracked=512  live_referenced=32  live_found=32  false_retentions=0  false_rate=0.00000%
+
+[E7] gc collect scan rate=1885.7 ns/KiB  →  crossover heap≈530 KiB  |  16 MiB heap pause≈30896000 ns (tick ref=1000000 ns)
+[E7] VERDICT: bounded manager calls (lazy-commit fault, ARC/ORC/Arena allocate) < tick → NO auto-handoff; the one unbounded manager call (GC stop-the-world collect) crosses the tick at ≈530 KiB of live heap → it is a Process.blocking client.
+[E7] direct co-scheduled delay: fresh-slab manager_call=6000 ns  co_scheduled_delay=12000 ns  (tick ref=1000000 ns)
+failed command: ./.zig-cache/o/857767a050d6d8a800dec7be78b82591/test --cache-dir=./.zig-cache --seed=0x6d00bdcf --listen=-
+
+test
++- run test w
+
+[E8] span=67056 B  words=8382  scan=873000 ns  cost=13331.4 ns/KiB
+[E8] tracked=512  live_referenced=32  live_found=32  false_retentions=0  false_rate=0.00000%
+
+[E7] gc collect scan rate=14788.1 ns/KiB  →  crossover heap≈68 KiB  |  16 MiB heap pause≈242288000 ns (tick ref=1000000 ns)
+[E7] VERDICT: bounded manager calls (lazy-commit fault, ARC/ORC/Arena allocate) < tick → NO auto-handoff; the one unbounded manager call (GC stop-the-world collect) crosses the tick at ≈68 KiB of live heap → it is a Process.blocking client.
+[E7] direct co-scheduled delay: fresh-slab manager_call=43000 ns  co_scheduled_delay=247000 ns  (tick ref=1000000 ns)
+failed command: ./.zig-cache/o/c977b29d54aaae8b2f5be494ddf8e236/test --cache-dir=./.zig-cache --seed=0x6d00bdcf --listen=-
+
+test
++- run test w
+Error: script artifact did not produce required symbol table sidecar: /Users/bcardarella/projects/zap/.zig-cache/tmp/j5X9vogcnFJk5EkJ/staged/app.zap-symbols
+Error: could not access staged script symbol table sidecar /Users/bcardarella/projects/zap/.zig-cache/tmp/y__vrI8kucxqrz8e/staged/app.zap-symbols: SymLinkLoop
+Error: could not publish script symbol table sidecar to /Users/bcardarella/projects/zap/.zig-cache/tmp/CvFFBYyXxKBcpyUX/published/app.zap-symbols: NotDir
+Error: could not remove script artifact staging directory /Users/bcardarella/projects/zap/.zig-cache/tmp/fj4eseMS9vmxERGV/staging/run: AccessDenied
+Error: could not remove redundant staged script debug symbols /Users/bcardarella/projects/zap/.zig-cache/tmp/-JA1LWtrNJow0cZE/staging/run/app.dSYM: AccessDenied
+failed command: ./.zig-cache/o/6427824c15bf9a3bb40398dc1b22e2ea/test --cache-dir=./.zig-cache --seed=0x6d00bdcf --listen=-
+
+test
++- run test w
+skip: could not locate published ReleaseFast crasher binary
+skip: could not locate published Debug crasher binary
+skip: could not locate published Debug crasher binary
+failed command: ZAP_BINARY=/Users/bcardarella/projects/zap/zig-out/bin/zap ./.zig-cache/o/7d6d81bd58d540d283d24838314a8731/test --cache-dir=./.zig-cache --seed=0x6d00bdcf --listen=-
+
+Build Summary: 58/58 steps succeeded; 4001/4009 tests passed (8 skipped)
+test success
++- run test 2785 pass (2785 total) 3m MaxRSS:2G
+|  +- compile test Debug native cached 104ms MaxRSS:32M
+|     +- options cached
++- run test 1 pass (1 total) 2s MaxRSS:4M
+|  +- compile test Debug native cached 161ms MaxRSS:32M
++- run test 2 pass (2 total) 1s MaxRSS:4M
+|  +- compile test Debug native cached 146ms MaxRSS:32M
++- run test 8 pass (8 total) 1s MaxRSS:6M
+|  +- compile test Debug native cached 165ms MaxRSS:32M
++- run test 3 pass (3 total) 125ms MaxRSS:4M
+|  +- compile test Debug native cached 133ms MaxRSS:32M
++- run test 6 pass (6 total) 255ms MaxRSS:4M
+|  +- compile test Debug native cached 109ms MaxRSS:32M
++- run test 30 pass (30 total) 2m MaxRSS:982M
+|  +- compile test Debug native cached 164ms MaxRSS:32M
++- run test 1 pass (1 total) 60ms MaxRSS:4M
+|  +- compile test Debug native cached 118ms MaxRSS:32M
++- run test 2 pass (2 total) 26ms MaxRSS:4M
+|  +- compile test Debug native cached 101ms MaxRSS:32M
++- run test 3 pass (3 total) 115ms MaxRSS:4M
+|  +- compile test Debug native cached 84ms MaxRSS:32M
++- run test 3 pass (3 total) 53ms MaxRSS:5M
+|  +- compile test Debug native cached 119ms MaxRSS:32M
++- run test 13 pass (13 total) 1s MaxRSS:8M
+|  +- compile test Debug native cached 118ms MaxRSS:32M
++- run test 6 pass (6 total) 1s MaxRSS:10M
+|  +- compile test Debug native cached 127ms MaxRSS:32M
++- run test 2 pass (2 total) 28ms MaxRSS:2M
+|  +- compile test Debug native cached 95ms MaxRSS:32M
++- compile test Debug wasm32-wasi cached 112ms MaxRSS:32M
++- compile test Debug x86_64-windows-gnu cached 94ms MaxRSS:32M
++- run test 17 pass (17 total) 54ms MaxRSS:2M
+|  +- compile test Debug native cached 169ms MaxRSS:32M
++- run test 7 pass (7 total) 489ms MaxRSS:5M
+|  +- compile test Debug native cached 215ms MaxRSS:32M
++- run test 29 pass (29 total) 88ms MaxRSS:4M
+|  +- compile test Debug native cached 166ms MaxRSS:32M
+|     +- WriteFile lib_arithmetic.zap cached
++- run test 429 pass, 1 skip (430 total) 49s MaxRSS:142M
+|  +- compile test Debug native cached 74ms MaxRSS:32M
++- run test 426 pass, 4 skip (430 total) 9s MaxRSS:142M
+|  +- compile test ReleaseFast native cached 173ms MaxRSS:32M
++- run test 227 pass (227 total) 489ms MaxRSS:41M
+|  +- compile test Debug native cached 138ms MaxRSS:32M
+|     +- options (reused)
+|     +- WriteFile zig_lib.tar.xz cached
+|     |  +- run xz cached
+|     |     +- run tar (zig_lib.tar) cached
+|     +- options (reused)
++- run test 1 pass (1 total) 8m MaxRSS:90M
+|  +- compile test Debug native cached 149ms MaxRSS:32M
+|  +- install cached
+|     +- install zap cached
+|     |  +- compile exe zap Debug native cached 138ms MaxRSS:32M
+|     |     +- options (reused)
+|     |     +- WriteFile zig_lib.tar.xz (+1 more reused dependencies)
+|     |     +- options (reused)
+|     +- install lib/ cached
+|     +- install src/memory/ cached
+|     +- install src/runtime/concurrency/ cached
++- run test 0 pass, 3 skip (3 total) 5m MaxRSS:1G
+   +- compile test Debug native cached 144ms MaxRSS:32M
+   +- install (+4 more reused dependencies)
+
+EXIT=0
