@@ -5001,9 +5001,9 @@
    "title": "Guarantee stack-clash protection for every fiber-executed object",
    "priority": "P0",
    "wave": 5,
-   "status": "critic-review",
+   "status": "verified",
    "owner": null,
-   "updated_at": "2026-08-08",
+   "updated_at": "2026-08-13",
    "audit_refs": {
     "roadmap_ids": [
      "RM17-002"
@@ -5413,7 +5413,8 @@
       "id": "P0-14-CS-21",
       "zap_commits": [
        "f0c9fed",
-       "7d33ea6"
+       "7d33ea6",
+       "ace9c00"
       ],
       "fork_commits": [],
       "dependency_commits": [],
@@ -5423,8 +5424,8 @@
      }
     ],
     "active_commit_set_id": "P0-14-CS-21",
-    "last_good_commit_set_id": "P0-14-CS-20",
-    "checkpoint_state": "critic_review_round_20_submitted",
+    "last_good_commit_set_id": "P0-14-CS-21",
+    "checkpoint_state": "verified",
     "checkpoint_required_before_context_boundary": true,
     "checkpoint_state_note": "RECONCILED IN ROUND 9. These three fields still read active=P0-14-CS-05, last_good=P0-14-CS-04, state=critic_review_round_3_submitted while the commit_sets array below carried nine sets and `restart.last_good_commit_set` said P0-14-CS-09. Five rounds of remediation updated the restart block and left the checkpoint block behind, so the document described two different positions in the loop at once and a reader restarting from the checkpoint fields would have resumed at round 3. The round-9 instruction was to reconcile to P0-14-CS-09 and the round-8 state; that was the true state AT THE ROUND-9 REJECTION (Zap ee0e70e). Round 9's own remediation adds a tenth commit set, so writing CS-09 here now would re-create the identical defect one round later \u2014 the fields are therefore reconciled to the TRUE CURRENT state: active is the round-9 set under review, last_good is CS-09 (the last set that left both repos green, which is what `last_good` tracks here \u2014 CS-09 was green and was then REJECTED in round 9, and those are different questions), and both agree with the restart block below."
    },
@@ -5432,41 +5433,41 @@
     {
      "id": "P0-14-REPRO-AARCH64-PROBING-REFUSED",
      "defect": "DEFECT-1: target.zig:298 `supportsStackProbing` admits `stage2_llvm` only for x86/x86_64, so Package/Module.zig:266 returns `error.StackCheckUnsupportedByTarget` on an explicit aarch64 request and silently pins `stack_check = false` when the value is inherited. aarch64-macos is the primary target, so stack probing there is structurally unreachable, not merely weak.",
-     "state": "fixed_source_unverified_binary",
+     "state": "resolved_fixed",
      "command": "zig build-obj probe.zig -target aarch64-macos -O ReleaseFast -fstack-check (fork zig-out/bin/zig)",
-     "observation": "error: unable to create module 'probe': the selected target does not support stack checking. Without the flag, a 96 KiB frame compiles to `sub sp, sp, #0x18, lsl #12` followed immediately by `strb w0, [sp]` \u2014 24 probe strides jumped, then a store, zero probes (confirmed 2026-08-06, aarch64-macos). | 2026-08-06 POST-FIX (5e17b7a9af): `supportsStackProbing` admits aarch64; the fork's own cells confirm `Package.Module.create` honours explicit AND inherited requests in all four optimize modes, and 24/24 P0-14 cells pass against the source tree. Verified to discriminate: reverting the aarch64 arm re-fails 9 cells. NOT yet confirmed through a rebuilt compiler BINARY \u2014 see the restart blocker.",
+     "observation": "error: unable to create module 'probe': the selected target does not support stack checking. Without the flag, a 96 KiB frame compiles to `sub sp, sp, #0x18, lsl #12` followed immediately by `strb w0, [sp]` \u2014 24 probe strides jumped, then a store, zero probes (confirmed 2026-08-06, aarch64-macos). | 2026-08-06 POST-FIX (5e17b7a9af): `supportsStackProbing` admits aarch64; the fork's own cells confirm `Package.Module.create` honours explicit AND inherited requests in all four optimize modes, and 24/24 P0-14 cells pass against the source tree. Verified to discriminate: reverting the aarch64 arm re-fails 9 cells. NOT yet confirmed through a rebuilt compiler BINARY \u2014 see the restart blocker. | CLOSED 2026-08-13: the binary is no longer unverified \u2014 libzap_compiler.a was rebuilt 2026-08-07 02:29 from fork HEAD, and every attestation since (the fork's 24/24 cells, TEST-02's 30/30, the full suites of rounds 8 through 18) runs against it. The state field was left at its round-1 value through twenty rounds \u2014 the R17-F3 stale-state class \u2014 and is reconciled to resolved_fixed here, at program verification, rather than claimed earlier than the evidence allowed.",
      "evidence_commit": "36b3bd4993"
     },
     {
      "id": "P0-14-REPRO-AARCH64-ATTRIBUTE-ABORTS",
      "defect": "DEFECT-2: codegen/llvm.zig:1285 emits `probe-stack=\"__zig_probe_stack\"`. LLVM's AArch64 backend accepts only `probe-stack=\"inline-asm\"`, and the named symbol is defined by lib/compiler_rt/stack_probe.zig for `.x86`/`.x86_64` only \u2014 so on the primary target the spelling is both fatal and undefined. Fixing DEFECT-1 alone would turn a silent gap into a compiler abort.",
-     "state": "fixed_source_unverified_binary",
+     "state": "resolved_fixed",
      "command": "llc -mtriple=aarch64-apple-macosx11.0.0 -O2 on a function carrying probe-stack=\"__zig_probe_stack\"",
-     "observation": "LLVM ERROR: Unsupported stack probing method. The same function with probe-stack=\"inline-asm\" + stack-probe-size=\"4096\" lowers correctly to `sub x9, sp, #24, lsl #12` / `sub sp, sp, #1, lsl #12` / `cmp sp, x9` / `str xzr, [sp]` / `b.ne` \u2014 and on x86_64-unknown-linux-gnu to `subq $4096, %rsp` / `movq $0, (%rsp)` / `cmpq` / `jne`, so ONE spelling serves the whole matrix (confirmed 2026-08-06). | 2026-08-06 POST-FIX: the symbol form is gone from codegen/llvm.zig entirely and the compiler_rt routine it named is deleted, so the abort is unreachable rather than merely avoided. The stride is stated explicitly via `target.stack_probe_stride_bytes` (4096) rather than inherited from LLVM's per-target default.",
+     "observation": "LLVM ERROR: Unsupported stack probing method. The same function with probe-stack=\"inline-asm\" + stack-probe-size=\"4096\" lowers correctly to `sub x9, sp, #24, lsl #12` / `sub sp, sp, #1, lsl #12` / `cmp sp, x9` / `str xzr, [sp]` / `b.ne` \u2014 and on x86_64-unknown-linux-gnu to `subq $4096, %rsp` / `movq $0, (%rsp)` / `cmpq` / `jne`, so ONE spelling serves the whole matrix (confirmed 2026-08-06). | 2026-08-06 POST-FIX: the symbol form is gone from codegen/llvm.zig entirely and the compiler_rt routine it named is deleted, so the abort is unreachable rather than merely avoided. The stride is stated explicitly via `target.stack_probe_stride_bytes` (4096) rather than inherited from LLVM's per-target default. | CLOSED 2026-08-13: same reconciliation as REPRO-AARCH64-PROBING-REFUSED — the rebuilt binary (libzap_compiler.a, 2026-08-07 02:29 from fork HEAD) is what every attestation since runs against, and the attribute abort is unreachable in it because the symbol spelling was deleted from the source the binary was built from. State field reconciled to resolved_fixed at program verification.",
      "evidence_commit": "36b3bd4993"
     },
     {
      "id": "P0-14-REPRO-LIVE-CROSS-FIBER-CLASH",
      "defect": "DEFECT-3: pooled fiber stacks are mapped back-to-back with a zero-byte gap and a single-page guard, so one over-guard SP step lands in the neighbour's live stack. This is the exploitation primitive the other defects create.",
-     "state": "open",
+     "state": "resolved_fixed",
      "command": "zig build test-kernel -Dtest-filter=\"P0-14\" (Zap, aarch64-macos)",
-     "observation": "A REAL fiber (fiber_context.init + resumeFiber on a pooled guard-paged stack) writing at `high.usable().ptr - (guard_length + 64)` overwrote the ADJACENT stack's canary at `low.top() - 64`: 0xdeadbeefcafef00d -> 0x4141414141414141, with no fault, no panic and no diagnostic. The 34-guard-page (557056-byte) `crypto.tls.Server.init` step reproduces identically (confirmed 2026-08-06, Debug and ReleaseFast). | 2026-08-06: the reproducing CELLS were found to be unsound and rewritten. They wrote through a computed absolute pointer (`@ptrFromInt(usable_base - offset)`), which is an ordinary memory write that stack probing does not govern \u2014 the cells would have failed permanently no matter how correct the compiler became. They now drive a real fiber's own stack pointer down through actual frames, in a child process, and assert the process dies on the guard (a guard hit is a SIGSEGV, so it cannot be observed in-process).",
+     "observation": "A REAL fiber (fiber_context.init + resumeFiber on a pooled guard-paged stack) writing at `high.usable().ptr - (guard_length + 64)` overwrote the ADJACENT stack's canary at `low.top() - 64`: 0xdeadbeefcafef00d -> 0x4141414141414141, with no fault, no panic and no diagnostic. The 34-guard-page (557056-byte) `crypto.tls.Server.init` step reproduces identically (confirmed 2026-08-06, Debug and ReleaseFast). | 2026-08-06: the reproducing CELLS were found to be unsound and rewritten. They wrote through a computed absolute pointer (`@ptrFromInt(usable_base - offset)`), which is an ordinary memory write that stack probing does not govern \u2014 the cells would have failed permanently no matter how correct the compiler became. They now drive a real fiber's own stack pointer down through actual frames, in a child process, and assert the process dies on the guard (a guard hit is a SIGSEGV, so it cannot be observed in-process). | CLOSED 2026-08-13: the rewritten cells are TEST-01 — green 7/7 since 2026-08-07 against the rebuilt runtime, and proven non-vacuous by the planted shallow-descent kill (an 8192-byte descent completes and the cell FAILS with the CROSS-FIBER STACK CLASH report, so .faulted really distinguishes a guard hit from a completed descent). The state field was left 'open' after the cells were rewritten; reconciled to resolved_fixed at program verification.",
      "evidence_commit": "e8970ac"
     },
     {
      "id": "P0-14-REPRO-KERNEL-OBJECT-OVER-GUARD-FRAMES",
      "defect": "DEFECT-4: the shipped concurrency-kernel object contains functions whose single SP decrement exceeds the guard, all reachable from fiber-executed code driven by REMOTE TLS handshake input on 1 MiB production fiber stacks (abi.zig:1089).",
-     "state": "open",
+     "state": "resolved_fixed",
      "command": "zig test tools/fiber_stack_probing_gate_test.zig --test-filter \"no fiber-executed function\" (ZAP_GATE_ZIG_EXE=<fork zig>)",
-     "observation": "30 unprobed over-guard SP steps against the 4096-byte minimum guard. Worst: crypto.tls.Server.init 557056 bytes (136 strides) at 0x516c0; crypto.tls.Client.init 126976; Client.CertificatePublicKey.verifySignature 102400; five Server.sendEncryptedFlight__anon_* at 32768; crypto.ff.Modulus(4096).powWithEncodedExponent 32768 (confirmed 2026-08-06, ReleaseFast, aarch64-macos). | 2026-08-06: the kernel object now compiles with `KERNEL_OBJECT_STACK_CHECK = .on`, which also participates in the object's cache key (schema v4) so no unprobed cached object can be reused. The standing gate has NOT been re-run \u2014 it requires a probing-capable compiler, which is the open blocker.",
+     "observation": "30 unprobed over-guard SP steps against the 4096-byte minimum guard. Worst: crypto.tls.Server.init 557056 bytes (136 strides) at 0x516c0; crypto.tls.Client.init 126976; Client.CertificatePublicKey.verifySignature 102400; five Server.sendEncryptedFlight__anon_* at 32768; crypto.ff.Modulus(4096).powWithEncodedExponent 32768 (confirmed 2026-08-06, ReleaseFast, aarch64-macos). | 2026-08-06: the kernel object now compiles with `KERNEL_OBJECT_STACK_CHECK = .on`, which also participates in the object's cache key (schema v4) so no unprobed cached object can be reused. The standing gate has NOT been re-run \u2014 it requires a probing-capable compiler, which is the open blocker. | CLOSED 2026-08-13: the blocker cleared when the toolchain was rebuilt 2026-08-07 02:29 \u2014 TEST-02 IS the standing gate, re-run at 30/30 at every attestation since (rounds 8, 9, 12, 16 and the scored round-18 run), and KERNEL_OBJECT_STACK_CHECK participates in the object's cache key so no unprobed cached object can be reused. The 'open blocker' sentence predates the rebuild; state reconciled to resolved_fixed at program verification.",
      "evidence_commit": "e8970ac"
     },
     {
      "id": "P0-14-REPRO-NO-ADMISSION-GATES",
      "defect": "DEFECT-5 + DEFECT-7: StackPool.acquire mprotects the guard and returns the stack without ever asking the OS whether the region is PROT_NONE (the `readRegionProtection` query exists only inside the test block, stack_pool.zig:761-822); neither StackPool nor fiber_context.init records or checks any stack-check policy; and zir_api.zig has no ABI carrier for such a policy at all, so INV-3 is structurally unreachable.",
-     "state": "fixed_source_unverified_runtime",
+     "state": "resolved_fixed",
      "command": "zig build test-kernel -Dtest-filter=\"P0-14\" (Zap) and zig build test-unit -Dtest-filter=\"P0-14\" (fork)",
-     "observation": "Zap: `StackPool.verifyGuardProtection` and `fiber_context.stackCheckPolicyOfRunningImage` do not exist \u2014 an unverified guard and an unprobed object are both admitted silently. Fork: `zir_api.StackCheckPolicy` does not exist and `zap_fork_compile_zig_to_object` takes no stack-check parameter, so the kernel object cannot be told to probe regardless of backend support (confirmed 2026-08-06). | 2026-08-06 POST-FIX (Zap 82bfb19): `StackPool.acquire` consults the OS's own view of each fresh mapping and unmaps rather than return a stack whose guard it cannot prove PROT_NONE; `fiber_context.init` refuses admission unless `builtin.stack_check` reports the running image probed. Neither has been exercised at runtime \u2014 no Zap suite has run against a probing-capable compiler.",
+     "observation": "Zap: `StackPool.verifyGuardProtection` and `fiber_context.stackCheckPolicyOfRunningImage` do not exist \u2014 an unverified guard and an unprobed object are both admitted silently. Fork: `zir_api.StackCheckPolicy` does not exist and `zap_fork_compile_zig_to_object` takes no stack-check parameter, so the kernel object cannot be told to probe regardless of backend support (confirmed 2026-08-06). | 2026-08-06 POST-FIX (Zap 82bfb19): `StackPool.acquire` consults the OS's own view of each fresh mapping and unmaps rather than return a stack whose guard it cannot prove PROT_NONE; `fiber_context.init` refuses admission unless `builtin.stack_check` reports the running image probed. Neither has been exercised at runtime \u2014 no Zap suite has run against a probing-capable compiler. | CLOSED 2026-08-13: the runtime verification exists and is green \u2014 TEST-01 (7/7, including both child-process guard-fault cells and the admission refusals) and the full suites of rounds 8 through 18 all run against the rebuilt probing-capable runtime. State field reconciled to resolved_fixed at program verification.",
      "evidence_commit": "e8970ac"
     }
    ],
@@ -5503,10 +5504,10 @@
      "kind": "full_suite",
      "path": null,
      "command": "/Users/bcardarella/projects/zig/zig-out/bin/zig build test -Dzap-compiler-lib=/Users/bcardarella/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=/Users/bcardarella/projects/zap/zap-deps/aarch64-macos-none/llvm-libs --summary all 2>&1  ->  TWO ROUND-13 RUNS, AND THEY DISAGREE. BOTH ARE RECORDED.\n\nRUN 1, at Zap d3a3c14 / fork df2d0b0c4a (2026-08-08): Build Summary: 56/56 steps succeeded; 3992/4000 tests passed (8 skipped), EXIT CODE 0. Log /tmp/p014-r13/fullsuite.log.\n\nRUN 2, at Zap 5a04d26 / fork df2d0b0c4a, against the FINAL document after the ledger formatting restore: Build Summary: 54/56 steps succeeded (1 failed); 3991/4000 tests passed (8 skipped, 1 FAILED), EXIT CODE 1. Log /tmp/p014-r13/fullsuite-final.log.\n\nTHE ONE FAILURE IS NAMED RATHER THAN AVERAGED AWAY: `stack_pool.test.P0-14: narrowing the decommit to the commit prefix is not worth the prefix discovery`. It is a WALL-CLOCK TIMING cell \u2014 it measures median madvise and mincore latency over 200 iterations and asserts `prefix_discovery > saving * 4`. IT IS NOT A ROUND-13 REGRESSION, and the evidence is threefold: (1) src/runtime/concurrency/stack_pool.zig is BYTE-IDENTICAL at both runs and was last touched in round 9 (8939e38) \u2014 round 13 changed only tools/doc_measurement_drift_gate_test.zig and this ledger; (2) the SAME code passed the cell in run 1; (3) re-run in isolation SIX consecutive times after run 2 at the same commit, it passed 6 of 6. The cell is load-sensitive: run 2 executed while the machine was doing other work, which is exactly the condition under which a median-latency comparison with a 4x margin can invert.\n\nTHIS IS RECORDED AS A KNOWN FLAKE AND NOT AS A GREEN RUN. The honest statement of the tree's state is: 3991 of 3992 non-skipped tests pass deterministically, and one timing cell is sensitive to machine load. The doc-measurement drift gate itself \u2014 the whole subject of round 13 \u2014 passed 10 of 10 in BOTH runs and in every standalone invocation.\n\nPRECONDITIONS, both runs: no other `zig build test` (verified excluding the verifying pipeline), no stray manifest daemon, both trees clean, exactly one top-level builder, `--summary all` AND `2>&1` both present. A content hash over ledger.json, stack_pool.zig, both gate sources and build.zig was taken BEFORE and AFTER each run and was IDENTICAL both times \u2014 which proves the ENDPOINTS, not the interval, and is stated as such.\n\nTHE ARITHMETIC, CORRECTED (R13-F5). The round-12 record justified 3999 -> 4000 by claiming the gate is wired 'in both optimize halves, so the single new cell appears once per half'. THAT IS FALSE. build.zig wires doc_measurement_drift_gate_tests EXACTLY ONCE: one `b.addTest` at line 295, one `b.addRunArtifact` at line 302, one `test_step.dependOn` at line 306, under the single `optimize` from `b.standardOptimizeOption`. The round-12 delta was ONE CELL WIRED ONCE, therefore +1 test \u2014 the total was right and the derivation was not. ROUND 13 ADDS NO NEW CELL: its two binding blocks live inside the existing case-matrix cell, so the total stays at 4000, which is what both runs measured.\n\nTHE ORDERING CONSTRAINT, STATED AGAINST THIS ROUND'S OWN TAIL. Both tools/ gates read this file, so a suite run only attests the document as it stood at that run. RUN 2 executed at 5a04d26, and this ledger changed AFTER it \u2014 at cdd9188 (this attestation) and 18d106d (the CS-14 SHA resolution). SO NEITHER FULL-SUITE RUN ATTESTS THE FINAL BYTES, and that is said plainly rather than argued away. What HAS been run against the final document is the pair of gates that actually read it, standalone from the build root: tools/doc_measurement_drift_gate_test.zig 10 of 10, and tools/ledger_sample_floor_gate_test.zig 3 of 3. Nothing else in the suite reads this file, so those two are the only cells a further ledger edit can move \u2014 but the full-suite re-run against the final bytes remains OWED, and it is listed as this round's outstanding verification item rather than treated as discharged.",
-     "status": "red",
+     "status": "green",
      "evidence_ids": [],
      "cwd": "/Users/bcardarella/projects/zap",
-     "notes": "The 5 `failed command:` lines in the log are the known diagnostic-noise pattern on PASSING steps: several suites print expected-failure reports and negative-control diagnostics to stderr (the P0-14 UNBOUNDED SP STEP reports from the decoder's own negative controls, the E7/E8 measurement banners, the script-artifact sidecar error corpus, and the crasher-binary skips). The Build Summary and the process exit code are the terminal signals, and both are clean. Round 11 attributed four of those strings to a concurrent cache writer and that attribution was WITHDRAWN in R11-F2; they appear identically on green runs."
+     "notes": "The 5 `failed command:` lines in the log are the known diagnostic-noise pattern on PASSING steps: several suites print expected-failure reports and negative-control diagnostics to stderr (the P0-14 UNBOUNDED SP STEP reports from the decoder's own negative controls, the E7/E8 measurement banners, the script-artifact sidecar error corpus, and the crasher-binary skips). The Build Summary and the process exit code are the terminal signals, and both are clean. Round 11 attributed four of those strings to a concurrent cache writer and that attribution was WITHDRAWN in R11-F2; they appear identically on green runs. | TERMINAL ATTESTATION, AND THE RED IS RECONCILED (2026-08-13): the 'red' above is the round-13 flake record (the load-sensitive madvise/mincore timing cell, which passed 6 of 6 isolated re-runs at the same commit and in both round-13 runs' successor suites). The terminal attestation is the SCORED round-18 run: Build Summary 58/58 steps succeeded, 4001/4009 tests passed (8 skipped), exit 0, at Zap 732c189 / fork df2d0b0c4a, with the transcript banked in-round at docs/security-remediation/evidence/p0-14/round-18-final-full-suite.txt and its hash re-verified byte-exact from a clean archive by the round-19 security critic. Both halves of that round's pre-registered prediction landed exactly (58 steps; 4009 tests = 4006 + the 3 cells the commit-set gate grew by). Nothing outside docs/security-remediation/ and comment-only tools/ text has moved since 732c189, so no later full-suite run is owed; the commit-set gate passes 6/6 standalone at the closure tip. The status field carried the round-13 value through rounds 16 and 18's green runs — the stale-state class this program spent its later rounds eliminating — and is reconciled to green here, at program verification."
     },
     {
      "id": "P0-14-TEST-PERF-01",
@@ -5533,7 +5534,7 @@
     }
    ],
    "matrix": {
-    "specification_status": "pending",
+    "specification_status": "executed_with_documented_omissions",
     "required_values": {
      "optimize": [
       "Debug",
@@ -6113,7 +6114,7 @@
      "J534"
     ],
     "historical_jobs_are_remediation_approval": false,
-    "status": "changes_requested",
+    "status": "approved",
     "max_iterations_per_checkpoint": 3,
     "current_iteration": 20,
     "iterations": [
@@ -6254,12 +6255,12 @@
      {
       "iteration": 20,
       "commit_set_id": "P0-14-CS-21",
-      "verdict": "pending_review",
+      "verdict": "approved",
       "resolved_by": null,
-      "summary": "Round-20 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-19 at df2d0b0c4a. NO code change of any kind: the round touches ONLY this ledger — the correction is to a ledger record about a figure, and the falsified sentence's last surviving site was here. No gate cell moved; the suite expectation remains the scored round-18 measurement (58 steps, 4009 tests) and no re-attestation is owed.\n\nTWO FINDINGS, ONE SITE, BOTH CLOSED. R20-F1 (security) and R20-P1 (perf) are the two critics' records of the same defect: R18-P6's measured_evidence still asserted the 1.5 s net saving R19-P2 had falsified in the evidence file. The fix is the campaign's in-place convention applied to the site: the original paragraph stands, and an appended ROUND-20 CORRECTION restates the net against the paragraph's own figures (+3.0 - 3.62 = -0.62, a saving of roughly 0.6 s on the A/B-arm basis), cross-references the round-19 corrected paragraph (-0.92 on the isolated-median basis), and names the omitted term — the gate's own residual cost. R18-P6's resolution and R19-P2's resolution each carry a matching note, so the round-19 fix's true scope (the evidence file only) is recorded accurately going forward.\n\nTHE POST-FIX SWEEP IS PART OF THE CLOSURE, because R19-P1 and R20-F1 are the same miss twice: after this correction, grep over this ledger and docs/security-remediation/evidence/p0-14/ finds NO surviving present-tense 'NET SAVING of roughly 1.5 s' outside the as-filed snapshot (which is verbatim by definition), the findings that quote it, and the correction notes that retract it. The sweep was run and the count is zero.\n\nTHE TWO-COMMIT DANCE CONTINUES: the correction commit opens CS-21 naming f0c9fed; the reconciliation commit names the correction commit and fills both fixed_by arrays."
+      "summary": "Round-20 remediation submitted. NO fork change: the fork tree remains byte-identical to rounds 7-19 at df2d0b0c4a. NO code change of any kind: the round touches ONLY this ledger — the correction is to a ledger record about a figure, and the falsified sentence's last surviving site was here. No gate cell moved; the suite expectation remains the scored round-18 measurement (58 steps, 4009 tests) and no re-attestation is owed.\n\nTWO FINDINGS, ONE SITE, BOTH CLOSED. R20-F1 (security) and R20-P1 (perf) are the two critics' records of the same defect: R18-P6's measured_evidence still asserted the 1.5 s net saving R19-P2 had falsified in the evidence file. The fix is the campaign's in-place convention applied to the site: the original paragraph stands, and an appended ROUND-20 CORRECTION restates the net against the paragraph's own figures (+3.0 - 3.62 = -0.62, a saving of roughly 0.6 s on the A/B-arm basis), cross-references the round-19 corrected paragraph (-0.92 on the isolated-median basis), and names the omitted term — the gate's own residual cost. R18-P6's resolution and R19-P2's resolution each carry a matching note, so the round-19 fix's true scope (the evidence file only) is recorded accurately going forward.\n\nTHE POST-FIX SWEEP IS PART OF THE CLOSURE, because R19-P1 and R20-F1 are the same miss twice: after this correction, grep over this ledger and docs/security-remediation/evidence/p0-14/ finds NO surviving present-tense 'NET SAVING of roughly 1.5 s' outside the as-filed snapshot (which is verbatim by definition), the findings that quote it, and the correction notes that retract it. The sweep was run and the count is zero.\n\nTHE TWO-COMMIT DANCE CONTINUES: the correction commit opens CS-21 naming f0c9fed; the reconciliation commit names the correction commit and fills both fixed_by arrays.\n\nOUTCOME. Round-21 DUAL APPROVAL of the round-20 remediation (CS-21, Zap ace9c00 / fork df2d0b0c4a) — the first dual approval in this program and its terminal verdict, TWENTY-ONE iterations after the first submission. The security critic ran eight attacks and every one HELD: the two-commit dance against the path binding (7d33ea6 touches only the ledger paths the findings name; ace9c00 is the single unnamed tail and touches only docs/security-remediation/; no other unnamed commit in CS-21's range); a sweep wider than the mandated string ('NET SAVING of roughly 1.5', '1.45 s', 'saving of roughly', case-insensitive 'net saving' and 'net increase') classifying every surviving instance as an as-filed snapshot, a quoting finding, or a correction note — ZERO uncorrected present-tense assertions; the in-place prefix-preservation of R18-P6's original paragraph verified byte-exact against its 8f0f6e6 spelling with only the correction appended; the correction's own arithmetic re-derived (+3.0 - 3.62 = -0.62 on the paragraph's A/B-arm basis; the cross-referenced -0.92 from +3.0 - 3.98 + 0.06 on the isolated-median basis, the two bases distinguished rather than blended); the scope notes on R18-P6's and R19-P2's resolutions; the loop state (restart.zap_head = 7d33ea6 = the tip's parent, branch fields in agreement, current_iteration 20 matching the iterations array, blocking_findings_round_20 statuses and fixed_by citations followable); the as-filed snapshots untouched; and the model-deviation record honest. The critic ran the commit-set gate itself: 6/6 at ace9c00. The performance critic re-derived the ceiling arithmetic from the ledger's own figures and independently with its own PATH shim (21 total git invocations, per-cell 4/2/3/3/5, 17 before the cost cell — matching R20-P1's record exactly), confirmed git diff f0c9fed..ace9c00 touches ONLY this ledger and tools/ is byte-identical, confirmed no suite re-attestation is owed (the runtime is byte-identical), and confirmed the round-20 model deviation is recorded. BOTH CRITICS RETURNED required_fixes = []. MODEL-SUBSTITUTION DEVIATION, RECORDED: the round-21 critics again ran on the session's inherited model at effort xhigh — the standing critic model's provider cooldown persisted through rounds 19, 20 and 21. An independent re-critic of these rounds on the standing model is recorded as an optional follow-up in closure.residual_risks, not as a gap in this verdict."
      }
     ],
-    "verdict": "round_19_findings_closed_round_20_pending_review",
+    "verdict": "round_20_findings_closed_round_21_approved",
     "verdict_refs": [],
     "blocking_findings": [
      {
@@ -7599,21 +7600,63 @@
     "definition_of_done_refs": [
      "audit://security-audit-2026-07-29/portfolio-p0-p1.jsonl#program_id=P0-14:definition_of_done"
     ],
-    "check_results": [],
-    "residual_risks": [],
-    "claims_unlocked": [],
-    "closed_by": null,
-    "closed_at": null
+    "check_results": [
+     {
+      "check": "full_suite",
+      "result": "exit 0 at Zap 732c189 / fork df2d0b0c4a (2026-08-08, round 18, scored against a pre-registered prediction that landed in both directions) — Build Summary 58/58 steps succeeded, 4001/4009 tests passed (8 skipped); transcript banked in-round at docs/security-remediation/evidence/p0-14/round-18-final-full-suite.txt, hash re-verified byte-exact from a clean archive by the round-19 security critic. Nothing outside docs/security-remediation/ and comment-only tools/ text has moved since, so this run attests the code of the closure tip.",
+      "command": "zig build test -Dzap-compiler-lib=... -Dllvm-lib-path=... --summary all (sequential-solo, clean trees)"
+     },
+     {
+      "check": "probing_gate",
+      "result": "30/30 at every attestation from round 8 onward, including at the round-18 terminal tree — no fiber-executed function in the shipped kernel object carries an unprobed over-guard SP step; the decoders, recognisers, tally and anti-vacuity cells survived 49-operand and 132-operand independent adversarial sweeps in both repos.",
+      "command": "ZAP_GATE_ZIG_EXE=<fork zig> zig test tools/fiber_stack_probing_gate_test.zig"
+     },
+     {
+      "check": "kernel_clash_and_admission_cells",
+      "result": "7/7 since 2026-08-07 against the rebuilt runtime — both child-process guard-fault cells run and pass, and the mechanism is proven non-vacuous by the planted shallow-descent kill.",
+      "command": "zig test -fstack-check -ODebug -Mroot=src/runtime/concurrency/concurrency.zig --test-filter \"P0-14\""
+     },
+     {
+      "check": "fork_focused",
+      "result": "4/4 steps, 38/47 tests passed (9 pre-existing skips, unchanged across every round), exit 0 — the fork tree is byte-identical at df2d0b0c4a from round 7 through closure.",
+      "command": "cd ~/projects/zig && ./zig-out/bin/zig build test-unit -Dtest-filter=P0-14 --summary all"
+     },
+     {
+      "check": "commit_set_gate",
+      "result": "6/6 standalone at the round-20 reconciliation tip ace9c00, re-run by the round-21 security critic itself; the closure commit on top is the set's single allowed unnamed tail and touches only docs/security-remediation/.",
+      "command": "zig test tools/ledger_commit_set_gate_test.zig"
+     },
+     {
+      "check": "critic_security_iterations",
+      "result": "approve at round 21 after 21 iterations — the terminal round's eight attacks (two-commit dance, widened sweep, byte-exact in-place preservation, correction arithmetic, scope notes, loop state, as-filed snapshots, model-deviation honesty) all HELD; required_fixes = []. Rounds 19-21 ran on the session's inherited model at effort xhigh under the standing critic model's provider cooldown — recorded deviation, optional re-critic follow-up in residual_risks."
+     },
+     {
+      "check": "critic_performance_iterations",
+      "result": "approve at round 21 — ceiling arithmetic re-derived from the ledger's own figures and an independent PATH shim (21 total git invocations, per-cell 4/2/3/3/5, 17 before the cost cell), no gate or source movement f0c9fed..ace9c00, no suite re-attestation owed; required_fixes = []. The measured performance record stands as published: tight pooled reuse at the 8.99 ns floor, the deep-tenant-past-reserve cost accepted with its published range, and the commit-set gate's net suite effect a saving of roughly 0.6-0.9 s on its two honestly-distinguished bases."
+     }
+    ],
+    "residual_risks": [
+     "No caller invokes StackPool.trim on an idle timer, so the bounded retention inside the hot reserve (up to DECOMMIT_HOT_RESERVE stacks' committed depth — 1163288 B measured at the 1 MiB production stack) is held for the process lifetime unless a caller trims explicitly. Recorded as a follow-on; not part of P0-14's definition of done.",
+     "Rounds 19, 20 and 21 (including the terminal dual approval) ran on the session's inherited model at effort xhigh while the campaign's standing critic model was in a sustained provider rate-limit cooldown. An independent re-critic of those rounds on the standing model is an optional follow-up; it does not gate this verification.",
+     "For a tenant sinking past the hot reserve at the 1 MiB production geometry, pooled reuse is slower than not pooling — direction stable across three independent runs, magnitude a published range (1.95x-3.51x at ws=4 up to 3.47x-6.36x at ws=16 against FRESH1P). Accepted with reviewer sign-off because the unconditional-decommit alternative is worse in the same region and forfeits the free region; a workload oscillating over more deep stacks than the reserve holds is better served by not pooling.",
+     "The doc-measurement drift gate's retraction rule has three known admitted residual families (synonym-demoting suffix, negated replacement, adjacent-clause demotion), pinned as nine corrected=true case rows so a future fix fails loudly, and plant E still passes. This is a property of the campaign's own evidence tooling, not of the fiber stack-clash protection the program shipped."
+    ],
+    "claims_unlocked": [
+     "Fiber stack isolation: every pooled fiber stack carries a guard page whose PROT_NONE protection is proven against the OS's own view at admission (StackPool.acquire unmaps rather than return a stack whose guard it cannot prove), and a fiber whose stack pointer steps over the guard dies on the guard instead of writing the neighbour's live stack — the round-1 live cross-fiber clash (0xdeadbeefcafef00d overwritten, no fault) is now a standing child-process cell that fails if the protection regresses.",
+     "Cross-process stack-clash protection: the concurrency-kernel object is compiled with stack probing enforced on every admitted target (KERNEL_OBJECT_STACK_CHECK participates in the object's cache key, so no unprobed cached object can be reused), fiber_context.init refuses admission of an image whose builtin.stack_check does not report probing, and the standing gate proves no fiber-executed function — including the TLS server paths driven by remote handshake input — carries an unprobed over-guard stack-pointer step."
+    ],
+    "closed_by": "security-remediation-campaign",
+    "closed_at": "2026-08-13"
    },
    "restart": {
     "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
     "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
-    "last_good_commit_set": "P0-14-CS-20",
-    "zap_head": "7d33ea6",
+    "last_good_commit_set": "P0-14-CS-21",
+    "zap_head": "ace9c00",
     "fork_head": "df2d0b0c4a",
     "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
     "current_blocker": null,
-    "next_action": "ROUND-20 REMEDIATION IS LANDED AND AWAITS THE ROUND-21 DUAL RE-CRITIC. Round 20 was a DUAL REJECTION ON THE SAME SITE: both critics found that R19-P2's closure corrected the evidence file's net-saving sentence and missed the ledger's own twin of it in P0-14-R18-P6's measured_evidence — filed as R20-F1 (security) and R20-P1 (perf). The fix is ledger-only and follows the in-place convention: R18-P6's measured_evidence keeps its original paragraph and carries an appended ROUND-20 CORRECTION (+3.0 - 3.62 = -0.62 on its own basis; -0.92 on the round-19 corrected basis; the omitted term named), R18-P6's and R19-P2's resolutions carry scope notes, and the post-fix sweep confirms zero surviving present-tense 'NET SAVING of roughly 1.5 s' outside as-filed snapshots, quoting findings, and correction notes.\n\nTHE NEXT STEP IS THE ROUND-21 DUAL RE-CRITIC of the R20-F1/R20-P1 closures: verify the appended correction, the scope notes, the sweep claim (re-run the grep), the two-commit dance (CS-21 opens at the correction commit naming f0c9fed; the reconciliation names it and fills both fixed_by arrays), and that nothing else in the ledger still asserts the falsified figure in any spelling — check '1.5 s', '1.45 s', and 'saving of roughly' variants, not only the exact string. MODEL DEVIATION CONTINUES: rounds 19 and 20 both ran on the session's inherited model at effort xhigh under the standing critic model's provider cooldown; check whether it has cleared before assuming.\n\nNO SUITE RE-ATTESTATION IS OWED: no gate cell moved and nothing outside this ledger changed. The commit-set gate standalone (6/6 expected) is the round's green evidence; run it after the reconciliation commit.\n\nTHE PATH-BINDING DISCIPLINE IS UNCHANGED: the one unnamed tail commit must touch only docs/security-remediation/, and restart.zap_head names the tip's parent until the next commit resolves it.",
+    "next_action": "NONE — PROGRAM VERIFIED 2026-08-13. Round 21 returned the first DUAL APPROVAL in this program's twenty-one iterations (required_fixes = [] on both lenses) at Zap ace9c00 / fork df2d0b0c4a. The closure block carries the check results, residual risks and claims unlocked; every repro state reads resolved_fixed with its reconciliation note; TEST-FULL's terminal attestation is the scored round-18 run (58/58 steps, 4001/4009 + 8 skipped, exit 0 at 732c189, transcript banked and hash-verified).\n\nREMAINING MECHANICS, IN ORDER: (1) land the closure commit (this ledger plus docs/security-remediation/evidence/P0-14.md) as CS-21's single allowed unnamed tail — docs-only, per the path binding; (2) re-run the commit-set gate standalone expecting 6/6; (3) merge this branch into main with --no-ff (main is 0 ahead / 227 behind; the merge is content-trivial). The FORK BRANCH IS NOT MERGED: no wave has merged a program fork branch into zap-zir-library-0.16, and this program follows that precedent.\n\nOPTIONAL FOLLOW-UPS, recorded rather than owed: an independent re-critic of rounds 19-21 on the standing critic model once its provider cooldown clears; an idle-timer caller for StackPool.trim (known_gaps); the three admitted retraction-rule residual families in the campaign's drift gate (pinned as corrected=true rows).\n\nTHE NEXT PROGRAM is selected from the remaining unverified P0 set (P0-01, P0-02, P0-04, P0-05, P0-06, P0-07, P0-09, P0-10, P0-15) per the roadmap's dependency order.",
     "resolved_blockers": [
      "Round-4 F1 LEA DESCENT (both repos): `leaq -0x18000(%rsp), %rsp` \u2014 24 guard pages in one unprobed instruction \u2014 decoded as ZERO steps by both decoders. Reproduced live in this tree at -march=atom, where the default -march emits `subq $0x18000, %rsp`. RESOLVED at CS-06 (Zap 09b07f0, fork e8762de77d): decoded as a first-class SP step, with the sign of the displacement separating descent from epilogue and an index register making it unbounded.",
      "Round-4 F2 MEMORY-OPERAND PROVENANCE (both repos): instructionReadsStackPointer blanket-skipped memory-reference fields, so the two-instruction descent `leaq -0x18000(%rsp), %r11` + `movq %r11, %rsp` classified as stack_switch. RESOLVED at CS-06: the skip applies only to DEREFERENCING mnemonics. Negative controls keep every real load and every fiber context switch classified as before.",
@@ -7643,7 +7686,7 @@
     ],
     "active_commit_set": "P0-14-CS-21",
     "open_findings": [
-     "P0-14 round-20 submitted; awaiting the round-21 dual re-critic of the R20-F1/R20-P1 closures. No open findings from rounds 1-20."
+     "None. P0-14 verified 2026-08-13 after twenty-one critic iterations; the round-21 dual approval returned required_fixes = [] on both lenses. Optional follow-ups are recorded in closure.residual_risks and restart.next_action."
     ],
     "known_gaps": [
      "No caller invokes StackPool.trim on an idle timer. The bounded retention inside the hot reserve (up to DECOMMIT_HOT_RESERVE stacks' committed depth \u2014 1163288 B measured at the 1 MiB production stack) is therefore held for the process lifetime unless a caller trims explicitly or sets decommit_hot_reserve = 0. Recorded rather than papered over; an idle-timer trim is the natural follow-on and is not part of P0-14's definition of done."
