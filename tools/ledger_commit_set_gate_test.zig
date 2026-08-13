@@ -172,9 +172,11 @@
 //! the constant's doc and the ledger's standing-bound row both went on
 //! describing rule cells. The ceiling is now assembled from two
 //! separately-argued allowances: four per RULE cell times four rule
-//! cells, plus the git-absence cell's own enumerated six. The exact
-//! own-pass equality — the assertion that actually moves if the batching
-//! is reverted — is untouched.
+//! cells, plus the git-absence cell's own enumerated five — measured,
+//! not reasoned; this header and the cost cell's comment said six until
+//! round 19 (R19-P1), two doc sites the round-18 correction missed. The
+//! exact own-pass equality — the assertion that actually moves if the
+//! batching is reverted — is untouched.
 
 const std = @import("std");
 
@@ -2145,7 +2147,7 @@ test "gate cost: the whole ledger is answered in a BOUNDED number of git invocat
     // THE CELLS BEFORE THIS ONE HAVE RUN, and the ceiling they are held
     // to is assembled from two separately-argued allowances: four per
     // RULE cell, times four rule cells, plus the git-absence cell's own
-    // enumerated six. See both constants.
+    // enumerated five. See both constants.
     //
     // THE CEILING IS NOT TIGHT AND SAYING SO IS THE POINT. Three of the
     // four rule cells ask fewer than four questions because their rules

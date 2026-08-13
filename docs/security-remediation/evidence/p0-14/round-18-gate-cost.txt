@@ -201,12 +201,21 @@ THE ROUND'S NET SUITE EFFECT, STATED AGAINST THE STANDING BALANCE.
 Round 16 added a commit-set gate measured here at 4.50 s isolated while
 its doc-drift refactor saved ~1.5 s of build-log time, so round 16 was
 a net INCREASE of roughly 3 s. Round 17 took the gate to 0.52 s on this
-machine's working-copy measurement. Round 18 adds 0.06 s. The balance
-since round 15 is therefore a NET SAVING of roughly 1.5 s, and this
-round's own contribution to it is a 0.06 s cost. Both figures are wall
-clock on one machine and are reported as such: the quantity this
-campaign ASSERTS is the invocation count, which is a property of the
-tree.
+machine's working-copy measurement, a further 3.98 s off. Round 18 adds
+0.06 s. The balance since round 15 is therefore a NET SAVING of roughly
+0.9 s: +3.0 - 3.98 + 0.06 = -0.92, and this round's own contribution
+to it is a 0.06 s cost. The derivation MIXES an isolated-binary figure
+(4.50 s) with a build-log figure (~1.5 s) and says so rather than
+smoothing it over: they are the figures each round's record actually
+carries, and the build-log reading alone (a 3 s gate step in round 16's
+transcript against 0.26-1 s six-cell steps in round 18's) gives at most
+roughly 1.2 s, so the conclusion is unchanged in either unit. An
+earlier spelling of this paragraph concluded 'roughly 1.5 s', which is
+the doc-drift saving with only this round's 0.06 s subtracted — the
+gate's own 0.52 s was left out of the sum. Corrected in round 19
+(R19-P2). Both figures are wall clock on one machine and are reported
+as such: the quantity this campaign ASSERTS is the invocation count,
+which is a property of the tree.
 
 
 PART 4 — THE DOC-DRIFT GATE ARMS, RE-MEASURED
