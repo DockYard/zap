@@ -2100,16 +2100,21 @@ const rule_cells_before_the_cost_cell = 4;
 ///                                   non-zero where there is no
 ///                                   repository.
 ///   1  `loadCommitGraph`          — `git log --all`.
-///   2  `loadBranchTips`           — `git show-ref` and `git rev-parse`.
+///   1  `loadBranchTips`           — `git show-ref` ONLY. Its second
+///                                   call never happens, because the
+///                                   first already answered null. That
+///                                   is measured rather than reasoned:
+///                                   a PATH shim over this cell alone
+///                                   logs five lines, not six.
 ///   2  `loadTouchedPaths`         — the batched `git show`, plus the
 ///                                   one probe that distinguishes "no
 ///                                   repository" from a real failure.
 ///   -
-///   6
+///   5
 ///
 /// Every one of them runs in the cell's own doctored environment, so
 /// none of them touches the repository this gate is judging.
-const git_invocations_by_the_git_absence_cell = 6;
+const git_invocations_by_the_git_absence_cell = 5;
 
 /// THE CEILING THE COST CELL ENFORCES, assembled from the two
 /// allowances above rather than from one number that means neither.
