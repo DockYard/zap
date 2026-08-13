@@ -695,8 +695,7 @@ pub const TypeStore = struct {
             defer self.allocator.free(normalized_prefix);
             for (prefix, 0..) |ch, i| normalized_prefix[i] = if (ch == '.') '_' else ch;
             break :blk try std.fmt.allocPrint(self.allocator, "{s}.{s}/{d}", .{ normalized_prefix, method_name, arity });
-        } else
-            try std.fmt.allocPrint(self.allocator, "{s}/{d}", .{ method_name, arity });
+        } else try std.fmt.allocPrint(self.allocator, "{s}/{d}", .{ method_name, arity });
         defer self.allocator.free(key_text);
         const interner_mut: *ast.StringInterner = @constCast(self.interner);
         return try interner_mut.intern(key_text);
@@ -2797,12 +2796,42 @@ pub const TypeChecker = struct {
     }
 
     fn recordBindingType(self: *TypeChecker, binding_id: scope_mod.BindingId, type_id: TypeId, source_span: ast.SourceSpan) !void {
-        self.graph.bindings.items[binding_id].type_id = .{
-            .type_id = type_id,
-            .ownership = .shared,
-            .source_span = source_span,
-        };
-        try self.recordBindingOwnership(binding_id, type_id, self.defaultOwnershipForType(type_id));
+        try self.recordBindingQualifiedType(
+            binding_id,
+            QualifiedType.init(type_id, self.defaultOwnershipForType(type_id)),
+            source_span,
+        );
+    }
+
+    fn recordPatternBindingQualifiedType(
+        self: *TypeChecker,
+        pattern: *const ast.Pattern,
+        qualified_type: QualifiedType,
+        source_span: ast.SourceSpan,
+    ) !void {
+        const occurrence = self.graph.patternOccurrence(pattern) orelse
+            return error.MissingPatternOccurrence;
+        switch (occurrence) {
+            .fresh_bind => |binding_id| try self.recordBindingQualifiedType(
+                binding_id,
+                qualified_type,
+                source_span,
+            ),
+            .repeated_bind => {},
+            .lexical_pin, .discard => return error.InvalidBindingPatternOccurrence,
+        }
+    }
+
+    fn requirePatternNonBindingOccurrence(
+        self: *const TypeChecker,
+        pattern: *const ast.Pattern,
+    ) !void {
+        const occurrence = self.graph.patternOccurrence(pattern) orelse
+            return error.MissingPatternOccurrence;
+        switch (occurrence) {
+            .lexical_pin, .discard => {},
+            .fresh_bind, .repeated_bind => return error.InvalidNonBindingPatternOccurrence,
+        }
     }
 
     fn exprResultOwnership(self: *TypeChecker, expr: *const ast.Expr, type_id: TypeId) Ownership {
@@ -2866,19 +2895,14 @@ pub const TypeChecker = struct {
         source_span: ast.SourceSpan,
     ) !void {
         switch (pat.*) {
-            .wildcard, .literal, .pin => {},
+            .wildcard, .literal => {},
+            .pin => try self.requirePatternNonBindingOccurrence(pat),
             .paren => |inner| try self.recordAssignmentBindingTypesWithOwnership(inner.inner, parent_type, parent_ownership, source_span),
-            .bind => |b| {
-                if (self.current_scope) |scope_id| {
-                    if (self.graph.resolveBindingHygienic(scope_id, b.name, b.meta.scopes)) |bid| {
-                        try self.recordBindingQualifiedType(
-                            bid,
-                            QualifiedType.init(parent_type, parent_ownership),
-                            source_span,
-                        );
-                    }
-                }
-            },
+            .bind => try self.recordPatternBindingQualifiedType(
+                pat,
+                QualifiedType.init(parent_type, parent_ownership),
+                source_span,
+            ),
             .tuple => |tp| {
                 const parent_typ = self.store.getType(parent_type);
                 for (tp.elements, 0..) |sub_pat, idx| {
@@ -2984,19 +3008,14 @@ pub const TypeChecker = struct {
         if (parent_type == TypeStore.UNKNOWN or parent_type == TypeStore.ERROR) return;
         if (try self.store.containsTypeVars(parent_type)) return;
         switch (pat.*) {
-            .wildcard, .literal, .pin => {},
+            .wildcard, .literal => {},
+            .pin => try self.requirePatternNonBindingOccurrence(pat),
             .paren => |inner| try self.recordCasePatternBindingTypesWithOwnership(inner.inner, parent_type, parent_ownership, source_span),
-            .bind => |b| {
-                if (self.current_scope) |scope_id| {
-                    if (self.graph.resolveBindingHygienic(scope_id, b.name, b.meta.scopes)) |bid| {
-                        try self.recordBindingQualifiedType(
-                            bid,
-                            QualifiedType.init(parent_type, parent_ownership),
-                            source_span,
-                        );
-                    }
-                }
-            },
+            .bind => try self.recordPatternBindingQualifiedType(
+                pat,
+                QualifiedType.init(parent_type, parent_ownership),
+                source_span,
+            ),
             .tuple => |tp| {
                 const parent_typ = self.store.getType(parent_type);
                 for (tp.elements, 0..) |sub_pat, idx| {
@@ -8499,13 +8518,11 @@ pub const TypeChecker = struct {
                 .assignment => |assign| {
                     const value_type = try self.inferExpr(assign.value);
                     if (value_type != TypeStore.UNKNOWN and value_type != TypeStore.ERROR) {
-                        if (assign.pattern.* == .bind) {
-                            if (self.current_scope) |scope_id| {
-                                if (self.graph.resolveBindingHygienic(scope_id, assign.pattern.bind.name, assign.pattern.bind.meta.scopes)) |bid| {
-                                    try self.recordBindingType(bid, value_type, assign.value.getMeta().span);
-                                }
-                            }
-                        }
+                        try self.recordAssignmentBindingTypes(
+                            assign.pattern,
+                            value_type,
+                            assign.value.getMeta().span,
+                        );
                     }
                 },
                 .expr => |expr| {
@@ -9074,43 +9091,26 @@ pub const TypeChecker = struct {
                 // dependency that must propagate.
                 param_type = try self.makeClosureParamEffectPolymorphic(param, param_type, clause);
                 const qualified = QualifiedType.init(param_type, self.resolveParamOwnership(param, param_type));
-                // Store type on the binding in scope graph if this is a bind pattern
-                if (param.pattern.* == .bind) {
-                    const bind_name = param.pattern.bind.name;
-                    if (self.current_scope) |scope_id| {
-                        if (self.graph.resolveBindingHygienic(scope_id, bind_name, param.pattern.bind.meta.scopes)) |bid| {
-                            try self.recordBindingQualifiedType(bid, qualified, ta.getMeta().span);
-                        }
-                    }
-                } else {
-                    // Compound parameter pattern (cons `[h | t]`, list,
-                    // tuple, struct, map): destructure the annotated
-                    // type into its inner bindings. Without this, `h`
-                    // in `pub fn f([h | t] :: [String])` keeps an
-                    // UNKNOWN type, which breaks downstream
-                    // first-arg-driven protocol dispatch (e.g.
-                    // `h <> rest` -> `Concatenable.concat`).
-                    // `recordParamBindingTypes` no-ops on
-                    // type-variable-bearing annotations (e.g.
-                    // impl-method params with `[element]`) so generic
-                    // monomorphisation isn't pinned to a concrete
-                    // specialisation here.
-                    try self.recordParamBindingTypes(param.pattern, param_type, qualified.ownership, ta.getMeta().span);
-                }
+                // Destructure the annotated type into exact collector-selected
+                // pattern identities. `recordParamBindingTypes` no-ops on
+                // type-variable-bearing annotations so generic
+                // monomorphisation is not pinned to a concrete specialisation.
+                try self.recordParamBindingTypes(
+                    param.pattern,
+                    param_type,
+                    qualified.ownership,
+                    ta.getMeta().span,
+                );
             } else if (inferred_sig) |sig| {
                 if (param_idx < sig.param_types.len and sig.param_types[param_idx] != TypeStore.UNKNOWN) {
                     const param_type = sig.param_types[param_idx];
                     const qualified = QualifiedType.init(param_type, self.resolveParamOwnership(param, param_type));
-                    if (param.pattern.* == .bind) {
-                        const bind_name = param.pattern.bind.name;
-                        if (self.current_scope) |scope_id| {
-                            if (self.graph.resolveBindingHygienic(scope_id, bind_name, param.pattern.bind.meta.scopes)) |bid| {
-                                try self.recordBindingQualifiedType(bid, qualified, param.pattern.getMeta().span);
-                            }
-                        }
-                    } else {
-                        try self.recordParamBindingTypes(param.pattern, param_type, qualified.ownership, param.pattern.getMeta().span);
-                    }
+                    try self.recordParamBindingTypes(
+                        param.pattern,
+                        param_type,
+                        qualified.ownership,
+                        param.pattern.getMeta().span,
+                    );
                 }
             } else if (param.pattern.* == .literal) {
                 // Infer type from literal pattern — no annotation needed
