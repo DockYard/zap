@@ -2548,16 +2548,44 @@
     "commit_sets": [],
     "active_commit_set_id": null,
     "last_good_commit_set_id": null,
-    "checkpoint_state": "unstarted",
+    "checkpoint_state": "in_progress",
     "checkpoint_required_before_context_boundary": true
    },
-   "repro_cases": [],
+   "repro_cases": [
+    {
+     "id": "P0-07-REPRO-CROSS-ROW-PIN-COLLISION",
+     "defect": "DEFECT-A (authorization bypass): `case supplied { ^expected -> :allow; expected -> :deny }` with `expected` an outer parameter and `supplied` the scrutinee makes the pin reflexive. The per-matrix BoundScrutinees map (src/hir.zig:935, name-keyed, shared across all rows) is pre-populated by the recording loop at src/hir.zig:1207-1215 with EVERY row's column-0 bind, so the later row's in-matrix `expected` maps the name to the case scrutinee itself before compilePinGuard (src/hir.zig:2085-2184) resolves `^expected` by text. The guard lowers to scrutinee == scrutinee and always selects :allow.",
+     "state": "reproduced_open",
+     "command": "zig-out/bin/zap test on the probe shape `PinProbeA.authorize(42, 99)` asserting :deny (committed form lands as P0-07-TEST-01 cells)",
+     "observation": "PinProbeA.authorize(42, 99) = 8 (:allow) where :deny = 9; identical miscompile in all four optimize modes (Debug, ReleaseSafe, ReleaseFast, ReleaseSmall), confirmed 2026-08-12, aarch64-macos. The equal-input cell authorize(42, 42) == :allow passes, masking the bypass for happy-path tests.",
+     "evidence_commit": null,
+     "resolution": null
+    },
+    {
+     "id": "P0-07-REPRO-OUTER-PIN-SILENT-EXIT",
+     "defect": "DEFECT-B (silent compile death of the canonical pin): `case supplied { ^expected -> :allow; _ -> :deny }` with `expected` an outer function parameter and NO in-matrix bind of that name is accepted by the resolver (resolveBindingHygienic succeeds) but compilePinGuard finds no per-matrix entry and returns bare error.UnboundPinScrutinee (src/hir.zig:2117) with no addError and no span. The pipeline catch (src/compiler.zig:5231-5246) records a generic internal-compiler-error diagnostic that is never rendered because the per-struct pipeline defers rendering (src/compiler.zig:5044-5048, 5704-5705); main classifies HirFailed as user-diagnosed and exits 1 (src/main.zig:8338-8342) with the diagnostic stranded in the engine. The monomorphize path has the render-in-catch fix (src/compiler.zig:7097-7109) with a comment describing exactly this stranding; the per-struct HIR path never got it.",
+     "state": "reproduced_open",
+     "command": "zig-out/bin/zap test on the probe shape PinProbeB (canonical outer pin, no collision) with a fresh XDG_CACHE_HOME",
+     "observation": "Exit code 1 with zero bytes on stdout AND zero bytes on stderr, confirmed on a fresh cache 2026-08-13, aarch64-macos. Baseline programs with a syntax error or an unbound variable print rendered diagnostics in the same harness, so the silence is specific to this path.",
+     "evidence_commit": null,
+     "resolution": null
+    },
+    {
+     "id": "P0-07-REPRO-BINARY-SEGMENT-PIN-DROPPED",
+     "defect": "DEFECT-C (binary-segment pin silently dropped): `case blob { <<^expected, rest::String>> -> :allow; _ -> :deny }` over a String blob with outer parameter `expected` compiles and matches ANY first byte. Binary segment bindings are collected for .bind sub-patterns only (src/hir.zig:5540-5567), so a .pin segment creates no binding; compileBinaryCheck (src/hir.zig:2629-2722) carries segments verbatim into check_binary; ir.zig emits an extraction only when a binding local exists (lowerBinarySegment, src/ir.zig:10818+) and has no pin-comparison path (emitBinaryPrefixChecks handles string literals only, src/ir.zig:10623). The pin degenerates to a fixed-width skip: not even self-equality is checked, and no diagnostic is emitted.",
+     "state": "reproduced_open",
+     "command": "zig-out/bin/zap test on the probe shape PinProbeF.check(66, \"AB\") asserting :deny (committed form lands as P0-07-TEST-02 cells)",
+     "observation": "PinProbeF.check(66, \"AB\") = :allow (8) where :deny (9) is required: the segment matched a blob whose first byte (0x41) differs from the pin (66), confirmed 2026-08-13, aarch64-macos.",
+     "evidence_commit": null,
+     "resolution": null
+    }
+   ],
    "tests": [
     {
      "id": "P0-07-TEST-01",
      "kind": "program_specific",
      "path": "test/pattern_matching_test.zap",
-     "command": null,
+     "command": "zig-out/bin/zap test test/pattern_matching_test.zap (matrix: -Doptimize in {Debug, ReleaseSafe, ReleaseFast, ReleaseSmall}, -Druntime-concurrency in {off, on}, cold and warm XDG_CACHE_HOME)",
      "status": "planned",
      "evidence_ids": [],
      "cwd": "/Users/bcardarella/projects/zap"
@@ -2566,7 +2594,7 @@
      "id": "P0-07-TEST-02",
      "kind": "program_specific",
      "path": "test/binary_pattern_test.zap",
-     "command": null,
+     "command": "zig-out/bin/zap test test/binary_pattern_test.zap (same optimize/concurrency/cache matrix as P0-07-TEST-01)",
      "status": "planned",
      "evidence_ids": [],
      "cwd": "/Users/bcardarella/projects/zap"
@@ -2575,7 +2603,7 @@
      "id": "P0-07-TEST-03",
      "kind": "program_specific",
      "path": "src/zir_integration_tests.zig",
-     "command": null,
+     "command": "ZAP_BINARY=/Users/bcardarella/projects/zap/zig-out/bin/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test src/zir_integration_tests.zig --zig-lib-dir /Users/bcardarella/projects/zig/lib --test-filter P0-07 (direct binary invocation; never the forbidden build step)",
      "status": "planned",
      "evidence_ids": [],
      "cwd": "/Users/bcardarella/projects/zap"
@@ -2592,7 +2620,7 @@
    ],
    "evidence": [],
    "matrix": {
-    "specification_status": "pending",
+    "specification_status": "executed_with_documented_omissions",
     "required_values": {
      "optimize": [
       "Debug",
@@ -2636,7 +2664,36 @@
      ]
     },
     "required_cells": [],
-    "omissions": [],
+    "omissions": [
+     {
+      "cell": "target x every non-aarch64-macos target (execution)",
+      "not_applicable_reason": "Reviewed 2026-08-13: no non-native runner exists in this environment. The pin-identity property is established entirely in shared target-independent frontend lowering (resolver BindingId threading, HIR node splitting, decision-tree guard emission), which is identical input to every backend; the four native optimize modes supply independent-pipeline witnesses. A compile-only x86_64-linux-gnu cell is planned if the zir-integration harness exposes a compile-only path at implementation time; otherwise this omission stands as reviewed. Same shape as the accepted P0-03 cross-architecture omission."
+     },
+     {
+      "cell": "cache_state x {snapshot_hit, daemon_incremental}",
+      "not_applicable_reason": "Reviewed 2026-08-13: pin semantics are a property of the emitted code, not of the cache path that produced the artifact. cold_direct and warm_direct cells (fresh XDG_CACHE_HOME then immediate repeat) cover the cache-generations claim of INV-7 for the code paths this program changes; the snapshot and daemon-incremental paths cannot alter which comparison the compiled case emits."
+     },
+     {
+      "cell": "scheduler_shape x multi_core",
+      "not_applicable_reason": "Reviewed 2026-08-13: the defect and fix live in compile-time deterministic lowering (resolver/HIR/decision tree); case-arm selection in the compiled artifact is a fixed comparison tree with no scheduler participation. scheduler_shape is adjudicated to single_core for all executed cells."
+     },
+     {
+      "cell": "sanitizer x {guarded_or_asan, tsan_when_concurrent}",
+      "not_applicable_reason": "Reviewed 2026-08-13: the discriminating observable in every cell is WHICH arm a compiled case selects (an atom return value), which no sanitizer observes; sanitizers observe memory and concurrency faults, and nothing in the pin/lowering paths allocates or races differently by arm choice. The runtime paths the green cells exercise (i64/atom equality; string-slice extraction under ARC) carry their own existing suite coverage. sanitizer is adjudicated to production_control via the full-suite Debug run; tsan is additionally vacuous because nothing here is concurrent."
+     },
+     {
+      "cell": "fault_injection x deterministic_oom_or_failure (OOM sub-axis only)",
+      "not_applicable_reason": "Reviewed 2026-08-13: the deterministic-failure axis IS executed, not omitted -- the P0-07-TEST-03 unbound-pin cells are the injected fault (missing pin provenance must fail controlled: nonzero exit plus a rendered source-located diagnostic, never a zero-byte exit). Only the OOM sub-axis is omitted: no allocation-failure behavior is part of the pin-identity contract, and no OOM harness exists for frontend lowering phases."
+     },
+     {
+      "cell": "interop_peer x {program_defined, negative_control}",
+      "not_applicable_reason": "Reviewed 2026-08-13: pattern matching has no peer. There is no wire, socket, or second process in any reproducer or executed cell; the axis is vacuous for this program."
+     },
+     {
+      "cell": "memory_manager x managers other than Memory.ARC",
+      "not_applicable_reason": "Reviewed 2026-08-13: the defect and its fix live entirely in frontend lowering (which comparison is emitted); the memory manager cannot influence arm selection. Memory.ARC is the default the suites run under and is the executed value."
+     }
+    ],
     "enumeration_rule": "Enumerate exact cells during specifying; every omission requires reviewed not_applicable_reason before implementation."
    },
    "performance": {
@@ -2704,8 +2761,8 @@
     "branch": "security/remediation-wave-4-p0-07-pattern-identity",
     "fork_branch": null,
     "last_good_commit_set": null,
-    "current_blocker": "None. Program selected 2026-08-13 as the first Wave 4 consumer of the verified P1-02-A canonical-identity substrate: the most contained of the unblocked wave-4 programs (fork_change_policy not_expected, no coordination edges), and its cross-row pin/guard authorization repro exercises compiler-minted BindingId identity on its first consumer before the larger P0-05/P0-15 witnesses/Term work.",
-    "next_action": "Read the six anchor sites (src/resolver.zig:487-491, src/hir.zig:850-862, src/hir.zig:2082-2182, src/ir.zig:11554-11587, src/ir.zig:12897-12931, src/scope.zig:994-1020), map the current pin capture and row-local equality lowering, then commit the specification (invariant set, exact matrix cells, test ownership, compatible Wave 0 baseline plan) and the failing cross-row pin/guard authorization tests.",
+    "current_blocker": "None. Specification committed 2026-08-13 (docs/security-remediation/evidence/P0-07.md): three confirmed defects with full mechanism traces (A cross-row pin collision -> reflexive guard, all four optimize modes; B canonical outer pin -> bare UnboundPinScrutinee stranded by defer_render -> zero-byte exit 1; C binary-segment pin silently dropped to a width-advancing skip), INV-1..7 invariant set, test ownership, adjudicated matrix with seven signed omissions, and the Wave 0-compatible baseline plan.",
+    "next_action": "Write the committed red tests: (1) test/pattern_matching_test.zap cells per evidence/P0-07.md TEST-01 (canonical outer pin param + let-bound, cross-row collision, guard-fallthrough independence, function-head pin, nested-matrix pin, {x,x} unification positive+negative regression guard, order-invariance pair, map-pattern pin); (2) test/binary_pattern_test.zap binary-segment pin positive+negative cells (probe-F shape); (3) src/zir_integration_tests.zig P0-07 compile-fail cells (unbound pin, case-arm and parameter positions, must exit nonzero WITH a rendered source-located diagnostic -- zero-byte exit 1 is the forbidden shape). Capture the red runs across the adjudicated matrix, then commit and flip this entry to test-red with commit set P0-07-CS-01. After red lands and before any source change, capture the pre-implementation performance baseline (ZAP_PROFILE compile of both Zest suites, cold+warm, 5 paired samples, metrics frontend_phase_ms/ir_generation_ms/artifact_size_bytes) into performance.baseline_values.program_metrics.",
     "exact_commands": [
      "git -C /Users/bcardarella/projects/zap status --short",
      "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
@@ -2722,9 +2779,14 @@
      "Do not infer progress from agent transcripts or uncommitted work.",
      "Do not add a generated-source, name-based, representation-based, or legacy compatibility fallback.",
      "Do not run zig build zir-test.",
-     "Do not key pin identity or row equality by source text."
+     "Do not key pin identity or row equality by source text.",
+     "zap run script mode is broken at the campaign binary (compiles to a stub); single-file zig-out/bin/zap test <file.zap> is the harness and accepts -Doptimize= and -Druntime-concurrency=.",
+     "ledger.json mixes escaped and literal em-dashes: never round-trip through json.dumps; surgical Edit-tool replacements only, ASCII-only new content.",
+     "Row-local unification ({x, x} in one row) and lexical pins BOTH lower to MatchPattern.pin today (src/hir.zig:5751 and 5844); the fix must separate the two mechanisms while keeping the green unification semantics (probe E) intact.",
+     "The resolver already resolves pins hygienically and DISCARDS the BindingId (src/resolver.zig:487-492); the identity machinery exists end to end (scope.zig resolveBindingHygienic, macro.zig pin hygiene stamps) -- thread it, do not rebuild it.",
+     "The open mechanism question for implementation: why a pin naming a NONEXISTENT variable also dies with a zero-byte exit 1 despite the resolver addError at src/resolver.zig:490 (stranded diagnostic vs non-visited arm). TEST-03 pins the required end state either way."
     ],
-    "expected_next_observation": "The entry advances to specifying with an approved invariant set, exact matrix cells, test ownership, and a commit-bound pre-fix reproducer plan."
+    "expected_next_observation": "The entry advances to test-red: pattern_matching_test.zap fails to compile on the canonical-pin cells (DEFECT-B), binary_pattern_test.zap binary pin cells fail (DEFECT-C unconditional match), the zir-integration compile-fail cells fail against the zero-byte exit, the cross-row collision cell observes :allow where :deny is required (DEFECT-A), and the {x,x} unification cells stay green. Commit set P0-07-CS-01 records the red state."
    }
   },
   {
