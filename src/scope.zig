@@ -12,6 +12,19 @@ pub const FunctionFamilyId = u32;
 pub const MacroFamilyId = u32;
 pub const TypeId = u32;
 
+pub const HygienicResolution = union(enum) {
+    resolved: BindingId,
+    absent,
+    ambiguous,
+};
+
+pub const PatternOccurrence = union(enum) {
+    fresh_bind: BindingId,
+    repeated_bind: BindingId,
+    lexical_pin: BindingId,
+    discard,
+};
+
 pub const FamilyKey = struct {
     name: ast.StringId,
     arity: u32,
@@ -660,6 +673,10 @@ pub const ScopeGraph = struct {
     node_scope_map: std.AutoHashMap(u64, ScopeId),
     /// Maps type name (StringId) → TypeId for global type resolution
     type_name_to_id: std.AutoHashMap(ast.StringId, TypeId),
+    /// Records the canonical semantic provenance of each pattern node in
+    /// this exact AST generation. Pattern pointers are never serialized or
+    /// reused across recollection because BindingId values are graph-local.
+    pattern_occurrences: std.AutoHashMap(*const ast.Pattern, PatternOccurrence),
     /// Maps each NativeTypeKind to the StringId of the user-visible
     /// stdlib struct that opts in via `@native_type = "<kind>"`. Empty
     /// when no struct has registered for that kind. See `NativeTypeKind`
@@ -689,6 +706,7 @@ pub const ScopeGraph = struct {
             .prelude_scope = 0,
             .node_scope_map = std.AutoHashMap(u64, ScopeId).init(allocator),
             .type_name_to_id = std.AutoHashMap(ast.StringId, TypeId).init(allocator),
+            .pattern_occurrences = std.AutoHashMap(*const ast.Pattern, PatternOccurrence).init(allocator),
             .native_type_names = std.EnumArray(NativeTypeKind, ?ast.StringId).initFill(null),
         };
         errdefer graph.deinit();
@@ -771,6 +789,7 @@ pub const ScopeGraph = struct {
         self.impls.deinit(self.allocator);
         self.node_scope_map.deinit();
         self.type_name_to_id.deinit();
+        self.pattern_occurrences.deinit();
     }
 
     pub fn createScope(self: *ScopeGraph, parent: ?ScopeId, kind: ScopeKind) !ScopeId {
@@ -790,6 +809,28 @@ pub const ScopeGraph = struct {
 
     pub fn createBinding(self: *ScopeGraph, name: ast.StringId, scope_id: ScopeId, kind: BindingKind, span: ast.SourceSpan) !BindingId {
         return self.createBindingWithScopes(name, scope_id, kind, span, .empty);
+    }
+
+    pub fn recordPatternOccurrence(
+        self: *ScopeGraph,
+        pattern: *const ast.Pattern,
+        occurrence: PatternOccurrence,
+    ) (std.mem.Allocator.Error || error{ConflictingPatternOccurrence})!void {
+        const entry = try self.pattern_occurrences.getOrPut(pattern);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = occurrence;
+            return;
+        }
+        if (!std.meta.eql(entry.value_ptr.*, occurrence)) {
+            return error.ConflictingPatternOccurrence;
+        }
+    }
+
+    pub fn patternOccurrence(
+        self: *const ScopeGraph,
+        pattern: *const ast.Pattern,
+    ) ?PatternOccurrence {
+        return self.pattern_occurrences.get(pattern);
     }
 
     /// Create a binding with an explicit hygiene scope set (Flatt 2016).
@@ -963,11 +1004,11 @@ pub const ScopeGraph = struct {
     /// This sits alongside `resolveBinding` rather than replacing it;
     /// non-hygiene callsites continue to use the lexical chain
     /// resolver while hygiene-aware passes consult this one.
-    pub fn resolveBindingByScopes(
+    pub fn resolveBindingByScopesStrict(
         self: *const ScopeGraph,
         reference_scopes: ScopeSet,
         name: ast.StringId,
-    ) ?BindingId {
+    ) HygienicResolution {
         var best: ?BindingId = null;
         var best_len: usize = 0;
         var tied: bool = false;
@@ -980,44 +1021,65 @@ pub const ScopeGraph = struct {
                 best_len = candidate_len;
                 tied = false;
             } else if (candidate_len == best_len) {
-                // Equal-sized subsets: only a tie if the existing best
-                // and this candidate cover different sets. If they're
-                // actually equal, the bindings collide on hygiene
-                // grounds — still ambiguous.
                 tied = true;
             }
         }
-        if (tied) return null;
-        return best;
+        if (tied) return .ambiguous;
+        if (best) |binding_id| return .{ .resolved = binding_id };
+        return .absent;
     }
 
-    /// Hygiene-aware binding resolution. When the reference's scope set
-    /// is non-empty, consult `resolveBindingByScopes` first so Flatt-2016
-    /// marks discriminate macro-introduced bindings from user-supplied
-    /// identifiers; if that returns null (no binding's `scopes` is a
-    /// subset of the reference's set, or the candidates tied) fall back
-    /// to the lexical-chain walker. When the reference carries no
-    /// hygiene marks (the common case for user code untouched by a
-    /// macro), skip the scope-set query and use the lexical walker
-    /// directly. The combination preserves existing semantics for
-    /// non-hygiene callsites while enabling discrimination at hygiene-
-    /// aware sites — bindings introduced before hygiene plumbing is
-    /// fully wired (empty `Binding.scopes`) are still found by the
-    /// largest-subset rule (empty set is a subset of every set), and
-    /// the lexical fallback handles the remaining edge cases where a
-    /// binding is registered only via the scope-table chain.
+    pub fn resolveBindingByScopes(
+        self: *const ScopeGraph,
+        reference_scopes: ScopeSet,
+        name: ast.StringId,
+    ) ?BindingId {
+        return switch (self.resolveBindingByScopesStrict(reference_scopes, name)) {
+            .resolved => |binding_id| binding_id,
+            .absent, .ambiguous => null,
+        };
+    }
+
+    pub fn resolveBindingHygienicStrict(
+        self: *const ScopeGraph,
+        scope_id: ScopeId,
+        name: ast.StringId,
+        reference_scopes: ScopeSet,
+    ) HygienicResolution {
+        if (reference_scopes.isEmpty()) {
+            if (self.resolveBinding(scope_id, name)) |binding_id| {
+                return .{ .resolved = binding_id };
+            }
+            return .absent;
+        }
+
+        return switch (self.resolveBindingByScopesStrict(reference_scopes, name)) {
+            .resolved => |binding_id| .{ .resolved = binding_id },
+            .ambiguous => .ambiguous,
+            .absent => if (self.resolveBinding(scope_id, name)) |binding_id|
+                .{ .resolved = binding_id }
+            else
+                .absent,
+        };
+    }
+
+    /// Hygiene-aware binding resolution that preserves the established
+    /// optional API for callers that only need success or failure. Ambiguous
+    /// scope-set resolution fails closed and never falls back by source name.
     pub fn resolveBindingHygienic(
         self: *const ScopeGraph,
         scope_id: ScopeId,
         name: ast.StringId,
         reference_scopes: ScopeSet,
     ) ?BindingId {
-        if (!reference_scopes.isEmpty()) {
-            if (self.resolveBindingByScopes(reference_scopes, name)) |bid| {
-                return bid;
-            }
-        }
-        return self.resolveBinding(scope_id, name);
+        return switch (self.resolveBindingHygienicStrict(
+            scope_id,
+            name,
+            reference_scopes,
+        )) {
+            .resolved => |binding_id| binding_id,
+            .absent, .ambiguous => null,
+        };
     }
 
     /// Look up a function family by name and arity, walking up the scope chain.
@@ -2093,4 +2155,159 @@ test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of t
     _ = try testAppendBindingWithScopes(&graph2, name, hidden2);
 
     try std.testing.expectEqual(@as(?BindingId, null), graph2.resolveBindingByScopes(ref_scopes, name));
+}
+
+test "P0-07 scope identity substrate distinguishes resolved absent and ambiguous hygiene results" {
+    const allocator = std.testing.allocator;
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+
+    const name: ast.StringId = 71;
+
+    var first_scopes: ScopeSet = .{};
+    defer first_scopes.deinit(allocator);
+    try first_scopes.add(allocator, 1);
+    const first_binding = try testAppendBindingWithScopes(&graph, name, first_scopes);
+
+    var reference_scopes: ScopeSet = .{};
+    defer reference_scopes.deinit(allocator);
+    try reference_scopes.add(allocator, 1);
+    try reference_scopes.add(allocator, 2);
+
+    switch (graph.resolveBindingByScopesStrict(reference_scopes, name)) {
+        .resolved => |binding_id| try std.testing.expectEqual(first_binding, binding_id),
+        else => return error.ExpectedResolvedBinding,
+    }
+    try std.testing.expectEqual(
+        HygienicResolution.absent,
+        graph.resolveBindingByScopesStrict(reference_scopes, name + 1),
+    );
+
+    var second_scopes: ScopeSet = .{};
+    defer second_scopes.deinit(allocator);
+    try second_scopes.add(allocator, 2);
+    _ = try testAppendBindingWithScopes(&graph, name, second_scopes);
+
+    try std.testing.expectEqual(
+        HygienicResolution.ambiguous,
+        graph.resolveBindingByScopesStrict(reference_scopes, name),
+    );
+}
+
+test "P0-07 scope identity substrate falls back lexically only after genuine hygiene absence" {
+    const allocator = std.testing.allocator;
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+
+    const function_scope = try graph.createScope(graph.prelude_scope, .function);
+    const name: ast.StringId = 76;
+    const lexical_binding = try graph.createBinding(
+        name,
+        function_scope,
+        .variable,
+        .{ .start = 0, .end = 1 },
+    );
+
+    var reference_scopes: ScopeSet = .{};
+    defer reference_scopes.deinit(allocator);
+    try reference_scopes.add(allocator, 99);
+
+    switch (graph.resolveBindingHygienicStrict(function_scope, name, reference_scopes)) {
+        .resolved => |binding_id| try std.testing.expectEqual(lexical_binding, binding_id),
+        else => return error.ExpectedLexicalFallback,
+    }
+}
+
+test "P0-07 scope identity substrate never falls back lexically after hygiene ambiguity" {
+    const allocator = std.testing.allocator;
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+
+    const function_scope = try graph.createScope(graph.prelude_scope, .function);
+    const name: ast.StringId = 81;
+    const lexical_binding = try graph.createBinding(
+        name,
+        function_scope,
+        .variable,
+        .{ .start = 0, .end = 1 },
+    );
+
+    var first_scopes: ScopeSet = .{};
+    defer first_scopes.deinit(allocator);
+    try first_scopes.add(allocator, 1);
+    _ = try testAppendBindingWithScopes(&graph, name, first_scopes);
+
+    var second_scopes: ScopeSet = .{};
+    defer second_scopes.deinit(allocator);
+    try second_scopes.add(allocator, 2);
+    _ = try testAppendBindingWithScopes(&graph, name, second_scopes);
+
+    var reference_scopes: ScopeSet = .{};
+    defer reference_scopes.deinit(allocator);
+    try reference_scopes.add(allocator, 1);
+    try reference_scopes.add(allocator, 2);
+
+    try std.testing.expectEqual(
+        @as(?BindingId, lexical_binding),
+        graph.resolveBinding(function_scope, name),
+    );
+    try std.testing.expectEqual(
+        HygienicResolution.ambiguous,
+        graph.resolveBindingHygienicStrict(function_scope, name, reference_scopes),
+    );
+    try std.testing.expectEqual(
+        @as(?BindingId, null),
+        graph.resolveBindingHygienic(function_scope, name, reference_scopes),
+    );
+}
+
+test "P0-07 scope identity substrate records generation-local pattern occurrences" {
+    const allocator = std.testing.allocator;
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+
+    var first_pattern = ast.Pattern{
+        .bind = .{
+            .meta = .{ .span = .{ .start = 10, .end = 11 } },
+            .name = 91,
+        },
+    };
+    var second_pattern = ast.Pattern{
+        .pin = .{
+            .meta = .{ .span = .{ .start = 12, .end = 14 } },
+            .name = 91,
+        },
+    };
+
+    try graph.recordPatternOccurrence(&first_pattern, .{ .fresh_bind = 3 });
+    try graph.recordPatternOccurrence(&second_pattern, .{ .lexical_pin = 3 });
+
+    try std.testing.expectEqual(
+        PatternOccurrence{ .fresh_bind = 3 },
+        graph.patternOccurrence(&first_pattern).?,
+    );
+    try std.testing.expectEqual(
+        PatternOccurrence{ .lexical_pin = 3 },
+        graph.patternOccurrence(&second_pattern).?,
+    );
+}
+
+test "P0-07 scope identity substrate rejects conflicting occurrence provenance" {
+    const allocator = std.testing.allocator;
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+
+    var pattern = ast.Pattern{
+        .bind = .{
+            .meta = .{ .span = .{ .start = 20, .end = 21 } },
+            .name = 101,
+        },
+    };
+
+    try graph.recordPatternOccurrence(&pattern, .{ .fresh_bind = 4 });
+    try graph.recordPatternOccurrence(&pattern, .{ .fresh_bind = 4 });
+    try std.testing.expectError(
+        error.ConflictingPatternOccurrence,
+        graph.recordPatternOccurrence(&pattern, .{ .repeated_bind = 4 }),
+    );
 }
