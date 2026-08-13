@@ -25,6 +25,53 @@ const CollectorAstWalkBudget = struct {
     }
 };
 
+const PatternRowKey = struct {
+    name: ast.StringId,
+    scopes: []const scope.ScopeId,
+};
+
+const PatternRowKeyContext = struct {
+    pub fn hash(_: PatternRowKeyContext, key: PatternRowKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(std.mem.asBytes(&key.name));
+        hasher.update(std.mem.sliceAsBytes(key.scopes));
+        return hasher.final();
+    }
+
+    pub fn eql(_: PatternRowKeyContext, left: PatternRowKey, right: PatternRowKey) bool {
+        return left.name == right.name and
+            std.mem.eql(scope.ScopeId, left.scopes, right.scopes);
+    }
+};
+
+const PatternRowBindingMap = std.HashMapUnmanaged(
+    PatternRowKey,
+    scope.BindingId,
+    PatternRowKeyContext,
+    std.hash_map.default_max_load_percentage,
+);
+
+const PatternRowContext = struct {
+    allocator: std.mem.Allocator,
+    first_bindings: PatternRowBindingMap = .empty,
+
+    fn deinit(self: *PatternRowContext) void {
+        self.first_bindings.deinit(self.allocator);
+    }
+
+    fn find(self: *const PatternRowContext, key: PatternRowKey) ?scope.BindingId {
+        return self.first_bindings.get(key);
+    }
+
+    fn put(
+        self: *PatternRowContext,
+        key: PatternRowKey,
+        binding_id: scope.BindingId,
+    ) !void {
+        try self.first_bindings.put(self.allocator, key, binding_id);
+    }
+};
+
 // ============================================================
 // Declaration collector
 //
@@ -1037,9 +1084,18 @@ pub const Collector = struct {
             // functions invisible during type inference in macro-generated code.
             @constCast(&clause.meta).scope_id = fn_scope;
 
-            // Collect parameter bindings
+            // Parameters share one source-row equality context and are
+            // collected sequentially, so completed earlier parameters are
+            // visible to explicit pins in later parameters.
+            var row_context = PatternRowContext{ .allocator = self.allocator };
+            defer row_context.deinit();
             for (clause.params) |param| {
-                try self.collectPatternBindingsBudgeted(param.pattern, fn_scope, budget);
+                try self.collectPatternSemanticsBudgeted(
+                    param.pattern,
+                    fn_scope,
+                    &row_context,
+                    budget,
+                );
             }
 
             // Collect body statements (hoisting local defs).
@@ -1104,8 +1160,19 @@ pub const Collector = struct {
             try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(clause.meta.span), fn_scope);
             @constCast(&clause.meta).scope_id = fn_scope;
 
+            // Macro clauses use the same source-row pattern semantics as
+            // function clauses. Completed earlier parameters are available
+            // to lexical pins in later parameters, while repeated names are
+            // equality obligations local to this one clause.
+            var row_context = PatternRowContext{ .allocator = self.allocator };
+            defer row_context.deinit();
             for (clause.params) |param| {
-                try self.collectPatternBindingsBudgeted(param.pattern, fn_scope, budget);
+                try self.collectPatternSemanticsBudgeted(
+                    param.pattern,
+                    fn_scope,
+                    &row_context,
+                    budget,
+                );
             }
 
             if (clause.body) |body| {
@@ -1386,8 +1453,8 @@ pub const Collector = struct {
         for (stmts) |stmt| {
             switch (stmt) {
                 .assignment => |assign| {
-                    try self.collectPatternBindingsBudgeted(assign.pattern, parent_scope, budget);
                     try self.collectExprScopesBudgeted(assign.value, parent_scope, budget);
+                    try self.collectPatternBindingsBudgeted(assign.pattern, parent_scope, budget);
                 },
                 .expr => |expr| {
                     try self.collectExprScopesBudgeted(expr, parent_scope, budget);
@@ -1409,10 +1476,49 @@ pub const Collector = struct {
 
     fn collectPatternBindings(self: *Collector, pattern: *const ast.Pattern, scope_id: scope.ScopeId) !void {
         var budget = CollectorAstWalkBudget{};
-        try self.collectPatternBindingsBudgeted(pattern, scope_id, &budget);
+        var row_context = PatternRowContext{ .allocator = self.allocator };
+        defer row_context.deinit();
+        try self.collectPatternSemanticsBudgeted(
+            pattern,
+            scope_id,
+            &row_context,
+            &budget,
+        );
     }
 
     fn collectPatternBindingsBudgeted(
+        self: *Collector,
+        pattern: *const ast.Pattern,
+        scope_id: scope.ScopeId,
+        budget: *CollectorAstWalkBudget,
+    ) !void {
+        var row_context = PatternRowContext{ .allocator = self.allocator };
+        defer row_context.deinit();
+        try self.collectPatternSemanticsBudgeted(
+            pattern,
+            scope_id,
+            &row_context,
+            budget,
+        );
+    }
+
+    fn collectPatternSemanticsBudgeted(
+        self: *Collector,
+        pattern: *const ast.Pattern,
+        scope_id: scope.ScopeId,
+        row_context: *PatternRowContext,
+        budget: *CollectorAstWalkBudget,
+    ) !void {
+        try self.resolvePatternPinsBudgeted(pattern, scope_id, budget);
+        try self.collectPatternBindersBudgeted(
+            pattern,
+            scope_id,
+            row_context,
+            budget,
+        );
+    }
+
+    fn resolvePatternPinsBudgeted(
         self: *Collector,
         pattern: *const ast.Pattern,
         scope_id: scope.ScopeId,
@@ -1422,72 +1528,205 @@ pub const Collector = struct {
         defer budget.leave();
 
         switch (pattern.*) {
+            .pin => |pin| {
+                switch (self.graph.resolveBindingHygienicStrict(
+                    scope_id,
+                    pin.name,
+                    pin.meta.scopes,
+                )) {
+                    .resolved => |binding_id| try self.graph.recordPatternOccurrence(
+                        pattern,
+                        .{ .lexical_pin = binding_id },
+                    ),
+                    .absent, .ambiguous => try self.addMissingPinError(pin),
+                }
+            },
+            .tuple => |tuple_pattern| {
+                for (tuple_pattern.elements) |element| {
+                    try self.resolvePatternPinsBudgeted(element, scope_id, budget);
+                }
+            },
+            .list => |list_pattern| {
+                for (list_pattern.elements) |element| {
+                    try self.resolvePatternPinsBudgeted(element, scope_id, budget);
+                }
+            },
+            .list_cons => |list_cons_pattern| {
+                for (list_cons_pattern.heads) |head| {
+                    try self.resolvePatternPinsBudgeted(head, scope_id, budget);
+                }
+                try self.resolvePatternPinsBudgeted(list_cons_pattern.tail, scope_id, budget);
+            },
+            .map => |map_pattern| {
+                for (map_pattern.fields) |field| {
+                    try self.resolvePatternPinsBudgeted(field.value, scope_id, budget);
+                }
+            },
+            .struct_pattern => |struct_pattern| {
+                for (struct_pattern.fields) |field| {
+                    try self.resolvePatternPinsBudgeted(field.pattern, scope_id, budget);
+                }
+            },
+            .paren => |paren_pattern| {
+                try self.resolvePatternPinsBudgeted(paren_pattern.inner, scope_id, budget);
+            },
+            .binary => |binary_pattern| {
+                for (binary_pattern.segments) |segment| {
+                    switch (segment.value) {
+                        .pattern => |segment_pattern| try self.resolvePatternPinsBudgeted(
+                            segment_pattern,
+                            scope_id,
+                            budget,
+                        ),
+                        .expr, .string_literal => {},
+                    }
+                }
+            },
+            .tagged_union_variant => |variant_pattern| {
+                if (variant_pattern.payload) |payload| {
+                    try self.resolvePatternPinsBudgeted(payload, scope_id, budget);
+                }
+            },
+            .wildcard, .bind, .literal => {},
+        }
+    }
+
+    fn collectPatternBindersBudgeted(
+        self: *Collector,
+        pattern: *const ast.Pattern,
+        scope_id: scope.ScopeId,
+        row_context: *PatternRowContext,
+        budget: *CollectorAstWalkBudget,
+    ) !void {
+        try self.enterAstWalkBudget(budget, pattern.getMeta().span);
+        defer budget.leave();
+
+        switch (pattern.*) {
             .bind => |bind| {
-                // Copy the binder's hygiene scope set into the Binding row
-                // so `resolveBindingByScopes` can pick this binding when a
-                // reference's scope set is a superset (Flatt 2016 largest-
-                // subset rule). For pre-hygiene code paths the set is
-                // empty, which makes the binding visible to any reference
-                // (the empty set is a subset of every set) — preserves the
-                // lexical-chain fallback semantics.
-                _ = try self.graph.createBindingWithScopes(
+                const key = PatternRowKey{
+                    .name = bind.name,
+                    .scopes = bind.meta.scopes.slice(),
+                };
+                if (row_context.find(key)) |binding_id| {
+                    try self.graph.recordPatternOccurrence(
+                        pattern,
+                        .{ .repeated_bind = binding_id },
+                    );
+                    return;
+                }
+
+                const binding_id = try self.graph.createBindingWithScopes(
                     bind.name,
                     scope_id,
                     .pattern_bind,
                     bind.meta.span,
                     bind.meta.scopes,
                 );
+                try row_context.put(key, binding_id);
+                try self.graph.recordPatternOccurrence(
+                    pattern,
+                    .{ .fresh_bind = binding_id },
+                );
             },
-            .tuple => |tup| {
-                for (tup.elements) |elem| {
-                    try self.collectPatternBindingsBudgeted(elem, scope_id, budget);
+            .tuple => |tuple_pattern| {
+                for (tuple_pattern.elements) |element| {
+                    try self.collectPatternBindersBudgeted(
+                        element,
+                        scope_id,
+                        row_context,
+                        budget,
+                    );
                 }
             },
-            .list => |lst| {
-                for (lst.elements) |elem| {
-                    try self.collectPatternBindingsBudgeted(elem, scope_id, budget);
+            .list => |list_pattern| {
+                for (list_pattern.elements) |element| {
+                    try self.collectPatternBindersBudgeted(
+                        element,
+                        scope_id,
+                        row_context,
+                        budget,
+                    );
                 }
             },
-            .list_cons => |lc| {
-                for (lc.heads) |head| {
-                    try self.collectPatternBindingsBudgeted(head, scope_id, budget);
+            .list_cons => |list_cons_pattern| {
+                for (list_cons_pattern.heads) |head| {
+                    try self.collectPatternBindersBudgeted(
+                        head,
+                        scope_id,
+                        row_context,
+                        budget,
+                    );
                 }
-                try self.collectPatternBindingsBudgeted(lc.tail, scope_id, budget);
+                try self.collectPatternBindersBudgeted(
+                    list_cons_pattern.tail,
+                    scope_id,
+                    row_context,
+                    budget,
+                );
             },
-            .map => |m| {
-                for (m.fields) |field| {
-                    try self.collectPatternBindingsBudgeted(field.value, scope_id, budget);
+            .map => |map_pattern| {
+                for (map_pattern.fields) |field| {
+                    try self.collectPatternBindersBudgeted(
+                        field.value,
+                        scope_id,
+                        row_context,
+                        budget,
+                    );
                 }
             },
-            .struct_pattern => |sp| {
-                for (sp.fields) |field| {
-                    try self.collectPatternBindingsBudgeted(field.pattern, scope_id, budget);
+            .struct_pattern => |struct_pattern| {
+                for (struct_pattern.fields) |field| {
+                    try self.collectPatternBindersBudgeted(
+                        field.pattern,
+                        scope_id,
+                        row_context,
+                        budget,
+                    );
                 }
             },
-            .paren => |p| {
-                try self.collectPatternBindingsBudgeted(p.inner, scope_id, budget);
+            .paren => |paren_pattern| {
+                try self.collectPatternBindersBudgeted(
+                    paren_pattern.inner,
+                    scope_id,
+                    row_context,
+                    budget,
+                );
             },
-            .binary => |bin| {
-                for (bin.segments) |seg| {
-                    switch (seg.value) {
-                        .pattern => |pat| try self.collectPatternBindingsBudgeted(pat, scope_id, budget),
+            .binary => |binary_pattern| {
+                for (binary_pattern.segments) |segment| {
+                    switch (segment.value) {
+                        .pattern => |segment_pattern| try self.collectPatternBindersBudgeted(
+                            segment_pattern,
+                            scope_id,
+                            row_context,
+                            budget,
+                        ),
                         .expr, .string_literal => {},
                     }
                 }
             },
-            .tagged_union_variant => |tuv| {
-                // Variant payloads can carry arbitrary nested patterns —
-                // a `bind` introduces the payload local, a `tuple` or
-                // `struct_pattern` walks deeper. Nullary variants
-                // (`Option.None`) carry no payload and introduce no
-                // bindings. The qualifier and type-args carry no
-                // pattern-bound names.
-                if (tuv.payload) |payload| {
-                    try self.collectPatternBindingsBudgeted(payload, scope_id, budget);
+            .tagged_union_variant => |variant_pattern| {
+                if (variant_pattern.payload) |payload| {
+                    try self.collectPatternBindersBudgeted(
+                        payload,
+                        scope_id,
+                        row_context,
+                        budget,
+                    );
                 }
             },
-            .wildcard, .literal, .pin => {},
+            .wildcard => try self.graph.recordPatternOccurrence(pattern, .discard),
+            .literal, .pin => {},
         }
+    }
+
+    fn addMissingPinError(self: *Collector, pin: ast.PinPattern) !void {
+        const message = try std.fmt.allocPrint(
+            self.allocator,
+            "pinned variable `{s}` not found in scope",
+            .{self.interner.get(pin.name)},
+        );
+        try self.addError(message, pin.meta.span);
     }
 
     // ============================================================
@@ -2486,6 +2725,392 @@ test "extends cycle through parent chain produces circular inheritance diagnosti
         }
     }
     try std.testing.expect(saw_cycle);
+}
+
+test "P0-07 collector records fresh and repeated row-local binding provenance" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn same_pair({value, value}) -> Atom {
+        \\    :equal
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const tuple_pattern = function.clauses[0].params[0].pattern.tuple;
+    const first_pattern = tuple_pattern.elements[0];
+    const repeated_pattern = tuple_pattern.elements[1];
+
+    const first_occurrence = collector.graph.patternOccurrence(first_pattern) orelse
+        return error.ExpectedFreshPatternOccurrence;
+    const repeated_occurrence = collector.graph.patternOccurrence(repeated_pattern) orelse
+        return error.ExpectedRepeatedPatternOccurrence;
+
+    const binding_id = switch (first_occurrence) {
+        .fresh_bind => |id| id,
+        else => return error.ExpectedFreshPatternOccurrence,
+    };
+    switch (repeated_occurrence) {
+        .repeated_bind => |id| try std.testing.expectEqual(binding_id, id),
+        else => return error.ExpectedRepeatedPatternOccurrence,
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.bindings.items.len);
+}
+
+test "P0-07 collector resolves compound pins before installing same-pattern binders" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn invalid_pair({authority, ^authority}) -> Atom {
+        \\    :invalid
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const tuple_pattern = function.clauses[0].params[0].pattern.tuple;
+    const pin_pattern = tuple_pattern.elements[1];
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    try std.testing.expectEqualStrings(
+        "pinned variable `authority` not found in scope",
+        collector.errors.items[0].message,
+    );
+    try std.testing.expectEqual(pin_pattern.getMeta().span, collector.errors.items[0].span);
+    try std.testing.expectEqual(@as(?scope.PatternOccurrence, null), collector.graph.patternOccurrence(pin_pattern));
+}
+
+test "P0-07 collector exposes completed earlier parameters to later lexical pins" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn pair_gate(authority, [^authority]) -> Atom {
+        \\    :match
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const authority_pattern = function.clauses[0].params[0].pattern;
+    const pin_pattern = function.clauses[0].params[1].pattern.list.elements[0];
+    const authority_binding = switch (collector.graph.patternOccurrence(authority_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshParameterBinding,
+    };
+    switch (collector.graph.patternOccurrence(pin_pattern).?) {
+        .lexical_pin => |binding_id| try std.testing.expectEqual(authority_binding, binding_id),
+        else => return error.ExpectedLexicalPin,
+    }
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+}
+
+test "P0-07 collector isolates repeated-name authority between function clauses" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn classify(value, value) -> Atom {
+        \\    :same
+        \\  }
+        \\  pub fn classify(value, other) -> Atom {
+        \\    :different
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const first_function = program.structs[0].items[0].function;
+    const second_function = program.structs[0].items[1].function;
+    const first_clause_first = first_function.clauses[0].params[0].pattern;
+    const first_clause_repeat = first_function.clauses[0].params[1].pattern;
+    const second_clause_first = second_function.clauses[0].params[0].pattern;
+
+    const first_binding = switch (collector.graph.patternOccurrence(first_clause_first).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshFirstClauseBinding,
+    };
+    switch (collector.graph.patternOccurrence(first_clause_repeat).?) {
+        .repeated_bind => |binding_id| try std.testing.expectEqual(first_binding, binding_id),
+        else => return error.ExpectedRepeatedFirstClauseBinding,
+    }
+    const second_binding = switch (collector.graph.patternOccurrence(second_clause_first).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshSecondClauseBinding,
+    };
+    try std.testing.expect(first_binding != second_binding);
+}
+
+test "P0-07 collector applies sequential parameter identity semantics to macros" {
+    const source =
+        \\pub struct Identity {
+        \\  pub macro select(authority :: Expr, [^authority] :: Expr) -> Expr {
+        \\    quote { :match }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const macro = program.structs[0].items[0].macro;
+    const authority_pattern = macro.clauses[0].params[0].pattern;
+    const pin_pattern = macro.clauses[0].params[1].pattern.list.elements[0];
+    const authority_binding = switch (collector.graph.patternOccurrence(authority_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshMacroParameterBinding,
+    };
+    switch (collector.graph.patternOccurrence(pin_pattern).?) {
+        .lexical_pin => |binding_id| try std.testing.expectEqual(authority_binding, binding_id),
+        else => return error.ExpectedMacroLexicalPin,
+    }
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+}
+
+test "P0-07 collector isolates repeated-name authority between case rows" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn classify(pair :: {i64, i64}) -> Atom {
+        \\    case pair {
+        \\      {value, value} -> :same
+        \\      {value, other} -> :different
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const case_expr = function.clauses[0].body.?[0].expr.case_expr;
+    const first_row = case_expr.clauses[0].pattern.tuple.elements;
+    const second_row = case_expr.clauses[1].pattern.tuple.elements;
+
+    const first_binding = switch (collector.graph.patternOccurrence(first_row[0]).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshFirstCaseBinding,
+    };
+    switch (collector.graph.patternOccurrence(first_row[1]).?) {
+        .repeated_bind => |binding_id| try std.testing.expectEqual(first_binding, binding_id),
+        else => return error.ExpectedRepeatedFirstCaseBinding,
+    }
+    const second_binding = switch (collector.graph.patternOccurrence(second_row[0]).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshSecondCaseBinding,
+    };
+    try std.testing.expect(first_binding != second_binding);
+}
+
+test "P0-07 collector records pins through nested map struct and binary patterns" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn map_gate(authority, %{value: ^authority}) -> Atom {
+        \\    :map
+        \\  }
+        \\  pub fn struct_gate(authority, %Envelope{value: ^authority}) -> Atom {
+        \\    :struct
+        \\  }
+        \\  pub fn binary_gate(authority, <<^authority, rest::String>>) -> Atom {
+        \\    :binary
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const map_function = program.structs[0].items[0].function;
+    const map_authority = map_function.clauses[0].params[0].pattern;
+    const map_pin = map_function.clauses[0].params[1].pattern.struct_pattern.fields[0].pattern;
+    const map_binding = switch (collector.graph.patternOccurrence(map_authority).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshMapAuthority,
+    };
+    switch (collector.graph.patternOccurrence(map_pin).?) {
+        .lexical_pin => |binding_id| try std.testing.expectEqual(map_binding, binding_id),
+        else => return error.ExpectedMapLexicalPin,
+    }
+
+    const struct_function = program.structs[0].items[1].function;
+    const struct_authority = struct_function.clauses[0].params[0].pattern;
+    const struct_pin = struct_function.clauses[0].params[1].pattern.struct_pattern.fields[0].pattern;
+    const struct_binding = switch (collector.graph.patternOccurrence(struct_authority).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshStructAuthority,
+    };
+    switch (collector.graph.patternOccurrence(struct_pin).?) {
+        .lexical_pin => |binding_id| try std.testing.expectEqual(struct_binding, binding_id),
+        else => return error.ExpectedStructLexicalPin,
+    }
+
+    const binary_function = program.structs[0].items[2].function;
+    const binary_authority = binary_function.clauses[0].params[0].pattern;
+    const binary_pin = switch (binary_function.clauses[0].params[1].pattern.binary.segments[0].value) {
+        .pattern => |pattern| pattern,
+        else => return error.ExpectedBinaryPatternSegment,
+    };
+    const binary_binding = switch (collector.graph.patternOccurrence(binary_authority).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshBinaryAuthority,
+    };
+    switch (collector.graph.patternOccurrence(binary_pin).?) {
+        .lexical_pin => |binding_id| try std.testing.expectEqual(binary_binding, binding_id),
+        else => return error.ExpectedBinaryLexicalPin,
+    }
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+}
+
+test "P0-07 collector resolves assignment RHS before introducing LHS identity" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn rebind(authority :: i64) -> i64 {
+        \\    authority = authority + 1
+        \\    authority
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const parameter_pattern = function.clauses[0].params[0].pattern;
+    const assignment = function.clauses[0].body.?[0].assignment;
+    const lhs_pattern = assignment.pattern;
+
+    const parameter_binding = switch (collector.graph.patternOccurrence(parameter_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshParameterBinding,
+    };
+    const lhs_binding = switch (collector.graph.patternOccurrence(lhs_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshAssignmentBinding,
+    };
+    try std.testing.expect(parameter_binding != lhs_binding);
+    try std.testing.expectEqual(@as(usize, 2), collector.graph.bindings.items.len);
+}
+
+test "P0-07 collector keeps same-spelling hygienic binders distinct within a row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    const name = try interner.intern("authority");
+
+    var first_scopes = scope.ScopeSet.empty;
+    try first_scopes.add(allocator, 11);
+    var second_scopes = scope.ScopeSet.empty;
+    try second_scopes.add(allocator, 22);
+
+    var first_pattern = ast.Pattern{ .bind = .{
+        .meta = .{ .span = .{ .start = 0, .end = 9 }, .scopes = first_scopes },
+        .name = name,
+    } };
+    var second_pattern = ast.Pattern{ .bind = .{
+        .meta = .{ .span = .{ .start = 10, .end = 19 }, .scopes = second_scopes },
+        .name = name,
+    } };
+    const elements = [_]*const ast.Pattern{ &first_pattern, &second_pattern };
+    var tuple_pattern = ast.Pattern{ .tuple = .{
+        .meta = .{ .span = .{ .start = 0, .end = 19 } },
+        .elements = &elements,
+    } };
+
+    var collector = try Collector.init(allocator, &interner, null);
+    defer collector.deinit();
+    try collector.collectPatternBindings(&tuple_pattern, collector.graph.prelude_scope);
+
+    const first_binding = switch (collector.graph.patternOccurrence(&first_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshFirstHygienicBinding,
+    };
+    const second_binding = switch (collector.graph.patternOccurrence(&second_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshSecondHygienicBinding,
+    };
+    try std.testing.expect(first_binding != second_binding);
 }
 
 test "collectPatternBindings rejects macro-produced patterns beyond traversal budget" {
