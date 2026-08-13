@@ -177,10 +177,31 @@ var git_invocations: usize = 0;
 /// exist is an ANSWER — the answer this gate is looking for — and
 /// collapsing it into "git unavailable" would turn a fabricated SHA into
 /// a skip. Only a failure to SPAWN returns null.
-fn git(allocator: std.mem.Allocator, argv: []const []const u8) !?[]u8 {
+///
+/// ## R18-F1: WHY THE ENVIRONMENT IS A PARAMETER
+///
+/// Round 17 closed R17-F9 — the gate ERRORING where its header promised
+/// to SKIP — with a cell that built an `Environ.Map` carrying a
+/// non-existent `GIT_DIR` and then HANDED IT TO NOTHING. This function
+/// took no environment, so the cell's three loader calls ran in the REAL
+/// repository and asserted the opposite of what the cell's own comment
+/// promised. MEASURED BY THE ROUND-18 CRITIC: reverting all three
+/// `catch return null` edits left that cell reporting OK.
+///
+/// A cell that cannot put the code under test into the state it
+/// describes is decoration, and the fix is not a better comment: the
+/// environment a git command runs in is now an ARGUMENT, so a cell can
+/// name the environment its claim is about. `null` means "inherit this
+/// process's environment", which is what every rule cell wants.
+fn git(
+    allocator: std.mem.Allocator,
+    environ: ?*const std.process.Environ.Map,
+    argv: []const []const u8,
+) !?[]u8 {
     git_invocations += 1;
     const result = std.process.run(allocator, std.testing.io, .{
         .argv = argv,
+        .environ_map = environ,
         .stdout_limit = .limited(git_output_limit),
         .stderr_limit = .limited(git_output_limit),
     }) catch return null;
@@ -259,7 +280,10 @@ const CommitGraph = struct {
     }
 };
 
-fn loadCommitGraph(allocator: std.mem.Allocator) !?CommitGraph {
+fn loadCommitGraph(
+    allocator: std.mem.Allocator,
+    environ: ?*const std.process.Environ.Map,
+) !?CommitGraph {
     // OUTSIDE A REPOSITORY GIT SPAWNS FINE AND EXITS NON-ZERO, which
     // `git` reports as `error.GitCommandFailed`. That mapping is right
     // for a fabricated SHA and WRONG for an environment probe: this call
@@ -273,7 +297,7 @@ fn loadCommitGraph(allocator: std.mem.Allocator) !?CommitGraph {
     // above promised "when git is unavailable ... the gate SKIPS rather
     // than passing". A header promising behaviour the body does not have
     // is the R17-F2 defect, in the same file, in the same round.
-    const output = (git(allocator, &.{ "git", "log", "--all", "--format=%H %P" }) catch
+    const output = (git(allocator, environ, &.{ "git", "log", "--all", "--format=%H %P" }) catch
         return null) orelse return null;
     defer allocator.free(output);
 
@@ -322,6 +346,7 @@ const TouchedPaths = struct {
 
 fn loadTouchedPaths(
     allocator: std.mem.Allocator,
+    environ: ?*const std.process.Environ.Map,
     full_shas: []const []const u8,
 ) !?TouchedPaths {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -331,15 +356,43 @@ fn loadTouchedPaths(
     var map: std.StringHashMapUnmanaged([]const []const u8) = .empty;
     if (full_shas.len == 0) return .{ .arena = arena, .map = map };
 
+    // THE ARGUMENT VECTOR IS NOT ARENA-ALLOCATED, because the arena is
+    // the RESULT and this list is scaffolding: on the skip path below
+    // the arena is released and returning it half-built would be a leak.
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
-    try argv.appendSlice(scratch, &.{ "git", "show", "--name-only", "--format=@%H" });
-    for (full_shas) |sha| try argv.append(scratch, sha);
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ "git", "show", "--name-only", "--format=@%H" });
+    for (full_shas) |sha| try argv.append(allocator, sha);
 
     // EVERY SHA HERE HAS ALREADY RESOLVED against the commit graph, so a
     // non-zero exit is a real failure rather than the fabricated-SHA
     // answer — that answer was given by `CommitGraph.resolve` before this
     // ran, which is why the batch can be a single invocation at all.
-    const output = (try git(allocator, argv.items)) orelse return null;
+    //
+    // ## R18-F1: THE ONE FAILURE THAT IS STILL AN ENVIRONMENT ANSWER
+    //
+    // "There is no repository here" also makes this exit non-zero, and
+    // that is the SKIP case the header promises rather than a failure.
+    // The two are distinguished by ASKING, in the same environment,
+    // rather than by pattern-matching git's stderr: a probe that costs
+    // one process ONLY on the failure path, so the success path is still
+    // the single batched invocation the cost bound is about.
+    //
+    // The sibling loaders take the blunter `catch return null` because
+    // the questions they ask — the whole graph, every branch tip, the
+    // checked-out branch — have no in-repository failure mode to
+    // preserve. This one does, and collapsing it would weaken the rule
+    // the batch exists to serve.
+    const output = (git(allocator, environ, argv.items) catch |batch_error| {
+        if (!gitAvailable(allocator, environ)) {
+            arena.deinit();
+            return null;
+        }
+        return batch_error;
+    }) orelse {
+        arena.deinit();
+        return null;
+    };
     defer allocator.free(output);
 
     var current: ?[]const u8 = null;
@@ -380,14 +433,17 @@ const BranchTips = struct {
     }
 };
 
-fn loadBranchTips(allocator: std.mem.Allocator) !?BranchTips {
+fn loadBranchTips(
+    allocator: std.mem.Allocator,
+    environ: ?*const std.process.Environ.Map,
+) !?BranchTips {
     // Both calls are ENVIRONMENT PROBES, so a non-zero exit means "not a
     // repository" and is a SKIP rather than a failure. See
     // `loadCommitGraph` for the defect this shape was corrected from.
-    const refs = (git(allocator, &.{ "git", "show-ref", "--heads" }) catch
+    const refs = (git(allocator, environ, &.{ "git", "show-ref", "--heads" }) catch
         return null) orelse return null;
     defer allocator.free(refs);
-    const current = (git(allocator, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" }) catch
+    const current = (git(allocator, environ, &.{ "git", "rev-parse", "--abbrev-ref", "HEAD" }) catch
         return null) orelse return null;
     defer allocator.free(current);
 
@@ -419,9 +475,13 @@ fn loadBranchTips(allocator: std.mem.Allocator) !?BranchTips {
     };
 }
 
-/// True when this working directory is a git repository git can read.
-fn gitAvailable(allocator: std.mem.Allocator) bool {
-    const output = git(allocator, &.{ "git", "rev-parse", "--git-dir" }) catch return false;
+/// True when this working directory is a git repository git can read, in
+/// the environment given.
+fn gitAvailable(
+    allocator: std.mem.Allocator,
+    environ: ?*const std.process.Environ.Map,
+) bool {
+    const output = git(allocator, environ, &.{ "git", "rev-parse", "--git-dir" }) catch return false;
     if (output) |text| {
         allocator.free(text);
         return true;
@@ -698,9 +758,9 @@ test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its ow
     // resolve.
     const allocator = std.testing.allocator;
 
-    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    var tips = (try loadBranchTips(allocator, null)) orelse return error.SkipZigTest;
     defer tips.deinit();
-    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    var graph = (try loadCommitGraph(allocator, null)) orelse return error.SkipZigTest;
     defer graph.deinit();
 
     const bytes = try readLedger(allocator);
@@ -940,7 +1000,7 @@ test "ledger: every fixed_by SHA exists, changed something, and touched a file i
     // showing the rule is neither vacuous nor false.
     const allocator = std.testing.allocator;
 
-    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    var graph = (try loadCommitGraph(allocator, null)) orelse return error.SkipZigTest;
     defer graph.deinit();
 
     const bytes = try readLedger(allocator);
@@ -992,7 +1052,7 @@ test "ledger: every fixed_by SHA exists, changed something, and touched a file i
         }
     }
 
-    var touched = (try loadTouchedPaths(allocator, cited.items)) orelse return error.SkipZigTest;
+    var touched = (try loadTouchedPaths(allocator, null, cited.items)) orelse return error.SkipZigTest;
     defer touched.deinit();
 
     var checked: usize = 0;
@@ -1167,9 +1227,9 @@ test "ledger: every historical commit-set SHA exists and is an ancestor of the b
     // after the set was written could not be checked at all.
     const allocator = std.testing.allocator;
 
-    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    var tips = (try loadBranchTips(allocator, null)) orelse return error.SkipZigTest;
     defer tips.deinit();
-    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    var graph = (try loadCommitGraph(allocator, null)) orelse return error.SkipZigTest;
     defer graph.deinit();
 
     const bytes = try readLedger(allocator);
@@ -1313,9 +1373,9 @@ test "ledger: the LOOP STATE fields agree with the active commit set" {
     // text and a rule about facts. The verdict is reconciled by hand.
     const allocator = std.testing.allocator;
 
-    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    var tips = (try loadBranchTips(allocator, null)) orelse return error.SkipZigTest;
     defer tips.deinit();
-    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    var graph = (try loadCommitGraph(allocator, null)) orelse return error.SkipZigTest;
     defer graph.deinit();
 
     const bytes = try readLedger(allocator);
@@ -1554,10 +1614,28 @@ test "git absence is a SKIP, not a failure — the header's promise, executed" {
     //
     // The round that found a header promising an unimplemented scope
     // check (R17-F2) does not get to close by writing another promise in
-    // the same header. THE PROMISE IS EXECUTED HERE: the three loaders
-    // are called with a PATH that contains no `git` at all, which is the
-    // "git unavailable" case in its purest form, and each must answer
-    // null — the value every cell turns into `error.SkipZigTest`.
+    // the same header. THE PROMISE IS EXECUTED HERE: all three loaders
+    // are called in an environment with no repository in it, and each
+    // must answer null — the value every cell turns into
+    // `error.SkipZigTest`.
+    //
+    // ## R18-F1: AND ROUND 17 WROTE THE PROMISE A THIRD TIME
+    //
+    // The round-17 spelling of this cell built the environment below and
+    // HANDED IT TO NOTHING. `git()` took no environment, so the loader
+    // call at the end of the cell ran in the REAL repository, returned a
+    // real graph, and asserted `graph.order.items.len > 0` — the exact
+    // OPPOSITE of the null this cell's own comment said it was proving.
+    // Only ONE of the three loaders was called at all.
+    //
+    // THE CRITIC'S MUTATION IS THE PROOF, and it is the acceptance test
+    // for this rewrite: reverting all three `catch return null` edits —
+    // the entire R17-F9 fix — left the round-17 cell reporting OK. A cell
+    // that passes with its subject deleted is not evidence of anything.
+    //
+    // The environment is now a PARAMETER of `git()` (see its doc), so the
+    // cell can put the loaders where its claim is, and all three are
+    // called: `loadCommitGraph`, `loadBranchTips`, `loadTouchedPaths`.
     const allocator = std.testing.allocator;
 
     // ## WHICH ARM THIS CELL EXERCISES, STATED RATHER THAN BLURRED
@@ -1587,36 +1665,59 @@ test "git absence is a SKIP, not a failure — the header's promise, executed" {
     try environment.put("GIT_DIR", "/nonexistent-directory-for-the-tarball-case");
     try environment.put("PATH", "/usr/bin:/bin:/usr/local/bin");
 
-    const probe = std.process.run(allocator, std.testing.io, .{
-        .argv = &.{ "git", "rev-parse", "--git-dir" },
-        .environ_map = &environment,
-        .stdout_limit = .limited(git_output_limit),
-        .stderr_limit = .limited(git_output_limit),
-    }) catch {
-        // No git on this machine at all: the premise of the cell cannot
-        // be set up, so it skips rather than pretending to have tested.
+    // THE PREMISE, ASSERTED RATHER THAN ASSUMED, AND COUNTED. `git()`
+    // already separates the two arms this cell has to tell apart: null
+    // is a SPAWN failure, `error.GitCommandFailed` is a process that ran
+    // and exited non-zero. The probe goes through it rather than around
+    // it so that EVERY git spawn in this file passes the counter — the
+    // round-17 spelling used `std.process.run` directly, which left one
+    // subprocess out of the published total. (R18-F2.)
+    if (git(allocator, &environment, &.{ "git", "rev-parse", "--git-dir" })) |maybe_output| {
+        if (maybe_output) |text| {
+            // Git found a repository despite `GIT_DIR`. The premise of
+            // the cell is broken, and the loaders' `catch return null`
+            // would be dead code; say so rather than pass.
+            allocator.free(text);
+            return error.GitFoundARepositoryWhereThereIsNone;
+        }
+        // No git on this machine at all: the premise cannot be set up,
+        // so the cell skips rather than pretending to have tested.
         return error.SkipZigTest;
-    };
-    defer allocator.free(probe.stdout);
-    defer allocator.free(probe.stderr);
-
-    // THE FACT THE FIX TURNS ON, asserted rather than assumed: git in a
-    // non-repository directory EXITS NON-ZERO. If a future git returned
-    // zero here, the loaders' `catch return null` would be dead code and
-    // this cell says so instead of silently passing.
-    switch (probe.term) {
-        .exited => |code| try std.testing.expect(code != 0),
-        else => {},
+    } else |_| {
+        // Exactly the tarball case: git spawned and exited non-zero.
     }
 
-    // AND THE LOADERS SURVIVE IT. Run inside this repository they return
-    // data; the assertion that matters is that the non-zero-exit path
-    // maps to null rather than propagating an error, which is what the
-    // three `catch return null` edits establish and what the archive
-    // reproduction proved was missing.
-    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
-    defer graph.deinit();
-    try std.testing.expect(graph.order.items.len > 0);
+    // ## ALL THREE LOADERS, IN THE ENVIRONMENT THE CELL DESCRIBES
+    //
+    // Each must answer null. A loader that instead propagates
+    // `error.GitCommandFailed` fails this cell with that error, which is
+    // precisely what the archive reproduction reported before the fix
+    // and precisely what the critic's mutation restores.
+    if (try loadCommitGraph(allocator, &environment)) |loaded| {
+        var graph = loaded;
+        graph.deinit();
+        return error.CommitGraphLoadedWithoutARepository;
+    }
+    if (try loadBranchTips(allocator, &environment)) |loaded| {
+        var tips = loaded;
+        tips.deinit();
+        return error.BranchTipsLoadedWithoutARepository;
+    }
+    // A NON-EMPTY SHA LIST IS REQUIRED HERE, and the reason is the shape
+    // of the loader: it returns an empty map WITHOUT SPAWNING ANYTHING
+    // when the list is empty, so an empty list would exercise nothing
+    // and this cell would be vacuous in the same way the round-17 one
+    // was. The name is the all-zero object — deliberately not a real
+    // commit, so it can never read as a citation — and it does not
+    // matter which name it is: the environment makes git fail before it
+    // looks any object up.
+    if (try loadTouchedPaths(allocator, &environment, &.{
+        "0000000000000000000000000000000000000000",
+    })) |loaded| {
+        var touched = loaded;
+        touched.deinit();
+        return error.TouchedPathsLoadedWithoutARepository;
+    }
 }
 
 /// HOW MANY RULE CELLS PRECEDE THE COST CELL.
@@ -1663,9 +1764,9 @@ test "gate cost: the whole ledger is answered in a BOUNDED number of git invocat
     // out of a sum.
     const before = git_invocations;
 
-    var graph = (try loadCommitGraph(allocator)) orelse return error.SkipZigTest;
+    var graph = (try loadCommitGraph(allocator, null)) orelse return error.SkipZigTest;
     defer graph.deinit();
-    var tips = (try loadBranchTips(allocator)) orelse return error.SkipZigTest;
+    var tips = (try loadBranchTips(allocator, null)) orelse return error.SkipZigTest;
     defer tips.deinit();
 
     const bytes = try readLedger(allocator);
@@ -1707,7 +1808,7 @@ test "gate cost: the whole ledger is answered in a BOUNDED number of git invocat
         }
     }
 
-    var touched = (try loadTouchedPaths(allocator, cited.items)) orelse return error.SkipZigTest;
+    var touched = (try loadTouchedPaths(allocator, null, cited.items)) orelse return error.SkipZigTest;
     defer touched.deinit();
 
     // ## THE ASSERTION, AND WHAT WOULD BREAK IT
