@@ -4195,20 +4195,33 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///        from the tuple_init / struct_init / union_init paths
 ///        when the construction instruction's `reuse_token` field
 ///        is set (populated by `arc_materialize.rewriteReuseConstructions`).
+///     7. `emitVTableMethodAdapter` consuming-receiver disposal:
+///        1 × "freeAny". The per-impl vtable method adapter is the
+///        single canonical disposal point for a consumed receiver cell
+///        whose ownership the impl call did NOT take: the
+///        `freeAnyConsumedCell` variant (impl convention `.owned` —
+///        cell-only reclaim, no child walk) carries a distinct
+///        unquoted helper name and is counted separately by name, while
+///        the `.trivial`/`.borrowed` path reclaims through `freeAny`'s
+///        model-routed deep disposal. This is the typed-ZIR form of the
+///        disposal the deleted text-source vtable adapters emitted as
+///        staged source text (P0-08 — the IR carries the ownership
+///        decision, the adapter is its single lowering point).
 ///
 ///   `.release` IR handler also emits `noteReturnElision` (a counter
 ///   bump), but that is not a forbidden ARC runtime call — pure
 ///   bookkeeping, no refcount effect.
 ///
-/// Total expected: 6 — the permanent floor. Every retain / release
+/// Total expected: 7 — the permanent floor. Every retain / release
 /// / reset / reuse_alloc runtime call now passes through exactly one
-/// of the six canonical dispatch points above. The phase 2/3 IR-
+/// of the seven canonical dispatch points above. The phase 2/3 IR-
 /// source-of-truth invariant is enforced: a runtime ARC operation
 /// is observable iff the IR contains a corresponding `.retain` /
 /// `.release` / `.reset` / `.reuse_alloc` opcode (or a construction
 /// instruction with `reuse_token` set, which lowers via
-/// `emitReuseAllocCall`).
-const v10_expected_total: usize = 6;
+/// `emitReuseAllocCall`, or a consuming protocol-method adapter,
+/// which lowers via `emitVTableMethodAdapter`).
+const v10_expected_total: usize = 7;
 
 test "V10: zir_builder.zig forbidden ARC emissions match phase-tracked allowlist" {
     const observed = v10CountForbiddenEmissions(v10_zir_builder_source, false);

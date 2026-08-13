@@ -6955,10 +6955,10 @@ fn evaluateConstExpr(
             const graph = interp.scope_graph orelse return error.NotComputable;
             const target_struct_name = function_ref.struct_name orelse (mod_name orelse return error.NotComputable);
             const target_scope = graph.findStructScope(target_struct_name) orelse return error.NotComputable;
-            const narrowed_arity = narrowedFunctionArity(function_ref.arity);
-            if (graph.resolveFamilyAllowingDefaults(target_scope, function_ref.function, narrowed_arity) == null) return error.NotComputable;
+            const exact_arity = function_ref.arity;
+            if (graph.resolveFamilyAllowingDefaults(target_scope, function_ref.function, exact_arity) == null) return error.NotComputable;
             const type_name = try structNameToString(alloc, target_struct_name, interner);
-            break :blk try buildFunctionReferenceValue(temp_scope, interp, type_name, interner.get(function_ref.function), narrowed_arity);
+            break :blk try buildFunctionReferenceValue(temp_scope, interp, type_name, interner.get(function_ref.function), exact_arity);
         },
         .attr_ref => |ar| blk: {
             const graph = interp.scope_graph orelse return error.NotComputable;
@@ -7287,10 +7287,6 @@ fn structNameToString(
     return name.toDottedString(alloc, interner);
 }
 
-fn narrowedFunctionArity(raw_arity: u32) u8 {
-    return @as(u8, @truncate(raw_arity));
-}
-
 fn buildTypeReferenceValue(
     temp_scope: *ConstExprTempScope,
     interp: *Interpreter,
@@ -7315,7 +7311,7 @@ fn buildFunctionReferenceValue(
     interp: *Interpreter,
     type_name: []const u8,
     function_name: []const u8,
-    arity: u8,
+    arity: u32,
 ) !CtValue {
     const alloc = temp_scope.allocator();
     const fields = try alloc.alloc(CtValue.CtFieldValue, 3);
@@ -11733,7 +11729,7 @@ test "evaluateConstExpr: constant-call semantic failure maps to CtfeFailed" {
     try testing.expectEqual(CtfeErrorKind.division_by_zero, interp.errors.items[0].kind);
 }
 
-test "evaluateConstExpr: function_ref produces Function value with narrowed arity" {
+test "evaluateConstExpr: function_ref produces Function value with exact arity" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -11755,7 +11751,7 @@ test "evaluateConstExpr: function_ref produces Function value with narrowed arit
         .items = &.{},
     };
     try graph.registerStruct(app_decl.name, app_scope, app_decl);
-    _ = try graph.createFamily(app_scope, target_id, 44, .public);
+    _ = try graph.createFamily(app_scope, target_id, 300, .public);
 
     var interp = try Interpreter.init(alloc, &program);
     defer interp.deinit();
@@ -11784,7 +11780,9 @@ test "evaluateConstExpr: function_ref produces Function value with narrowed arit
     try testing.expectEqualStrings("target", result.struct_val.fields[1].value.atom);
     try testing.expectEqualStrings("arity", result.struct_val.fields[2].name);
     try testing.expect(result.struct_val.fields[2].value == .int);
-    try testing.expectEqual(@as(i64, 44), result.struct_val.fields[2].value.int);
+    // P1-02-A: the exact arity 300 is carried; the pre-fix u8 wrap
+    // (300 % 256 = 44) must never appear.
+    try testing.expectEqual(@as(i64, 300), result.struct_val.fields[2].value.int);
 }
 
 test "interpreter: field_set on struct" {

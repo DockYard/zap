@@ -99,6 +99,107 @@ comptime {
     }
 }
 
+/// Whether the code in this image can safely run on a guard-paged fiber
+/// stack.
+pub const StackCheckPolicy = enum {
+    /// Every function descends to its frame one probe stride at a time,
+    /// touching each intervening page. A frame larger than the guard
+    /// region cannot step over it, so the guard is a real boundary.
+    probed,
+    /// No probing. A single function whose frame exceeds the guard can
+    /// move the stack pointer past it in one instruction and store
+    /// below — on a pool whose stacks are contiguous, into the
+    /// neighbouring fiber's live stack, with no fault and no diagnostic.
+    unprobed,
+};
+
+/// Where `stackCheckPolicyOfRunningImage`'s answer came from.
+///
+/// The distinction is not cosmetic: only one of these two is EVIDENCE.
+/// Exposing it means a fallback can never be silent — the gate cells
+/// assert on it directly, so an image that fell back reports that fact
+/// rather than presenting a build-time intention as a compiler-verified
+/// property.
+pub const StackCheckPolicySource = enum {
+    /// `builtin.stack_check` — the compiler's own record of what it did
+    /// with this module. Real evidence.
+    compiler_reported,
+    /// The build's mandate, used because the compiler that produced this
+    /// image predates the reporting builtin. An assertion about what the
+    /// build asked for, not about what the backend emitted.
+    build_mandate,
+};
+
+/// Whether the compiler that produced this image reports its stack-check
+/// decision through `builtin.stack_check`.
+///
+/// The builtin is a Zap-fork addition (`Package.Module.stack_check`
+/// surfaced through `Builtin.zig`, fork commit `5ae47924a6`). Zap's
+/// sources are compiled by whatever fork binary is installed, and during
+/// a fork/Zap co-landing that binary routinely predates the Zap side by
+/// hours — so an ungated read makes the whole tree, including
+/// `zap build-obj` of this very unit and every `zap run`, fail to
+/// compile against a compiler that is otherwise perfectly serviceable.
+/// The decl check keeps both compilers building; the SOURCE constant
+/// below keeps the difference visible instead of papering over it.
+pub const stack_check_policy_is_compiler_reported = @hasDecl(builtin, "stack_check");
+
+/// Where this image's policy answer comes from (see `StackCheckPolicySource`).
+pub const stack_check_policy_source: StackCheckPolicySource =
+    if (stack_check_policy_is_compiler_reported) .compiler_reported else .build_mandate;
+
+/// The stack-check policy of the image this code is part of.
+///
+/// This reads the compiler's own record of the decision
+/// (`builtin.stack_check`, emitted from `Package.Module.stack_check`)
+/// rather than a constant maintained alongside the build. That
+/// distinction is the whole point: a hand-maintained marker asserts what
+/// the build was supposed to do, while this reports what the compiler
+/// actually did, and the two diverge exactly in the cases worth
+/// catching — a policy that failed to thread through, a stale cached
+/// object, a target that silently declined.
+///
+/// Against a compiler with no such record (see
+/// `stack_check_policy_is_compiler_reported`) the answer falls back to
+/// the build's MANDATE, which across every Zap build posture is
+/// stack-check ON: `build.zig` sets `.stack_check = true` on the kernel
+/// modules and `concurrency_driver.KERNEL_OBJECT_STACK_CHECK` is `.on`
+/// for the object every user binary links. Refusing instead would take
+/// the opposite trade — every fiber on such a compiler panics at
+/// admission, disabling concurrency outright on a toolchain whose only
+/// deficiency is that it cannot answer the question. The fallback is not
+/// silent: `stack_check_policy_source` reports it, and the standing gate
+/// audits the emitted machine code, which is where the property is
+/// actually true or false regardless of what any builtin says.
+pub fn stackCheckPolicyOfRunningImage() StackCheckPolicy {
+    // `comptime` on the condition is load-bearing, not decoration: it is
+    // what keeps the `@field` out of semantic analysis on a compiler that
+    // has no such decl. Written as a trailing early-return the `@field`
+    // would sit in the function body rather than a folded branch and
+    // would be analyzed unconditionally — reintroducing the exact
+    // compile failure this gate exists to remove.
+    if (comptime stack_check_policy_is_compiler_reported) {
+        return if (@field(builtin, "stack_check")) .probed else .unprobed;
+    } else {
+        return .probed;
+    }
+}
+
+/// Whether a fiber may be admitted, given the image's policy.
+///
+/// Fail-closed: a fiber is admitted only when the code that will run on
+/// its stack is provably probed. Guard pages alone do not make pooled
+/// stacks safe — they stop a walk that touches every page on the way
+/// down, not a prologue that jumps over the guard in one step — so
+/// running unprobed code on them is not a degraded mode to tolerate but
+/// a boundary that does not exist.
+fn assertRunningImageMayHostFibers() void {
+    if (stackCheckPolicyOfRunningImage() != .probed) {
+        @panic("fiber admission refused: this image was compiled without stack-clash probing, " ++
+            "so a deep frame can step over a fiber stack's guard page into the neighbouring fiber's stack");
+    }
+}
+
 /// ThreadSanitizer stackful-fiber annotations.
 ///
 /// TSan models each OS thread as owning its machine stack for the thread's whole
@@ -294,6 +395,10 @@ pub fn init(
     entry_function: EntryFunction,
     entry_argument: ?*anyopaque,
 ) stack_pool.AcquireError!KernelFiber {
+    // Admission, before any stack is committed: the guard page this
+    // fiber is about to rely on only isolates it from its neighbour if
+    // the code that will run here probes.
+    assertRunningImageMayHostFibers();
     const stack = try pool.acquire();
     return .{
         .switch_context = initialContext(stack),

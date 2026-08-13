@@ -1,0 +1,189 @@
+P0-14 ROUND-17 GATE COST — THE COMMIT-SET GATE, AND THE CORRECTED
+DOC-DRIFT BASELINE
+=================================================================
+
+PROVENANCE. Zap 06aa21b + the round-17 working tree, fork df2d0b0c4a.
+Sequential-solo, same machine, same session, back to back. No `zig build`
+of any kind running for the duration.
+
+MEASUREMENT PROTOCOL. BINARY-ONLY: each gate is compiled with
+`zig test --test-no-exec -femit-bin=<path>` and the BINARY is timed, so
+compilation and the build runner's step accounting are excluded from
+every arm. FIVE runs per arm under `/usr/bin/time -l`. Medians reported.
+
+
+PART 1 — THE COMMIT-SET GATE (P0-14-R17-F4)
+===========================================
+
+WHAT WAS WRONG. Round 16 shipped this gate asking git one question per
+record. A PATH-shim count of the round-16 binary — a `git` wrapper on
+PATH that logs its argv and execs the real git — gives the exact
+breakdown:
+
+  112  git merge-base --is-ancestor     (one per historical commit-set SHA)
+   96  git show --name-only             (one per fixed_by citation)
+   31  git rev-parse --short            (one per set-member comparison)
+    8  git log --format=%h              (one per program range)
+    3  git rev-parse --git-dir          (one per cell's availability probe)
+  ---
+  250  TOTAL
+
+EVERY TERM SCALES WITH THE DOCUMENT. The cost was a function of how many
+records the ledger holds, which is the wrong shape for a gate that runs
+on every `zig build test`.
+
+THE FIX. One `git log --all --format=%H %P` fetches the whole
+1747-commit graph; abbreviation expansion, ancestry and range walking
+are then computed in-process. One batched `git show` answers every
+citation. Per rule cell the count is a CONSTANT FOUR:
+
+  git show-ref --heads                  every branch tip
+  git rev-parse --abbrev-ref HEAD       the checked-out branch
+  git log --all --format=%H %P          the commit graph
+  git show --name-only  (batched)       every cited commit's paths
+
+MEASURED, THREE-CELL FILE ON BOTH SIDES — the shape at the time of the
+timing run, and the like-for-like comparison:
+
+  BEFORE (round-16 gate, 3 cells)
+    wall  2.19 / 1.85 / 1.85 / 1.86 / 1.81 s      median 1.85
+    RSS   9191424 / 9207808 / 9224192 / 9224192 / 9240576 bytes
+    git subprocesses: 250 (shim-counted)
+
+  AFTER (round-17 gate, 3 cells)
+    wall  0.40 / 0.40 / 0.40 / 0.40 / 0.40 s      median 0.40
+    RSS   21528576 bytes, byte-identical across all five
+    git subprocesses: 12 (shim-counted, = 4 x 3 cells)
+
+  WALL 4.6x FASTER. SUBPROCESSES 20.8x FEWER.
+
+THE SHIPPED FILE HAS FIVE CELLS, NOT THREE, AND ITS COUNT IS 15 — NOT
+12. The 12 above is a true figure for a file that no longer exists: the
+R17-F6 loop-state cell and the R17-F4 cost cell landed after the timing
+run. Stating 12 as the shipped number would be precisely the stale-figure
+drift this campaign's other gate exists to catch, so the shipped count is
+measured separately and given here.
+
+  SHIPPED (round-17 gate, 5 cells), shim-counted at 6756a1b: 15 total
+     5  git log --all --format=%H %P
+     4  git show-ref --heads
+     4  git rev-parse --abbrev-ref HEAD
+     2  git show --name-only (batched)
+
+  PER CELL — each loads only what its rule needs, which is why the total
+  is not a flat 4 x 5:
+     active-set cell    3   (show-ref, rev-parse, log)
+     fixed_by cell      2   (log, show)
+     historical cell    3   (show-ref, rev-parse, log)
+     loop-state cell    3   (show-ref, rev-parse, log)
+     cost cell          4   (log, show-ref, rev-parse, show)
+     ----
+                       15
+
+  THE BOUND STILL HOLDS AND IS STILL TIGHT. The cost cell reads the
+  counter BEFORE its own pass, when it stands at 11, against a bound of
+  max_git_invocations_per_run(4) x rule_cells_before_the_cost_cell(4)
+  = 16. It then asserts its OWN pass is EXACTLY 4, which is the
+  measurement that would move if the batching were reverted.
+
+  15 SUBPROCESSES FOR FIVE CELLS vs 250 FOR THREE. The point of the fix
+  is that the count no longer scales with the ledger — adding two whole
+  rule cells cost three processes.
+
+THE RSS WENT UP AND IT IS SAID RATHER THAN OMITTED: 9.2 MB -> 21.5 MB,
+2.3x, because the whole commit graph is now resident instead of being
+re-asked one question at a time. That is the trade — 1.45 s of wall and
+238 process spawns bought for 12 MB of resident memory — and it is
+stated here so a reader can disagree with it rather than discover it.
+
+THE STANDING BOUND. `max_git_invocations_per_run = 4`, asserted by a
+cell that measures ONE full pass directly rather than dividing a total,
+plus `rule_cells_before_the_cost_cell` so that adding a fifth rule cell
+is an edit someone has to make and justify. A wall-clock assertion was
+considered and REJECTED for the reason the doc-drift gate rejected one:
+seconds are a property of the machine the suite runs on, the invocation
+count is a property of this tree.
+
+
+PART 2 — THE DOC-DRIFT BASELINE, CORRECTED (P0-14-R17-F5)
+=========================================================
+
+WHAT THE LEDGER CLAIMED. P0-14-PERF-GATE-COST-01's design field read:
+"The doc-drift step read 0.13 s (round 12), 0.15 s (round 13) and 0.18 s
+(round 14)" — presented as a flat trend that gave no warning before
+round 15's step.
+
+WHAT IS ACTUALLY VERIFIABLE:
+
+  ROUND 12   0.13 s   NO COMMITTED ARTIFACT. There is no round-12
+                      transcript in docs/security-remediation/evidence/
+                      p0-14/. The figure is UNVERIFIABLE.
+
+  ROUND 13   0.15 s   NO COMMITTED ARTIFACT, same reason.
+                      UNVERIFIABLE.
+
+  ROUND 14   0.18 s   CONTRADICTED BY THE COMMITTED ARTIFACT.
+                      round-14-full-suite.txt reads, at the line for
+                      that step:
+                        +- run test 10 pass (10 total) 297ms MaxRSS:7M
+                      The true figure is 297ms, not 0.18 s.
+
+So of three figures presented as a measured trend, two have no artifact
+and the third disagrees with the artifact that exists. The rounds 12 and
+13 numbers were observed in an uncommitted build log and are recorded as
+unverifiable rather than deleted, because the OBSERVATION was real and
+the record of it is what is missing.
+
+
+PART 3 — THE BINARY-ONLY RESIDUAL, TWO-SIDED
+============================================
+
+The round-16 row said "the 4.8x step is reversed" against a `before` arm
+that was the round-15 file. It never compared against the ROUND-14
+baseline — the last point of the flat trend — so the residual against
+that baseline went unstated.
+
+MEASURED HERE. Each gate is built from ITS OWN ROUND'S TREE, extracted
+with `git archive` outside the repository, and each is verified GREEN on
+that tree before being timed — because a gate that FAILS exits its cells
+early and is not doing comparable work. (The first attempt at this
+measurement used 025b5f2 for the round-14 arm; that binary fails on its
+own tree with 'RetractionRuleMisjudged', and the round-14 attestation's
+own provenance header names cf6b5fe. The failing arm was discarded.)
+
+  ROUND 14 — Zap cf6b5fe, 10 cells, "All 10 tests passed."
+    wall  0.30 / 0.27 / 0.27 / 0.30 / 0.30 s      median 0.30
+    RSS   7979008 bytes, byte-identical across all five
+
+  ROUND 16 — Zap 06aa21b, 13 cells, "All 13 tests passed."
+    wall  0.48 / 0.44 / 0.47 / 0.46 / 0.47 s      median 0.47
+    RSS   8339456 bytes, byte-identical across all five
+
+  WALL     0.30 -> 0.47 s   =  1.6x WORSE.  NOT RESTORED.
+  MaxRSS   7979008 -> 8339456 bytes = +4.5% WORSE. Nearly restored,
+           but not "within 1%" — the figure is +4.5% and is stated as
+           such.
+
+THE ADJUDICATION. The three added cells ARE the reason, and the
+architecture makes that a design consequence rather than a regression to
+chase: each rule cell builds its own corpus by construction — that is
+the R16-F5 bound, `max_corpus_constructions_per_run = 3`, one per rule
+cell — so 10 cells to 13 cells is strictly more corpus work. The wall
+figure is the price of the two-sided measurement cell and the
+monotonicity cell that rounds 15 and 16 added, both of which are
+load-bearing and neither of which this round proposes to remove.
+
+WHAT WAS WRONG WAS THE SENTENCE, NOT THE ENGINEERING. "The trend is
+restored" over a 1.6x wall step is the kind of claim rounds 10 through
+14 were spent retracting. The residual is now stated in both directions
+with the cause adjudicated, which is what the round-16 row should have
+said.
+
+REPRODUCE:
+  git archive cf6b5fe | tar -x -C <dir14>
+  git archive 06aa21b | tar -x -C <dir16>
+  cd <dirN> && <fork>/zig-out/bin/zig test \
+      tools/doc_measurement_drift_gate_test.zig \
+      --test-no-exec -femit-bin=./gate
+  cd <dirN> && ./gate                 # verify GREEN first
+  cd <dirN> && /usr/bin/time -l ./gate # five times

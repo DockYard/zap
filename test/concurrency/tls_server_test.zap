@@ -216,6 +216,26 @@ pub struct Concurrency.TlsServerTest {
 
   # ---- the exit-gate tests -------------------------------------------------
 
+  describe("P0-17: Tls.upgrade_server shares the Tls.listen admission contract (shared builder)") {
+    # The identical one-byte-over RSA-4096 chain that test/tls_test.zap proves
+    # Tls.listen rejects must be rejected by Tls.upgrade_server with the
+    # identical typed reason — both surfaces route through the single
+    # tlsServerConfigCreate builder, so identical oversized material is
+    # rejected identically. The consumed plaintext socket is closed on the
+    # failure path, so the test stays leak-exact.
+    test("upgrade_server with a chain one byte over the flight capacity fails with :tls_config_invalid, closes the consumed socket, leak-exact") {
+      base = Socket.live_count()
+      assert(Concurrency.TlsServerTest.p017_upgrade_over_rejected())
+      assert(Socket.live_count() == base)
+    }
+
+    test("upgrade_server with a TRUNCATED non-leaf DER entry fails with :tls_config_invalid, leak-exact") {
+      base = Socket.live_count()
+      assert(Concurrency.TlsServerTest.p017_upgrade_truncated_rejected())
+      assert(Socket.live_count() == base)
+    }
+  }
+
   describe("Hermetic Zap TLS client <-> Zap TLS Socket.Server instance") {
     test("N clients each complete a TLS 1.3 handshake and round-trip a distinct payload through a send_move'd handler; leak-exact") {
       assert(Process.register(:tls_echo_coordinator))
@@ -264,6 +284,77 @@ pub struct Concurrency.TlsServerTest {
 
   # ---- the self-signed P-256 ECDSA fixture (test/fixtures/tls/*.pem) --------
 
+  # P0-17: drive Tls.upgrade_server over an accepted plaintext loopback
+  # socket with `chain_pem`. The plaintext client is closed BEFORE the
+  # upgrade, so a (pre-fix) config that wrongly ADMITS the material fails its
+  # handshake read immediately instead of holding the deadline — the red is
+  # fast. Returns true iff the reason is exactly :tls_config_invalid.
+  fn p017_upgrade_rejected(chain_pem :: String) -> Bool {
+    case Socket.listen(Socket.Address.loopback(0), 8) {
+      Result.Error(_e) -> false
+      Result.Ok(listener) ->
+        case Socket.connect(Socket.Address.loopback(Socket.Listener.local_port(listener)), 5000) {
+          Result.Error(_e2) ->
+            {
+              _c = Socket.Listener.close(listener)
+              false
+            }
+          Result.Ok(client) ->
+            case Socket.accept(listener, 5000) {
+              Result.Error(_e3) ->
+                {
+                  _c2 = Socket.close(client)
+                  _c3 = Socket.Listener.close(listener)
+                  false
+                }
+              Result.Ok(accepted) ->
+                {
+                  _client_gone = Socket.close(client)
+                  config = %Tls.ServerConfig{cert_pem: chain_pem, key_pem: Concurrency.TlsServerTest.p017_key_pem(), alpn: ([] :: List(String))}
+                  outcome = case Tls.upgrade_server(accepted, config, 5000) {
+                    Result.Error(error) -> error.reason == :tls_config_invalid
+                    Result.Ok(secure) ->
+                      {
+                        _s = Socket.close(secure)
+                        false
+                      }
+                  }
+                  _c4 = Socket.Listener.close(listener)
+                  outcome
+                }
+            }
+        }
+    }
+  }
+
+  fn p017_upgrade_over_rejected() -> Bool {
+    Concurrency.TlsServerTest.p017_upgrade_rejected(Concurrency.TlsServerTest.p017_chain_over_pem())
+  }
+
+  fn p017_upgrade_truncated_rejected() -> Bool {
+    Concurrency.TlsServerTest.p017_upgrade_rejected(Concurrency.TlsServerTest.p017_chain_truncated_pem())
+  }
+
+  # The P0-17 RSA-4096 fixture + padded chains, identical to the helpers in
+  # test/tls_test.zap (see the notes there): pad entries are single complete
+  # top-level DER elements; with the 1351-byte leaf the exact chain
+  # contribution is 64934 (worst flight == 65536) and the over chain 64935.
+  fn p017_pad_big_block() -> String {
+    "-----BEGIN CERTIFICATE-----\n" <> "MIMA+ClC" <> String.repeat("QkJC", 21176) <> "\n-----END CERTIFICATE-----\n"
+  }
+
+  fn p017_pad_tiny_over_block() -> String {
+    "-----BEGIN CERTIFICATE-----\nMCFCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=\n-----END CERTIFICATE-----\n"
+  }
+
+  fn p017_chain_over_pem() -> String {
+    Concurrency.TlsServerTest.p017_cert_pem() <> "\n" <> Concurrency.TlsServerTest.p017_pad_big_block() <> Concurrency.TlsServerTest.p017_pad_tiny_over_block()
+  }
+
+  fn p017_chain_truncated_pem() -> String {
+    Concurrency.TlsServerTest.p017_cert_pem() <> "\n-----BEGIN CERTIFICATE-----\nMIMBAABCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC\n-----END CERTIFICATE-----\n"
+  }
+
   fn cert_pem() -> String {
     """
     -----BEGIN CERTIFICATE-----
@@ -287,6 +378,102 @@ pub struct Concurrency.TlsServerTest {
     AwEHoUQDQgAEB2lsyvra4RAWZq/DqY2o0mxFVhRTYqCNHQepl87hKcH+FvAKtYvM
     BaeTvEdS1EHOoOmcVGvIPFV3JIf4K4+gTg==
     -----END EC PRIVATE KEY-----
+    """
+  }
+
+  # The P0-17 RSA-4096 self-signed localhost leaf + PKCS#8 key
+  # (test/fixtures/tls/p017_rsa4096_*.pem). The base64 decoder ignores
+  # heredoc indentation whitespace.
+  fn p017_cert_pem() -> String {
+    """
+    -----BEGIN CERTIFICATE-----
+    MIIFQzCCAyugAwIBAgIURN7ozOoGkps4B2POVKkRYF8xbbkwDQYJKoZIhvcNAQEL
+    BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDgwMTEyMDUyOFoXDTM2MDcy
+    OTEyMDUyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIICIjANBgkqhkiG9w0BAQEF
+    AAOCAg8AMIICCgKCAgEAw7XGI/LZC3VduSKD5dUgifLaAVaFNzNX7dSLo9z+E5Ip
+    SDirjhm1k1UNUZ+Zgp7i13PC2+pwv7M3uwzKdVlOpz6yufIhc9NUSDuHKrZSBChd
+    TXSpiGc1LCcGYlJ05kDzIFZBkp4T61j8NacpUXBxMHqTn/OkvveSxQkO+Ng2VGGT
+    jSZS60LmnQT4VKB9DM4mUIEpMNG2Dc89f26Nw513hrOiph6ZDy0SqYVQerwFJcZn
+    Yf6nzQ7pFncHO123q0jgo1poHGvqIAPYdO4/XOqU+z/aUC2LrRywtIhbAmyMaBrR
+    XfJSEjhP17kO0x4t53cJSskgnBDE7jvKzrghCOAQSh54OfuT9BX8t9Nkaxq5YIKg
+    krhg/+Ilum7OyC3e6+xQ7d+ACS9t+RlYjfds+Nr1GFLo2z3h6ViXBeEk6f4SSlMp
+    D+z0b1aAn9UiDh50UC7O84u5pZ2M6Tkf+gG0pZjxpXnE0KZPwsp/3mb6j7802CgK
+    5lDVvL3boEF7rx+7j2pqUfJrLdZo5hZ7apPDyyXU+DcXAmlp8dZ+bD3P9vDkitGh
+    2vJIt+9F/RY+nStiMjmHNS3P1+zPlbo9ddSXfJvOjJviZ7vLSqc51P1Tby0Gnb2D
+    RgEen4J9lcnDPdlKChsS5XTKGeFfoRU/NyE/7ZJkIzi9TygJfNS1iDMIGoVaODcC
+    AwEAAaOBjDCBiTAdBgNVHQ4EFgQUJPM0iYv9AijTnQUKO++cQbinE08wHwYDVR0j
+    BBgwFoAUJPM0iYv9AijTnQUKO++cQbinE08wDAYDVR0TAQH/BAIwADAOBgNVHQ8B
+    Af8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFAYDVR0RBA0wC4IJbG9jYWxo
+    b3N0MA0GCSqGSIb3DQEBCwUAA4ICAQA72NjO0+pdTPk2YW477By+jCBXRFJz7cIg
+    1CqA359PJ8wrvyLX93CyyT7CFzzS+02MXdC9d1RRvI216zthckmbdtDlambIWMBc
+    LJM1CDGrvQ0hYW6WUrGAHMW2dcUgJKBF9KTaBGJbEiyii6N6AzFXYrP2WgHD35Fh
+    4WixGsl3k1+Qz+DnWuXhfFFs03x2ALFTAbrUzVJksZrHXfS2kypra8Nn0F44sCqu
+    cLxUYCBXaUZIZ++1goXXQKcU1HwoGs1KtNeJsgnvqc4IRLDcJzs1vH3jo0JN1Sdv
+    A20ZHivPwJuEijy0U2JAQ+p7B6W1eZNYQg1t47a/tf98PoR3jPUVcXZEeVVA/rAA
+    FtrTuIolZggRtkxi391782qDsiagGopiu28Ukn1I8KQAQl48TCjMtKDxzOybDttD
+    THqdugy70euGeaJ2enKq1WsJLIMMLCVPM3zFPWxgNyZYwQjITHVBotSquiEycAW3
+    qhCSi4FLy6jcI8eSkriAEUMSp3TTVplrkVqYvrjrmSdAzUjjUws5dtAeTDK1vyHB
+    qvG7YkFcwGZCkWgcsi2fuMBT4PZw6JCs+3tnSa7PZoS+mj6Uioe5KOhBxaHyP+K4
+    ZGjv1zBsas+tmJFG2QJDtFdqqp2bQ1Gum/sGwxrKaoe/iApABrPw17nYaqUSs4yT
+    3moD5YqV+Q==
+    -----END CERTIFICATE-----
+    """
+  }
+
+  fn p017_key_pem() -> String {
+    """
+    -----BEGIN PRIVATE KEY-----
+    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
+    NCHL1aoWm59fFn/BD3IQcl5jy2fpUH9f
+    -----END PRIVATE KEY-----
     """
   }
 

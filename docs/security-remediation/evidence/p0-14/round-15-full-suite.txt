@@ -1,0 +1,233 @@
+P0-14 ROUND-15 FULL SUITE — AGAINST THE FINAL BYTES
+====================================================
+
+PROVENANCE. Zap aaaaa9c, fork df2d0b0c4a (unchanged since round 7).
+Sequential-solo. Preconditions verified before starting: `pgrep -fl zig`
+empty (no `zig build test`, no `zig build` of any kind, no stray manifest
+daemons), and both working trees clean.
+
+TREE HASH over `git ls-files` content, BEFORE and AFTER:
+  783231b0a80766bfb9f04e78b91d4ed603230b723a5fb3dac8d4b37c94d14b7c
+  783231b0a80766bfb9f04e78b91d4ed603230b723a5fb3dac8d4b37c94d14b7c
+IDENTICAL. That proves the ENDPOINTS, not the interval, and is stated
+that way rather than as a guarantee that nothing moved during the run.
+
+COMMAND:
+  zig build test -Dzap-compiler-lib=<fork>/zig-out/lib/libzap_compiler.a \
+    -Dllvm-lib-path=<zap>/zap-deps/aarch64-macos-none/llvm-libs \
+    --summary all 2>&1
+
+TRUE RESULT:
+  Build Summary: 56/56 steps succeeded; 3994/4002 tests passed (8 skipped)
+  exit 0
+
+THE COUNT RISES BY EXACTLY 2, from round 14's 4000 to 4002, as
+P0-14-CS-16 predicted: round 15 adds the two-sided measurement cell and
+the monotonicity cell, and the doc-drift gate is wired into
+`zig build test` EXACTLY ONCE (one addTest, one addRunArtifact, one
+test_step dependency). The new plant harness,
+tools/p014_retraction_plant_matrix.py, is a standalone reproduction
+script and is deliberately NOT wired into the suite, so it contributes
+no cells.
+
+TWO RUNS PRECEDED THIS ONE AND WERE ABANDONED BEFORE COMPLETION, which
+is recorded rather than omitted. Neither produced a Build Summary and
+neither is cited anywhere. The first was stopped when `zig fmt --check`
+was found to reject the gate file (the round-14 file at 02bcfa8 was
+fmt-clean, so this round introduced it); the second when two write-only
+fields were found on the new CorpusRow struct. Both are bytes a
+formatter or a reviewer would change, and an attestation against bytes
+that are not final is not an attestation. The fixes landed at f99abdd
+and aaaaa9c, and THIS run is the first one taken against the final
+tree.
+
+THE STACK_POOL WALL-CLOCK STEP, STATED AS MEASURED: it reads
+`0 pass, 3 skip (3 total) 5m MaxRSS:1G`. ZERO of its three cells ran;
+all three SKIPPED under load. This run therefore says nothing about
+that step's cells in either direction — it neither reproduces the
+earlier in-suite failure nor refutes the load-sensitivity
+characterisation. (The round-14 LEDGER entry for the equivalent step
+opened "THE STACK_POOL WALL-CLOCK CELL PASSED THIS RUN" and then
+reported "0 pass, 3 skip" in the same sentence. A skip did not pass;
+that false claim is corrected under P0-14-R15-F4.)
+
+THE 8 SKIPS, ITEMISED BY STEP so the arithmetic is checkable and not
+double-counted:
+
+  1  in one 430-cell step  (`429 pass, 1 skip (430 total)`)
+  4  in the other 430-cell step (`426 pass, 4 skip (430 total)`)
+  3  in the stack_pool wall-clock step (`0 pass, 3 skip (3 total)`)
+  -- = 8, which is the Build Summary's figure.
+
+The three `skip: could not locate published ... crasher binary` lines
+are diagnostic output from THREE OF THE FIVE 430-cell skips above —
+they are not a fourth group, and adding them to the 5 + 3 would
+over-count.
+
+THE FIVE `failed command:` LINES are the build runner's per-step
+diagnostic echo on steps that then succeeded. The Build Summary is the
+authority and it reports 56/56 steps succeeded, exit 0.
+
+  A CORRECTION, RECORDED RATHER THAN MADE QUIETLY. This paragraph
+  shipped reading "THE ONE `failed command:` LINE ... on a step that
+  then succeeded". The count was FALSE and it shipped in the round-15
+  record. MEASURED against this file:
+
+      $ grep -c '^failed command:' round-15-full-suite.txt
+      5
+
+  They stood at lines 108, 119, 130, 139 and 146 of the file AS
+  SHIPPED at ba95173; adding this paragraph moves them down, so a
+  reader checking today should use `grep -n` rather than those
+  numbers — which is itself the reason the COUNT, not the line list,
+  is what this paragraph asserts.
+
+  The round-14 transcript carries the same five and its own paragraph
+  already said FIVE — so this document contradicted its predecessor as
+  well as itself. The number is now taken by grepping the file being
+  described, which is what should have produced it the first time.
+  Recorded here per the P0-14-R15-F4 precedent: a correction that
+  erased its own history would be the same defect in a quieter form.
+
+WHAT CHANGED AFTER THIS RUN, STATED RATHER THAN GLOSSED. This run was
+taken at aaaaa9c, which already carried the round-15 reconciliation
+(64a5b88) and the resolved commit list (4b472aa) — so the ledger the
+two tools/ gates read was final in every respect EXCEPT ONE: the
+P0-14-R15-F8 entry still read PLACEHOLDER_SUITE, because it is the
+entry that records THIS run and cannot be written before the run
+produces a number. Filling it changes this document again.
+
+THAT IS A CYCLE, AND IT IS BOUNDED HONESTLY RATHER THAN HIDDEN. The
+ledger cannot both be final before the suite and record the suite's
+result. What is done instead:
+
+  the suite runs against a ledger whose only unresolved field is the
+  one describing the suite itself;
+
+  the two gates that READ the ledger are re-run against the FILLED
+  bytes and both pass — doc-drift 12/12, sample-floor 3/3 — so the
+  post-run edit is verified by the same cells the suite would run,
+  rather than assumed harmless;
+
+  and no other suite step reads this file, which is why re-running the
+  whole suite for a one-field JSON edit would re-measure 4002 cells to
+  learn what those 15 already answer.
+
+An earlier round would have called this "the suite post-dates the
+ledger" and left the residue unstated. The residue is: the Build
+Summary above was produced against a tree that differs from the
+committed tree in exactly the R15-F8 status, measured_evidence and
+resolution fields, plus this paragraph and the transcript file itself.
+
+RAW TRANSCRIPT FOLLOWS.
+====================================================
+
+test
++- run test w
+guard: `AGGREGATOR for` declaration for `src/runtime/concurrency/concurrency.zig` has no backticked `src/<dir>/` subtree token after it
+guard: `AGGREGATOR for` declaration has no backticked `src/<path>.zig` root token before it
+failed command: ./.zig-cache/o/8439c196181b8c4a9f4d8a3e3482085b/test --cache-dir=./.zig-cache --seed=0xad959660 --listen=-
+
+test
++- run test w
+
+[E8] span=66208 B  words=8276  scan=183000 ns  cost=2830.4 ns/KiB
+[E8] tracked=512  live_referenced=32  live_found=32  false_retentions=0  false_rate=0.00000%
+
+[E7] gc collect scan rate=1470.7 ns/KiB  →  crossover heap≈680 KiB  |  16 MiB heap pause≈24096000 ns (tick ref=1000000 ns)
+[E7] VERDICT: bounded manager calls (lazy-commit fault, ARC/ORC/Arena allocate) < tick → NO auto-handoff; the one unbounded manager call (GC stop-the-world collect) crosses the tick at ≈680 KiB of live heap → it is a Process.blocking client.
+[E7] direct co-scheduled delay: fresh-slab manager_call=5000 ns  co_scheduled_delay=13000 ns  (tick ref=1000000 ns)
+failed command: ./.zig-cache/o/857767a050d6d8a800dec7be78b82591/test --cache-dir=./.zig-cache --seed=0xad959660 --listen=-
+
+test
++- run test w
+
+[E8] span=67056 B  words=8382  scan=495000 ns  cost=7559.1 ns/KiB
+[E8] tracked=512  live_referenced=32  live_found=32  false_retentions=0  false_rate=0.00000%
+
+[E7] gc collect scan rate=7897.5 ns/KiB  →  crossover heap≈127 KiB  |  16 MiB heap pause≈129392000 ns (tick ref=1000000 ns)
+[E7] VERDICT: bounded manager calls (lazy-commit fault, ARC/ORC/Arena allocate) < tick → NO auto-handoff; the one unbounded manager call (GC stop-the-world collect) crosses the tick at ≈127 KiB of live heap → it is a Process.blocking client.
+[E7] direct co-scheduled delay: fresh-slab manager_call=30000 ns  co_scheduled_delay=184000 ns  (tick ref=1000000 ns)
+failed command: ./.zig-cache/o/c977b29d54aaae8b2f5be494ddf8e236/test --cache-dir=./.zig-cache --seed=0xad959660 --listen=-
+
+test
++- run test w
+Error: script artifact did not produce required symbol table sidecar: /Users/bcardarella/projects/zap/.zig-cache/tmp/j5m4_QXURY_2pMoC/staged/app.zap-symbols
+Error: could not access staged script symbol table sidecar /Users/bcardarella/projects/zap/.zig-cache/tmp/-Q7O6MW7lSol-PvZ/staged/app.zap-symbols: SymLinkLoop
+Error: could not publish script symbol table sidecar to /Users/bcardarella/projects/zap/.zig-cache/tmp/sXPIi-k2NaQtGHyg/published/app.zap-symbols: NotDir
+Error: could not remove script artifact staging directory /Users/bcardarella/projects/zap/.zig-cache/tmp/xnZtYs77Vb1VKTVa/staging/run: AccessDenied
+Error: could not remove redundant staged script debug symbols /Users/bcardarella/projects/zap/.zig-cache/tmp/Lua2FUlWGhf8CRYY/staging/run/app.dSYM: AccessDenied
+failed command: ./.zig-cache/o/6427824c15bf9a3bb40398dc1b22e2ea/test --cache-dir=./.zig-cache --seed=0xad959660 --listen=-
+
+test
++- run test w
+skip: could not locate published ReleaseFast crasher binary
+skip: could not locate published Debug crasher binary
+skip: could not locate published Debug crasher binary
+failed command: ZAP_BINARY=/Users/bcardarella/projects/zap/zig-out/bin/zap ./.zig-cache/o/7d6d81bd58d540d283d24838314a8731/test --cache-dir=./.zig-cache --seed=0xad959660 --listen=-
+
+Build Summary: 56/56 steps succeeded; 3994/4002 tests passed (8 skipped)
+test success
++- run test 2785 pass (2785 total) 2m MaxRSS:2G
+|  +- compile test Debug native cached 124ms MaxRSS:32M
+|     +- options cached
++- run test 1 pass (1 total) 1s MaxRSS:4M
+|  +- compile test Debug native cached 108ms MaxRSS:32M
++- run test 2 pass (2 total) 746ms MaxRSS:4M
+|  +- compile test Debug native cached 123ms MaxRSS:32M
++- run test 8 pass (8 total) 899ms MaxRSS:6M
+|  +- compile test Debug native cached 161ms MaxRSS:32M
++- run test 3 pass (3 total) 70ms MaxRSS:4M
+|  +- compile test Debug native cached 107ms MaxRSS:32M
++- run test 6 pass (6 total) 157ms MaxRSS:4M
+|  +- compile test Debug native cached 83ms MaxRSS:32M
++- run test 30 pass (30 total) 1m MaxRSS:983M
+|  +- compile test Debug native cached 102ms MaxRSS:32M
++- run test 1 pass (1 total) 20ms MaxRSS:4M
+|  +- compile test Debug native cached 92ms MaxRSS:32M
++- run test 2 pass (2 total) 26ms MaxRSS:4M
+|  +- compile test Debug native cached 102ms MaxRSS:32M
++- run test 3 pass (3 total) 85ms MaxRSS:4M
+|  +- compile test Debug native cached 105ms MaxRSS:32M
++- run test 3 pass (3 total) 45ms MaxRSS:5M
+|  +- compile test Debug native cached 104ms MaxRSS:32M
++- run test 12 pass (12 total) 1s MaxRSS:14M
+|  +- compile test Debug native cached 129ms MaxRSS:32M
++- run test 2 pass (2 total) 5ms MaxRSS:2M
+|  +- compile test Debug native cached 101ms MaxRSS:32M
++- compile test Debug wasm32-wasi cached 56ms MaxRSS:32M
++- compile test Debug x86_64-windows-gnu cached 57ms MaxRSS:32M
++- run test 17 pass (17 total) 107ms MaxRSS:2M
+|  +- compile test Debug native cached 118ms MaxRSS:32M
++- run test 7 pass (7 total) 214ms MaxRSS:5M
+|  +- compile test Debug native cached 87ms MaxRSS:32M
++- run test 29 pass (29 total) 98ms MaxRSS:4M
+|  +- compile test Debug native cached 64ms MaxRSS:32M
+|     +- WriteFile lib_arithmetic.zap cached
++- run test 429 pass, 1 skip (430 total) 23s MaxRSS:132M
+|  +- compile test Debug native cached 85ms MaxRSS:32M
++- run test 426 pass, 4 skip (430 total) 9s MaxRSS:140M
+|  +- compile test ReleaseFast native cached 106ms MaxRSS:32M
++- run test 227 pass (227 total) 444ms MaxRSS:41M
+|  +- compile test Debug native cached 133ms MaxRSS:32M
+|     +- options (reused)
+|     +- WriteFile zig_lib.tar.xz cached
+|     |  +- run xz cached
+|     |     +- run tar (zig_lib.tar) cached
+|     +- options (reused)
++- run test 1 pass (1 total) 8m MaxRSS:90M
+|  +- compile test Debug native cached 85ms MaxRSS:32M
+|  +- install cached
+|     +- install zap cached
+|     |  +- compile exe zap Debug native cached 126ms MaxRSS:32M
+|     |     +- options (reused)
+|     |     +- WriteFile zig_lib.tar.xz (+1 more reused dependencies)
+|     |     +- options (reused)
+|     +- install lib/ cached
+|     +- install src/memory/ cached
+|     +- install src/runtime/concurrency/ cached
++- run test 0 pass, 3 skip (3 total) 5m MaxRSS:1G
+   +- compile test Debug native cached 80ms MaxRSS:32M
+   +- install (+4 more reused dependencies)
+
+EXIT=0

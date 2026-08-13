@@ -376,6 +376,11 @@ pub const MnSimulator = struct {
         /// or null (blob-free scenarios). The ABI's seeded backend passes the
         /// runtime's shared instance so seeded blob-share runs work.
         blob_domain: ?*@import("blob.zig").BlobDomain = null,
+        /// The runtime-global observability generation stores (P0-12,
+        /// `observability.zig`) shared across the simulated cores, or null
+        /// (observability-free scenarios). The ABI's seeded backend passes
+        /// the runtime's pair so PCB teardown drains snapshot ledgers.
+        observability: ?*@import("observability.zig").Stores = null,
     };
 
     /// Build a seeded M:N simulator for `seed` over a BORROWED pid table and
@@ -418,6 +423,7 @@ pub const MnSimulator = struct {
         simulator.hooks = .{
             .context = simulator,
             .liveCountDelta = liveCountDeltaHook,
+            .liveCount = liveCountHook,
             .notifyWork = notifyWorkHook,
             .onProcessExit = onProcessExitHook,
         };
@@ -452,6 +458,7 @@ pub const MnSimulator = struct {
                 .signal_runtime = options.signal_runtime,
                 .registry = options.registry,
                 .blob_domain = options.blob_domain,
+                .observability = options.observability,
             });
         }
         return simulator;
@@ -759,6 +766,15 @@ pub const MnSimulator = struct {
     fn liveCountDeltaHook(context: ?*anyopaque, delta: i32) void {
         const simulator: *MnSimulator = @ptrCast(@alignCast(context.?));
         simulator.live_count += @as(i64, delta);
+    }
+
+    /// The completed-teardown observable (P0-14 round 8, `PoolHooks.liveCount`).
+    /// Plain load: the simulator is single-threaded by construction, so the
+    /// decrement at the end of `teardownProcess` is already sequenced before
+    /// any later read on the one stepping thread.
+    fn liveCountHook(context: ?*anyopaque) i64 {
+        const simulator: *MnSimulator = @ptrCast(@alignCast(context.?));
+        return simulator.live_count;
     }
 
     fn notifyWorkHook(context: ?*anyopaque) void {

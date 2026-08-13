@@ -1,0 +1,150 @@
+P0-14 ROUND-14 FULL SUITE — AGAINST THE FINAL BYTES
+====================================================
+
+PROVENANCE. Zap cf6b5fe, fork df2d0b0c4a (unchanged since round 7).
+Sequential-solo. Preconditions verified before starting: no
+`zig build test` running, no `zig build` of any kind, no stray manifest
+daemons, both working trees clean.
+
+TREE HASH over `git ls-files` content, BEFORE and AFTER:
+  80dc3f6170722a358c7a1494bec5f3ff38f367aae9e909b423f91d602304d2ae
+  80dc3f6170722a358c7a1494bec5f3ff38f367aae9e909b423f91d602304d2ae
+IDENTICAL. That proves the ENDPOINTS, not the interval, and is stated
+that way rather than as a guarantee that nothing moved during the run.
+
+COMMAND:
+  zig build test -Dzap-compiler-lib=<fork>/zig-out/lib/libzap_compiler.a \
+    -Dllvm-lib-path=<zap>/zap-deps/aarch64-macos-none/llvm-libs \
+    --summary all 2>&1
+
+TRUE RESULT:
+  Build Summary: 56/56 steps succeeded; 3992/4000 tests passed (8 skipped)
+  exit 0
+
+THE COUNT IS UNCHANGED AT 4000, as P0-14-CS-15 predicted: round 14 adds
+no new cell — its new binding blocks live inside the existing
+case-matrix cell — and the doc-drift gate is wired into `zig build test`
+EXACTLY ONCE (one addTest, one addRunArtifact, one test_step dependency).
+
+THE STACK_POOL WALL-CLOCK STEP, reported as measured rather than
+smoothed in either direction: it reads `0 pass, 3 skip (3 total) 4m
+MaxRSS:1G`. Its three cells SKIPPED under load rather than failing. This
+run therefore neither reproduces the earlier in-suite failure nor
+refutes the load-sensitivity characterisation.
+
+THE FIVE `failed command:` LINES are the build runner's per-step
+diagnostic echo on steps that then succeeded. The Build Summary is the
+authority and it reports 56/56 steps succeeded.
+
+RAW TRANSCRIPT FOLLOWS.
+====================================================
+
+test
++- run test w
+guard: `AGGREGATOR for` declaration for `src/runtime/concurrency/concurrency.zig` has no backticked `src/<dir>/` subtree token after it
+guard: `AGGREGATOR for` declaration has no backticked `src/<path>.zig` root token before it
+failed command: ./.zig-cache/o/8439c196181b8c4a9f4d8a3e3482085b/test --cache-dir=./.zig-cache --seed=0xd7cec394 --listen=-
+
+test
++- run test w
+
+[E8] span=66208 B  words=8276  scan=101000 ns  cost=1562.1 ns/KiB
+[E8] tracked=512  live_referenced=32  live_found=32  false_retentions=0  false_rate=0.00000%
+
+[E7] gc collect scan rate=933.6 ns/KiB  →  crossover heap≈1071 KiB  |  16 MiB heap pause≈15296000 ns (tick ref=1000000 ns)
+[E7] VERDICT: bounded manager calls (lazy-commit fault, ARC/ORC/Arena allocate) < tick → NO auto-handoff; the one unbounded manager call (GC stop-the-world collect) crosses the tick at ≈1071 KiB of live heap → it is a Process.blocking client.
+[E7] direct co-scheduled delay: fresh-slab manager_call=6000 ns  co_scheduled_delay=12000 ns  (tick ref=1000000 ns)
+failed command: ./.zig-cache/o/857767a050d6d8a800dec7be78b82591/test --cache-dir=./.zig-cache --seed=0xd7cec394 --listen=-
+
+test
++- run test w
+
+[E8] span=67056 B  words=8382  scan=523000 ns  cost=7986.6 ns/KiB
+[E8] tracked=512  live_referenced=32  live_found=32  false_retentions=0  false_rate=0.00000%
+
+[E7] gc collect scan rate=6272.5 ns/KiB  →  crossover heap≈159 KiB  |  16 MiB heap pause≈102768000 ns (tick ref=1000000 ns)
+[E7] VERDICT: bounded manager calls (lazy-commit fault, ARC/ORC/Arena allocate) < tick → NO auto-handoff; the one unbounded manager call (GC stop-the-world collect) crosses the tick at ≈159 KiB of live heap → it is a Process.blocking client.
+[E7] direct co-scheduled delay: fresh-slab manager_call=27000 ns  co_scheduled_delay=154000 ns  (tick ref=1000000 ns)
+failed command: ./.zig-cache/o/c977b29d54aaae8b2f5be494ddf8e236/test --cache-dir=./.zig-cache --seed=0xd7cec394 --listen=-
+
+test
++- run test w
+Error: script artifact did not produce required symbol table sidecar: /Users/bcardarella/projects/zap/.zig-cache/tmp/Vsl0asJvTsYyyJhu/staged/app.zap-symbols
+Error: could not access staged script symbol table sidecar /Users/bcardarella/projects/zap/.zig-cache/tmp/-t1tw3_qJ_xnu58u/staged/app.zap-symbols: SymLinkLoop
+Error: could not publish script symbol table sidecar to /Users/bcardarella/projects/zap/.zig-cache/tmp/S4nsGAipmNSTz5Zd/published/app.zap-symbols: NotDir
+Error: could not remove script artifact staging directory /Users/bcardarella/projects/zap/.zig-cache/tmp/TPuQJrEXGDBGV_98/staging/run: AccessDenied
+Error: could not remove redundant staged script debug symbols /Users/bcardarella/projects/zap/.zig-cache/tmp/suVX9hLG8amRWqa0/staging/run/app.dSYM: AccessDenied
+failed command: ./.zig-cache/o/6427824c15bf9a3bb40398dc1b22e2ea/test --cache-dir=./.zig-cache --seed=0xd7cec394 --listen=-
+
+test
++- run test w
+skip: could not locate published ReleaseFast crasher binary
+skip: could not locate published Debug crasher binary
+skip: could not locate published Debug crasher binary
+failed command: ZAP_BINARY=/Users/bcardarella/projects/zap/zig-out/bin/zap ./.zig-cache/o/7d6d81bd58d540d283d24838314a8731/test --cache-dir=./.zig-cache --seed=0xd7cec394 --listen=-
+
+Build Summary: 56/56 steps succeeded; 3992/4000 tests passed (8 skipped)
+test success
++- run test 2785 pass (2785 total) 1m MaxRSS:1G
+|  +- compile test Debug native cached 138ms MaxRSS:32M
+|     +- options cached
++- run test 1 pass (1 total) 974ms MaxRSS:4M
+|  +- compile test Debug native cached 118ms MaxRSS:32M
++- run test 2 pass (2 total) 565ms MaxRSS:4M
+|  +- compile test Debug native cached 100ms MaxRSS:32M
++- run test 8 pass (8 total) 590ms MaxRSS:6M
+|  +- compile test Debug native cached 80ms MaxRSS:32M
++- run test 3 pass (3 total) 63ms MaxRSS:4M
+|  +- compile test Debug native cached 107ms MaxRSS:32M
++- run test 6 pass (6 total) 216ms MaxRSS:4M
+|  +- compile test Debug native cached 73ms MaxRSS:32M
++- run test 30 pass (30 total) 1m MaxRSS:982M
+|  +- compile test Debug native cached 67ms MaxRSS:32M
++- run test 1 pass (1 total) 13ms MaxRSS:4M
+|  +- compile test Debug native cached 107ms MaxRSS:32M
++- run test 2 pass (2 total) 34ms MaxRSS:4M
+|  +- compile test Debug native cached 110ms MaxRSS:32M
++- run test 3 pass (3 total) 80ms MaxRSS:4M
+|  +- compile test Debug native cached 115ms MaxRSS:32M
++- run test 3 pass (3 total) 118ms MaxRSS:5M
+|  +- compile test Debug native cached 123ms MaxRSS:32M
++- run test 10 pass (10 total) 297ms MaxRSS:7M
+|  +- compile test Debug native cached 87ms MaxRSS:32M
++- run test 2 pass (2 total) 20ms MaxRSS:2M
+|  +- compile test Debug native cached 83ms MaxRSS:32M
++- compile test Debug wasm32-wasi cached 72ms MaxRSS:32M
++- compile test Debug x86_64-windows-gnu cached 88ms MaxRSS:32M
++- run test 17 pass (17 total) 21ms MaxRSS:2M
+|  +- compile test Debug native cached 91ms MaxRSS:32M
++- run test 7 pass (7 total) 211ms MaxRSS:5M
+|  +- compile test Debug native cached 104ms MaxRSS:32M
++- run test 29 pass (29 total) 112ms MaxRSS:4M
+|  +- compile test Debug native cached 127ms MaxRSS:32M
+|     +- WriteFile lib_arithmetic.zap cached
++- run test 429 pass, 1 skip (430 total) 18s MaxRSS:132M
+|  +- compile test Debug native cached 77ms MaxRSS:32M
++- run test 426 pass, 4 skip (430 total) 9s MaxRSS:141M
+|  +- compile test ReleaseFast native cached 94ms MaxRSS:32M
++- run test 227 pass (227 total) 341ms MaxRSS:41M
+|  +- compile test Debug native cached 97ms MaxRSS:32M
+|     +- options (reused)
+|     +- WriteFile zig_lib.tar.xz cached
+|     |  +- run xz cached
+|     |     +- run tar (zig_lib.tar) cached
+|     +- options (reused)
++- run test 1 pass (1 total) 6m MaxRSS:90M
+|  +- compile test Debug native cached 122ms MaxRSS:32M
+|  +- install cached
+|     +- install zap cached
+|     |  +- compile exe zap Debug native cached 101ms MaxRSS:32M
+|     |     +- options (reused)
+|     |     +- WriteFile zig_lib.tar.xz (+1 more reused dependencies)
+|     |     +- options (reused)
+|     +- install lib/ cached
+|     +- install src/memory/ cached
+|     +- install src/runtime/concurrency/ cached
++- run test 0 pass, 3 skip (3 total) 4m MaxRSS:1G
+   +- compile test Debug native cached 112ms MaxRSS:32M
+   +- install (+4 more reused dependencies)
+
+EXIT=0

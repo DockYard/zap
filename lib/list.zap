@@ -51,6 +51,16 @@ pub struct List {
 
   @doc = """
     Returns the element at `index`.
+
+    `index` is interpreted as a signed 64-bit integer. Any index outside
+    `0..length-1` — negative, at or past the end, or at or beyond 2^32 —
+    aborts with `** (index_error) List.get: index out of bounds`,
+    identically in every optimize mode (Debug, ReleaseSafe, ReleaseFast,
+    ReleaseSmall).
+
+    The empty list is no exception: it has no index in `0..length-1`, so
+    EVERY index on `[]` — `0` included — raises that same index_error.
+    There is no separate empty-list failure.
     """
 
   pub fn get(list :: List(t), index :: i64) -> t {
@@ -59,6 +69,10 @@ pub struct List {
 
   @doc = """
     Returns the element at `index`.
+
+    `index` is interpreted as a signed 64-bit integer. Any index outside
+    `0..length-1` aborts with `** (index_error) List.get: index out of
+    bounds`, identically in every optimize mode.
     """
 
   pub fn at(list :: List(t), index :: i64) -> t {
@@ -67,6 +81,16 @@ pub struct List {
 
   @doc = """
     Returns a list with `value` stored at `index`.
+
+    `index` is interpreted as a signed 64-bit integer. Any index outside
+    `0..length-1` aborts with `** (index_error) List.set: index out of
+    bounds`, identically in every optimize mode, and the abort commits no
+    side effects: no element is released, retained, cloned, allocated, or
+    written, and the receiver is left unchanged.
+
+    The empty list is no exception: it has no index in `0..length-1`, so
+    EVERY index on `[]` — `0` included — raises that same index_error.
+    There is no separate empty-list failure.
     """
 
   pub fn set(list :: List(t), index :: i64, value :: t) -> List(t) {
@@ -83,6 +107,11 @@ pub struct List {
 
   @doc = """
     Removes the last element and returns `{list, value}`.
+
+    An empty list has no last element, so popping `[]` aborts with
+    `** (index_error) List.pop: empty list`, identically in every
+    optimize mode — the same canonical shape `get` and `set` raise for an
+    out-of-range index, not a separate failure mode.
     """
 
   pub fn pop(list :: List(t)) -> {List(t), t} {
@@ -117,6 +146,9 @@ pub struct List {
 
   @doc = """
     Returns all elements after the first as a new list.
+
+    Equivalent to a slice starting at index 1: an empty or singleton
+    list yields the empty list.
     """
 
   pub fn tail(list :: List(t)) -> List(t) {
@@ -157,6 +189,12 @@ pub struct List {
 
   @doc = """
     Returns the first `count` elements.
+
+    `count` is interpreted as a signed 64-bit integer and saturates at
+    the list boundaries: any `count <= 0` yields the empty list, and any
+    `count >= length` — however large, including 2^32 and
+    `9223372036854775807` — yields the whole list. No count ever wraps
+    modulo 2^32, and the behavior is identical in every optimize mode.
     """
 
   pub fn take(list :: List(t), count :: i64) -> List(t) {
@@ -165,6 +203,12 @@ pub struct List {
 
   @doc = """
     Returns the list after dropping the first `count` elements.
+
+    `count` is interpreted as a signed 64-bit integer and saturates at
+    the list boundaries: any `count <= 0` yields the whole list, and any
+    `count >= length` — however large, including 2^32 and
+    `9223372036854775807` — yields the empty list. No count ever wraps
+    modulo 2^32, and the behavior is identical in every optimize mode.
     """
 
   pub fn drop(list :: List(t), count :: i64) -> List(t) {
@@ -229,6 +273,12 @@ pub struct List {
 
   @doc = """
     Returns the element at `index`. Raises when `index` is out of bounds.
+
+    `index` is interpreted as a signed 64-bit integer and validated in
+    that domain before any read: any index outside `0..length-1` —
+    negative, at or past the end, or at or beyond 2^32 — raises
+    `"List.at! index out of bounds"`, identically in every optimize
+    mode.
     """
 
   pub fn at!(list :: List(t), index :: i64) -> t {

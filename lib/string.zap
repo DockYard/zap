@@ -182,6 +182,12 @@ pub struct String {
     Converts a string to an atom, creating it if it doesn't exist.
 
     Atoms are interned — each unique string maps to a single atom ID.
+    Dynamic atom creation is quota-bound (maximum name length, total
+    dynamic atom count, and retained name bytes); exhausting a quota is
+    a canonical failure, never a forged atom. For open-cardinality or
+    untrusted input (protocol decoders, external strings), prefer
+    `to_existing_atom/1` so admission stays bounded by what the program
+    already interned.
 
     ## Examples
 
@@ -197,7 +203,9 @@ pub struct String {
     Converts a string to an existing atom.
 
     Unlike `to_atom/1`, this does not create new atoms. Returns a
-    sentinel value if the atom has not been previously interned.
+    reserved not-found marker — which can never be a real atom, and in
+    particular is never `:nil` — if the atom has not been previously
+    interned.
 
     ## Examples
 
@@ -287,10 +295,17 @@ pub struct String {
     Pads the string on the left to reach the target length using
     the given padding character.
 
+    `total_length` is interpreted as a signed 64-bit integer: a
+    non-positive target, or one the string already meets, returns the
+    string unchanged. A positive target too large to address on the
+    running target aborts with `** (argument_error) String.pad_leading:
+    total length overflows usize` — never a truncated result.
+
     ## Examples
 
         String.pad_leading("42", 5, "0")   # => "00042"
         String.pad_leading("hello", 3, " ") # => "hello"
+        String.pad_leading("hello", -1, " ") # => "hello"
     """
 
   pub fn pad_leading(s :: String, total_length :: i64, pad_char :: String) -> String {
@@ -301,10 +316,17 @@ pub struct String {
     Pads the string on the right to reach the target length using
     the given padding character.
 
+    `total_length` is interpreted as a signed 64-bit integer: a
+    non-positive target, or one the string already meets, returns the
+    string unchanged. A positive target too large to address on the
+    running target aborts with `** (argument_error) String.pad_trailing:
+    total length overflows usize` — never a truncated result.
+
     ## Examples
 
         String.pad_trailing("hi", 5, ".")   # => "hi..."
         String.pad_trailing("hello", 3, " ") # => "hello"
+        String.pad_trailing("hello", -1, " ") # => "hello"
     """
 
   pub fn pad_trailing(s :: String, total_length :: i64, pad_char :: String) -> String {

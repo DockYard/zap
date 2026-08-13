@@ -1,0 +1,130 @@
+P0-14 ROUND-16 GATE COST — THE 4.8x STEP, MEASURED AND REVERSED
+================================================================
+
+PROVENANCE. Same machine (aarch64-macos), same session, sequential-solo,
+back to back. Fork zig at /Users/bcardarella/projects/zig/zig-out/bin/zig
+(df2d0b0c4a).
+
+WHAT IS MEASURED, AND WHY IT IS THE BINARY RATHER THAN THE BUILD STEP.
+The round-15 regression was NOTICED in the build log — the doc-drift
+step went 297ms/7M (round 14) to 2s/14M (round 15) as reported by
+`--summary all`. That figure includes the build runner's step
+accounting and a compile, so it is not a clean comparison between two
+versions of one source file.
+
+Both arms below are therefore measured the SAME way: compile with
+`--test-no-exec -femit-bin`, then time the BARE BINARY. Compilation and
+runner overhead are excluded from BOTH ends. The build-log figures are
+reported too, because they are what raised the finding, but the ratio is
+taken from the comparable measurement.
+
+COMMANDS.
+
+  BEFORE (round-15 shipped gate, at 2d861cc):
+    git show 2d861cc:tools/doc_measurement_drift_gate_test.zig > /tmp/before.zig
+    zig test /tmp/before.zig --test-no-exec -femit-bin=/tmp/gate_before
+
+  AFTER (round-16, at e644102):
+    zig test tools/doc_measurement_drift_gate_test.zig \
+      --test-no-exec -femit-bin=/tmp/gate_after
+
+  Each arm:
+    for i in 1 2 3 4 5; do /usr/bin/time -l <binary>; done
+
+MEASURED — BEFORE (12 cells):
+
+  0.88 real   0.83 user   0.02 sys    MaxRSS 14385152
+  0.89 real   0.86 user   0.02 sys    MaxRSS 14385152
+  0.86 real   0.83 user   0.02 sys    MaxRSS 14385152
+  0.87 real   0.83 user   0.02 sys    MaxRSS 14385152
+  0.87 real   0.84 user   0.02 sys    MaxRSS 14385152
+
+  median wall 0.87 s   MaxRSS 14385152 bytes (13.7 MiB)
+
+MEASURED — AFTER (13 cells):
+
+  0.30 real   0.28 user   0.00 sys    MaxRSS 8077312
+  0.29 real   0.29 user   0.00 sys    MaxRSS 8077312
+  0.31 real   0.30 user   0.00 sys    MaxRSS 8077312
+  0.30 real   0.29 user   0.00 sys    MaxRSS 8077312
+  0.30 real   0.30 user   0.00 sys    MaxRSS 8077312
+
+  median wall 0.30 s   MaxRSS 8077312 bytes (7.7 MiB)
+
+RESULT: 2.9x faster and 1.78x smaller, WHILE ADDING A CELL (12 -> 13).
+MaxRSS is byte-identical across all five runs in each arm, which is what
+a deterministic corpus should produce and is reported because it makes
+the RSS figure a measurement rather than a sample.
+
+THE CAUSE, MEASURED RATHER THAN INFERRED. An instrumented build of the
+round-15 file, splitting one pass into its parts:
+
+  PRINT252   51274000 ns   (252 allocPrint'd sentences)
+  COLLECT61   4051000 ns   (figure scan over the 61 static case rows)
+  JUDGE61     2722000 ns   (the RULE, over the same 61 rows)
+
+Sentence construction is ~19x the cost of the judging it exists to feed,
+and round 15 did it EIGHT times per run: `judgeCorpusUnder` built a
+corpus per call (two in the two-sided cell, three in the monotonicity
+cell), the monotonicity reporting walk built a seventh, and the
+generated-matrix cell built an eighth.
+
+WALK-ONLY vs WALK+JUDGE on the round-15 file, same instrumentation:
+
+  WALK-ONLY      48233000 ns
+  WALK+JUDGE     89851000 ns    over 313 rows / 29774 bytes
+
+THE FIX IS STRUCTURAL. `buildRetractionCorpus` materializes the 313 rows
+AND their figures once into an arena; `judgeCorpusUnder` takes the cached
+corpus and constructs nothing. Three rule cells hold one corpus each.
+
+THE STANDING BOUND, and why it is not a wall-clock assertion. Seconds are
+a property of the machine, not of the tree: a cell asserting "under
+500 ms" fails honest code on a loaded box and passes a 5x on a fast one.
+The construction COUNT is deterministic here — same sentences, same
+templates, no environment input — so that is what is asserted:
+
+  max_corpus_constructions_per_run = 3
+
+checked both at runtime (the builder counts itself) and against the
+source text (call sites, excluding the definition, comments, and the
+scanner's own needle).
+
+LOAD-BEARING, BY MUTATION: adding one extra `buildRetractionCorpus` call
+inside the two-sided cell — exactly the round-15 shape — fails the cell:
+
+  13/13 ... gate cost: the corpus is built ONCE per cell ... expected 3, found 4
+  12 passed; 0 skipped; 1 failed.
+
+WHAT IS NOT CLAIMED. This does not assert a build-log figure. No claim
+about `--summary all` is derivable from a binary-only measurement, and
+the build-log number for the shipped tree is whatever the round-16
+re-attestation reports — recorded there, not predicted here.
+
+DETECTION IS UNCHANGED BY THE REFACTOR — RE-VERIFIED, NOT ASSUMED
+=================================================================
+
+A cost fix that quietly narrowed detection would be the round-14 defect
+in a new costume: every cell green, coverage silently smaller. The
+round-15 plant matrix was therefore re-run at the round-16 HEAD through
+the committed harness, on fresh `git archive` extractions outside the
+repository:
+
+  ZAP_GATE_ZIG_EXE=<fork>/zig-out/bin/zig \
+    python3 tools/p014_retraction_plant_matrix.py 5cd35b6 none,H,J,K
+
+  PLANT none @ 5cd35b6 -> exit 0 | All 13 tests passed.
+  PLANT H    @ 5cd35b6 -> exit 1 | 11 passed; 0 skipped; 2 failed.
+  PLANT J    @ 5cd35b6 -> exit 1 | 11 passed; 0 skipped; 2 failed.
+  PLANT K    @ 5cd35b6 -> exit 1 | 11 passed; 0 skipped; 2 failed.
+
+All three comma-adjacent laundering plants are still CAUGHT, on the same
+two cells they failed at 8634f5b, and the unplanted tree still passes —
+at 13 cells now rather than 12.
+
+WHAT THIS DOES NOT SHOW, so a green table is not over-read: it shows the
+three axes round 15 closed are still closed. It says nothing about the
+three RESIDUAL families — the synonym-demoting suffix, the negated
+replacement and the adjacent-clause demotion — which remain admitted,
+remain pinned as nine `corrected = true` rows, and are untouched by
+round 16.

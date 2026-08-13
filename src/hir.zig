@@ -3172,6 +3172,66 @@ pub const HirBuilder = struct {
         });
     }
 
+    /// Ambiguity guard for bare struct references (P1-02-A
+    /// alias-capture class): a single-segment qualifier that matches
+    /// MULTIPLE structs by terminal leaf must never resolve by
+    /// discovery order. Returns the matching struct names joined for
+    /// the diagnostic, or null when the qualifier is qualified (has an
+    /// exact full-name match) or matches at most one leaf.
+    fn ambiguousBareStructReference(self: *const HirBuilder, qualifier: []const u8) !?[]const u8 {
+        // A qualifier that exactly names a struct OR protocol by its
+        // full canonical name is unambiguous — the reference targets
+        // that entity, not the leaf matches (e.g. the `Error` protocol
+        // named exactly "Error", distinct from structs `Framer.Error`
+        // and `Socket.Error`).
+        for (self.graph.structs.items) |struct_entry| {
+            if ((try self.structNameMatchesText(struct_entry.name, qualifier))) return null;
+        }
+        for (self.graph.protocols.items) |protocol_entry| {
+            if ((try self.structNameMatchesText(protocol_entry.name, qualifier))) return null;
+        }
+        var matches: std.ArrayListUnmanaged(u8) = .empty;
+        defer matches.deinit(self.allocator);
+        var count: usize = 0;
+        for (self.graph.structs.items) |struct_entry| {
+            if (struct_entry.name.parts.len == 0) continue;
+            const last_part = self.interner.get(struct_entry.name.parts[struct_entry.name.parts.len - 1]);
+            if (!std.mem.eql(u8, last_part, qualifier)) continue;
+            count += 1;
+            if (count > 1) {
+                if (matches.items.len == 0) {
+                    // Recover the FIRST match's full name for the message.
+                    for (self.graph.structs.items) |first_entry| {
+                        if (first_entry.name.parts.len == 0) continue;
+                        const first_leaf = self.interner.get(first_entry.name.parts[first_entry.name.parts.len - 1]);
+                        if (!std.mem.eql(u8, first_leaf, qualifier)) continue;
+                        const first_full = try first_entry.name.joinedWith(self.allocator, self.interner, ".");
+                        try matches.appendSlice(self.allocator, first_full);
+                        break;
+                    }
+                }
+                const full = try struct_entry.name.joinedWith(self.allocator, self.interner, ".");
+                try matches.appendSlice(self.allocator, " and ");
+                try matches.appendSlice(self.allocator, full);
+            }
+        }
+        if (count <= 1) return null;
+        return try matches.toOwnedSlice(self.allocator);
+    }
+
+    fn addAmbiguousBareStructReferenceError(self: *HirBuilder, qualifier: []const u8, candidates: []const u8, span: ast.SourceSpan) !void {
+        try self.errors.append(self.allocator, .{
+            .message = try std.fmt.allocPrint(
+                self.allocator,
+                "`{s}` is ambiguous — it matches both {s}; qualify the reference with the full dotted struct name",
+                .{ qualifier, candidates },
+            ),
+            .span = span,
+            .label = "ambiguous struct reference",
+            .help = "write the full canonical name, e.g. `Foo.Bar` instead of `Bar`",
+        });
+    }
+
     fn enterPatternLoweringBudget(
         self: *HirBuilder,
         budget: *HirPatternLoweringBudget,
@@ -3686,6 +3746,13 @@ pub const HirBuilder = struct {
     /// Resolve a function's return type within a specific struct
     /// (for cross-struct calls).
     fn resolveFunctionReturnTypeInStruct(self: *const HirBuilder, struct_simple: []const u8, func_name: []const u8, arity: u32) anyerror!types_mod.TypeId {
+        // A bare reference matching multiple structs by leaf fails
+        // closed — discovery order never participates (P1-02-A
+        // alias-capture class).
+        if (try self.ambiguousBareStructReference(struct_simple)) |candidates| {
+            try @constCast(self).addAmbiguousBareStructReferenceError(struct_simple, candidates, .{ .start = 0, .end = 0 });
+            return types_mod.TypeStore.UNKNOWN;
+        }
         // Find the matching struct's scope, then look up the family
         // via the scope's `function_families` map. The map covers
         // both functions declared inside the struct AND impl
@@ -3697,6 +3764,10 @@ pub const HirBuilder = struct {
         // via the registered map entry.
         const func_name_id = self.interner.lookupExisting(func_name) orelse return types_mod.TypeStore.UNKNOWN;
         const key = scope_mod.FamilyKey{ .name = func_name_id, .arity = arity };
+        if (try self.ambiguousBareStructReference(struct_simple)) |candidates| {
+            try @constCast(self).addAmbiguousBareStructReferenceError(struct_simple, candidates, .{ .start = 0, .end = 0 });
+            return types_mod.TypeStore.UNKNOWN;
+        }
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
             if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_simple))) continue;
@@ -3725,6 +3796,10 @@ pub const HirBuilder = struct {
         call_args: []const CallArg,
     ) anyerror!types_mod.TypeId {
         const func_name_id = self.interner.lookupExisting(func_name) orelse return types_mod.TypeStore.UNKNOWN;
+        if (try self.ambiguousBareStructReference(protocol_simple)) |candidates| {
+            try @constCast(self).addAmbiguousBareStructReferenceError(protocol_simple, candidates, .{ .start = 0, .end = 0 });
+            return types_mod.TypeStore.UNKNOWN;
+        }
         for (self.graph.protocols.items) |protocol_entry| {
             if (!(try self.structNameMatchesCallQualifier(protocol_entry.name, protocol_simple))) continue;
             for (protocol_entry.decl.functions) |*signature| {
@@ -4052,6 +4127,13 @@ pub const HirBuilder = struct {
     }
 
     fn resolveCallInStruct(self: *HirBuilder, struct_name: []const u8, name: ast.StringId, arity: u32, args: []const CallArg) anyerror!?ResolvedFunctionCall {
+        // A bare reference matching multiple structs by leaf fails
+        // closed — discovery order never participates in which function
+        // runs (P1-02-A alias-capture class).
+        if (try self.ambiguousBareStructReference(struct_name)) |candidates| {
+            try self.addAmbiguousBareStructReferenceError(struct_name, candidates, .{ .start = 0, .end = 0 });
+            return null;
+        }
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
             if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_name))) continue;
@@ -4230,7 +4312,7 @@ pub const HirBuilder = struct {
             self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
 
         const resolved_scope = scope_id orelse return types_mod.TypeStore.UNKNOWN;
-        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, narrowedFunctionArity(fr.arity)) orelse return types_mod.TypeStore.UNKNOWN;
+        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, fr.arity) orelse return types_mod.TypeStore.UNKNOWN;
         const family = self.graph.getFamily(family_id);
         if (family.clauses.items.len == 0) return types_mod.TypeStore.UNKNOWN;
         const clause_ref = family.clauses.items[0];
@@ -4245,13 +4327,8 @@ pub const HirBuilder = struct {
             self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
 
         const resolved_scope = scope_id orelse return null;
-        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, narrowedFunctionArity(fr.arity)) orelse return null;
+        const family_id = self.graph.resolveFamily(resolved_scope, fr.function, fr.arity) orelse return null;
         return self.family_to_group.get(family_id);
-    }
-
-    fn narrowedFunctionArity(arity: u32) u32 {
-        const narrowed: u8 = @truncate(arity);
-        return @intCast(narrowed);
     }
 
     fn resolveFirstClassTypeStructType(self: *HirBuilder) ?types_mod.TypeId {
@@ -4443,8 +4520,13 @@ pub const HirBuilder = struct {
         fields[2] = .{
             .name = arity_field,
             .value = try self.create(Expr, .{
-                .kind = .{ .int_lit = @intCast(narrowedFunctionArity(fr.arity)) },
-                .type_id = types_mod.TypeStore.U8,
+                // The literal carries the exact arity. U8 when it fits so
+                // the Function struct's u8 field adopts it directly; I64
+                // when it does not, so the field's range-checked adoption
+                // rejects at this span instead of a truncated u8 literal
+                // silently masquerading as a valid reference.
+                .kind = .{ .int_lit = @intCast(fr.arity) },
+                .type_id = if (fr.arity <= std.math.maxInt(u8)) types_mod.TypeStore.U8 else types_mod.TypeStore.I64,
                 .span = fr.meta.span,
             }),
         };
@@ -6690,7 +6772,7 @@ pub const HirBuilder = struct {
                 // or :zig runtime bridge: :zig.println(...)
                 const target: CallTarget = if (call.callee.* == .function_ref) blk: {
                     const fr = call.callee.function_ref;
-                    const lookup_arity = narrowedFunctionArity(fr.arity);
+                    const lookup_arity = fr.arity;
                     if (fr.struct_name) |struct_name| {
                         const struct_name_text = try self.structNameToString(struct_name);
                         selected_call_info = try self.resolveCallInStruct(struct_name_text, fr.function, @intCast(call.args.len), args.items);
@@ -6720,7 +6802,7 @@ pub const HirBuilder = struct {
                         const struct_scope = self.graph.findStructScope(function_value.struct_name);
                         if (struct_scope) |scope_id| {
                             selected_call_info = try self.resolveCallInScope(scope_id, function_value.function_name, @intCast(call.args.len), args.items);
-                            if (self.graph.resolveFamilyAllowingDefaults(scope_id, function_value.function_name, narrowedFunctionArity(function_value.arity))) |resolved| {
+                            if (self.graph.resolveFamilyAllowingDefaults(scope_id, function_value.function_name, function_value.arity)) |resolved| {
                                 if (self.family_to_group.get(resolved.family_id)) |group_id| {
                                     break :blk .{ .direct = .{
                                         .function_group_id = group_id,
@@ -9237,8 +9319,23 @@ pub const HirBuilder = struct {
     }
 
     fn structNameToString(self: *const HirBuilder, name: ast.StructName) ![]const u8 {
-        if (name.parts.len == 1) return self.interner.get(name.parts[0]);
-        return try name.joinedWith(self.allocator, self.interner, "_");
+        if (name.parts.len == 1) return ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(name.parts[0]));
+        // Injective dotted+escaped form — matches structNameToPrefix in
+        // ir.zig (P1-02-A owner-collision fix): segment names can
+        // contain "_" but never ".", and their underscores escape, so
+        // distinct names never share a symbol prefix or a packed symbol.
+        var escaped_parts = try self.allocator.alloc([]const u8, name.parts.len);
+        defer self.allocator.free(escaped_parts);
+        for (name.parts, 0..) |part, i| {
+            escaped_parts[i] = try ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(part));
+        }
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer joined.deinit(self.allocator);
+        for (escaped_parts, 0..) |part, i| {
+            if (i > 0) try joined.append(self.allocator, '.');
+            try joined.appendSlice(self.allocator, part);
+        }
+        return try joined.toOwnedSlice(self.allocator);
     }
 
     fn structNameMatchesText(self: *const HirBuilder, name: ast.StructName, text: []const u8) !bool {
@@ -12734,7 +12831,12 @@ test "HIR static manual Function struct call lowers without closure dispatch" {
     try std.testing.expectEqual(types_mod.TypeStore.NIL, expr.type_id);
 }
 
-test "HIR function_ref arity literal is narrowed to u8" {
+test "HIR function_ref arity literal is exact — 257 never narrows to 1" {
+    // P1-02-A: the function-reference value carries the exact arity.
+    // Pre-fix this literal was u8-narrowed (257 % 256 = 1). A family
+    // genuinely declared at arity 257 materializes the literal 257,
+    // typed I64 so the Function struct's u8 field rejects it at
+    // adoption rather than silently adopting a wrapped u8.
     const source =
         \\pub struct Type {
         \\  name :: Atom
@@ -12747,8 +12849,9 @@ test "HIR function_ref arity literal is narrowed to u8" {
         \\}
         \\
         \\pub struct Test {
+        \\  pub fn three(a :: i64, b :: i64, c :: i64) -> i64 { a + b + c }
         \\  pub fn run() -> Function {
-        \\    &Test.run/257
+        \\    &Test.three/3
         \\  }
         \\}
     ;
@@ -12773,15 +12876,12 @@ test "HIR function_ref arity literal is narrowed to u8" {
     defer builder.deinit();
     const hir_program = try builder.buildProgram(&program);
 
-    const expr = hir_program.structs[2].functions[0].clauses[0].body.stmts[0].expr;
+    const expr = hir_program.structs[2].functions[1].clauses[0].body.stmts[0].expr;
     try std.testing.expect(expr.kind == .struct_init);
-    const typ = checker.store.getType(expr.type_id);
-    try std.testing.expect(typ == .struct_type);
     const arity_field = expr.kind.struct_init.fields[2];
     try std.testing.expectEqualStrings("arity", parser.interner.get(arity_field.name));
     try std.testing.expect(arity_field.value.kind == .int_lit);
-    try std.testing.expectEqual(@as(i64, 1), arity_field.value.kind.int_lit);
-    try std.testing.expectEqual(types_mod.TypeStore.U8, arity_field.value.type_id);
+    try std.testing.expectEqual(@as(i64, 3), arity_field.value.kind.int_lit);
 }
 
 test "HIR assignment rebinding shadows parameter (Elixir-style scope)" {

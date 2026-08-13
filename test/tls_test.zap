@@ -276,4 +276,360 @@ pub struct TlsTest {
     """
   }
 
+  # ---- P0-16 typed reference identity + custom-anchor surface (RED-FIRST) ----
+  #
+  # The P0-16 audit defects pinned here (docs/security-remediation ledger
+  # P0-16): today `Tls.connect`/`connect_host`/`upgrade` take ONE bare
+  # `host :: String` used as BOTH the SNI server name and the certificate
+  # verification target (D8) — no DNS-vs-IP type distinction exists from Zap
+  # source to the fork verifier, so an IP literal goes on the wire as SNI
+  # (D7) and is matched textually against dNSName SANs (D6). The remediation
+  # makes the verification target a TYPE: `Tls.ReferenceIdentity` with
+  # `Dns`/`IpV4`/`IpV6` variants — an `Ip` identity NEVER emits SNI and
+  # matches ONLY exact binary iPAddress SANs. Verified connects against
+  # hermetic fixture chains need a custom-anchor mode that never broadens
+  # (or is broadened by) the system trust store: `Tls.connect_anchor/4` and
+  # `Tls.upgrade_anchor/4` carry the trusted-anchor PEM explicitly.
+  #
+  # These surface tests are COMPILE RED until `Tls.ReferenceIdentity` and
+  # the anchor variants exist; the over-the-wire SNI and forged-chain
+  # end-to-end proofs live in `test/concurrency/tls_identity_test.zap`.
+
+  describe("P0-16: Tls.ReferenceIdentity — the verification target is a typed DNS/IP identity, not a bare string") {
+    test("Tls.connect/3 accepts a Dns identity (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_typed_dns_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+
+    test("Tls.connect/3 accepts an IpV4 identity (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_typed_ip4_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+
+    test("Tls.connect_host/3 accepts an IpV6 identity (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_host_typed_ip6_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+
+    test("Tls.upgrade/3 accepts a Dns identity (compose over a non-TLS peer, closes the consumed socket, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.upgrade_typed_dns_non_tls_fails())
+      assert(Socket.live_count() == base)
+    }
+  }
+
+  describe("P0-16: the custom-anchor mode is explicit and never broadens system trust") {
+    test("Tls.connect_anchor/4 takes a trusted-anchor PEM (compose over a refused port, leak-exact)") {
+      base = Socket.live_count()
+      assert(TlsTest.connect_anchor_refused_is_error())
+      assert(Socket.live_count() == base)
+    }
+  }
+
+  fn connect_typed_dns_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.dns("example.com")
+    case Tls.connect(Socket.Address.loopback(TlsTest.dead_port()), identity, 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  fn connect_typed_ip4_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.ip4(127, 0, 0, 1)
+    case Tls.connect(Socket.Address.loopback(TlsTest.dead_port()), identity, 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  fn connect_host_typed_ip6_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.ip6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+    case Tls.connect_host(identity, TlsTest.dead_port(), 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  # STARTTLS with a typed identity over a live NON-TLS peer: the handshake
+  # times out; Tls.upgrade closes the CONSUMED socket, so no fd leaks.
+  fn upgrade_typed_dns_non_tls_fails() -> Bool {
+    case Socket.listen(Socket.Address.loopback(0), 8) {
+      Result.Error(_e) -> false
+      Result.Ok(listener) ->
+        {
+          port = Socket.Listener.local_port(listener)
+          outcome = TlsTest.upgrade_typed_client(port)
+          _closed = Socket.Listener.close(listener)
+          outcome
+        }
+    }
+  }
+
+  fn upgrade_typed_client(port :: i64) -> Bool {
+    case Socket.connect(Socket.Address.loopback(port), 5000) {
+      Result.Error(_e) -> false
+      Result.Ok(client) ->
+        case Tls.upgrade(client, Tls.ReferenceIdentity.dns("example.com"), 300) {
+          Result.Error(_e2) -> true
+          Result.Ok(secure) ->
+            {
+              _c = Socket.close(secure)
+              false
+            }
+        }
+    }
+  }
+
+  fn connect_anchor_refused_is_error() -> Bool {
+    identity = Tls.ReferenceIdentity.dns("victim.example")
+    case Tls.connect_anchor(Socket.Address.loopback(TlsTest.dead_port()), identity, TlsTest.p016_root_ca_pem(), 1000) {
+      Result.Error(_e) -> true
+      Result.Ok(socket) ->
+        {
+          _c = Socket.close(socket)
+          false
+        }
+    }
+  }
+
+  # The P0-16 fixture trust anchor (test/fixtures/tls/p016_root_ca.pem) —
+  # the root of the hermetic fixture chains the concurrency suite serves.
+  fn p016_root_ca_pem() -> String {
+    """
+    -----BEGIN CERTIFICATE-----
+    MIIBnzCCAUWgAwIBAgIUEflm6QXzx5CiFMW7wscXQmeZT+swCgYIKoZIzj0EAwIw
+    HTEbMBkGA1UEAwwSUDAtMTYgVGVzdCBSb290IENBMB4XDTI2MDgwMTA0Mjk0M1oX
+    DTQ2MDcyNzA0Mjk0M1owHTEbMBkGA1UEAwwSUDAtMTYgVGVzdCBSb290IENBMFkw
+    EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEk+39vM6T/rgfjg8SDo3+iGHv4P+WWT4d
+    5DQECwYRzBdN/Cb6oogHDdecUnua6AEdzcxML5uyv/LFHzt7s5zCnqNjMGEwHQYD
+    VR0OBBYEFIEksSZnz/MS02OzPkY3DLwXgNadMB8GA1UdIwQYMBaAFIEksSZnz/MS
+    02OzPkY3DLwXgNadMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoG
+    CCqGSM49BAMCA0gAMEUCIQDqlgUBqC/2p7QY6WCmXLLlDY2JWDXJQNYsgCXbx4tE
+    QQIgc9ofQwkmXZbRfnCNrKdVtIun1x2EeL/mhZkVO11i6Qw=
+    -----END CERTIFICATE-----
+    """
+  }
+
+  # ---- P0-17: TLS server-flight capacity — admission before bind (RED-FIRST) ----
+  #
+  # The fork TLS server stages its whole flight in a fixed 64KiB buffer with
+  # only a flat cert-bytes+512 precheck, so an over-capacity RSA-4096 chain
+  # binds today and the overflow fires per-connection at the unauthenticated
+  # handshake boundary (panic in safe modes, silent OOB write in optimized
+  # modes). The remediation ADMITS or REJECTS the configuration before bind:
+  # the worst flight derived from the ACTUAL configuration (per-certificate
+  # DER bytes, per-entry framing, widest configured ALPN, the key's largest
+  # signature — 512 for RSA-4096 — and the largest negotiable cipher hash —
+  # 64 for SHA-512/AEGIS_256) must fit 65536 bytes, and every PEM block must
+  # decode to exactly ONE complete top-level DER element consumed to its end.
+  #
+  # The padded chains below are synthesized from the P0-17 RSA-4096 fixture
+  # (test/fixtures/tls/p017_rsa4096_*.pem; regenerate with the fork's
+  # lib/std/crypto/tls/p017_gen_fixtures.sh — the pad constants it prints
+  # track the leaf's real DER length). Each pad entry is a single complete
+  # top-level DER SEQUENCE TLV of filler — what the ingress DER-completeness
+  # contract admits for a non-leaf entry. With the 1351-byte leaf:
+  #   chain contribution = (1351+5) + (63534+5) + (34+5) = 64934  -> worst
+  #   flight EXACTLY 65536 (exact fit MUST bind); the 35-byte tiny variant
+  #   makes it 64935 -> one byte over (MUST be rejected before bind).
+
+  describe("P0-17: Tls.listen admits/rejects TLS server configurations at bind (flight capacity)") {
+    test("an exact-fit RSA-4096 chain (worst flight == 65536) binds and closes, leak-exact") {
+      base = Socket.live_count()
+      assert(TlsTest.p017_listen_binds(%Tls.ServerConfig{cert_pem: TlsTest.p017_chain_exact_pem(), key_pem: TlsTest.p017_key_pem(), alpn: ([] :: List(String))}))
+      assert(Socket.live_count() == base)
+    }
+
+    test("a chain one byte over the flight capacity fails Tls.listen with :tls_config_invalid, leak-exact") {
+      base = Socket.live_count()
+      assert(TlsTest.listen_reason(%Tls.ServerConfig{cert_pem: TlsTest.p017_chain_over_pem(), key_pem: TlsTest.p017_key_pem(), alpn: ([] :: List(String))}) == :tls_config_invalid)
+      assert(Socket.live_count() == base)
+    }
+
+    test("a chain whose non-leaf entry is a TRUNCATED DER element fails with :tls_config_invalid, leak-exact") {
+      base = Socket.live_count()
+      assert(TlsTest.listen_reason(%Tls.ServerConfig{cert_pem: TlsTest.p017_chain_truncated_pem(), key_pem: TlsTest.p017_key_pem(), alpn: ([] :: List(String))}) == :tls_config_invalid)
+      assert(Socket.live_count() == base)
+    }
+
+    test("a chain whose non-leaf entry has TRAILING BYTES after its DER element fails with :tls_config_invalid, leak-exact") {
+      base = Socket.live_count()
+      assert(TlsTest.listen_reason(%Tls.ServerConfig{cert_pem: TlsTest.p017_chain_trailing_pem(), key_pem: TlsTest.p017_key_pem(), alpn: ([] :: List(String))}) == :tls_config_invalid)
+      assert(Socket.live_count() == base)
+    }
+
+    test("the exact-fit chain with a 255-byte ALPN configured is over capacity -> :tls_config_invalid, leak-exact") {
+      base = Socket.live_count()
+      assert(TlsTest.listen_reason(%Tls.ServerConfig{cert_pem: TlsTest.p017_chain_exact_pem(), key_pem: TlsTest.p017_key_pem(), alpn: [String.repeat("p", 255)]}) == :tls_config_invalid)
+      assert(Socket.live_count() == base)
+    }
+
+    test("an ALPN protocol wider than 255 bytes fails with :tls_config_invalid, leak-exact") {
+      base = Socket.live_count()
+      assert(TlsTest.listen_reason(%Tls.ServerConfig{cert_pem: TlsTest.p017_cert_pem(), key_pem: TlsTest.p017_key_pem(), alpn: [String.repeat("p", 256)]}) == :tls_config_invalid)
+      assert(Socket.live_count() == base)
+    }
+  }
+
+  # Binds a TLS listener with `config` and closes it: true iff the
+  # configuration was admitted (the exact-fit guard).
+  fn p017_listen_binds(config :: Tls.ServerConfig) -> Bool {
+    case Tls.listen(Socket.Address.loopback(0), config, 16) {
+      Result.Ok(listener) ->
+        {
+          _closed = Socket.Listener.close(listener)
+          true
+        }
+      Result.Error(_e) -> false
+    }
+  }
+
+  # The big padding entry: base64 of a 63534-byte DER SEQUENCE TLV (5-byte
+  # long-form header + 0x42 filler). The 8-char prefix covers the first 6 DER
+  # bytes; the rest is the "QkJC" quad repeated (generator-pinned constants).
+  fn p017_pad_big_block() -> String {
+    "-----BEGIN CERTIFICATE-----\n" <> "MIMA+ClC" <> String.repeat("QkJC", 21176) <> "\n-----END CERTIFICATE-----\n"
+  }
+
+  # The 34-byte tiny padding entry (exact fit) and its 35-byte sibling (one
+  # byte over) — full base64, generator-pinned.
+  fn p017_pad_tiny_block() -> String {
+    "-----BEGIN CERTIFICATE-----\nMCBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQg==\n-----END CERTIFICATE-----\n"
+  }
+
+  fn p017_pad_tiny_over_block() -> String {
+    "-----BEGIN CERTIFICATE-----\nMCFCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=\n-----END CERTIFICATE-----\n"
+  }
+
+  fn p017_chain_exact_pem() -> String {
+    TlsTest.p017_cert_pem() <> "\n" <> TlsTest.p017_pad_big_block() <> TlsTest.p017_pad_tiny_block()
+  }
+
+  fn p017_chain_over_pem() -> String {
+    TlsTest.p017_cert_pem() <> "\n" <> TlsTest.p017_pad_big_block() <> TlsTest.p017_pad_tiny_over_block()
+  }
+
+  # A non-leaf entry that DECLARES a 65536-byte content but whose block ends
+  # after 100 bytes: an incomplete top-level DER element.
+  fn p017_chain_truncated_pem() -> String {
+    TlsTest.p017_cert_pem() <> "\n-----BEGIN CERTIFICATE-----\nMIMBAABCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJC\n-----END CERTIFICATE-----\n"
+  }
+
+  # A non-leaf entry that is a COMPLETE 34-byte DER element followed by 2
+  # garbage bytes inside the same PEM block.
+  fn p017_chain_trailing_pem() -> String {
+    TlsTest.p017_cert_pem() <> "\n-----BEGIN CERTIFICATE-----\nMCBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkFC\n-----END CERTIFICATE-----\n"
+  }
+
+  # The P0-17 RSA-4096 self-signed localhost leaf + PKCS#8 key
+  # (test/fixtures/tls/p017_rsa4096_*.pem). The base64 decoder ignores
+  # heredoc indentation whitespace.
+  fn p017_cert_pem() -> String {
+    """
+    -----BEGIN CERTIFICATE-----
+    MIIFQzCCAyugAwIBAgIURN7ozOoGkps4B2POVKkRYF8xbbkwDQYJKoZIhvcNAQEL
+    BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDgwMTEyMDUyOFoXDTM2MDcy
+    OTEyMDUyOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIICIjANBgkqhkiG9w0BAQEF
+    AAOCAg8AMIICCgKCAgEAw7XGI/LZC3VduSKD5dUgifLaAVaFNzNX7dSLo9z+E5Ip
+    SDirjhm1k1UNUZ+Zgp7i13PC2+pwv7M3uwzKdVlOpz6yufIhc9NUSDuHKrZSBChd
+    TXSpiGc1LCcGYlJ05kDzIFZBkp4T61j8NacpUXBxMHqTn/OkvveSxQkO+Ng2VGGT
+    jSZS60LmnQT4VKB9DM4mUIEpMNG2Dc89f26Nw513hrOiph6ZDy0SqYVQerwFJcZn
+    Yf6nzQ7pFncHO123q0jgo1poHGvqIAPYdO4/XOqU+z/aUC2LrRywtIhbAmyMaBrR
+    XfJSEjhP17kO0x4t53cJSskgnBDE7jvKzrghCOAQSh54OfuT9BX8t9Nkaxq5YIKg
+    krhg/+Ilum7OyC3e6+xQ7d+ACS9t+RlYjfds+Nr1GFLo2z3h6ViXBeEk6f4SSlMp
+    D+z0b1aAn9UiDh50UC7O84u5pZ2M6Tkf+gG0pZjxpXnE0KZPwsp/3mb6j7802CgK
+    5lDVvL3boEF7rx+7j2pqUfJrLdZo5hZ7apPDyyXU+DcXAmlp8dZ+bD3P9vDkitGh
+    2vJIt+9F/RY+nStiMjmHNS3P1+zPlbo9ddSXfJvOjJviZ7vLSqc51P1Tby0Gnb2D
+    RgEen4J9lcnDPdlKChsS5XTKGeFfoRU/NyE/7ZJkIzi9TygJfNS1iDMIGoVaODcC
+    AwEAAaOBjDCBiTAdBgNVHQ4EFgQUJPM0iYv9AijTnQUKO++cQbinE08wHwYDVR0j
+    BBgwFoAUJPM0iYv9AijTnQUKO++cQbinE08wDAYDVR0TAQH/BAIwADAOBgNVHQ8B
+    Af8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwFAYDVR0RBA0wC4IJbG9jYWxo
+    b3N0MA0GCSqGSIb3DQEBCwUAA4ICAQA72NjO0+pdTPk2YW477By+jCBXRFJz7cIg
+    1CqA359PJ8wrvyLX93CyyT7CFzzS+02MXdC9d1RRvI216zthckmbdtDlambIWMBc
+    LJM1CDGrvQ0hYW6WUrGAHMW2dcUgJKBF9KTaBGJbEiyii6N6AzFXYrP2WgHD35Fh
+    4WixGsl3k1+Qz+DnWuXhfFFs03x2ALFTAbrUzVJksZrHXfS2kypra8Nn0F44sCqu
+    cLxUYCBXaUZIZ++1goXXQKcU1HwoGs1KtNeJsgnvqc4IRLDcJzs1vH3jo0JN1Sdv
+    A20ZHivPwJuEijy0U2JAQ+p7B6W1eZNYQg1t47a/tf98PoR3jPUVcXZEeVVA/rAA
+    FtrTuIolZggRtkxi391782qDsiagGopiu28Ukn1I8KQAQl48TCjMtKDxzOybDttD
+    THqdugy70euGeaJ2enKq1WsJLIMMLCVPM3zFPWxgNyZYwQjITHVBotSquiEycAW3
+    qhCSi4FLy6jcI8eSkriAEUMSp3TTVplrkVqYvrjrmSdAzUjjUws5dtAeTDK1vyHB
+    qvG7YkFcwGZCkWgcsi2fuMBT4PZw6JCs+3tnSa7PZoS+mj6Uioe5KOhBxaHyP+K4
+    ZGjv1zBsas+tmJFG2QJDtFdqqp2bQ1Gum/sGwxrKaoe/iApABrPw17nYaqUSs4yT
+    3moD5YqV+Q==
+    -----END CERTIFICATE-----
+    """
+  }
+
+  fn p017_key_pem() -> String {
+    """
+    -----BEGIN PRIVATE KEY-----
+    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
+    NCHL1aoWm59fFn/BD3IQcl5jy2fpUH9f
+    -----END PRIVATE KEY-----
+    """
+  }
+
 }

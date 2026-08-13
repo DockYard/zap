@@ -46,6 +46,18 @@
 //! the child either survives or dies with a different message, and the
 //! parent test fails.
 //!
+//! A tenth guard pins the P0-12 cross-init leak oracle: the runtime's
+//! observability store slots must still hold a PREVIOUS cycle's
+//! still-retained store when the next `zap_proc_runtime_init` runs, so
+//! `createObservabilityStores`'s assertion fires instead of the init
+//! path silently orphaning the leaked store (the detached-handle leak
+//! only driver-thread test code can produce — Zap captures always drain
+//! at process teardown). The child captures a detached snapshot, deinits
+//! (the retained store survives self-free, its global slot non-null),
+//! then re-inits: the assertion must kill the child.
+//! `std.debug.assert` compiles out under ReleaseFast/ReleaseSmall, so
+//! the guard test skips where the oracle structurally does not exist.
+//!
 //! ## Dispatch discipline (how a child finds its scenario)
 //!
 //! Every guard test checks the environment variable FIRST: in a child it
@@ -74,6 +86,7 @@ const process_module = @import("process.zig");
 const pid_table_module = @import("pid_table.zig");
 const envelope_pool_module = @import("envelope_pool.zig");
 const signal_module = @import("signal.zig");
+const abi_module = @import("abi.zig");
 
 const testing = std.testing;
 
@@ -113,6 +126,7 @@ const GuardScenario = enum {
     signal_envelope_oom,
     signal_link_node_oom,
     signal_monitor_node_oom,
+    observability_store_leak_reinit,
 };
 
 /// Whether this OS can run the child-process harness (same support set
@@ -183,6 +197,19 @@ test "PanicGuard: monitor-set node OOM panics instead of silently disarming the 
     try expectGuardPanic(
         .signal_monitor_node_oom,
         scheduler_module.monitor_node_oom_panic_message,
+    );
+}
+
+test "PanicGuard: runtime re-init with a leaked observability store trips the init assertion (P0-12)" {
+    // The leak oracle is `std.debug.assert` teeth — compiled out under
+    // ReleaseFast/ReleaseSmall, where the scenario would run to
+    // completion and fail spuriously.
+    if (comptime builtin.mode == .ReleaseFast or builtin.mode == .ReleaseSmall) {
+        return error.SkipZigTest;
+    }
+    try expectGuardPanic(
+        .observability_store_leak_reinit,
+        "reached unreachable code",
     );
 }
 
@@ -501,6 +528,24 @@ fn runGuardScenario(scenario: GuardScenario) void {
             std.heap.page_allocator,
             page_payload_seam,
         ),
+        // P0-12 cross-init leak oracle: a detached (driver-thread)
+        // capture has no owner ledger, so nothing releases the retain at
+        // deinit — the store survives self-free with its global slot
+        // still non-null. The next init MUST trip the
+        // `createObservabilityStores` assertion (std.debug.assert →
+        // "reached unreachable code"); reaching the trailing panic means
+        // an init path pre-cleared the slot and silently orphaned the
+        // leaked store.
+        .observability_store_leak_reinit => {
+            if (abi_module.runtimeInitForTest() != abi_module.ZapProcStatus.ok) {
+                @panic("panic-guard harness: runtime init failed");
+            }
+            if (abi_module.introspectCaptureDetachedForTest() == 0) {
+                @panic("panic-guard harness: detached capture failed");
+            }
+            abi_module.runtimeDeinitForTest();
+            _ = abi_module.runtimeInitForTest();
+        },
     }
     @panic("panic-guard scenario ran to completion — the guard under test was removed");
 }

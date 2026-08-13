@@ -1,0 +1,253 @@
+P0-14 round 8 — regenerated 2026-08-07T20:09:32Z
+aarch64-macos, ReleaseFast, -fstack-check, fork compiler 0.16.0
+harness: src/runtime/concurrency/p014_rss_measure.zig at Zap commit 9ff800c (pre-commit working tree)
+
+PROVENANCE. These are THREE FRESH runs of the round-8 harness, executed for
+this file — they are not the round-6 runs relabelled. The previous version of
+this file opened "P0-14 round 6 — regenerated ..." while the ledger cited it as
+a round-7 artifact; that mismatch is corrected by re-running rather than by
+re-stamping, so the header and the rows below describe the same execution.
+
+WHAT ROUND 8 CHANGES IN THE SWEEP. The region sweep's "vs model" column was a
+one-sided marker, `median > model + 4 pages ? "OVER" : "within"`. It could only
+fire when the model UNDER-predicted, so every point where the model
+OVER-predicted printed "within" regardless of magnitude — including 256 KiB /
+ws=16, where the model exceeds the measurement by SEVEN page quanta. On the
+strength of that marker the ledger's RSS-03 verdict claimed the bound was
+"within one page-quantum of every one of the 16 measured points", which is
+false at 14 of them. The column is now the SIGNED residual in bytes and page
+quanta, and the two-sided envelope is COMPUTED from the run's own points and
+printed beneath the table, so the summary cannot drift from the rows.
+
+THREE independent runs are published rather than one, as in round 6: a single
+run's magnitude must not be stated as settled, and the runs let a reader see
+the cross-process spread alongside the within-run min/median/max.
+
+############################## RUN 1 ##############################
+W0 (shallow, lazy)       n=7  median=147480  min=147480  max=147480
+PROBED (no remediation)  n=7  median=4603928  min=4603928  max=4603928
+REMEDIATED (decommit)    n=7  median=147480  min=147480  max=147480
+
+ratios vs W0 median (147480 bytes):
+  PROBED     4603928 bytes  31.22x
+  REMEDIATED 147480 bytes  1.00x
+
+--------------------------------------------------------------------------
+REGION SWEEP — retained BYTES under the SHIPPING policy
+
+DECOMMIT_HOT_RESERVE = 2. At a working set AT OR BELOW it the policy
+decommits nothing, so a probed tenant's committed frame is retained for
+the lifetime of the cache entry. Those rows are the residual this design
+carries, published in bytes rather than as a ratio against a favourable
+baseline.
+
+ROUND 6 raises the sample count to 7 PAIRED INTERLEAVED samples per
+point and publishes median / min / max for the SHIPPING arm, matching the
+dispersion discipline the RSS headline block already used. The round-5
+sweep called measureArmAt exactly ONCE per point while the program
+mandates >= 5, so a 16408-byte residual was fitted to a model without any
+way to tell it from noise.
+
+The MODEL column is round 6's corrected bound
+  min(cached, DECOMMIT_HOT_RESERVE) x committed_depth + cached x page
+evaluated per point. Round 5 wrote the first term as
+DECOMMIT_HOT_RESERVE x depth unconditionally and called the fit exact at
+all 16 points; at ws=1 the cache holds ONE stack, so that form
+over-predicts by a whole 557056 B frame. The exactness claim is RETRACTED
+and ws=1 is published here rather than elided.
+
+ROUND 8 replaces the pass/fail 'vs model' marker with the SIGNED
+RESIDUAL (measured - model) in bytes and in page quanta, per point.
+The round-7 marker tested only `median > model + 4 pages`, so it was
+blind to OVER-prediction: a point where the model exceeded the
+measurement by seven quanta still printed 'within'. Read the sign:
+  negative = the model OVER-predicts (it is a conservative bound here)
+  positive = the model UNDER-predicts (measured residency exceeds it)
+The model is NOT a one-quantum fit, in either direction. The TWO-SIDED
+envelope is COMPUTED FROM THIS RUN'S OWN POINTS and printed below the
+table — it is not asserted in this header, precisely so it cannot go
+stale against the numbers underneath it the way round 7's fit claim
+did. The UNDER-prediction side is the one a residency bound lives or
+dies on; the over-prediction side is slack, published rather than
+hidden.
+
+  stack size   working set        W0 bytes   PROBED bytes   SHIPPING med      min      max      MODEL   decommits    residual  quanta
+      262144             1           16384         262144         262144   262144   262144     278528           0       -16384    -1.00
+      262144             2           32768         524288         524288   524288   524288     557056           0       -32768    -2.00
+      262144             3           32768         524288         524288   524288   524288     557056           1       -32768    -2.00
+      262144             4           32768         524288         524288   524288   524288     557056           2       -32768    -2.00
+      262144             6           49152         786432         524288   524288   524288     573440           4       -49152    -3.00
+      262144             8           81944        1064984         540696   540696   540696     589824           6       -49128    -3.00
+      262144            12          114712        1589272         540696   540696   540696     622592          10       -81896    -5.00
+      262144            16          147480        2113560         540696   540696   540696     655360          14      -114664    -7.00
+     1048576             1           16384         573440         573440   573440   573440     573440           0           +0     0.00
+     1048576             2           49176        1163288        1163288  1163288  1163288    1146880           0       +16408     1.00
+     1048576             3           49176        1163288        1163288  1163288  1163288    1146880           1       +16408     1.00
+     1048576             4           49176        1163288        1163288  1163288  1163288    1146880           2       +16408     1.00
+     1048576             6           65560        1736728        1179672  1179672  1179672    1163264           4       +16408     1.00
+     1048576             8           98352        2326576        1212464  1212464  1212464    1179648           6       +32816     2.00
+     1048576            12          131120        3473456        1245232  1245232  1245232    1212416          10       +32816     2.00
+     1048576            16          147480        4603928        1261592  1261592  1261592    1245184          14       +16408     1.00
+
+RESIDUAL ENVELOPE over 16 measured points (page = 16384 B), derived from
+the rows above, NOT asserted:
+  worst UNDER-prediction (measured exceeds model):      +32816 B  2.00 quanta
+  worst OVER-prediction  (model exceeds measured):     +114664 B  7.00 quanta
+  points where the model is exact:                           1
+
+The under-prediction figure is the one that bounds residency. The
+over-prediction figure is slack — the model is conservative there —
+and is published so no reader mistakes the bound for a tight fit.
+
+############################## RUN 2 ##############################
+W0 (shallow, lazy)       n=7  median=163888  min=163888  max=163888
+PROBED (no remediation)  n=7  median=4620336  min=4620336  max=4620336
+REMEDIATED (decommit)    n=7  median=163888  min=163888  max=163888
+
+ratios vs W0 median (163888 bytes):
+  PROBED     4620336 bytes  28.19x
+  REMEDIATED 163888 bytes  1.00x
+
+--------------------------------------------------------------------------
+REGION SWEEP — retained BYTES under the SHIPPING policy
+
+DECOMMIT_HOT_RESERVE = 2. At a working set AT OR BELOW it the policy
+decommits nothing, so a probed tenant's committed frame is retained for
+the lifetime of the cache entry. Those rows are the residual this design
+carries, published in bytes rather than as a ratio against a favourable
+baseline.
+
+ROUND 6 raises the sample count to 7 PAIRED INTERLEAVED samples per
+point and publishes median / min / max for the SHIPPING arm, matching the
+dispersion discipline the RSS headline block already used. The round-5
+sweep called measureArmAt exactly ONCE per point while the program
+mandates >= 5, so a 16408-byte residual was fitted to a model without any
+way to tell it from noise.
+
+The MODEL column is round 6's corrected bound
+  min(cached, DECOMMIT_HOT_RESERVE) x committed_depth + cached x page
+evaluated per point. Round 5 wrote the first term as
+DECOMMIT_HOT_RESERVE x depth unconditionally and called the fit exact at
+all 16 points; at ws=1 the cache holds ONE stack, so that form
+over-predicts by a whole 557056 B frame. The exactness claim is RETRACTED
+and ws=1 is published here rather than elided.
+
+ROUND 8 replaces the pass/fail 'vs model' marker with the SIGNED
+RESIDUAL (measured - model) in bytes and in page quanta, per point.
+The round-7 marker tested only `median > model + 4 pages`, so it was
+blind to OVER-prediction: a point where the model exceeded the
+measurement by seven quanta still printed 'within'. Read the sign:
+  negative = the model OVER-predicts (it is a conservative bound here)
+  positive = the model UNDER-predicts (measured residency exceeds it)
+The model is NOT a one-quantum fit, in either direction. The TWO-SIDED
+envelope is COMPUTED FROM THIS RUN'S OWN POINTS and printed below the
+table — it is not asserted in this header, precisely so it cannot go
+stale against the numbers underneath it the way round 7's fit claim
+did. The UNDER-prediction side is the one a residency bound lives or
+dies on; the over-prediction side is slack, published rather than
+hidden.
+
+  stack size   working set        W0 bytes   PROBED bytes   SHIPPING med      min      max      MODEL   decommits    residual  quanta
+      262144             1           16384         262144         262144   262144   262144     278528           0       -16384    -1.00
+      262144             2           32768         524288         524288   524288   524288     557056           0       -32768    -2.00
+      262144             3           32768         524288         524288   524288   524288     557056           1       -32768    -2.00
+      262144             4           32768         524288         524288   524288   524288     557056           2       -32768    -2.00
+      262144             6           49152         786432         524288   524288   524288     573440           4       -49152    -3.00
+      262144             8           81944        1064984         540696   540696   540696     589824           6       -49128    -3.00
+      262144            12          114712        1589272         540696   540696   540696     622592          10       -81896    -5.00
+      262144            16          147480        2113560         540696   540696   540696     655360          14      -114664    -7.00
+     1048576             1           16384         573440         573440   573440   573440     573440           0           +0     0.00
+     1048576             2           49176        1163288        1163288  1163288  1163288    1146880           0       +16408     1.00
+     1048576             3           49176        1163288        1163288  1163288  1163288    1146880           1       +16408     1.00
+     1048576             4           49176        1163288        1163288  1163288  1163288    1146880           2       +16408     1.00
+     1048576             6           65560        1736728        1179672  1179672  1179672    1163264           4       +16408     1.00
+     1048576             8           81944        2310168        1196056  1196056  1196056    1179648           6       +16408     1.00
+     1048576            12          131120        3473456        1245232  1245232  1245232    1212416          10       +32816     2.00
+     1048576            16          163888        4620336        1278000  1278000  1278000    1245184          14       +32816     2.00
+
+RESIDUAL ENVELOPE over 16 measured points (page = 16384 B), derived from
+the rows above, NOT asserted:
+  worst UNDER-prediction (measured exceeds model):      +32816 B  2.00 quanta
+  worst OVER-prediction  (model exceeds measured):     +114664 B  7.00 quanta
+  points where the model is exact:                           1
+
+The under-prediction figure is the one that bounds residency. The
+over-prediction figure is slack — the model is conservative there —
+and is published so no reader mistakes the bound for a tight fit.
+
+############################## RUN 3 ##############################
+W0 (shallow, lazy)       n=7  median=163888  min=163888  max=163888
+PROBED (no remediation)  n=7  median=4620336  min=4620336  max=4620336
+REMEDIATED (decommit)    n=7  median=163888  min=163888  max=163888
+
+ratios vs W0 median (163888 bytes):
+  PROBED     4620336 bytes  28.19x
+  REMEDIATED 163888 bytes  1.00x
+
+--------------------------------------------------------------------------
+REGION SWEEP — retained BYTES under the SHIPPING policy
+
+DECOMMIT_HOT_RESERVE = 2. At a working set AT OR BELOW it the policy
+decommits nothing, so a probed tenant's committed frame is retained for
+the lifetime of the cache entry. Those rows are the residual this design
+carries, published in bytes rather than as a ratio against a favourable
+baseline.
+
+ROUND 6 raises the sample count to 7 PAIRED INTERLEAVED samples per
+point and publishes median / min / max for the SHIPPING arm, matching the
+dispersion discipline the RSS headline block already used. The round-5
+sweep called measureArmAt exactly ONCE per point while the program
+mandates >= 5, so a 16408-byte residual was fitted to a model without any
+way to tell it from noise.
+
+The MODEL column is round 6's corrected bound
+  min(cached, DECOMMIT_HOT_RESERVE) x committed_depth + cached x page
+evaluated per point. Round 5 wrote the first term as
+DECOMMIT_HOT_RESERVE x depth unconditionally and called the fit exact at
+all 16 points; at ws=1 the cache holds ONE stack, so that form
+over-predicts by a whole 557056 B frame. The exactness claim is RETRACTED
+and ws=1 is published here rather than elided.
+
+ROUND 8 replaces the pass/fail 'vs model' marker with the SIGNED
+RESIDUAL (measured - model) in bytes and in page quanta, per point.
+The round-7 marker tested only `median > model + 4 pages`, so it was
+blind to OVER-prediction: a point where the model exceeded the
+measurement by seven quanta still printed 'within'. Read the sign:
+  negative = the model OVER-predicts (it is a conservative bound here)
+  positive = the model UNDER-predicts (measured residency exceeds it)
+The model is NOT a one-quantum fit, in either direction. The TWO-SIDED
+envelope is COMPUTED FROM THIS RUN'S OWN POINTS and printed below the
+table — it is not asserted in this header, precisely so it cannot go
+stale against the numbers underneath it the way round 7's fit claim
+did. The UNDER-prediction side is the one a residency bound lives or
+dies on; the over-prediction side is slack, published rather than
+hidden.
+
+  stack size   working set        W0 bytes   PROBED bytes   SHIPPING med      min      max      MODEL   decommits    residual  quanta
+      262144             1           16384         262144         262144   262144   262144     278528           0       -16384    -1.00
+      262144             2           32768         524288         524288   524288   524288     557056           0       -32768    -2.00
+      262144             3           32768         524288         524288   524288   524288     557056           1       -32768    -2.00
+      262144             4           32768         524288         524288   524288   524288     557056           2       -32768    -2.00
+      262144             6           49152         786432         524288   524288   524288     573440           4       -49152    -3.00
+      262144             8           81944        1064984         540696   540696   540696     589824           6       -49128    -3.00
+      262144            12          114712        1589272         540696   540696   540696     622592          10       -81896    -5.00
+      262144            16          147480        2113560         540696   540696   540696     655360          14      -114664    -7.00
+     1048576             1           16384         573440         573440   573440   573440     573440           0           +0     0.00
+     1048576             2           49176        1163288        1163288  1163288  1163288    1146880           0       +16408     1.00
+     1048576             3           49176        1163288        1163288  1163288  1163288    1146880           1       +16408     1.00
+     1048576             4           49176        1163288        1163288  1163288  1163288    1146880           2       +16408     1.00
+     1048576             6           65560        1736728        1179672  1179672  1179672    1163264           4       +16408     1.00
+     1048576             8           81944        2310168        1196056  1196056  1196056    1179648           6       +16408     1.00
+     1048576            12          114712        3457048        1228824  1228824  1228824    1212416          10       +16408     1.00
+     1048576            16          163888        4620336        1278000  1278000  1278000    1245184          14       +32816     2.00
+
+RESIDUAL ENVELOPE over 16 measured points (page = 16384 B), derived from
+the rows above, NOT asserted:
+  worst UNDER-prediction (measured exceeds model):      +32816 B  2.00 quanta
+  worst OVER-prediction  (model exceeds measured):     +114664 B  7.00 quanta
+  points where the model is exact:                           1
+
+The under-prediction figure is the one that bounds residency. The
+over-prediction figure is slack — the model is conservative there —
+and is published so no reader mistakes the bound for a tight fit.
+

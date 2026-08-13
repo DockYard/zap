@@ -73,6 +73,14 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("zap_socket_io", .{
         .root_source_file = b.path("src/runtime/concurrency/socket_io.zig"),
     });
+    // P0-11: `runtime.zig`'s atom section imports the ONE authoritative
+    // atom interner by name (registered as a sibling struct-source module
+    // of `zap_runtime` for user binaries — `src/zir_backend.zig`). The
+    // host `zig build test` flow compiles `runtime.zig` as part of the
+    // `zap` module, so provide the same module here from the real file.
+    mod.addAnonymousImport("zap_atom_interner", .{
+        .root_source_file = b.path("src/runtime/atom_interner.zig"),
+    });
     // -----------------------------------------------------------------------
     // Setup step: download pre-built deps
     // -----------------------------------------------------------------------
@@ -117,6 +125,21 @@ pub fn build(b: *std.Build) void {
     const run_boundary_guard_tests = b.addRunArtifact(boundary_guard_tests);
     test_step.dependOn(&run_boundary_guard_tests.step);
 
+    // P0-08 reintroduction guard + zero-callers gate (security remediation
+    // Wave 1): the synthetic-source text boundary is deleted outright —
+    // this meta-test scans `src/` for the reparsed-source C-ABI entry, the
+    // text renderers, and the synthetic-source debug dump, and fails the
+    // build if any reappears.
+    const synthetic_source_guard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/synthetic_source_guard_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_synthetic_source_guard_tests = b.addRunArtifact(synthetic_source_guard_tests);
+    test_step.dependOn(&run_synthetic_source_guard_tests.step);
+
     // Test-aggregation regression guard. `src/root.zig`'s `test {}` block is
     // the ONLY thing that pulls a `src/*.zig` module's `test {}` blocks into
     // `zig build test` (a top-level `pub const x = @import(...)` does not). A
@@ -134,6 +157,60 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_aggregation_guard_tests = b.addRunArtifact(test_aggregation_guard_tests);
     test_step.dependOn(&run_test_aggregation_guard_tests.step);
+
+    // P0-11 single-authority guard (spec test T12): the builtin atom
+    // prefix has exactly ONE registration list (`src/runtime/atom_interner.zig`);
+    // this meta-test fails the build if a second builtin-name list or the
+    // deleted divergent table struct ever reappears in `src/runtime.zig`.
+    const atom_interner_guard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/atom_interner_single_authority_guard_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_atom_interner_guard_tests = b.addRunArtifact(atom_interner_guard_tests);
+    test_step.dependOn(&run_atom_interner_guard_tests.step);
+
+    // P0-03 narrowing gate (security remediation Wave 5): every caller-
+    // supplied i64 index/count/start in `src/runtime.zig`'s List seams is
+    // validated in its original signed domain before any narrowing. This
+    // meta-test fails the build if any of the seven pre-fix per-site
+    // `@intCast` narrowing patterns reappears outside the four approved
+    // checked-conversion helpers, or if the uniqueness-rewritten
+    // `set_owned_unchecked` path regains its divergent `@panic` shape.
+    const collection_index_narrowing_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/collection_index_narrowing_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_collection_index_narrowing_gate_tests = b.addRunArtifact(collection_index_narrowing_gate_tests);
+    test_step.dependOn(&run_collection_index_narrowing_gate_tests.step);
+
+    // P0-14 stack-clash gate (security remediation Wave 5): a fiber's
+    // ONLY isolation from its neighbour's live stack is a single
+    // PROT_NONE guard page, and pooled stacks are mapped back-to-back
+    // with zero gap — so the guard holds only while no function can
+    // move SP past it in one step. This gate compiles the concurrency-
+    // kernel unit, disassembles it, and fails the build on any single
+    // SP decrement that exceeds the minimum supported guard length
+    // (4096) — i.e. any prologue that could skip the guard entirely and
+    // store into the adjacent fiber's stack.
+    const fiber_stack_probing_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/fiber_stack_probing_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_fiber_stack_probing_gate_tests = b.addRunArtifact(fiber_stack_probing_gate_tests);
+    // The gate compiles the kernel unit itself, so it needs the running
+    // compiler's path and the build root (its cwd is not guaranteed).
+    run_fiber_stack_probing_gate_tests.setEnvironmentVariable("ZAP_GATE_ZIG_EXE", b.graph.zig_exe);
+    run_fiber_stack_probing_gate_tests.setEnvironmentVariable("ZAP_GATE_REPO_ROOT", b.build_root.path orelse ".");
+    test_step.dependOn(&run_fiber_stack_probing_gate_tests.step);
 
     // Cross-check that the byte-keyed slab pool's layout constants in
     // `src/runtime.zig`'s `TestOnlyArcSlabPool` block agree byte-for-
@@ -184,6 +261,73 @@ pub fn build(b: *std.Build) void {
     });
     const run_error_format_drift_tests = b.addRunArtifact(error_format_drift_tests);
     test_step.dependOn(&run_error_format_drift_tests.step);
+
+    // Ledger sample-floor gate (security remediation, P0-14 round 7):
+    // every performance result the ledger still stands behind — every
+    // row without a `superseded_by` pointer — must carry at least its
+    // program's own `budget.minimum_samples`. Round 6 closed an n=1
+    // measurement harness and left the identical defect standing in the
+    // recorded artifact, which a reader has no way to tell apart from a
+    // sound one. This gate makes that combination fail the build rather
+    // than depend on a reviewer noticing.
+    const ledger_sample_floor_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/ledger_sample_floor_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ledger_sample_floor_gate_tests = b.addRunArtifact(ledger_sample_floor_gate_tests);
+    // The gate opens the ledger by build-root-relative path, so it must
+    // run from the build root rather than from an arbitrary cwd.
+    run_ledger_sample_floor_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
+    test_step.dependOn(&run_ledger_sample_floor_gate_tests.step);
+
+    // Doc measurement drift gate (security remediation, P0-14 round 9):
+    // a shipped measurement table must match the artifact it cites.
+    // Round 8 regenerated `rss-adjudication.txt` and left BOTH residency
+    // tables in `stack_pool.zig` behind — they drifted from the artifact
+    // and contradicted each other at 1 MiB / ws=8 — because nothing in
+    // the tree read that artifact. This gate reads it, and compares the
+    // source doc tables, the ledger's retained-bytes map and the ledger's
+    // prose figures against it, so the next regeneration fails the build
+    // instead of silently re-breaking the same tables.
+    const doc_measurement_drift_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/doc_measurement_drift_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_doc_measurement_drift_gate_tests = b.addRunArtifact(doc_measurement_drift_gate_tests);
+    // Reads the artifact, the ledger and the audited sources by
+    // build-root-relative path.
+    run_doc_measurement_drift_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
+    test_step.dependOn(&run_doc_measurement_drift_gate_tests.step);
+
+    // Ledger commit-set gate (security remediation, P0-14 round 16):
+    // a published commit set must be the commits git reports, and a
+    // `fixed_by` citation must name a commit that exists and changed
+    // something. P0-14 hit this same class in rounds 7, 9, 12, 14, 15
+    // and 16 — a placeholder, a self-referential token, a list resolved
+    // one commit late, a set published with six commits when git
+    // reported ten, and that correction itself short by one. Six rounds
+    // of fixing the instance is the argument for mechanising the class.
+    // The gate shells out to git, because only the repository can answer
+    // "does this record match the repository"; where git is unavailable
+    // it SKIPS rather than passing.
+    const ledger_commit_set_gate_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/ledger_commit_set_gate_test.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_ledger_commit_set_gate_tests = b.addRunArtifact(ledger_commit_set_gate_tests);
+    // Reads the ledger by build-root-relative path AND runs git in the
+    // build root, so the working directory is load-bearing twice over.
+    run_ledger_commit_set_gate_tests.setCwd(.{ .cwd_relative = b.build_root.path orelse "." });
+    test_step.dependOn(&run_ledger_commit_set_gate_tests.step);
 
     // -----------------------------------------------------------------------
     // runtime_os seam backends. The three `src/runtime_os/*.zig` files are
@@ -331,11 +475,19 @@ pub fn build(b: *std.Build) void {
     //     `~/projects/zig/zig-out/bin/zig build test-kernel` for the full
     //     kernel gate.
     const concurrency_kernel_root = "src/runtime/concurrency/concurrency.zig";
+    // Stack-clash probing, in every optimize mode, matching the posture
+    // the production kernel object is compiled with
+    // (`concurrency_driver.KERNEL_OBJECT_STACK_CHECK`). The kernel's own
+    // tests run real fibers on real guard-paged pooled stacks, so a test
+    // build without probing would be exercising a weaker binary than the
+    // one that ships — and `fiber_context.init` refuses to admit a fiber
+    // on an unprobed image, so it would not get far.
     const kernel_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path(concurrency_kernel_root),
             .target = target,
             .optimize = optimize,
+            .stack_check = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
@@ -345,6 +497,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(concurrency_kernel_root),
             .target = target,
             .optimize = .ReleaseFast,
+            .stack_check = true,
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
@@ -356,6 +509,25 @@ pub fn build(b: *std.Build) void {
     test_kernel_step.dependOn(&run_kernel_tests.step);
     test_kernel_step.dependOn(&run_kernel_tests_release_fast.step);
     test_step.dependOn(&run_kernel_tests.step);
+
+    // P0-14 ROUND 6. Every kernel cell must EXECUTE in the suite that
+    // reports it, and the round-5 decommit cells did not: each opened
+    // with `if (poison_on_release) return error.SkipZigTest` while
+    // `poison_on_release` was `builtin.mode == .Debug`, and only the
+    // Debug artifact above is wired here — so six standing assertions
+    // about the shipping decommit policy skipped in every `zig build
+    // test` run that called them green.
+    //
+    // The primary fix is in the kernel: poisoning is now a per-pool
+    // option (`stack_pool.Options.poison_on_release`), so those cells
+    // construct the policy they need and run in ANY optimize mode. This
+    // wiring is the second half — the ReleaseFast artifact is the one
+    // whose codegen the production kernel object actually ships, and a
+    // gate that only ever builds Debug cannot see an optimized-only
+    // regression at all. The ReleaseFast half requires the fork
+    // compiler (see the x30/lr clobber note above), which is the
+    // documented toolchain for this repository's own gate.
+    test_step.dependOn(&run_kernel_tests_release_fast.step);
 
     // -----------------------------------------------------------------------
     // Dependency paths
@@ -644,7 +816,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = wrapper_source,
     });
 
-    applyNativeCompilerLinkage(exe.root_module, llvm_lib_path, zig_compiler_lib_path);
+    // The linkage lives on `mod` itself: every consumer of the compiler
+    // module graph (the exe, `main_tests`, and `mod_tests`) resolves the
+    // C-ABI externs against the same native objects. `mod_tests` compiles
+    // `src/root.zig`'s graph as a test binary — including the typed
+    // C-ABI round-trip tests in `src/zir_builder.zig` — and links them
+    // only when the compiler lib rides on `mod`.
+    applyNativeCompilerLinkage(mod, llvm_lib_path, zig_compiler_lib_path);
 
     // -----------------------------------------------------------------------
     // CLI unit tests (`src/main.zig`)
@@ -671,7 +849,6 @@ pub fn build(b: *std.Build) void {
     main_tests_module.addAnonymousImport("zig_lib_archive", .{
         .root_source_file = wrapper_source,
     });
-    applyNativeCompilerLinkage(main_tests_module, llvm_lib_path, zig_compiler_lib_path);
     const main_tests = b.addTest(.{
         .root_module = main_tests_module,
         // GP3: mirror the exe — the CLI unit tests exercise the same
@@ -875,12 +1052,19 @@ pub fn build(b: *std.Build) void {
     // -----------------------------------------------------------------------
     // ZIR integration tests (need the built binary)
     // -----------------------------------------------------------------------
+    // Optional name substring filter for the ZIR integration test binary,
+    // mirroring `-Dtest-filter` for the primary module tests: focused
+    // single-fixture runs (e.g. one P0-08 fixture) without driving the
+    // whole (user-gated) zir-test suite. Absent (the default), every test
+    // runs.
+    const zir_test_filter = b.option([]const u8, "zir-test-filter", "Run only zir-test tests whose name contains this substring");
     const zir_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zir_integration_tests.zig"),
             .target = target,
             .optimize = optimize,
         }),
+        .filters = if (zir_test_filter) |f| &.{f} else &.{},
     });
     const run_zir_tests = b.addRunArtifact(zir_tests);
     run_zir_tests.setEnvironmentVariable("ZAP_BINARY", b.getInstallPath(.bin, "zap"));

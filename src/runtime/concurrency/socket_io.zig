@@ -454,10 +454,27 @@ pub const IpAddress = net.IpAddress;
 /// resolver-pool slot sizes its address buffer to match.
 pub const max_addresses: usize = max_connect_attempts;
 
-/// The DNS result queue capacity. The fork guarantees `HostName.lookup` does
-/// not block with a queue of capacity ≥ 16; `HostName.connectMany` uses 32, so
-/// this matches — a second independent bound on how many records are retained.
-const dns_queue_capacity: usize = 32;
+/// The DNS result queue capacity. Derived from the producer contract (the
+/// fork's `HostName.lookup` never blocks when the queue capacity is at least
+/// `max_results + 1` — the canonical-name slot): Zap's `max_results` IS
+/// `max_connect_attempts`, the 8-address policy enforced AT PRODUCTION, so the
+/// queue depth is `max_connect_attempts + 1`. Never a standalone magic
+/// number — 32 was the depth at which a >32-record answer self-deadlocked the
+/// synchronous-lookup-then-drain consumer before the producer bound existed.
+const dns_queue_capacity: usize = max_connect_attempts + 1;
+
+/// The typed outcome of `resolveInterleaved`: how many addresses were
+/// retained (≤ `max_connect_attempts`) and whether the resolver had MORE than
+/// the 8-address policy retained (typed truncation — never a silent discard).
+pub const ResolveSummary = struct {
+    count: usize,
+    truncated: bool,
+};
+
+/// Resolves that produced more addresses than the 8-address policy retained
+/// (typed truncation, I5) — thread-safe observability counter, bumped at the
+/// resolver seam so a truncating DNS answer is observable, never silent.
+pub var truncated_resolve_total: std.atomic.Value(u64) = .init(0);
 
 /// RFC 8305 §5 Connection Attempt Delay: a new attempt is staggered by this
 /// much behind the previous one, so a fast address wins without a thundering
@@ -481,10 +498,12 @@ const connection_attempt_delay_ms: i64 = 250;
 /// absolute deadline across resolve+race. The real fix (a kill-responsive
 /// pure-Zig resolver) is a tracked follow-up.
 pub fn connectHost(host: []const u8, port: u16, timeout_ms: i64, kill_flag: ?*std.atomic.Value(bool)) ConnectOutcome {
-    // Validate the host name at the seam — an invalid name never reaches the
-    // resolver (SECURITY: no attacker-controlled bytes reach `getaddrinfo`
-    // unvalidated, and a syntactic error is a prompt typed failure).
-    net.HostName.validate(host) catch |validate_error| return .{
+    // Construct the CHECKED host-name value ONCE at the seam — an invalid
+    // name never reaches the resolver (SECURITY: no attacker-controlled
+    // bytes reach `getaddrinfo` unvalidated, and a syntactic error is a
+    // prompt typed failure). The checked VALUE is then threaded through
+    // every downstream path, so no path re-normalizes.
+    const host_name = net.HostName.init(host) catch |validate_error| return .{
         .reason = switch (validate_error) {
             error.NameTooLong, error.InvalidHostName => .invalid_argument,
         },
@@ -501,20 +520,20 @@ pub fn connectHost(host: []const u8, port: u16, timeout_ms: i64, kill_flag: ?*st
         // Poll-less targets (not in v1 run scope): sequential blocking connects
         // over the resolved addresses (no racing poll loop available); the
         // timeout/kill are a documented no-op there, matching `connectIp4`.
-        return connectHostBlockingFallback(host, port);
+        return connectHostBlockingFallback(host_name, port);
     }
 
     var addresses: [max_connect_attempts]net.IpAddress = undefined;
-    const attempt_count = resolveInterleaved(host, port, &addresses) catch |lookup_error|
+    const summary = resolveInterleaved(io(), host_name, port, &addresses) catch |lookup_error|
         return .{ .reason = mapLookupError(lookup_error), .fd = 0 };
-    if (attempt_count == 0) return .{ .reason = .unknown_host, .fd = 0 };
+    if (summary.count == 0) return .{ .reason = .unknown_host, .fd = 0 };
 
     const race_timeout: i64 = if (has_deadline) blk: {
         const remaining = deadline_ms - monotonicMillis();
         if (remaining <= 0) return .{ .reason = .timed_out, .fd = 0 };
         break :blk remaining;
     } else 0;
-    return raceConnectPosix(addresses[0..attempt_count], race_timeout, kill_flag);
+    return raceConnectPosix(addresses[0..summary.count], race_timeout, kill_flag);
 }
 
 /// The resolved-address batch a Stage-1 resolve produces: up to
@@ -538,21 +557,23 @@ pub const ResolvedAddresses = struct {
 /// into every resolved address so Stage 2 needs only the batch.
 pub fn resolveHost(host: []const u8, port: u16, out: *ResolvedAddresses) void {
     out.count = 0;
-    // Validate the host name at the seam — an invalid name never reaches the
-    // resolver (SECURITY: no attacker-controlled bytes reach `getaddrinfo`
-    // unvalidated; a syntactic error is a prompt typed failure).
-    net.HostName.validate(host) catch |validate_error| {
+    // Construct the CHECKED host-name value ONCE at the seam — an invalid
+    // name never reaches the resolver (SECURITY: no attacker-controlled
+    // bytes reach `getaddrinfo` unvalidated; a syntactic error is a prompt
+    // typed failure). The checked VALUE is passed down, so the resolve never
+    // re-normalizes what the seam already checked.
+    const host_name = net.HostName.init(host) catch |validate_error| {
         out.reason = switch (validate_error) {
             error.NameTooLong, error.InvalidHostName => .invalid_argument,
         };
         return;
     };
-    const count = resolveInterleaved(host, port, &out.addresses) catch |lookup_error| {
+    const summary = resolveInterleaved(io(), host_name, port, &out.addresses) catch |lookup_error| {
         out.reason = mapLookupError(lookup_error);
         return;
     };
-    out.count = count;
-    out.reason = if (count == 0) .unknown_host else .ok;
+    out.count = summary.count;
+    out.reason = if (summary.count == 0) .unknown_host else .ok;
 }
 
 /// STAGE 2 of the two-stage hostname connect: race the already-resolved
@@ -567,26 +588,33 @@ pub fn raceConnectAddresses(addresses: []const net.IpAddress, timeout_ms: i64, k
     return raceConnectPosix(addresses, timeout_ms, kill_flag);
 }
 
-/// Resolve `host` and fill `out` with up to `max_connect_attempts` addresses
-/// INTERLEAVED per RFC 8305 (IPv6, IPv4, IPv6, IPv4, …) — preferring IPv6 but
-/// never letting one family starve the other — returning the count written.
-/// Runs the fork's `HostName.lookup` SYNCHRONOUSLY on the `Io.Threaded`
-/// singleton (`netLookup` fills then closes the queue), then drains it.
-/// Unspecified addresses (`0.0.0.0` / `::`) are REJECTED (SECURITY: a resolver
-/// returning the wildcard must not become a connect to "any"); the count is
-/// capped so thousands of records cannot become thousands of sockets.
-fn resolveInterleaved(host: []const u8, port: u16, out: *[max_connect_attempts]net.IpAddress) net.HostName.LookupError!usize {
-    // `host` is already `validate`d by `connectHost`, so the unchecked
-    // construction is sound (the fork asserts `bytes.len <= max_len`).
-    const host_name = net.HostName{ .bytes = host };
-    const the_io = io();
+/// Resolve `host_name` (the CHECKED value constructed once at the caller's
+/// seam — never re-normalized here) and fill `out` with up to
+/// `max_connect_attempts` addresses INTERLEAVED per RFC 8305 (IPv6, IPv4,
+/// IPv6, IPv4, …) — preferring IPv6 but never letting one family starve the
+/// other — returning the typed summary.
+/// Runs the fork's `HostName.lookup` SYNCHRONOUSLY on the given `Io` (the
+/// `netLookup` vtable fills then closes the queue), then drains it. The
+/// 8-address policy is enforced AT PRODUCTION (`max_results`), not as a
+/// post-lookup drain discard: the producer stops at the cap, so a >cap DNS
+/// answer can never block on the undrained queue; the drain-side cap remains
+/// only as defense-in-depth. Truncation is a typed outcome (I5) surfaced in
+/// the summary AND counted in `truncated_resolve_total`. Unspecified
+/// addresses (`0.0.0.0` / `::`) are REJECTED (SECURITY: a resolver returning
+/// the wildcard must not become a connect to "any").
+fn resolveInterleaved(the_io: std.Io, host_name: net.HostName, port: u16, out: *[max_connect_attempts]net.IpAddress) net.HostName.LookupError!ResolveSummary {
     var lookup_buffer: [dns_queue_capacity]net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(net.HostName.LookupResult) = .init(&lookup_buffer);
-    // Fills the queue and CLOSES it before returning, even on error.
-    try host_name.lookup(the_io, &lookup_queue, .{ .port = port });
+    // Fills the queue (at most max_results addresses + the canonical-name
+    // slot) and CLOSES it before returning, even on error.
+    const lookup_summary = try host_name.lookup(the_io, &lookup_queue, .{
+        .port = port,
+        .max_results = max_connect_attempts,
+    });
+    if (lookup_summary.truncated) _ = truncated_resolve_total.fetchAdd(1, .monotonic);
 
     // Split into per-family lists preserving resolver order (bounded by the
-    // queue capacity — the cap is a hard ceiling on retained records).
+    // producer cap — a hard ceiling on retained records).
     var v6: [dns_queue_capacity]net.Ip6Address = undefined;
     var v4: [dns_queue_capacity]net.Ip4Address = undefined;
     var v6_len: usize = 0;
@@ -622,7 +650,7 @@ fn resolveInterleaved(host: []const u8, port: u16, out: *[max_connect_attempts]n
             count += 1;
         }
     }
-    return count;
+    return .{ .count = count, .truncated = lookup_summary.truncated };
 }
 
 /// Whether every byte is zero — the IPv4 `0.0.0.0` / IPv6 `::` unspecified
@@ -772,14 +800,21 @@ fn raceConnectPosix(addresses: []const net.IpAddress, timeout_ms: i64, kill_flag
 /// first success. No racing (no poll loop available there) and the timeout/kill
 /// are a documented no-op — the same posture `connectIp4`/`connectIp6` take on
 /// these targets. Sequential means at most one fd is open at a time, so there
-/// is nothing to clean up on failure.
-fn connectHostBlockingFallback(host: []const u8, port: u16) ConnectOutcome {
-    const host_name = net.HostName{ .bytes = host };
+/// is nothing to clean up on failure. `host_name` is the CHECKED value
+/// constructed once at the `connectHost` seam — never re-normalized here.
+fn connectHostBlockingFallback(host_name: net.HostName, port: u16) ConnectOutcome {
     const the_io = io();
     var lookup_buffer: [dns_queue_capacity]net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(net.HostName.LookupResult) = .init(&lookup_buffer);
-    host_name.lookup(the_io, &lookup_queue, .{ .port = port }) catch |lookup_error|
+    // The identical producer contract as the posix path: the 8-address policy
+    // enforced AT PRODUCTION, so the lookup can never block on the undrained
+    // queue; truncation is typed (counted at the seam).
+    const lookup_summary = host_name.lookup(the_io, &lookup_queue, .{
+        .port = port,
+        .max_results = max_connect_attempts,
+    }) catch |lookup_error|
         return .{ .reason = mapLookupError(lookup_error), .fd = 0 };
+    if (lookup_summary.truncated) _ = truncated_resolve_total.fetchAdd(1, .monotonic);
 
     var last_reason: Reason = .unknown_host;
     var tried: usize = 0;
@@ -3160,12 +3195,22 @@ pub fn mapTlsInitError(err: tls.Client.InitError) Reason {
         error.CertificateSignatureInvalidLength,
         error.CertificateSignatureNamedCurveUnsupported,
         error.CertificateSignatureUnsupportedBitCount,
+        error.CertificateNotCa,
+        error.CertificateKeyUsageViolation,
+        error.CertificatePathLenExceeded,
+        error.CertificateNameConstraintViolation,
+        error.CertificateUnsupportedCriticalExtension,
+        error.CertificatePurposeMismatch,
+        error.CertificateIssuerNotFound,
+        error.CertificateVerificationBudgetExceeded,
+        error.CertificatePlatformTrustDenied,
         error.TlsCertificateNotVerified,
         error.UnsupportedCertificateVersion,
         error.CertificateTimeInvalid,
         error.CertificateHasUnrecognizedObjectId,
         error.CertificateHasInvalidBitString,
         => .tls_cert_invalid,
+        error.OutOfMemory => .out_of_memory,
         else => .tls_handshake_failed,
     };
 }
@@ -3211,6 +3256,12 @@ pub const TrustBundle = struct {
     lock: *std.Io.RwLock,
     gpa: std.mem.Allocator,
     io: std.Io,
+    /// The platform-trust policy for this store: the OS system store is
+    /// `.authoritative` (on macOS the SecTrust verdict over the complete
+    /// presented chain is final — a platform denial is never overridden by
+    /// manual cryptographic success); a custom-anchor store is `.never`, so
+    /// the two modes never broaden each other.
+    platform_trust: tls.Client.Options.PlatformTrust,
 };
 
 /// The result of `trustStore`: the shared CA bundle, or the rescan `Reason`.
@@ -3245,7 +3296,63 @@ pub fn trustStore() TrustOutcome {
         .lock = &trust_rwlock,
         .gpa = std.heap.page_allocator,
         .io = the_io,
+        .platform_trust = .authoritative,
     } };
+}
+
+/// A caller-supplied custom-anchor trust store (`Tls.connect_anchor` /
+/// `Tls.upgrade_anchor`): a per-handshake `Certificate.Bundle` built from the
+/// caller's PEM anchors. Custom anchors NEVER broaden (and are never
+/// broadened by) the system trust store — a separate bundle, a separate lock,
+/// and `.never` platform trust. Freed when the handshake completes (the
+/// bundle is only borrowed by `Client.init`).
+pub const TlsCustomTrust = struct {
+    bundle: Certificate.Bundle,
+    lock: std.Io.RwLock,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+
+    pub fn trustBundle(ct: *TlsCustomTrust) TrustBundle {
+        return .{
+            .bundle = &ct.bundle,
+            .lock = &ct.lock,
+            .gpa = ct.gpa,
+            .io = ct.io,
+            .platform_trust = .never,
+        };
+    }
+
+    pub fn deinit(ct: *TlsCustomTrust) void {
+        ct.bundle.deinit(ct.gpa);
+        ct.gpa.destroy(ct);
+    }
+};
+
+pub const CustomTrustError = error{ OutOfMemory, InvalidAnchors };
+
+/// Build a custom-anchor trust store from PEM bytes: every certificate in
+/// the PEM is an anchor (expired or unparseable entries are skipped by the
+/// bundle's own policy). An empty or malformed PEM — or one whose every
+/// certificate is unusable — is `error.InvalidAnchors` (fail closed: the
+/// caller asked to trust a specific set and there is nothing to trust).
+pub fn tlsCustomTrustCreate(anchors_pem: []const u8, the_io: std.Io) CustomTrustError!*TlsCustomTrust {
+    const gpa = std.heap.page_allocator;
+    const custom_trust = try gpa.create(TlsCustomTrust);
+    errdefer gpa.destroy(custom_trust);
+    custom_trust.* = .{
+        .bundle = .empty,
+        .lock = .init,
+        .gpa = gpa,
+        .io = the_io,
+    };
+    errdefer custom_trust.bundle.deinit(gpa);
+    const now_sec = std.Io.Clock.now(.real, the_io).toSeconds();
+    custom_trust.bundle.addCertsFromSlice(gpa, anchors_pem, now_sec) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidAnchors,
+    };
+    if (custom_trust.bundle.map.count() == 0) return error.InvalidAnchors;
+    return custom_trust;
 }
 
 /// Map a `Certificate.Bundle.rescan` failure to a stable `Reason`. Allocation
@@ -3272,12 +3379,12 @@ fn mapRescanError(err: Certificate.Bundle.RescanError) Reason {
 // stays a one-directional module dependency at container-analysis time.
 //
 // SECURITY POSTURE: verification is MANDATORY and wired ON here — the
-// handshake always passes the OS trust bundle as `ca.bundle` and the server
-// host as `host.explicit` (NEVER a `no_verification` variant; the loud
-// insecure opt-in is a Job-4 surface concern). Handshake entropy comes from
-// the OS CSPRNG (`secureRandomBytes`) and is scrubbed after use; a session
-// with no secure entropy source FAILS CLOSED. Every teardown scrubs + frees
-// the session (`tlsFreeSession`).
+// handshake always passes the OS trust bundle as `ca.bundle` and the TYPED
+// reference identity (`.dns` / `.ip`, NEVER a `no_verification` variant; the
+// loud insecure opt-in is a Job-4 surface concern). Handshake entropy comes
+// from the OS CSPRNG (`secureRandomBytes`) and is scrubbed after use; a
+// session with no secure entropy source FAILS CLOSED. Every teardown scrubs
+// + frees the session (`tlsFreeSession`).
 // ---------------------------------------------------------------------------
 
 /// Fill `buffer` with cryptographically-secure random bytes from the OS
@@ -3539,16 +3646,45 @@ pub fn tlsSessionCreate(fd: Fd, timeout_ms: i64, kill_flag: ?*std.atomic.Value(b
     return @ptrCast(session);
 }
 
+/// The TYPED TLS reference identity crossing the ABI (P0-16): the
+/// verification target is a DNS name OR an IP literal, never an untyped
+/// string used for both. A `dns` identity is verified against dNSName SANs
+/// (RFC 6125) and emitted as SNI byte-identically; an `ip4`/`ip6` identity
+/// is verified ONLY against the exact same-length binary iPAddress SAN and
+/// emits NO server_name extension (RFC 6066). The wire encoding across the C
+/// ABI is a `kind` tag + payload bytes (`0` = dns/name, `1` = ip4/4 bytes,
+/// `2` = ip6/16 bytes) — see `tlsIdentityFromWire`.
+pub const TlsIdentity = union(enum) {
+    dns: []const u8,
+    ip4: [4]u8,
+    ip6: [16]u8,
+};
+
+/// Decode the ABI wire form of a `TlsIdentity` (`0` = dns, `1` = ip4,
+/// `2` = ip6), validating payload lengths. Any other tag or a wrong-length
+/// IP payload is null — the caller denies with `invalid_argument`, never
+/// guessing an identity.
+pub fn tlsIdentityFromWire(kind: u8, payload: []const u8) ?TlsIdentity {
+    return switch (kind) {
+        0 => .{ .dns = payload },
+        1 => if (payload.len == 4) .{ .ip4 = payload[0..4].* } else null,
+        2 => if (payload.len == 16) .{ .ip6 = payload[0..16].* } else null,
+        else => null,
+    };
+}
+
 /// Run the SYNCHRONOUS TLS client handshake over `session_opaque`'s adapter
-/// with verification MANDATORY (`host.explicit` + the OS `ca.bundle`), bounded
-/// by ONE absolute deadline (`timeout_ms`, re-armed here) and the owning
-/// process's `kill_flag` — a slowloris handshake times out and stays killable
-/// (§8 DoS). On success the session's `Client` is populated,
+/// with verification MANDATORY (the typed `identity` + the OS `ca.bundle`,
+/// or the caller's custom-anchor PEM — never broadened by system trust),
+/// bounded by ONE absolute deadline (`timeout_ms`, re-armed here) and the
+/// owning process's `kill_flag` — a slowloris handshake times out and stays
+/// killable (§8 DoS). On success the session's `Client` is populated,
 /// `handshake_complete` is set, and `.ok` is returned. On failure returns a
 /// mapped `Reason`: a certificate-verification failure → `tls_cert_invalid`
-/// (NEVER folded into a generic error), a transport timeout/kill → the stashed
-/// transport reason, everything else TLS → `tls_handshake_failed`; the session
-/// is NOT freed here (the caller frees it — it still holds the fd). The 240
+/// (NEVER folded into a generic error), a malformed custom-anchor PEM →
+/// `tls_config_invalid`, a transport timeout/kill → the stashed transport
+/// reason, everything else TLS → `tls_handshake_failed`; the session is NOT
+/// freed here (the caller frees it — it still holds the fd). The 240
 /// entropy bytes come from the OS CSPRNG and are scrubbed on the way out.
 ///
 /// `insecure` (⚠ testing-only): when `true`, BOTH hostname and CA verification
@@ -3559,7 +3695,8 @@ pub fn tlsSessionCreate(fd: Fd, timeout_ms: i64, kill_flag: ?*std.atomic.Value(b
 /// so the default `false` is byte-for-byte the mandatory-verified handshake.
 pub fn tlsHandshake(
     session_opaque: *anyopaque,
-    host: []const u8,
+    identity: TlsIdentity,
+    anchors_pem: ?[]const u8,
     timeout_ms: i64,
     kill_flag: ?*std.atomic.Value(bool),
     insecure: bool,
@@ -3601,20 +3738,39 @@ pub fn tlsHandshake(
         return .ok;
     }
 
-    const trust = switch (trustStore()) {
+    // The trust store: the caller's custom anchors (NEVER broadened by the
+    // system store, `.never` platform trust) or the OS system store
+    // (`.authoritative` — on macOS the SecTrust verdict is final).
+    var custom_trust: ?*TlsCustomTrust = null;
+    defer if (custom_trust) |ct| ct.deinit();
+    const trust: TrustBundle = if (anchors_pem) |pem| blk: {
+        const ct = tlsCustomTrustCreate(pem, io()) catch |err| switch (err) {
+            error.OutOfMemory => return .out_of_memory,
+            error.InvalidAnchors => return .tls_config_invalid,
+        };
+        custom_trust = ct;
+        break :blk ct.trustBundle();
+    } else switch (trustStore()) {
         .ready => |bundle| bundle,
         .failed => |reason| return reason,
     };
 
     const now = std.Io.Clock.now(.real, trust.io);
     const client = tls.Client.init(session.stream.inputReader(), session.stream.outputWriter(), .{
-        // MANDATORY host + CA verification — the whole point of a TLS client.
-        .host = .{ .explicit = host },
+        // MANDATORY identity + CA verification — the whole point of a TLS
+        // client. The typed identity drives BOTH the SNI decision (DNS only)
+        // and the disjoint-namespace SAN match (RFC 6125 / binary iPAddress).
+        .host = switch (identity) {
+            .dns => |name| .{ .dns = name },
+            .ip4 => |octets| .{ .ip = .{ .v4 = octets } },
+            .ip6 => |octets| .{ .ip = .{ .v6 = octets } },
+        },
         .ca = .{ .bundle = .{
             .gpa = trust.gpa,
             .io = trust.io,
             .lock = trust.lock,
             .bundle = trust.bundle,
+            .platform_trust = trust.platform_trust,
         } },
         .write_buffer = session.plaintext_out,
         .read_buffer = session.plaintext_in,
@@ -3887,12 +4043,29 @@ pub const ServerConfigOutcome = struct {
     config: ?*anyopaque,
 };
 
+/// The most certificates a TLS server chain may carry (leaf + intermediates).
+const max_cert_chain_entries = 16;
+/// The most DER bytes a TLS server chain may carry in total.
+const max_cert_chain_der_len = 128 * 1024;
+
 /// Decode every `-----BEGIN CERTIFICATE-----`/`-----END CERTIFICATE-----` block
 /// of `cert_pem` (leaf first) into one contiguous owned DER buffer and build the
 /// `[]Certificate` chain indexing into it. The decoded DER is always smaller
 /// than its base64 PEM, so the buffer is sized to `cert_pem.len` then shrunk to
-/// the exact decoded length. Returns `error.MalformedCertPem` when no complete
-/// block is present, propagates `error.OutOfMemory`.
+/// the exact decoded length.
+///
+/// SECURITY (P0-17 ingress contract):
+///   * EVERY block must decode to exactly ONE complete top-level DER element
+///     consumed to its end — an incomplete element (declared length beyond the
+///     block end) or trailing bytes after it are rejected for EVERY chain
+///     entry, not just the leaf. What binds is exactly what goes on the wire.
+///   * Every chain entry's `Certificate` carries EXACTLY its own DER bytes
+///     (a per-entry slice with `.index = 0`), so the fork flight emits
+///     per-certificate wire entries — never a chain suffix.
+///   * Bounded configuration: at most `max_cert_chain_entries` entries and
+///     `max_cert_chain_der_len` total DER bytes.
+/// Returns `error.MalformedCertPem` on any violation (or when no complete
+/// block is present), propagates `error.OutOfMemory`.
 fn decodeCertChain(
     allocator: std.mem.Allocator,
     cert_pem: []const u8,
@@ -3912,14 +4085,15 @@ fn decodeCertChain(
             scan = body_end + end_marker.len;
         }
     }
-    if (block_count == 0) return error.MalformedCertPem;
+    if (block_count == 0 or block_count > max_cert_chain_entries) return error.MalformedCertPem;
 
     var bytes = try allocator.alloc(u8, cert_pem.len);
     errdefer allocator.free(bytes);
     const chain = try allocator.alloc(Certificate, block_count);
     errdefer allocator.free(chain);
 
-    // Pass 2: decode each block into `bytes`, recording the start offset.
+    // Pass 2: decode each block into `bytes`, requiring exactly ONE complete
+    // top-level DER element per block, and record a per-entry exact slice.
     var written: usize = 0;
     var chain_index: usize = 0;
     var scan: usize = 0;
@@ -3930,35 +4104,62 @@ fn decodeCertChain(
         const decoded_start = written;
         const decoded_len = decoder.decode(bytes[written..], encoded) catch return error.MalformedCertPem;
         written += decoded_len;
-        chain[chain_index] = .{ .buffer = bytes[0..written], .index = @intCast(decoded_start) };
+        if (written > max_cert_chain_der_len) return error.MalformedCertPem;
+        const entry_der = bytes[decoded_start..written];
+        // Exactly one complete top-level DER element, consumed to the block's
+        // end: a truncated element errors out of the parser; trailing bytes
+        // leave the element's end short of the block end.
+        const top_level = Certificate.der.Element.parse(entry_der, 0) catch return error.MalformedCertPem;
+        if (top_level.slice.end != entry_der.len) return error.MalformedCertPem;
+        chain[chain_index] = .{ .buffer = entry_der, .index = 0 };
         chain_index += 1;
         scan = body_end + end_marker.len;
     }
 
     // Shrink the DER buffer to the exact decoded length; re-point every chain
-    // entry's `buffer` at the resized (possibly moved) allocation.
+    // entry's `buffer` at the resized (possibly moved) allocation, keeping the
+    // per-entry exact slicing (each entry's pre-shrink slice length IS its
+    // DER length).
     if (written != bytes.len) bytes = try allocator.realloc(bytes, written);
-    for (chain) |*cert| cert.buffer = bytes;
+    var entry_start: usize = 0;
+    for (chain) |*cert| {
+        const entry_len = cert.buffer.len;
+        cert.buffer = bytes[entry_start..][0..entry_len];
+        entry_start += entry_len;
+    }
     return .{ .bytes = bytes, .chain = chain };
 }
+
+/// The most ALPN protocols a TLS server may offer (RFC 7301 preference list).
+const max_alpn_protocols = 16;
 
 /// Split the newline-joined ALPN wire `alpn_wire` (the format the Zap surface
 /// builds with `String.join(protocols, "\n")`) into an owned `[][]const u8`
 /// preference list, skipping empty segments. The slices point into an owned copy
 /// of the wire so they outlive the caller's buffer. An empty/whitespace wire
 /// yields an empty list (no ALPN).
+///
+/// SECURITY (P0-17 ingress contract): a kept entry must fit the u8 wire width
+/// (1..255 bytes — a wider protocol could never be length-prefixed into the
+/// EncryptedExtensions echo, and the flight derivation rejects it) and the
+/// list is capped at `max_alpn_protocols` entries. A violation is a typed
+/// `error.TlsConfigInvalid`, never a truncation.
 fn parseAlpnList(
     allocator: std.mem.Allocator,
     alpn_wire: []const u8,
-) error{OutOfMemory}!struct { storage: []u8, protocols: [][]const u8 } {
+) error{ OutOfMemory, TlsConfigInvalid }!struct { storage: []u8, protocols: [][]const u8 } {
     const storage = try allocator.dupe(u8, alpn_wire);
     errdefer allocator.free(storage);
 
     var count: usize = 0;
     var counter = std.mem.splitScalar(u8, storage, '\n');
     while (counter.next()) |segment| {
-        if (segment.len != 0) count += 1;
+        if (segment.len != 0) {
+            if (segment.len > 255) return error.TlsConfigInvalid;
+            count += 1;
+        }
     }
+    if (count > max_alpn_protocols) return error.TlsConfigInvalid;
 
     const protocols = try allocator.alloc([]const u8, count);
     errdefer allocator.free(protocols);
@@ -4040,6 +4241,32 @@ fn buildServerConfig(
     const alpn = try parseAlpnList(allocator, alpn_wire);
     errdefer allocator.free(alpn.storage);
     errdefer allocator.free(alpn.protocols);
+
+    // ADMISSION (P0-17): derive the worst server flight the fork could stage
+    // for this configuration — over EVERYTHING it can negotiate — via the ONE
+    // shared derivation (`tls.Server.requiredFlightCapacity`), and reject
+    // BEFORE bind when it cannot fit the fork's staging capacity. The worst
+    // case charges the actual per-certificate DER bytes, the widest configured
+    // ALPN protocol, the largest signature the leaf key can produce, and the
+    // Finished width of the largest negotiable cipher hash (SHA-512/AEGIS_256).
+    // A configuration admitted here can never fault a connection at the
+    // unauthenticated handshake boundary.
+    {
+        const WorstCipher = @FieldType(tls.HandshakeCipher, "AEGIS_256_SHA512").A;
+        var der_lens: [max_cert_chain_entries]usize = undefined;
+        for (decoded.chain, 0..) |cert, entry_index| {
+            der_lens[entry_index] = cert.buffer.len - cert.index;
+        }
+        var widest_alpn_len: usize = 0;
+        for (alpn.protocols) |proto| widest_alpn_len = @max(widest_alpn_len, proto.len);
+        const required_flight_len = tls.Server.requiredFlightCapacity(
+            WorstCipher,
+            der_lens[0..decoded.chain.len],
+            widest_alpn_len,
+            private_key.maxSignatureLen(),
+        ) catch return error.TlsConfigInvalid;
+        if (required_flight_len > tls.Server.flight_staging_capacity) return error.TlsConfigInvalid;
+    }
 
     const config = try allocator.create(TlsServerConfig);
     config.* = .{
@@ -4234,6 +4461,371 @@ test "socket_io: tlsServerConfigCreateAlloc rejects a key that does not match th
     try testing.expectEqual(@as(?*anyopaque, null), outcome.config);
 }
 
+// ---------------------------------------------------------------------------
+// P0-17: TLS server-flight capacity — ingress policy + admission (RED-FIRST)
+//
+// The fork TLS server stages its whole flight in a fixed 64KiB buffer. The
+// Zap ingress contract (security-remediation ledger P0-17) these tests pin:
+//   * EVERY PEM certificate block must decode to exactly ONE complete
+//     top-level DER element consumed to its end — trailing bytes and
+//     truncated (incomplete) elements are rejected for EVERY chain entry,
+//     not just the leaf.
+//   * Chain entries carry exactly their own DER bytes on the wire — the
+//     buffer re-point after the DER-buffer shrink must not widen an entry
+//     into the chain suffix (the pre-fix defect made the leaf entry the
+//     WHOLE concatenated chain).
+//   * Bounded configuration: chain-count cap (16 entries) and
+//     total-chain-size cap (128 KiB of DER).
+//   * ALPN entries are 1..255 bytes (the u8 wire width), at most 16 entries.
+//   * ADMISSION: the worst server flight derived from the ACTUAL
+//     configuration must fit the 64KiB staging capacity, checked BEFORE
+//     bind/listen/upgrade. The worst flight over everything the fork server
+//     can negotiate: EncryptedExtensions (6, + 7 + widest configured ALPN
+//     when configured) + Certificate header (8) + per-entry (der + 5)
+//     + CertificateVerify (1+3+2+2 + the key's largest signature — 512 for
+//     RSA-4096) + Finished (4 + the largest negotiable cipher-suite hash —
+//     64 for SHA-512/AEGIS_256). A one-byte-over configuration is rejected
+//     with tls_config_invalid; an exact-fit configuration is admitted.
+//
+// Fixtures: the P0-17 RSA-4096 self-signed localhost leaf + key
+// (test/fixtures/tls/p017_rsa4096_*.pem, regenerated by the fork's
+// lib/std/crypto/tls/p017_gen_fixtures.sh). Padding chain entries are
+// synthesized at test time as single complete top-level DER SEQUENCE TLVs —
+// exactly what the DER-completeness contract admits for a non-leaf entry.
+// ---------------------------------------------------------------------------
+
+const test_rsa4096_cert_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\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
+    \\3moD5YqV+Q==
+    \\-----END CERTIFICATE-----
+;
+
+const test_rsa4096_key_pem =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIIJRAIBADANBgkqhkiG9w0BAQEFAASCCS4wggkqAgEAAoICAQDDtcYj8tkLdV25
+    \\IoPl1SCJ8toBVoU3M1ft1Iuj3P4TkilIOKuOGbWTVQ1Rn5mCnuLXc8Lb6nC/sze7
+    \\DMp1WU6nPrK58iFz01RIO4cqtlIEKF1NdKmIZzUsJwZiUnTmQPMgVkGSnhPrWPw1
+    \\pylRcHEwepOf86S+95LFCQ742DZUYZONJlLrQuadBPhUoH0MziZQgSkw0bYNzz1/
+    \\bo3DnXeGs6KmHpkPLRKphVB6vAUlxmdh/qfNDukWdwc7XberSOCjWmgca+ogA9h0
+    \\7j9c6pT7P9pQLYutHLC0iFsCbIxoGtFd8lISOE/XuQ7THi3ndwlKySCcEMTuO8rO
+    \\uCEI4BBKHng5+5P0Ffy302RrGrlggqCSuGD/4iW6bs7ILd7r7FDt34AJL235GViN
+    \\92z42vUYUujbPeHpWJcF4STp/hJKUykP7PRvVoCf1SIOHnRQLs7zi7mlnYzpOR/6
+    \\AbSlmPGlecTQpk/Cyn/eZvqPvzTYKArmUNW8vdugQXuvH7uPampR8mst1mjmFntq
+    \\k8PLJdT4NxcCaWnx1n5sPc/28OSK0aHa8ki370X9Fj6dK2IyOYc1Lc/X7M+Vuj11
+    \\1Jd8m86Mm+Jnu8tKpznU/VNvLQadvYNGAR6fgn2VycM92UoKGxLldMoZ4V+hFT83
+    \\IT/tkmQjOL1PKAl81LWIMwgahVo4NwIDAQABAoICAA/iJUdj8q8w4nSKM2fdlmCh
+    \\EoYFm8CBTL4TFWrXnnvqd/+SBdj9simtFJckG6UpDaJMaqtGyXQYG0pK0qBCfr/T
+    \\tqqhAYuxF4fYjkhDosAOoeqNhiLOtCyLVZkjiwmS34h80kvlbhrCzo6bgfQc6uVz
+    \\Kp79JZ46toaCN90EoygnASl1S558qqhiBQt34548mYnIFGvktotECgAuce1HJDJi
+    \\StguPIrURCL48bFRqB31jmIQH6s57hCHhCaScmZsKZBoX8cKumYdxHKnpqx8/K6w
+    \\HcuLCWkjyR2QbB50E9Mby2kop6DYlsucYR0g4mXaLdQMIww3ejFsLdyoFJpFS7JW
+    \\homBz9cZ+2u7UI5XWXIHOH3j17lIAMs0Lrli8atAvlQPMSViQXq50oZF3EduHZyY
+    \\V3EfLS9IxcXqT6IoQ5/H3ySYnwh1kBkk3Q98q6cv/mxjpXE8cY8VXk/ejGcwM1g6
+    \\tJPNECGONmrjWZ2Zr69oqR6rDxbMtrYAW5CJ3rmXH0kGkifbjX5lY92SjIb1hf8S
+    \\gDDxyz4BDZcvDCGPwNnvjDZlsAJellt5jazK/Gzt7WIJ0iY4VtFxm7YP3wNAzffY
+    \\/oEIyFh9EQcx2YRfOEM0bQcQzJtfHHvV4eGjPSNEjqgTQsGaXDOSeHS//lWBDHrA
+    \\U+RX1jBRErolmxfiGVE9AoIBAQDtHGAROdZqsgPaygfV1DrcvXl+RnyEvOdeM48M
+    \\C+uxmh6laJgAnqLCrgsIO6XFwbF+7BeraY1kDXXdHEaURR3ftwBP0YNii+cfMGs4
+    \\WU8k1tsRahvDbkSCGrI0ePztAJiC6Tyld5nCn38D3ws7T2VRGMZEy0zI98RUd2F7
+    \\JXoGxwCiNL4plc2M2TZjQ6NTSAtcxVw5KJhbpj9Zh51fShcXn4VhtAfCUDhuoQ7j
+    \\ts+yJhzl5gMG6gO4grwDtRrZmfuespb2GrH+7p6P79nqmtf/QPeWod83clA26Pfz
+    \\x6u/LX4PVF+w7B7JTPYCNvW5Iq8poy/KZPlahm/gDunv6JmFAoIBAQDTTRLQOWxU
+    \\3R9xqZLVwVPaiITbA/1uCwgS+erUx7RpUy4Zkb0tnPw5GgasjZHDJMioApDDq1DM
+    \\h6LlIaLEuR/+SF18HtWwFKV57ELJVSD/sBbm8zy4RP6QDDU4zOgJ+L826cS2hox3
+    \\92wlHWGOxKSQ9EJbETj6Aeoa6AoYKvhhte/pUv9PxU8PN1rsQRiBovsHCS7K6CH2
+    \\dsd5LzAwl32tsk+ylvrMQRT7Pl5NQhg85+MP+/20nfAhU+8oMrbc3gDzgvfdYEC8
+    \\DPueBebWf0LTg33v/nauuuE4H6DuJLzawbNRlwY9Ce/sJgQ66CKP+ixUSIMvqwk0
+    \\S70DCmGMM3mLAoIBAQDQErF/DFlL4hGd4uLDU22gHinKlUJaHYeP1AD42lEn1o6E
+    \\KugQyyUbYC3QOL+9bb88GSSgSI1KOsGumkyZepm/o1EDumDojsrwRMYiecUJF/7A
+    \\JnRcqJw37ANsJqwVswsi/lg5AF6POvX0SLwLfR3075+16Q3l4f+I/AYwUe/mmKXG
+    \\sjAaQBpUOp0OuOFPiQ5nh83pXuVsr9Qx1d9VKqhfE56x4ZFZhJoxAucVD2zt8aI0
+    \\YQdQ/vTq6tbhDgGU6Rq05hWxvDVs+KtutlVuGhnoJnPe3QgMGSWpOgG1DQh7SQmx
+    \\nCIpGNvfXMkZom852uUJzel3W+qx9P2iCpRh8qUdAoIBAQCyBXp3Qhn6Ob5XNcYH
+    \\H3V1ZZWBLJBlGRg5XKOzl3lxT2pEkpvvBRcfSMUctb17ys7fdiHfKMPPPetI3pjS
+    \\4yGITBGvFA925T4xRZNTKsy9fu8crwuWOFK8q/xfGYvZcuAu9K8OFLfeDu/nKSTb
+    \\cuMvWQtazFzTja9d8ecnS3SuZel2C74cyCB+smWBLKrn9ZdG6z6oJwEONC6E8/PG
+    \\zKtPHy60SS2NzrtNndM3hhsDnV6ZRfYPKQ16Fswkcu3LkaL9hncr5P9FMC8BiPld
+    \\+CQmLd95xkrZlYtQjJ06ZmtSZuWcNQBFhszDiZgAxTjxUpXsgJc+HvyHOdRJ7oIW
+    \\6/tXAoIBAQC7TxhAxiraWcvfUjZ17kgTZwFuO4VPRncRQT5o7UBe4WN0xo2zeO97
+    \\ulpmg43U/mBfaKEdcfgPbqsDHQSDEr4qtjMYrrVcqy7sJ5W0WoONGKiFSyaNJwaU
+    \\ItQn3rqCDLf1VFLEDc6H1ftM2tZu3luxbNSWXNAOizqKChp9LFRRGuLVelQ2mj3i
+    \\duwJsVJCmyKvsrF/FV0L19udss/rpI33YFkTVxtwNhcufG9aq3kcYShyj97/bGWV
+    \\99udRlUyNI0AqtXwF1aH0f27XbMgqTt2MG1GmDTIx74EW7xzFxc9Pawr99PobunN
+    \\NCHL1aoWm59fFn/BD3IQcl5jy2fpUH9f
+    \\-----END PRIVATE KEY-----
+;
+
+/// The fork server's flight staging capacity (its [64*1024]u8 flight buffer).
+const p017_staging_capacity = 64 * 1024;
+/// The worst per-flight overhead admission must assume with no ALPN
+/// configured: EE (6) + Certificate header (8) + CertificateVerify (8 + 512,
+/// the RSA-4096 signature) + Finished (4 + 64, the largest negotiable
+/// cipher-suite hash — SHA-512/AEGIS_256). Chain cap = 65536 - 602 = 64934.
+const p017_admission_overhead_no_alpn = 6 + 8 + (8 + 512) + (4 + 64);
+const p017_admission_chain_cap = p017_staging_capacity - p017_admission_overhead_no_alpn;
+
+/// The embedded RSA-4096 leaf's DER bytes (fixture prep via the tested
+/// decoder; the caller frees).
+fn p017LeafDer(gpa: std.mem.Allocator) ![]u8 {
+    const decoded = try decodeCertChain(gpa, test_rsa4096_cert_pem);
+    gpa.free(decoded.chain);
+    return decoded.bytes;
+}
+
+/// Fill `buf` with a single complete top-level DER element: a SEQUENCE TLV
+/// (long-form 3-byte length) whose content is 0x42 filler — exactly what the
+/// DER-completeness contract admits for a non-leaf chain entry.
+fn p017PadDer(buf: []u8) void {
+    buf[0] = 0x30;
+    buf[1] = 0x83;
+    const content_len = buf.len - 5;
+    buf[2] = @intCast((content_len >> 16) & 0xff);
+    buf[3] = @intCast((content_len >> 8) & 0xff);
+    buf[4] = @intCast(content_len & 0xff);
+    @memset(buf[5..], 0x42);
+}
+
+/// Append `der` to `out` as a `-----BEGIN CERTIFICATE-----` PEM block.
+fn p017AppendPemBlock(out: *std.ArrayList(u8), gpa: std.mem.Allocator, der: []const u8) !void {
+    const encoder = std.base64.standard.Encoder;
+    const b64 = try gpa.alloc(u8, encoder.calcSize(der.len));
+    defer gpa.free(b64);
+    _ = encoder.encode(b64, der);
+    try out.appendSlice(gpa, "-----BEGIN CERTIFICATE-----\n");
+    try out.appendSlice(gpa, b64);
+    try out.appendSlice(gpa, "\n-----END CERTIFICATE-----\n");
+}
+
+/// Build a chain PEM: the RSA-4096 leaf followed by one padding entry per
+/// element of `pad_der_lens` (each a complete top-level DER element).
+fn p017ChainPem(gpa: std.mem.Allocator, pad_der_lens: []const usize) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, test_rsa4096_cert_pem);
+    try out.append(gpa, '\n');
+    for (pad_der_lens) |pad_len| {
+        const pad = try gpa.alloc(u8, pad_len);
+        defer gpa.free(pad);
+        p017PadDer(pad);
+        try p017AppendPemBlock(&out, gpa, pad);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Build a single-block PEM whose body is exactly `der` (used to inject
+/// trailing bytes after, or truncation inside, a top-level element).
+fn p017SingleBlockPem(gpa: std.mem.Allocator, der: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(gpa);
+    try p017AppendPemBlock(&out, gpa, der);
+    return out.toOwnedSlice(gpa);
+}
+
+test "socket_io: P0-17 decodeCertChain rejects a PEM block with trailing bytes after the top-level DER element" {
+    const gpa = testing.allocator;
+    const leaf_der = try p017LeafDer(gpa);
+    defer gpa.free(leaf_der);
+    // One PEM block whose base64 decodes to [leaf DER][2 trailing bytes].
+    var der = std.ArrayList(u8).empty;
+    defer der.deinit(gpa);
+    try der.appendSlice(gpa, leaf_der);
+    try der.appendSlice(gpa, &.{ 0x41, 0x42 });
+    const pem = try p017SingleBlockPem(gpa, der.items);
+    defer gpa.free(pem);
+    try testing.expectError(error.MalformedCertPem, decodeCertChain(gpa, pem));
+}
+
+test "socket_io: P0-17 an incomplete top-level DER element in a NON-LEAF entry is rejected at ingress" {
+    const gpa = testing.allocator;
+    // The pad entry DECLARES a 65536-byte content but the block ends after
+    // 100 bytes: an incomplete top-level element. Only the leaf is parsed
+    // today, so this chain binds pre-fix — the defect.
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, test_rsa4096_cert_pem);
+    try out.append(gpa, '\n');
+    const truncated = [_]u8{ 0x30, 0x83, 0x01, 0x00, 0x00 } ++ [_]u8{0x42} ** 100;
+    try p017AppendPemBlock(&out, gpa, &truncated);
+    const outcome = tlsServerConfigCreateAlloc(gpa, out.items, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.tls_config_invalid, outcome.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), outcome.config);
+}
+
+test "socket_io: P0-17 a NON-LEAF entry whose DER has trailing garbage is rejected at ingress" {
+    const gpa = testing.allocator;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(gpa);
+    try out.appendSlice(gpa, test_rsa4096_cert_pem);
+    try out.append(gpa, '\n');
+    // A complete 500-byte pad element followed by 2 garbage bytes in the SAME
+    // PEM block.
+    var der = std.ArrayList(u8).empty;
+    defer der.deinit(gpa);
+    const pad = try gpa.alloc(u8, 500);
+    defer gpa.free(pad);
+    p017PadDer(pad);
+    try der.appendSlice(gpa, pad);
+    try der.appendSlice(gpa, &.{ 0x41, 0x42 });
+    try p017AppendPemBlock(&out, gpa, der.items);
+    const outcome = tlsServerConfigCreateAlloc(gpa, out.items, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.tls_config_invalid, outcome.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), outcome.config);
+}
+
+test "socket_io: P0-17 chain entries carry exactly their own DER bytes (suffix re-point regression)" {
+    const gpa = testing.allocator;
+    const chain_pem = try p017ChainPem(gpa, &.{1000});
+    defer gpa.free(chain_pem);
+    const outcome = tlsServerConfigCreateAlloc(gpa, chain_pem, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.ok, outcome.reason);
+    const config: *TlsServerConfig = @ptrCast(@alignCast(outcome.config.?));
+    try testing.expectEqual(@as(usize, 2), config.cert_chain.len);
+    const leaf_der = try p017LeafDer(gpa);
+    defer gpa.free(leaf_der);
+    // Entry 0 is EXACTLY the leaf DER — pre-fix the re-point widens it into
+    // the whole concatenated chain (leaf + pad).
+    const entry0 = config.cert_chain[0].buffer[config.cert_chain[0].index..];
+    try testing.expectEqualSlices(u8, leaf_der, entry0);
+    // Entry 1 is EXACTLY the 1000-byte padding DER.
+    const entry1 = config.cert_chain[1].buffer[config.cert_chain[1].index..];
+    try testing.expectEqual(@as(usize, 1000), entry1.len);
+    try testing.expectEqual(@as(u8, 0x30), entry1[0]);
+    tlsFreeServerConfig(@ptrCast(config));
+}
+
+test "socket_io: P0-17 chain-count cap: 17 entries rejected, 16 admitted, leak-exact" {
+    const gpa = testing.allocator;
+    // Leaf + 16 pads = 17 entries: over the 16-entry cap.
+    const over_pem = try p017ChainPem(gpa, &.{ 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8 });
+    defer gpa.free(over_pem);
+    const over = tlsServerConfigCreateAlloc(gpa, over_pem, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.tls_config_invalid, over.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), over.config);
+    // Leaf + 15 pads = 16 entries: at the cap.
+    const at_pem = try p017ChainPem(gpa, &.{ 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8 });
+    defer gpa.free(at_pem);
+    const at = tlsServerConfigCreateAlloc(gpa, at_pem, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.ok, at.reason);
+    tlsFreeServerConfig(at.config.?);
+}
+
+test "socket_io: P0-17 total-chain-size cap: an over-cap PEM is rejected, leak-exact" {
+    const gpa = testing.allocator;
+    // 200 KiB of DER in one padding entry: over the 128 KiB total-chain cap
+    // (and independently over flight admission — either way the configuration
+    // must never bind).
+    const pem = try p017ChainPem(gpa, &.{200 * 1024});
+    defer gpa.free(pem);
+    const outcome = tlsServerConfigCreateAlloc(gpa, pem, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.tls_config_invalid, outcome.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), outcome.config);
+}
+
+test "socket_io: P0-17 ALPN entry wider than 255 bytes is rejected; 255 admitted; count capped at 16" {
+    const gpa = testing.allocator;
+    // 256-byte entry: wider than the u8 wire field.
+    const wide = [_]u8{'a'} ** 256;
+    const over_wide = tlsServerConfigCreateAlloc(gpa, test_rsa4096_cert_pem, test_rsa4096_key_pem, &wide);
+    try testing.expectEqual(Reason.tls_config_invalid, over_wide.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), over_wide.config);
+    // 255-byte entry: the u8 maximum.
+    const max_ok = [_]u8{'b'} ** 255;
+    const at_wide = tlsServerConfigCreateAlloc(gpa, test_rsa4096_cert_pem, test_rsa4096_key_pem, &max_ok);
+    try testing.expectEqual(Reason.ok, at_wide.reason);
+    tlsFreeServerConfig(at_wide.config.?);
+    // 17 one-byte entries: over the count cap.
+    var wire17 = std.ArrayList(u8).empty;
+    defer wire17.deinit(gpa);
+    for (0..17) |i| {
+        if (i > 0) try wire17.append(gpa, '\n');
+        try wire17.append(gpa, 'p');
+    }
+    const over_count = tlsServerConfigCreateAlloc(gpa, test_rsa4096_cert_pem, test_rsa4096_key_pem, wire17.items);
+    try testing.expectEqual(Reason.tls_config_invalid, over_count.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), over_count.config);
+    // 16 one-byte entries: at the cap.
+    var wire16 = std.ArrayList(u8).empty;
+    defer wire16.deinit(gpa);
+    for (0..16) |i| {
+        if (i > 0) try wire16.append(gpa, '\n');
+        try wire16.append(gpa, 'p');
+    }
+    const at_count = tlsServerConfigCreateAlloc(gpa, test_rsa4096_cert_pem, test_rsa4096_key_pem, wire16.items);
+    try testing.expectEqual(Reason.ok, at_count.reason);
+    tlsFreeServerConfig(at_count.config.?);
+}
+
+test "socket_io: P0-17 admission: an exact-fit RSA-4096 chain (worst flight == 65536) is admitted, leak-exact" {
+    const gpa = testing.allocator;
+    const leaf_der = try p017LeafDer(gpa);
+    defer gpa.free(leaf_der);
+    // Chain contribution exactly at the admission cap: (leaf + 5) + (pad + 5)
+    // == 64934, so the worst flight is EXACTLY the 64KiB staging capacity.
+    const pad_len = p017_admission_chain_cap - (leaf_der.len + 5) - 5;
+    const pem = try p017ChainPem(gpa, &.{pad_len});
+    defer gpa.free(pem);
+    const outcome = tlsServerConfigCreateAlloc(gpa, pem, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.ok, outcome.reason);
+    tlsFreeServerConfig(outcome.config.?);
+}
+
+test "socket_io: P0-17 admission: one byte over capacity rejects with tls_config_invalid, null config, leak-exact" {
+    const gpa = testing.allocator;
+    const leaf_der = try p017LeafDer(gpa);
+    defer gpa.free(leaf_der);
+    // Chain contribution cap + 1: the worst flight is 65537 — one byte over.
+    const pad_len = p017_admission_chain_cap - (leaf_der.len + 5) - 5 + 1;
+    const pem = try p017ChainPem(gpa, &.{pad_len});
+    defer gpa.free(pem);
+    const outcome = tlsServerConfigCreateAlloc(gpa, pem, test_rsa4096_key_pem, "");
+    try testing.expectEqual(Reason.tls_config_invalid, outcome.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), outcome.config);
+}
+
+test "socket_io: P0-17 admission: the widest configured ALPN counts against capacity" {
+    const gpa = testing.allocator;
+    const leaf_der = try p017LeafDer(gpa);
+    defer gpa.free(leaf_der);
+    // The exact-fit NO-ALPN chain, but with a 255-byte ALPN configured: the
+    // EncryptedExtensions worst case grows by 7 + 255, pushing the worst
+    // flight over capacity.
+    const pad_len = p017_admission_chain_cap - (leaf_der.len + 5) - 5;
+    const pem = try p017ChainPem(gpa, &.{pad_len});
+    defer gpa.free(pem);
+    const alpn_255 = [_]u8{'p'} ** 255;
+    const outcome = tlsServerConfigCreateAlloc(gpa, pem, test_rsa4096_key_pem, &alpn_255);
+    try testing.expectEqual(Reason.tls_config_invalid, outcome.reason);
+    try testing.expectEqual(@as(?*anyopaque, null), outcome.config);
+}
+
 test "socket_io/tls: SERVER handshake completes against an in-process insecure client over a socketpair, app data both ways (S5)" {
     const pair = try testSocketpairNonblocking();
 
@@ -4264,7 +4856,7 @@ test "socket_io/tls: SERVER handshake completes against an in-process insecure c
         session: *TlsSession,
         reason: Reason = .other,
         fn run(ctx: *@This()) void {
-            ctx.reason = tlsHandshake(ctx.session, "localhost", 5000, null, true);
+            ctx.reason = tlsHandshake(ctx.session, .{ .dns = "localhost" }, null, 5000, null, true);
         }
     };
     var server_ctx = ServerCtx{ .session = server_session, .config = config };
@@ -5981,6 +6573,7 @@ test "socket_io/tls: mapTlsInitError maps every certificate failure to tls_cert_
         error.CertificateSignatureInvalidLength,
         error.CertificateSignatureNamedCurveUnsupported,
         error.CertificateSignatureUnsupportedBitCount,
+        error.CertificateVerificationBudgetExceeded,
         error.TlsCertificateNotVerified,
         error.UnsupportedCertificateVersion,
         error.CertificateTimeInvalid,
@@ -6086,7 +6679,7 @@ test "socket_io/tls: tlsHandshake against a SILENT peer is DoS-bounded — times
     defer session.deinit();
 
     const before = monotonicMillis();
-    const reason = tlsHandshake(@ptrCast(session), "example.com", 200, null, false);
+    const reason = tlsHandshake(@ptrCast(session), .{ .dns = "example.com" }, null, 200, null, false);
     const elapsed = monotonicMillis() - before;
 
     // Bounded: the silent peer stalls the ServerHello read, so the single
@@ -6125,7 +6718,7 @@ test "socket_io/tls: tlsHandshake yields PROMPTLY to a kill mid-handshake and fr
     defer thread.join();
 
     const before = monotonicMillis();
-    const reason = tlsHandshake(@ptrCast(session), "example.com", 0, &kill_flag, false);
+    const reason = tlsHandshake(@ptrCast(session), .{ .dns = "example.com" }, null, 0, &kill_flag, false);
     const elapsed = monotonicMillis() - before;
 
     // A kill classifies as `other` (the connect/recv kill posture) and returns
@@ -6151,7 +6744,7 @@ test "socket_io/tls: tlsFreeSession scrubs + frees a failed-handshake session on
     // trampoline frees via `tlsFreeSession`. The testing allocator proves the
     // whole box + four buffers are reclaimed exactly once, no residue leaked.
     const session = try TlsSession.create(testing.allocator, pair.a, 150, null);
-    const reason = tlsHandshake(@ptrCast(session), "example.com", 150, null, false);
+    const reason = tlsHandshake(@ptrCast(session), .{ .dns = "example.com" }, null, 150, null, false);
     try testing.expect(reason != .ok);
     tlsFreeSession(@ptrCast(session)); // scrub + free (no close_notify — not complete)
     // No `defer deinit` — `tlsFreeSession` already freed it; a double free would
@@ -6334,7 +6927,7 @@ test "socket_io/tls: an over-the-wire wrong-hostname certificate is REJECTED —
         // SAME options as the production `tlsHandshake`: explicit host + the OS
         // trust bundle, NO `no_verification` — verification is mandatory.
         const result = tls.Client.init(stream.inputReader(), stream.outputWriter(), .{
-            .host = .{ .explicit = s4_mismatch_host },
+            .host = .{ .dns = s4_mismatch_host },
             .ca = .{ .bundle = .{
                 .gpa = trust.gpa,
                 .io = trust.io,
@@ -6377,7 +6970,7 @@ test "socket_io/tls: an over-the-wire wrong-hostname certificate is REJECTED —
         const session = try TlsSession.create(testing.allocator, pair.a, 5000, null);
         defer session.deinit(); // testing allocator asserts no leak / no key residue
 
-        const reason = tlsHandshake(@ptrCast(session), s4_mismatch_host, 5000, null, false);
+        const reason = tlsHandshake(@ptrCast(session), .{ .dns = s4_mismatch_host }, null, 5000, null, false);
         try testing.expectEqual(Reason.tls_cert_invalid, reason);
         // A rejected handshake never completes — no session keys, no close_notify.
         try testing.expect(!session.handshake_complete);
@@ -6404,7 +6997,7 @@ test "socket_io/tls: the INSECURE handshake genuinely SKIPS verification — the
         try tlsTestWriteFlightToPeer(pair.b, &s4_bad_cert_server_flight);
         const session = try TlsSession.create(testing.allocator, pair.a, 5000, null);
         defer session.deinit();
-        const reason = tlsHandshake(@ptrCast(session), s4_mismatch_host, 5000, null, false);
+        const reason = tlsHandshake(@ptrCast(session), .{ .dns = s4_mismatch_host }, null, 5000, null, false);
         try testing.expectEqual(Reason.tls_cert_invalid, reason);
         try testing.expect(!session.handshake_complete);
     }
@@ -6425,8 +7018,116 @@ test "socket_io/tls: the INSECURE handshake genuinely SKIPS verification — the
         try tlsTestWriteFlightToPeer(pair.b, &s4_bad_cert_server_flight);
         const session = try TlsSession.create(testing.allocator, pair.a, 300, null);
         defer session.deinit();
-        const reason = tlsHandshake(@ptrCast(session), s4_mismatch_host, 300, null, true);
+        const reason = tlsHandshake(@ptrCast(session), .{ .dns = s4_mismatch_host }, null, 300, null, true);
         try testing.expect(reason != .tls_cert_invalid);
         try testing.expect(!session.handshake_complete);
     }
+}
+
+// ---------------------------------------------------------------------------
+// P0-13 red tests — the resolver seam consumes the fork's ONE hostname
+// contract: the 8-address policy enforced AT PRODUCTION via `max_results`
+// (I4/I8), typed truncation (I5), a queue depth DERIVED from that cap (never
+// a magic number justified by the fork's old, false "never blocks with
+// capacity >= 16" guarantee), and RFC-8305 family-fair production preserved
+// under truncation (I9).
+// ---------------------------------------------------------------------------
+
+test "socket_io: dns_queue_capacity derives from max_connect_attempts + the canonical-name slot (P0-13, I4, I8)" {
+    // The fork contract (I4): a producer never blocks when queue capacity >=
+    // max_results + 1 (the canonical-name slot). Zap's max_results IS
+    // max_connect_attempts — the 8-address policy enforced at production —
+    // so the queue depth is derived, never a standalone magic 32. 32 was the
+    // depth at which a >32-record answer self-deadlocked the
+    // synchronous-lookup-then-drain consumer.
+    try testing.expectEqual(max_connect_attempts + 1, dns_queue_capacity);
+}
+
+/// A stub `Io` whose `netLookup` honors the fork's producer contract exactly
+/// as every fixed backend must: never insert beyond the caller's
+/// `max_results`, report typed truncation, close the stream exactly once.
+/// It offers 16 AAAA + 16 A records — four times Zap's 8-address policy — so
+/// a missing or ignored `max_results` is observable.
+const ResolverStub = struct {
+    vtable: std.Io.VTable,
+    io_value: std.Io,
+    observed_max_results: usize = 0,
+
+    fn init(stub: *ResolverStub) void {
+        stub.vtable = std.Io.failing.vtable.*;
+        stub.vtable.netLookup = netLookup;
+        stub.io_value = .{ .userdata = stub, .vtable = &stub.vtable };
+    }
+
+    fn netLookup(
+        userdata: ?*anyopaque,
+        host_name: net.HostName,
+        resolved: *std.Io.Queue(net.HostName.LookupResult),
+        options: net.HostName.LookupOptions,
+    ) net.HostName.LookupError!net.HostName.LookupSummary {
+        const stub: *ResolverStub = @ptrCast(@alignCast(userdata.?));
+        _ = host_name;
+        stub.observed_max_results = options.max_results;
+        defer resolved.close(stub.io_value);
+        var summary: net.HostName.LookupSummary = .{ .addresses = 0, .truncated = false };
+        // Family-fair production (v6, v4, v6, v4 …) so truncation can never
+        // starve one address family (I9). `putOne`'s `error.Closed` is
+        // impossible here (the caller closes only after return — the fork's
+        // own netLookup discipline), exactly as in the real backends.
+        const loopback_v6: [16]u8 = [_]u8{0} ** 15 ++ [_]u8{1};
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            if (summary.addresses >= options.max_results) {
+                summary.truncated = true;
+                break;
+            }
+            resolved.putOne(stub.io_value, .{ .address = .{ .ip6 = .{ .bytes = loopback_v6, .port = options.port } } }) catch |put_error| switch (put_error) {
+                error.Closed => unreachable,
+                error.Canceled => |e| return e,
+            };
+            summary.addresses += 1;
+            if (summary.addresses >= options.max_results) {
+                summary.truncated = true;
+                break;
+            }
+            resolved.putOne(stub.io_value, .{ .address = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, @intCast(i + 1) }, .port = options.port } } }) catch |put_error| switch (put_error) {
+                error.Closed => unreachable,
+                error.Canceled => |e| return e,
+            };
+            summary.addresses += 1;
+        }
+        return summary;
+    }
+};
+
+test "socket_io: resolveInterleaved enforces the 8-address policy AT PRODUCTION and surfaces typed truncation (P0-13, I4, I5, I8, I9)" {
+    var stub: ResolverStub = undefined;
+    stub.init();
+    var out: [max_connect_attempts]net.IpAddress = undefined;
+    const summary = try resolveInterleaved(stub.io_value, try .init("example.test"), 80, &out);
+    // The caller's cap reached the producer (I8) — the 8-address policy is
+    // enforced at production, not as a post-lookup drain discard.
+    try testing.expectEqual(max_connect_attempts, stub.observed_max_results);
+    try testing.expectEqual(@as(usize, 8), summary.count);
+    // Truncation is a typed, observable outcome — never a silent discard
+    // (I5). Zap surfaces it via the resolver observability counter.
+    try testing.expect(summary.truncated);
+    // The RFC 8305 family-fair interleave survives the cap (I9): v6 first,
+    // then alternating — production-side capping must not starve a family.
+    var v6_count: usize = 0;
+    var v4_count: usize = 0;
+    for (out[0..summary.count], 0..) |address, idx| {
+        switch (address) {
+            .ip6 => {
+                v6_count += 1;
+                try testing.expectEqual(@as(usize, 0), idx % 2);
+            },
+            .ip4 => {
+                v4_count += 1;
+                try testing.expectEqual(@as(usize, 1), idx % 2);
+            },
+        }
+    }
+    try testing.expectEqual(4, v6_count);
+    try testing.expectEqual(4, v4_count);
 }

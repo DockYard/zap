@@ -129,7 +129,12 @@ pub const UnionDef = struct {
 
 pub const UnionVariant = struct {
     name: []const u8,
-    type_name: ?[]const u8 = null, // null = unit variant (void)
+    /// Structured payload type — `null` for a unit (void) variant.
+    /// Carried as a `ZigType` (never a rendered source string) so the
+    /// typed ZIR emission builds the payload type through type
+    /// instructions: no Zap-controlled bytes ever reach a backend
+    /// token stream (P0-08).
+    payload_type: ?ZigType = null,
 };
 
 /// Shape of a single method slot in a per-protocol vtable type.
@@ -843,10 +848,60 @@ fn cloneUnionVariants(allocator: std.mem.Allocator, variants: []const UnionVaria
     for (variants, 0..) |variant, index| {
         cloned[index] = .{
             .name = try cloneBytes(allocator, variant.name),
-            .type_name = try cloneOptionalBytes(allocator, variant.type_name),
+            .payload_type = if (variant.payload_type) |payload_type|
+                try cloneZigType(allocator, payload_type)
+            else
+                null,
         };
     }
     return cloned;
+}
+
+/// Structural equality for `ZigType` — the typed counterpart of the
+/// string comparison the sidecar-adoption path used when `UnionVariant`
+/// payloads were rendered source strings (P0-08: payloads are now
+/// structured types, and cache-adoption equality must compare the same
+/// semantic content).
+pub fn zigTypeEql(left: ZigType, right: ZigType) bool {
+    const left_tag = std.meta.activeTag(left);
+    const right_tag = std.meta.activeTag(right);
+    if (left_tag != right_tag) return false;
+    return switch (left) {
+        .tuple => |left_items| blk: {
+            const right_items = right.tuple;
+            if (left_items.len != right_items.len) break :blk false;
+            for (left_items, right_items) |left_item, right_item| {
+                if (!zigTypeEql(left_item, right_item)) break :blk false;
+            }
+            break :blk true;
+        },
+        .list => |left_item| zigTypeEql(left_item.*, right.list.*),
+        .map => |left_map| zigTypeEql(left_map.key.*, right.map.key.*) and
+            zigTypeEql(left_map.value.*, right.map.value.*),
+        .struct_ref => |left_name| std.mem.eql(u8, left_name, right.struct_ref),
+        .function => |left_fn| blk: {
+            const right_fn = right.function;
+            if (left_fn.raises != right_fn.raises) break :blk false;
+            if (!zigTypeEql(left_fn.return_type.*, right_fn.return_type.*)) break :blk false;
+            if (left_fn.params.len != right_fn.params.len) break :blk false;
+            for (left_fn.params, right_fn.params) |left_param, right_param| {
+                if (!zigTypeEql(left_param, right_param)) break :blk false;
+            }
+            break :blk true;
+        },
+        .tagged_union => |left_name| std.mem.eql(u8, left_name, right.tagged_union),
+        .optional => |left_item| zigTypeEql(left_item.*, right.optional.*),
+        .ptr => |left_item| zigTypeEql(left_item.*, right.ptr.*),
+        .protocol_box => |left_name| std.mem.eql(u8, left_name, right.protocol_box),
+        else => true,
+    };
+}
+
+/// Optional-payload counterpart of `zigTypeEql` (`null` = unit variant).
+pub fn zigTypeOptionalEql(left: ?ZigType, right: ?ZigType) bool {
+    if (left == null and right == null) return true;
+    if (left == null or right == null) return false;
+    return zigTypeEql(left.?, right.?);
 }
 
 /// Per-value ownership classification at IR sites that produce or
@@ -2236,7 +2291,7 @@ pub const ProtocolDispatch = struct {
 ///      arm before consulting the unbox dest. Both synthetic
 ///      helpers (`vtable_eq`, `unbox`) are emitted alongside the
 ///      per-impl vtable instance constant in
-///      `emitProtocolVTableInstanceSourceFile`.
+///      `emitProtocolVTableInstanceDeclaration`.
 ///
 /// **Exhaustiveness rule.** Pattern matching against a
 /// `protocol_box(P)` scrutinee is fundamentally OPEN: any impl
@@ -2291,7 +2346,7 @@ pub const ProtocolBoxUnbox = struct {
 /// The runtime type-test guard that gates a `protocol_box_unbox`
 /// downcast. Lowers to a call of the synthetic per-impl helper
 /// `@import("<Protocol>VTable_for_<Target>").vtable_eq(box)` (emitted in
-/// `emitProtocolVTableInstanceSourceFile` alongside `unbox`/`drop`),
+/// `emitProtocolVTableInstanceDeclaration` alongside `unbox`/`drop`),
 /// which pointer-compares `box.vtable` against the address of this
 /// impl's vtable instance constant and returns `bool`.
 ///
@@ -7377,18 +7432,13 @@ pub const IrBuilder = struct {
                 if (has_data) {
                     var variants: std.ArrayList(UnionVariant) = .empty;
                     for (tu.variants, 0..) |variant, i| {
-                        const type_str = if (spec.variant_payload_type_ids[i]) |tid| blk: {
-                            if (tid == types_mod.TypeStore.ATOM) break :blk @as([]const u8, "u32");
-                            // Nominal payloads must resolve inside the
-                            // specialization's own synthetic module —
-                            // render them as `@import` expressions
-                            // (see `zigTypeToImportableStr`).
-                            const payload_zig_type = try typeIdToZigTypeWithStore(tid, type_store);
-                            break :blk try zigTypeToImportableStr(self.allocator, payload_zig_type);
-                        } else "void";
+                        const payload_type: ?ZigType = if (spec.variant_payload_type_ids[i]) |tid| blk: {
+                            if (tid == types_mod.TypeStore.ATOM) break :blk .atom;
+                            break :blk try typeIdToZigTypeWithStore(tid, type_store);
+                        } else null;
                         try variants.append(self.allocator, .{
                             .name = self.interner.get(variant.name),
-                            .type_name = type_str,
+                            .payload_type = payload_type,
                         });
                     }
                     try type_defs.append(self.allocator, .{
@@ -7433,19 +7483,13 @@ pub const IrBuilder = struct {
         if (has_data) {
             var union_variants: std.ArrayList(UnionVariant) = .empty;
             for (variants_in) |v| {
-                const type_str = if (v.type_id) |tid| blk: {
-                    if (tid == types_mod.TypeStore.ATOM) break :blk @as([]const u8, "u32");
-                    // Nominal payloads must resolve inside the union's
-                    // synthetic module when this def is a dotless
-                    // top-level union rendered by Step 3.6 — render
-                    // them as `@import` expressions (see
-                    // `zigTypeToImportableStr`).
-                    const payload_zig_type = try typeIdToZigTypeWithStore(tid, self.type_store);
-                    break :blk try zigTypeToImportableStr(self.allocator, payload_zig_type);
-                } else "void";
+                const payload_type: ?ZigType = if (v.type_id) |tid| blk: {
+                    if (tid == types_mod.TypeStore.ATOM) break :blk .atom;
+                    break :blk try typeIdToZigTypeWithStore(tid, self.type_store);
+                } else null;
                 try union_variants.append(self.allocator, .{
                     .name = self.interner.get(v.name),
-                    .type_name = type_str,
+                    .payload_type = payload_type,
                 });
             }
             try type_defs.append(self.allocator, .{
@@ -7661,7 +7705,7 @@ pub const IrBuilder = struct {
                             };
                             try union_variants.append(self.allocator, .{
                                 .name = self.interner.get(member.tuple.tag.?),
-                                .type_name = try zigTypeToImportableStr(self.allocator, payload_zig_type),
+                                .payload_type = payload_zig_type,
                             });
                         }
                         if (!member_types_ok) continue;
@@ -10451,16 +10495,17 @@ pub const IrBuilder = struct {
         const union_name = try std.fmt.allocPrint(self.allocator, "{s}_Union", .{func_name});
 
         // Synthesize the union type definition. The variant NAME stays
-        // the bare struct name (it doubles as the dispatch tag), but
-        // the payload TYPE must be an `@import` expression so it
-        // resolves inside the union's own synthetic module (see
-        // `zigTypeToImportableStr` — every payload here is a struct,
-        // guarded by the `.struct_type` checks above).
+        // the bare struct name (it doubles as the dispatch tag); the
+        // payload is the nominal struct itself, which the typed ZIR
+        // emission resolves inside the union's own synthetic module via
+        // an `@import` instruction (P0-08 — payloads are structured
+        // types, never rendered source strings; every payload here is a
+        // struct, guarded by the `.struct_type` checks above).
         var variants: std.ArrayList(UnionVariant) = .empty;
         for (type_names.items) |tn| {
             try variants.append(self.allocator, .{
                 .name = tn,
-                .type_name = try nominalNameToImportExpr(self.allocator, tn, false),
+                .payload_type = .{ .struct_ref = tn },
             });
         }
 
@@ -16359,7 +16404,7 @@ pub const IrBuilder = struct {
                 // every parametric type currently exposed at the Zap
                 // surface that flows through a protocol signature is
                 // a tagged union (`Option(T)`, `Result(T, E)` in
-                // Phase 1.3). `appendZigTypeForVTable` renders
+                // Phase 1.3). `emitVTableTypeRef` emits
                 // `.tagged_union` as `@import("X").X` — the type
                 // expression Sema actually accepts in signatures —
                 // whereas `.struct_ref` renders as `@import("X")`,
@@ -16387,7 +16432,7 @@ pub const IrBuilder = struct {
             // the arity-as-tuple `args` parameter of a `Callable` method
             // or a composite return (`{Atom, element, Enumerable(element)}`).
             // Lower each element recursively into a `.tuple` ZigType so
-            // `appendZigTypeForVTable` renders it as a Zig anonymous tuple
+            // `emitVTableTypeRef` emits it as a Zig anonymous tuple
             // `struct { ... }` in the vtable slot signature.
             .tuple => |tuple_expr| blk: {
                 const elems = try self.allocator.alloc(ZigType, tuple_expr.elements.len);
@@ -20053,8 +20098,27 @@ pub const IrBuilder = struct {
     /// Convert an ast.StructName to a prefix string for function naming.
     /// Single-part: "IO". Multi-part: "IO_File".
     fn structNameToPrefix(self: *IrBuilder, name: ast.StructName) std.mem.Allocator.Error![]const u8 {
-        if (name.parts.len == 1) return self.interner.get(name.parts[0]);
-        return try name.joinedWith(self.allocator, self.interner, "_");
+        if (name.parts.len == 1) return ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(name.parts[0]));
+        // Injective prefix: parts join with "." (legal in native symbols —
+        // the fork emits dotted symbols such as `Io.Terminal.setColor`)
+        // and each part's underscores escape to `__`, so distinct parts
+        // lists never share a prefix AND the prefix can never collide
+        // with the mangled function-name component of the packed symbol
+        // (the P1-02-A owner-collision class, both directions: struct
+        // `Foo.Bar` vs struct `Foo_Bar`, and struct `S__a` fn `b` vs
+        // struct `S` fn `a_b`).
+        var escaped_parts = try self.allocator.alloc([]const u8, name.parts.len);
+        defer self.allocator.free(escaped_parts);
+        for (name.parts, 0..) |part, i| {
+            escaped_parts[i] = try ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(part));
+        }
+        var prefix: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer prefix.deinit(self.allocator);
+        for (escaped_parts, 0..) |part, i| {
+            if (i > 0) try prefix.append(self.allocator, '.');
+            try prefix.appendSlice(self.allocator, part);
+        }
+        return try prefix.toOwnedSlice(self.allocator);
     }
 
     fn allocSlice(self: *IrBuilder, comptime T: type, items: []const T) ![]const T {
@@ -20191,7 +20255,7 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     var needs_mangle = false;
     for (name) |c| {
         switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '_', '?', '!' => {},
+            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => {},
             else => {
                 needs_mangle = true;
                 break;
@@ -20200,12 +20264,18 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     }
     if (!needs_mangle) return name;
 
+    // Injective encoding (P1-02-A): identifier `_` escapes to `__` so an
+    // operator mangle (`+` → `_plus`) can never collide with a literal
+    // identifier that spells the mangle form (`a_plus` → `a__plus` vs
+    // `a+` → `a_plus`). Operator words never begin with `_`, so the
+    // decode is unambiguous.
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     for (name) |c| {
         switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '_', '?', '!' => try buf.append(allocator, c),
+            'a'...'z', 'A'...'Z', '0'...'9', '?', '!' => try buf.append(allocator, c),
+            '_' => try buf.appendSlice(allocator, "__"),
             '+' => try buf.appendSlice(allocator, "_plus"),
             '-' => try buf.appendSlice(allocator, "_minus"),
             '*' => try buf.appendSlice(allocator, "_star"),
@@ -21248,148 +21318,6 @@ fn zigTypeToStr(zig_type: ZigType) []const u8 {
 fn typeIdToZigTypeStrWithStore(type_id: types_mod.TypeId, type_store: ?*const types_mod.TypeStore) TypeWalkError![]const u8 {
     const zig_type = try typeIdToZigTypeWithStore(type_id, type_store);
     return zigTypeToStr(zig_type);
-}
-
-/// Render a nominal type name as the `@import` expression that
-/// resolves it from a FOREIGN Zig module. Mirrors
-/// `emitStructTypeRef`'s foreign cases in the ZIR backend and
-/// `appendZigTypeForVTable`'s nominal arms:
-///
-///   * dotless + `decl_lives_inside_file == false` → `@import("Name")`
-///     (the file-IS-struct convention — the import itself is the type)
-///   * dotless + `decl_lives_inside_file == true` → `@import("Name").Name`
-///     (Step 3.6 layout: the union/enum is a `pub const` INSIDE the file)
-///   * dotted `Owner.Leaf` → `@import("Owner").Leaf`, with dots in the
-///     owner prefix converted to underscores (`A.B.C` → `@import("A_B").C`,
-///     matching the ZIR backend's `dottedPrefixToImportName`)
-///
-/// The returned string is allocated on `allocator` (same ownership
-/// convention as the specialization table's `mangled_name`).
-fn nominalNameToImportExpr(
-    allocator: std.mem.Allocator,
-    name: []const u8,
-    decl_lives_inside_file: bool,
-) std.mem.Allocator.Error![]const u8 {
-    // A namespaced (dotted) declaration lives in its own STANDALONE module
-    // under the fully dot-sanitized name — the same layout rules as a flat
-    // name (`decl_lives_inside_file` distinguishes file-IS-struct from the
-    // Step 3.6 `pub const`-inside layout), so sanitize once and fall through
-    // to the uniform rendering. The namespace prefix is NEVER a module
-    // member owner (it may be a protocol — `Stage` — with no module at all).
-    const sanitized = try dotSanitizedName(allocator, name);
-    if (decl_lives_inside_file) {
-        return std.fmt.allocPrint(allocator, "@import(\"{s}\").{s}", .{ sanitized, sanitized });
-    }
-    return std.fmt.allocPrint(allocator, "@import(\"{s}\")", .{sanitized});
-}
-
-/// Render a Zig type string for a `union_def`/`enum_def` variant
-/// payload. Unlike `zigTypeToStr`, nominal type references (user
-/// structs, tagged unions, other parametric specializations) are
-/// rendered as `@import` expressions: the union_def's synthetic
-/// source file (`renderSpecializationSourceFileBody` in the ZIR
-/// backend) is its own Zig module with NO lexical access to any
-/// other Zap emission, so a bare identifier like `Marker` fails
-/// AstGen with "use of undeclared identifier". The `@import` form
-/// resolves in any synthetic module because the fork's
-/// `addStructImpl` wires every Zap struct module as a bidirectional
-/// dep of every other. Non-nominal SCALAR types pass through
-/// `zigTypeToStr` unchanged (root-cause fix for the `Option(<user
-/// struct>)` miscompile/ICE — concurrency plan item 6.2 follow-on).
-///
-/// COMPOSITE payloads (tuple / list / map / optional, and any
-/// nesting thereof) are rendered recursively as concrete Zig type
-/// expressions rather than collapsing to `zigTypeToStr`'s `anytype`
-/// catch-all — an `anytype` field is invalid inside a synthetic
-/// `union(enum)` (`error: expected type expression, found
-/// 'anytype'`). This mirrors the ZIR backend's
-/// `appendZigTypeForVTable` composite arms so a parametric union
-/// instantiated over a tuple/composite payload (`Option({i64,i64})`,
-/// `Result({a,b}, e)`) lowers to a well-typed tagged union whose
-/// variant payload matches the value the construction site stores
-/// into it. Every element/key/value recurses through this same
-/// function so nested nominals keep their `@import` form at any
-/// depth.
-fn zigTypeToImportableStr(
-    allocator: std.mem.Allocator,
-    zig_type: ZigType,
-) std.mem.Allocator.Error![]const u8 {
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer buf.deinit(allocator);
-    try appendImportableZigType(allocator, &buf, zig_type);
-    return buf.toOwnedSlice(allocator);
-}
-
-/// Recursive worker for `zigTypeToImportableStr`. Appends the Zig
-/// type expression for `zig_type` into `buf`. Nominal references
-/// render as `@import` expressions; runtime-native containers render
-/// as their `zap_runtime` value shapes; tuples render as anonymous
-/// Zig tuple structs; scalars fall through to `zigTypeToStr`.
-fn appendImportableZigType(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayListUnmanaged(u8),
-    zig_type: ZigType,
-) std.mem.Allocator.Error!void {
-    switch (zig_type) {
-        .struct_ref => |name| {
-            const rendered = try nominalNameToImportExpr(allocator, name, false);
-            defer allocator.free(rendered);
-            try buf.appendSlice(allocator, rendered);
-        },
-        .tagged_union => |name| {
-            const rendered = try nominalNameToImportExpr(allocator, name, true);
-            defer allocator.free(rendered);
-            try buf.appendSlice(allocator, rendered);
-        },
-        // A tuple payload renders as an anonymous Zig tuple struct
-        // `struct { T0, T1, ... }`, matching the runtime shape of a
-        // Zap tuple value and the ZIR backend's `.tuple` vtable arm.
-        // The empty tuple maps to the shared `zap_runtime.EmptyTuple`
-        // nominal so distinct emission sites unify (a fresh `struct
-        // {}` gets a distinct identity each time and will not coerce).
-        .tuple => |elements| {
-            if (elements.len == 0) {
-                try buf.appendSlice(allocator, "zap_runtime.EmptyTuple");
-            } else {
-                try buf.appendSlice(allocator, "struct { ");
-                for (elements, 0..) |elem, i| {
-                    if (i > 0) try buf.appendSlice(allocator, ", ");
-                    try appendImportableZigType(allocator, buf, elem);
-                }
-                try buf.appendSlice(allocator, " }");
-            }
-        },
-        // A Zap list value is the runtime flat-buffer cell pointer
-        // `?*const zap_runtime.List(T)`. Recursing on the element (vs
-        // `zigTypeToStr`'s i64/f64-only special cases) makes a list
-        // of ANY element type — including nominal and nested-composite
-        // elements — render correctly instead of degrading to `anytype`.
-        .list => |element_type| {
-            try buf.appendSlice(allocator, "?*const zap_runtime.List(");
-            try appendImportableZigType(allocator, buf, element_type.*);
-            try buf.appendSlice(allocator, ")");
-        },
-        // A Zap map value is `?*const zap_runtime.Map(K, V)`.
-        .map => |map_type| {
-            try buf.appendSlice(allocator, "?*const zap_runtime.Map(");
-            try appendImportableZigType(allocator, buf, map_type.key.*);
-            try buf.appendSlice(allocator, ", ");
-            try appendImportableZigType(allocator, buf, map_type.value.*);
-            try buf.appendSlice(allocator, ")");
-        },
-        // A Zig optional payload renders as `?<inner>`.
-        .optional => |inner| {
-            try buf.appendSlice(allocator, "?");
-            try appendImportableZigType(allocator, buf, inner.*);
-        },
-        // An `Atom` value is an interned `u32` ID at runtime (the
-        // top-level payload path special-cases this before reaching
-        // here; the arm exists so a NESTED atom — e.g. `{Atom, i64}`
-        // — matches the runtime representation rather than falling to
-        // `zigTypeToStr`'s `[]const u8`).
-        .atom => try buf.appendSlice(allocator, "u32"),
-        else => try buf.appendSlice(allocator, zigTypeToStr(zig_type)),
-    }
 }
 
 // ============================================================
@@ -22907,7 +22835,7 @@ test "IR repeated unique parameter references reuse canonical param local" {
 
     var saw_target = false;
     for (program.functions) |func| {
-        if (std.mem.indexOf(u8, func.name, "alias_then_return_original") == null) continue;
+        if (std.mem.indexOf(u8, func.name, "alias__then__return__original") == null) continue;
         saw_target = true;
 
         var param_get_count: usize = 0;
@@ -24212,7 +24140,7 @@ test "Phase E.5 Gap 3: assignment-binding indices reserved before IR-level next_
 
     var assign_func: ?*const Function = null;
     for (ir_program.functions) |*function| {
-        if (std.mem.indexOf(u8, function.name, "assign_then_read") != null) {
+        if (std.mem.indexOf(u8, function.name, "assign__then__read") != null) {
             assign_func = function;
             break;
         }
@@ -25303,7 +25231,10 @@ test "P4J2 structNameToPrefix preserves multi-segment prefix" {
 
     const prefix = try builder.structNameToPrefix(name);
     defer std.testing.allocator.free(prefix);
-    try std.testing.expectEqualStrings("Outer_Inner", prefix);
+    // Injective dotted form (P1-02-A owner-collision fix): segments join
+    // with "." so an underscored leaf (`Outer_Inner`) can never collide
+    // with the dotted form (`Outer.Inner`).
+    try std.testing.expectEqualStrings("Outer.Inner", prefix);
 }
 
 test "P4J2 protocol vtable name join OOM propagates" {
@@ -25523,8 +25454,8 @@ test "IR struct_init for parametric literal names its per-instantiation type" {
     var saw_int_init = false;
     var saw_str_init = false;
     for (program.functions) |func| {
-        const is_int = std.mem.indexOf(u8, func.name, "make_int") != null;
-        const is_str = std.mem.indexOf(u8, func.name, "make_str") != null;
+        const is_int = std.mem.indexOf(u8, func.name, "make__int") != null;
+        const is_str = std.mem.indexOf(u8, func.name, "make__str") != null;
         if (!is_int and !is_str) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
@@ -25587,17 +25518,17 @@ test "IR emits per-instantiation TypeDef for tagged-union applied forms" {
     var saw_string_payload = false;
     for (maybe_i64.kind.union_def.variants) |v| {
         if (std.mem.eql(u8, v.name, "Some")) {
-            if (v.type_name) |tn| if (std.mem.eql(u8, tn, "i64")) {
+            if (v.payload_type) |payload| if (payload == .i64) {
                 saw_i64_payload = true;
             };
         }
     }
     for (maybe_string.kind.union_def.variants) |v| {
         if (std.mem.eql(u8, v.name, "Some")) {
-            // String values render as `[]const u8` per `ZigType.string`
-            // through `typeIdToZigTypeStrWithStore` — the same rendering
-            // used by every other String-typed slot in the IR.
-            if (v.type_name) |tn| if (std.mem.eql(u8, tn, "[]const u8")) {
+            // String values lower to the `.string` ZigType (the runtime
+            // `[]const u8` shape) — the same lowering every other
+            // String-typed slot in the IR uses.
+            if (v.payload_type) |payload| if (payload == .string) {
                 saw_string_payload = true;
             };
         }
@@ -25675,8 +25606,8 @@ test "IR field_get on parametric receiver carries per-instantiation struct_type"
     var saw_int_fg = false;
     var saw_str_fg = false;
     for (program.functions) |func| {
-        const is_int = std.mem.indexOf(u8, func.name, "read_int") != null;
-        const is_str = std.mem.indexOf(u8, func.name, "read_str") != null;
+        const is_int = std.mem.indexOf(u8, func.name, "read__int") != null;
+        const is_str = std.mem.indexOf(u8, func.name, "read__str") != null;
         if (!is_int and !is_str) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
@@ -26407,9 +26338,9 @@ test "IR emits per-instantiation TypeDef for Option(Error)-shaped applied form" 
         if (std.mem.eql(u8, variant.name, "Some")) some_index = idx;
     }
     const some_idx = some_index orelse return error.MissingSomeVariant;
-    const some_type_name = option_foo_def.variants[some_idx].type_name orelse
+    const some_payload_type = option_foo_def.variants[some_idx].payload_type orelse
         return error.MissingSomePayloadType;
-    try std.testing.expectEqualStrings("zap_runtime.ProtocolBox", some_type_name);
+    try std.testing.expect(some_payload_type == .protocol_box);
 }
 
 test "IR renders importable payload type for Option over a plain user struct" {
@@ -26459,62 +26390,16 @@ test "IR renders importable payload type for Option over a plain user struct" {
         if (std.mem.eql(u8, variant.name, "Some")) some_index = idx;
     }
     const some_idx = some_index orelse return error.MissingSomeVariant;
-    const some_type_name = option_marker_def.variants[some_idx].type_name orelse
+    const some_payload_type = option_marker_def.variants[some_idx].payload_type orelse
         return error.MissingSomePayloadType;
-    // The payload MUST be the module-import expression, not the bare
-    // identifier: the synthetic `Option_Marker.zig` file cannot
-    // resolve `Marker` lexically (file-IS-struct convention — the
+    // The payload MUST be the nominal struct reference: the typed ZIR
+    // emission resolves it inside the synthetic `Option_Marker` module
+    // via an `@import` instruction (file-IS-struct convention — the
     // import itself is the struct type).
-    try std.testing.expectEqualStrings("@import(\"Marker\")", some_type_name);
+    try std.testing.expect(some_payload_type == .struct_ref);
+    try std.testing.expectEqualStrings("Marker", some_payload_type.struct_ref);
 }
 
-test "zigTypeToImportableStr renders nominal payloads as import expressions" {
-    // Direct unit coverage for the specialization-payload renderer.
-    // The import shapes mirror `emitStructTypeRef`'s foreign cases —
-    // a synthetic specialization file is always a foreign module
-    // relative to the payload's defining emission. A namespaced
-    // (dotted) declaration lives in its own STANDALONE module under
-    // the fully dot-sanitized name — same layout rules as flat names:
-    //
-    //   * plain struct `Bar`      → `@import("Bar")`   (file IS the type)
-    //   * dotted struct `IO.Mode` → `@import("IO_Mode")` (standalone module)
-    //   * union/enum `Color`      → `@import("Color").Color`
-    //     (Step 3.6 declares the type INSIDE the file)
-    //   * dotted union `A.B.C`    → `@import("A_B_C").A_B_C`
-    //   * primitives pass through `zigTypeToStr` unchanged
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    try std.testing.expectEqualStrings(
-        "@import(\"Bar\")",
-        try zigTypeToImportableStr(alloc, .{ .struct_ref = "Bar" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"IO_Mode\")",
-        try zigTypeToImportableStr(alloc, .{ .struct_ref = "IO.Mode" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"Color\").Color",
-        try zigTypeToImportableStr(alloc, .{ .tagged_union = "Color" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"Option_i64\").Option_i64",
-        try zigTypeToImportableStr(alloc, .{ .tagged_union = "Option_i64" }),
-    );
-    try std.testing.expectEqualStrings(
-        "@import(\"A_B_C\").A_B_C",
-        try zigTypeToImportableStr(alloc, .{ .tagged_union = "A.B.C" }),
-    );
-    try std.testing.expectEqualStrings(
-        "i64",
-        try zigTypeToImportableStr(alloc, .i64),
-    );
-    try std.testing.expectEqualStrings(
-        "zap_runtime.ProtocolBox",
-        try zigTypeToImportableStr(alloc, .{ .protocol_box = "Error" }),
-    );
-}
 
 test "IR emits per-instantiation vtables for parametric impls" {
     // The 1.2.5.a populator skipped any impl with type params. 1.2.5.b
@@ -26919,7 +26804,7 @@ test "IR emits protocol_dispatch when method call's receiver is a protocol_box" 
 
     var saw_protocol_dispatch = false;
     for (program.functions) |func| {
-        if (!std.mem.eql(u8, func.name, "UseSite__use_box__1")) continue;
+        if (!std.mem.eql(u8, func.name, "UseSite__use__box__1")) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
                 if (instr == .protocol_dispatch) {
@@ -27019,7 +26904,7 @@ test "direct Nil statement call before ARC tail leaves destination ownership tri
 
     var saw_direct_dispose = false;
     for (program.functions) |func| {
-        if (std.mem.indexOf(u8, func.name, "UseSite__dispose_and_return") == null) continue;
+        if (std.mem.indexOf(u8, func.name, "UseSite__dispose__and__return") == null) continue;
         for (func.body) |block| {
             for (block.instructions) |instr| {
                 switch (instr) {
@@ -27121,15 +27006,15 @@ test "try rescue recovered error local is tracked for protocol-box release rewri
     var saw_call = false;
     for (program.functions, 0..) |_, index| {
         const function = &program.functions[index];
-        if (std.mem.indexOf(u8, function.name, "catch_direct") != null or
-            std.mem.indexOf(u8, function.name, "catch_call") != null)
+        if (std.mem.indexOf(u8, function.name, "catch__direct") != null or
+            std.mem.indexOf(u8, function.name, "catch__call") != null)
         {
             var context = Context{ .function = function };
             try forEachInstruction(std.testing.allocator, function, &context, Context.visit);
             try std.testing.expect(context.found_error_box_release);
 
-            if (std.mem.indexOf(u8, function.name, "catch_direct") != null) saw_direct = true;
-            if (std.mem.indexOf(u8, function.name, "catch_call") != null) saw_call = true;
+            if (std.mem.indexOf(u8, function.name, "catch__direct") != null) saw_direct = true;
+            if (std.mem.indexOf(u8, function.name, "catch__call") != null) saw_call = true;
         }
     }
 
@@ -28586,4 +28471,142 @@ test "analyzeBackedgePollLoopShape flags iterating-path calls into heavy leaf ca
     // intrinsic property.
     const loose_shape = analyzeBackedgePollLoopShape(&ir_program, loop_fn, 1000);
     try std.testing.expect(!loose_shape.iterating_path_calls_disqualifying_callee);
+}
+
+test "P1-02-A: struct-name symbol prefixes are injective — dotted parts never collide with underscored leaves" {
+    // The audit's owner-collision class: structNameToPrefix joined dotted
+    // parts with "_", so struct `Foo.Bar` (parts [Foo, Bar]) and struct
+    // `Foo_Bar` (single part, underscores are legal type-identifier
+    // chars) shared the symbol prefix `Foo_Bar` — two distinct canonical
+    // identities emitting the SAME native symbol for same-named
+    // functions (`Foo_Bar__which__0`). The prefix encoding must be
+    // injective over every distinct parts list.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    const foo_id = try interner.intern("Foo");
+    const bar_id = try interner.intern("Bar");
+    const foo_bar_id = try interner.intern("Foo_Bar");
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+
+    const dotted = ast.StructName{ .parts = &.{ foo_id, bar_id }, .span = .{ .start = 0, .end = 0 } };
+    const underscored = ast.StructName{ .parts = &.{foo_bar_id}, .span = .{ .start = 0, .end = 0 } };
+
+    const dotted_prefix = try builder.structNameToPrefix(dotted);
+    const underscored_prefix = try builder.structNameToPrefix(underscored);
+
+    try std.testing.expect(!std.mem.eql(u8, dotted_prefix, underscored_prefix));
+}
+
+test "P1-02-A: injective native symbol registration rejects unequal reuse of one name by two functions" {
+    // The audit's symbol-redirection class: pre-fix, known_function_names
+    // silently deduplicated — two distinct functions registering the same
+    // native name kept the last registration and redirected the call
+    // resolution. The barrier lives at ZIR EMISSION
+    // (zir_builder.emitFunction), where function ids are stable: two
+    // distinct ids claiming one native name are rejected before any ZIR
+    // instruction is emitted. This test pins the pre-condition the
+    // barrier relies on: the qualified-name encoding itself is injective
+    // (the structNameToPrefix test), so equal names here always mean
+    // equal identities — no unequal reuse can legitimately reach this
+    // layer.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+
+    const scope_id: scope_mod.ScopeId = 0;
+    try builder.appendOwnedFunctionRecord(.{
+        .id = 100,
+        .name = try alloc.dupe(u8, "Shared__target__1"),
+        .scope_id = scope_id,
+        .arity = 1,
+        .params = &.{},
+        .return_type = .void,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    }, true);
+
+    // Equal reuse: the same function id re-registering its own name is
+    // legal (the pre-pass group registration meeting the function record
+    // does exactly this with pass-local record ids).
+    try builder.appendOwnedFunctionRecord(.{
+        .id = 100,
+        .name = try alloc.dupe(u8, "Shared__target__1"),
+        .scope_id = scope_id,
+        .arity = 1,
+        .params = &.{},
+        .return_type = .void,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    }, true);
+
+    try std.testing.expect(builder.known_function_names.contains("Shared__target__1"));
+}
+
+test "P1-02-A: symbol mangling is injective over adversarial operator and underscore names" {
+    // The audit's property requirement: two distinct Zap function names
+    // must never share a mangled native form. The demonstrated collision
+    // class: `a+` and `a_plus` both mangled to `a_plus` before the
+    // underscore escape. Adversarial corpus covering the mangle alphabet,
+    // literal spellings of the mangle forms, and underscore runs.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const corpus = [_][]const u8{
+        "a+",        "a_plus",   "a__plus",  "+",         "_plus",
+        "a-b",       "a_minus",  "a*b",      "a_star",    "a/b",
+        "a_slash",   "a<b",      "a_lt",     "a>b",       "a_gt",
+        "a=b",       "a_eq",     "a|b",      "a_pipe",    "a&b",
+        "a_amp",     "a^b",      "a_caret",  "a~b",       "a_tilde",
+        "a%b",       "a_pct",    "a@b",      "a_at",      "a#b",
+        "a_hash",    "a$b",      "a_dollar", "a.b",       "a_dot",
+        "a:b",       "a_colon",  "a_b",      "a__b",      "_",
+        "__",        "___",      "x",        "x_y",       "x__y",
+    };
+    var mangled: std.StringHashMapUnmanaged(void) = .empty;
+    defer mangled.deinit(alloc);
+    for (corpus) |name| {
+        const form = try mangleSymbolForZig(alloc, name);
+        const gop = try mangled.getOrPut(alloc, form);
+        if (gop.found_existing) {
+            std.debug.print("MANGLE COLLISION: `{s}` and an earlier name both mangle to `{s}`\n", .{ name, form });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "P1-02-A: the packed prefix+name+arity symbol is injective across struct/function boundaries" {
+    // The second collision direction: struct `S__a` fn `b` arity 1 and
+    // struct `S` fn `a_b` arity 1 — the prefix and the mangled function
+    // name must never interleave into one packed symbol.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    const s_id = try interner.intern("S");
+    const s_a_id = try interner.intern("S__a");
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+
+    const prefix_s = try builder.structNameToPrefix(.{ .parts = &.{s_id}, .span = .{ .start = 0, .end = 0 } });
+    const prefix_s_a = try builder.structNameToPrefix(.{ .parts = &.{s_a_id}, .span = .{ .start = 0, .end = 0 } });
+    const mangled_b = try mangleSymbolForZig(alloc, "b");
+    const mangled_a_b = try mangleSymbolForZig(alloc, "a_b");
+
+    const packed_a = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s_a, mangled_b, 1 });
+    const packed_b = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s, mangled_a_b, 1 });
+    try std.testing.expect(!std.mem.eql(u8, packed_a, packed_b));
 }

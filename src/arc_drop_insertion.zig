@@ -4249,7 +4249,7 @@ test "Phase E.5 Gap 6: paramIndexForLocal walks body to find param_get dest" {
     var suite = try DropTestSuite.init(std.testing.allocator, source);
     defer suite.deinit();
 
-    const fn_with_binding = suite.findFunctionByName("with_binding") orelse return error.MissingFunction;
+    const fn_with_binding = suite.findFunctionByName("with__binding") orelse return error.MissingFunction;
 
     // Find the param_get's actual dest LocalId. It may not be 0 —
     // the binding-local pre-allocation can place it anywhere.
@@ -4627,7 +4627,7 @@ test "Phase E.5 Gap 6: isBorrowedParameterLocal works when param_get is allocate
     var suite = try DropTestSuite.init(std.testing.allocator, source);
     defer suite.deinit();
 
-    const fn_with_binding = suite.findFunctionByName("with_binding") orelse return error.MissingFunction;
+    const fn_with_binding = suite.findFunctionByName("with__binding") orelse return error.MissingFunction;
 
     // Find the param_get's actual dest LocalId.
     var param_dest: ?ir.LocalId = null;

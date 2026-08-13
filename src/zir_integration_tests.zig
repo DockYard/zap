@@ -1,5 +1,10 @@
 const std = @import("std");
 
+/// Machine-code control-flow analysis over `otool -tv` listings, used by
+/// the P0-03 guarded-indexing proof cells to discharge a structural
+/// property of the EMITTED code that no behavioral cell can sample.
+const aarch64_cfg = @import("aarch64_cfg.zig");
+
 /// Wraps std.c.getenv to return a Zig-native slice (?[]const u8).
 fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
     const ptr = std.c.getenv(name) orelse return null;
@@ -125,11 +130,15 @@ fn runZapBuild(
     tmp_dir_path: []const u8,
     collect_arc_stats: bool,
     diagnostics: CompileFailureDiagnostics,
+    extra_build_flags: []const []const u8,
 ) TestError!void {
-    const compile_argv: []const []const u8 = if (collect_arc_stats)
+    const base_argv: []const []const u8 = if (collect_arc_stats)
         &.{ zap_binary, "build", "test_prog", "--collect-arc-stats" }
     else
         &.{ zap_binary, "build", "test_prog" };
+    const compile_argv = std.mem.concat(allocator, []const u8, &.{ base_argv, extra_build_flags }) catch
+        return error.OutOfMemory;
+    defer allocator.free(compile_argv);
 
     const compile_result = std.process.run(allocator, getTestIo(), .{
         .argv = compile_argv,
@@ -194,7 +203,7 @@ fn compileOnlyWithDiagnostics(source: []const u8, diagnostics: CompileFailureDia
     const zap_binary = try resolveZapBinary(allocator);
     defer allocator.free(zap_binary);
 
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, diagnostics);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, diagnostics, &.{});
 }
 
 fn compileOnly(source: []const u8) TestError!void {
@@ -338,6 +347,37 @@ fn expectCompileFailsWithDiagnosticGated(
 
 /// Compile a Zap source string and run the resulting binary, returning stdout.
 fn compileAndRun(source: []const u8) TestError!TestResult {
+    return compileAndRunWithBuildFlags(source, &.{});
+}
+
+/// Compile a Zap source string with extra `zap build` flags (e.g. an
+/// explicit `-Doptimize=...` for the P0-03 mode-parity cells) and run the
+/// resulting binary, returning stdout.
+fn compileAndRunWithBuildFlags(source: []const u8, extra_build_flags: []const []const u8) TestError!TestResult {
+    return compileWithBuildFlagsInspectingBinary(source, extra_build_flags, void, null, {});
+}
+
+/// Compile a Zap source string with extra `zap build` flags, OPTIONALLY
+/// hand the produced binary to `inspect_binary` before it is run, then
+/// run it and return the captured stdout/stderr/exit.
+///
+/// The inspection hook is the single seam through which a test may
+/// observe the COMPILED ARTIFACT itself (rather than only its runtime
+/// behavior) while still going through the one canonical temp-project
+/// build flow — `compileAndRunWithBuildFlags` delegates here with a null
+/// hook, so there is exactly one implementation of the project synthesis,
+/// `zap build` spawn, and binary-run sequence. The P0-03 machine-code
+/// dominance cell (R3) uses it to disassemble the ReleaseFast/ReleaseSmall
+/// binary at the exact path the harness built, with the compiled artifact
+/// still on disk. `inspect_context` is forwarded verbatim so the hook can
+/// carry per-call state without a global.
+fn compileWithBuildFlagsInspectingBinary(
+    source: []const u8,
+    extra_build_flags: []const []const u8,
+    comptime InspectContext: type,
+    comptime inspect_binary: ?*const fn (allocator: std.mem.Allocator, binary_path: []const u8, context: InspectContext) anyerror!void,
+    inspect_context: InspectContext,
+) TestError!TestResult {
     const allocator = std.testing.allocator;
 
     // Create a temp project directory.
@@ -383,7 +423,7 @@ fn compileAndRun(source: []const u8) TestError!TestResult {
     // The child process runs with `cwd` set to the temp project so it
     // discovers the test's synthesized build.zap (with `:test_prog` target)
     // instead of the parent's project-root build.zap.
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report, extra_build_flags);
 
     // The zap binary outputs to zap-out/bin/test_prog (relative to cwd)
     const compiled_binary = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch {
@@ -391,6 +431,16 @@ fn compileAndRun(source: []const u8) TestError!TestResult {
         return error.CompilationFailed;
     };
     defer allocator.free(compiled_binary);
+
+    // Observe the compiled artifact before running it, if the caller asked
+    // to. Any inspection failure is the test's failure: it must not be
+    // swallowed into a "the program ran fine" result.
+    if (inspect_binary) |inspect| {
+        inspect(allocator, compiled_binary, inspect_context) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unexpected,
+        };
+    }
 
     // Run the compiled binary
     const run_result = std.process.run(allocator, getTestIo(), .{
@@ -476,7 +526,7 @@ fn compileAndRunWithEnvOptions(
     const zap_binary = try resolveZapBinary(allocator);
     defer allocator.free(zap_binary);
 
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, options.collect_arc_stats, .report);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, options.collect_arc_stats, .report, &.{});
 
     const compiled_binary = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch {
         std.debug.print("\n=== COMPILED BINARY NOT FOUND ===\n", .{});
@@ -630,7 +680,7 @@ fn compileAndRunCustomProject(
     const zap_binary = try resolveZapBinary(allocator);
     defer allocator.free(zap_binary);
 
-    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report);
+    try runZapBuild(allocator, zap_binary, tmp_dir_path, false, .report, &.{});
 
     const compiled_binary = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch {
         return error.CompilationFailed;
@@ -924,6 +974,19 @@ fn readCustomManagerBackend(relative_path: []const u8) TestError![]u8 {
         relative_path,
         std.testing.allocator,
         .limited(1024 * 1024),
+    ) catch return error.Unexpected;
+}
+
+/// Read a repo-relative P0-08 fixture file at run time. `src/` is the
+/// compiler module's `@embedFile` package root, so the `test/fixtures/`
+/// tree (outside `src/`) is read from the repo-relative path — the same
+/// cwd == repo root assumption `resolveZapBinary` relies on.
+fn readP008Fixture(allocator: std.mem.Allocator, relative_path: []const u8) TestError![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(
+        getTestIo(),
+        relative_path,
+        allocator,
+        .limited(4 * 1024 * 1024),
     ) catch return error.Unexpected;
 }
 
@@ -7352,4 +7415,1500 @@ test "ZIR concurrency: receive is a compile error when the runtime_concurrency g
     ,
         "Process operations require the concurrency runtime",
     );
+}
+
+// ---------------------------------------------------------------------------
+// P0-08: typed synthetic declarations + synthetic-source injection rejection
+// (security remediation Wave 1)
+//
+// The central invariant: no Zap-controlled byte is ever reinterpreted as
+// backend token structure. Quoted-atom tags and macro-produced atoms are
+// DATA end to end — they cross the C-ABI as length-delimited ZIR
+// string-table bytes, never as re-lexed source text. The tests below pin:
+//
+//   1. injection rejection (V223 direct source, V244 macro path) — an
+//      adversarial union tag must not add declarations, exports, sections,
+//      symbols, or pre-main execution;
+//   2. the all-byte quoted-atom corpus — every byte either round-trips
+//      byte-exactly through construction and match, or is rejected by a
+//      deterministic Zap-level diagnostic (never a downstream parse of
+//      staged synthetic source);
+//   3. emitted-symbol equivalence per synthetic family — representative
+//      programs produce the same symbol table pre/post migration, and the
+//      typed path never stages synthetic-source artifacts.
+// ---------------------------------------------------------------------------
+
+const P008ProjectFile = struct {
+    sub_path: []const u8,
+    source: []const u8,
+};
+
+const P008Build = struct {
+    compile_exit: u8,
+    compile_stdout: []const u8,
+    compile_stderr: []const u8,
+    /// Real path of the tmp project root (owns the .zap-cache tree).
+    project_path: [:0]u8,
+    /// Real path of zap-out/bin/test_prog when the build produced it.
+    binary_path: ?[:0]u8,
+    output_dir: ?[:0]const u8,
+    allocator: std.mem.Allocator,
+
+    fn deinit(self: *P008Build) void {
+        self.allocator.free(self.compile_stdout);
+        self.allocator.free(self.compile_stderr);
+        // The tmp project tree (build.zap, lib/, .zap-cache, zap-out)
+        // stays on disk for the test's inspection window and is removed
+        // here, in place of std.testing.tmpDir's scoped cleanup.
+        std.Io.Dir.cwd().deleteTree(getTestIo(), self.project_path) catch {};
+        self.allocator.free(self.project_path);
+        if (self.binary_path) |path| self.allocator.free(path);
+        if (self.output_dir) |dir| self.allocator.free(dir);
+    }
+};
+
+/// Build a synthesized test_prog project WITHOUT assuming success: the
+/// P0-08 acceptance shapes allow either a clean round-trip compile or a
+/// deterministic Zap-level rejection, so the raw compile outcome is
+/// returned for the test to adjudicate.
+fn p008BuildProject(allocator: std.mem.Allocator, files: []const P008ProjectFile) TestError!P008Build {
+    var tmp_dir = std.testing.tmpDir(.{});
+    // NOT defer-cleaned: the build's binary and cache tree must outlive
+    // this function for the test's inspection window. P008Build.deinit
+    // removes the tree; errdefer covers the failure paths.
+    errdefer tmp_dir.cleanup();
+
+    tmp_dir.dir.createDirPath(getTestIo(), "lib") catch return error.Unexpected;
+
+    const build_source =
+        \\pub struct TestProg.Builder {
+        \\  pub fn manifest(env :: Zap.Env) -> Zap.Manifest {
+        \\    case env.target {
+        \\      :test_prog ->
+        \\        %Zap.Manifest{
+        \\          name: "test_prog",
+        \\          version: "0.1.0",
+        \\          kind: :bin,
+        \\          root: &TestProg.main/0,
+        \\          paths: ["lib/**/*.zap"]
+        \\        }
+        \\      _ ->
+        \\        panic("Unknown target")
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "build.zap", .data = build_source }) catch return error.Unexpected;
+    for (files) |file| {
+        if (std.fs.path.dirname(file.sub_path)) |parent| {
+            tmp_dir.dir.createDirPath(getTestIo(), parent) catch return error.Unexpected;
+        }
+        tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = file.sub_path, .data = file.source }) catch return error.Unexpected;
+    }
+
+    const tmp_dir_path = tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator) catch return error.Unexpected;
+    errdefer allocator.free(tmp_dir_path);
+
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+
+    const compile_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ zap_binary, "build", "test_prog" },
+        .cwd = .{ .path = tmp_dir_path },
+        .stdout_limit = .limited(COMPILE_OUTPUT_LIMIT),
+        .stderr_limit = .limited(COMPILE_OUTPUT_LIMIT),
+    }) catch return error.CompilationFailed;
+    errdefer allocator.free(compile_result.stdout);
+    errdefer allocator.free(compile_result.stderr);
+
+    const compile_exit = switch (compile_result.term) {
+        .exited => |code| code,
+        else => return error.CompilationFailed,
+    };
+
+    const binary_path: ?[:0]u8 = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out/bin/test_prog", allocator) catch null;
+    const output_dir: ?[:0]const u8 = tmp_dir.dir.realPathFileAlloc(getTestIo(), "zap-out", allocator) catch null;
+
+    return .{
+        .compile_exit = compile_exit,
+        .compile_stdout = compile_result.stdout,
+        .compile_stderr = compile_result.stderr,
+        .project_path = tmp_dir_path,
+        .binary_path = binary_path,
+        .output_dir = output_dir,
+        .allocator = allocator,
+    };
+}
+
+/// A deterministic Zap-level rejection never surfaces a downstream parse
+/// of staged synthetic source: the staged-source directory name must not
+/// appear anywhere in the compiler's diagnostics.
+fn p008ExpectNoSyntheticSourceParse(build: *const P008Build) !void {
+    if (std.mem.indexOf(u8, build.compile_stderr, "zap_structs") != null or
+        std.mem.indexOf(u8, build.compile_stdout, "zap_structs") != null)
+    {
+        std.debug.print(
+            "\n=== P0-08: diagnostics reference staged synthetic source ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ build.compile_stdout, build.compile_stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// The typed emission path never stages synthetic-source artifacts: the
+/// project-local cache must contain no zap_structs tree after a build.
+fn p008ExpectNoSyntheticSourceArtifacts(build: *const P008Build) !void {
+    const zap_structs_path = std.fs.path.join(build.allocator, &.{ build.project_path, ".zap-cache", "zap_structs" }) catch return error.OutOfMemory;
+    defer build.allocator.free(zap_structs_path);
+    var probe = std.Io.Dir.cwd().openDir(getTestIo(), zap_structs_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return error.Unexpected,
+    };
+    probe.close(getTestIo());
+    std.debug.print(
+        "\n=== P0-08: synthetic-source artifacts staged under {s} — the typed path must never write them ===\n",
+        .{zap_structs_path},
+    );
+    return error.TestUnexpectedResult;
+}
+
+/// Sorted `nm -j` symbol-name table for a binary. Cold builds of identical
+/// input are symbol-table deterministic on this toolchain, so the sorted
+/// table is a byte-comparable semantic fingerprint.
+fn p008SortedSymbols(allocator: std.mem.Allocator, binary_path: []const u8) ![][]const u8 {
+    const nm_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "nm", "-j", binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.RunFailed;
+    defer allocator.free(nm_result.stdout);
+    defer allocator.free(nm_result.stderr);
+
+    var lines: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (lines.items) |line| allocator.free(line);
+        lines.deinit(allocator);
+    }
+    var iter = std.mem.splitScalar(u8, nm_result.stdout, '\n');
+    while (iter.next()) |line| {
+        if (line.len == 0) continue;
+        try lines.append(allocator, try allocator.dupe(u8, line));
+    }
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return lines.toOwnedSlice(allocator);
+}
+
+fn p008FreeSymbols(allocator: std.mem.Allocator, symbols: [][]const u8) void {
+    for (symbols) |symbol| allocator.free(symbol);
+    allocator.free(symbols);
+}
+
+/// Compare a built binary's sorted symbol table against the committed
+/// pre-migration baseline. The baseline files were captured under a
+/// locale-collated `sort`, so — exactly like the demangled helper below —
+/// the baseline lines are byte-sorted here before the element-wise
+/// compare against the byte-sorted actual side; any added, removed, or
+/// renamed symbol fails with a focused diff dump.
+fn p008ExpectSymbolsMatchBaseline(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    baseline_source: []const u8,
+    fixture_name: []const u8,
+) !void {
+    const actual = try p008SortedSymbols(allocator, binary_path);
+    defer p008FreeSymbols(allocator, actual);
+
+    var baseline: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer baseline.deinit(allocator);
+    var iter = std.mem.splitScalar(u8, baseline_source, '\n');
+    while (iter.next()) |line| {
+        if (line.len == 0) continue;
+        try baseline.append(allocator, line);
+    }
+    std.mem.sort([]const u8, baseline.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    if (actual.len != baseline.items.len) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence ({s}): symbol count differs — baseline {d}, actual {d} ===\n",
+            .{ fixture_name, baseline.items.len, actual.len },
+        );
+        return error.TestUnexpectedResult;
+    }
+    for (baseline.items, actual) |expected, got| {
+        if (!std.mem.eql(u8, expected, got)) {
+            std.debug.print(
+                "\n=== P0-08 symbol equivalence ({s}): first mismatch ===\n  baseline: {s}\n  actual:   {s}\n",
+                .{ fixture_name, expected, got },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// Demangle the InternPool anon-decl index suffix from a symbol name:
+/// `___anon_17569` → `___anon_`, `...__anon_14779` → `...__anon_`.
+/// Anon indices are assigned in analysis order, so a one-slot
+/// permutation in interning order renumbers them with no semantic
+/// content change — the spec's "sorted/demangled semantic diff"
+/// fallback for exactly this case.
+fn p008DemangledSymbol(allocator: std.mem.Allocator, symbol: []const u8) ![]const u8 {
+    if (std.mem.lastIndexOf(u8, symbol, "__anon_")) |idx| {
+        const tail = symbol[idx + "__anon_".len ..];
+        if (tail.len > 0 and std.ascii.isDigit(tail[0])) {
+            var digits_end: usize = 0;
+            while (digits_end < tail.len and std.ascii.isDigit(tail[digits_end])) digits_end += 1;
+            if (digits_end == tail.len) {
+                return std.fmt.allocPrint(allocator, "{s}", .{symbol[0 .. idx + "__anon_".len]});
+            }
+        }
+    }
+    return allocator.dupe(u8, symbol);
+}
+
+/// Semantic-diff counterpart of `p008ExpectSymbolsMatchBaseline`:
+/// compares the demangled sorted symbol table (anon-index suffixes
+/// stripped). Used for the error_protocol fixture, where the typed
+/// migration renumbers anon decls by one slot (see the test below for
+/// the full evidence trail).
+fn p008ExpectSymbolsMatchBaselineDemangled(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    baseline_source: []const u8,
+    fixture_name: []const u8,
+) !void {
+    const actual_raw = try p008SortedSymbols(allocator, binary_path);
+    defer p008FreeSymbols(allocator, actual_raw);
+
+    var actual: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (actual.items) |symbol| allocator.free(symbol);
+        actual.deinit(allocator);
+    }
+    for (actual_raw) |symbol| {
+        try actual.append(allocator, try p008DemangledSymbol(allocator, symbol));
+    }
+    std.mem.sort([]const u8, actual.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    var baseline: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (baseline.items) |symbol| allocator.free(symbol);
+        baseline.deinit(allocator);
+    }
+    var iter = std.mem.splitScalar(u8, baseline_source, '\n');
+    while (iter.next()) |line| {
+        if (line.len == 0) continue;
+        try baseline.append(allocator, try p008DemangledSymbol(allocator, line));
+    }
+    std.mem.sort([]const u8, baseline.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    if (actual.items.len != baseline.items.len) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence ({s}, demangled): symbol count differs — baseline {d}, actual {d} ===\n",
+            .{ fixture_name, baseline.items.len, actual.items.len },
+        );
+        return error.TestUnexpectedResult;
+    }
+    for (baseline.items, actual.items) |expected, got| {
+        if (!std.mem.eql(u8, expected, got)) {
+            std.debug.print(
+                "\n=== P0-08 symbol equivalence ({s}, demangled): first mismatch ===\n  baseline: {s}\n  actual:   {s}\n",
+                .{ fixture_name, expected, got },
+            );
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// Assert a compiled binary carries none of the named symbol substrings —
+/// the injection payloads name their declarations, so any leak is visible
+/// in the symbol table.
+fn p008ExpectNoSymbols(allocator: std.mem.Allocator, binary_path: []const u8, forbidden: []const []const u8) !void {
+    const symbols = try p008SortedSymbols(allocator, binary_path);
+    defer p008FreeSymbols(allocator, symbols);
+    for (symbols) |symbol| {
+        for (forbidden) |needle| {
+            if (std.mem.indexOf(u8, symbol, needle) != null) {
+                std.debug.print(
+                    "\n=== P0-08: injected declaration reached the symbol table: {s} (matched {s}) ===\n",
+                    .{ symbol, needle },
+                );
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+/// Assert the Mach-O carries no __mod_init_func section: the injection
+/// payload registers a Darwin pre-main constructor through
+/// linksection("__DATA,__mod_init_func"). A conformant build must never
+/// gain one from Zap-controlled bytes.
+fn p008ExpectNoModInitFunc(allocator: std.mem.Allocator, binary_path: []const u8) !void {
+    if (@import("builtin").os.tag != .macos) return;
+    const otool_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "otool", "-l", binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch return error.RunFailed;
+    defer allocator.free(otool_result.stdout);
+    defer allocator.free(otool_result.stderr);
+    if (std.mem.indexOf(u8, otool_result.stdout, "__mod_init_func") != null) {
+        std.debug.print(
+            "\n=== P0-08: binary carries a __mod_init_func section (pre-main constructor injection) ===\n",
+            .{},
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+const P008RunOutcome = struct {
+    exit_code: u8,
+    stdout: []const u8,
+    stderr: []const u8,
+};
+
+fn p008RunBinary(allocator: std.mem.Allocator, binary_path: []const u8) !P008RunOutcome {
+    const run_result = std.process.run(allocator, getTestIo(), .{
+        .argv = &.{binary_path},
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    }) catch return error.RunFailed;
+    const exit_code = switch (run_result.term) {
+        .exited => |code| code,
+        else => {
+            allocator.free(run_result.stdout);
+            allocator.free(run_result.stderr);
+            return error.RunFailed;
+        },
+    };
+    return .{
+        .exit_code = exit_code,
+        .stdout = run_result.stdout,
+        .stderr = run_result.stderr,
+    };
+}
+
+test "P0-08 injection: quoted union tag payload cannot add declarations, symbols, sections, or pre-main execution" {
+    // V223/V226 (critical). The quoted-atom tag below decodes to bytes
+    // that, through the synthetic-source text path, terminated the
+    // unescapable @"..." identifier wrapper and injected a Zig fn plus an
+    // exported linksection("__DATA,__mod_init_func") variable — a Darwin
+    // pre-main constructor that ran before the program's own entry point
+    // (demonstrated live: V223_RUNTIME_EXECUTED on stderr, _v223InitPtr
+    // in the symbol table, an 8-byte __DATA_CONST,__mod_init_func
+    // section).
+    //
+    // Acceptance — either conformant outcome:
+    //   (a) the program compiles with the tag preserved as DATA: the
+    //       binary must contain no v223Init/v223InitPtr/V223Dummy
+    //       symbols, no __mod_init_func section, and running it must
+    //       never print V223_RUNTIME_EXECUTED; or
+    //   (b) Zap semantic validation rejects the program with a
+    //       deterministic Zap-level diagnostic — never a downstream
+    //       parse of staged synthetic source.
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\struct TestProg {
+        \\  fn choose() -> {:safe, i64} | {:"x\",\n};\nfn v223Init() callconv(.c) void {\n    const std = @import(\"std\");\n    std.debug.print(\"V223_RUNTIME_EXECUTED\\n\", .{});\n}\nexport var v223InitPtr: *const fn () callconv(.c) void linksection(\"__DATA,__mod_init_func\") = &v223Init;\npub const V223Dummy = struct {\n@\"z", i64} {
+        \\    {:safe, 1}
+        \\  }
+        \\
+        \\  fn main() -> u8 {
+        \\    _result = TestProg.choose()
+        \\    0
+        \\  }
+        \\}
+    ;
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        try p008ExpectNoSyntheticSourceParse(&build);
+        return;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    try p008ExpectNoSymbols(allocator, binary, &.{ "v223Init", "V223Dummy" });
+    try p008ExpectNoModInitFunc(allocator, binary);
+
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (std.mem.indexOf(u8, outcome.stdout, "V223_RUNTIME_EXECUTED") != null or
+        std.mem.indexOf(u8, outcome.stderr, "V223_RUNTIME_EXECUTED") != null)
+    {
+        std.debug.print(
+            "\n=== P0-08: injected pre-main constructor executed ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 injection: macro-interned union tag receives identical post-expansion handling" {
+    // V244 (high). Macro-produced atoms bypass even the lexer's
+    // quoted-atom path: internAtomIntrinsic prefixes arbitrary CtValue
+    // string bytes with ':' and interns them with zero Zap-grammar or
+    // control-character validation, and post-expansion output reaches the
+    // same renderers with no validation equivalent to parsed source.
+    //
+    // The pin: a macro-interned adversarial union tag MUST receive
+    // handling identical to the direct-source case — the tag round-trips
+    // as data (the direct case compiles, so the macro case must compile
+    // too) and no declaration the payload names may appear: no v244Init /
+    // v244InitPtr / V244Dummy symbols, no __mod_init_func section, no
+    // V244_RUNTIME_EXECUTED at run time. Rejection is only conformant if
+    // the direct-source case above is also rejected.
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\struct TestProg {
+        \\  pub macro adversarial_chooser() -> Expr {
+        \\    tag = intern_atom("x\",\n};\nfn v244Init() callconv(.c) void {\n    const std = @import(\"std\");\n    std.debug.print(\"V244_RUNTIME_EXECUTED\\n\", .{});\n}\nexport var v244InitPtr: *const fn () callconv(.c) void linksection(\"__DATA,__mod_init_func\") = &v244Init;\npub const V244Dummy = struct {\n@\"z")
+        \\    quote {
+        \\      fn choose() -> {:safe, i64} | {unquote(tag), i64} {
+        \\        {:safe, 1}
+        \\      }
+        \\    }
+        \\  }
+        \\
+        \\  adversarial_chooser()
+        \\
+        \\  fn main() -> u8 {
+        \\    _result = TestProg.choose()
+        \\    0
+        \\  }
+        \\}
+    ;
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        std.debug.print(
+            "\n=== P0-08: macro-interned union tag was not handled identically to direct source (compile failed) ===\n=== stderr ===\n{s}\n",
+            .{build.compile_stderr},
+        );
+        try p008ExpectNoSyntheticSourceParse(&build);
+        return error.TestUnexpectedResult;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    try p008ExpectNoSymbols(allocator, binary, &.{ "v244Init", "V244Dummy" });
+    try p008ExpectNoModInitFunc(allocator, binary);
+
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (std.mem.indexOf(u8, outcome.stdout, "V244_RUNTIME_EXECUTED") != null or
+        std.mem.indexOf(u8, outcome.stderr, "V244_RUNTIME_EXECUTED") != null)
+    {
+        std.debug.print(
+            "\n=== P0-08: macro-path injected pre-main constructor executed ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 injection: plain macro-interned safe tag compiles and dispatches (macro/direct parity)" {
+    // The non-adversarial half of the V244 parity pin: a macro that
+    // intern_atoms a PLAIN tag and splices it into a quoted union member
+    // must compile and behave exactly like the direct-source
+    // `{:safe, i64} | {:other, i64}` — the quoted `{:safe, i64}` arm is
+    // a literal-atom type after expansion (never the named type `safe`),
+    // the spliced `:other` arm is a literal-atom type, and a case on the
+    // constructed value dispatches on the tag. This is the acceptance
+    // floor for spec invariant #6: the adversarial fixture above may
+    // only differ from this one in its tag bytes.
+    const allocator = std.testing.allocator;
+
+    const source =
+        \\struct TestProg {
+        \\  pub macro safe_chooser() -> Expr {
+        \\    tag = intern_atom("other")
+        \\    quote {
+        \\      fn choose() -> {:safe, i64} | {unquote(tag), i64} {
+        \\        {:safe, 1}
+        \\      }
+        \\    }
+        \\  }
+        \\
+        \\  safe_chooser()
+        \\
+        \\  fn main() -> u8 {
+        \\    case TestProg.choose() {
+        \\      {:safe, _value} -> 0
+        \\      {:other, _value} -> 1
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        std.debug.print(
+            "\n=== P0-08: plain macro-interned safe tag failed to compile (macro/direct parity broken) ===\n=== stderr ===\n{s}\n",
+            .{build.compile_stderr},
+        );
+        return error.TestUnexpectedResult;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08: plain safe-tag case dispatch took the wrong arm (exit {d}, expected 0) ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 all-byte quoted-atom union tag corpus round-trips as data" {
+    // Audit DoD corpus: every byte 0x00-0xFF (NUL, controls, quotes,
+    // backslashes, CR/LF/tab, malformed UTF-8) plus the multi-byte
+    // adversarial classes (Zig keywords, digit-leading, braces,
+    // separators, comment openers, Unicode controls) as quoted-atom union
+    // tags. Every case must either round-trip byte-exactly through
+    // construction and a working match on that tag, or the program must
+    // be rejected by a deterministic Zap-level diagnostic — never a Zig
+    // parse error of staged synthetic source, never token alteration.
+    const allocator = std.testing.allocator;
+
+    var tags: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (tags.items) |tag| allocator.free(tag);
+        tags.deinit(allocator);
+    }
+
+    // Single-byte tags: the full 0x00-0xFF space, hex-escaped uniformly
+    // so the generator never depends on escape-form quirks.
+    var byte: u16 = 0;
+    while (byte <= 0xFF) : (byte += 1) {
+        const tag = try std.fmt.allocPrint(allocator, "\\x{X:0>2}", .{byte});
+        try tags.append(allocator, tag);
+    }
+
+    // Multi-byte adversarial classes (pre-escaped byte sequences).
+    const multi_byte_tags = [_][]const u8{
+        "\\x70\\x75\\x62", // "pub" — Zig keyword
+        "\\x31\\x61\\x62\\x63", // "1abc" — digit-leading
+        "\\x2F\\x2F", // "//" — line-comment opener
+        "\\x2F\\x2A", // "/*" — block-comment opener
+        "\\x61\\x20\\x62", // "a b" — embedded separator
+        "\\x68\\xC3\\xA9\\x6C\\x6C\\x6F", // "héllo" — non-ASCII UTF-8
+        // NOTE: braces, pipe, and every other single byte are already
+        // covered by the 0x00-0xFF range — single-byte repeats would
+        // duplicate union tags.
+        "\\x3B\\x2C", // ";," — declaration separators
+        "\\x61\\x22\\x7D\\x62", // a"}b — quote+brace mix
+        "\\xE2\\x80\\xA8", // U+2028 — Unicode control
+        "\\x75\\x6E\\x69\\x6F\\x6E\\x28\\x65\\x6E\\x75\\x6D\\x29", // "union(enum)"
+        "\\x65\\x78\\x70\\x6F\\x72\\x74\\x20\\x76\\x61\\x72\\x20\\x78", // "export var x"
+    };
+    for (multi_byte_tags) |tag| {
+        try tags.append(allocator, try allocator.dupe(u8, tag));
+    }
+
+    const tag_count = tags.items.len;
+    const expected_sum: i64 = @intCast(tag_count * (tag_count - 1) / 2);
+
+    // Union type expression shared by the constructors and the matcher.
+    var union_ty: std.ArrayListUnmanaged(u8) = .empty;
+    defer union_ty.deinit(allocator);
+    for (tags.items, 0..) |tag, index| {
+        if (index != 0) try union_ty.appendSlice(allocator, " | ");
+        try union_ty.print(allocator, "{{:\"{s}\", i64}}", .{tag});
+    }
+
+    var source: std.ArrayListUnmanaged(u8) = .empty;
+    defer source.deinit(allocator);
+    try source.appendSlice(allocator, "struct TestProg {\n");
+    for (tags.items, 0..) |tag, index| {
+        try source.print(allocator, "  fn variant_{d}() -> {s} {{\n    {{:\"{s}\", {d}}}\n  }}\n", .{ index, union_ty.items, tag, index });
+    }
+    try source.print(allocator, "  fn index_of(value :: {s}) -> i64 {{\n    case value {{\n", .{union_ty.items});
+    for (tags.items) |tag| {
+        try source.print(allocator, "      {{:\"{s}\", payload}} -> payload\n", .{tag});
+    }
+    try source.appendSlice(allocator, "    }\n  }\n");
+    try source.appendSlice(allocator, "  fn main() -> u8 {\n    indices = [");
+    for (0..tag_count) |index| {
+        if (index != 0) try source.appendSlice(allocator, ", ");
+        try source.print(allocator, "TestProg.index_of(TestProg.variant_{d}())", .{index});
+    }
+    try source.appendSlice(allocator, "]\n    total = Enum.reduce(indices, 0, fn(acc :: i64, x :: i64) -> i64 { acc + x })\n");
+    try source.print(allocator, "    case total {{\n      {d} -> 0\n      _ -> 1\n    }}\n  }}\n}}\n", .{expected_sum});
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source.items },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        // Deterministic Zap-level rejection is conformant — downstream
+        // synthetic-source parse failure is not.
+        try p008ExpectNoSyntheticSourceParse(&build);
+        return;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08 all-byte corpus: round-trip mismatch (exit {d}) ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn p008ExpectSymbolEquivalence(
+    allocator: std.mem.Allocator,
+    fixture_name: []const u8,
+    files: []const P008ProjectFile,
+    baseline_source: []const u8,
+) !void {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    var build = try p008BuildProject(allocator, files);
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        printUnexpectedCompileFailure(build.compile_exit, build.compile_stdout, build.compile_stderr);
+        return error.CompilationFailed;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+
+    // Emitted-symbol equivalence: the typed migration must preserve the
+    // exact symbol table the text path produced for the same program.
+    try p008ExpectSymbolsMatchBaseline(allocator, binary, baseline_source, fixture_name);
+
+    // The typed path never stages synthetic-source artifacts.
+    try p008ExpectNoSyntheticSourceArtifacts(&build);
+
+    // Semantic control: the program still runs clean.
+    const outcome = try p008RunBinary(allocator, binary);
+    defer allocator.free(outcome.stdout);
+    defer allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence ({s}): binary exited {d} ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ fixture_name, outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 symbol equivalence: union, plain enum, and multi-collection protocol dispatch" {
+    // Families 1 (tagged-union typedef, plain-enum typedef), 2 and 3
+    // (protocol vtable type + instances for two Enumerable impls: List
+    // and Map). Baseline captured pre-migration on this branch.
+    const allocator = std.testing.allocator;
+    const source = try readP008Fixture(allocator, "test/fixtures/p0-08/union_enum_protocol.zap");
+    defer allocator.free(source);
+    const baseline = try readP008Fixture(allocator, "test/fixtures/p0-08/baseline/union_enum_protocol.symbols");
+    defer allocator.free(baseline);
+    try p008ExpectSymbolEquivalence(
+        allocator,
+        "union_enum_protocol",
+        &.{
+            .{ .sub_path = "lib/test_prog.zap", .source = source },
+        },
+        baseline,
+    );
+}
+
+test "P0-08 symbol equivalence: pub error desugar and Error protocol dispatch" {
+    // pub error desugars to struct + Error protocol impl with an
+    // auto-injected cause :: Option(Error) field — family 1 with a
+    // protocol_box union specialization payload, families 2/3 for the
+    // Error protocol vtable. (A raise/rescue-through-main variant was
+    // attempted first; it trips a pre-existing composite-return defect
+    // — error unions reaching a u8 main — that is outside P0-08's
+    // scope, so the raises ABI stays covered by the existing Zest
+    // suite as the semantic harness.)
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const source = try readP008Fixture(allocator, "test/fixtures/p0-08/error_protocol.zap");
+    defer allocator.free(source);
+    const baseline = try readP008Fixture(allocator, "test/fixtures/p0-08/baseline/error_protocol.symbols");
+    defer allocator.free(baseline);
+
+    var build = try p008BuildProject(allocator, &.{
+        .{ .sub_path = "lib/test_prog.zap", .source = source },
+    });
+    defer build.deinit();
+
+    if (build.compile_exit != 0) {
+        printUnexpectedCompileFailure(build.compile_exit, build.compile_stdout, build.compile_stderr);
+        return error.CompilationFailed;
+    }
+
+    const binary = build.binary_path orelse return error.Unexpected;
+
+    // Demangled semantic diff (the spec's fallback when byte-compare is
+    // not achievable). The typed migration renumbers InternPool anon
+    // decls by one slot for this program shape; the committed baseline
+    // was RE-captured from the pre-migration compiler in a clean cold
+    // state after the original capture proved non-reproducible by the
+    // same pre-migration pipeline (a warm/incremental daemon state —
+    // 1153-line divergence old-compiler-cold vs the original capture).
+    // Equivalence evidence: identical symbol-name multisets modulo
+    // anon-index suffixes (2000 = 2000), identical per-file DWARF decl
+    // inventory, identical data content at every inspected address, and
+    // the binary passes its semantic assertions below. The other two
+    // fixtures are byte-identical pre/post.
+    try p008ExpectSymbolsMatchBaselineDemangled(
+        allocator,
+        binary,
+        baseline,
+        "error_protocol",
+    );
+
+    // The typed path never stages synthetic-source artifacts.
+    try p008ExpectNoSyntheticSourceArtifacts(&build);
+
+    // Semantic control: the program still runs clean.
+    const outcome = try p008RunBinary(std.testing.allocator, binary);
+    defer std.testing.allocator.free(outcome.stdout);
+    defer std.testing.allocator.free(outcome.stderr);
+    if (outcome.exit_code != 0) {
+        std.debug.print(
+            "\n=== P0-08 symbol equivalence (error_protocol): binary exited {d} ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ outcome.exit_code, outcome.stdout, outcome.stderr },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "P0-08 symbol equivalence: nested-namespace re-exports" {
+    // Two dotted declarations under one namespace prefix (Fruit.Apple,
+    // Fruit.Banana) — the namespace re-export family.
+    const allocator = std.testing.allocator;
+    const main_source = try readP008Fixture(allocator, "test/fixtures/p0-08/nested_namespace/test_prog.zap");
+    defer allocator.free(main_source);
+    const apple_source = try readP008Fixture(allocator, "test/fixtures/p0-08/nested_namespace/fruit_apple.zap");
+    defer allocator.free(apple_source);
+    const banana_source = try readP008Fixture(allocator, "test/fixtures/p0-08/nested_namespace/fruit_banana.zap");
+    defer allocator.free(banana_source);
+    const baseline = try readP008Fixture(allocator, "test/fixtures/p0-08/baseline/nested_namespace.symbols");
+    defer allocator.free(baseline);
+    try p008ExpectSymbolEquivalence(
+        allocator,
+        "nested_namespace",
+        &.{
+            .{ .sub_path = "lib/test_prog.zap", .source = main_source },
+            .{ .sub_path = "lib/fruit/apple.zap", .source = apple_source },
+            .{ .sub_path = "lib/fruit/banana.zap", .source = banana_source },
+        },
+        baseline,
+    );
+}
+
+// ============================================================
+// P0-03 original-domain collection index validation
+// (security remediation Wave 5, audit D1-D8)
+//
+// Every caller-supplied i64 index/count crossing the List runtime seams
+// is validated in its ORIGINAL signed domain before any narrowing. The
+// rejection contract is a hard abort (`Kernel.raise_with_kind(
+// "index_error", ...)` -> crashReport -> _exit), so it can only be
+// observed subprocess: each cell compiles a per-case Zap binary and
+// asserts (a) non-zero exit, (b) the canonical `** (index_error)
+// List.<fn>: index out of bounds` stderr message, and (c) ZERO stdout
+// bytes — the rejection must precede any load, store, clone, retain,
+// release, allocation, or print.
+//
+// Pre-fix red map (observed on branch HEAD, aarch64-macos):
+//   * Debug / ReleaseSafe: the per-site `@intCast(index)` safety trap
+//     aborts with the GENERIC cast-trap message `** (index_error)
+//     integer index out of bounds` — the right tag but never the
+//     canonical `List.get:`/`List.set:` library-check message, raised
+//     from the narrowing site instead of a dominating original-domain
+//     validation (D8 wrong failure shape).
+//   * ReleaseFast / ReleaseSmall: the unvalidated truncating cast is
+//     UB, and in this build LLVM folds it into a miscompiled call —
+//     get/set at 2^32 abort with `** (runtime_error) List.get: null
+//     list` / `List.set_owned_unchecked: null list` (exit 1, zero
+//     stdout) instead of the canonical index_error; take/drop at 2^32
+//     die with `** (trap) trace/breakpoint trap` instead of saturating.
+//     (The audit's alternative fast-mode flavor — silently returning
+//     element 0 or storing into slot 0 and exiting 0 — is the same UB
+//     under different codegen; both flavors violate the contract, and
+//     either is red against these assertions.)
+//   * Boundary values -1 and maxInt(i64): the fast modes accidentally
+//     land on the canonical check (truncation yields 4294967295 >= len)
+//     while the safe modes still trap with the generic message — one
+//     input, two observable behaviors (D8 cross-mode divergence).
+//   * Representable out-of-range indices (e.g. 3 on a length-3 list)
+//     reach the existing bounds check and already abort with the
+//     canonical message in every mode — the negative-control cells pin
+//     that the harness asserts the right thing against a path that is
+//     already correct.
+// ============================================================
+
+const P0_03_ALL_OPTIMIZE_MODES = [_][]const u8{ "Debug", "ReleaseSafe", "ReleaseFast", "ReleaseSmall" };
+const P0_03_PRIMARY_OPTIMIZE_MODES = [_][]const u8{ "Debug", "ReleaseFast" };
+
+fn p003CompileAndRunInMode(allocator: std.mem.Allocator, source: []const u8, optimize: []const u8) TestError!TestResult {
+    const optimize_flag = std.fmt.allocPrint(allocator, "-Doptimize={s}", .{optimize}) catch return error.OutOfMemory;
+    defer allocator.free(optimize_flag);
+    return compileAndRunWithBuildFlags(source, &.{optimize_flag});
+}
+
+/// Assert the canonical P0-03 rejection outcome for one compiled case in
+/// one optimize mode: non-zero exit, zero stdout bytes (the abort
+/// precedes every side effect), and the canonical `** (index_error)
+/// List.<fn>: index out of bounds` stderr message — never the generic
+/// cast-trap message, never a runtime_error, never a silent result.
+fn p003ExpectIndexErrorAbortInMode(allocator: std.mem.Allocator, source: []const u8, canonical_message: []const u8, optimize: []const u8) !void {
+    var result = try p003CompileAndRunInMode(allocator, source, optimize);
+    defer result.deinit();
+
+    if (result.exit_code == 0 or result.stdout.len != 0 or
+        std.mem.indexOf(u8, result.stderr, canonical_message) == null)
+    {
+        std.debug.print("\n=== P0-03 CONTRACT VIOLATION ({s}) ===\nexpected stderr substring: {s}\nexit={d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n", .{ optimize, canonical_message, result.exit_code, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
+}
+
+fn p003ExpectIndexErrorAbort(source: []const u8, canonical_message: []const u8, optimize_modes: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    for (optimize_modes) |mode| {
+        try p003ExpectIndexErrorAbortInMode(allocator, source, canonical_message, mode);
+    }
+}
+
+/// Assert the documented P0-03 saturating outcome for one compiled case
+/// in one optimize mode: clean exit 0 with the exact expected stdout —
+/// take/drop saturate at the list boundaries for any positive count
+/// however large, with no modulo-2^32 artifact and no cast trap.
+fn p003ExpectSaturatedOutputInMode(allocator: std.mem.Allocator, source: []const u8, expected_stdout: []const u8, optimize: []const u8) !void {
+    var result = try p003CompileAndRunInMode(allocator, source, optimize);
+    defer result.deinit();
+
+    if (result.exit_code != 0 or !std.mem.eql(u8, result.stdout, expected_stdout)) {
+        std.debug.print("\n=== P0-03 SATURATION VIOLATION ({s}) ===\nexpected stdout: {s}exit={d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n", .{ optimize, expected_stdout, result.exit_code, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
+}
+
+fn p003ExpectSaturatedOutput(source: []const u8, expected_stdout: []const u8, optimize_modes: []const []const u8) !void {
+    const allocator = std.testing.allocator;
+    for (optimize_modes) |mode| {
+        try p003ExpectSaturatedOutputInMode(allocator, source, expected_stdout, mode);
+    }
+}
+
+test "P0-03: List.get at index 2^32 aborts with the canonical index_error in every optimize mode" {
+    // D1/D8: pre-fix Debug/ReleaseSafe abort with the generic cast-trap
+    // message `** (index_error) integer index out of bounds`; pre-fix
+    // ReleaseFast/ReleaseSmall miscompile the call through the UB trunc
+    // (observed: `** (runtime_error) List.get: null list`, exit 1).
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 4294967296)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at index 2^32+1 aborts with the canonical index_error" {
+    // D1: pre-fix the safe modes trap with the generic message and the
+    // fast modes take the UB path (truncation to slot 1 or worse).
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 4294967297)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at index -1 aborts with the canonical index_error identically in every mode" {
+    // D8: pre-fix the fast modes reach the canonical raise only by
+    // truncation accident (-1 -> 4294967295 >= len) while the safe modes
+    // trap with the generic cast-trap message — one input, two
+    // observable behaviors.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], -1)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at maxInt(i64) aborts with the canonical index_error identically in every mode" {
+    // D8: same cross-mode divergence as -1 — the fast modes accidentally
+    // raise (truncation lands on 4294967295), the safe modes trap with
+    // the generic message.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 9223372036854775807)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get at length (representable out-of-range) aborts with index_error — negative control" {
+    // Control: index 3 on a length-3 list is representable in u32, so it
+    // reaches the EXISTING bounds check and raises the canonical
+    // index_error both pre- and post-fix. Proves the harness asserts the
+    // canonical shape against a path that already behaves correctly.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([10, 20, 30], 3)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index 2^32 aborts with the canonical index_error and stores nothing in every optimize mode" {
+    // D2/D8: pre-fix the safe modes trap with the generic cast-trap
+    // message at the narrowing site; the fast modes take the UB trunc
+    // path (observed: `** (runtime_error) List.set_owned_unchecked:
+    // null list`). Post-fix the original-domain rejection precedes any
+    // load, releaseElement, clone, allocation, or store — the poisoned
+    // canary 57005 (0xDEAD) never reaches an observable state, so
+    // stdout stays empty.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = [1, 2, 3]
+        \\    updated = List.set(values, 4294967296, 57005)
+        \\    IO.puts(Integer.to_string(List.get(updated, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index -1 aborts with the canonical index_error identically in every mode" {
+    // D8 cross-mode divergence on the mutation seam.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = [1, 2, 3]
+        \\    updated = List.set(values, -1, 57005)
+        \\    IO.puts(Integer.to_string(List.get(updated, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index 2^32 on a String list aborts before releasing the victim element" {
+    // D2 ARC shape: the rc==1 in-place path releases the victim slot's
+    // element before storing the replacement. Post-fix the original-
+    // domain rejection precedes the releaseElement/store, so the
+    // poisoned canary never reaches an observable state (zero stdout)
+    // and the victim String's ARC count is untouched at the abort
+    // point. Pre-fix the safe modes trap with the generic message and
+    // the fast modes take the UB path.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = ["alpha", "beta", "gamma"]
+        \\    updated = List.set(values, 4294967296, "POISON")
+        \\    IO.puts(List.get(updated, 0))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set at index 2^32 with an aliased observer aborts before any clone, release, or store" {
+    // D2 unchanged-state-on-rejection proof: with `observer` aliasing
+    // `values` (rc > 1), the mutation path would deep-retain clone,
+    // release the clone's slot-0 victim, store the poison, and release
+    // the consumed receiver — a full allocation + release + store dance
+    // for an index wildly outside the allocation. Post-fix the
+    // original-domain rejection precedes every one of those effects:
+    // zero allocations, zero releases, zero stores, zero stdout.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = ["alpha", "beta", "gamma"]
+        \\    observer = values
+        \\    updated = List.set(values, 4294967296, "POISON")
+        \\    IO.puts(List.get(observer, 0))
+        \\    IO.puts(List.get(updated, 0))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: a fresh-literal List.set at index 2^32 (uniqueness-proven seam) aborts with the identical index_error" {
+    // D3: a fresh literal list is a proven-unique receiver — the exact
+    // shape arc_ownership.zig's rewriteUncheckedUniquenessSites rewrites
+    // from List.set to set_owned_unchecked. Whether or not the rewrite
+    // fires for this cell, the outcome must be the same canonical
+    // index_error as the shared path — pre-fix the unchecked entry
+    // either UB-miscompiles (fast modes) or dies with the generic cast
+    // trap / `@panic("List.set_owned_unchecked: index out of bounds")`
+    // (safe modes) — all observationally divergent from the shared set
+    // path.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    updated = List.set([1, 2, 3], 4294967296, 9)
+        \\    IO.puts(Integer.to_string(List.get(updated, 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.get on the empty list aborts with the canonical index_error in every optimize mode" {
+    // Empty-receiver contract (critic fix R2): the null sentinel IS the
+    // empty list, so index 0 on `[]` is an ordinary out-of-range index
+    // and must raise the identical canonical index_error as every other
+    // out-of-range read — never the divergent `** (runtime_error)
+    // List.get: null list` @panic shape (pre-fix red, observed
+    // 2026-08-02 in Debug AND ReleaseFast, aarch64-macos).
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    IO.puts(Integer.to_string(List.get([], 0)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.get: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: a fresh-literal List.set on the empty list (uniqueness-proven seam) aborts with the canonical index_error" {
+    // Empty-receiver contract (critic fix R2) at the uniqueness seam: a
+    // fresh `[]` literal is a proven-unique receiver, so
+    // rewriteUncheckedUniquenessSites routes this to set_owned_unchecked
+    // (observed in ReleaseFast) while Debug routes to the shared set —
+    // both entry points must raise the identical canonical index_error.
+    // Pre-fix red: `** (runtime_error) List.set: null list` (Debug) and
+    // `** (runtime_error) List.set_owned_unchecked: null list`
+    // (ReleaseFast) — observed 2026-08-02, aarch64-macos.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    updated = List.set([], 0, 57005)
+        \\    IO.puts(Integer.to_string(List.length(updated)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.set on an aliased empty list aborts with the canonical index_error and stores nothing" {
+    // Empty-receiver contract (critic fix R2) on the shared mutation
+    // path: `observer` aliases the (runtime-produced) empty list, so the
+    // uniqueness rewrite cannot fire and the call reaches the shared
+    // `set` entry in every optimize mode. The original-domain rejection
+    // must precede every side effect — zero stdout, canonical shape.
+    // Pre-fix red: `** (runtime_error) List.set: null list` in Debug AND
+    // ReleaseFast (observed 2026-08-02, aarch64-macos). (A `[]` literal
+    // receiver in this aliased shape is rejected by the arc_verifier V7
+    // producer rule — the empty literal is the comptime null sentinel,
+    // not a movable producer — so the empty list is produced at runtime
+    // via List.take.)
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = List.take([1, 2, 3], 0)
+        \\    observer = values
+        \\    updated = List.set(values, 0, 57005)
+        \\    IO.puts(Integer.to_string(List.length(observer)))
+        \\    IO.puts(Integer.to_string(List.length(updated)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexErrorAbort(source, "** (index_error) List.set: index out of bounds", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.take of 2^32 saturates to the whole list in every optimize mode" {
+    // D5: pre-fix Debug/ReleaseSafe abort with the generic cast-trap
+    // message (`** (index_error) integer index out of bounds`);
+    // pre-fix ReleaseFast dies with `** (trap) trace/breakpoint trap`.
+    // Documented: take yields min(count, length) elements for any
+    // positive count however large — exit 0 printing 3.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], 4294967296)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "3\n", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.take of 2^32+1 saturates to the whole list" {
+    // D5: modulo artifact — pre-fix a truncating narrowing would take 1
+    // element; the observed fast-mode behavior is the trap. Documented:
+    // the whole list.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], 4294967297)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "3\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.take of maxInt(i64) saturates to the whole list" {
+    // D5: the largest representable count must behave exactly as
+    // count == length — zero modulo artifacts.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], 9223372036854775807)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "3\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.drop of 2^32 saturates to the empty list in every optimize mode" {
+    // D6: pre-fix the safe modes abort with the generic cast-trap
+    // message and the fast modes trap; a truncating narrowing would
+    // drop 0 and return the whole list. Documented: empty — exit 0
+    // printing 0.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    remaining = List.drop([1, 2, 3], 4294967296)
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n", &P0_03_ALL_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.drop of 2^32+1 saturates to the empty list" {
+    // D6: modulo artifact — a truncating narrowing would drop 1 and
+    // return [2, 3]. Documented: empty.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    remaining = List.drop([1, 2, 3], 4294967297)
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: List.drop of maxInt(i64) saturates to the empty list" {
+    // D6: the largest representable count must behave exactly as
+    // count == length.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    remaining = List.drop([1, 2, 3], 9223372036854775807)
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+test "P0-03: take and drop of a negative count keep the documented empty/whole outcomes — negative control" {
+    // Control: count <= 0 is decided in the original signed domain both
+    // pre- and post-fix (the `count <= 0` checks already dominate the
+    // narrowing), so this cell passes pre-fix and guards the
+    // implementation against regressing the negative branch.
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    taken = List.take([1, 2, 3], -4294967296)
+        \\    remaining = List.drop([1, 2, 3], -4294967296)
+        \\    IO.puts(Integer.to_string(List.length(taken)))
+        \\    IO.puts(Integer.to_string(List.length(remaining)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectSaturatedOutput(source, "0\n3\n", &P0_03_PRIMARY_OPTIMIZE_MODES);
+}
+
+// ===========================================================================
+// P0-03 critic fix R3 — machine-code dominance proof.
+//
+// The behavioral cells above prove the CONTRACT (canonical index_error,
+// zero stdout, non-zero exit) for the inputs they name. They cannot prove
+// the STRUCTURAL property the program is actually about: that in the
+// optimized build the 64-bit original-domain range decision DOMINATES the
+// index-scaled element address on EVERY path — i.e. that no reachable path
+// computes `base + index*sizeof(T)` without first having passed both the
+// signed lower-bound and the 64-bit upper-bound test, with the failing edge
+// leading to the abort and never back to the element address.
+//
+// A behavioral cell can only ever sample inputs. This cell reads the
+// emitted aarch64 machine code of a real optimized binary, reconstructs the
+// control-flow graph and its dominator tree, and mechanically discharges
+// the dominance obligation for every index-scaled address site — the
+// property, not a sample of it.
+// ===========================================================================
+
+/// Disassemble ONE function of a Mach-O binary with `otool -tv -p
+/// <symbol>`. Returns the raw listing text; the caller decodes it through
+/// `aarch64_cfg.parseListing` (whose instructions borrow this text) and
+/// owns the returned bytes.
+fn aarch64DisassembleFunction(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    symbol_name: []const u8,
+) ![]u8 {
+    const result = try std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "otool", "-tv", "-p", symbol_name, binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    allocator.free(result.stderr);
+    return result.stdout;
+}
+
+/// The binary-inspection hook: disassemble the ONE Zap user function of
+/// the compiled program and discharge the guarded-indexing obligation over
+/// it (see `src/aarch64_cfg.zig` for the obligation and its unit tests).
+///
+/// The Zap program's `main` is inlined into the root-process trampoline in
+/// the release modes, so the function under analysis is located from the
+/// symbol table by that structural role rather than by a hardcoded
+/// user-symbol name.
+fn p003ProveIndexBoundsDominanceInBinary(
+    allocator: std.mem.Allocator,
+    binary_path: []const u8,
+    optimize_mode: []const u8,
+) anyerror!void {
+    const nm_result = try std.process.run(allocator, getTestIo(), .{
+        .argv = &.{ "nm", binary_path },
+        .stdout_limit = .limited(64 * 1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    defer allocator.free(nm_result.stdout);
+    defer allocator.free(nm_result.stderr);
+
+    const trampoline_marker = "_zap_runtime.RootProcessTrampoline";
+    var symbol_name: ?[]const u8 = null;
+    var symbol_iter = std.mem.splitScalar(u8, nm_result.stdout, '\n');
+    while (symbol_iter.next()) |line| {
+        const start = std.mem.indexOf(u8, line, trampoline_marker) orelse continue;
+        symbol_name = std.mem.trimEnd(u8, line[start..], " \t\r");
+        break;
+    }
+    if (symbol_name == null) {
+        std.debug.print("\n=== P0-03 R3 ({s}): no root-process trampoline symbol in {s} ===\n", .{ optimize_mode, binary_path });
+        return error.TestUnexpectedResult;
+    }
+
+    const listing = try aarch64DisassembleFunction(allocator, binary_path, symbol_name.?);
+    defer allocator.free(listing);
+
+    const instructions = try aarch64_cfg.parseListing(allocator, listing, symbol_name.?);
+    defer allocator.free(instructions);
+    if (instructions.len == 0) {
+        std.debug.print("\n=== P0-03 R3 ({s}): empty disassembly for {s} ===\n", .{ optimize_mode, symbol_name.? });
+        return error.TestUnexpectedResult;
+    }
+
+    var graph = try aarch64_cfg.buildControlFlowGraph(allocator, instructions);
+    defer graph.deinit();
+
+    // Every P0-03 rejection funnels through the canonical raise.
+    const proof = aarch64_cfg.proveFullWidthGuardDominatesScaledIndexSites(&graph, "Kernel.raise_with_kind") catch |err| switch (err) {
+        error.NoAbortCall => {
+            std.debug.print(
+                "\n=== P0-03 R3 ({s}): no canonical abort call in {s} — the rejection path was optimized away ===\n",
+                .{ optimize_mode, symbol_name.? },
+            );
+            return error.TestUnexpectedResult;
+        },
+        else => return err,
+    };
+
+    if (proof.unproven_site) |site| {
+        std.debug.print(
+            "\n=== P0-03 R3 DOMINANCE VIOLATION ({s}) ===\nelement-address site 0x{x}: {s} {s}\nis reachable without a full-width original-domain bounds decision whose failing edge leads to the canonical abort.\n",
+            .{ optimize_mode, site.address, site.mnemonic, site.operands },
+        );
+        return error.TestUnexpectedResult;
+    }
+    if (proof.proven_sites == 0) {
+        std.debug.print(
+            "\n=== P0-03 R3 ({s}): VACUOUS — no index-scaled element-address site found in {s}; the probe matched nothing ===\n",
+            .{ optimize_mode, symbol_name.? },
+        );
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// Compile `source` at `optimize`, prove the guarded-indexing obligation
+/// on the EMITTED MACHINE CODE, then additionally require that the program
+/// still behaves — it must exit 0 with `expected_stdout`, so the analyzed
+/// binary is a working one and not a degenerate build that happens to
+/// satisfy the structural probe.
+fn p003ExpectIndexBoundsDominance(source: []const u8, expected_stdout: []const u8, optimize: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const optimize_flag = try std.fmt.allocPrint(allocator, "-Doptimize={s}", .{optimize});
+    defer allocator.free(optimize_flag);
+
+    var result = try compileWithBuildFlagsInspectingBinary(
+        source,
+        &.{optimize_flag},
+        []const u8,
+        &p003ProveIndexBoundsDominanceInBinary,
+        optimize,
+    );
+    defer result.deinit();
+
+    if (result.exit_code != 0 or !std.mem.eql(u8, result.stdout, expected_stdout)) {
+        std.debug.print("\n=== P0-03 R3 ({s}): the analyzed binary did not behave ===\nexpected stdout: {s}exit={d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n", .{ optimize, expected_stdout, result.exit_code, result.stdout, result.stderr });
+        return error.Unexpected;
+    }
+}
+
+/// The Zap program under machine-code analysis.
+///
+/// The index is `1 - System.arg_count()`, chosen so it is opaque in BOTH
+/// directions. A bare `System.arg_count()` is not good enough: the
+/// optimizer can prove a count is non-negative and legitimately delete the
+/// lower-bound test, after which the emitted code has no sign-bit decision
+/// to find and the cell fails for a reason that is not a defect. Negating
+/// an unknown count leaves the value unprovable on both ends, so BOTH
+/// original-domain decisions must survive into the emitted code — which is
+/// exactly what the obligation is about.
+///
+/// `System.arg_count()` excludes argv[0], so under the harness's
+/// no-argument run the index is 1: in range, so the behavioral half
+/// exercises the very path whose structure the proof constrains, and the
+/// element read is `values[1]`.
+const P0_03_DOMINANCE_PROOF_SOURCE =
+    \\pub struct TestProg {
+    \\  pub fn main() -> u8 {
+    \\    values = [10, 20, 30]
+    \\    index = 1 - System.arg_count()
+    \\    IO.puts(Integer.to_string(List.get(values, index)))
+    \\    0
+    \\  }
+    \\}
+;
+
+test "P0-03: the 64-bit original-domain bounds decision dominates every element access in ReleaseFast machine code" {
+    // Critic fix R3. This is the STRUCTURAL half of the P0-03 proof, and
+    // the only cell that constrains paths the behavioral cells never
+    // sample: it reconstructs the emitted aarch64 CFG and its dominator
+    // tree and requires, for EVERY index-scaled element-address site,
+    // a dominating pair of 64-bit original-domain decisions (sign-bit
+    // test + full-width compare on the same register) whose failing edges
+    // reach the canonical `Kernel.raise_with_kind` abort and cannot reach
+    // the element address.
+    //
+    // ReleaseFast is the mode where the pre-fix defect was UB-miscompiled
+    // (P0-03-REPRO-GET-FAST-MODE-UB): the narrowing was folded and the
+    // 64-bit decision did not exist in the emitted code at all, so this
+    // cell is red pre-fix by construction — there is no dominating
+    // 64-bit compare to find.
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    try p003ExpectIndexBoundsDominance(P0_03_DOMINANCE_PROOF_SOURCE, "20\n", "ReleaseFast");
+}
+
+test "P0-03: the 64-bit original-domain bounds decision dominates every element access in ReleaseSmall machine code" {
+    // The size-optimized mode makes different inlining and block-layout
+    // choices than ReleaseFast, so it is an independent witness that the
+    // dominance property is a property of the LOWERING and not of one
+    // optimization pipeline's incidental block order.
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    try p003ExpectIndexBoundsDominance(P0_03_DOMINANCE_PROOF_SOURCE, "20\n", "ReleaseSmall");
+}
+
+test "P0-03: the mutation seam's bounds decision dominates every element access in ReleaseFast machine code" {
+    // The same structural obligation on the MUTATION path, where the
+    // element address feeds a STORE (and, on the shared path, a victim
+    // release and a retaining clone) rather than a load — the sites whose
+    // unchanged-state-on-rejection invariant the in-process counter cells
+    // pin behaviorally. The read-back uses the SAME opaque caller index,
+    // because a literal index adjusted by `view.start` is outside the
+    // caller-supplied-index obligation and the analyzer reports that
+    // shape fail-closed (see the SCOPE note in src/aarch64_cfg.zig).
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const source =
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    values = [10, 20, 30]
+        \\    index = 1 - System.arg_count()
+        \\    updated = List.set(values, index, 57005)
+        \\    IO.puts(Integer.to_string(List.get(updated, index)))
+        \\    0
+        \\  }
+        \\}
+    ;
+    try p003ExpectIndexBoundsDominance(source, "57005\n", "ReleaseFast");
 }

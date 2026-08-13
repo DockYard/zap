@@ -42,3 +42,7 @@ bench/map-workloads/*/map-instrumentation.json
 bench/map-workloads/*/map-instrumentation.jsonl
 zap-deps
 .zap-zest-shard.stderr
+
+# Python bytecode caches from tools/ scripts.
+__pycache__/
+*.pyc

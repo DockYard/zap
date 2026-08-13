@@ -1,10 +1,14 @@
 @doc = """
-  P6-J6 (plan item 6.5) — the message-flow trace ring in a gate-ON,
-  TRACE-ON binary (`runtime_tracing: true`, this suite's manifest): the
-  ring records the spawn → send → receive → exit lifecycle IN ORDER
-  with correct pids, `trace_enabled()` reports the compiled-in gate, and
-  reset restarts the window. The trace-OFF behavior (empty, total reads)
-  is pinned by the main gate suite (`test_concurrency/runtime_info_test.zap`).
+  P6-J6 (plan item 6.5) + P0-12 (immutable snapshot generations) — the
+  message-flow trace ring in a gate-ON, TRACE-ON binary
+  (`runtime_tracing: true`, this suite's manifest): the ring records the
+  spawn → send → receive → exit lifecycle IN ORDER with correct pids,
+  `trace_enabled()` reports the compiled-in gate, and reset restarts the
+  window. Trace captures are OWNED, IMMUTABLE `RuntimeInfo.Snapshot`s:
+  every getter takes `(snapshot, index)` and reads exactly that
+  generation; `close/1` releases it. The trace-OFF behavior (empty,
+  total reads) is pinned by the main gate suite
+  (`test_concurrency/runtime_info_test.zap`).
   """
 
 pub struct TestConcurrencyTraced.TraceTest {
@@ -19,8 +23,8 @@ pub struct TestConcurrencyTraced.TraceTest {
       _reset = RuntimeInfo.trace_reset()
 
       child = Process.spawn(&TestConcurrencyTraced.TraceTest.echo_once_entry/0)
-      _channel = Process.send(Process.pid(u64, child), Process.self())
-      _work = Process.send(Process.pid(i64, child), 41)
+      _channel = Process.send(child, Process.self())
+      _work = Process.send((Pid.of(child.raw) :: Pid(i64)), 41)
       echoed = receive i64 {
         n -> n
       }
@@ -28,15 +32,16 @@ pub struct TestConcurrencyTraced.TraceTest {
 
       # The child replied and exits; its teardown finishes asynchronously
       # on its core — poll until the exit event lands in the ring.
-      count = TestConcurrencyTraced.TraceTest.capture_until_exit(child, 200)
+      snapshot = TestConcurrencyTraced.TraceTest.capture_until_exit(child.raw, 200)
+      count = RuntimeInfo.snapshot_count(snapshot)
       assert(count > 0)
 
-      spawn_index = TestConcurrencyTraced.TraceTest.find_event(:spawn, child, 0, 0, count)
-      send_index = TestConcurrencyTraced.TraceTest.find_event(:send, Process.self(), child, 0, count)
-      receive_index = TestConcurrencyTraced.TraceTest.find_event(:receive, child, 0, 0, count)
-      exit_index = TestConcurrencyTraced.TraceTest.find_event(:exit, child, 0, 0, count)
-      reply_send_index = TestConcurrencyTraced.TraceTest.find_event(:send, child, Process.self(), 0, count)
-      reply_receive_index = TestConcurrencyTraced.TraceTest.find_event(:receive, Process.self(), 0, 0, count)
+      spawn_index = TestConcurrencyTraced.TraceTest.find_event(snapshot, :spawn, child.raw, 0, 0, count)
+      send_index = TestConcurrencyTraced.TraceTest.find_event(snapshot, :send, Process.self().raw, child.raw, 0, count)
+      receive_index = TestConcurrencyTraced.TraceTest.find_event(snapshot, :receive, child.raw, 0, 0, count)
+      exit_index = TestConcurrencyTraced.TraceTest.find_event(snapshot, :exit, child.raw, 0, 0, count)
+      reply_send_index = TestConcurrencyTraced.TraceTest.find_event(snapshot, :send, child.raw, Process.self().raw, 0, count)
+      reply_receive_index = TestConcurrencyTraced.TraceTest.find_event(snapshot, :receive, Process.self().raw, 0, 0, count)
 
       # Every lifecycle event is present…
       assert(spawn_index < count)
@@ -56,21 +61,24 @@ pub struct TestConcurrencyTraced.TraceTest {
       assert(reply_send_index < exit_index)
 
       # Sequence numbers are strictly increasing alongside the indexes.
-      assert(RuntimeInfo.trace_sequence(spawn_index) < RuntimeInfo.trace_sequence(send_index))
-      assert(RuntimeInfo.trace_sequence(send_index) < RuntimeInfo.trace_sequence(receive_index))
-      assert(RuntimeInfo.trace_sequence(receive_index) < RuntimeInfo.trace_sequence(exit_index))
+      assert(RuntimeInfo.trace_sequence(snapshot, spawn_index) < RuntimeInfo.trace_sequence(snapshot, send_index))
+      assert(RuntimeInfo.trace_sequence(snapshot, send_index) < RuntimeInfo.trace_sequence(snapshot, receive_index))
+      assert(RuntimeInfo.trace_sequence(snapshot, receive_index) < RuntimeInfo.trace_sequence(snapshot, exit_index))
 
       # Detail codes: the send was delivered (0) and the exit normal (0).
-      assert(RuntimeInfo.trace_detail(send_index) == 0)
-      assert(RuntimeInfo.trace_detail(exit_index) == 0)
+      assert(RuntimeInfo.trace_detail(snapshot, send_index) == 0)
+      assert(RuntimeInfo.trace_detail(snapshot, exit_index) == 0)
+      assert(RuntimeInfo.close(snapshot) == true)
     }
 
     test("reset discards the retained window") {
       _reset = RuntimeInfo.trace_reset()
-      count = RuntimeInfo.trace_capture()
+      snapshot = RuntimeInfo.trace_capture()
+      count = RuntimeInfo.snapshot_count(snapshot)
       # At most this process's own just-emitted activity can trickle in
       # between reset and capture; the child lifecycle above is gone.
       assert(count <= 2)
+      assert(RuntimeInfo.close(snapshot) == true)
     }
   }
 
@@ -78,17 +86,22 @@ pub struct TestConcurrencyTraced.TraceTest {
     Capture the ring, retrying (bounded) until an `:exit` event for
     `child` is present — the child's teardown races the parent's
     capture, and each retry parks 1 ms via `receive … after`. Returns
-    the final captured count (0 when the exit never appeared).
+    the final snapshot (a fresh capture without the exit when the
+    attempts run out — the caller's `find_event` assertions then fail
+    loudly). Intermediate snapshots are closed before retrying so the
+    poll never accumulates retained generations.
     """
 
-  pub fn capture_until_exit(child :: u64, attempts_left :: i64) -> i64 {
-    count = RuntimeInfo.trace_capture()
-    exit_index = TestConcurrencyTraced.TraceTest.find_event(:exit, child, 0, 0, count)
+  pub fn capture_until_exit(child :: u64, attempts_left :: i64) -> RuntimeInfo.Snapshot {
+    snapshot = RuntimeInfo.trace_capture()
+    count = RuntimeInfo.snapshot_count(snapshot)
+    exit_index = TestConcurrencyTraced.TraceTest.find_event(snapshot, :exit, child, 0, 0, count)
     if exit_index < count {
-      count
+      snapshot
     } else {
+      _closed = RuntimeInfo.close(snapshot)
       if attempts_left == 0 {
-        0
+        RuntimeInfo.trace_capture()
       } else {
         _pause = receive i64 {
           n -> n
@@ -101,20 +114,20 @@ pub struct TestConcurrencyTraced.TraceTest {
   }
 
   @doc = """
-    Linear scan of the captured events for the first event of `kind`
+    Linear scan of one snapshot's events for the first event of `kind`
     with acting pid `pid` and — when `peer` is nonzero — counterparty
     `peer`. Returns its index, or `count` (one past the end) when
     absent.
     """
 
-  pub fn find_event(kind :: Atom, pid :: u64, peer :: u64, index :: i64, count :: i64) -> i64 {
+  pub fn find_event(snapshot :: RuntimeInfo.Snapshot, kind :: Atom, pid :: u64, peer :: u64, index :: i64, count :: i64) -> i64 {
     if index >= count {
       count
     } else {
-      if RuntimeInfo.trace_kind(index) == kind and RuntimeInfo.trace_pid_bits(index) == pid and (peer == 0 or RuntimeInfo.trace_peer_bits(index) == peer) {
+      if RuntimeInfo.trace_kind(snapshot, index) == kind and RuntimeInfo.trace_pid_bits(snapshot, index) == pid and (peer == 0 or RuntimeInfo.trace_peer_bits(snapshot, index) == peer) {
         index
       } else {
-        TestConcurrencyTraced.TraceTest.find_event(kind, pid, peer, index + 1, count)
+        TestConcurrencyTraced.TraceTest.find_event(snapshot, kind, pid, peer, index + 1, count)
       }
     }
   }
@@ -125,7 +138,7 @@ pub struct TestConcurrencyTraced.TraceTest {
     """
 
   pub fn echo_once_entry() -> Nil {
-    parent = Process.pid(i64, Process.receive_raw(u64))
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(i64))
     value = Process.receive_raw(i64)
     _reply = Process.send(parent, value + 1)
     nil

@@ -1,0 +1,118 @@
+P0-14 round 7 — probe-operand emission sweep under the TIGHTENED rule
+captured 2026-08-07T18:45:00Z
+aarch64-macos host, fork compiler 0.16.0, tools/p014_probe_operand_sweep.py
+
+The sweep's classifier is written from the AT&T operand grammar
+INDEPENDENTLY of both Zig implementations. A sweep that imported the
+recogniser would report what the recogniser does rather than what the
+compiler emits, and could not detect the two disagreeing.
+
+Columns are counts of PROBE-SHAPED SP-based memory operands: zero-valued
+writes and discarded reads through an SP base. They are NOT counts of
+SP-based operands in general. Real emission contains many bare-indexed SP
+operands - ordinary indexed loads and stores off SP - which are not probe
+shaped and which the recogniser never examines. "Zero bare-indexed
+operands" would be a false claim about the disassembly; "zero
+probe-shaped bare-indexed operands" is the true one, and it is the one
+the rule's cost depends on.
+
+WHAT THE SWEEP ESTABLISHES: every one of the sixteen cells keeps at least
+two operands in the classes the tightened rule still ADMITS, so no
+target/mode combination loses its probed classification. A cell that lost
+its admitted operands would read as unprobed, which turns correctly
+probed code into reported violations - the opposite defect, and the
+fastest way to get a security gate switched off. The script exits
+non-zero on that condition rather than printing it.
+
+Both newly-rejecting columns are ZERO in every cell. The shapes rounds 6
+and 7 terminate are not emitted by any admitted backend today, which is
+why the cells that pin the rule are synthetic listings rather than
+compiler output, and why the tightening is free on real emission.
+
+CORRECTION AGAINST THE ROUND-6 TABLE: x86_64-linux-gnu Debug's POSITIVE
+column reads 589 here against the 980 round 6 recorded. The round-6 count
+came from a classifier that did not gate on probe SHAPE before counting
+the displacement class, so it swept ordinary indexed loads and stores off
+SP into the positive bucket. Positive operands are rejected under both
+rules, so the rule's cost is unaffected; the number is corrected rather
+than restated.
+
+TWO independent runs are published. Both are byte-identical, which is
+expected for a deterministic compile-and-count over a fixed fixture and
+is stated so a reader can see it was checked rather than assumed.
+
+############################## RUN 1 ##############################
+P0-14 round-7 probe-operand emission sweep
+compiler: /Users/bcardarella/projects/zig/zig-out/bin/zig
+fixture:  /Users/bcardarella/projects/zap/tools/p014_frame_fixture.zig
+stride:   4096
+
+Columns are counts of PROBE-SHAPED SP-based memory operands —
+zero-valued writes and discarded reads through an SP base. They are
+NOT counts of SP-based operands in general; ordinary indexed loads
+and stores off SP are not probe shaped and are not counted.
+
+target              mode            empty   neg  neg+idx |  bare-idx  neg+idx  positive
+                                                         |   (probe-  bad mag          
+                                                         |   shaped) or scale          
+---------------------------------------------------------------------------------------
+aarch64-macos       Debug             119     0        0 |         0        0       242
+aarch64-macos       ReleaseSafe         5     0        0 |         0        0         0
+aarch64-macos       ReleaseFast         4     0        0 |         0        0         0
+aarch64-macos       ReleaseSmall        4     0        0 |         0        0         0
+aarch64-linux-gnu   Debug             147     0        0 |         0        0       635
+aarch64-linux-gnu   ReleaseSafe         4     0        0 |         0        0         0
+aarch64-linux-gnu   ReleaseFast         4     0        0 |         0        0         0
+aarch64-linux-gnu   ReleaseSmall        4     0        0 |         0        0         0
+x86_64-linux-gnu    Debug               5    63        9 |         0        0       589
+x86_64-linux-gnu    ReleaseSafe         2     0        0 |         0        0         0
+x86_64-linux-gnu    ReleaseFast         2     0        0 |         0        0         0
+x86_64-linux-gnu    ReleaseSmall        2     0        0 |         0        0         0
+x86-linux-gnu       Debug              92     0        0 |         0        0       135
+x86-linux-gnu       ReleaseSafe         3     0        0 |         0        0         0
+x86-linux-gnu       ReleaseFast         2     0        0 |         0        0         0
+x86-linux-gnu       ReleaseSmall        2     0        0 |         0        0         0
+---------------------------------------------------------------------------------------
+TOTAL                                 401    63        9 |         0        0      1601
+
+cells measured: 16
+operands the round-6/round-7 axes newly reject: 0 (bare-indexed 0, negative with bad magnitude or scale 0)
+every measured cell keeps at least one admitted probe operand: no target/mode combination loses its probed classification
+
+############################## RUN 2 ##############################
+P0-14 round-7 probe-operand emission sweep
+compiler: /Users/bcardarella/projects/zig/zig-out/bin/zig
+fixture:  /Users/bcardarella/projects/zap/tools/p014_frame_fixture.zig
+stride:   4096
+
+Columns are counts of PROBE-SHAPED SP-based memory operands —
+zero-valued writes and discarded reads through an SP base. They are
+NOT counts of SP-based operands in general; ordinary indexed loads
+and stores off SP are not probe shaped and are not counted.
+
+target              mode            empty   neg  neg+idx |  bare-idx  neg+idx  positive
+                                                         |   (probe-  bad mag          
+                                                         |   shaped) or scale          
+---------------------------------------------------------------------------------------
+aarch64-macos       Debug             119     0        0 |         0        0       242
+aarch64-macos       ReleaseSafe         5     0        0 |         0        0         0
+aarch64-macos       ReleaseFast         4     0        0 |         0        0         0
+aarch64-macos       ReleaseSmall        4     0        0 |         0        0         0
+aarch64-linux-gnu   Debug             147     0        0 |         0        0       635
+aarch64-linux-gnu   ReleaseSafe         4     0        0 |         0        0         0
+aarch64-linux-gnu   ReleaseFast         4     0        0 |         0        0         0
+aarch64-linux-gnu   ReleaseSmall        4     0        0 |         0        0         0
+x86_64-linux-gnu    Debug               5    63        9 |         0        0       589
+x86_64-linux-gnu    ReleaseSafe         2     0        0 |         0        0         0
+x86_64-linux-gnu    ReleaseFast         2     0        0 |         0        0         0
+x86_64-linux-gnu    ReleaseSmall        2     0        0 |         0        0         0
+x86-linux-gnu       Debug              92     0        0 |         0        0       135
+x86-linux-gnu       ReleaseSafe         3     0        0 |         0        0         0
+x86-linux-gnu       ReleaseFast         2     0        0 |         0        0         0
+x86-linux-gnu       ReleaseSmall        2     0        0 |         0        0         0
+---------------------------------------------------------------------------------------
+TOTAL                                 401    63        9 |         0        0      1601
+
+cells measured: 16
+operands the round-6/round-7 axes newly reject: 0 (bare-indexed 0, negative with bad magnitude or scale 0)
+every measured cell keeps at least one admitted probe operand: no target/mode combination loses its probed classification

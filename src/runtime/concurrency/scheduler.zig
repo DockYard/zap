@@ -321,6 +321,7 @@ const timing_wheel_module = @import("timing_wheel.zig");
 const signal_module = @import("signal.zig");
 const registry_module = @import("registry.zig");
 const blob_module = @import("blob.zig");
+const observability_module = @import("observability.zig");
 const socket_table = @import("socket_table.zig");
 const socket_io = @import("socket_io.zig");
 const trace_module = @import("trace.zig");
@@ -1060,6 +1061,19 @@ pub const ProcessContext = struct {
         return &context.record.pcb.blob_ledger;
     }
 
+    /// This process's process-listing snapshot-handle ledger (P0-12 —
+    /// owner-only, like every PCB field; the `zap_introspect_*`
+    /// intrinsics append/remove through it and teardown drains it).
+    pub fn snapshotListingLedger(context: *ProcessContext) *observability_module.SnapshotLedger {
+        return &context.record.pcb.snapshot_listing_ledger;
+    }
+
+    /// This process's trace snapshot-handle ledger (P0-12 — the
+    /// trace-kind twin of `snapshotListingLedger`).
+    pub fn snapshotTraceLedger(context: *ProcessContext) *observability_module.SnapshotLedger {
+        return &context.record.pcb.snapshot_trace_ledger;
+    }
+
     /// This process's socket-ownership ledger (Phase S0 — owner-only, like
     /// every PCB field; the `zap_socket_*` intrinsics append/verify/remove
     /// through it and the socket-sweep drop-list destructor drains it,
@@ -1765,12 +1779,18 @@ pub const ProcessContext = struct {
     /// The inter-case isolation barrier (behind
     /// `zap_proc_reap_other_processes`): sever every link the calling
     /// process holds, send the untrappable kill to EVERY other live
-    /// process, and yield until the caller is the sole registered process —
-    /// at which point every victim's teardown, including the monitor
-    /// `DOWN`s it pushed into the caller's mailbox, has fully completed.
-    /// Returns the number of kill signals delivered (advisory: a victim
-    /// still alive when a later round re-walks the table is re-killed and
-    /// re-counted; a victim already mid-teardown dead-letters instead).
+    /// process, and yield until every one of them has COMPLETED teardown —
+    /// at which point every victim's monitor `DOWN` / trapped exit is
+    /// already queued in the caller's mailbox, so the flush that follows
+    /// discards it (`otherProcessesRemain` states why registration is the
+    /// wrong edge to wait on).
+    ///
+    /// Returns the number of processes this wave doomed — EXACT, not
+    /// advisory: a victim already carrying this wave's `pending_kill` is
+    /// skipped on later rounds rather than re-killed and re-counted, so the
+    /// count does not vary with how many rounds the teardowns happened to
+    /// take. A process that dies on its own between the walk and the kill
+    /// dead-letters and is not counted.
     ///
     /// Links are severed FIRST so the kill wave cannot cascade into the
     /// (possibly non-trapping) caller: a victim dying `killed` propagates
@@ -1812,20 +1832,65 @@ pub const ProcessContext = struct {
         }
 
         var kills_delivered: u64 = 0;
-        while (scheduler.pid_table.statistics().live_process_count > 1) {
+        while (context.otherProcessesRemain()) {
             var iterator = scheduler.pid_table.iterateLiveProcesses();
             while (iterator.next()) |live| {
                 if (live.pid.toBits() == self_bits) continue;
+                // Skip a victim THIS wave already doomed but whose teardown has
+                // not yet run (P0-14 round 8). Now that the loop waits for
+                // COMPLETED teardown rather than mere unregistration, a doomed
+                // victim legitimately remains in the pid table across rounds,
+                // and re-killing it would double-count the return value: the
+                // caller's "exactly one straggler was reaped" reading would
+                // become a schedule-dependent 1-or-2. `pending_kill` is already
+                // the kill's authoritative armed flag (set with `.release` by
+                // `killWithReason`, read with `.acquire` at every scheduling
+                // point), so consulting it makes the wave's count EXACTLY the
+                // number of distinct processes it doomed. Re-arming was never
+                // needed for liveness either: the flag is sticky and the revive
+                // handshake already ran.
+                const live_record: *ProcessRecord = @fieldParentPtr("pcb", live.pcb);
+                if (live_record.pending_kill.load(.acquire)) continue;
                 if (context.killUntrappable(live.pid) == .delivered) {
                     kills_delivered += 1;
                 }
             }
-            if (scheduler.pid_table.statistics().live_process_count <= 1) break;
+            if (!context.otherProcessesRemain()) break;
             // Give the victims' cores (and this core's own run queue) the
             // quanta their teardowns need.
             context.yieldNow();
         }
         return kills_delivered;
+    }
+
+    /// Whether any process other than the caller has yet to COMPLETE teardown
+    /// — the barrier's loop condition (P0-14 round 8).
+    ///
+    /// The distinction is load-bearing and was the round-7 defect. A dying
+    /// process leaves the pid table at teardown step (2) (`pcb.unregister`),
+    /// but its `DOWN`/exit signals are pushed into its watchers' mailboxes at
+    /// step (5b) — three steps later, and only after `closeAndQuiesce` has
+    /// waited out every in-flight producer. A barrier that loops on the pid
+    /// table's `live_process_count` therefore returns during that window: the
+    /// victim is unregistered, so the barrier sees "sole survivor" and exits,
+    /// while its `DOWN` is still to come. The caller's following
+    /// `mailbox_flush` then misses that `DOWN`, and the straggler signal lands
+    /// mid-NEXT-case — precisely the cross-case pollution the barrier exists
+    /// to prevent. It also lets the next round re-walk the table and re-kill a
+    /// victim that has not finished, inflating the advisory kill count.
+    ///
+    /// The pool/simulator live count is decremented at the very END of
+    /// `teardownProcess`, after signal propagation, mailbox drain, stack
+    /// reclaim, and heap teardown, so waiting on it is a completed-teardown
+    /// edge. A standalone scheduler (no pool hooks, no stealing) maintains the
+    /// same count in `live_record_count` at the same point in the same
+    /// function, so both configurations wait on the same event.
+    fn otherProcessesRemain(context: *const ProcessContext) bool {
+        const scheduler = context.scheduler;
+        if (scheduler.pool_hooks) |hooks| {
+            return hooks.liveCount(hooks.context) > 1;
+        }
+        return scheduler.live_record_count > 1;
     }
 
     /// Cumulative correlated-scan visit count for THIS process's mailbox —
@@ -2322,6 +2387,18 @@ pub const PoolHooks = struct {
     context: ?*anyopaque,
     /// Adjust the pool-wide live-process count (+1 at spawn, -1 at teardown).
     liveCountDelta: *const fn (context: ?*anyopaque, delta: i32) void,
+    /// Read the pool-wide live-process count — the COMPLETED-TEARDOWN
+    /// observable (P0-14 round 8). The `-1` this reads is applied at the very
+    /// END of `teardownProcess`, after `propagateExitSignals` has pushed every
+    /// victim's `DOWN`/exit into its watchers' mailboxes; the pid table's
+    /// `live_process_count`, by contrast, drops at teardown step (2)
+    /// (`pcb.unregister`) — BEFORE step (5b) pushes those signals. Anything
+    /// that must observe a victim's mail (the inter-case barrier) has to wait
+    /// on THIS count; waiting on registration returns while the `DOWN` is
+    /// still in flight. Reads with `.acquire` to pair with the delta's
+    /// `.acq_rel`, so a caller that observes the decrement also observes the
+    /// mailbox pushes sequenced before it.
+    liveCount: *const fn (context: ?*anyopaque) i64,
     /// A runnable process was admitted to this core's FIFO — the pool wakes one
     /// idle (parked) worker so it can steal and run the surplus (netpoller
     /// wakeup; research.md §6.1). At most one wake per admission.
@@ -2677,6 +2754,16 @@ pub const Scheduler = struct {
         /// a standalone scheduler with no blob usage (its processes' ledgers
         /// are empty, asserted at teardown).
         blob_domain: ?*blob_module.BlobDomain = null,
+        /// The runtime-global observability generation stores (P0-12,
+        /// `observability.zig`): the immutable-snapshot pair behind
+        /// `RuntimeInfo`. Shared across every core exactly like the blob
+        /// domain; teardown drains each process's per-kind snapshot
+        /// ledgers into them (`releaseAllOwned`) so a process dying
+        /// mid-observation releases exactly its own retained generations
+        /// (independent observer lifetimes). Null for a standalone
+        /// scheduler with no observability usage (its processes' ledgers
+        /// are empty, asserted at teardown).
+        observability: ?*observability_module.Stores = null,
     };
 
     /// Per-spawn options.
@@ -4731,6 +4818,25 @@ pub const Scheduler = struct {
         // teardown below is immaterial; the ledger's storage itself is
         // freed here.
         pcb.blob_ledger.releaseAllOwned(scheduler.options.blob_domain);
+
+        // (4b-ii) Drain the snapshot ledgers (P0-12): release every
+        // RuntimeInfo snapshot handle this process still holds — one
+        // refcount decrement per handle into the shared generation
+        // stores, safe from any thread (the stores serialize internally).
+        // This is what makes observer lifetimes independent: a process
+        // exiting, killed, or hibernate-torn-down mid-observation drops
+        // exactly its own retained generations; a concurrent observer's
+        // generation is never touched. Generation storage lives in the
+        // stores' allocation domain, not this process's manager heap, so
+        // ordering against the manager teardown below is immaterial; the
+        // ledgers' storage itself is freed here.
+        if (scheduler.options.observability) |observability_stores| {
+            observability_stores.listing.releaseAllOwned(&pcb.snapshot_listing_ledger);
+            observability_stores.trace.releaseAllOwned(&pcb.snapshot_trace_ledger);
+        } else {
+            std.debug.assert(pcb.snapshot_listing_ledger.ownedCount() == 0);
+            std.debug.assert(pcb.snapshot_trace_ledger.ownedCount() == 0);
+        }
 
         // (4c) Wholesale-reclaim this process's received-chunk arena (the
         // HIGH-4 recv-lifetime fix). Every `Socket.recv` chunk the process read

@@ -1,0 +1,236 @@
+P0-14 latency evidence — RUNS CAPTURED IN ROUND 6 (harness run 2026-08-07T17:11:05Z)
+provenance restamped in ROUND 8; the three runs below are UNCHANGED round-6 harness output
+aarch64-macos, ReleaseFast, -fstack-check, fork compiler 0.16.0
+
+PROVENANCE (round 8). This file previously opened "P0-14 round 6 — regenerated
+..." while the ledger presented it as a round-7 artifact. The rows were never
+re-run for round 7; only the ledger block that cites them was rewritten. Rather
+than restamp the header to a round these runs did not belong to, the header now
+states plainly WHEN the runs were captured: the measurements are round-6 harness
+output and nothing below this line has been regenerated since. They are still the
+authoritative source for P0-14-PERF-LATENCY-03 — the round-8 ledger block is
+DERIVED from these rows mechanically, at all five working sets, replacing a
+round-7 block that was a union of round-5 point estimates with round-7 extremes
+and did not follow from any run published here. A reader comparing the ledger to
+this file can now reproduce every figure in it from the tables below.
+
+THREE independent runs, published in full. Round 6's finding is that the
+round-5 deep-tenant verdict (cond/fresh1p 4.84 / 6.44 / 8.39 at ws=4/8/16)
+did not reproduce: re-runs of the same harness read 2.22 / 3.04 / 3.72 and
+5.95. Three corrections:
+
+  * The FRESH arms now perform the miss path's fail-closed guard READBACK
+    (StackPool.verifyGuardProtection — a mach_vm_region syscall), which they
+    previously omitted while claiming to reproduce acquire's miss path. They
+    are the ratio DENOMINATOR, so understating them biased the adjudication
+    against pooling. Isolated on this host at 1 MiB, 2000 cycles, 11 paired
+    samples: FRESH1P 2244 -> 2974 ns (+730), FRESH 23047 -> 23485 ns (+438).
+
+  * sample_count raised 7 -> 11.
+
+  * Every arm prints min/median/max per point, and the cond/fresh1p RANGE is
+    computed from the extremes in the direction each moves it, so a reader
+    can see how much of a published magnitude is the arm and how much is the
+    run's weather.
+
+The verdict in stack_pool.zig is worded to the RANGE these three runs
+establish, not to any single run's point estimate.
+
+############################## RUN 1 ##############################
+P0-14 deep_frame_latency_ns — nanoseconds PER STACK per spawn/die cycle
+hot_reserve=2 cycles/sample=2000 samples=11 (paired, interleaved)
+
+Every figure is PER STACK. measureArm divides by cycles*working_set,
+so the column IS the per-stack cost; dividing it again by the working
+set (as rounds 3 and 4 did) halves or worse the number being read.
+
+NONE is the TRUE BASELINE: no decommit at release, the pre-P0-14
+behaviour. FRESH is not pooling at all — mmap + guard mprotect +
+first-touch + munmap, measured HERE rather than taken from E9's
+1646 ns constant, which came from a different and faster host.
+cond/fresh > 1 means pooled reuse is SLOWER than not pooling.
+
+
+===== usable=262144 bytes (stack-pool default; the E9 measurement geometry) =====
+  NOTE: the DEEP tenant's 557056-byte frame is CLAMPED to 262144 here.
+  These deep rows model a 262144-byte tenant, not the full
+  crypto.tls.Server.init frame. The production rows below do.
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       6 ns         6 ns        3181 ns    4045 ns    2645 ns     1.00x      0.00x        0.00x
+           spread: none[5..20] cond[5..8] uncond[3025..3794] fresh[3717..4382] fresh1p[2546..3291]  cond/fresh1p[0.00..0.00]
+  SHALLOW            2       6 ns         6 ns        3330 ns    4095 ns    2805 ns     1.00x      0.00x        0.00x
+           spread: none[6..8] cond[6..8] uncond[2750..3526] fresh[3718..4627] fresh1p[2647..3223]  cond/fresh1p[0.00..0.00]
+  SHALLOW            4      11 ns      1560 ns        3193 ns    4009 ns    2762 ns   141.82x      0.39x        0.56x
+           spread: none[10..14] cond[1442..1662] uncond[2819..3546] fresh[3827..4344] fresh1p[2638..3286]  cond/fresh1p[0.44..0.63]
+  SHALLOW            8      14 ns      2367 ns        3068 ns    4024 ns    2791 ns   169.07x      0.59x        0.85x
+           spread: none[11..16] cond[2031..2560] uncond[2870..3193] fresh[3790..4217] fresh1p[2419..2867]  cond/fresh1p[0.71..1.06]
+  SHALLOW           16      19 ns      2365 ns        2705 ns    3701 ns    2530 ns   124.47x      0.64x        0.93x
+           spread: none[17..21] cond[2192..2469] uncond[2569..2911] fresh[3573..3846] fresh1p[2450..2593]  cond/fresh1p[0.85..1.01]
+  DEEP               1      54 ns        55 ns        9969 ns   12638 ns    2767 ns     1.02x      0.00x        0.02x
+           spread: none[50..66] cond[46..65] uncond[8075..10942] fresh[11915..13702] fresh1p[2196..3080]  cond/fresh1p[0.01..0.03]
+  DEEP               2      73 ns        73 ns       10370 ns   13302 ns    2718 ns     1.00x      0.01x        0.03x
+           spread: none[65..83] cond[65..83] uncond[10086..11317] fresh[12950..14094] fresh1p[2554..3111]  cond/fresh1p[0.02..0.03]
+  DEEP               4      88 ns      5387 ns       10592 ns   13665 ns    2769 ns    61.22x      0.39x        1.95x
+           spread: none[74..116] cond[4983..5751] uncond[9757..11864] fresh[13170..13997] fresh1p[2614..2985]  cond/fresh1p[1.67..2.20]
+  DEEP               8      88 ns      7505 ns        9589 ns   12608 ns    2645 ns    85.28x      0.60x        2.84x
+           spread: none[72..111] cond[6641..7962] uncond[8546..10420] fresh[12018..13367] fresh1p[2533..2831]  cond/fresh1p[2.35..3.14]
+  DEEP              16      90 ns      7784 ns        8976 ns   12397 ns    2530 ns    86.49x      0.63x        3.08x
+           spread: none[84..102] cond[7577..9069] uncond[8762..10455] fresh[12126..13266] fresh1p[2436..2803]  cond/fresh1p[2.70..3.72]
+
+===== usable=1048576 bytes (PRODUCTION fiber stack) =====
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       6 ns         6 ns        3587 ns    4688 ns    3106 ns     1.00x      0.00x        0.00x
+           spread: none[6..9] cond[6..9] uncond[3279..3891] fresh[4263..5160] fresh1p[2746..3345]  cond/fresh1p[0.00..0.00]
+  SHALLOW            2       6 ns         6 ns        3319 ns    4224 ns    2890 ns     1.00x      0.00x        0.00x
+           spread: none[5..6] cond[5..6] uncond[2674..3705] fresh[4091..4812] fresh1p[2677..3453]  cond/fresh1p[0.00..0.00]
+  SHALLOW            4      10 ns      1595 ns        3041 ns    4224 ns    2877 ns   159.50x      0.38x        0.55x
+           spread: none[8..13] cond[1509..1775] uncond[2855..3376] fresh[3997..4377] fresh1p[2737..3078]  cond/fresh1p[0.49..0.65]
+  SHALLOW            8      13 ns      2404 ns        3277 ns    4283 ns    3015 ns   184.92x      0.56x        0.80x
+           spread: none[12..20] cond[2176..2765] uncond[3003..3711] fresh[4064..4735] fresh1p[2850..3273]  cond/fresh1p[0.66..0.97]
+  SHALLOW           16      23 ns      3272 ns        3813 ns    4796 ns    3383 ns   142.26x      0.68x        0.97x
+           spread: none[22..25] cond[3157..3623] uncond[3740..4098] fresh[4649..5110] fresh1p[3335..3536]  cond/fresh1p[0.89..1.09]
+  DEEP               1     185 ns       174 ns       20262 ns   24731 ns    3066 ns     0.94x      0.01x        0.06x
+           spread: none[171..198] cond[164..205] uncond[19115..24226] fresh[23413..27987] fresh1p[2735..4067]  cond/fresh1p[0.04..0.07]
+  DEEP               2     167 ns       170 ns       19339 ns   23824 ns    2860 ns     1.02x      0.01x        0.06x
+           spread: none[165..183] cond[166..180] uncond[18604..23584] fresh[23321..24316] fresh1p[2747..3518]  cond/fresh1p[0.05..0.07]
+  DEEP               4     176 ns      9934 ns       18882 ns   23757 ns    2831 ns    56.44x      0.42x        3.51x
+           spread: none[164..217] cond[9493..10380] uncond[18035..19487] fresh[23414..24139] fresh1p[2646..3110]  cond/fresh1p[3.05..3.92]
+  DEEP               8     196 ns     15630 ns       20529 ns   24955 ns    3089 ns    79.74x      0.63x        5.06x
+           spread: none[180..250] cond[14214..18721] uncond[18984..24289] fresh[23690..28225] fresh1p[2814..3553]  cond/fresh1p[4.00..6.65]
+  DEEP              16     211 ns     18463 ns       21208 ns   24887 ns    3133 ns    87.50x      0.74x        5.89x
+           spread: none[200..238] cond[17746..24914] uncond[19652..24800] fresh[23671..28486] fresh1p[2790..3734]  cond/fresh1p[4.75..8.93]
+
+############################## RUN 2 ##############################
+P0-14 deep_frame_latency_ns — nanoseconds PER STACK per spawn/die cycle
+hot_reserve=2 cycles/sample=2000 samples=11 (paired, interleaved)
+
+Every figure is PER STACK. measureArm divides by cycles*working_set,
+so the column IS the per-stack cost; dividing it again by the working
+set (as rounds 3 and 4 did) halves or worse the number being read.
+
+NONE is the TRUE BASELINE: no decommit at release, the pre-P0-14
+behaviour. FRESH is not pooling at all — mmap + guard mprotect +
+first-touch + munmap, measured HERE rather than taken from E9's
+1646 ns constant, which came from a different and faster host.
+cond/fresh > 1 means pooled reuse is SLOWER than not pooling.
+
+
+===== usable=262144 bytes (stack-pool default; the E9 measurement geometry) =====
+  NOTE: the DEEP tenant's 557056-byte frame is CLAMPED to 262144 here.
+  These deep rows model a 262144-byte tenant, not the full
+  crypto.tls.Server.init frame. The production rows below do.
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       7 ns         6 ns        2900 ns    3840 ns    2563 ns     0.86x      0.00x        0.00x
+           spread: none[6..13] cond[6..12] uncond[2605..3926] fresh[3757..4993] fresh1p[2467..3020]  cond/fresh1p[0.00..0.00]
+  SHALLOW            2       6 ns         6 ns        2749 ns    3915 ns    2585 ns     1.00x      0.00x        0.00x
+           spread: none[6..6] cond[6..7] uncond[2489..3310] fresh[3740..4433] fresh1p[2503..3170]  cond/fresh1p[0.00..0.00]
+  SHALLOW            4      10 ns      1406 ns        2853 ns    3934 ns    2594 ns   140.60x      0.36x        0.54x
+           spread: none[9..12] cond[1195..1578] uncond[2595..3133] fresh[3802..4245] fresh1p[2481..2887]  cond/fresh1p[0.41..0.64]
+  SHALLOW            8      15 ns      2105 ns        2869 ns    3940 ns    2660 ns   140.33x      0.53x        0.79x
+           spread: none[13..17] cond[2011..2188] uncond[2740..3073] fresh[3769..4165] fresh1p[2543..2828]  cond/fresh1p[0.71..0.86]
+  SHALLOW           16      23 ns      2909 ns        3309 ns    4359 ns    2921 ns   126.48x      0.67x        1.00x
+           spread: none[20..24] cond[2574..3033] uncond[2852..3870] fresh[3930..4407] fresh1p[2627..3034]  cond/fresh1p[0.85..1.15]
+  DEEP               1      68 ns        67 ns       10910 ns   14149 ns    2963 ns     0.99x      0.00x        0.02x
+           spread: none[60..75] cond[61..74] uncond[10489..11519] fresh[13612..15053] fresh1p[2791..3825]  cond/fresh1p[0.02..0.03]
+  DEEP               2      78 ns        81 ns       10898 ns   14246 ns    2976 ns     1.04x      0.01x        0.03x
+           spread: none[74..87] cond[71..89] uncond[10541..11650] fresh[13663..14633] fresh1p[2877..3258]  cond/fresh1p[0.02..0.03]
+  DEEP               4      93 ns      5699 ns       10668 ns   13715 ns    2926 ns    61.28x      0.42x        1.95x
+           spread: none[82..137] cond[4690..5911] uncond[8726..11121] fresh[11803..14157] fresh1p[2451..3097]  cond/fresh1p[1.51..2.41]
+  DEEP               8      83 ns      6769 ns        8971 ns   12158 ns    2553 ns    81.55x      0.56x        2.65x
+           spread: none[78..88] cond[6527..7155] uncond[8420..10750] fresh[12024..13024] fresh1p[2397..2772]  cond/fresh1p[2.35..2.98]
+  DEEP              16      91 ns      7791 ns        8938 ns   12274 ns    2582 ns    85.62x      0.63x        3.02x
+           spread: none[87..102] cond[7563..9330] uncond[8651..10475] fresh[11767..13246] fresh1p[2455..2974]  cond/fresh1p[2.54..3.80]
+
+===== usable=1048576 bytes (PRODUCTION fiber stack) =====
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       6 ns         6 ns        2865 ns    3989 ns    2819 ns     1.00x      0.00x        0.00x
+           spread: none[6..7] cond[6..6] uncond[2542..3307] fresh[3910..4660] fresh1p[2674..3804]  cond/fresh1p[0.00..0.00]
+  SHALLOW            2       6 ns         6 ns        2902 ns    4023 ns    2933 ns     1.00x      0.00x        0.00x
+           spread: none[6..6] cond[6..7] uncond[2618..3426] fresh[3902..4746] fresh1p[2735..3422]  cond/fresh1p[0.00..0.00]
+  SHALLOW            4      10 ns      1583 ns        3052 ns    4080 ns    2876 ns   158.30x      0.39x        0.55x
+           spread: none[8..12] cond[1392..1672] uncond[2797..3251] fresh[3957..4498] fresh1p[2720..3224]  cond/fresh1p[0.43..0.61]
+  SHALLOW            8      13 ns      2314 ns        2988 ns    4149 ns    2838 ns   178.00x      0.56x        0.82x
+           spread: none[13..15] cond[2169..2503] uncond[2857..3092] fresh[4098..4246] fresh1p[2743..3076]  cond/fresh1p[0.71..0.91]
+  SHALLOW           16      19 ns      2709 ns        3047 ns    4124 ns    2920 ns   142.58x      0.66x        0.93x
+           spread: none[18..21] cond[2627..2812] uncond[3017..3401] fresh[4022..4251] fresh1p[2840..3071]  cond/fresh1p[0.86..0.99]
+  DEEP               1     171 ns       169 ns       18923 ns   23940 ns    2860 ns     0.99x      0.01x        0.06x
+           spread: none[167..179] cond[162..173] uncond[18095..20557] fresh[22865..25612] fresh1p[2714..3874]  cond/fresh1p[0.04..0.06]
+  DEEP               2     168 ns       167 ns       19175 ns   23759 ns    2847 ns     0.99x      0.01x        0.06x
+           spread: none[160..173] cond[160..179] uncond[18557..20192] fresh[22434..24554] fresh1p[2726..3634]  cond/fresh1p[0.04..0.07]
+  DEEP               4     179 ns     10073 ns       20098 ns   24291 ns    2953 ns    56.27x      0.41x        3.41x
+           spread: none[171..191] cond[9485..10709] uncond[19105..21704] fresh[23200..24917] fresh1p[2748..3271]  cond/fresh1p[2.90..3.90]
+  DEEP               8     205 ns     16179 ns       20338 ns   25131 ns    3116 ns    78.92x      0.64x        5.19x
+           spread: none[186..257] cond[15195..20194] uncond[19117..24783] fresh[23438..29168] fresh1p[2889..6496]  cond/fresh1p[2.34..6.99]
+  DEEP              16     219 ns     19750 ns       20544 ns   24633 ns    3106 ns    90.18x      0.80x        6.36x
+           spread: none[196..265] cond[17646..23294] uncond[20007..27997] fresh[24270..30380] fresh1p[2993..3759]  cond/fresh1p[4.69..7.78]
+
+############################## RUN 3 ##############################
+P0-14 deep_frame_latency_ns — nanoseconds PER STACK per spawn/die cycle
+hot_reserve=2 cycles/sample=2000 samples=11 (paired, interleaved)
+
+Every figure is PER STACK. measureArm divides by cycles*working_set,
+so the column IS the per-stack cost; dividing it again by the working
+set (as rounds 3 and 4 did) halves or worse the number being read.
+
+NONE is the TRUE BASELINE: no decommit at release, the pre-P0-14
+behaviour. FRESH is not pooling at all — mmap + guard mprotect +
+first-touch + munmap, measured HERE rather than taken from E9's
+1646 ns constant, which came from a different and faster host.
+cond/fresh > 1 means pooled reuse is SLOWER than not pooling.
+
+
+===== usable=262144 bytes (stack-pool default; the E9 measurement geometry) =====
+  NOTE: the DEEP tenant's 557056-byte frame is CLAMPED to 262144 here.
+  These deep rows model a 262144-byte tenant, not the full
+  crypto.tls.Server.init frame. The production rows below do.
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       7 ns         6 ns        2900 ns    6175 ns    4810 ns     0.86x      0.00x        0.00x
+           spread: none[6..12] cond[6..12] uncond[2453..3345] fresh[6037..7667] fresh1p[4630..5515]  cond/fresh1p[0.00..0.00]
+  SHALLOW            2       6 ns         6 ns        2823 ns    6387 ns    4969 ns     1.00x      0.00x        0.00x
+           spread: none[6..8] cond[6..8] uncond[2642..3270] fresh[5909..7343] fresh1p[4640..5926]  cond/fresh1p[0.00..0.00]
+  SHALLOW            4      11 ns      1398 ns        2752 ns    6429 ns    5009 ns   127.09x      0.22x        0.28x
+           spread: none[9..13] cond[1297..1693] uncond[2617..3185] fresh[6010..6799] fresh1p[4754..5653]  cond/fresh1p[0.23..0.36]
+  SHALLOW            8      14 ns      2082 ns        2811 ns    6293 ns    4977 ns   148.71x      0.33x        0.42x
+           spread: none[13..17] cond[1971..2513] uncond[2670..3420] fresh[5930..7257] fresh1p[4688..5664]  cond/fresh1p[0.35..0.54]
+  SHALLOW           16      21 ns      2592 ns        2936 ns    6469 ns    5085 ns   123.43x      0.40x        0.51x
+           spread: none[19..23] cond[2374..3114] uncond[2692..3501] fresh[6184..7457] fresh1p[4866..5903]  cond/fresh1p[0.40..0.64]
+  DEEP               1      61 ns        63 ns       10661 ns   16730 ns    5388 ns     1.03x      0.00x        0.01x
+           spread: none[54..93] cond[53..89] uncond[8435..12010] fresh[14474..17893] fresh1p[4513..6132]  cond/fresh1p[0.01..0.02]
+  DEEP               2      78 ns        78 ns       11223 ns   17543 ns    5774 ns     1.00x      0.00x        0.01x
+           spread: none[71..87] cond[72..85] uncond[10637..11961] fresh[16718..19472] fresh1p[5494..6198]  cond/fresh1p[0.01..0.02]
+  DEEP               4      96 ns      5375 ns       10031 ns   16178 ns    5632 ns    55.99x      0.33x        0.95x
+           spread: none[86..117] cond[4434..6529] uncond[9207..12086] fresh[15632..19262] fresh1p[4863..6543]  cond/fresh1p[0.68..1.34]
+  DEEP               8      96 ns      7490 ns       10570 ns   17288 ns    5783 ns    78.02x      0.43x        1.30x
+           spread: none[83..124] cond[6731..9003] uncond[8951..11900] fresh[15117..18491] fresh1p[4914..6056]  cond/fresh1p[1.11..1.83]
+  DEEP              16      97 ns      8495 ns        9590 ns   15866 ns    5136 ns    87.58x      0.54x        1.65x
+           spread: none[91..116] cond[8229..10184] uncond[9294..11630] fresh[15422..18558] fresh1p[4929..6108]  cond/fresh1p[1.35..2.07]
+
+===== usable=1048576 bytes (PRODUCTION fiber stack) =====
+
+  tenant   working set      NONE  conditional  UNCONDITIONAL     FRESH   FRESH1P  cond/none  cond/fresh  cond/fresh1p
+  SHALLOW            1       6 ns         6 ns        3204 ns    6752 ns    5200 ns     1.00x      0.00x        0.00x
+           spread: none[6..9] cond[6..7] uncond[2788..3749] fresh[6251..8515] fresh1p[4892..6151]  cond/fresh1p[0.00..0.00]
+  SHALLOW            2       6 ns         6 ns        3359 ns    6685 ns    5383 ns     1.00x      0.00x        0.00x
+           spread: none[6..7] cond[6..8] uncond[2980..3666] fresh[6509..7190] fresh1p[5134..5843]  cond/fresh1p[0.00..0.00]
+  SHALLOW            4      11 ns      1659 ns        3305 ns    6791 ns    5410 ns   150.82x      0.24x        0.31x
+           spread: none[9..12] cond[1564..1865] uncond[3075..3697] fresh[6492..7221] fresh1p[5133..5796]  cond/fresh1p[0.27..0.36]
+  SHALLOW            8      17 ns      2921 ns        3876 ns    7662 ns    6172 ns   171.82x      0.38x        0.47x
+           spread: none[13..19] cond[2412..3021] uncond[3156..4025] fresh[6743..8087] fresh1p[5544..6387]  cond/fresh1p[0.38..0.54]
+  SHALLOW           16      20 ns      2926 ns        3398 ns    6911 ns    5518 ns   146.30x      0.42x        0.53x
+           spread: none[19..25] cond[2825..3419] uncond[3277..4018] fresh[6717..7850] fresh1p[5300..6387]  cond/fresh1p[0.44..0.65]
+  DEEP               1     207 ns       203 ns       25468 ns   32151 ns    6393 ns     0.98x      0.01x        0.03x
+           spread: none[196..225] cond[189..224] uncond[24696..27801] fresh[31367..33534] fresh1p[5821..7513]  cond/fresh1p[0.03..0.04]
+  DEEP               2     212 ns       213 ns       25585 ns   32725 ns    6429 ns     1.00x      0.01x        0.03x
+           spread: none[201..228] cond[197..225] uncond[24806..28637] fresh[30654..33786] fresh1p[5558..7306]  cond/fresh1p[0.03..0.04]
+  DEEP               4     185 ns     10779 ns       20987 ns   28168 ns    5530 ns    58.26x      0.38x        1.95x
+           spread: none[176..194] cond[10372..12060] uncond[20147..22767] fresh[27336..28756] fresh1p[5060..5783]  cond/fresh1p[1.79..2.38]
+  DEEP               8     205 ns     15889 ns       20637 ns   27975 ns    5423 ns    77.51x      0.57x        2.93x
+           spread: none[186..262] cond[15275..16272] uncond[20226..21072] fresh[27508..28355] fresh1p[5267..5680]  cond/fresh1p[2.69..3.09]
+  DEEP              16     224 ns     18888 ns       21352 ns   28422 ns    5441 ns    84.32x      0.66x        3.47x
+           spread: none[197..260] cond[18059..22685] uncond[20586..25510] fresh[27561..34823] fresh1p[5352..6898]  cond/fresh1p[2.62..4.24]
+

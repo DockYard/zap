@@ -92,6 +92,33 @@ pub const ZapForkLinkLibc = enum(c_int) {
     on = 2,
 };
 
+/// Caller's stack-clash protection decision for the fork compile
+/// primitive. Values mirror the fork's `zir_api.StackCheckPolicy`
+/// exactly — the raw byte is the C-ABI contract.
+///
+/// When on, every function the compile emits descends to its final stack
+/// pointer one probe stride at a time, touching each intervening page,
+/// so a frame larger than a guard region can no longer step over the
+/// guard in one instruction and write into whatever lies below. On Zap's
+/// pooled fiber stacks, "whatever lies below" is routinely the
+/// neighbouring fiber's live stack, so this is what makes the guard page
+/// an actual boundary rather than a partial one.
+///
+/// The decision belongs to the caller because it must hold for EVERY
+/// separately linked object that can execute on a fiber — the user
+/// binary, the concurrency kernel object, and the Zig standard library
+/// each pulls in. One unprobed object in the link defeats it.
+pub const ZapForkStackCheck = enum(u8) {
+    /// Defer to the fork's per-module derivation (probing in safe
+    /// optimize modes on supporting targets). The historical
+    /// pre-parameter behaviour.
+    default = 0,
+    /// Probe in every optimize mode.
+    on = 1,
+    /// Never probe.
+    off = 2,
+};
+
 /// Function-pointer type matching the Zig fork primitive's C-ABI signature.
 /// The driver invokes this indirectly so unit tests that do not link
 /// `libzap_compiler.a` can substitute a mock.
@@ -111,6 +138,9 @@ pub const ForkCompileFn = *const fn (
     cpu_features_opt: ?[*:0]const u8,
     /// The caller's libc decision — see `ZapForkLinkLibc`.
     link_libc: ZapForkLinkLibc,
+    /// The caller's stack-clash protection decision — see
+    /// `ZapForkStackCheck`.
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult;
 
 /// The real Zig fork primitive, provided by `libzap_compiler.a` in the
@@ -135,6 +165,7 @@ extern "c" fn zap_fork_compile_zig_to_object(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult;
 
 /// Thin shim that the driver invokes through `default_fork_fn_or_null`.
@@ -153,6 +184,7 @@ fn zapForkCompileShim(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult {
     return zap_fork_compile_zig_to_object(
         source_path,
@@ -166,6 +198,7 @@ fn zapForkCompileShim(
         global_cache_dir_opt,
         cpu_features_opt,
         link_libc,
+        stack_check,
     );
 }
 
@@ -1275,6 +1308,12 @@ fn compileManagerSource(
         // the `.o` is build-time evidence only — never linked into the
         // final binary — so the historical decision remains correct and
         // this call site's behavior is unchanged by the libc parameter.
+        .default,
+        // Stack-clash protection likewise. The manager source that ends
+        // up in the shipped binary is compiled by the user-binary path,
+        // which carries the real policy; this object exists only to
+        // prove the source compiles, and pinning a policy here would
+        // slow validation without protecting anything that runs.
         .default,
     );
 
@@ -3068,6 +3107,7 @@ fn mockForkCompileNoOp(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = target;
@@ -3078,6 +3118,7 @@ fn mockForkCompileNoOp(
     _ = local_cache_dir_opt;
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
+    _ = stack_check;
 
     mock_noop_compile_count += 1;
     mock_noop_last_link_libc = link_libc;
@@ -3294,6 +3335,7 @@ fn mockForkCompileNoOpMacho(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = target;
@@ -3305,6 +3347,7 @@ fn mockForkCompileNoOpMacho(
     _ = global_cache_dir_opt;
     _ = cpu_features_opt;
     _ = link_libc;
+    _ = stack_check;
 
     var buffer: [4096]u8 = undefined;
     const written = synthesizeNoOpMacho(&buffer);
@@ -4068,12 +4111,14 @@ fn mockForkCompileCaptureTarget(
     global_cache_dir_opt: ?[*:0]const u8,
     cpu_features_opt: ?[*:0]const u8,
     link_libc: ZapForkLinkLibc,
+    stack_check: ZapForkStackCheck,
 ) callconv(.c) ZapForkResult {
     _ = source_path;
     _ = optimize;
     _ = out_diagnostic_buffer;
     _ = out_diagnostic_capacity;
     _ = zig_lib_dir_opt;
+    _ = stack_check;
 
     captured_target_state.target = target.*;
     captured_target_state.link_libc = link_libc;

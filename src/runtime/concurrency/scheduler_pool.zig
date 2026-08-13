@@ -233,6 +233,7 @@ pub const SchedulerPool = struct {
             .hooks = .{
                 .context = pool,
                 .liveCountDelta = liveCountDeltaHook,
+                .liveCount = liveCountHook,
                 .notifyWork = notifyWorkHook,
                 .onProcessExit = onProcessExitHook,
             },
@@ -849,6 +850,15 @@ pub const SchedulerPool = struct {
             pool.stopping.store(true, .release);
             pool.wakeAll();
         }
+    }
+
+    /// The completed-teardown observable (P0-14 round 8, `PoolHooks.liveCount`):
+    /// `.acquire` pairs with `liveCountDeltaHook`'s `.acq_rel`, so a reader that
+    /// observes a victim's `-1` also observes the `DOWN` pushes its
+    /// `propagateExitSignals` performed before it.
+    fn liveCountHook(context: ?*anyopaque) i64 {
+        const pool: *SchedulerPool = @ptrCast(@alignCast(context.?));
+        return pool.live_count.load(.acquire);
     }
 
     fn notifyWorkHook(context: ?*anyopaque) void {

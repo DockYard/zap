@@ -17,6 +17,15 @@ const builtin = @import("builtin");
 /// every user-binary compile.
 const active_manager = @import("zap_active_manager");
 
+/// P0-11: the ONE authoritative atom interner — a bounded, linearizable,
+/// hash-consed table with a typed failure channel and a bootstrap freeze
+/// barrier. Registered as a sibling struct-source module of `zap_runtime`
+/// for user binaries (`src/zir_backend.zig`) and as an anonymous import
+/// for the host test build (`build.zig`); the concurrency kernel compiles
+/// no copy — the barrier lives in `memoryStartupForEntry`, which runs
+/// before the kernel's init entry is ever called.
+const atom_interner = @import("zap_atom_interner");
+
 /// Read an environment variable for a runtime-known name. The runtime
 /// can't `@import("env.zig")` because runtime.zig is injected into Zap
 /// binaries as standalone source — it has no sibling files in the
@@ -29,11 +38,13 @@ fn envGetRuntime(name: []const u8) ?[]const u8 {
     return RuntimeOs.getEnv(name);
 }
 
-// Well-known atom IDs — must match the registration order in initGlobalAtomTable
-// and AtomTable.init: nil=0, true=1, false=2, ok=3, error=4, cont=5, halt=6, done=7
-pub const ATOM_CONT: u32 = 5;
-pub const ATOM_HALT: u32 = 6;
-pub const ATOM_DONE: u32 = 7;
+// Well-known atom IDs — single-sourced from `runtime/atom_interner.zig`,
+// the ONE authoritative interner (P0-11). The builtin prefix registration
+// order there is the runtime ABI contract: nil=0, true=1, false=2, ok=3,
+// error=4, cont=5, halt=6, done=7.
+pub const ATOM_CONT: u32 = atom_interner.cont_id;
+pub const ATOM_HALT: u32 = atom_interner.halt_id;
+pub const ATOM_DONE: u32 = atom_interner.done_id;
 
 // ============================================================
 // runtime_os seam
@@ -1547,7 +1558,7 @@ comptime {
 /// ## The contract
 ///
 /// Every synthetic `<Protocol>VTable` (emitted by
-/// `zir_builder.emitProtocolVTableSourceFile`) embeds a
+/// `zir_builder.emitProtocolVTableDeclaration`) embeds a
 /// `ProtocolBoxVTableHeader` **as its first field** (`__box_header__`),
 /// so `retain` lives at vtable offset 0 and `drop` at offset
 /// `@sizeOf(*anyopaque)`. The vtable itself stays a *plain* struct
@@ -3704,6 +3715,15 @@ pub fn memoryStartupForEntry() void {
     // the one-time non-signal-safe setup here so every later crash path stays
     // async-signal-safe.
     installZapCrashHandlers();
+    // P0-11 freeze barrier: bootstrap the process-wide atom interner
+    // (complete frozen builtin prefix, readiness atomically published)
+    // BEFORE the memory manager binds and BEFORE the concurrency runtime
+    // init entry is called below — no user code, root process, or
+    // scheduler worker can reach an interner entry before the barrier,
+    // and a bootstrap failure traps here instead of admitting user
+    // execution on a torn table. The crash reporter is already armed, so
+    // the trap renders as a symbolized Zap report.
+    atomInternerBootstrap();
     zapMemoryStartup();
     // P2-J1: the concurrency runtime initializes AFTER the memory manager
     // (its atexit shutdown therefore fires BEFORE the manager's — LIFO —
@@ -4134,12 +4154,15 @@ const ZapConcurrencyKernel = struct {
     // Phase S4 — the TLS client handshake over an owned fd. `tls_handshake`
     // binds the session to the SAME handle (fresh-connect); `tls_upgrade`
     // consumes the plaintext handle and returns the TLS successor (STARTTLS).
-    extern fn zap_socket_tls_handshake(process: *anyopaque, handle_bits: u64, host_ptr: [*]const u8, host_len: usize, timeout_ms: i64) callconv(.c) i32;
+    // The reference identity is the P0-16 TYPED wire form (`identity_kind`:
+    // 0 = DNS, 1 = IPv4, 2 = IPv6) — an IP identity never emits SNI; the
+    // optional anchors carry a custom-anchor PEM (empty = OS system trust).
+    extern fn zap_socket_tls_handshake(process: *anyopaque, handle_bits: u64, identity_kind: u8, identity_payload_ptr: [*]const u8, identity_payload_len: usize, anchors_ptr: [*]const u8, anchors_len: usize, timeout_ms: i64) callconv(.c) i32;
     // ⚠ The verification-disabled (testing-only) fresh-connect handshake — a
     // SEPARATE export from the verified `zap_socket_tls_handshake` so the
     // default path can never be weakened; reached only via `Tls.*_insecure`.
     extern fn zap_socket_tls_handshake_insecure(process: *anyopaque, handle_bits: u64, host_ptr: [*]const u8, host_len: usize, timeout_ms: i64) callconv(.c) i32;
-    extern fn zap_socket_tls_upgrade(process: *anyopaque, handle_bits: u64, host_ptr: [*]const u8, host_len: usize, timeout_ms: i64) callconv(.c) u64;
+    extern fn zap_socket_tls_upgrade(process: *anyopaque, handle_bits: u64, identity_kind: u8, identity_payload_ptr: [*]const u8, identity_payload_len: usize, anchors_ptr: [*]const u8, anchors_len: usize, timeout_ms: i64) callconv(.c) u64;
     // Phase S5 — the TLS SERVER surface. `tls_listen` parses + owns the cert
     // chain/key/ALPN and binds a `.tls_listener`; `tls_accept` accepts +
     // completes the server handshake and attaches the session to the SAME
@@ -4189,17 +4212,23 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_hibernate(process: *anyopaque) callconv(.c) void;
     extern fn zap_proc_heap_byte_count(process: *anyopaque) callconv(.c) usize;
 
-    // P6-J6 (plan item 6.5): the observability read surface behind
-    // `lib/runtime_info.zap` (`:zig.RuntimeInfo.*`) — process listing
-    // (capture + indexed getters), per-core scheduler utilization and
-    // run-queue depth, and the trace-ring read API. Present in BOTH trace
-    // modes (the kernel exports report disabled/empty when the
-    // `runtime_tracing` gate is OFF, so these externs always resolve).
-    extern fn zap_introspect_capture() callconv(.c) u64;
-    extern fn zap_introspect_pid(index: u64) callconv(.c) u64;
-    extern fn zap_introspect_state(index: u64) callconv(.c) i64;
-    extern fn zap_introspect_mailbox_depth(index: u64) callconv(.c) u64;
-    extern fn zap_introspect_heap_bytes(index: u64) callconv(.c) u64;
+    // P6-J6 (plan item 6.5) + P0-12 (immutable snapshot generations): the
+    // observability read surface behind `lib/runtime_info.zap`
+    // (`:zig.RuntimeInfo.*`) — process listing and trace-ring reads as
+    // OWNED, IMMUTABLE snapshot generations (capture returns an opaque
+    // generation-validated handle; every getter takes (handle, index) and
+    // copies out of that retained generation; release closes a handle),
+    // plus per-core scheduler utilization and run-queue depth (independent
+    // live reads, deliberately not snapshots). Present in BOTH trace modes
+    // (the kernel exports report disabled/empty when the `runtime_tracing`
+    // gate is OFF, so these externs always resolve).
+    extern fn zap_introspect_capture(process: ?*anyopaque) callconv(.c) u64;
+    extern fn zap_introspect_count(snapshot: u64) callconv(.c) i64;
+    extern fn zap_introspect_pid(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_introspect_state(snapshot: u64, index: u64) callconv(.c) i64;
+    extern fn zap_introspect_mailbox_depth(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_introspect_heap_bytes(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_introspect_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool;
     extern fn zap_sched_core_count() callconv(.c) u64;
     extern fn zap_sched_run_queue_depth(core_index: u64) callconv(.c) u64;
     extern fn zap_sched_global_queue_depth() callconv(.c) u64;
@@ -4208,14 +4237,18 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_sched_busy_nanos(core_index: u64) callconv(.c) u64;
     extern fn zap_sched_park_count(core_index: u64) callconv(.c) u64;
     extern fn zap_trace_enabled() callconv(.c) bool;
-    extern fn zap_trace_capture() callconv(.c) u64;
-    extern fn zap_trace_sequence(index: u64) callconv(.c) u64;
-    extern fn zap_trace_timestamp_nanos(index: u64) callconv(.c) u64;
-    extern fn zap_trace_kind(index: u64) callconv(.c) i64;
-    extern fn zap_trace_pid(index: u64) callconv(.c) u64;
-    extern fn zap_trace_peer(index: u64) callconv(.c) u64;
-    extern fn zap_trace_detail(index: u64) callconv(.c) u64;
+    extern fn zap_trace_capture(process: ?*anyopaque) callconv(.c) u64;
+    extern fn zap_trace_count(snapshot: u64) callconv(.c) i64;
+    extern fn zap_trace_sequence(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_timestamp_nanos(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_kind(snapshot: u64, index: u64) callconv(.c) i64;
+    extern fn zap_trace_pid(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_peer(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_detail(snapshot: u64, index: u64) callconv(.c) u64;
+    extern fn zap_trace_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool;
     extern fn zap_trace_reset() callconv(.c) void;
+    extern fn zap_observability_snapshot_count(snapshot: u64) callconv(.c) i64;
+    extern fn zap_observability_snapshot_release(process: ?*anyopaque, snapshot: u64) callconv(.c) bool;
 
     // Kernel signal primitives (P5-J1, `src/runtime/concurrency/abi.zig`): links,
     // monitors, exit signals, trap_exit — the mechanism J2/J3 build supervision
@@ -5963,14 +5996,22 @@ fn blobFlightReclaim(payload_pointer: [*]const u8) callconv(.c) void {
 }
 
 /// `:zig.RuntimeInfo.*` — the observability intrinsic bridge behind
-/// `lib/runtime_info.zap` (P6-J6, plan item 6.5): process listing,
-/// per-core scheduler utilization + run-queue depth, and the trace-ring
-/// read API. Thin, total wrappers over the kernel's `zap_introspect_*` /
-/// `zap_sched_*` / `zap_trace_*` exports; every function is gate-checked
-/// so a gate-OFF binary gets the actionable compile error instead of a
-/// link failure. The trace READ surface works in both trace modes —
-/// `trace_enabled()` reports whether the emit instrumentation was
-/// compiled in (`runtime_tracing`).
+/// `lib/runtime_info.zap` (P6-J6, plan item 6.5; P0-12 immutable snapshot
+/// generations): process listing, per-core scheduler utilization and
+/// run-queue depth, and the trace-ring read API. Thin, total wrappers over
+/// the kernel's `zap_introspect_*` / `zap_sched_*` / `zap_trace_*` exports;
+/// every function is gate-checked so a gate-OFF binary gets the actionable
+/// compile error instead of a link failure. The trace READ surface works in
+/// both trace modes — `trace_enabled()` reports whether the emit
+/// instrumentation was compiled in (`runtime_tracing`).
+///
+/// Snapshot discipline (P0-12): `capture_processes`/`trace_capture` return
+/// an opaque OWNED snapshot handle (the raw `u64` word Zap wraps in
+/// `RuntimeInfo.Snapshot`) — one immutable generation, ledger-tracked on
+/// the calling process and auto-released at its teardown. Every getter
+/// takes (handle, index) and reads exactly that retained generation;
+/// `snapshot_count`/`close_snapshot` route on the handle's kernel kind
+/// tag, so the Zap surface needs no kind word of its own.
 ///
 /// Signature convention: counts, indexes, depths, and nanosecond spans
 /// are `i64` (the Zap stdlib's integer idiom — `Blob.size` etc.; every
@@ -5984,40 +6025,62 @@ pub const RuntimeInfo = struct {
         return if (index < 0) std.math.maxInt(u64) else @intCast(index);
     }
 
-    /// Snapshot the live process set into runtime-owned storage; returns
-    /// the captured count. The indexed `process_*` getters read this
-    /// snapshot until the next capture (single-capturer discipline —
-    /// captures serialize, getters don't).
-    pub fn capture_processes() i64 {
+    /// Snapshot the live process set into ONE immutable generation and
+    /// return its owned snapshot handle (ledger-tracked on the calling
+    /// process). Panics on capture failure — with the runtime live (always
+    /// true inside a process) a 0 handle is the kernel's typed OOM, and
+    /// the runtime's OOM posture is to panic rather than hand back a
+    /// sentinel callers can mishandle.
+    pub fn capture_processes() u64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_introspect_capture());
+        const handle = ZapConcurrencyKernel.zap_introspect_capture(requireCurrentProcessHandle());
+        if (handle == 0) @panic("zap: RuntimeInfo.capture_processes failed (out of memory)");
+        return handle;
     }
 
-    /// Raw pid bits of captured process `index` (0 past the count).
-    pub fn process_pid_bits(index: i64) u64 {
+    /// Immutable record count of a snapshot (−1 for a closed/stale
+    /// handle). Kind-generic — routes on the handle's kernel kind tag.
+    pub fn snapshot_count(snapshot_handle: u64) i64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_introspect_pid(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_observability_snapshot_count(snapshot_handle);
     }
 
-    /// State code of captured process `index`: 0 embryo, 1 runnable,
-    /// 2 running, 3 waiting, 4 blocking, 5 exiting; −1 past the count.
-    pub fn process_state_code(index: i64) i64 {
+    /// Explicitly close a snapshot, releasing the calling process's
+    /// retain (false = already closed or never owned — typed, no fault).
+    /// Snapshots still open at process exit are auto-released by
+    /// teardown, so short-lived processes never need to close by hand.
+    pub fn close_snapshot(snapshot_handle: u64) bool {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_introspect_state(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_observability_snapshot_release(requireCurrentProcessHandle(), snapshot_handle);
     }
 
-    /// Mailbox depth of captured process `index` (approximate under
-    /// concurrency; exact at quiescence).
-    pub fn process_mailbox_depth(index: i64) i64 {
+    /// Raw pid bits of process `index` in the snapshot (0 past its count
+    /// or for a stale handle).
+    pub fn process_pid_bits(snapshot_handle: u64, index: i64) u64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_introspect_mailbox_depth(kernelIndex(index)));
+        return ZapConcurrencyKernel.zap_introspect_pid(snapshot_handle, kernelIndex(index));
     }
 
-    /// Heap bytes of captured process `index` per its manager's `STAT`
-    /// accounting (0 for a manager without one).
-    pub fn process_heap_bytes(index: i64) i64 {
+    /// State code of process `index` in the snapshot: 0 embryo,
+    /// 1 runnable, 2 running, 3 waiting, 4 blocking, 5 exiting; −1 past
+    /// the count or for a stale handle.
+    pub fn process_state_code(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_introspect_heap_bytes(kernelIndex(index)));
+        return ZapConcurrencyKernel.zap_introspect_state(snapshot_handle, kernelIndex(index));
+    }
+
+    /// Mailbox depth of process `index` in the snapshot (approximate
+    /// under concurrency; exact at quiescence).
+    pub fn process_mailbox_depth(snapshot_handle: u64, index: i64) i64 {
+        requireConcurrencyRuntimeGate();
+        return @intCast(ZapConcurrencyKernel.zap_introspect_mailbox_depth(snapshot_handle, kernelIndex(index)));
+    }
+
+    /// Heap bytes of process `index` in the snapshot per its manager's
+    /// `STAT` accounting (0 for a manager without one).
+    pub fn process_heap_bytes(snapshot_handle: u64, index: i64) i64 {
+        requireConcurrencyRuntimeGate();
+        return @intCast(ZapConcurrencyKernel.zap_introspect_heap_bytes(snapshot_handle, kernelIndex(index)));
     }
 
     /// Number of scheduler cores in the running backend.
@@ -6068,55 +6131,64 @@ pub const RuntimeInfo = struct {
         return ZapConcurrencyKernel.zap_trace_enabled();
     }
 
-    /// Snapshot the trace ring (oldest first); returns the captured count
-    /// (0 when tracing is compiled OFF).
-    pub fn trace_capture() i64 {
+    /// Snapshot the trace ring (oldest first) into ONE immutable
+    /// generation and return its owned snapshot handle (ledger-tracked on
+    /// the calling process); the generation is permanently empty when
+    /// tracing is compiled OFF. Panics on capture failure (the kernel's
+    /// typed OOM — see `capture_processes`).
+    pub fn trace_capture() u64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_capture());
+        const handle = ZapConcurrencyKernel.zap_trace_capture(requireCurrentProcessHandle());
+        if (handle == 0) @panic("zap: RuntimeInfo.trace_capture failed (out of memory)");
+        return handle;
     }
 
-    /// Global emission sequence of captured trace event `index`.
-    pub fn trace_sequence(index: i64) i64 {
+    /// Global emission sequence of trace event `index` in the snapshot.
+    pub fn trace_sequence(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_sequence(kernelIndex(index)));
+        return @intCast(ZapConcurrencyKernel.zap_trace_sequence(snapshot_handle, kernelIndex(index)));
     }
 
-    /// Monotonic-nanosecond timestamp of captured trace event `index`.
-    pub fn trace_timestamp_nanos(index: i64) i64 {
+    /// Monotonic-nanosecond timestamp of trace event `index` in the
+    /// snapshot.
+    pub fn trace_timestamp_nanos(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_timestamp_nanos(kernelIndex(index)));
+        return @intCast(ZapConcurrencyKernel.zap_trace_timestamp_nanos(snapshot_handle, kernelIndex(index)));
     }
 
-    /// Kind code of captured trace event `index`: 1 spawn, 2 exit,
-    /// 3 send, 4 receive, 5 signal; 0 past the count.
-    pub fn trace_kind_code(index: i64) i64 {
+    /// Kind code of trace event `index` in the snapshot: 1 spawn, 2 exit,
+    /// 3 send, 4 receive, 5 signal; 0 past the count or for a stale
+    /// handle.
+    pub fn trace_kind_code(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_trace_kind(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_trace_kind(snapshot_handle, kernelIndex(index));
     }
 
-    /// Acting process's raw pid bits of captured trace event `index`.
-    pub fn trace_pid_bits(index: i64) u64 {
+    /// Acting process's raw pid bits of trace event `index` in the
+    /// snapshot.
+    pub fn trace_pid_bits(snapshot_handle: u64, index: i64) u64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_trace_pid(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_trace_pid(snapshot_handle, kernelIndex(index));
     }
 
-    /// Counterparty raw pid bits of captured trace event `index` (send /
-    /// signal target; 0 when the event has none).
-    pub fn trace_peer_bits(index: i64) u64 {
+    /// Counterparty raw pid bits of trace event `index` in the snapshot
+    /// (send / signal target; 0 when the event has none).
+    pub fn trace_peer_bits(snapshot_handle: u64, index: i64) u64 {
         requireConcurrencyRuntimeGate();
-        return ZapConcurrencyKernel.zap_trace_peer(kernelIndex(index));
+        return ZapConcurrencyKernel.zap_trace_peer(snapshot_handle, kernelIndex(index));
     }
 
-    /// Kind-specific detail of captured trace event `index` (exit:
+    /// Kind-specific detail of trace event `index` in the snapshot (exit:
     /// 0 normal / 1 killed; send: 0 delivered / 1 dead-lettered; signal:
     /// the kernel signal kind).
-    pub fn trace_detail(index: i64) i64 {
+    pub fn trace_detail(snapshot_handle: u64, index: i64) i64 {
         requireConcurrencyRuntimeGate();
-        return @intCast(ZapConcurrencyKernel.zap_trace_detail(kernelIndex(index)));
+        return @intCast(ZapConcurrencyKernel.zap_trace_detail(snapshot_handle, kernelIndex(index)));
     }
 
     /// Discard retained trace events and restart sequencing (call at
-    /// quiescence — a test/diagnostic aid).
+    /// quiescence — a test/diagnostic aid). Retained snapshot handles
+    /// keep reading their own pre-reset generation untouched.
     pub fn trace_reset() bool {
         requireConcurrencyRuntimeGate();
         ZapConcurrencyKernel.zap_trace_reset();
@@ -7712,13 +7784,19 @@ pub const SocketRuntime = struct {
     /// handshake failure (also stored in the last-error slot). Gate-ON offloads
     /// the whole handshake onto the blocking pool (Decision D); gate-OFF runs it
     /// inline on the single OS thread. Panics on a foreign/stale handle.
-    pub fn tls_handshake(handle_bits: u64, host: []const u8, timeout_ms: i64) i64 {
+    pub fn tls_handshake(handle_bits: u64, identity_kind: i64, identity_payload: []const u8, anchors_pem: []const u8, timeout_ms: i64) i64 {
         if (comptime runtime_concurrency_active) {
+            const kind: u8 = std.math.cast(u8, identity_kind) orelse {
+                return @intFromEnum(socket_io.Reason.invalid_argument);
+            };
             const result = ZapConcurrencyKernel.zap_socket_tls_handshake(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                host.ptr,
-                host.len,
+                kind,
+                identity_payload.ptr,
+                identity_payload.len,
+                anchors_pem.ptr,
+                anchors_pem.len,
                 timeout_ms,
             );
             if (result < 0) @panic(
@@ -7726,7 +7804,11 @@ pub const SocketRuntime = struct {
             );
             return result;
         } else {
-            return tlsHandshakeGateOff(handle_bits, host, timeout_ms, false);
+            const identity = gateOffIdentity(identity_kind, identity_payload) orelse {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return @intFromEnum(socket_io.Reason.invalid_argument);
+            };
+            return tlsHandshakeGateOff(handle_bits, identity, gateOffAnchors(anchors_pem), timeout_ms, false);
         }
     }
 
@@ -7752,8 +7834,22 @@ pub const SocketRuntime = struct {
             );
             return result;
         } else {
-            return tlsHandshakeGateOff(handle_bits, host, timeout_ms, true);
+            return tlsHandshakeGateOff(handle_bits, .{ .dns = host }, null, timeout_ms, true);
         }
+    }
+
+    /// Decode the gate-OFF typed identity (`0` = dns, `1` = ip4, `2` = ip6),
+    /// null on an out-of-range tag or wrong-length payload (the caller denies
+    /// with `invalid_argument`).
+    fn gateOffIdentity(identity_kind: i64, identity_payload: []const u8) ?socket_io.TlsIdentity {
+        if (identity_kind < 0 or identity_kind > 255) return null;
+        return socket_io.tlsIdentityFromWire(@intCast(identity_kind), identity_payload);
+    }
+
+    /// The custom-anchor PEM option: an empty string means the OS system
+    /// trust store (null across the internal boundary).
+    fn gateOffAnchors(anchors_pem: []const u8) ?[]const u8 {
+        return if (anchors_pem.len == 0) null else anchors_pem;
     }
 
     /// The shared gate-OFF handshake body for `tls_handshake` (`insecure ==
@@ -7763,14 +7859,14 @@ pub const SocketRuntime = struct {
     /// (`attachTls`, no gen bump). Returns `0` on success or a positive `Reason`
     /// code on failure (also stored in the last-error slot). Frees the session
     /// on every failure path (no leak, no key residue).
-    fn tlsHandshakeGateOff(handle_bits: u64, host: []const u8, timeout_ms: i64, insecure: bool) i64 {
+    fn tlsHandshakeGateOff(handle_bits: u64, identity: socket_io.TlsIdentity, anchors_pem: ?[]const u8, timeout_ms: i64, insecure: bool) i64 {
         const handle = socket_table.SocketHandle.fromBits(handle_bits);
         const fd = gateOffFd(handle_bits);
         const session = socket_io.tlsSessionCreate(fd, timeout_ms, null) orelse {
             gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
             return @intFromEnum(socket_io.Reason.out_of_memory);
         };
-        const reason = socket_io.tlsHandshake(session, host, timeout_ms, null, insecure);
+        const reason = socket_io.tlsHandshake(session, identity, anchors_pem, timeout_ms, null, insecure);
         if (reason != .ok) {
             socket_io.tlsFreeSession(session);
             gate_off_last_error = @intFromEnum(reason);
@@ -7791,23 +7887,34 @@ pub const SocketRuntime = struct {
     /// Returns `0` on failure with the reason in the last-error slot. Gate-ON
     /// offloads; gate-OFF runs inline (no ledger to re-home). Panics on a
     /// foreign/stale handle gate-OFF via `gateOffFd`.
-    pub fn tls_upgrade(handle_bits: u64, host: []const u8, timeout_ms: i64) u64 {
+    pub fn tls_upgrade(handle_bits: u64, identity_kind: i64, identity_payload: []const u8, anchors_pem: []const u8, timeout_ms: i64) u64 {
         if (comptime runtime_concurrency_active) {
+            const kind: u8 = std.math.cast(u8, identity_kind) orelse {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return 0;
+            };
             return ZapConcurrencyKernel.zap_socket_tls_upgrade(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                host.ptr,
-                host.len,
+                kind,
+                identity_payload.ptr,
+                identity_payload.len,
+                anchors_pem.ptr,
+                anchors_pem.len,
                 timeout_ms,
             );
         } else {
+            const identity = gateOffIdentity(identity_kind, identity_payload) orelse {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return 0;
+            };
             const handle = socket_table.SocketHandle.fromBits(handle_bits);
             const fd = gateOffFd(handle_bits);
             const session = socket_io.tlsSessionCreate(fd, timeout_ms, null) orelse {
                 gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
                 return 0;
             };
-            const reason = socket_io.tlsHandshake(session, host, timeout_ms, null, false);
+            const reason = socket_io.tlsHandshake(session, identity, gateOffAnchors(anchors_pem), timeout_ms, null, false);
             if (reason != .ok) {
                 socket_io.tlsFreeSession(session);
                 gate_off_last_error = @intFromEnum(reason);
@@ -9051,8 +9158,15 @@ fn RootProcessTrampoline(comptime root_main: anytype, comptime Result: type) typ
 /// the test-only ARC fallback state so `List`/`Map`/`String` allocation and
 /// the deep-copy walker work. Public so those host embedders can call it once
 /// before allocating (the walker unit tests already do).
+///
+/// The lazy startup mirrors the prologue's ordering contract: the process-wide
+/// atom interner bootstraps FIRST (the P0-11 freeze barrier — a bootstrap
+/// failure traps instead of admitting execution on a torn table), then the
+/// memory manager binds. Host embedders that call only this entry therefore
+/// get the same frozen-prefix guarantee as prologue-emitted binaries.
 pub inline fn ensureMemoryStartup() void {
     if (comptime MEMORY_STARTUP_PROLOGUE_EMITTED) return;
+    ensureAtomInternerBootstrap();
     if (!active_manager_state.started) zapMemoryStartup();
 }
 
@@ -13980,6 +14094,67 @@ pub fn List(comptime T: type) type {
             return std.math.cast(u32, value) orelse error.OutOfRange;
         }
 
+        // -------------------------------------------------------------------
+        // Original-domain caller-index validation (P0-03)
+        //
+        // One checked-conversion helper per public seam class. Every
+        // caller-supplied i64 index/count/start is range-compared in its
+        // ORIGINAL signed domain against the receiver length (losslessly
+        // widened to i64) BEFORE any narrowing to u32 — the decision is
+        // made on the value the caller actually passed, never on a
+        // truncated residue. The narrowing itself is a `std.math.cast`
+        // dominated by that comparison, so it is provably infallible in
+        // every optimize mode: Debug/ReleaseSafe cannot trap, and
+        // ReleaseFast/ReleaseSmall have no UB to fold. Identical
+        // observable behavior in all four modes is therefore a property
+        // of the source, not of the codegen.
+        // -------------------------------------------------------------------
+
+        /// Validate a caller-supplied element index against the receiver
+        /// length in the original signed domain. Returns the proven u32
+        /// slot on success; `error.OutOfRange` when `index` is negative
+        /// or `>= len` — including every value at or beyond 2^32, which
+        /// a truncating cast would silently map onto a valid slot.
+        fn checkedSlotIndex(index: i64, len: u32) error{OutOfRange}!u32 {
+            if (index < 0 or index >= @as(i64, len)) return error.OutOfRange;
+            return std.math.cast(u32, index).?;
+        }
+
+        /// Validate a caller-supplied slice start in the original signed
+        /// domain. Three outcomes: `error.NegativeStart` for a negative
+        /// start (the call site maps this to the documented rejection),
+        /// `null` for any start >= len (the empty suffix — including
+        /// starts at or beyond 2^32, which a truncating cast would wrap
+        /// to 0 and return the WHOLE list), and the proven u32 start
+        /// otherwise.
+        fn saturatingSliceStart(start: i64, len: u32) error{NegativeStart}!?u32 {
+            if (start < 0) return error.NegativeStart;
+            if (start >= @as(i64, len)) return null;
+            return std.math.cast(u32, start).?;
+        }
+
+        /// Clamp a caller-supplied take count into 0..len in the
+        /// original signed domain: count <= 0 yields 0, count >= len
+        /// yields len (saturation for any positive count however large —
+        /// no modulo-2^32 artifact), and an in-range count passes
+        /// through via a dominated cast.
+        fn saturatingTakeCount(count: i64, len: u32) u32 {
+            if (count <= 0) return 0;
+            if (count >= @as(i64, len)) return len;
+            return std.math.cast(u32, count).?;
+        }
+
+        /// Clamp a caller-supplied drop count into 0..len in the
+        /// original signed domain: count <= 0 drops nothing, count >=
+        /// len drops everything (saturation for any positive count
+        /// however large — no modulo-2^32 artifact), and an in-range
+        /// count passes through via a dominated cast.
+        fn saturatingDropCount(count: i64, len: u32) u32 {
+            if (count <= 0) return 0;
+            if (count >= @as(i64, len)) return len;
+            return std.math.cast(u32, count).?;
+        }
+
         /// Allocate a list of exactly `size` elements, each set to
         /// `init`.
         ///
@@ -14022,19 +14197,29 @@ pub fn List(comptime T: type) type {
         // Get / set
         // -------------------------------------------------------------------
 
-        /// Bounds-checked element read. Panics on null list or
-        /// out-of-range index.
+        /// Bounds-checked element read. An out-of-range index — on ANY
+        /// receiver, including the empty list — aborts with the canonical
+        /// `** (index_error) ...` shape.
         pub fn get(vec: ?*const Self, index: i64) T {
-            const v = vec orelse @panic("List.get: null list");
-            const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            // Phase 1.5 bounds policy: an out-of-range list index aborts
-            // with the canonical `** (index_error) ...` shape — the same
-            // observable behavior as `raise %IndexError{...}` and as the
-            // compiler-emitted slice-bounds trap. This is a library check
-            // (not a compiler-elided one), so it is enforced in every
-            // optimize mode.
-            if (slot >= view.len) Kernel.raise_with_kind("index_error", "List.get: index out of bounds");
+            // The null sentinel IS the empty list: `View.fromOptional`
+            // maps it to the length-0 view, so every index — 0 included —
+            // fails the original-domain proof below and raises the
+            // canonical index_error. There is no separate null-receiver
+            // failure shape.
+            const view = View.fromOptional(vec);
+            // Original-domain validation dominates the narrowing and the
+            // load: the range decision is made on the caller's signed i64
+            // index, so every out-of-range value — negative, at/past the
+            // end, or at/beyond 2^32 — aborts identically in every
+            // optimize mode. Phase 1.5 bounds policy: an out-of-range
+            // list index aborts with the canonical
+            // `** (index_error) ...` shape — the same observable behavior
+            // as `raise %IndexError{...}` and as the compiler-emitted
+            // slice-bounds trap. This is a library check (not a
+            // compiler-elided one), so it is enforced in every optimize
+            // mode.
+            const slot = checkedSlotIndex(index, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.get: index out of bounds");
             const value = view.slotAtConst(slot).*;
             return ownElement(value);
         }
@@ -14057,12 +14242,18 @@ pub fn List(comptime T: type) type {
 
         /// Return a freshly-owned list containing elements starting at
         /// `start`. The source list remains valid and unchanged.
+        ///
+        /// `start` is interpreted in the original signed i64 domain: a
+        /// negative start aborts with the canonical `argument_error`
+        /// rejection, and any start >= length — including 2^32 and
+        /// above — yields the empty list (never wraps to the whole
+        /// list).
         pub fn sliceFrom(vec: ?*const Self, start: i64) ?*const Self {
-            if (start < 0) @panic("List.sliceFrom: negative start");
             const view = View.fromOptional(vec);
-            const first: u32 = @intCast(start);
-            if (first >= view.len) return null;
-            return cloneViewRangeRetainingChildren(view, first, view.len - first);
+            const first = saturatingSliceStart(start, view.len) catch
+                Kernel.raise_with_kind("argument_error", "List.sliceFrom: negative start");
+            const f = first orelse return null;
+            return cloneViewRangeRetainingChildren(view, f, view.len - f);
         }
 
         /// Return the last element, or the element type's default for
@@ -14083,13 +14274,42 @@ pub fn List(comptime T: type) type {
         /// consumed incoming reference is released (see
         /// `releaseConsumedMutationReceiver`). A caller that needs to
         /// keep its own reference must `retain` before calling.
+        ///
+        /// An out-of-range index — on ANY receiver, including the empty
+        /// list (the null sentinel maps to the length-0 view, so index 0
+        /// on `[]` is an ordinary out-of-range index) — aborts with the
+        /// canonical `** (index_error) ...` shape BEFORE any load,
+        /// slotAt, clone, materialize, releaseElement, allocation, or
+        /// store, identically in every optimize mode. There is no
+        /// separate null-receiver failure shape.
         pub fn set(vec: ?*const Self, index: i64, value: T) ?*const Self {
-            const v = vec orelse @panic("List.set: null list");
-            const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            // Phase 1.5 bounds policy — see `List.get`. Out-of-range
-            // index aborts with `** (index_error) ...`.
-            if (slot >= view.len) Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+            return setValidatingIndex(vec, index, value) catch
+                Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+        }
+
+        /// Error-returning core of `set`: identical original-domain
+        /// validation and identical mutation paths, but the out-of-range
+        /// decision is RETURNED as `error.OutOfRange` instead of driven
+        /// into the diverging `raise_with_kind` abort — the same
+        /// pure-decision-extraction pattern as `String.repeatStringSize`
+        /// and `saturatingSliceStart`. This makes the
+        /// unchanged-state-on-rejection invariant (zero allocations, zero
+        /// releases, untouched bytes/length/refcount) observable from an
+        /// in-process unit test; the abort shape layered on top is proven
+        /// by the subprocess cells in `src/zir_integration_tests.zig`.
+        /// On the error path `value` remains the caller's owner.
+        fn setValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            const view = View.fromOptional(vec);
+            // Original-domain validation dominates the narrowing and
+            // every mutation side effect: an out-of-range index rejects
+            // (Phase 1.5 bounds policy — see `List.get`) BEFORE any load,
+            // slotAt, cloneBufferRetainingChildren, materialize,
+            // releaseElement, allocation, or store, identically in every
+            // optimize mode.
+            const slot = try checkedSlotIndex(index, view.len);
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             if (v.isIterCell()) {
@@ -14186,11 +14406,26 @@ pub fn List(comptime T: type) type {
         /// existing buffer is mutated in place; on rc>1 a deep-retain
         /// clone is made and pop'd. Returns the resulting list
         /// (NOT the popped value — mirrors the Roc-style `Dict.delete`
-        /// in the dense Map). On an empty list this panics.
+        /// in the dense Map).
+        ///
+        /// The empty receiver takes the SAME canonical shape as `get`
+        /// and `set`: the null sentinel IS the length-0 view
+        /// (`View.fromOptional`), so a pop of `[]` and a pop of a null
+        /// receiver are one case, not two, and both abort with the
+        /// canonical `** (index_error) ...` rather than a raw `@panic`.
+        /// Popping the last element of an empty list is exactly the
+        /// "no such element" condition `get` reports for index 0 on the
+        /// same receiver, so it carries the same error kind.
         pub fn pop(vec: ?*const Self) ?*const Self {
-            const v = vec orelse @panic("List.pop: null list");
-            const view = View.fromListPtr(v);
-            if (view.len == 0) @panic("List.pop: empty list");
+            const view = View.fromOptional(vec);
+            // Original-domain validation of the implicit index `len - 1`:
+            // on a length-0 receiver there is no such element, and the
+            // rejection precedes every side effect.
+            _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.pop: empty list");
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             if (v.isIterCell()) {
@@ -14412,23 +14647,28 @@ pub fn List(comptime T: type) type {
             return fresh;
         }
 
-        /// Return the first `count` elements as a fresh list.
+        /// Return the first `count` elements as a fresh list. `count`
+        /// saturates in the original signed i64 domain: any count <= 0
+        /// yields the empty list and any count >= length — including
+        /// 2^32 and above — yields the whole list, with no modulo-2^32
+        /// artifact in any optimize mode.
         pub fn take(vec: ?*const Self, count: i64) ?*const Self {
-            if (count <= 0) return null;
             const view = View.fromOptional(vec);
-            const requested: u32 = @intCast(count);
-            const take_len = @min(requested, view.len);
+            const take_len = saturatingTakeCount(count, view.len);
             if (take_len == 0) return null;
             return cloneViewRangeRetainingChildren(view, 0, take_len);
         }
 
         /// Return the list after dropping the first `count` elements.
+        /// `count` saturates in the original signed i64 domain: any
+        /// count <= 0 yields the whole list and any count >= length —
+        /// including 2^32 and above — yields the empty list, with no
+        /// modulo-2^32 artifact in any optimize mode.
         pub fn drop(vec: ?*const Self, count: i64) ?*const Self {
             const view = View.fromOptional(vec);
-            if (count <= 0) return cloneViewRangeRetainingChildren(view, 0, view.len);
-            const requested: u32 = @intCast(count);
-            if (requested >= view.len) return null;
-            return cloneViewRangeRetainingChildren(view, requested, view.len - requested);
+            const drop_count = saturatingDropCount(count, view.len);
+            if (drop_count == view.len) return null;
+            return cloneViewRangeRetainingChildren(view, drop_count, view.len - drop_count);
         }
 
         /// True when any element equals `value`.
@@ -14697,11 +14937,33 @@ pub fn List(comptime T: type) type {
 
         /// Like `set`, but skips the rc==1 check. Caller must have
         /// proven uniqueness via uniqueness. See safety contract above.
+        ///
+        /// Uniqueness decides only WHERE a valid mutation lands (in
+        /// place), never WHETHER validation runs: the bounds proof is
+        /// the identical original-domain check `set` performs, and an
+        /// out-of-range index — on ANY receiver, including the empty
+        /// list — aborts with the identical canonical `** (index_error)
+        /// List.set: ...` shape BEFORE any load, materialize,
+        /// releaseElement, or store — the compile-time
+        /// rewriteUncheckedUniquenessSites name swap (List.set ->
+        /// set_owned_unchecked at proven-unique sites) stays
+        /// observationally identical to the shared path.
         pub fn set_owned_unchecked(vec: ?*const Self, index: i64, value: T) ?*const Self {
-            const v = vec orelse @panic("List.set_owned_unchecked: null list");
-            const view = View.fromListPtr(v);
-            const slot: u32 = @intCast(index);
-            if (slot >= view.len) @panic("List.set_owned_unchecked: index out of bounds");
+            return setOwnedUncheckedValidatingIndex(vec, index, value) catch
+                Kernel.raise_with_kind("index_error", "List.set: index out of bounds");
+        }
+
+        /// Error-returning core of `set_owned_unchecked` — the same
+        /// pure-decision-extraction pattern as `setValidatingIndex`, so
+        /// the unchanged-state-on-rejection invariant is observable from
+        /// an in-process unit test on the uniqueness-rewritten path too.
+        /// On the error path `value` remains the caller's owner.
+        fn setOwnedUncheckedValidatingIndex(vec: ?*const Self, index: i64, value: T) error{OutOfRange}!?*const Self {
+            const view = View.fromOptional(vec);
+            const slot = try checkedSlotIndex(index, view.len);
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
@@ -14745,27 +15007,34 @@ pub fn List(comptime T: type) type {
         /// same allocation by moving elements down; an empty suffix
         /// releases all remaining elements, frees the buffer, and
         /// returns the null empty-list sentinel.
+        ///
+        /// `start` is interpreted in the original signed i64 domain —
+        /// the same proof `sliceFrom` performs: a negative start aborts
+        /// with the canonical `argument_error` rejection and any start
+        /// >= length (including 2^32 and above) yields the empty suffix.
+        /// Uniqueness decides only WHERE the valid slice lands, never
+        /// WHETHER validation runs.
         pub fn slice_owned_unchecked(vec: ?*const Self, start: i64) ?*const Self {
-            if (start < 0) @panic("List.slice_owned_unchecked: negative start");
+            const view = View.fromOptional(vec);
+            const first = saturatingSliceStart(start, view.len) catch
+                Kernel.raise_with_kind("argument_error", "List.slice_owned_unchecked: negative start");
             const v = vec orelse return null;
-            const view = View.fromListPtr(v);
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
 
-            const first: u32 = @intCast(start);
             if (v.isIterCell()) {
-                const result = if (first >= view.len)
-                    null
+                const result = if (first) |f|
+                    cloneViewRangeRetainingChildren(view, f, view.len - f)
                 else
-                    cloneViewRangeRetainingChildren(view, first, view.len - first);
+                    null;
                 release(vec);
                 return result;
             }
             const mut: *Self = @constCast(v);
             const data = mut.dataPtr();
 
-            if (first >= mut.len) {
+            const f = first orelse {
                 var index: u32 = 0;
                 while (index < mut.len) : (index += 1) {
                     releaseElement(data[index], std.heap.c_allocator);
@@ -14773,19 +15042,19 @@ pub fn List(comptime T: type) type {
                 mut.len = 0;
                 mut.bufferFreeShallow();
                 return null;
-            }
+            };
 
-            if (first == 0) return mut;
+            if (f == 0) return mut;
 
             var dropped_index: u32 = 0;
-            while (dropped_index < first) : (dropped_index += 1) {
+            while (dropped_index < f) : (dropped_index += 1) {
                 releaseElement(data[dropped_index], std.heap.c_allocator);
             }
 
-            const next_len = mut.len - first;
+            const next_len = mut.len - f;
             var move_index: u32 = 0;
             while (move_index < next_len) : (move_index += 1) {
-                data[move_index] = data[first + move_index];
+                data[move_index] = data[f + move_index];
             }
             mut.len = next_len;
             return mut;
@@ -14834,12 +15103,22 @@ pub fn List(comptime T: type) type {
         }
 
         /// Like `pop`, but skips the rc==1 check. Caller must have
-        /// proven uniqueness via uniqueness. Panics on empty list. See
-        /// safety contract above.
+        /// proven uniqueness via uniqueness. See safety contract above.
+        ///
+        /// Uniqueness decides only WHERE a valid mutation lands, never
+        /// WHETHER validation runs: the empty-receiver proof and its
+        /// canonical `** (index_error) List.pop: ...` abort are identical
+        /// to the shared `pop` path, so the compile-time
+        /// `rewriteUncheckedUniquenessSites` name swap stays
+        /// observationally invisible — the same discipline
+        /// `set_owned_unchecked` follows.
         pub fn pop_owned_unchecked(vec: ?*const Self) ?*const Self {
-            const v = vec orelse @panic("List.pop_owned_unchecked: null list");
-            const view = View.fromListPtr(v);
-            if (view.len == 0) @panic("List.pop_owned_unchecked: empty list");
+            const view = View.fromOptional(vec);
+            _ = checkedSlotIndex(@as(i64, view.len) - 1, view.len) catch
+                Kernel.raise_with_kind("index_error", "List.pop: empty list");
+            // Past the proof the receiver is non-null: the empty list has
+            // length 0 and no index validates against 0.
+            const v = vec orelse unreachable;
 
             incrementRuntimeStatCounter(&list_mut_calls_total);
             incrementRuntimeStatCounter(&list_unchecked_total);
@@ -15272,11 +15551,11 @@ comptime {
 pub const Atom = struct {
     id: u32,
 
-    pub const nil_id: u32 = 0;
-    pub const true_id: u32 = 1;
-    pub const false_id: u32 = 2;
-    pub const ok_id: u32 = 3;
-    pub const error_id: u32 = 4;
+    pub const nil_id: u32 = atom_interner.nil_id;
+    pub const true_id: u32 = atom_interner.true_id;
+    pub const false_id: u32 = atom_interner.false_id;
+    pub const ok_id: u32 = atom_interner.ok_id;
+    pub const error_id: u32 = atom_interner.error_id;
 
     pub const nil: Atom = .{ .id = nil_id };
     pub const @"true": Atom = .{ .id = true_id };
@@ -15296,116 +15575,80 @@ pub const Atom = struct {
     }
 };
 
-pub const AtomTable = struct {
-    allocator: std.mem.Allocator,
-    strings: std.ArrayList([]const u8),
-    lookup: std.StringHashMap(u32),
-
-    pub fn init(allocator: std.mem.Allocator) AtomTable {
-        var table = AtomTable{
-            .allocator = allocator,
-            .strings = .empty,
-            .lookup = std.StringHashMap(u32).init(allocator),
-        };
-        // Register well-known atoms
-        const builtins = [_][]const u8{ "nil", "true", "false", "ok", "error", "cont", "halt", "done" };
-        for (builtins) |name| {
-            table.strings.append(allocator, name) catch {};
-            table.lookup.put(name, @intCast(table.strings.items.len - 1)) catch {};
-        }
-        return table;
-    }
-
-    pub fn deinit(self: *AtomTable) void {
-        self.strings.deinit(self.allocator);
-        self.lookup.deinit();
-    }
-
-    pub fn intern(self: *AtomTable, name: []const u8) !Atom {
-        if (self.lookup.get(name)) |id| {
-            return .{ .id = id };
-        }
-        const id: u32 = @intCast(self.strings.items.len);
-        const duped = try self.allocator.dupe(u8, name);
-        try self.strings.append(self.allocator, duped);
-        try self.lookup.put(duped, id);
-        return .{ .id = id };
-    }
-
-    pub fn getName(self: *const AtomTable, atom: Atom) []const u8 {
-        if (atom.id < self.strings.items.len) {
-            return self.strings.items[atom.id];
-        }
-        return "<unknown_atom>";
-    }
-};
-
 // ============================================================
-// Global Atom Table — process-wide interned atom registry
+// Global Atom Interner — process-wide interned atom registry (P0-11)
 // ============================================================
 
-// Dynamic, length-safe atom table. Atoms are interned write-once for
-// the whole process lifetime, so names live in `runtime_arena` (never
-// individually freed) and the id->name index grows without a fixed
-// cap.
+// The ONE authoritative atom interner lives in `runtime/atom_interner.zig`
+// (imported above as `atom_interner`): a bounded, linearizable, hash-consed
+// table with a typed failure channel. This section holds only the thin
+// emitted-code ABI wrappers, which map the typed failure to a canonical
+// trap — the historical failure modes (OOM aliased to id 0 `:nil`, the
+// forgeable 0xFFFFFFFF not-found sentinel, and the fabricated
+// "<unknown_atom>" name) are removed, not shimmed.
 //
-// This replaces a former fixed `[256][64]u8` / `[256]u32` design whose
-// `@memcpy(atom_names[id][0..len], name)` had NO bound on `len` against
-// the 64-byte row: any interned atom name longer than 64 bytes
-// silently overran the row into adjacent merged globals — including the
-// C allocator's bookkeeping — so the next `malloc` aborted with no
-// output. Larger programs intern more and longer (fully-qualified
-// struct/test/signature) names, which is why the crash was build-size
-// dependent. The 256-atom cap was a second defect (it silently
-// returned atom 0 once exceeded). Both are removed here: names are of
-// arbitrary length and the table is unbounded. `std.ArrayListUnmanaged`
-// + the arena are already used elsewhere in this runtime, so the old
-// "avoid std containers" rationale no longer applies.
-var atom_table: std.ArrayListUnmanaged([]const u8) = .empty;
-var atom_table_initialized: bool = false;
+// The former divergent duplicate table struct is deleted; the
+// builtin prefix has exactly one registration list (in the interner
+// module), single-sourcing the ids the `Atom` constants above and
+// emitted code rely on.
 
-fn atomAllocator() std.mem.Allocator {
-    return runtime_arena.allocator();
+/// Bootstrap the process-wide interner: install the complete frozen
+/// builtin prefix (ids 0..7) and publish readiness atomically. Called
+/// from `memoryStartupForEntry` BEFORE the memory-manager bind and BEFORE
+/// the concurrency runtime init entry (`zap_proc_runtime_init`) is
+/// called, so no user code, root process, or scheduler worker can reach
+/// an interner entry before the barrier — and a bootstrap failure aborts
+/// startup (trap) instead of admitting user execution on a torn table.
+/// In runtime shapes WITHOUT that prologue (host tests, external runtime
+/// source consumers) it is instead reached lazily through
+/// `ensureAtomInternerBootstrap` on the first atom operation or
+/// `ensureMemoryStartup` call. `bootstrapGlobal` is exactly-once under
+/// its own serialization mutex, so the two entry paths can never
+/// double-publish. Names are interned write-once for the whole process
+/// lifetime, so the interner is backed by `runtime_arena` and never
+/// deinitialized.
+fn atomInternerBootstrap() void {
+    atom_interner.bootstrapGlobal(runtime_arena.allocator(), .default) catch
+        @panic("zap: atom interner bootstrap failed (out of memory)");
 }
 
-fn initAtomTable() void {
-    if (atom_table_initialized) return;
-    atom_table_initialized = true;
-    // Well-known atoms occupy ids 0..7 in this exact order (callers and
-    // emitted code depend on the assignment being sequential and
-    // stable). These are static string literals with process lifetime,
-    // so the literal slice is stored directly — no dup needed.
-    const builtins = [_][]const u8{ "nil", "true", "false", "ok", "error", "cont", "halt", "done" };
-    for (builtins) |name| {
-        atom_table.append(atomAllocator(), name) catch {};
-    }
+/// Lazily bootstrap the process-wide atom interner for runtime shapes
+/// that lack the compiler-emitted entry prologue — host tests, external
+/// consumers of the runtime source, and any non-prologue shape (the same
+/// consumer set `ensureMemoryStartup` serves). Mirrors
+/// `ensureMemoryStartup`'s comptime-gated lazy pattern exactly: in
+/// compiler-driven Zap binaries the emitted prologue
+/// (`memoryStartupForEntry`) supersedes this, so the
+/// `MEMORY_STARTUP_PROLOGUE_EMITTED` early-return comptime-eliminates
+/// the whole body — zero cost in shipped binaries.
+///
+/// Race-safe: the fast path is one acquire load of the readiness flag;
+/// the slow path re-enters `bootstrapGlobal`, which serializes under its
+/// own bootstrap mutex and rechecks readiness inside the critical
+/// section, so racing lazy callers publish exactly once and all observe
+/// the same frozen table.
+pub inline fn ensureAtomInternerBootstrap() void {
+    if (comptime MEMORY_STARTUP_PROLOGUE_EMITTED) return;
+    if (!atom_interner.isReady()) atomInternerBootstrap();
 }
 
-/// Intern a string as an atom. Returns the atom's u32 ID. Atom names
-/// may be of any length. Returns 0 only on genuine allocation failure
-/// (preserving the historical non-erroring contract).
+/// Intern a string as an atom. Returns the atom's u32 ID. Interning is
+/// linearizable: concurrent interns of the same new name from scheduler
+/// workers all observe the SAME single id (name/id bijection). A failure
+/// (out of memory or quota exhaustion) traps — never a forged id.
 pub fn atomIntern(name: [*]const u8, len: u32) u32 {
-    initAtomTable();
-    const name_slice = name[0..len];
-    for (atom_table.items, 0..) |existing, idx| {
-        if (existing.len == len and std.mem.eql(u8, existing, name_slice)) {
-            return @intCast(idx);
-        }
-    }
-    // New atom: dup the name into the process-lifetime arena (the
-    // caller's `name` may be transient) and append it.
-    const owned = atomAllocator().dupe(u8, name_slice) catch return 0;
-    atom_table.append(atomAllocator(), owned) catch return 0;
-    return @intCast(atom_table.items.len - 1);
+    ensureAtomInternerBootstrap();
+    return atom_interner.globalIntern(name[0..len]) catch
+        @panic("zap: atom intern failed (out of memory or atom quota exhausted)");
 }
 
-/// Get the string name of an atom by its u32 ID.
+/// Get the string name of an atom by its u32 ID. Traps on an id that was
+/// never issued: fabricating a name for an unknown id masks corruption as
+/// a genuine internable name.
 pub fn atomToString(id: u32) []const u8 {
-    initAtomTable();
-    if (id < atom_table.items.len) {
-        return atom_table.items[id];
-    }
-    return "<unknown_atom>";
+    ensureAtomInternerBootstrap();
+    return atom_interner.globalName(id) orelse
+        @panic("zap: atom id was never issued");
 }
 
 /// Compare two atom IDs for equality.
@@ -15658,20 +15901,22 @@ const byte_intern_table: [256]u8 = init: {
 
 pub const String = struct {
     /// Convert a string to an atom, creating it if it doesn't exist.
+    /// Dynamic admission is quota-bound (`atom_interner.Quota.default`);
+    /// exhaustion traps via `atomIntern` — never a forged id.
     pub fn to_atom(name: []const u8) u32 {
         return atomIntern(name.ptr, @intCast(name.len));
     }
 
-    /// Convert a string to an existing atom. Returns null (0xFFFFFFFF)
-    /// if the atom has not been previously interned.
+    /// Convert a string to an existing atom. Returns the RESERVED
+    /// not-found marker (`atom_interner.not_found_id` — 0xFFFFFFFF, the
+    /// top of the u32 id space) if the atom has not been previously
+    /// interned. The marker can never be issued as a real id, so a miss
+    /// can never alias a future atom. Existing-only: never inserts, so
+    /// open-cardinality inputs (protocol decoders, untrusted strings)
+    /// cannot grow the table through this entry.
     pub fn to_existing_atom(name: []const u8) u32 {
-        initAtomTable();
-        for (atom_table.items, 0..) |existing, idx| {
-            if (existing.len == name.len and std.mem.eql(u8, existing, name)) {
-                return @intCast(idx);
-            }
-        }
-        return 0xFFFFFFFF;
+        ensureAtomInternerBootstrap();
+        return atom_interner.globalInternExisting(name) orelse atom_interner.not_found_id;
     }
 
     /// Concatenate two strings into an allocation backed by the runtime
@@ -15784,10 +16029,16 @@ pub const String = struct {
     }
 
     pub fn slice(s: []const u8, start: i64, end: i64) []const u8 {
-        const safe_start: usize = if (start >= 0) @intCast(start) else 0;
-        const safe_end: usize = if (end >= 0) @intCast(end) else 0;
-        const s_end = @min(safe_end, s.len);
-        const s_start = @min(safe_start, s_end);
+        // Clamp in the ORIGINAL signed i64 domain first: the i64 -> usize
+        // narrowing below is then dominated by `0 <= value <= s.len`, so it
+        // cannot trap (safe modes) or truncate (fast modes) on any target —
+        // including 32-bit, where `usize` cannot represent every
+        // non-negative i64.
+        const len: i64 = @intCast(s.len);
+        const clamped_end = std.math.clamp(end, 0, len);
+        const clamped_start = std.math.clamp(start, 0, clamped_end);
+        const s_end: usize = @intCast(clamped_end);
+        const s_start: usize = @intCast(clamped_start);
         return s[s_start..s_end];
     }
 
@@ -15809,8 +16060,12 @@ pub const String = struct {
 
     /// Get byte at index as a single-character string.
     pub fn byte_at(s: []const u8, index: i64) []const u8 {
-        const i: usize = if (index >= 0) @intCast(index) else return "";
-        if (i >= s.len) return "";
+        // Validate in the ORIGINAL signed i64 domain before narrowing:
+        // `index >= s.len` covers every value at or beyond 2^32 on 32-bit
+        // targets, where a bare `@intCast` to `usize` would trap (safe
+        // modes) or truncate (fast modes) instead of returning "".
+        if (index < 0 or index >= @as(i64, @intCast(s.len))) return "";
+        const i: usize = @intCast(index);
         // Return a slice into the process-lifetime interned table so
         // walking a string byte-by-byte does not pin one bump-arena
         // page per byte. The slice is byte-identical to a fresh
@@ -15950,9 +16205,32 @@ pub const String = struct {
         return -1;
     }
 
+    /// Pure size classifier for `pad_leading`/`pad_trailing` (P0-03
+    /// sibling-seam audit, same discipline as `repeatStringSize`).
+    /// Interprets the caller's i64 `total_len` in its ORIGINAL signed
+    /// domain: a non-positive `total_len`, or one already covered by
+    /// `s_len`, needs no allocation and yields `0` (the call sites return
+    /// the source unchanged). Otherwise the target length is narrowed
+    /// via `std.math.cast` — never a bare `@intCast` — so on 32-bit
+    /// targets a positive `total_len` beyond `usize` is reported as
+    /// `error.Overflow` (the call sites map it to the canonical
+    /// `argument_error`) instead of trapping in the safe modes or
+    /// truncating in the fast modes. On 64-bit targets every positive
+    /// i64 fits `usize` and the cast is provably infallible.
+    /// Isolated as a pure function so the overflow decision is
+    /// unit-testable without driving the diverging `raise_with_kind`
+    /// abort the call sites take on the error.
+    pub fn padTargetLength(s_len: usize, total_len: i64) error{Overflow}!usize {
+        if (total_len <= 0) return 0;
+        const target = std.math.cast(usize, total_len) orelse return error.Overflow;
+        if (s_len >= target) return 0;
+        return target;
+    }
+
     pub fn pad_leading(s: []const u8, total_len: i64, pad_char: []const u8) []const u8 {
-        const target: usize = if (total_len > 0) @intCast(total_len) else return s;
-        if (s.len >= target) return s;
+        const target = padTargetLength(s.len, total_len) catch
+            Kernel.raise_with_kind("argument_error", "String.pad_leading: total length overflows usize");
+        if (target == 0) return s;
         const pad_count = target - s.len;
         const result = bumpAllocAt(.string_pad_leading, target);
         if (result.len == 0) return s;
@@ -15963,8 +16241,9 @@ pub const String = struct {
     }
 
     pub fn pad_trailing(s: []const u8, total_len: i64, pad_char: []const u8) []const u8 {
-        const target: usize = if (total_len > 0) @intCast(total_len) else return s;
-        if (s.len >= target) return s;
+        const target = padTargetLength(s.len, total_len) catch
+            Kernel.raise_with_kind("argument_error", "String.pad_trailing: total length overflows usize");
+        if (target == 0) return s;
         const result = bumpAllocAt(.string_pad_trailing, target);
         if (result.len == 0) return s;
         @memcpy(result[0..s.len], s);
@@ -15987,7 +16266,12 @@ pub const String = struct {
     /// takes on the error — the same pattern as `Kernel.intDivFault`.
     pub fn repeatStringSize(s_len: usize, count: i64) error{Overflow}!usize {
         if (count <= 0 or s_len == 0) return 0;
-        const n: usize = @intCast(count);
+        // std.math.cast on the original i64 (the checkedSlotCount
+        // pattern): on 32-bit targets a positive count beyond usize is
+        // reported as Overflow — the same canonical argument_error the
+        // wrapping-multiply check produces — instead of trapping at a
+        // bare @intCast (safe modes) or truncating (fast modes).
+        const n = std.math.cast(usize, count) orelse return error.Overflow;
         return std.math.mul(usize, s_len, n);
     }
 
@@ -27034,9 +27318,14 @@ pub const IO = struct {
         } else if (info == .@"enum") {
             stdoutPrint(":{s}\n", .{@tagName(value)});
         } else if (T == u32) {
-            // Could be an atom ID — print as atom if it looks up
-            const name = atomToString(value);
-            if (!std.mem.eql(u8, name, "<unknown_atom>")) {
+            // Could be an atom ID — print as atom if the id resolves.
+            // Existing-only lookup: an arbitrary u32 that was never
+            // issued prints as a number, never a fabricated name. The
+            // lazy bootstrap keeps this render identical in non-prologue
+            // host shapes (an issued builtin id prints as `:name` there
+            // too, not as a bare number).
+            ensureAtomInternerBootstrap();
+            if (atom_interner.globalName(value)) |name| {
                 stdoutPrint(":{s}\n", .{name});
             } else {
                 stdoutPrint("{d}\n", .{value});
@@ -27190,8 +27479,13 @@ pub const IO = struct {
         // target without a controlling terminal (Windows/WASI,
         // `caps.supports_termios == false`) provides a no-op backend, so
         // this degrades cleanly. `"Raw"` enters raw mode; any other value
-        // restores the saved attributes.
-        const is_raw = std.mem.eql(u8, atomToString(mode), "Raw");
+        // restores the saved attributes. The lazy bootstrap keeps the
+        // name resolution identical in non-prologue host shapes.
+        ensureAtomInternerBootstrap();
+        const is_raw = if (atom_interner.globalName(mode)) |mode_name|
+            std.mem.eql(u8, mode_name, "Raw")
+        else
+            false;
         if (is_raw) {
             RuntimeOs.enterRawMode();
         } else {
@@ -27936,10 +28230,16 @@ pub const System = struct {
 
     pub fn arg_at(index: i64) []const u8 {
         const argv = getArgv();
+        // Validate in the ORIGINAL signed i64 domain before narrowing:
+        // the result is a valid argv slot exactly when
+        // `0 <= index < argv.len - 1`. On 32-bit targets an index at or
+        // beyond 2^32 falls through to "" instead of trapping (safe
+        // modes) or truncating onto a live slot (fast modes).
         if (index < 0) return "";
+        const argv_len: i64 = @intCast(argv.len);
+        if (index >= argv_len - 1) return "";
         const idx: usize = @intCast(index);
-        if (idx + 1 < argv.len) return std.mem.sliceTo(argv[idx + 1], 0);
-        return "";
+        return std.mem.sliceTo(argv[idx + 1], 0);
     }
 };
 
@@ -28043,6 +28343,47 @@ test "Phase 7e: memory startup prologue defaults to lazy fallback in host runtim
     // prologue. The runtime must therefore keep dispatchers on the
     // lazy startup path in this shape.
     try std.testing.expect(!MEMORY_STARTUP_PROLOGUE_EMITTED);
+}
+
+test "P0-11 atom interner lazy bootstrap serves non-prologue consumers" {
+    // This host build has NO compiler-emitted entry prologue
+    // (`MEMORY_STARTUP_PROLOGUE_EMITTED == false`, pinned by the test
+    // above), so the freeze barrier in `memoryStartupForEntry` never
+    // runs here. The atom entry points must therefore lazily bootstrap
+    // the process-wide interner themselves: a fresh atom operation
+    // after `ensureMemoryStartup` — and equally a bare `String.to_atom`
+    // with no startup call at all — must succeed (no
+    // "reached before bootstrap publication" trap) with the frozen
+    // builtin ids intact. This test is order-independent: whether the
+    // global was already published by an earlier consumer or is
+    // published by this test's first atom operation, the postconditions
+    // are identical.
+    try std.testing.expect(!MEMORY_STARTUP_PROLOGUE_EMITTED);
+    ensureMemoryStartup();
+    try std.testing.expect(atom_interner.isReady());
+
+    // Builtin ids resolve through the frozen prefix on every atom
+    // entry surface.
+    try std.testing.expectEqual(atom_interner.nil_id, atomIntern("nil", 3));
+    try std.testing.expectEqualStrings("nil", atomToString(atom_interner.nil_id));
+    try std.testing.expectEqualStrings("done", atomToString(atom_interner.done_id));
+    try std.testing.expectEqual(atom_interner.ok_id, String.to_atom("ok"));
+    try std.testing.expectEqual(atom_interner.ok_id, String.to_existing_atom("ok"));
+    try std.testing.expectEqual(atom_interner.not_found_id, String.to_existing_atom("p0_11_lazy_never_interned"));
+
+    // Dynamic admission works and is stable across repeated interning.
+    const dynamic_id = String.to_atom("p0_11_lazy_bootstrap_probe");
+    try std.testing.expect(dynamic_id >= atom_interner.builtin_count);
+    try std.testing.expect(dynamic_id != atom_interner.not_found_id);
+    try std.testing.expectEqual(dynamic_id, String.to_atom("p0_11_lazy_bootstrap_probe"));
+    try std.testing.expectEqualStrings("p0_11_lazy_bootstrap_probe", atomToString(dynamic_id));
+
+    // A second bootstrap attempt is a no-op (`bootstrapGlobal` is
+    // exactly-once): no identity already issued may move.
+    atomInternerBootstrap();
+    try std.testing.expectEqual(atom_interner.nil_id, atomIntern("nil", 3));
+    try std.testing.expectEqual(dynamic_id, String.to_atom("p0_11_lazy_bootstrap_probe"));
+    try std.testing.expectEqualStrings("p0_11_lazy_bootstrap_probe", atomToString(dynamic_id));
 }
 
 test "Phase 2 adapters: host runtime defaults to fallback manager state" {
@@ -28449,28 +28790,6 @@ test "Atom well-known values" {
     try std.testing.expectEqual(@as(u32, 1), Atom.true.id);
     try std.testing.expect(Atom.nil.eql(Atom.nil));
     try std.testing.expect(!Atom.nil.eql(Atom.true));
-}
-
-test "AtomTable intern and retrieve" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var table = AtomTable.init(alloc);
-    defer table.deinit();
-
-    const hello = try table.intern("hello");
-    const world = try table.intern("world");
-    const hello2 = try table.intern("hello");
-
-    try std.testing.expect(hello.eql(hello2));
-    try std.testing.expect(!hello.eql(world));
-    try std.testing.expectEqualStrings("hello", table.getName(hello));
-    try std.testing.expectEqualStrings("world", table.getName(world));
-
-    // Well-known atoms should exist
-    try std.testing.expectEqualStrings("nil", table.getName(Atom.nil));
-    try std.testing.expectEqualStrings("true", table.getName(Atom.true));
 }
 
 test "String operations" {
@@ -33151,6 +33470,378 @@ test "String.repeatStringSize reports overflow instead of wrapping the multiply"
     const overflows: usize = just_fits + 1;
     try std.testing.expectEqual(just_fits * 3, try String.repeatStringSize(3, @intCast(just_fits)));
     try std.testing.expectError(error.Overflow, String.repeatStringSize(3, @intCast(overflows)));
+}
+
+// ---------------------------------------------------------------------------
+// P0-03 original-domain collection index validation (security remediation
+// Wave 5, audit runtime D1-D8)
+//
+// Every public integer index/length/count/offset crossing the List runtime
+// seams (get, set, set_owned_unchecked, sliceFrom, slice_owned_unchecked,
+// take, drop) is validated in its ORIGINAL signed i64 domain against the
+// receiver length BEFORE any narrowing to u32. Pre-fix each seam narrowed
+// first (a per-site `@intCast` of the caller's i64 into a u32 slot) and
+// range-checked the truncated value. Observed pre-fix on branch HEAD
+// (aarch64-macos): in
+// Debug/ReleaseSafe an index of 2^32 aborts with the generic cast-trap
+// message `** (index_error) integer index out of bounds` — never the
+// canonical `List.get:`/`List.set:` library-check message; in
+// ReleaseFast/ReleaseSmall the truncating cast is UB and folds into a
+// miscompiled call (observed: `** (runtime_error) List.get: null list`
+// for get/set, `** (trap) trace/breakpoint trap` for take) — different
+// observable behaviors for one input depending on optimize mode, with
+// the audit's silent wrong-element/wrong-slot-store flavor being the
+// same UB under different codegen.
+//
+// The fix generalizes the existing `checkedSlotCount` pattern into one
+// pure checked-conversion helper per seam class. These tests pin the pure
+// helpers directly (the same pattern as `String.repeatStringSize` above):
+// the helpers are the single decision point every public seam consults, so
+// proving the full i64 boundary matrix here proves the narrowing can never
+// observe an unvalidated value. The abort/shape contract that the call
+// sites layer on top (`Kernel.raise_with_kind("index_error", ...)` before
+// any load, store, clone, retain, release, or allocation) is proven by the
+// subprocess cells in `src/zir_integration_tests.zig` — a hard abort
+// cannot be observed from an in-process unit test.
+// ---------------------------------------------------------------------------
+
+test "P0-03: List.checkedSlotIndex accepts exactly the in-range indices" {
+    const L = List(i64);
+    try std.testing.expectEqual(@as(u32, 0), try L.checkedSlotIndex(0, 3));
+    try std.testing.expectEqual(@as(u32, 1), try L.checkedSlotIndex(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), try L.checkedSlotIndex(2, 3));
+    // The u32-boundary list: length == maxInt(u32) admits index len - 1
+    // (representable) and rejects index len (not a valid slot even though
+    // it fits a u32).
+    try std.testing.expectEqual(@as(u32, 4294967294), try L.checkedSlotIndex(4294967294, 4294967295));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967295, 4294967295));
+}
+
+test "P0-03: List.checkedSlotIndex rejects the full out-of-range i64 boundary matrix" {
+    const L = List(i64);
+    // Empty list: even index 0 is out of range.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(0, 0));
+    // One past the end.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(3, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4, 3));
+    // Negative indices reject in the original domain — never wrap through
+    // a u32 cast into a wild slot.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(-1, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(-4294967296, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(std.math.minInt(i64), 3));
+    // Indices at and beyond 2^32: pre-fix these took the UB-truncation
+    // path in ReleaseFast/ReleaseSmall (silent wrong element/slot under
+    // some codegen, a miscompiled call in this build) and aborted with
+    // the generic cast-trap message in Debug/ReleaseSafe. The helper
+    // must reject every one of them in the signed domain.
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967295, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967296, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(4294967297, 3));
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectError(error.OutOfRange, L.checkedSlotIndex(std.math.maxInt(i64), 3));
+}
+
+test "P0-03: List.saturatingTakeCount clamps any i64 count into 0..len without modulo artifacts" {
+    const L = List(i64);
+    // Non-positive counts yield zero elements.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(0, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(-1, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(-4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(std.math.minInt(i64), 3));
+    // In-range counts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 1), L.saturatingTakeCount(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), L.saturatingTakeCount(2, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(3, 3));
+    // Every count >= len saturates to len — including 2^32 and above.
+    // Pre-fix the unvalidated `@intCast(count)` destroyed this: a
+    // truncating narrowing maps 2^32 -> 0 (empty result instead of the
+    // whole list) and 2^32+1 -> 1, while in this build the safe modes
+    // abort with the generic cast-trap message and ReleaseFast dies
+    // with `** (trap) trace/breakpoint trap`.
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967295, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(4294967297, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingTakeCount(std.math.maxInt(i64), 3));
+    // The empty receiver saturates to zero for any count.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(5, 0));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingTakeCount(std.math.maxInt(i64), 0));
+}
+
+test "P0-03: List.saturatingDropCount clamps any i64 count into 0..len without modulo artifacts" {
+    const L = List(i64);
+    // Non-positive counts drop zero elements (the whole list remains).
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(0, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(-1, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(-4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(std.math.minInt(i64), 3));
+    // In-range counts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 1), L.saturatingDropCount(1, 3));
+    try std.testing.expectEqual(@as(u32, 2), L.saturatingDropCount(2, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(3, 3));
+    // Every count >= len saturates to len (empty result) — including
+    // 2^32 and above. Pre-fix a truncating narrowing dropped 0 (whole
+    // list instead of empty) for 2^32 and 1 for 2^32+1, while in this
+    // build the safe modes abort with the generic cast-trap message and
+    // ReleaseFast traps.
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967295, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967296, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(4294967297, 3));
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(u32, 3), L.saturatingDropCount(std.math.maxInt(i64), 3));
+    // The empty receiver saturates to zero for any count.
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(5, 0));
+    try std.testing.expectEqual(@as(u32, 0), L.saturatingDropCount(std.math.maxInt(i64), 0));
+}
+
+test "P0-03: List.saturatingSliceStart interprets start in the original i64 domain" {
+    const L = List(i64);
+    // In-range starts pass through exactly.
+    try std.testing.expectEqual(@as(u32, 0), (try L.saturatingSliceStart(0, 3)).?);
+    try std.testing.expectEqual(@as(u32, 1), (try L.saturatingSliceStart(1, 3)).?);
+    try std.testing.expectEqual(@as(u32, 2), (try L.saturatingSliceStart(2, 3)).?);
+    // start == len is the empty suffix, not an error.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(3, 3));
+    // Every start > len — including 2^32 and above — is the empty suffix.
+    // Pre-fix sliceFrom's unvalidated narrowing maps start = 2^32 to 0
+    // under truncation (the WHOLE list instead of the documented empty
+    // suffix) and aborts with the generic cast-trap message in the safe
+    // modes.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967295, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967296, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967297, 3));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(12884901888, 3)); // 3 * 2^32
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(std.math.maxInt(i64), 3));
+    // The empty receiver yields the empty suffix for any non-negative
+    // start.
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(0, 0));
+    try std.testing.expectEqual(@as(?u32, null), try L.saturatingSliceStart(4294967296, 0));
+}
+
+test "P0-03: List.saturatingSliceStart rejects negative starts in the original domain" {
+    const L = List(i64);
+    // The slice seams keep the documented negative-start rejection policy
+    // (the call site maps this error to the canonical argument_error
+    // raise). The rejection decision is made on the original i64 value —
+    // never on a truncated u32.
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-1, 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-4294967296, 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(std.math.minInt(i64), 3));
+    try std.testing.expectError(error.NegativeStart, L.saturatingSliceStart(-1, 0));
+}
+
+// ---------------------------------------------------------------------------
+// P0-03 critic fix (Wave 5): unchanged-state-on-rejection proof cells.
+//
+// `setValidatingIndex` / `setOwnedUncheckedValidatingIndex` are the
+// error-returning cores of `set` / `set_owned_unchecked` — identical
+// original-domain validation, identical mutation paths, but the
+// out-of-range decision is RETURNED instead of driven into the diverging
+// `raise_with_kind` abort (the `String.repeatStringSize` extraction
+// pattern). That makes the rejection-path invariant observable
+// in-process: an invalid index commits ZERO allocations
+// (`list_retaining_clone_total`/`_bytes` never move — the only
+// allocation site on either mutation path is the clone/materialize
+// buffer), ZERO retains/releases (`arc_retains_total`/
+// `arc_releases_total` never move — no victim release, no clone child
+// retain, no consumed-receiver release), ZERO mutation-path entries
+// (`list_mut_calls_total`/`list_unchecked_total` never move), and the
+// receiver's bytes, length, capacity, and refcount are untouched. The
+// byte snapshots are taken through `std.testing.allocator` — it fails
+// the test on any leak of its own bookkeeping memory.
+// ---------------------------------------------------------------------------
+
+test "P0-03: a rejected List.set commits zero allocations, zero releases, and untouched receiver state" {
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(3, 7) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(vec);
+
+    const before_view = ListI64.View.fromOptional(vec);
+    const before_bytes = try std.testing.allocator.alloc(i64, before_view.len);
+    defer std.testing.allocator.free(before_bytes);
+    for (before_bytes, 0..) |*snapshot_slot, i|
+        snapshot_slot.* = before_view.slotAtConst(@intCast(i)).*;
+    const before_len = before_view.len;
+    const before_cap = before_view.cap;
+    const before_rc = vec.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_clone_bytes = list_retaining_clone_bytes;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+    const before_mut_calls = list_mut_calls_total;
+    const before_unchecked = list_unchecked_total;
+
+    // The full out-of-range matrix — at length, negative, at/beyond
+    // 2^32, and the i64 extreme — plus the empty receiver (the null
+    // sentinel IS the empty list; index 0 on `[]` is an ordinary
+    // out-of-range index, critic fix R2).
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, 3, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, -1, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, 4294967296, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(vec, std.math.maxInt(i64), 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setValidatingIndex(null, 0, 99));
+
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_clone_bytes, list_retaining_clone_bytes);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_mut_calls, list_mut_calls_total);
+    try std.testing.expectEqual(before_unchecked, list_unchecked_total);
+    const after_view = ListI64.View.fromOptional(vec);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(before_cap, after_view.cap);
+    try std.testing.expectEqual(before_rc, vec.header.count());
+    for (before_bytes, 0..) |expected, i|
+        try std.testing.expectEqual(expected, after_view.slotAtConst(@intCast(i)).*);
+}
+
+test "P0-03: a rejected List.set_owned_unchecked commits zero allocations, zero releases, and untouched receiver state" {
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(3, 7) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(vec);
+
+    const before_view = ListI64.View.fromOptional(vec);
+    const before_bytes = try std.testing.allocator.alloc(i64, before_view.len);
+    defer std.testing.allocator.free(before_bytes);
+    for (before_bytes, 0..) |*snapshot_slot, i|
+        snapshot_slot.* = before_view.slotAtConst(@intCast(i)).*;
+    const before_len = before_view.len;
+    const before_cap = before_view.cap;
+    const before_rc = vec.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_clone_bytes = list_retaining_clone_bytes;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+    const before_mut_calls = list_mut_calls_total;
+    const before_unchecked = list_unchecked_total;
+
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, 3, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, -1, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, 4294967296, 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(vec, std.math.maxInt(i64), 99));
+    try std.testing.expectError(error.OutOfRange, ListI64.setOwnedUncheckedValidatingIndex(null, 0, 99));
+
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_clone_bytes, list_retaining_clone_bytes);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_mut_calls, list_mut_calls_total);
+    try std.testing.expectEqual(before_unchecked, list_unchecked_total);
+    const after_view = ListI64.View.fromOptional(vec);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(before_cap, after_view.cap);
+    try std.testing.expectEqual(before_rc, vec.header.count());
+    for (before_bytes, 0..) |expected, i|
+        try std.testing.expectEqual(expected, after_view.slotAtConst(@intCast(i)).*);
+}
+
+test "P0-03: a rejected List.set on an ARC-element list releases no victim and retains no child" {
+    // The i64 cells above pin the buffer-level effects; with trivially-
+    // copied elements a victim release or clone-child retain would be
+    // INVISIBLE to the element bytes. With ARC-managed `?*const Map`
+    // elements every one of those effects moves a counter or a refcount:
+    // a clone retains each child (`arc_retains_total` + child rc), the
+    // victim store releases the old element (`arc_releases_total` +
+    // victim rc), and the consumed-receiver release drops the list.
+    const MapI64 = Map(i64, i64);
+    const ListMap = List(?*const MapI64);
+
+    const victim = MapI64.put_owned_unchecked(null, 1, 10) orelse @panic("test map allocation failed");
+    const poison = MapI64.put_owned_unchecked(null, 9, 90) orelse @panic("test map allocation failed");
+    var values: ?*const ListMap = ListMap.new_empty(1) orelse @panic("test list allocation failed");
+    values = ListMap.push_owned_unchecked(values, victim) orelse @panic("test list push failed");
+    defer ListMap.release(values);
+    defer MapI64.release(poison);
+
+    const before_view = ListMap.View.fromOptional(values);
+    const before_len = before_view.len;
+    const before_victim_rc = victim.header.count();
+    const before_poison_rc = poison.header.count();
+    const before_clone_calls = list_retaining_clone_total;
+    const before_retains = arc_retains_total;
+    const before_releases = arc_releases_total;
+
+    try std.testing.expectError(error.OutOfRange, ListMap.setValidatingIndex(values, 4294967296, poison));
+    try std.testing.expectError(error.OutOfRange, ListMap.setOwnedUncheckedValidatingIndex(values, 1, poison));
+
+    // Zero allocations, zero retains, zero releases; the victim's and
+    // the unconsumed poison's refcounts are untouched; the slot still
+    // holds the victim.
+    try std.testing.expectEqual(before_clone_calls, list_retaining_clone_total);
+    try std.testing.expectEqual(before_retains, arc_retains_total);
+    try std.testing.expectEqual(before_releases, arc_releases_total);
+    try std.testing.expectEqual(before_victim_rc, victim.header.count());
+    try std.testing.expectEqual(before_poison_rc, poison.header.count());
+    const after_view = ListMap.View.fromOptional(values);
+    try std.testing.expectEqual(before_len, after_view.len);
+    try std.testing.expectEqual(@intFromPtr(victim), @intFromPtr(after_view.slotAtConst(0).*.?));
+}
+
+test "P0-03: String.padTargetLength interprets total_len in the original i64 domain" {
+    // Non-positive lengths and already-covered targets need no
+    // allocation (the call sites return the source unchanged).
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, 0));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, -1));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(2, std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(5, 5));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(5, 3));
+    try std.testing.expectEqual(@as(usize, 0), try String.padTargetLength(0, 0));
+    // In-range pad targets pass through exactly.
+    try std.testing.expectEqual(@as(usize, 5), try String.padTargetLength(2, 5));
+    try std.testing.expectEqual(@as(usize, 3), try String.padTargetLength(0, 3));
+    // The usize-width boundary is decided in the ORIGINAL signed domain
+    // via std.math.cast — never a bare @intCast guarded only by `> 0`:
+    // on 64-bit every positive i64 (maxInt included) is a valid target;
+    // on 32-bit a positive total_len beyond usize is error.Overflow
+    // (mapped to the canonical argument_error) instead of a safe-mode
+    // trap or a fast-mode truncation.
+    if (@bitSizeOf(usize) == 64) {
+        try std.testing.expectEqual(@as(usize, @intCast(std.math.maxInt(i64))), try String.padTargetLength(2, std.math.maxInt(i64)));
+    } else {
+        try std.testing.expectError(error.Overflow, String.padTargetLength(2, std.math.maxInt(i64)));
+        try std.testing.expectError(error.Overflow, String.padTargetLength(2, @as(i64, std.math.maxInt(u32)) + 1));
+    }
+}
+
+test "P0-03: List.pop shares the canonical empty-receiver contract with get and set" {
+    // Critic fix R6 (pop sibling adjudication). `pop` and
+    // `pop_owned_unchecked` used to begin
+    // a null-receiver panic and then a separate empty-list panic, so the
+    // empty receiver had a divergent failure shape from `get`/`set` AND
+    // the two entry points disagreed with one another — exactly the R2
+    // defect, surviving in a sibling seam. Both now take
+    // `View.fromOptional` + `checkedSlotIndex`.
+    //
+    // The STRUCTURAL half — that the four @panic shapes are gone and both
+    // entry points raise the identical canonical message — is asserted by
+    // the standing source gate in
+    // tools/collection_index_narrowing_gate_test.zig, which already reads
+    // runtime.zig from disk (embedding this file into its own test binary
+    // is what a first attempt did, and it exhausted the test allocator).
+    // The abort's observable `** (index_error) ...` shape is proven by the
+    // subprocess cells. What remains here is the behavioral half: a
+    // NON-empty pop must still work, so the added validation did not
+    // break the ordinary path.
+    const ListI64 = List(i64);
+    const vec = ListI64.new_filled(2, 5) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    const popped = ListI64.pop(vec) orelse {
+        try std.testing.expect(false);
+        return;
+    };
+    defer ListI64.release(popped);
+    try std.testing.expectEqual(@as(u32, 1), ListI64.View.fromOptional(popped).len);
 }
 
 test "Integer.pow uses fast exponentiation with correct values" {
