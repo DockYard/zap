@@ -645,6 +645,35 @@ fn zapCommits(set: std.json.ObjectMap) ?[]std.json.Value {
     };
 }
 
+/// True when the checkpoint's ACTIVE set is one rule 1's anchor CAN
+/// bind: the active id names a set, the set is not the first, both it
+/// and its predecessor carry a non-empty `zap_commits` array, and the
+/// predecessor's last entry is a string. This is the pure-document half
+/// of the cell's pre-anchor guards — everything but the branch-tip
+/// lookup, which only the tree can answer. A program whose active set
+/// is its FIRST is not anchorable: there is no predecessor to range
+/// from, and that is a property of where the work stands, not a defect.
+fn activeSetAnchorable(checkpoint: ProgramCheckpoint) bool {
+    var active_index: ?usize = null;
+    for (checkpoint.commit_sets, 0..) |set_value, index| {
+        if (set_value != .object) continue;
+        const id = stringField(set_value.object, "id") orelse continue;
+        if (std.mem.eql(u8, id, checkpoint.active_commit_set_id)) active_index = index;
+    }
+    const index = active_index orelse return false;
+    if (index == 0) return false;
+    const previous_value = checkpoint.commit_sets[index - 1];
+    const active_value = checkpoint.commit_sets[index];
+    if (previous_value != .object or active_value != .object) return false;
+    const previous_commits = zapCommits(previous_value.object) orelse return false;
+    const active_commits = zapCommits(active_value.object) orelse return false;
+    if (previous_commits.len == 0 or active_commits.len == 0) return false;
+    return switch (previous_commits[previous_commits.len - 1]) {
+        .string => true,
+        else => false,
+    };
+}
+
 
 /// Every path-shaped token the ledger's own record for one program
 /// names, anywhere in that program's JSON subtree.
@@ -1199,12 +1228,43 @@ test "ledger: the ACTIVE commit set is anchored to the BRANCH TIP, not to its ow
     // the first would pass the loop above having compared nothing.
     try std.testing.expect(checked_programs > 0);
 
-    // NON-VACUITY, THIRD FORM AND THE POINT OF THE ROUND: at least one
-    // program was anchored to the CHECKED-OUT branch — the strongest
-    // anchor there is, and the one the live CS-17 defect escaped. A
-    // future edit that made every program fall into the "branch not in
-    // this clone" skip would pass the two counters above having checked
-    // nothing against HEAD.
+    // NON-VACUITY, THIRD FORM AND THE POINT OF THE ROUND: when a
+    // range-checkable program's branch IS the checked-out one, the loop
+    // above must have anchored to it — the strongest anchor there is,
+    // and the one the live CS-17 defect escaped. A future edit that
+    // made every program fall into the "branch not in this clone" skip
+    // would pass the two counters above having checked nothing against
+    // HEAD, and this assertion is what keeps that edit red.
+    //
+    // BUT THE ANCHOR CAN ONLY EXIST WHEN THE CHECKOUT NAMES A PROGRAM.
+    // On `main` between waves — or on a detached HEAD — no program's
+    // branch is the checked-out one, no program CAN anchor, and the
+    // count being zero is a statement about the checkout rather than
+    // about the record: the same class as git's absence, which the
+    // header promises is a SKIP, and the same class as R17-F9 and
+    // R18-F6, where an environment property was reported as a failure.
+    // The first merge of any campaign work to main ran this cell there
+    // for the first time, and it FAILED on exactly that confusion. The
+    // range checks above still ran — every program whose branch is in
+    // this clone was held to its tier, and a discrepancy still fails
+    // BEFORE this point — so the skip costs the anchor and nothing
+    // else.
+    var checked_out_anchorable = false;
+    for (checkpoints.items) |checkpoint| {
+        if (!std.mem.eql(u8, checkpoint.zap_branch, tips.checked_out)) continue;
+        if (activeSetAnchorable(checkpoint)) checked_out_anchorable = true;
+    }
+    if (!checked_out_anchorable) {
+        std.debug.print(
+            "\nthe checked-out branch `{s}` names no range-checkable program, so no\n" ++
+                "  commit set can anchor to HEAD here. That is a property of the\n" ++
+                "  checkout, not of the record: SKIPPING rather than reporting a\n" ++
+                "  defect. The per-program range checks above still ran for every\n" ++
+                "  branch present in this clone.\n",
+            .{tips.checked_out},
+        );
+        return error.SkipZigTest;
+    }
     try std.testing.expect(anchored_to_head > 0);
 }
 
