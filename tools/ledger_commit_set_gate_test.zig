@@ -99,11 +99,24 @@
 //! includes `scope.zap_paths` but also the paths its findings, evidence
 //! rows and prose cite — because a finding about `tools/` gates is
 //! legitimately fixed by a commit to a `tools/` file that the narrow
-//! `scope.zap_paths` array never listed. MEASURED: 96 of 96 citations
-//! satisfy it, and the rule is load-bearing rather than vacuous —
-//! `611b9b3` (the P0-14 R7-F1 citation, four `src/runtime/concurrency/`
-//! files) is REJECTED by 8 of the 18 programs' scope sets, so a citation
-//! moved to the wrong program fails.
+//! `scope.zap_paths` array never listed.
+//!
+//! ROUND 18 REMOVED THE FIGURE THAT WENT WITH THIS RULE rather than
+//! updating it. "96 of 96 citations satisfy it" was published here, at
+//! the cell, at `ProgramPathSet` and twice in the ledger; three commits
+//! later, in the same round, the true figure was 107 of 107 over 52
+//! distinct commits, and all five sentences were still saying 96. A
+//! figure about a document, written inside that document, is stale on
+//! the next edit — which is the drift class the SIBLING gate exists for,
+//! reproduced by hand in the gate that judges records.
+//!
+//! SO THE CELL COMPUTES ITS OWN DENOMINATOR AND ASSERTS AGAINST IT: the
+//! number of citations the document declares is counted on this run, the
+//! number checked is asserted equal to it, the number that reached the
+//! scope comparison is asserted equal to that, and the number of
+//! (program, cited commit) pairs the rule REFUSES is asserted non-zero —
+//! so "the rule is load-bearing rather than vacuous" is a measurement
+//! this run made rather than a sentence a reader has to trust.
 //!
 //! ## Why git rather than a static list
 //!
@@ -604,12 +617,12 @@ fn zapCommits(set: std.json.ObjectMap) ?[]std.json.Value {
 ///
 /// Rule 2 asks "could this commit be what fixed this finding". The
 /// narrow `scope.zap_paths` array answers that badly, and the reason is
-/// MEASURED rather than supposed: P0-14's `scope.zap_paths` lists two
-/// files, while 31 of its 96 citations point at `tools/` gates and
-/// measurement harnesses the program built for itself — the doc-drift
-/// gate, the commit-set gate, the RSS harness. Those citations are
-/// correct; the scope array is simply not the whole record of what the
-/// program touches.
+/// STRUCTURAL rather than a matter of counting: P0-14's `scope.zap_paths`
+/// lists two source files, while a large fraction of its citations point
+/// at `tools/` gates and measurement harnesses the program built for
+/// itself — the doc-drift gate, the commit-set gate, the RSS harness.
+/// Those citations are correct; the scope array is simply not the whole
+/// record of what the program touches.
 ///
 /// The program's own subtree IS that record. Every finding, evidence
 /// row, performance result and prose paragraph that names a file names
@@ -618,10 +631,13 @@ fn zapCommits(set: std.json.ObjectMap) ?[]std.json.Value {
 /// the program never mentions anywhere is the unfollowable citation the
 /// rule is looking for.
 ///
-/// MEASURED, so that the rule is known to be neither vacuous nor false:
-/// all 96 citations satisfy it, and it REJECTS — `611b9b3`, the four
-/// concurrency files P0-14 cites for R7-F1, is not named by 8 of the 18
-/// programs, so the same citation filed under the wrong program fails.
+/// THE MEASUREMENT THAT USED TO BE WRITTEN HERE IS NOW MADE BY THE CELL.
+/// Round 17 wrote "all 96 citations satisfy it, and `611b9b3` is
+/// rejected by 8 of the 18 programs" — both true when typed, the first
+/// false three commits later (R18-F4). The cell now counts the
+/// citations the document declares, asserts it checked every one, and
+/// asserts that the (program, cited commit) cross product contains at
+/// least one REFUSAL, which is the same claim without a number to age.
 const ProgramPathSet = struct {
     arena: std.heap.ArenaAllocator,
     set: std.StringHashMapUnmanaged(void),
@@ -715,6 +731,48 @@ fn buildProgramPathSet(
 /// not part of the last remediation round, and back-filling it would be
 /// rewriting a closed record. An IN-FLIGHT program is the one being
 /// written now, and its set must account for the whole branch.
+/// How many loop-state fields one program DECLARES — computed from the
+/// document, without checking any of them.
+///
+/// ## R18-F6: why this exists rather than a literal floor
+///
+/// The loop-state cell used to end with `checked_fields >= 8`, a literal
+/// counted on the machine it was written on. In a FRESH SINGLE-BRANCH
+/// CLONE the cell reaches only the programs whose branch that clone has
+/// — one of eighteen — and P0-14 alone declares five fields, so the gate
+/// HARD-FAILED on a clone that was in no way defective. Reproduced by
+/// the round-18 critic with `git clone --local -b <branch>`: 5 passed,
+/// 1 failed.
+///
+/// THAT IS THE SAME CLASS R17-F9 CLOSED one round earlier — a property
+/// of the CLONE reported as a defect in the RECORD — and the file
+/// already says so twice, at the two `tips.get(...) orelse continue`
+/// sites: "a program whose branch is not in this clone is not a finding
+/// about the program, it is a statement about the clone".
+///
+/// So the floor is DERIVED: this function counts what the anchorable
+/// programs declare, and the cell asserts it checked exactly that many.
+/// The predicates below are deliberately a SECOND spelling of the ones
+/// in the cell — the duplication is what makes the assertion two-sided,
+/// exactly as the doc-drift gate's two-sided cell recomputes its corpus.
+fn declaredLoopStateFieldCount(checkpoint: ProgramCheckpoint) usize {
+    var count: usize = 0;
+    if (checkpoint.program.get("restart")) |restart| if (restart == .object) {
+        if (stringField(restart.object, "zap_head") != null) count += 1;
+        if (stringField(restart.object, "branch") != null) count += 1;
+        if (stringField(restart.object, "last_good_commit_set") != null) count += 1;
+    };
+    if (checkpoint.program.get("critic")) |critic| if (critic == .object) {
+        if (!criticIsApproved(checkpoint.program) and
+            stringField(critic.object, "commit_set_id") != null) count += 1;
+        const iterations_value = critic.object.get("iterations");
+        const current_value = critic.object.get("current_iteration");
+        if (iterations_value != null and current_value != null and
+            iterations_value.? == .array and current_value.? == .integer) count += 1;
+    };
+    return count;
+}
+
 fn criticIsApproved(program: std.json.ObjectMap) bool {
     const critic_value = program.get("critic") orelse return false;
     if (critic_value != .object) return false;
@@ -1017,12 +1075,31 @@ test "ledger: every fixed_by SHA exists, changed something, and touched a file i
     //
     // The full set of cited SHAs is gathered first, resolved against the
     // in-process graph, and fetched in a single invocation. Round 16
-    // spawned one `git show` per citation: 96 processes to answer 46
-    // distinct questions.
+    // spawned ONE PROCESS PER CITATION to answer one question per
+    // DISTINCT commit; both counts are computed below rather than
+    // written here, for the R18-F4 reason.
     var cited: std.ArrayListUnmanaged([]const u8) = .empty;
     defer cited.deinit(allocator);
     var already: std.StringHashMapUnmanaged(void) = .empty;
     defer already.deinit(allocator);
+
+    // ## R18-F4: THE COUNT THE CELL CHECKS ITSELF AGAINST
+    //
+    // Round 17 published "96 of 96 citations satisfy it" in this file's
+    // header, at this cell, at `ProgramPathSet` and twice in the ledger.
+    // At the round-18 HEAD the true figure is 107 of 107 over 52 distinct
+    // commits — the document grew and five prose sentences did not. A
+    // figure about a document, written into that same document, goes
+    // stale by the next edit; that is the drift class the SIBLING gate
+    // exists for, reproduced here by hand.
+    //
+    // SO THE NUMBER IS NOT WRITTEN DOWN. This counter is the number of
+    // citations the document DECLARES, computed on the way past, and the
+    // cell asserts that the number it CHECKED equals it. A traversal that
+    // silently skipped citations now fails instead of quietly shrinking
+    // its own denominator, and no sentence anywhere has to be updated
+    // when the ledger gains a finding.
+    var declared_citations: usize = 0;
 
     for (programs.array.items) |program_value| {
         if (program_value != .object) continue;
@@ -1043,6 +1120,7 @@ test "ledger: every fixed_by SHA exists, changed something, and touched a file i
                         .string => |text| text,
                         else => continue,
                     };
+                    declared_citations += 1;
                     const full = graph.resolve(sha) orelse continue;
                     if (already.contains(full)) continue;
                     try already.put(allocator, full, {});
@@ -1059,6 +1137,20 @@ test "ledger: every fixed_by SHA exists, changed something, and touched a file i
     var scope_checked: usize = 0;
     var failures: usize = 0;
 
+    // ## R18-F4, SECOND HALF: THE REJECTION IS ASSERTED, NOT ASSERTED-IN-PROSE
+    //
+    // "The rule is load-bearing because `611b9b3` is rejected by 8 of the
+    // 18 programs" was a sentence. A sentence is exactly what goes stale,
+    // and a reader cannot tell whether it was ever true. Every program's
+    // path set is now tested against EVERY cited commit as the loop goes
+    // past — 18 x 52 pairs at the round-18 HEAD, all of it in-process and
+    // free — and the count of pairs the rule REFUSES is asserted to be
+    // non-zero below. If `looksLikePath` were edited to accept anything,
+    // or the path sets were to become universal, that count goes to zero
+    // and the cell says so.
+    var cross_pairs: usize = 0;
+    var cross_rejections: usize = 0;
+
     for (programs.array.items) |program_value| {
         if (program_value != .object) continue;
         const program = program_value.object;
@@ -1069,6 +1161,23 @@ test "ledger: every fixed_by SHA exists, changed something, and touched a file i
 
         var path_set = try buildProgramPathSet(allocator, program_value);
         defer path_set.deinit();
+
+        // THE CROSS PRODUCT, walked here because the path set is built
+        // here and nowhere else. Every cited commit is offered to every
+        // program's vocabulary; the pairs that are refused are what make
+        // the rule content rather than decoration.
+        for (cited.items) |full| {
+            const paths = touched.get(full) orelse continue;
+            cross_pairs += 1;
+            var accepted = false;
+            for (paths) |path| {
+                if (path_set.contains(path)) {
+                    accepted = true;
+                    break;
+                }
+            }
+            if (!accepted) cross_rejections += 1;
+        }
 
         var critic_fields = critic_value.object.iterator();
         while (critic_fields.next()) |field| {
@@ -1194,12 +1303,31 @@ test "ledger: every fixed_by SHA exists, changed something, and touched a file i
     // to shrink before it becomes a maintenance burden.
     try std.testing.expect(checked >= 32);
 
+    // ## R18-F4: EVERY CITATION THE DOCUMENT DECLARES WAS CHECKED
+    //
+    // Not "96 of 96", which was true when it was written and false three
+    // commits later. The denominator is computed from the document on
+    // this run, so the claim cannot go stale and no reader has to trust a
+    // sentence. The two counts are produced by two separate traversals of
+    // the same JSON, which is the point: a traversal that quietly stopped
+    // descending would move one and not the other.
+    try std.testing.expectEqual(declared_citations, checked);
+
     // NON-VACUITY, SECOND FORM, AND THE R17-F2 CLOSURE: the scope check
-    // itself ran on essentially every citation. A future edit that made
-    // `looksLikePath` reject everything would leave `checked` untouched
-    // while silently answering nothing, so the count of citations that
-    // reached the scope comparison is asserted separately.
-    try std.testing.expect(scope_checked >= 32);
+    // itself ran on EVERY citation, not merely on most of them. A future
+    // edit that made `looksLikePath` reject everything would leave
+    // `checked` untouched while silently answering nothing, so the count
+    // of citations that reached the scope comparison is asserted equal.
+    try std.testing.expectEqual(checked, scope_checked);
+
+    // ## R18-F4: AND THE RULE STILL REFUSES SOMETHING
+    //
+    // The cross product was walked above. A rule that accepted every
+    // (program, commit) pair would be indistinguishable from no rule at
+    // all, and this is the assertion that tells the difference — computed
+    // rather than recited.
+    try std.testing.expect(cross_pairs > 0);
+    try std.testing.expect(cross_rejections > 0);
 }
 
 test "ledger: every historical commit-set SHA exists and is an ancestor of the branch tip" {
@@ -1391,6 +1519,32 @@ test "ledger: the LOOP STATE fields agree with the active commit set" {
     var checked_fields: usize = 0;
     var failures: usize = 0;
 
+    // ## R18-F6: THE FLOOR IS DERIVED FROM THIS CLONE, NOT FROM A LITERAL
+    //
+    // See `declaredLoopStateFieldCount`. Three counters, each answering a
+    // different question:
+    //
+    //   `declaring_programs`  — a DOCUMENT property: does this ledger
+    //                           carry loop-state fields at all? A renamed
+    //                           key drives it to zero in every clone.
+    //   `anchorable_programs` — a CLONE property: how many programs'
+    //                           branches does this clone have? Zero is a
+    //                           statement about the clone, so the cell
+    //                           SKIPS rather than failing.
+    //   `declared_fields`     — the floor itself: what the anchorable
+    //                           programs declare, which is exactly what
+    //                           the loop below must check.
+    var declaring_programs: usize = 0;
+    var anchorable_programs: usize = 0;
+    var declared_fields: usize = 0;
+    for (checkpoints.items) |checkpoint| {
+        const declared = declaredLoopStateFieldCount(checkpoint);
+        if (declared > 0) declaring_programs += 1;
+        if (tips.get(checkpoint.zap_branch) == null) continue;
+        anchorable_programs += 1;
+        declared_fields += declared;
+    }
+
     for (checkpoints.items) |checkpoint| {
         const tip = tips.get(checkpoint.zap_branch) orelse continue;
 
@@ -1550,10 +1704,34 @@ test "ledger: the LOOP STATE fields agree with the active commit set" {
         return error.LoopStateDisagreesWithTree;
     }
 
-    // NON-VACUITY: these fields are optional, so a document that carried
-    // none of them would pass having compared nothing. The floor is
-    // stated against what exists today with room to shrink.
-    try std.testing.expect(checked_fields >= 8);
+    // NON-VACUITY, AS A DOCUMENT PROPERTY: these fields are optional, so
+    // a ledger that carried none of them — a renamed key, a restructured
+    // restart block — would pass having compared nothing. This counter is
+    // independent of which branches the clone has, so it holds in every
+    // environment the gate runs in.
+    try std.testing.expect(declaring_programs > 0);
+
+    // AND AS A CLONE PROPERTY: a clone with none of these branches cannot
+    // answer the question at all. That is a statement about the clone,
+    // and the file's own doctrine — stated at both `tips.get` sites and
+    // executed by the git-absence cell — is that such a statement is a
+    // SKIP. The round-17 spelling FAILED instead, on a `git clone -b`
+    // of this very branch.
+    if (anchorable_programs == 0) {
+        std.debug.print(
+            "\nno program's branch is present in this clone, so no loop-state\n" ++
+                "field is anchorable here. That is a property of the clone, not of\n" ++
+                "the record: SKIPPING rather than reporting a defect.\n",
+            .{},
+        );
+        return error.SkipZigTest;
+    }
+
+    // THE FLOOR, DERIVED: every field the anchorable programs declare was
+    // checked. Two independent traversals produce the two numbers, so a
+    // future edit that made the checking loop `continue` early moves one
+    // and not the other.
+    try std.testing.expectEqual(declared_fields, checked_fields);
 }
 
 /// THE STANDING BOUND ON THIS GATE'S OWN COST.
