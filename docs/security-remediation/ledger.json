@@ -2654,6 +2654,19 @@
       "for optimize in Debug ReleaseSafe ReleaseFast ReleaseSmall; for concurrency in off on; fresh XDG_CACHE_HOME then warm repeat: zig-out/bin/zap test test/binary_pattern_test.zap -Doptimize=$optimize -Druntime-concurrency=$concurrency",
       "ZAP_BINARY=/Users/bcardarella/projects/zap/zig-out/bin/zap /Users/bcardarella/projects/zig/zig-out/bin/zig test src/zir_integration_tests.zig --zig-lib-dir /Users/bcardarella/projects/zig/lib --test-filter P0-07"
      ]
+    },
+    {
+     "id": "P0-07-EV-BASELINE-01",
+     "kind": "pre_implementation_performance_baseline",
+     "created_at": "2026-08-13",
+     "commit_set_id": "P0-07-CS-01",
+     "summary": "Five paired/interleaved cold-plus-immediate-warm samples per P0-07 Zest suite, captured before compiler behavior changes with ZAP_PROFILE and /usr/bin/time -l. The pattern suite terminates during HIR before Phase1-AllHIR, Phase4-AllIR, artifact publication, or a script-cache hit, so those values remain null. The binary suite cold medians are Phase1-AllHIR 3654 ms, Phase4-AllIR 1878 ms, artifact 7325768 bytes, and wall 41330000000 ns; all warm repeats are true cache hits with null phase metrics and the same artifact size.",
+     "commands": [
+      "/usr/bin/time -l -o <report> /usr/bin/env XDG_CACHE_HOME=<fresh-cache> ZAP_PROFILE=1 zig-out/bin/zap test test/pattern_matching_test.zap -Doptimize=Debug -Druntime-concurrency=off; immediate repeat against the same cache",
+      "/usr/bin/time -l -o <report> /usr/bin/env XDG_CACHE_HOME=<fresh-cache> ZAP_PROFILE=1 zig-out/bin/zap test test/binary_pattern_test.zap -Doptimize=Debug -Druntime-concurrency=off; immediate repeat against the same cache"
+     ],
+     "artifact": "docs/security-remediation/evidence/p0-07/pre-implementation-baseline.jsonl",
+     "artifact_sha256": "fbb19449e29f7e3803660562a63e178fd26ea419b3c3fdb730995d71be75004e"
     }
    ],
    "matrix": {
@@ -2736,21 +2749,206 @@
    "performance": {
     "required": true,
     "baseline_ids": [
-     "W0-COMPILE-GENERATIONS"
+     "W0-COMPILE-GENERATIONS",
+     "P0-07-BASELINE-01"
     ],
     "metric_ids": [
      "frontend_phase_ms",
      "ir_generation_ms",
      "artifact_size_bytes"
     ],
-    "baseline_capture_status": "pending",
+    "baseline_capture_status": "captured_pre_implementation",
     "baseline_values": {
      "compile_wall_ns": null,
      "compile_user_ns": null,
      "compile_sys_ns": null,
      "compile_max_rss_bytes": null,
      "artifact_size_bytes": null,
-     "program_metrics": {}
+     "program_metrics": {
+      "P0-07-BASELINE-01": {
+       "captured_at": "2026-08-13",
+       "zap_commit": "a56502176e325007516b6ce60605d9fca538132c",
+       "fork_commit": "df2d0b0c4ae79edf16f8a71e409ce5e143131eec",
+       "zap_binary_sha256": "1107bd21b56f0a539ff5daa90ca4f2781a580ed84c67dd15506901b8d79341eb",
+       "zig_binary_sha256": "648cd2e017453f96d06fc1515c57688a425b8eeb2b0d7dc628a62941d26b274a",
+       "target": "aarch64-macos-native",
+       "optimize": "Debug",
+       "runtime_concurrency": "off",
+       "host_load_class": "interactive_same_session_no_parallel_builds",
+       "loadavg_1m_observed_range": [
+        3.65,
+        10.38
+       ],
+       "sample_count_per_scenario_cache_state": 5,
+       "aggregation": "minimum_median_maximum",
+       "harness": "/usr/bin/time -l -o <report> /usr/bin/env XDG_CACHE_HOME=<fresh-cache> ZAP_PROFILE=1 zig-out/bin/zap test <suite> -Doptimize=Debug -Druntime-concurrency=off, followed by an immediate repeat against the same cache",
+       "metric_definitions": {
+        "frontend_phase_ms": "ZAP_PROFILE Phase1-AllHIR; null when compilation terminates before the aggregate record or a true script-cache hit bypasses frontend",
+        "ir_generation_ms": "ZAP_PROFILE Phase4-AllIR; null when compilation terminates before IR or a true script-cache hit bypasses IR",
+        "artifact_size_bytes": "exact cache/zap/scripts/<key>/zap_test executable size; excludes the sibling dSYM DWARF file",
+        "wall_cpu_rss": "/usr/bin/time -l; authoritative full-process timing because ZapTimer uses CLOCK.REALTIME"
+       },
+       "scenarios": {
+        "pattern_suite": {
+         "path": "test/pattern_matching_test.zap",
+         "cold_direct": {
+          "frontend_phase_ms": null,
+          "ir_generation_ms": null,
+          "artifact_size_bytes": null,
+          "wall_ns": {
+           "min": 14290000000,
+           "median": 17050000000,
+           "max": 23250000000
+          },
+          "user_ns": {
+           "min": 13040000000,
+           "median": 15430000000,
+           "max": 18790000000
+          },
+          "sys_ns": {
+           "min": 1410000000,
+           "median": 1620000000,
+           "max": 2160000000
+          },
+          "max_rss_bytes": {
+           "min": 890093568,
+           "median": 892780544,
+           "max": 898695168
+          },
+          "exit_statuses": [
+           1,
+           1,
+           1,
+           1,
+           1
+          ],
+          "cache_hit_count": 0
+         },
+         "warm_direct": {
+          "frontend_phase_ms": null,
+          "ir_generation_ms": null,
+          "artifact_size_bytes": null,
+          "wall_ns": {
+           "min": 11250000000,
+           "median": 12090000000,
+           "max": 13470000000
+          },
+          "user_ns": {
+           "min": 10780000000,
+           "median": 11570000000,
+           "max": 12850000000
+          },
+          "sys_ns": {
+           "min": 960000000,
+           "median": 1030000000,
+           "max": 1400000000
+          },
+          "max_rss_bytes": {
+           "min": 915849216,
+           "median": 917880832,
+           "max": 921239552
+          },
+          "exit_statuses": [
+           1,
+           1,
+           1,
+           1,
+           1
+          ],
+          "cache_hit_count": 0
+         },
+         "unavailable_reason": "DEFECT-B terminates during PatternMatchingTest HIR construction before Phase1-AllHIR, Phase4-AllIR, artifact publication, or a cacheable successful generation; unavailable values remain null and are not reconstructed."
+        },
+        "binary_suite": {
+         "path": "test/binary_pattern_test.zap",
+         "cold_direct": {
+          "frontend_phase_ms": {
+           "min": 3538,
+           "median": 3654,
+           "max": 5029
+          },
+          "ir_generation_ms": {
+           "min": 1684,
+           "median": 1878,
+           "max": 2702
+          },
+          "artifact_size_bytes": {
+           "min": 7325768,
+           "median": 7325768,
+           "max": 7325768
+          },
+          "wall_ns": {
+           "min": 37610000000,
+           "median": 41330000000,
+           "max": 42010000000
+          },
+          "user_ns": {
+           "min": 34310000000,
+           "median": 36000000000,
+           "max": 38200000000
+          },
+          "sys_ns": {
+           "min": 3210000000,
+           "median": 3680000000,
+           "max": 3750000000
+          },
+          "max_rss_bytes": {
+           "min": 1422573568,
+           "median": 1428029440,
+           "max": 1436811264
+          },
+          "exit_statuses": [
+           1,
+           1,
+           1,
+           1,
+           1
+          ],
+          "cache_hit_count": 0
+         },
+         "warm_direct": {
+          "frontend_phase_ms": null,
+          "ir_generation_ms": null,
+          "artifact_size_bytes": {
+           "min": 7325768,
+           "median": 7325768,
+           "max": 7325768
+          },
+          "wall_ns": {
+           "min": 1110000000,
+           "median": 1160000000,
+           "max": 1700000000
+          },
+          "user_ns": {
+           "min": 420000000,
+           "median": 430000000,
+           "max": 620000000
+          },
+          "sys_ns": {
+           "min": 650000000,
+           "median": 670000000,
+           "max": 1020000000
+          },
+          "max_rss_bytes": {
+           "min": 95731712,
+           "median": 95764480,
+           "max": 95780864
+          },
+          "exit_statuses": [
+           1,
+           1,
+           1,
+           1,
+           1
+          ],
+          "cache_hit_count": 5
+         }
+        }
+       },
+       "artifact": "docs/security-remediation/evidence/p0-07/pre-implementation-baseline.jsonl",
+       "artifact_sha256": "fbb19449e29f7e3803660562a63e178fd26ea419b3c3fdb730995d71be75004e"
+      }
+     }
     },
     "budget": {
      "policy": "No unexplained regression; compare paired/interleaved compatible samples against the matching Wave 0 baseline.",
@@ -2759,7 +2957,7 @@
      "reviewer_acceptance_required_for_regression": true
     },
     "result_ids": [],
-    "verdict": "not_measured"
+    "verdict": "baseline_only"
    },
    "critic": {
     "required_lenses": [
@@ -2798,8 +2996,8 @@
     "branch": "security/remediation-wave-4-p0-07-pattern-identity",
     "fork_branch": null,
     "last_good_commit_set": "P0-07-CS-01",
-    "current_blocker": "None. P0-07-CS-01 is committed test-red at 16df3de. TEST-01 reproduced the canonical-pin zero-byte exit in all 16 optimize x concurrency x cold/warm cells; TEST-02 reproduced the dropped binary-segment pin as exactly 1 failing assertion in all 16 cells; direct TEST-03 ran 2 cells and both failed because the required source-located diagnostic was absent.",
-    "next_action": "Before any compiler behavior change, capture and commit the pre-implementation performance baseline: at least 5 paired/interleaved ZAP_PROFILE samples for the pattern and binary suites, with fresh cold caches and immediate warm repeats, recording frontend_phase_ms, ir_generation_ms, artifact_size_bytes, exact harness, toolchain commits, and host-load class in performance.baseline_values.program_metrics. Then design and implement the identity architecture: preserve resolver BindingId provenance through HIR, split lexical pins from row-local equality without source-text keys, lower binary-segment pin extraction and comparison, and render missing-pin diagnostics at the source span. Run focused green tests before the full sequential suite.",
+    "current_blocker": "None. P0-07-CS-01 is committed test-red at 16df3de, and P0-07-BASELINE-01 is captured pre-implementation against a565021. Five paired/interleaved cold-plus-warm samples per suite are committed at docs/security-remediation/evidence/p0-07/pre-implementation-baseline.jsonl. The pattern suite's phase/artifact values are null because DEFECT-B terminates before aggregate HIR/IR records and publication; the binary cold medians are Phase1-AllHIR 3654 ms, Phase4-AllIR 1878 ms, and artifact 7325768 bytes; all five binary warm repeats are true cache hits.",
+    "next_action": "Commit the pre-implementation baseline checkpoint, then design and implement the identity architecture without changing the committed red tests: preserve resolver BindingId provenance through HIR, represent lexical pins and row-local equality as distinct non-text-keyed mechanisms, keep equality obligations row-scoped through guard success/failure submatrices, lower binary-segment extraction plus semantic pin comparison, and render missing-pin diagnostics at the source span. Run focused TEST-01/02/03 green before the full sequential suite.",
     "exact_commands": [
      "git -C /Users/bcardarella/projects/zap status --short",
      "git -C /Users/bcardarella/projects/zap rev-parse --abbrev-ref HEAD",
