@@ -1603,6 +1603,11 @@ pub const Collector = struct {
 
         switch (pattern.*) {
             .bind => |bind| {
+                if (ast.isDiscardBindName(self.interner.get(bind.name))) {
+                    try self.graph.recordPatternOccurrence(pattern, .discard);
+                    return;
+                }
+
                 const key = PatternRowKey{
                     .name = bind.name,
                     .scopes = bind.meta.scopes.slice(),
@@ -2768,6 +2773,40 @@ test "P0-07 collector records fresh and repeated row-local binding provenance" {
     }
 
     try std.testing.expectEqual(@as(usize, 1), collector.graph.bindings.items.len);
+}
+
+test "P0-07 collector classifies intentionally unused bind names as discard provenance" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn ignore(_unused, __compiler_visible) -> i64 {
+        \\    __compiler_visible
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const discarded_pattern = function.clauses[0].params[0].pattern;
+    const visible_pattern = function.clauses[0].params[1].pattern;
+
+    try std.testing.expectEqual(
+        scope.PatternOccurrence.discard,
+        collector.graph.patternOccurrence(discarded_pattern).?,
+    );
+    try std.testing.expect(
+        collector.graph.patternOccurrence(visible_pattern).? == .fresh_bind,
+    );
 }
 
 test "P0-07 collector resolves compound pins before installing same-pattern binders" {

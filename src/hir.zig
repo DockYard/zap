@@ -847,14 +847,20 @@ pub const BindNode = struct {
 // Match pattern (intermediate representation)
 // ============================================================
 
+pub const PatternBinding = struct {
+    name: ast.StringId,
+    binding_id: scope_mod.BindingId,
+};
+
 pub const MatchPattern = union(enum) {
     wildcard,
-    bind: ast.StringId,
+    fresh_bind: PatternBinding,
+    repeated_bind: PatternBinding,
+    lexical_pin: PatternBinding,
     literal: LiteralValue,
     tuple: []const *const MatchPattern,
     list: []const *const MatchPattern,
     list_cons: ListConsMatch,
-    pin: ast.StringId,
     struct_match: StructMatch,
     map_match: MapMatch,
     binary_match: BinaryMatchData,
@@ -5724,34 +5730,31 @@ pub const HirBuilder = struct {
         defer budget.leave();
 
         return switch (pattern.*) {
-            .wildcard => try self.create(MatchPattern, .wildcard),
-            .bind => |b| {
-                // Variable unification: if this name was already bound
-                // anywhere earlier in the SAME clause's patterns — a prior
-                // parameter, an earlier element of this same compound
-                // pattern, or a struct/map/binary sub-pattern — emit a pin
-                // (equality check) instead of a fresh binding. This
-                // implements Elixir-style unification: `fn foo(x, [x | rest])`
-                // and `fn foo({x, x})` and `case p { %{a: v, b: v} -> ... }`
-                // all require the repeated occurrences to be equal.
-                //
-                // We record each fresh bind progressively (here, at the bind
-                // site, as compilePattern descends every sub-pattern shape),
-                // rather than in a separate post-pass over only a subset of
-                // shapes — that post-pass missed duplicates within one
-                // pattern and binds nested in struct/map/binary sub-patterns
-                // (audit finding hir-1--02 / TY-07).
-                const name_str = self.interner.get(b.name);
-                // User-discard names (`_x`) and compiler-synthesised `__*`
-                // names never participate in unification.
-                if (name_str.len == 0 or name_str[0] == '_') {
-                    return try self.create(MatchPattern, .{ .bind = b.name });
-                }
-                if (self.clause_bound_names.contains(b.name)) {
-                    return try self.create(MatchPattern, .{ .pin = b.name });
-                }
-                try self.clause_bound_names.put(b.name, {});
-                return try self.create(MatchPattern, .{ .bind = b.name });
+            .wildcard => {
+                const occurrence = self.graph.patternOccurrence(pattern) orelse
+                    return error.MissingPatternOccurrence;
+                if (occurrence != .discard) return error.InvalidPatternOccurrence;
+                return try self.create(MatchPattern, .wildcard);
+            },
+            .bind => |bind| {
+                const occurrence = self.graph.patternOccurrence(pattern) orelse
+                    return error.MissingPatternOccurrence;
+                return switch (occurrence) {
+                    .fresh_bind => |binding_id| try self.create(MatchPattern, .{
+                        .fresh_bind = .{
+                            .name = bind.name,
+                            .binding_id = binding_id,
+                        },
+                    }),
+                    .repeated_bind => |binding_id| try self.create(MatchPattern, .{
+                        .repeated_bind = .{
+                            .name = bind.name,
+                            .binding_id = binding_id,
+                        },
+                    }),
+                    .discard => try self.create(MatchPattern, .wildcard),
+                    .lexical_pin => return error.InvalidPatternOccurrence,
+                };
             },
             .literal => |lit| try self.create(MatchPattern, .{
                 .literal = switch (lit) {
@@ -5841,7 +5844,18 @@ pub const HirBuilder = struct {
                     },
                 });
             },
-            .pin => |p| try self.create(MatchPattern, .{ .pin = p.name }),
+            .pin => |pin| {
+                const occurrence = self.graph.patternOccurrence(pattern) orelse
+                    return error.MissingPatternOccurrence;
+                const binding_id = switch (occurrence) {
+                    .lexical_pin => |binding_id| binding_id,
+                    .fresh_bind, .repeated_bind, .discard => return error.InvalidPatternOccurrence,
+                };
+                return try self.create(MatchPattern, .{ .lexical_pin = .{
+                    .name = pin.name,
+                    .binding_id = binding_id,
+                } });
+            },
             .paren => |p| self.compilePatternBudgeted(p.inner, budget),
             .struct_pattern => |sp| {
                 // The parser routes the atom-keyed map shorthand
@@ -12040,6 +12054,33 @@ test "P0-07 HIR pattern compilation consumes collector-selected identity" {
             @field(lexical_pin.*, "lexical_pin").binding_id,
         );
     }
+}
+
+test "P0-07 discarded bind occurrences lower without lexical storage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    const discarded_name = try interner.intern("_unused");
+
+    var graph = try scope_mod.ScopeGraph.init(allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(allocator, &interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const discarded_pattern = ast.Pattern{ .bind = .{
+        .meta = makeHirTestMeta(),
+        .name = discarded_name,
+    } };
+    try graph.recordPatternOccurrence(&discarded_pattern, .discard);
+
+    const compiled = (try builder.compilePattern(&discarded_pattern)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(compiled.* == .wildcard);
 }
 
 test "P0-07 capture deduplication uses canonical identity" {

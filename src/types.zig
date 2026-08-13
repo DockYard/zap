@@ -2817,8 +2817,8 @@ pub const TypeChecker = struct {
                 qualified_type,
                 source_span,
             ),
-            .repeated_bind => {},
-            .lexical_pin, .discard => return error.InvalidBindingPatternOccurrence,
+            .repeated_bind, .discard => {},
+            .lexical_pin => return error.InvalidBindingPatternOccurrence,
         }
     }
 
@@ -12451,6 +12451,41 @@ test "P0-07 wildcard patterns require collector-recorded discard provenance" {
         .shared,
         testNodeMeta().span,
     );
+}
+
+test "P0-07 discarded bind occurrences create no type or ownership storage" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const discarded_name = try interner.intern("_unused");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    var checker = TypeChecker.initWithSharedStore(
+        std.testing.allocator,
+        &store,
+        &interner,
+        &graph,
+    );
+    defer checker.deinit();
+
+    const discarded_pattern = ast.Pattern{ .bind = .{
+        .meta = testNodeMeta(),
+        .name = discarded_name,
+    } };
+    try graph.recordPatternOccurrence(&discarded_pattern, .discard);
+
+    try checker.recordAssignmentBindingTypesWithOwnership(
+        &discarded_pattern,
+        TypeStore.I64,
+        .shared,
+        testNodeMeta().span,
+    );
+
+    try std.testing.expectEqual(@as(usize, 0), graph.bindings.items.len);
+    try std.testing.expectEqual(@as(u32, 0), checker.ownership_bindings.count());
 }
 
 test "P0-07 repeated binding occurrences do not overwrite the fresh binding type" {
