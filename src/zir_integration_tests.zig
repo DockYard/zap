@@ -8912,3 +8912,54 @@ test "P0-03: the mutation seam's bounds decision dominates every element access 
     ;
     try p003ExpectIndexBoundsDominance(source, "57005\n", "ReleaseFast");
 }
+
+// ============================================================
+// P0-07 lexical pin identity — compile-fail diagnostic contract
+// (security remediation Wave 4, audit RM13-03 / V343)
+//
+// A pin whose name has no lexical binding is ordinary invalid user
+// source. It must fail nonzero with a rendered, source-located diagnostic
+// naming the missing pin. Pre-fix both shapes below exit 1 with ZERO bytes
+// on stdout and stderr: either the resolver diagnostic is stranded or the
+// position reaches HIR as bare error.UnboundPinScrutinee, which is recorded
+// under the per-struct defer_render pipeline and never printed. The shared
+// compile-fail helper therefore makes these cells red by requiring the
+// diagnostic substring on stderr.
+// ============================================================
+
+test "P0-07: an unbound pin in a case arm renders a source diagnostic" {
+    try expectCompileFailsWithDiagnostic(
+        \\pub struct TestProg {
+        \\  pub fn main() -> u8 {
+        \\    supplied = 42
+        \\    result = case supplied {
+        \\      ^missing_authority -> 1
+        \\      _ -> 0
+        \\    }
+        \\    (result :: u8)
+        \\  }
+        \\}
+    ,
+        "pinned variable `missing_authority` not found in scope",
+    );
+}
+
+test "P0-07: an unbound pin in a function-head pattern renders a source diagnostic" {
+    try expectCompileFailsWithDiagnostic(
+        \\pub struct TestProg {
+        \\  fn classify([^missing_authority | _] :: [i64]) -> u8 {
+        \\    1
+        \\  }
+        \\
+        \\  fn classify(_ :: [i64]) -> u8 {
+        \\    0
+        \\  }
+        \\
+        \\  pub fn main() -> u8 {
+        \\    classify([])
+        \\  }
+        \\}
+    ,
+        "pinned variable `missing_authority` not found in scope",
+    );
+}

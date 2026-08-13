@@ -300,4 +300,280 @@ pub struct PatternMatchingTest {
       _ -> "different"
     }
   }
+
+  # ============================================================
+  # P0-07 — lexical pin identity and row-local pattern equality
+  # (security remediation Wave 4, audit RM13-03 / V343)
+  #
+  # A lexical pin in pattern position is an authorization primitive: the
+  # scrutinee must be compared against the exact hygienically resolved
+  # binding the programmer wrote — never a same-text bind from a sibling
+  # row, never the scrutinee itself, never silently dropped. Pre-fix red
+  # map (observed 2026-08-12/13, aarch64-macos, all four optimize modes
+  # where the shape compiles at all):
+  #   * DEFECT-A: `case supplied { ^expected -> :allow; expected -> :deny }`
+  #     resolves `^expected` to the LATER row's in-matrix bind (the case
+  #     scrutinee itself) through the shared name-keyed BoundScrutinees
+  #     map, so the guard is reflexive and every value is :allow.
+  #   * DEFECT-B: the canonical outer pin (no in-matrix collision) dies
+  #     at compile time with exit 1 and ZERO bytes on stdout and stderr
+  #     (bare error.UnboundPinScrutinee stranded by the deferred-render
+  #     pipeline). Every describe block below that uses an outer-scope
+  #     pin is compile-red pre-fix for this reason.
+  #   * DEFECT-C (binary-segment pins) lives in binary_pattern_test.zap.
+  # The row-local unification and same-clause function-head pin blocks
+  # are GREEN today and are the regression guards for the fix (INV-3):
+  # both lower to the same HIR node kind as lexical pins, and splitting
+  # the mechanisms must not break them.
+  # ============================================================
+
+  describe("lexical pin against an outer function parameter (P0-07 canonical)") {
+    # The canonical authorization shape: compare attacker-controlled
+    # input against a trusted outer value. Compile-red pre-fix (DEFECT-B).
+    test("an equal supplied value is allowed") {
+      assert(authorize(42, 42) == :allow)
+    }
+
+    test("an unequal supplied value is denied") {
+      assert(authorize(42, 99) == :deny)
+    }
+  }
+
+  describe("lexical pin against a let-bound local (P0-07)") {
+    # The pinned binding need not be a parameter; a local bound in the
+    # enclosing body is the same lexical identity. Compile-red pre-fix
+    # (DEFECT-B).
+    test("an equal supplied value is allowed") {
+      assert(authorize_local(42) == :allow)
+    }
+
+    test("an unequal supplied value is denied") {
+      assert(authorize_local(99) == :deny)
+    }
+  }
+
+  describe("cross-row pin-name collision (P0-07 DEFECT-A)") {
+    # A later row binding the SAME NAME as the pin must not capture the
+    # pin's identity: the pin still names the outer parameter, so an
+    # unequal value is denied. Pre-fix this is the reflexive-guard
+    # authorization bypass (:allow for every input).
+    test("an unequal supplied value is denied even when a later row binds the pin name") {
+      assert(authorize_shadowed(42, 99) == :deny)
+    }
+
+    test("an equal supplied value is allowed") {
+      assert(authorize_shadowed(42, 42) == :allow)
+    }
+  }
+
+  describe("guard fallthrough re-evaluates the later row's own equality (P0-07 INV-4)") {
+    # Row 1's pin passes but its guard fails; row 2 must evaluate its OWN
+    # pin equality before selection. Compile-red pre-fix (DEFECT-B).
+    test("a failed guard falls through and the next row's own pin decides") {
+      assert(guarded_pin(5, 7, 7) == :second)
+    }
+
+    test("a failed guard with no later equality match denies") {
+      assert(guarded_pin(5, 7, 5) == :deny)
+    }
+
+    test("a passing guard still selects the first row") {
+      assert(guarded_pin(101, 7, 101) == :first)
+    }
+  }
+
+  describe("same-clause pin in a multi-clause function head (P0-07 regression guard)") {
+    # A pin against an EARLIER parameter of the same clause is the one
+    # pin shape that works today (see pin_dispatch in guard_test.zap).
+    # The fix must preserve it.
+    test("a single-element list whose head equals the first parameter matches") {
+      assert(pair_gate(5, [5]) == :match)
+    }
+
+    test("a single-element list whose head differs does not match") {
+      assert(pair_gate(5, [6]) == :miss)
+    }
+
+    test("a non-list-shape falls through to the catch-all") {
+      assert(pair_gate(5, [5, 5]) == :miss)
+    }
+  }
+
+  describe("pin inside a nested case matrix (P0-07)") {
+    # The inner case is a fresh matrix nested inside an outer arm; the
+    # pin still names the outer function parameter. Compile-red pre-fix
+    # (DEFECT-B).
+    test("the outer literal arm still dispatches") {
+      assert(nested_pin(7, 0) == :zero)
+    }
+
+    test("an equal supplied value is allowed by the nested pin") {
+      assert(nested_pin(7, 7) == :allow)
+    }
+
+    test("an unequal supplied value is denied by the nested pin") {
+      assert(nested_pin(7, 9) == :deny)
+    }
+  }
+
+  describe("pin resolution is invariant under row position (P0-07 INV-7)") {
+    # The same pin matrix with the pin row in different RELATIVE
+    # positions among literal rows must resolve identically (first-match
+    # row order is untouched: only non-overlapping rows move).
+    # Compile-red pre-fix (DEFECT-B).
+    test("pin row first: equal allows, literal matches, unequal denies") {
+      assert(order_pin_first(5, 5) == :allow)
+      assert(order_pin_first(5, 0) == :zero)
+      assert(order_pin_first(5, 9) == :deny)
+    }
+
+    test("pin row second: equal allows, literal matches, unequal denies") {
+      assert(order_pin_second(5, 5) == :allow)
+      assert(order_pin_second(5, 0) == :zero)
+      assert(order_pin_second(5, 9) == :deny)
+    }
+  }
+
+  describe("pin as a map-pattern value (P0-07 INV-6)") {
+    # A pin in map-value position compares the value at the key against
+    # the resolved lexical binding. Compile-red pre-fix (DEFECT-B).
+    test("a map whose value equals the pin is allowed") {
+      assert(map_pin(7, %{a: 7}) == :allow)
+    }
+
+    test("a map whose value differs from the pin is denied") {
+      assert(map_pin(7, %{a: 8}) == :deny)
+    }
+
+    test("a map missing the key is denied") {
+      assert(map_pin(7, %{b: 7}) == :deny)
+    }
+  }
+
+  describe("row-local unification (P0-07 INV-3 regression guard)") {
+    # A repeated name within ONE row is an equality constraint between
+    # two positions of that row — a mechanism DISTINCT from a lexical
+    # pin, and green today. The fix must keep it green while splitting
+    # the two mechanisms apart.
+    test("a tuple with equal elements unifies") {
+      assert(unify_tuple({4, 4}) == :equal)
+    }
+
+    test("a tuple with distinct elements does not unify") {
+      assert(unify_tuple({4, 5}) == :distinct)
+    }
+
+    test("repeated function-head parameters unify on equal arguments") {
+      assert(head_unify(4, 4) == :equal)
+    }
+
+    test("repeated function-head parameters reject distinct arguments") {
+      assert(head_unify(4, 5) == :distinct)
+    }
+  }
+
+  # ---- P0-07 fixtures ----
+
+  # The canonical outer-scope pin: `expected` is a trusted outer
+  # parameter; `supplied` is attacker-controlled.
+  fn authorize(expected :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      ^expected -> :allow
+      _ -> :deny
+    }
+  }
+
+  # The pinned binding is a local of the enclosing body, not a parameter.
+  fn authorize_local(supplied :: i64) -> Atom {
+    expected = 42
+    case supplied {
+      ^expected -> :allow
+      _ -> :deny
+    }
+  }
+
+  # DEFECT-A: the later row binds the SAME NAME the pin spells. The pin
+  # must keep naming the outer parameter; the later row's bind is an
+  # independent row-local name.
+  fn authorize_shadowed(expected :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      ^expected -> :allow
+      expected -> :deny
+    }
+  }
+
+  # INV-4: row 1's equality can pass while its guard fails; row 2 must
+  # then discharge its OWN equality.
+  fn guarded_pin(expected :: i64, other :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      ^expected if expected > 100 -> :first
+      ^other -> :second
+      _ -> :deny
+    }
+  }
+
+  # Same-clause function-head pin (the shape that already works today).
+  fn pair_gate(expected :: i64, [^expected] :: [i64]) -> Atom {
+    :match
+  }
+
+  fn pair_gate(_ :: i64, _ :: [i64]) -> Atom {
+    :miss
+  }
+
+  # Nested matrix: the inner case re-scrutinizes the same value under a
+  # fresh matrix; the pin names the outer parameter across the nesting.
+  fn nested_pin(expected :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      0 -> :zero
+      _ ->
+        case supplied {
+          ^expected -> :allow
+          _ -> :deny
+        }
+    }
+  }
+
+  # INV-7 pair: identical semantics with the pin row in either relative
+  # position among non-overlapping rows.
+  fn order_pin_first(expected :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      ^expected -> :allow
+      0 -> :zero
+      _ -> :deny
+    }
+  }
+
+  fn order_pin_second(expected :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      0 -> :zero
+      ^expected -> :allow
+      _ -> :deny
+    }
+  }
+
+  # INV-6 (map half): a pin in map-value position.
+  fn map_pin(expected :: i64, m :: %{Atom => i64}) -> Atom {
+    case m {
+      %{a: ^expected} -> :allow
+      _ -> :deny
+    }
+  }
+
+  # INV-3 regression guards: row-local unification, both shapes that
+  # currently lower through the same HIR node kind as lexical pins.
+  fn unify_tuple(pair :: {i64, i64}) -> Atom {
+    case pair {
+      {x, x} -> :equal
+      _ -> :distinct
+    }
+  }
+
+  fn head_unify(x :: i64, x :: i64) -> Atom {
+    :equal
+  }
+
+  fn head_unify(_ :: i64, _ :: i64) -> Atom {
+    :distinct
+  }
 }

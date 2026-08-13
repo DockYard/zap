@@ -119,7 +119,43 @@ pub struct BinaryPatternTest {
     }
   }
 
+  # ============================================================
+  # P0-07 — lexical pins inside binary segments (DEFECT-C / INV-6)
+  #
+  # A pin in a binary segment must compare the extracted segment value
+  # against the exact resolved outer binding. Pre-fix the HIR collector
+  # records only `.bind` segment patterns, the IR creates no extraction
+  # local for `.pin`, and no binary lowering path emits a comparison.
+  # The pin becomes a width-advancing skip that matches ANY first byte.
+  # ============================================================
+
+  describe("binary-segment pins preserve lexical identity (P0-07)") {
+    test("a first byte equal to the pin matches") {
+      assert(pinned_first_byte(65, "AB") == :allow)
+    }
+
+    test("a first byte different from the pin falls through") {
+      # Pre-fix red: expected=66, input first byte='A' (65), but the
+      # dropped pin selects :allow.
+      assert(pinned_first_byte(66, "AB") == :deny)
+    }
+
+    test("an empty binary fails the structural shape") {
+      assert(pinned_first_byte(65, "") == :deny)
+    }
+  }
+
   # --- Binary pattern helpers ---
+
+  # P0-07 DEFECT-C: `expected` is a lexical outer parameter. The pin in
+  # segment 0 must compare the extracted byte against that value before
+  # the arm can select :allow.
+  fn pinned_first_byte(expected :: i64, data :: String) -> Atom {
+    case data {
+      <<^expected, _rest::String>> -> :allow
+      _ -> :deny
+    }
+  }
 
   fn first_byte(data :: String) -> i64 {
     case data {
