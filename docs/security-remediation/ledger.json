@@ -5400,7 +5400,8 @@
      {
       "id": "P0-14-CS-20",
       "zap_commits": [
-       "891e68c"
+       "891e68c",
+       "46c3fb6"
       ],
       "fork_commits": [],
       "dependency_commits": [],
@@ -7338,7 +7339,9 @@
       "finding": "PERF, BLOCKING. THE R18-P5 CORRECTION MISSED TWO DOC SITES AND ITS RECORD CLAIMED OTHERWISE. tools/ledger_commit_set_gate_test.zig's file header and the cost cell's inline comment still read 'enumerated six' — the pre-fix count — while P0-14-R18-P5's resolution claims 'Both documents rewritten to match'. The header is the first thing a reader of the gate sees, and it stated the count the round-18 fix had just falsified.",
       "status": "fixed",
       "fixed_by": {
-       "zap": []
+       "zap": [
+        "46c3fb6"
+       ]
       },
       "measured_evidence": "BOTH SITES NOW READ 'enumerated five', each with an in-place correction note naming the round and the finding: the header now records that it and the cost cell's comment 'said six until round 19 (R19-P1), two doc sites the round-18 correction missed', and the cost cell's comment points at both constants. The R18-P5 record is amended with a ROUND-19 CORRECTION rather than rewritten, per the campaign's in-place convention — a correction that erased its own history would be the defect in a quieter form. THE fixed_by ARRAY IS FILLED BY THE NEXT COMMIT, NOT THIS ONE: the correction commit cannot name its own SHA, and under the path binding the reconciliation commit that names it touches only the campaign's document set.",
       "resolution": "Header and cost-cell comment corrected to the measured five with the miss recorded; P0-14-R18-P5's resolution carries the round-19 correction."
@@ -7348,7 +7351,9 @@
       "finding": "PERF, BLOCKING. THE ROUND-18 NET-EFFECT SENTENCE IS SELF-CONTRADICTORY ARITHMETIC. round-18-gate-cost.txt PART 3 concluded 'a NET SAVING of roughly 1.5 s' from figures whose own sum is +3.0 - 3.98 + 0.06 = -0.92: the 1.5 s is the doc-drift saving with only this round's 0.06 s subtracted — the gate's own 0.52 s was left out of the sum. The derivation also mixed an isolated median with a build-log figure without saying so.",
       "status": "fixed",
       "fixed_by": {
-       "zap": []
+       "zap": [
+        "46c3fb6"
+       ]
       },
       "measured_evidence": "THE PARAGRAPH IS RESTATED: a NET SAVING of roughly 0.9 s, with the arithmetic written out (+3.0 - 3.98 + 0.06 = -0.92), the mixed-units caveat stated (the 3.98 s is the isolated median from the interleaved A/B; the ~1.5 s doc-drift saving is read from the build log; a build-log-only reading gives at most ~1.2 s, so the saving is real under either accounting), and an in-place correction note recording what the earlier spelling concluded and exactly which term it left out. THE fixed_by ARRAY IS FILLED BY THE NEXT COMMIT, for the same reason as R19-P1's.",
       "resolution": "Net-effect paragraph rewritten with the complete sum, the units caveat, and the correction note."
@@ -7559,7 +7564,7 @@
     "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
     "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
     "last_good_commit_set": "P0-14-CS-19",
-    "zap_head": "891e68c",
+    "zap_head": "46c3fb6",
     "fork_head": "df2d0b0c4a",
     "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
     "current_blocker": null,
