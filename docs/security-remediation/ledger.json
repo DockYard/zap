@@ -1081,10 +1081,14 @@
       "zap_commits": [
        "7a33045",
        "d050948",
-       "b4b5187"
+       "b4b5187",
+       "6f0b318",
+       "f3af250",
+       "d91c000"
       ],
       "fork_commits": [],
       "state": "critic-review",
+      "round_18_correction": "THREE COMMITS ARE ADDED HERE BY P0-14's ROUND 18, AND ONE OF THEM IS A SOURCE CHANGE THAT WAS INVISIBLE. The P0-14 commit-set gate's round-18 rule binds the one allowed tail omission to commits that touch only docs/security-remediation/, and it immediately reported this program: d91c000 — 'fix(runtime): P0-03 call-clobber cut in dominance provenance', which edits src/aarch64_cfg.zig — was sitting after the end of this set with nothing naming it. A reader reconstructing P0-03 from its own commit sets would not have found the change.\n\nWHAT IS ADDED IS WHAT git log REPORTS, IN ORDER: 6f0b318 and f3af250 (the two ledger checkpoints that precede it) and d91c000 itself. The set now runs to the last non-document commit on the branch; 0f90778, the closure-evidence commit, remains the unnamed tail and is document-only, which is exactly what the rule admits.\n\nNOTHING ELSE IN THIS PROGRAM'S RECORD IS TOUCHED. The addition is a correction against git rather than a re-opening of a signed-off program, in the same shape as round 16's correction of eight commit sets.",
       "summary": "CFG-aware reaching-definitions dominance (critic counterexamples 3a/3b as permanent controls, 18/18), operand-aware gate (clamp/cast/helper value-argument taint, comment stripping, whole-token bounds, type-declaration exclusion, expression narrowing \u2014 planted laundering samples all trip, 6/6), compile-time-constant site handling with fail-closed scope note, opaque-index mutation cell. R3 cells 3/3 green end to end at HEAD."
      }
     ],
@@ -5376,7 +5380,9 @@
       "zap_commits": [
        "ce176a7",
        "5949c4a",
-       "a2d3457"
+       "a2d3457",
+       "259a0ad",
+       "638f65b"
       ],
       "fork_commits": [],
       "dependency_commits": [],
@@ -7315,7 +7321,7 @@
     "branch": "security/remediation-wave-5-p0-14-fiber-stack-probing",
     "fork_branch": "security/remediation-wave-5-p0-14-fiber-stack-probing-fork",
     "last_good_commit_set": "P0-14-CS-18",
-    "zap_head": "a2d3457",
+    "zap_head": "638f65b",
     "fork_head": "df2d0b0c4a",
     "toolchain": "libzap_compiler.a REBUILT 2026-08-07 02:29 from fork HEAD. The round-3 AND round-4 fork commits (79ef3e3de4, f34cbc4f02, 581db9548c, efa8913807, e8762de77d, d622ee0aa6) touch ONLY src/stack_probing_test.zig, a test file reached from src/main.zig's test block and NOT in the archive's dependency cone, so no rebuild is required for them. Rebuild recipe if one becomes necessary: cd ~/projects/zig && zig build lib --search-prefix ~/projects/zig-bootstrap/out/host --search-prefix ~/projects/zig/build/zsyslibs -Dstatic-llvm -Doptimize=ReleaseSafe -Dtarget=aarch64-macos-none -Dcpu=baseline -Dversion-string=0.16.0.",
     "current_blocker": null,
