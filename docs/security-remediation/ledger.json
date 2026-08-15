@@ -2609,7 +2609,9 @@
        "2c3abbeab1599c5a4a9e1a539d0c417fa95e2f97",
        "125abdaa35fd1ea418595e269b72bb486e923b26",
        "c948e36021648ceb7e34db81f72c809b64fcbfd0",
-       "d89997ef97c07b660cdd94ca0bef9fa372293a6f"
+       "d89997ef97c07b660cdd94ca0bef9fa372293a6f",
+       "da4c5dc9d6183d8115d84e610ac3b876bc6595ee",
+       "8c8be80a90f8142a378e7aaae24466b93ed65fa7"
       ],
       "fork_commits": [],
       "dependency_commits": [
@@ -3115,7 +3117,7 @@
     ],
     "expected_next_observation": "The committed 5-pass/9-fail TypeChecker/HIR checkpoint becomes 14/14 green: assignment, case, repeated-bind, and annotated-parameter typing select canonical BindingIds; HIR records and captures carry identity; pattern compilation emits distinct fresh_bind, repeated_bind, and lexical_pin variants. Existing scope and collector results remain unchanged, while TEST-01/02/03 stay open until matrix and binary checkpoints land."
    },
-   "next_steps": "Task #430 (matrix equality proof state) — design settled, red tests next: (1) compilePinGuard admits every pin/repeat row under the FIRST row's binding guard (hir.zig:2116-2168) — rows pinning a DIFFERENT binding must go to the guard-failure matrix with column 0 intact, not be dropped; red test: matrix [pin_a->body0, pin_b->body1] currently reaches only body0. (2) Lexical pins must carry canonical storage attached at compilePattern time (builder has buildBindingReferenceById context there); the matrix compiler allocates a synthetic scrutinee id per pin via next_id and returns PinLoad{scrutinee_id, storage} entries that EVERY matrix entry point (ir case sites 8711/8988/11617, dispatch entrypoints, hir callers) must pre-lower into locals and register in scrutinee_map before lowering the tree — the guard-expr dialect treats param_get indices as scrutinee ids (ir.zig lowerGuardExpr:13996), so raw storage exprs must NOT be embedded in guard conditions (param_get dialect collision). Currently pins outside the matrix hard-error UnboundPinScrutinee — the loud successor of the originally silent failure; committed test/pattern_matching_test.zap + binary suites are the end-to-end red. (3) bound_scrutinees becomes copy-on-branch across switch cases/default/guard continuations. (4) Assignment destructure must enforce repeated/pin equality. There is ONE matrix compiler: ir delegates via compilePatternMatrixForIr. NOTE: lowerGuardExpr's raw-param fallback on scrutinee_map miss is a pre-existing collision seam to audit at closure. Full `zig build test` (fork zig driver) is green at d89997e; use ~/projects/zig/zig-out/bin/zig."
+   "next_steps": "Task #430 core landed (8c8be80a): row-precise pin/repeat guards, pin_load decision node with canonical storage, literal-switch prefix rule. pattern_matching_test.zap 52/52 green end-to-end; binary_pattern_test.zap 23/24. Remaining: (a) task #431 — binary segment pins: a segment whose pattern is lexical_pin currently matches anything (pinned_first_byte(66, \"AB\") wrongly matches); lower an equality against the pin's attached storage in the check_binary segment path, plus exact missing-pin diagnostics; (b) sweep the remaining constructor compilers (atom switch, tuple/list/cons/struct/map/variant) for the same wildcard-only default drop — apply the prefix rule; (c) bound_scrutinees copy-on-branch isolation audit; (d) assignment destructure repeated/pin equality enforcement; (e) full zig build test (fork zig driver) + Zap suites + closure gates (#432)."
   },
   {
    "id": "P0-08",
