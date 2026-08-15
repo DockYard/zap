@@ -3102,7 +3102,7 @@ const MonomorphContext = struct {
             },
             // Literals and refs — no sub-expressions
             .int_lit, .float_lit, .string_lit, .atom_lit, .bool_lit, .nil_lit => {},
-            .local_get, .param_get, .capture_get => {},
+            .local_get, .param_get, .scrutinee_get, .capture_get => {},
             .never => {},
         }
     }
@@ -3481,7 +3481,7 @@ const MonomorphContext = struct {
         return switch (kind) {
             // Literals and refs — no heap pointers to clone
             .int_lit, .float_lit, .string_lit, .atom_lit, .bool_lit, .nil_lit => kind,
-            .local_get, .param_get, .capture_get => kind,
+            .local_get, .param_get, .scrutinee_get, .capture_get => kind,
             .never => kind,
 
             .binary => |b| .{ .binary = .{

@@ -6042,6 +6042,13 @@ pub const IrBuilder = struct {
     /// instead of manufacturing multiple raw `param_get` owners for the same
     /// slot.
     current_param_locals: std.AutoHashMap(u32, LocalId),
+    /// Scrutinee locals of the pattern matrix currently being lowered, keyed
+    /// by scrutinee id. Non-null only while lowering an expression that a
+    /// decision tree owns, which is the only context in which a
+    /// `scrutinee_get` is well-formed. Owned by the decision-tree lowering
+    /// that publishes it; this is a borrowed view, saved and restored around
+    /// the region that needs it.
+    active_scrutinee_map: ?*std.AutoHashMap(u32, LocalId) = null,
     /// Contextual type supplied by a call argument slot while lowering the
     /// argument expression. Used for empty container literals whose own HIR
     /// type is intentionally underconstrained.
@@ -6893,9 +6900,12 @@ pub const IrBuilder = struct {
         }
     }
 
+    /// The scrutinee a decision node names, or null if the node holds
+    /// something other than a scrutinee reference. This is the only place
+    /// that knows how a scrutinee reference is spelled.
     fn decisionScrutineeId(expr: *const hir_mod.Expr) ?u32 {
         return switch (expr.kind) {
-            .param_get => |index| index,
+            .scrutinee_get => |scrutinee_id| scrutinee_id,
             else => null,
         };
     }
@@ -13235,11 +13245,11 @@ pub const IrBuilder = struct {
             },
             .pin_load => |load| {
                 // Materialize the pin's comparison value with the ORDINARY
-                // expression lowerer — the guard dialect's param_get
-                // indices are scrutinee ids, so raw storage must never be
-                // embedded in guard conditions. Registering the local
-                // under the synthetic scrutinee id lets the equality
-                // guard's param_get resolve to it.
+                // expression lowerer: the storage expression comes from
+                // outside the matrix, so its parameter references are
+                // parameter references. Registering the local under the
+                // synthetic scrutinee id lets the equality guard's
+                // scrutinee_get resolve to it.
                 const pin_local = try self.lowerExpr(load.storage);
                 try scrutinee_map.put(load.scrutinee_id, pin_local);
                 try self.lowerDecisionTreeForCaseNode(load.next, case_arms, scrutinee_map, dest, span, narrowing_context);
@@ -14275,48 +14285,39 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Resolve a scrutinee expression from the decision tree to an IR local.
-    /// Resolve a decision-tree scrutinee expression (always a `param_get`
-    /// carrying a SCRUTINEE ID, not a raw parameter index) to the IR local
-    /// holding its value. Every parameter is seeded into `scrutinee_map` at
-    /// the dispatch/case entry, and each check/extract node seeds its child
+    /// Resolve a decision-tree scrutinee expression to the IR local holding
+    /// its value. Every parameter is seeded into `scrutinee_map` at the
+    /// dispatch/case entry, and each check/extract node seeds its child
     /// element/payload scrutinee IDs before recursing, so a well-formed tree
     /// always resolves.
     ///
     /// audit ir-3--06: this previously returned `LocalId 0` on any miss (a
-    /// non-`param_get` scrutinee, or a scrutinee ID absent from the map),
-    /// silently substituting the FIRST parameter's local for the intended
-    /// value — a silent miscompile. A miss now indicates a malformed decision
-    /// tree (a compiler bug) and is surfaced as an error rather than papered
-    /// over.
+    /// scrutinee expression of the wrong kind, or a scrutinee ID absent from
+    /// the map), silently substituting the FIRST parameter's local for the
+    /// intended value — a silent miscompile. A miss now indicates a malformed
+    /// decision tree (a compiler bug) and is surfaced as an error rather than
+    /// papered over.
     fn resolveScrutinee(self: *IrBuilder, expr: *const hir_mod.Expr, scrutinee_map: *std.AutoHashMap(u32, LocalId)) !LocalId {
         _ = self;
-        if (expr.kind != .param_get) return error.UnresolvedScrutinee;
-        return scrutinee_map.get(expr.kind.param_get) orelse error.UnresolvedScrutinee;
+        const scrutinee_id = decisionScrutineeId(expr) orelse return error.UnresolvedScrutinee;
+        return scrutinee_map.get(scrutinee_id) orelse error.UnresolvedScrutinee;
     }
 
-    /// Lower a guard expression from the decision tree, resolving param_get
-    /// indices through the scrutinee map. In the decision tree, param_get
-    /// indices are scrutinee IDs (not raw parameter indices), so they must be
-    /// resolved to the IR locals that hold the corresponding values.
+    /// Lower a guard expression from the decision tree.
+    ///
+    /// A guard mixes two kinds of reference: the ordinary parameter, local,
+    /// and capture references the user wrote, and the matrix's own scrutinee
+    /// references that a compiled equality test introduces. Publishing
+    /// `scrutinee_map` for the duration lets every path — including the arms
+    /// that delegate to the general expression lowerer — resolve a scrutinee
+    /// reference without the guard having to re-implement expression
+    /// lowering.
     fn lowerGuardExpr(self: *IrBuilder, expr: *const hir_mod.Expr, scrutinee_map: *std.AutoHashMap(u32, LocalId)) !LocalId {
+        const saved_scrutinee_map = self.active_scrutinee_map;
+        self.active_scrutinee_map = scrutinee_map;
+        defer self.active_scrutinee_map = saved_scrutinee_map;
+
         switch (expr.kind) {
-            .param_get => |idx| {
-                // Resolve through scrutinee map first (scrutinee IDs from decision tree)
-                if (scrutinee_map.get(idx)) |local| {
-                    const dest = self.next_local;
-                    self.next_local += 1;
-                    try self.emitLocalGet(dest, local);
-                    return dest;
-                }
-                // Fall back to raw param_get for actual parameter references
-                const dest = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .param_get = .{ .dest = dest, .index = idx },
-                });
-                return dest;
-            },
             .binary => |bin| {
                 const lhs = try self.lowerGuardExpr(bin.lhs, scrutinee_map);
                 const rhs = try self.lowerGuardExpr(bin.rhs, scrutinee_map);
@@ -14373,15 +14374,10 @@ pub const IrBuilder = struct {
                 }
                 return dest;
             },
-            .call => {
-                // In guard context, fall through to the generic lowerExpr which
-                // handles all call targets correctly. The guard-specific handling
-                // only needs to be in lowerGuardExpr for param_get (scrutinee
-                // resolution) and binary ops (guard-specific comparison lowering).
-                return self.lowerExpr(expr);
-            },
             else => {
-                // For other expression kinds, fall through to generic lowerExpr
+                // Every other kind lowers exactly as it would outside a
+                // guard; `active_scrutinee_map` carries the matrix context
+                // that scrutinee references need.
                 return self.lowerExpr(expr);
             },
         }
@@ -17500,6 +17496,7 @@ pub const IrBuilder = struct {
                     .nil_lit,
                     .local_get,
                     .param_get,
+                    .scrutinee_get,
                     .capture_get,
                     .never,
                     => {},
@@ -18681,6 +18678,15 @@ pub const IrBuilder = struct {
                 // pre-monomorphization id), the source local's tracked
                 // HIR type still drives the correct retain decision.
                 try self.emitLocalGet(dest, idx);
+            },
+            .scrutinee_get => |scrutinee_id| {
+                // Only a pattern matrix produces this node, and only against
+                // its own scrutinee ids. Reaching it without a published map,
+                // or with an id the map does not carry, means the decision
+                // tree is malformed — a compiler bug, not a source error.
+                const map = self.active_scrutinee_map orelse return error.UnresolvedScrutinee;
+                const source = map.get(scrutinee_id) orelse return error.UnresolvedScrutinee;
+                try self.emitLocalGet(dest, source);
             },
             .param_get => |idx| {
                 if (self.current_param_locals.get(idx)) |source| {
@@ -20438,9 +20444,6 @@ pub const IrBuilder = struct {
     }
 };
 
-/// Walk a Decision tree to find the param_get index used for the N-th tuple element.
-/// The decision tree's check_tuple success subtree references element scrutinee IDs
-/// via param_get nodes. This scans to find the ID associated with a given element index.
 /// Convert a Zap function name into a Zig-safe identifier.
 ///
 /// Zig identifiers allow `[A-Za-z0-9_]` (plus `?`/`!` in Zap-specific
@@ -20920,6 +20923,7 @@ fn maxLocalSetIndexFromFrame(
                 .nil_lit,
                 .local_get,
                 .param_get,
+                .scrutinee_get,
                 .capture_get,
                 .never,
                 => {},
@@ -28175,7 +28179,7 @@ test "maxLocalSetIndexInDecision walks bind and success-leaf bindings" {
     success.* = .{ .success = .{ .bindings = leaf_bindings, .body_index = 0 } };
 
     const bind_source = try alloc.create(hir_mod.Expr);
-    bind_source.* = .{ .kind = .{ .param_get = 0 }, .type_id = types_mod.TypeStore.I64, .span = span };
+    bind_source.* = .{ .kind = .{ .scrutinee_get = 0 }, .type_id = types_mod.TypeStore.I64, .span = span };
 
     const decision: hir_mod.Decision = .{ .bind = .{
         .binding_id = 0,
@@ -28510,7 +28514,7 @@ test "maxLocalSetIndex scans deep match decisions without native recursion" {
     var current = try alloc.create(hir_mod.Decision);
     current.* = .{ .success = .{ .bindings = leaf_bindings, .body_index = 0 } };
 
-    const source = try testExpr(alloc, .{ .param_get = 0 });
+    const source = try testExpr(alloc, .{ .scrutinee_get = 0 });
     var depth: usize = 0;
     while (depth < 16_384) : (depth += 1) {
         const next = try alloc.create(hir_mod.Decision);

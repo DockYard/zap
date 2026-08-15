@@ -281,6 +281,14 @@ pub const ExprKind = union(enum) {
     local_get: u32, // local variable index
     param_get: u32, // parameter index
     capture_get: u32,
+    /// A decision tree's reference to one of its scrutinees, by scrutinee
+    /// id. Scrutinee ids are minted per pattern matrix and are unrelated to
+    /// parameter indices even where the two happen to coincide, so they
+    /// cannot share `param_get`: a guard naming a parameter and a decision
+    /// naming a scrutinee would be the same node, and one would silently
+    /// resolve as the other. Only a pattern matrix produces this node, and
+    /// only against its own matrix's scrutinee ids.
+    scrutinee_get: u32,
 
     // Compound
     tuple_init: []const *const Expr,
@@ -868,10 +876,11 @@ pub const BindNode = struct {
 
 /// Materialize a lexical pin's comparison value into a fresh synthetic
 /// scrutinee id before the tree beneath tests against it. The IR
-/// lowering evaluates `storage` with the ordinary expression lowerer
-/// (NOT the guard dialect, whose param_get indices are scrutinee ids)
-/// and registers the resulting local under `scrutinee_id` so the
-/// equality guard's `param_get(scrutinee_id)` resolves to it.
+/// lowering evaluates `storage` with the ordinary expression lowerer —
+/// `storage` is an ordinary expression from outside the matrix, so its
+/// parameter references are parameter references — and registers the
+/// resulting local under `scrutinee_id` so the equality guard's
+/// `scrutinee_get(scrutinee_id)` resolves to it.
 pub const PinLoadNode = struct {
     scrutinee_id: u32,
     storage: *const Expr,
@@ -1368,7 +1377,7 @@ fn stripColumnAndRecurse(
         const binding = first_pat.?.fresh_bind;
         const scrutinee_expr = try allocator.create(Expr);
         scrutinee_expr.* = .{
-            .kind = .{ .param_get = scrutinee_ids[0] },
+            .kind = .{ .scrutinee_get = scrutinee_ids[0] },
             .type_id = types_mod.TypeStore.UNKNOWN,
             .span = .{ .start = 0, .end = 0 },
         };
@@ -1414,7 +1423,7 @@ fn compileConstructorColumn(
 
     const scrutinee_expr = try allocator.create(Expr);
     scrutinee_expr.* = .{
-        .kind = .{ .param_get = scrutinee_id },
+        .kind = .{ .scrutinee_get = scrutinee_id },
         .type_id = types_mod.TypeStore.UNKNOWN,
         .span = .{ .start = 0, .end = 0 },
     };
@@ -2300,8 +2309,8 @@ fn compilePinGuard(
     // its canonical identity bound in this matrix. An out-of-matrix
     // lexical pin carries its comparison value attached at pattern
     // compilation; materialize it under a fresh synthetic scrutinee id
-    // via a pin_load node so the guard dialect (where param_get indices
-    // are scrutinee ids) never embeds raw storage expressions.
+    // via a pin_load node so the decision tree never embeds a raw storage
+    // expression in a guard.
     var pin_load_id: ?u32 = null;
     const rhs_scrutinee: u32 = if (bound_scrutinees.get(binding_id.?)) |scrutinee|
         scrutinee
@@ -2314,7 +2323,7 @@ fn compilePinGuard(
     };
     const pin_var_expr = try allocator.create(Expr);
     pin_var_expr.* = .{
-        .kind = .{ .param_get = rhs_scrutinee },
+        .kind = .{ .scrutinee_get = rhs_scrutinee },
         .type_id = types_mod.TypeStore.UNKNOWN,
         .span = .{ .start = 0, .end = 0 },
     };
