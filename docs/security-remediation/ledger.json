@@ -2480,7 +2480,7 @@
    "wave": 4,
    "status": "implementing",
    "owner": null,
-   "updated_at": "2026-08-14",
+   "updated_at": "2026-08-15",
    "audit_refs": {
     "roadmap_ids": [
      "RM13-03"
@@ -2645,7 +2645,8 @@
        "dd465921475a6e382bf102a996749399592f42c8",
        "355d77d81bbcec0e56cfb83fd50480247581c463",
        "4361eaf355ef2a6c786c3cc1b2917f5415062ba1",
-       "aad92db618e59bb3720d4201d25407a816df975c"
+       "aad92db618e59bb3720d4201d25407a816df975c",
+       "4cbe60d1e3c18a46072bda306acfa9facbd7ddfa"
       ],
       "fork_commits": [],
       "dependency_commits": [
@@ -3194,9 +3195,9 @@
    "restart": {
     "branch": "security/remediation-wave-4-p0-07-pattern-identity",
     "fork_branch": null,
-    "last_good_commit_set": "P0-07-CS-03",
-    "current_blocker": "None. Scope commit 08cd1fd3e48ef83f6c55b063d3ca3b3bc9e60482 and collector commit 174025876974abd619baa9b707f9b498238d8164 remain green. Test commit 261f1f9ed02d1d0523ad713571984c7861de404d pins the TypeChecker/HIR identity migration before behavior changes. Its direct P0-07 run passes the five scope substrate tests and fails four TypeChecker plus five HIR tests for the intended name-authoritative defects, with no fixture error or allocator leak. P1-02-A is verified and is not a blocker. TypeChecker/HIR production migration remains open; matrix equality and binary lowering must not start first.",
-    "next_action": "Implement only the committed TypeChecker/HIR identity checkpoint. Make TypeChecker consume ScopeGraph.patternOccurrence: fresh_bind records type and ownership on that exact BindingId, repeated_bind does not overwrite it, and lexical_pin/discard do not create binding storage; required missing provenance must fail explicitly. Add BindingId to every HIR binding-bearing record, make parameter/local/destructuring/case/assignment/capture storage identity-selected, key capture deduplication by BindingId, inject synthetic captures directly from canonical storage identity, and compile fresh_bind, repeated_bind, and lexical_pin as distinct MatchPattern variants. Re-run the direct P0-07 command until all 14 tests pass, update ledger/evidence, and commit before task P0-07 matrix proof-state replacement.",
+    "last_good_commit_set": "P0-07-CS-04",
+    "current_blocker": "None blocking implementation. The TypeChecker/HIR identity migration this field used to describe is DONE and closed as P0-07-CS-04; do not restart it. The open work is critic closure on P0-07-CS-05, whose fourteen commits answer every must-fix from critic round 1. The identity suite stands at 38 tests with zero failures. P1-02-A is verified and is not a blocker. What is NOT yet in hand is a definitive full sequential `zig build test` result: the previous attempt's unfiltered arm printed step failures and skip lines but produced no `Build Summary` line, so it was not accepted as green and must be re-run rather than assumed.",
+    "next_action": "Close the critic loop on P0-07-CS-05, in this order. (1) Re-run the full sequential suite with the fork driver `/Users/bcardarella/projects/zig/zig-out/bin/zig build test`, capturing both streams to a file, and require an explicit `Build Summary` line before calling it green; the stock asdf zig rejects -fstack-check on aarch64-macos and must not be used. (2) Run the performance/compile critic against the recorded baseline matrix. (3) Run the independent security re-critic on the exact commit set, recording it as critic.iterations[1]; only a clean re-critic may set critic.status to approved. (4) Update evidence/P0-07.md, then flip status from implementing to verified. Do not flip status before the re-critic: the round-1 findings are fixed, which is why the gate reads changes_requested rather than approved.",
     "exact_commands": [
      "git -C /Users/bcardarella/projects/zap status --short --branch",
      "git -C /Users/bcardarella/projects/zap rev-parse HEAD",
