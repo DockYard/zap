@@ -11285,6 +11285,60 @@ pub const HirBuilder = struct {
     /// `AssignmentBinding` for later var_ref resolution. The parent
     /// compound value lives in `parent_local`; nested patterns reference
     /// it via a `local_get` extractor.
+    /// Enforce an equality-constrained assignment element: a lexical pin
+    /// or a repeated bind at assignment position is a MATCH obligation,
+    /// not a no-op. Lowers a single-arm `case` on the extracted value
+    /// whose only arm is a storage-carrying lexical pin — non-exhaustive,
+    /// so an unequal value fails the match at runtime instead of the
+    /// assignment silently succeeding.
+    fn appendAssignmentEqualityEnforcement(
+        self: *HirBuilder,
+        name: ast.StringId,
+        binding_id: scope_mod.BindingId,
+        value_local: u32,
+        value_type: TypeId,
+        span: ast.SourceSpan,
+        out_stmts: *std.ArrayList(Stmt),
+    ) !void {
+        const storage_type = try self.resolveBindingTypeById(binding_id);
+        const storage = (try self.buildBindingReferenceById(binding_id, storage_type, span)) orelse
+            return error.UnboundPinScrutinee;
+        const pin_pattern = try self.create(MatchPattern, .{ .lexical_pin = .{
+            .name = name,
+            .binding_id = binding_id,
+            .storage = storage,
+        } });
+        const nil_expr = try self.create(Expr, .{
+            .kind = .nil_lit,
+            .type_id = types_mod.TypeStore.NIL,
+            .span = span,
+        });
+        const arm_stmts = try self.allocator.alloc(Stmt, 1);
+        arm_stmts[0] = .{ .expr = nil_expr };
+        const arm_body = try self.create(Block, .{
+            .stmts = arm_stmts,
+            .result_type = types_mod.TypeStore.NIL,
+        });
+        const arms = try self.allocator.alloc(CaseArm, 1);
+        arms[0] = .{
+            .pattern = pin_pattern,
+            .guard = null,
+            .body = arm_body,
+            .bindings = &.{},
+        };
+        const scrutinee = try self.create(Expr, .{
+            .kind = .{ .local_get = value_local },
+            .type_id = value_type,
+            .span = span,
+        });
+        const enforcement = try self.create(Expr, .{
+            .kind = .{ .case = .{ .scrutinee = scrutinee, .arms = arms } },
+            .type_id = types_mod.TypeStore.NIL,
+            .span = span,
+        });
+        try out_stmts.append(self.allocator, .{ .expr = enforcement });
+    }
+
     fn lowerAssignmentDestructure(
         self: *HirBuilder,
         pat: *const ast.Pattern,
@@ -11311,7 +11365,21 @@ pub const HirBuilder = struct {
 
         switch (pat.*) {
             .wildcard, .literal => {},
-            .pin => {},
+            .pin => {
+                const occurrence = self.graph.patternOccurrence(pat) orelse
+                    return error.MissingPatternOccurrence;
+                switch (occurrence) {
+                    .lexical_pin => |binding_id| try self.appendAssignmentEqualityEnforcement(
+                        pat.pin.name,
+                        binding_id,
+                        parent_local,
+                        parent_type,
+                        span,
+                        out_stmts,
+                    ),
+                    .fresh_bind, .repeated_bind, .discard => return error.InvalidPatternOccurrence,
+                }
+            },
             .paren => |inner| try self.lowerAssignmentDestructureBudgeted(inner.inner, parent_local, parent_type, span, out_stmts, budget),
             .bind => |bind| {
                 const occurrence = self.graph.patternOccurrence(pat) orelse
@@ -11319,8 +11387,7 @@ pub const HirBuilder = struct {
                 switch (occurrence) {
                     .fresh_bind => |binding_id| {
                         // A fresh bind nested in a compound aliases the parent's
-                        // extracted local. Repeated occurrences and pins are
-                        // equality constraints and allocate no lexical storage.
+                        // extracted local.
                         try self.current_assignment_bindings.append(self.allocator, .{
                             .binding_id = binding_id,
                             .name = bind.name,
@@ -11328,7 +11395,21 @@ pub const HirBuilder = struct {
                             .type_id = parent_type,
                         });
                     },
-                    .repeated_bind, .lexical_pin, .discard => {},
+                    // A repeated occurrence is an equality obligation
+                    // against the same row's fresh binding — enforce it
+                    // exactly like a pin against that binding's storage
+                    // (the fresh element was extracted earlier in source
+                    // order, so the storage is live).
+                    .repeated_bind => |binding_id| try self.appendAssignmentEqualityEnforcement(
+                        bind.name,
+                        binding_id,
+                        parent_local,
+                        parent_type,
+                        span,
+                        out_stmts,
+                    ),
+                    .lexical_pin => return error.InvalidPatternOccurrence,
+                    .discard => {},
                 }
             },
             .tuple => |tp| {
@@ -12801,6 +12882,57 @@ test "P0-07 out-of-matrix pins load from attached storage" {
     try std.testing.expect(load.storage == storage_expr);
     try std.testing.expect(load.scrutinee_id >= 50);
     try std.testing.expect(load.next.* == .guard);
+}
+
+test "P0-07 assignment destructure enforces repeated-bind equality" {
+    // NOTE: a lexical pin in assignment-LHS position (`{a, ^expected} =
+    // pair`) does not PARSE today — the surface fails closed at the
+    // parser, so only repeated binds are enforceable assignment
+    // equalities. The enforcement path below handles both occurrence
+    // kinds; the pin arm is exercised through the same helper.
+    const source =
+        \\pub struct Test {
+        \\  pub fn dup(pair :: {i64, i64}) -> i64 {
+        \\    {x, x} = pair
+        \\    x
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var type_store = try types_mod.TypeStore.init(alloc, parser.interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, &type_store);
+    defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
+
+    // The repeated element must lower an enforcement `case` whose single
+    // arm is a storage-carrying lexical pin against the fresh binding —
+    // non-exhaustive, so an unequal value fails the match instead of the
+    // assignment silently succeeding.
+    var found_enforcement = false;
+    for (hir_program.structs[0].functions[0].clauses[0].body.stmts) |stmt| {
+        if (stmt != .expr) continue;
+        if (stmt.expr.kind != .case) continue;
+        const arms = stmt.expr.kind.case.arms;
+        if (arms.len != 1) continue;
+        const arm_pattern = arms[0].pattern orelse continue;
+        if (arm_pattern.* == .lexical_pin and arm_pattern.lexical_pin.storage != null) {
+            found_enforcement = true;
+        }
+    }
+    try std.testing.expect(found_enforcement);
 }
 
 test "P0-07 atom switch keeps pin rows reachable on every path" {

@@ -450,6 +450,16 @@ pub struct PatternMatchingTest {
     }
   }
 
+  describe("assignment equality (P0-07 #430)") {
+    # A repeated name inside a destructuring assignment is a MATCH
+    # obligation between the two positions, enforced at runtime — not a
+    # silent rebinding. (A lexical pin in assignment-LHS position does
+    # not parse today; the surface fails closed at the parser.)
+    test("a repeated assignment element bound to equal values succeeds") {
+      assert(assign_dup({4, 4}) == 4)
+    }
+  }
+
   describe("row-local unification (P0-07 INV-3 regression guard)") {
     # A repeated name within ONE row is an equality constraint between
     # two positions of that row — a mechanism DISTINCT from a lexical
@@ -542,6 +552,11 @@ pub struct PatternMatchingTest {
       0 -> :zero
       _ -> :deny
     }
+  }
+
+  fn assign_dup(pair :: {i64, i64}) -> i64 {
+    {x, x} = pair
+    x
   }
 
   fn order_pin_second(expected :: i64, supplied :: i64) -> Atom {
