@@ -506,7 +506,7 @@ pub struct PatternMatchingTest {
     }
   }
 
-  describe("a case guard reads its parameter, not the scrutinee (P0-07 R2-F8)") {
+  describe("a case guard reads its parameter, not the scrutinee (P0-07 CD-08)") {
     # A case expression numbers its scrutinees from zero, and a guard
     # expression numbers its parameters from zero. Resolving a guard's
     # parameter reference against the scrutinee numbering first makes a
@@ -654,7 +654,7 @@ pub struct PatternMatchingTest {
     :distinct
   }
 
-  # R2-F8 fixtures. `flag` is the value the guard names; the case
+  # CD-08 fixtures. `flag` is the value the guard names; the case
   # scrutinee is deliberately the same type so a misresolution produces a
   # wrong answer instead of a type error.
   fn bool_gate(flag :: Bool, supplied :: Bool) -> Atom {
