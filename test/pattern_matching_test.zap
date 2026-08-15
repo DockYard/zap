@@ -600,6 +600,45 @@ pub struct PatternMatchingTest {
     }
   }
 
+  describe("an arm guard compares aggregates by content (CD-09)") {
+    # A written arm guard — `case supplied { token if token == expected -> }`
+    # — is the canonical authorization shape in this family of languages,
+    # and it did not perform the comparison the same `==` performs outside
+    # a guard. Guard lowering carried its own copy of binary lowering that
+    # emitted a machine `==` unconditionally, so a list or map operand
+    # compared the CELL POINTER. Two equal-but-distinct values answered
+    # "not equal" with no diagnostic at all, inverting a guarded allowlist
+    # into a total denial and a guarded denylist into a total bypass. A
+    # tuple operand did not compile, and the refusal arrived unlocated.
+    test("an equal-but-distinct list satisfies an equality guard") {
+      assert(list_guard([1, 2], [1, 2]) == :same)
+    }
+
+    test("a distinct list does not satisfy an equality guard") {
+      assert(list_guard([1, 2], [3, 4]) == :different)
+    }
+
+    test("an equal-but-distinct map satisfies an equality guard") {
+      assert(map_guard(%{a: 1}, %{a: 1}) == :same)
+    }
+
+    test("an equal-but-distinct tuple satisfies an equality guard") {
+      assert(tuple_guard({1, 2}, {1, 2}) == :same)
+    }
+
+    test("equal nested lists satisfy an equality guard") {
+      assert(nested_guard([[1], [2]], [[1], [2]]) == :same)
+    }
+
+    test("equal strings satisfy an equality guard") {
+      assert(string_guard("secret", "secret") == :same)
+    }
+
+    test("an inequality guard is the negation of an equality guard") {
+      assert(list_neq_guard([1, 2], [1, 2]) == :same)
+    }
+  }
+
   # ---- P0-07 fixtures ----
 
   # The canonical outer-scope pin: `expected` is a trusted outer
@@ -783,6 +822,51 @@ pub struct PatternMatchingTest {
     case {left, right} {
       {x, x} -> :same
       _ -> :different
+    }
+  }
+
+  # CD-09 fixtures. The comparison is written by the user in an arm guard
+  # rather than synthesized by a pin, so it exercises the guard lowering
+  # path directly.
+  fn list_guard(left :: [i64], right :: [i64]) -> Atom {
+    case left {
+      candidate if candidate == right -> :same
+      _ -> :different
+    }
+  }
+
+  fn map_guard(left :: Map(Atom, i64), right :: Map(Atom, i64)) -> Atom {
+    case left {
+      candidate if candidate == right -> :same
+      _ -> :different
+    }
+  }
+
+  fn tuple_guard(left :: {i64, i64}, right :: {i64, i64}) -> Atom {
+    case left {
+      candidate if candidate == right -> :same
+      _ -> :different
+    }
+  }
+
+  fn nested_guard(left :: [[i64]], right :: [[i64]]) -> Atom {
+    case left {
+      candidate if candidate == right -> :same
+      _ -> :different
+    }
+  }
+
+  fn string_guard(left :: String, right :: String) -> Atom {
+    case left {
+      candidate if candidate == right -> :same
+      _ -> :different
+    }
+  }
+
+  fn list_neq_guard(left :: [i64], right :: [i64]) -> Atom {
+    case left {
+      candidate if candidate != right -> :different
+      _ -> :same
     }
   }
 }
