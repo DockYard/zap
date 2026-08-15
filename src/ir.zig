@@ -11094,6 +11094,33 @@ pub const IrBuilder = struct {
                 },
             }
         }
+
+        /// Returns the local that holds the segment binding with this
+        /// canonical identity, or `null` when the resolver's binding list
+        /// does not carry it. `resolve` answers a source-level `size(name)`
+        /// reference and must therefore match on the written name; this
+        /// answers "where does THIS occurrence's binding live", which the
+        /// occurrence's `BindingId` already states exactly, so no name or
+        /// segment position is consulted.
+        fn localForBinding(self: BinarySizeResolver, binding_id: scope_mod.BindingId) ?LocalId {
+            switch (self) {
+                .clause => |clause| {
+                    for (clause.binary_bindings) |binding| {
+                        if (binding.binding_id == binding_id) return binding.local_index;
+                    }
+                    return null;
+                },
+                .case_arms => |arms| {
+                    for (arms) |arm| {
+                        for (arm.bindings) |binding| {
+                            if (binding.kind == .binary_element and binding.binding_id == binding_id)
+                                return binding.local_index;
+                        }
+                    }
+                    return null;
+                },
+            }
+        }
     };
 
     /// Resolve a binary segment `size(name)` reference to the local holding an
@@ -11195,6 +11222,28 @@ pub const IrBuilder = struct {
         var fresh_temps = std.AutoHashMap(scope_mod.BindingId, LocalId).init(self.allocator);
         defer fresh_temps.deinit();
 
+        // A pin that sits after a variable-size segment is positioned by that
+        // segment's runtime value: `lowerBinarySegment` advances the tracker
+        // by whatever local `size(name)` resolves to. This walk runs at
+        // condition time, ahead of the guarded body where the ordinary
+        // binding extraction happens, so those segments must be extracted
+        // here too — and into the very local the resolver hands out, not a
+        // private temp it cannot see, or the offset arithmetic reads a local
+        // nothing has assigned.
+        var size_reference_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
+        defer size_reference_locals.deinit();
+        for (segments) |seg| {
+            const size = seg.size orelse continue;
+            switch (size) {
+                .variable => |size_name| {
+                    if (resolver.resolve(size_name)) |size_local| {
+                        try size_reference_locals.put(size_local, {});
+                    }
+                },
+                .literal => {},
+            }
+        }
+
         var condition: ?LocalId = null;
         var tracker: BinOffsetTracker = .{};
         for (segments) |seg| {
@@ -11271,7 +11320,21 @@ pub const IrBuilder = struct {
                     equality_rhs = fresh_local;
                 },
                 .fresh_bind => |fresh| {
-                    if (referenced_fresh.contains(fresh.binding_id)) {
+                    // Extract into the canonical binding local when a later
+                    // `size(name)` will read it, so the value this walk
+                    // computes and the value the offset arithmetic reads are
+                    // the same storage. A size operand is an integer, so the
+                    // body's later re-extraction of the same local is a plain
+                    // overwrite with no ownership consequence.
+                    const canonical_local = resolver.localForBinding(fresh.binding_id);
+                    const is_size_operand = canonical_local != null and
+                        size_reference_locals.contains(canonical_local.?);
+                    if (is_size_operand) {
+                        extract_dest = canonical_local;
+                        if (referenced_fresh.contains(fresh.binding_id)) {
+                            record_fresh = fresh.binding_id;
+                        }
+                    } else if (referenced_fresh.contains(fresh.binding_id)) {
                         const temp = self.next_local;
                         self.next_local += 1;
                         extract_dest = temp;
