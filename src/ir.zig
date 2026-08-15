@@ -14329,79 +14329,17 @@ pub const IrBuilder = struct {
     /// A guard mixes two kinds of reference: the ordinary parameter, local,
     /// and capture references the user wrote, and the matrix's own scrutinee
     /// references that a compiled equality test introduces. Publishing
-    /// `scrutinee_map` for the duration lets every path — including the arms
-    /// that delegate to the general expression lowerer — resolve a scrutinee
-    /// reference without the guard having to re-implement expression
-    /// lowering.
+    /// `scrutinee_map` for the duration is the only thing a guard needs that
+    /// an ordinary expression does not. A guard is otherwise an ordinary
+    /// expression and must lower through exactly the same path, so this
+    /// function must never grow a per-kind arm of its own: a second copy of
+    /// any lowering rule silently diverges from the one that is maintained.
     fn lowerGuardExpr(self: *IrBuilder, expr: *const hir_mod.Expr, scrutinee_map: *std.AutoHashMap(u32, LocalId)) !LocalId {
         const saved_scrutinee_map = self.active_scrutinee_map;
         self.active_scrutinee_map = scrutinee_map;
         defer self.active_scrutinee_map = saved_scrutinee_map;
 
-        switch (expr.kind) {
-            .binary => |bin| {
-                const lhs = try self.lowerGuardExpr(bin.lhs, scrutinee_map);
-                const rhs = try self.lowerGuardExpr(bin.rhs, scrutinee_map);
-                const dest = self.next_local;
-                self.next_local += 1;
-                const ir_op: BinaryOp.Op = switch (bin.op) {
-                    .add => .add,
-                    .sub => .sub,
-                    .mul => .mul,
-                    .div => .div,
-                    .rem_op => .rem_op,
-                    .equal => .eq,
-                    .not_equal => .neq,
-                    .less => .lt,
-                    .greater => .gt,
-                    .less_equal => .lte,
-                    .greater_equal => .gte,
-                    .and_op => .bool_and,
-                    .or_op => .bool_or,
-                    .concat => .concat,
-                    .in_op, .not_in_op => blk: {
-                        if (bin.rhs.kind == .struct_init) {
-                            if (self.type_store) |ts| {
-                                if (bin.rhs.type_id < ts.types.items.len) {
-                                    const rhs_type = ts.getType(bin.rhs.type_id);
-                                    if (rhs_type == .struct_type) {
-                                        if (self.isNativeRangeStruct(rhs_type.struct_type.name)) break :blk .in_range;
-                                    }
-                                }
-                            }
-                        }
-                        break :blk .in_list;
-                    },
-                };
-                const binary_dest = if (bin.op == .not_in_op) blk: {
-                    const membership_dest = self.next_local;
-                    self.next_local += 1;
-                    try self.local_hir_types.put(membership_dest, types_mod.TypeStore.BOOL);
-                    break :blk membership_dest;
-                } else dest;
-                try self.current_instrs.append(self.allocator, .{
-                    .binary_op = .{
-                        .dest = binary_dest,
-                        .op = ir_op,
-                        .lhs = lhs,
-                        .rhs = rhs,
-                        .result_type = try self.binaryResultZigType(expr.type_id, lhs, rhs),
-                    },
-                });
-                if (bin.op == .not_in_op) {
-                    try self.current_instrs.append(self.allocator, .{
-                        .unary_op = .{ .dest = dest, .op = .bool_not, .operand = binary_dest },
-                    });
-                }
-                return dest;
-            },
-            else => {
-                // Every other kind lowers exactly as it would outside a
-                // guard; `active_scrutinee_map` carries the matrix context
-                // that scrutinee references need.
-                return self.lowerExpr(expr);
-            },
-        }
+        return self.lowerExpr(expr);
     }
 
     /// Check if a scrutinee has a known type that allows skipping runtime type checks (Phase 3).

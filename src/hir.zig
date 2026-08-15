@@ -2328,6 +2328,13 @@ fn compilePinGuard(
         .span = .{ .start = 0, .end = 0 },
     };
 
+    // The operand type is deliberately left UNKNOWN: it is not known here,
+    // and lowering reads the post-monomorphization local type rather than
+    // anything stamped on the pattern. The RESULT type is Bool by
+    // definition of a guard, and must be stated -- a binary node whose
+    // result type is unusable falls back to its left operand's type, which
+    // would record an aggregate type on a Bool local and mis-drive every
+    // downstream consumer that reads it, ARC ownership included.
     const guard_condition = try allocator.create(Expr);
     guard_condition.* = .{
         .kind = .{ .binary = .{
@@ -2335,7 +2342,7 @@ fn compilePinGuard(
             .lhs = scrutinee_expr,
             .rhs = pin_var_expr,
         } },
-        .type_id = types_mod.TypeStore.UNKNOWN,
+        .type_id = types_mod.TypeStore.BOOL,
         .span = .{ .start = 0, .end = 0 },
     };
 
