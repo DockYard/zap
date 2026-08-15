@@ -694,6 +694,9 @@ pub const Decision = union(enum) {
     check_binary: CheckBinaryNode,
     /// Bind a variable and continue
     bind: BindNode,
+    /// Materialize a lexical pin's comparison value under a synthetic
+    /// scrutinee id, then continue
+    pin_load: PinLoadNode,
     /// Extract named struct fields and continue. Statically-typed structs
     /// always match the layout (the type checker rejected anything else),
     /// so no runtime tag check is needed; this just plumbs each requested
@@ -863,6 +866,18 @@ pub const BindNode = struct {
     next: *const Decision,
 };
 
+/// Materialize a lexical pin's comparison value into a fresh synthetic
+/// scrutinee id before the tree beneath tests against it. The IR
+/// lowering evaluates `storage` with the ordinary expression lowerer
+/// (NOT the guard dialect, whose param_get indices are scrutinee ids)
+/// and registers the resulting local under `scrutinee_id` so the
+/// equality guard's `param_get(scrutinee_id)` resolves to it.
+pub const PinLoadNode = struct {
+    scrutinee_id: u32,
+    storage: *const Expr,
+    next: *const Decision,
+};
+
 // ============================================================
 // Match pattern (intermediate representation)
 // ============================================================
@@ -872,11 +887,23 @@ pub const PatternBinding = struct {
     binding_id: scope_mod.BindingId,
 };
 
+/// A lexical pin occurrence: compares the scrutinee against storage that
+/// already exists OUTSIDE the pattern. The comparison value is resolved
+/// once, at pattern compilation, from the canonical identity — carried
+/// here so the matrix compiler never re-derives it from matrix-local
+/// proof state. `storage` is null only in unit fixtures; production
+/// compilation always attaches it or fails loudly.
+pub const PinBinding = struct {
+    name: ast.StringId,
+    binding_id: scope_mod.BindingId,
+    storage: ?*const Expr = null,
+};
+
 pub const MatchPattern = union(enum) {
     wildcard,
     fresh_bind: PatternBinding,
     repeated_bind: PatternBinding,
-    lexical_pin: PatternBinding,
+    lexical_pin: PinBinding,
     literal: LiteralValue,
     tuple: []const *const MatchPattern,
     list: []const *const MatchPattern,
@@ -1911,12 +1938,32 @@ fn compileLiteralSwitch(
     next_id: *u32,
     bound_scrutinees: *BoundScrutinees,
 ) anyerror!*const Decision {
-    // Collect distinct literal values
+    // The switch consumes only the maximal LEADING run of literal and
+    // wildcard rows. A row whose column-0 constraint is anything else —
+    // a lexical pin, a repeated bind, another shape — ends the prefix:
+    // first-match order means later literal rows may only be reached
+    // through that row's own test, so everything from the first
+    // non-prefix row onward is carried into the default with the column
+    // INTACT and re-classified there. Dropping those rows (the old
+    // wildcard-only default) silently unmatched every pin that followed
+    // a literal row.
+    var prefix_len: usize = 0;
+    for (matrix.rows) |row| {
+        if (row.patterns.len == 0) break;
+        const pat = row.patterns[0];
+        if (isWildcardPattern(pat) or pat.?.* == .literal) {
+            prefix_len += 1;
+        } else break;
+    }
+    const prefix_rows = matrix.rows[0..prefix_len];
+    const suffix_rows = matrix.rows[prefix_len..];
+
+    // Collect distinct literal values from the prefix only.
     const DistinctLit = struct {
         value: LiteralValue,
     };
     var distinct: std.ArrayList(DistinctLit) = .empty;
-    for (matrix.rows) |row| {
+    for (prefix_rows) |row| {
         if (row.patterns.len == 0) continue;
         const pat = row.patterns[0];
         if (isWildcardPattern(pat)) continue;
@@ -1935,36 +1982,46 @@ fn compileLiteralSwitch(
         }
     }
 
-    // For each distinct value, collect matching+wildcard rows, strip column, recurse
+    // For each distinct value, collect matching+wildcard prefix rows,
+    // strip column, recurse. Suffix rows are appended with the column
+    // intact: a pin there may still equal this literal at runtime and
+    // must run its own test before any later row matches.
     var cases: std.ArrayList(LiteralCase) = .empty;
+    const proven_wildcard = try allocator.create(MatchPattern);
+    proven_wildcard.* = .wildcard;
     for (distinct.items) |dv| {
         var sub_rows: std.ArrayList(PatternRow) = .empty;
-        for (matrix.rows) |row| {
+        for (prefix_rows) |row| {
             if (row.patterns.len == 0) continue;
             const pat = row.patterns[0];
+            const is_this_literal = !isWildcardPattern(pat) and
+                pat.?.* == .literal and literalEquals(pat.?.literal, dv.value);
             if (isWildcardPattern(pat)) {
-                // Wildcard rows match every constructor
-                const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
+                try sub_rows.append(allocator, row);
+            } else if (is_this_literal) {
+                // The literal is PROVEN on this case branch: rewrite the
+                // column to a wildcard so the sub-matrix keeps a uniform
+                // column count with the appended suffix rows without
+                // re-testing (or re-entering this switch on) the same
+                // literal.
+                const rewritten = try allocator.alloc(?*const MatchPattern, row.patterns.len);
+                @memcpy(rewritten, row.patterns);
+                rewritten[0] = proven_wildcard;
                 try sub_rows.append(allocator, .{
-                    .patterns = new_pats,
-                    .body_index = row.body_index,
-                    .guard = row.guard,
-                });
-            } else if (pat.?.* == .literal and literalEquals(pat.?.literal, dv.value)) {
-                const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-                try sub_rows.append(allocator, .{
-                    .patterns = new_pats,
+                    .patterns = rewritten,
                     .body_index = row.body_index,
                     .guard = row.guard,
                 });
             }
         }
+        for (suffix_rows) |row| {
+            try sub_rows.append(allocator, row);
+        }
 
-        const new_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
         const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try sub_rows.toOwnedSlice(allocator),
-            .column_count = matrix.column_count - 1,
-        }, new_scrutinees, next_id, bound_scrutinees);
+            .column_count = matrix.column_count,
+        }, scrutinee_ids, next_id, bound_scrutinees);
 
         try cases.append(allocator, .{
             .value = dv.value,
@@ -1972,26 +2029,24 @@ fn compileLiteralSwitch(
         });
     }
 
-    // Default: wildcard-only rows
+    // Default: prefix wildcard rows plus every suffix row, in original
+    // order, column intact. Prefix literal rows are excluded — on the
+    // default path the scrutinee equals none of them.
     var default_rows: std.ArrayList(PatternRow) = .empty;
-    for (matrix.rows) |row| {
+    for (prefix_rows) |row| {
         if (row.patterns.len == 0) continue;
-        const pat = row.patterns[0];
-        if (isWildcardPattern(pat)) {
-            const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try default_rows.append(allocator, .{
-                .patterns = new_pats,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+        if (isWildcardPattern(row.patterns[0])) {
+            try default_rows.append(allocator, row);
         }
     }
+    for (suffix_rows) |row| {
+        try default_rows.append(allocator, row);
+    }
 
-    const new_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
     const default_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try default_rows.toOwnedSlice(allocator),
-        .column_count = matrix.column_count - 1,
-    }, new_scrutinees, next_id, bound_scrutinees);
+        .column_count = matrix.column_count,
+    }, scrutinee_ids, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
     d.* = .{ .switch_literal = .{
@@ -2113,12 +2168,16 @@ fn compilePinGuard(
     // outside the matrix and are handled by the HIR builder's ordinary
     // identity resolver when no matrix scrutinee exists.
     var binding_id: ?scope_mod.BindingId = null;
+    var pin_storage: ?*const Expr = null;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0 or isWildcardPattern(row.patterns[0])) continue;
         const pattern = row.patterns[0].?;
         binding_id = switch (pattern.*) {
             .repeated_bind => |binding| binding.binding_id,
-            .lexical_pin => |binding| binding.binding_id,
+            .lexical_pin => |binding| blk: {
+                pin_storage = binding.storage;
+                break :blk binding.binding_id;
+            },
             else => null,
         };
         if (binding_id != null) break;
@@ -2127,14 +2186,26 @@ fn compilePinGuard(
         return stripColumnAndRecurse(allocator, matrix, scrutinee_ids, next_id, bound_scrutinees);
     }
 
-    // Build a guard expression: scrutinee == the exact earlier scrutinee.
-    // A missing row-local repeated binding is an invariant violation; task
-    // #430 replaces this matrix-local equality-proof state so lexical pins
-    // can select arbitrary lexical storage without branch leakage.
-    const bound_id = bound_scrutinees.get(binding_id.?) orelse return error.UnboundPinScrutinee;
+    // The equality's right-hand side. A repeated bind — and a same-row
+    // pin of an earlier matrix column — compares against the scrutinee
+    // its canonical identity bound in this matrix. An out-of-matrix
+    // lexical pin carries its comparison value attached at pattern
+    // compilation; materialize it under a fresh synthetic scrutinee id
+    // via a pin_load node so the guard dialect (where param_get indices
+    // are scrutinee ids) never embeds raw storage expressions.
+    var pin_load_id: ?u32 = null;
+    const rhs_scrutinee: u32 = if (bound_scrutinees.get(binding_id.?)) |scrutinee|
+        scrutinee
+    else blk: {
+        if (pin_storage == null) return error.UnboundPinScrutinee;
+        const id = next_id.*;
+        next_id.* += 1;
+        pin_load_id = id;
+        break :blk id;
+    };
     const pin_var_expr = try allocator.create(Expr);
     pin_var_expr.* = .{
-        .kind = .{ .param_get = bound_id },
+        .kind = .{ .param_get = rhs_scrutinee },
         .type_id = types_mod.TypeStore.UNKNOWN,
         .span = .{ .start = 0, .end = 0 },
     };
@@ -2150,14 +2221,20 @@ fn compilePinGuard(
         .span = .{ .start = 0, .end = 0 },
     };
 
-    // Matching rows: rows with pin or wildcard in column 0
+    // Success rows: ONLY rows whose column-0 constraint is THIS exact
+    // binding identity, plus wildcard rows (which match regardless).
+    // A row pinning a DIFFERENT binding is proven by its own equality,
+    // never by this one.
     var match_rows: std.ArrayList(PatternRow) = .empty;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
         const pat = row.patterns[0];
-        if (isWildcardPattern(pat) or (pat != null and
-            (pat.?.* == .repeated_bind or pat.?.* == .lexical_pin)))
-        {
+        const same_binding = pat != null and switch (pat.?.*) {
+            .repeated_bind => |binding| binding.binding_id == binding_id.?,
+            .lexical_pin => |binding| binding.binding_id == binding_id.?,
+            else => false,
+        };
+        if (isWildcardPattern(pat) or same_binding) {
             const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
             try match_rows.append(allocator, .{
                 .patterns = new_pats,
@@ -2167,18 +2244,23 @@ fn compilePinGuard(
         }
     }
 
-    // Default rows: only wildcards
-    var default_rows: std.ArrayList(PatternRow) = .empty;
+    // Failure rows: every row EXCEPT the ones consumed by this equality,
+    // with column 0 INTACT — a row constrained by a different binding
+    // (or a different constructor shape) still needs its own test and
+    // must not be silently dropped. The recursion re-classifies the
+    // column; progress is guaranteed because the rows carrying this
+    // binding's constraint were removed.
+    var remaining_rows: std.ArrayList(PatternRow) = .empty;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
-        if (isWildcardPattern(row.patterns[0])) {
-            const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try default_rows.append(allocator, .{
-                .patterns = new_pats,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
-        }
+        const pat = row.patterns[0];
+        const same_binding = pat != null and switch (pat.?.*) {
+            .repeated_bind => |binding| binding.binding_id == binding_id.?,
+            .lexical_pin => |binding| binding.binding_id == binding_id.?,
+            else => false,
+        };
+        if (same_binding) continue;
+        try remaining_rows.append(allocator, row);
     }
 
     const new_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
@@ -2189,9 +2271,9 @@ fn compilePinGuard(
     }, new_scrutinees, next_id, bound_scrutinees);
 
     const failure = try compilePatternMatrixWithBindings(allocator, .{
-        .rows = try default_rows.toOwnedSlice(allocator),
-        .column_count = matrix.column_count - 1,
-    }, new_scrutinees, next_id, bound_scrutinees);
+        .rows = try remaining_rows.toOwnedSlice(allocator),
+        .column_count = matrix.column_count,
+    }, scrutinee_ids, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
     d.* = .{ .guard = .{
@@ -2199,6 +2281,15 @@ fn compilePinGuard(
         .success = success,
         .failure = failure,
     } };
+    if (pin_load_id) |load_id| {
+        const wrapped = try allocator.create(Decision);
+        wrapped.* = .{ .pin_load = .{
+            .scrutinee_id = load_id,
+            .storage = pin_storage.?,
+            .next = d,
+        } };
+        return wrapped;
+    }
     return d;
 }
 
@@ -5938,9 +6029,23 @@ pub const HirBuilder = struct {
                     .lexical_pin => |binding_id| binding_id,
                     .fresh_bind, .repeated_bind, .discard => return error.InvalidPatternOccurrence,
                 };
+                // Resolve the pin's comparison value ONCE, here, from the
+                // canonical identity's live storage. The matrix compiler
+                // consumes it directly and never re-derives the value
+                // from matrix-local proof state. A same-row pin whose
+                // binding is an earlier matrix column still compares
+                // against that column's scrutinee (bound_scrutinees hit);
+                // this storage is the out-of-matrix path.
+                const pin_type = try self.resolveBindingTypeById(binding_id);
+                const pin_storage = try self.buildBindingReferenceById(
+                    binding_id,
+                    pin_type,
+                    pin.meta.span,
+                );
                 return try self.create(MatchPattern, .{ .lexical_pin = .{
                     .name = pin.name,
                     .binding_id = binding_id,
+                    .storage = pin_storage,
                 } });
             },
             .paren => |p| self.compilePatternBudgeted(p.inner, budget),
@@ -12571,6 +12676,156 @@ test "P0-07 unregistered internal-spelled references cannot reach internal stora
     const minted_lowered = try builder.buildExpr(minted_reference);
     try std.testing.expect(minted_lowered.kind == .local_get);
     try std.testing.expectEqual(@as(u32, 9), minted_lowered.kind.local_get);
+}
+
+fn collectReachableBodies(
+    decision: *const Decision,
+    reachable: *std.AutoHashMap(u32, void),
+) !void {
+    switch (decision.*) {
+        .success => |leaf| try reachable.put(leaf.body_index, {}),
+        .failure => {},
+        .guard => |guard_node| {
+            try collectReachableBodies(guard_node.success, reachable);
+            try collectReachableBodies(guard_node.failure, reachable);
+        },
+        .bind => |bind_node| try collectReachableBodies(bind_node.next, reachable),
+        else => return error.UnexpectedDecisionShape,
+    }
+}
+
+test "P0-07 lexical pins carry canonical storage from pattern compilation" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const expected_name = try interner.intern("expected");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    builder.current_clause_scope = binding_scope;
+    const outer_binding = try graph.createBinding(
+        expected_name,
+        binding_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    try builder.current_assignment_bindings.append(allocator, .{
+        .binding_id = outer_binding,
+        .name = expected_name,
+        .local_index = 6,
+        .type_id = types_mod.TypeStore.I64,
+    });
+
+    const pin_pattern = ast.Pattern{ .pin = .{
+        .meta = makeHirTestMeta(),
+        .name = expected_name,
+    } };
+    try graph.recordPatternOccurrence(&pin_pattern, .{ .lexical_pin = outer_binding });
+
+    const compiled = (try builder.compilePattern(&pin_pattern)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(compiled.* == .lexical_pin);
+    // The pin's comparison value is resolved ONCE, at compilation, from
+    // the canonical storage its BindingId selects — the matrix compiler
+    // never re-derives it from matrix-local proof state.
+    const storage = compiled.lexical_pin.storage orelse return error.TestUnexpectedResult;
+    try std.testing.expect(storage.kind == .local_get);
+    try std.testing.expectEqual(@as(u32, 6), storage.kind.local_get);
+}
+
+test "P0-07 out-of-matrix pins load from attached storage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const storage_expr = try allocator.create(Expr);
+    storage_expr.* = .{
+        .kind = .{ .local_get = 6 },
+        .type_id = types_mod.TypeStore.I64,
+        .span = .{ .start = 0, .end = 0 },
+    };
+    const pin = try allocator.create(MatchPattern);
+    pin.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 300, .storage = storage_expr } };
+
+    const row_patterns = [_]?*const MatchPattern{pin};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+    };
+
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1 },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    // The pin's storage is materialized by a pin_load node that owns a
+    // fresh synthetic scrutinee id; the equality guard compares the
+    // column scrutinee against THAT id. No matrix-local proof state is
+    // consulted for a binding bound outside the matrix.
+    try std.testing.expect(decision.* == .pin_load);
+    const load = decision.pin_load;
+    try std.testing.expect(load.storage == storage_expr);
+    try std.testing.expect(load.scrutinee_id >= 50);
+    try std.testing.expect(load.next.* == .guard);
+}
+
+test "P0-07 pin guards partition rows by exact binding identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Two rows in the same column pin two DIFFERENT lexical bindings.
+    // Row 1 must only be admitted under equality with binding `a`, and
+    // row 2 must remain reachable under its OWN equality with binding
+    // `b` — neither proven by the other's guard nor silently dropped.
+    const pin_a = try allocator.create(MatchPattern);
+    pin_a.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 100 } };
+    const pin_b = try allocator.create(MatchPattern);
+    pin_b.* = .{ .lexical_pin = .{ .name = 2, .binding_id = 200 } };
+
+    const row_a_patterns = [_]?*const MatchPattern{pin_a};
+    const row_b_patterns = [_]?*const MatchPattern{pin_b};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row_a_patterns, .body_index = 0, .guard = null },
+        .{ .patterns = &row_b_patterns, .body_index = 1, .guard = null },
+    };
+
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+    try bound.put(100, 10);
+    try bound.put(200, 11);
+
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1 },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    var reachable = std.AutoHashMap(u32, void).init(allocator);
+    try collectReachableBodies(decision, &reachable);
+    try std.testing.expect(reachable.contains(0));
+    try std.testing.expect(reachable.contains(1));
 }
 
 test "P0-07 parent capture adopts the binding's recorded ownership" {

@@ -3716,6 +3716,11 @@ const MonomorphContext = struct {
                 .success = try self.cloneDecisionBudgeted(g.success, budget, depth + 1),
                 .failure = try self.cloneDecisionBudgeted(g.failure, budget, depth + 1),
             } },
+            .pin_load => |load| .{ .pin_load = .{
+                .scrutinee_id = load.scrutinee_id,
+                .storage = try self.cloneExprBudgeted(load.storage, budget, depth + 1),
+                .next = try self.cloneDecisionBudgeted(load.next, budget, depth + 1),
+            } },
             .switch_tag => |s| blk: {
                 var new_cases = try self.allocator.alloc(hir.SwitchCase, s.cases.len);
                 for (s.cases, 0..) |case, i| {

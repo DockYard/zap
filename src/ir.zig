@@ -12962,6 +12962,17 @@ pub const IrBuilder = struct {
                     .match_fail = .{ .message = "no matching case clause" },
                 });
             },
+            .pin_load => |load| {
+                // Materialize the pin's comparison value with the ORDINARY
+                // expression lowerer — the guard dialect's param_get
+                // indices are scrutinee ids, so raw storage must never be
+                // embedded in guard conditions. Registering the local
+                // under the synthetic scrutinee id lets the equality
+                // guard's param_get resolve to it.
+                const pin_local = try self.lowerExpr(load.storage);
+                try scrutinee_map.put(load.scrutinee_id, pin_local);
+                try self.lowerDecisionTreeForCaseNode(load.next, case_arms, scrutinee_map, dest, span, narrowing_context);
+            },
             .guard => |guard_node| {
                 try self.current_instrs.append(self.allocator, .{ .set_safety = false });
                 const guard_local = try self.lowerGuardExpr(guard_node.condition, scrutinee_map);
@@ -13571,6 +13582,15 @@ pub const IrBuilder = struct {
                         .match_fail = .{ .message = "no matching clause" },
                     });
                 }
+            },
+            .pin_load => |load| {
+                // Same contract as the case walker: ordinary lowering for
+                // the storage value, registered under the synthetic
+                // scrutinee id for the equality guard beneath.
+                const pin_local = try self.lowerExpr(load.storage);
+                try scrutinee_map.put(load.scrutinee_id, pin_local);
+                try self.lowerDecisionTreeForDispatch(load.next, clauses, scrutinee_map);
+                return;
             },
             .guard => |guard_node| {
                 // Disable runtime safety during guard condition evaluation.
@@ -17202,6 +17222,10 @@ pub const IrBuilder = struct {
                     .success,
                     .failure,
                     => {},
+                    .pin_load => |load| {
+                        try stack.append(self.allocator, .{ .decision = load.next });
+                        try stack.append(self.allocator, .{ .expr = load.storage });
+                    },
                     .guard => |guard| {
                         try stack.append(self.allocator, .{ .decision = guard.failure });
                         try stack.append(self.allocator, .{ .decision = guard.success });
@@ -20621,6 +20645,10 @@ fn maxLocalSetIndexFromFrame(
                     }
                 },
                 .failure => {},
+                .pin_load => |*load| {
+                    try stack.append(allocator, .{ .decision = load.next });
+                    try stack.append(allocator, .{ .expr = load.storage });
+                },
                 .guard => |*guard| {
                     try stack.append(allocator, .{ .decision = guard.failure });
                     try stack.append(allocator, .{ .decision = guard.success });
