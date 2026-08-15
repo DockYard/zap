@@ -2608,7 +2608,8 @@
        "c828bb80e095770eba47403f1b42a52cfb775e1e",
        "2c3abbeab1599c5a4a9e1a539d0c417fa95e2f97",
        "125abdaa35fd1ea418595e269b72bb486e923b26",
-       "c948e36021648ceb7e34db81f72c809b64fcbfd0"
+       "c948e36021648ceb7e34db81f72c809b64fcbfd0",
+       "d89997ef97c07b660cdd94ca0bef9fa372293a6f"
       ],
       "fork_commits": [],
       "dependency_commits": [
@@ -3113,7 +3114,8 @@
      "The open mechanism question for implementation: why a pin naming a NONEXISTENT variable also dies with a zero-byte exit 1 despite the resolver addError at src/resolver.zig:490 (stranded diagnostic vs non-visited arm). TEST-03 pins the required end state either way."
     ],
     "expected_next_observation": "The committed 5-pass/9-fail TypeChecker/HIR checkpoint becomes 14/14 green: assignment, case, repeated-bind, and annotated-parameter typing select canonical BindingIds; HIR records and captures carry identity; pattern compilation emits distinct fresh_bind, repeated_bind, and lexical_pin variants. Existing scope and collector results remain unchanged, while TEST-01/02/03 stay open until matrix and binary checkpoints land."
-   }
+   },
+   "next_steps": "Task #430 (matrix equality proof state) — design settled, red tests next: (1) compilePinGuard admits every pin/repeat row under the FIRST row's binding guard (hir.zig:2116-2168) — rows pinning a DIFFERENT binding must go to the guard-failure matrix with column 0 intact, not be dropped; red test: matrix [pin_a->body0, pin_b->body1] currently reaches only body0. (2) Lexical pins must carry canonical storage attached at compilePattern time (builder has buildBindingReferenceById context there); the matrix compiler allocates a synthetic scrutinee id per pin via next_id and returns PinLoad{scrutinee_id, storage} entries that EVERY matrix entry point (ir case sites 8711/8988/11617, dispatch entrypoints, hir callers) must pre-lower into locals and register in scrutinee_map before lowering the tree — the guard-expr dialect treats param_get indices as scrutinee ids (ir.zig lowerGuardExpr:13996), so raw storage exprs must NOT be embedded in guard conditions (param_get dialect collision). Currently pins outside the matrix hard-error UnboundPinScrutinee — the loud successor of the originally silent failure; committed test/pattern_matching_test.zap + binary suites are the end-to-end red. (3) bound_scrutinees becomes copy-on-branch across switch cases/default/guard continuations. (4) Assignment destructure must enforce repeated/pin equality. There is ONE matrix compiler: ir delegates via compilePatternMatrixForIr. NOTE: lowerGuardExpr's raw-param fallback on scrutinee_map miss is a pre-existing collision seam to audit at closure. Full `zig build test` (fork zig driver) is green at d89997e; use ~/projects/zig/zig-out/bin/zig."
   },
   {
    "id": "P0-08",
