@@ -11191,6 +11191,25 @@ pub const IrBuilder = struct {
     /// equality-constrained. Runs at CONDITION time, before the guarded
     /// body, so a failed equality falls through to the next arm instead
     /// of matching.
+    /// The equality that decides a pinned or repeated segment of this type.
+    ///
+    /// A `String` segment lowers to `bin_slice`, which yields a borrowed
+    /// view of the scrutinee's bytes; deciding it means comparing length
+    /// and then content, which is exactly the `string_eq` an ordinary
+    /// `String` `==` selects. Every other extractable type yields a
+    /// scalar the numeric compare decides directly — `utf8` among them,
+    /// since it binds a decoded code point rather than the bytes that
+    /// encoded it. `utf16`/`utf32` cannot be extracted at all, and
+    /// `lowerBinarySegment` is the single authority that refuses them;
+    /// it runs before this op reaches an instruction, so naming them
+    /// here would only duplicate that refusal.
+    fn binarySegmentEqualityOp(type_spec: ast.BinarySegmentType) BinaryOp.Op {
+        return switch (type_spec) {
+            .string => .string_eq,
+            .default, .integer, .float, .utf8, .utf16, .utf32 => .eq,
+        };
+    }
+
     fn emitBinaryPinChecks(
         self: *IrBuilder,
         segments: []const hir_mod.BinaryMatchSegment,
@@ -11255,28 +11274,11 @@ pub const IrBuilder = struct {
 
             var extract_dest: ?LocalId = null;
             var equality_rhs: ?LocalId = null;
+            var equality_op: BinaryOp.Op = .eq;
             var record_fresh: ?scope_mod.BindingId = null;
             if (seg.pattern) |pat| switch (pat.*) {
                 .lexical_pin => |pin| {
-                    switch (seg.type_spec) {
-                        .default, .integer, .float => {},
-                        // Slice-typed segment equality needs a runtime
-                        // content comparison, not the numeric eq emitted
-                        // below. Fail loudly rather than compare
-                        // representations.
-                        .string, .utf8, .utf16, .utf32 => {
-                            try self.reportBinarySegmentRefusal(
-                                seg.span,
-                                try std.fmt.allocPrint(
-                                    self.allocator,
-                                    "a pinned binary segment of type `{s}` is not supported",
-                                    .{@tagName(seg.type_spec)},
-                                ),
-                                "comparing this segment needs a runtime content comparison; bind it instead and compare in a guard",
-                            );
-                            return error.BinaryPinUnsupportedSegment;
-                        },
-                    }
+                    equality_op = binarySegmentEqualityOp(seg.type_spec);
                     const storage = pin.storage orelse {
                         try self.reportBinarySegmentRefusal(
                             seg.span,
@@ -11291,21 +11293,7 @@ pub const IrBuilder = struct {
                     equality_rhs = try self.lowerExpr(storage);
                 },
                 .repeated_bind => |repeat| {
-                    switch (seg.type_spec) {
-                        .default, .integer, .float => {},
-                        .string, .utf8, .utf16, .utf32 => {
-                            try self.reportBinarySegmentRefusal(
-                                seg.span,
-                                try std.fmt.allocPrint(
-                                    self.allocator,
-                                    "a repeated binary segment of type `{s}` is not supported",
-                                    .{@tagName(seg.type_spec)},
-                                ),
-                                "matching this segment against its earlier occurrence needs a runtime content comparison; bind the two under different names and compare in a guard",
-                            );
-                            return error.BinaryPinUnsupportedSegment;
-                        },
-                    }
+                    equality_op = binarySegmentEqualityOp(seg.type_spec);
                     const fresh_local = fresh_temps.get(repeat.binding_id) orelse {
                         try self.reportBinarySegmentRefusal(
                             seg.span,
@@ -11355,7 +11343,7 @@ pub const IrBuilder = struct {
                 try self.current_instrs.append(self.allocator, .{
                     .binary_op = .{
                         .dest = eq_local,
-                        .op = .eq,
+                        .op = equality_op,
                         .lhs = extract_dest.?,
                         .rhs = equality_rhs.?,
                         .result_type = .bool_type,
