@@ -2599,14 +2599,16 @@
        "d3d41b14b7c10b07c1652e6aa8b6b31a6b98ac80",
        "9bdc77fb736090f706dbb49f3fdc9ef3e90f5e01",
        "bb0463abd08f6a3b75541deb18e42aec5ffae33b",
-       "f13f5a23ce388656a4ebbaeb08da3051085cf35b"
+       "f13f5a23ce388656a4ebbaeb08da3051085cf35b",
+       "d1f32564319aeef6bfa941aba6911f6cf04231e1",
+       "e0fc430f4c921f8cf102c1eb5587865478688d76"
       ],
       "fork_commits": [],
       "dependency_commits": [
        "261f1f9ed02d1d0523ad713571984c7861de404d"
       ],
       "atomicity": "implementation checkpoint: the TypeChecker consumed collector pattern provenance (with the discard repair pair), then the collector gained source-position reference occurrences with a complete expression walk, then HIR/IR/monomorphize consumed canonical identity for storage, captures, references, totality, and clone paths. The unnamed tip commit repairs the fallout the full suite surfaced: single-owner impl collection, staged-refresh supersede with scope retirement, hygiene-candidate exclusion of empty scope sets, direct-bind type-var annotation recording, and provenance-complete unit-test harnesses. No Zig fork source changed.",
-      "compatibility_state": "implementation_green_on_focused_suites (19 collector/scope, 22 typechecker/hir identity, builder ctfe-manifest and memory-adapter, residualTopItems all pass; full zig build test re-run pending in this checkpoint; fiber stack-checking gate failures under baseline comparison)",
+      "compatibility_state": "implementation_green_on_full_suite_modulo_reconciliation (fork-zig `zig build test`: 4034/4045 passed, 8 skipped, 3 failed — the stale pre-reconciliation ledger gate now green standalone, and the two direct-resolver contract tests updated to the hardened empty-set rule in e0fc430f; fiber stack-probing and -fstack-check steps require the fork zig driver binary — the stock asdf zig rejects aarch64 stack checking, verified environmental via the identical command red under asdf zig and green under the fork zig)",
       "summary": "Canonical identity consumption and pipeline repair. Source references resolve exclusively through collector-recorded occurrences (sequential rebinding can no longer select the newest same-named binding), compiler-internal locals are unreachable from occurrence-bearing source references, repeated binds and lexical pins are excluded from every optimized total-pattern gate, monomorphize clones preserve binding identity, impls are collected exactly once, staged refresh retires superseded scopes and supersedes occurrences, and empty scope sets no longer participate as hygiene candidates."
      }
     ],
