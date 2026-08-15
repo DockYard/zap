@@ -3055,6 +3055,12 @@ pub const HirBuilder = struct {
     family_to_group: std.AutoHashMap(scope_mod.FunctionFamilyId, u32),
     group_captures: std.AutoHashMap(u32, []const Capture),
     current_capture_map: std.AutoHashMap(scope_mod.BindingId, u32),
+    /// AST reference nodes minted by the HIR builder itself (synthetic
+    /// rescue re-raise, Callable receiver). ONLY these may resolve
+    /// through the compiler-internal local table: a source reference
+    /// that happens to share an internal spelling has no entry here and
+    /// can never reach compiler-internal storage.
+    synthetic_references: std.AutoHashMap(*const ast.Expr, void),
     current_capture_list: std.ArrayList(Capture),
     /// Maps type variable names to TypeIds within the current function clause,
     /// ensuring `a` in `fn foo(x :: a) -> a` refers to the same type variable.
@@ -3140,6 +3146,7 @@ pub const HirBuilder = struct {
             .family_to_group = std.AutoHashMap(scope_mod.FunctionFamilyId, u32).init(allocator),
             .group_captures = std.AutoHashMap(u32, []const Capture).init(allocator),
             .current_capture_map = std.AutoHashMap(scope_mod.BindingId, u32).init(allocator),
+            .synthetic_references = std.AutoHashMap(*const ast.Expr, void).init(allocator),
             .current_capture_list = .empty,
             .hir_type_var_scope = std.StringHashMap(types_mod.TypeId).init(allocator),
             .allow_external_static_references = false,
@@ -3151,6 +3158,7 @@ pub const HirBuilder = struct {
         self.family_to_group.deinit();
         self.group_captures.deinit();
         self.current_capture_map.deinit();
+        self.synthetic_references.deinit();
         self.current_capture_list.deinit(self.allocator);
         self.current_assignment_bindings.deinit(self.allocator);
         self.current_internal_bindings.deinit(self.allocator);
@@ -3492,12 +3500,7 @@ pub const HirBuilder = struct {
         const resolved_typ = self.type_store.getType(resolved_type);
         if (resolved_typ != .function) return resolved_type;
         if (resolved_typ.function.effect_var != null) return resolved_type;
-        const bind_name = switch (param.pattern.*) {
-            .bind => |b| b.name,
-            else => return resolved_type,
-        };
-        const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
-        const bid = self.graph.resolveBindingHygienic(scope_id, bind_name, param.pattern.bind.meta.scopes) orelse return resolved_type;
+        const bid = self.directParamPatternBinding(param) orelse return resolved_type;
         const binding = self.graph.bindings.items[bid];
         const prov = binding.type_id orelse return resolved_type;
         const recorded_typ = self.type_store.getType(prov.type_id);
@@ -3506,6 +3509,26 @@ pub const HirBuilder = struct {
         if (recorded_typ.function.return_type != resolved_typ.function.return_type) return resolved_type;
         if (!std.mem.eql(types_mod.TypeId, recorded_typ.function.params, resolved_typ.function.params)) return resolved_type;
         return prov.type_id;
+    }
+
+    /// Canonical identity of a direct-bind parameter, taken from the
+    /// collector's pattern occurrence — never from the completed scope
+    /// map, whose entry for the parameter's name is overwritten by any
+    /// later same-named body rebinding. Null for compound patterns,
+    /// discards, and parameters outside collection (no occurrence).
+    fn directParamPatternBinding(self: *const HirBuilder, param: ast.Param) ?scope_mod.BindingId {
+        const occurrence = self.graph.patternOccurrence(param.pattern) orelse return null;
+        return switch (occurrence) {
+            .fresh_bind => |binding_id| binding_id,
+            .repeated_bind, .lexical_pin, .discard => null,
+        };
+    }
+
+    /// Mark a reference node as minted by the HIR builder itself,
+    /// authorizing it to resolve through the compiler-internal local
+    /// table. Source references are never registered.
+    fn registerSyntheticReference(self: *HirBuilder, reference: *const ast.Expr) !void {
+        try self.synthetic_references.put(reference, {});
     }
 
     /// Type of a compiler-generated reference resolved exclusively through
@@ -3968,12 +3991,9 @@ pub const HirBuilder = struct {
         const ownerships = try self.allocator.alloc(Ownership, clause.params.len);
         for (clause.params, 0..) |param, idx| {
             ownerships[idx] = blk: {
-                if (param.pattern.* == .bind) {
-                    const clause_scope = self.graph.resolveClauseScope(clause.meta) orelse clause.meta.scope_id;
-                    if (self.graph.resolveBindingHygienic(clause_scope, param.pattern.bind.name, param.pattern.bind.meta.scopes)) |binding_id| {
-                        if (self.graph.bindings.items[binding_id].type_id) |prov| {
-                            break :blk self.resolveParamOwnership(param, prov.type_id);
-                        }
+                if (self.directParamPatternBinding(param)) |binding_id| {
+                    if (self.graph.bindings.items[binding_id].type_id) |prov| {
+                        break :blk self.resolveParamOwnership(param, prov.type_id);
                     }
                 }
                 if (param.type_annotation) |ann| {
@@ -4043,12 +4063,9 @@ pub const HirBuilder = struct {
         const param_types = try self.allocator.alloc(types_mod.TypeId, clause.params.len);
         for (clause.params, 0..) |param, idx| {
             param_types[idx] = blk: {
-                if (param.pattern.* == .bind) {
-                    const clause_scope = self.graph.resolveClauseScope(clause.meta) orelse clause.meta.scope_id;
-                    if (self.graph.resolveBindingHygienic(clause_scope, param.pattern.bind.name, param.pattern.bind.meta.scopes)) |binding_id| {
-                        if (self.graph.bindings.items[binding_id].type_id) |prov| {
-                            break :blk prov.type_id;
-                        }
+                if (self.directParamPatternBinding(param)) |binding_id| {
+                    if (self.graph.bindings.items[binding_id].type_id) |prov| {
+                        break :blk prov.type_id;
                     }
                 }
                 if (param.type_annotation) |ann| {
@@ -4177,11 +4194,8 @@ pub const HirBuilder = struct {
         const param_ownerships_explicit = try self.allocator.alloc(bool, clause.params.len);
         for (clause.params, 0..) |param, idx| {
             const param_type = blk: {
-                if (param.pattern.* == .bind) {
-                    const clause_scope = self.graph.resolveClauseScope(clause.meta) orelse clause.meta.scope_id;
-                    if (self.graph.resolveBindingHygienic(clause_scope, param.pattern.bind.name, param.pattern.bind.meta.scopes)) |binding_id| {
-                        if (self.graph.bindings.items[binding_id].type_id) |prov| break :blk prov.type_id;
-                    }
+                if (self.directParamPatternBinding(param)) |binding_id| {
+                    if (self.graph.bindings.items[binding_id].type_id) |prov| break :blk prov.type_id;
                 }
                 if (param.type_annotation) |ann| break :blk try self.resolveTypeExpr(ann);
                 break :blk types_mod.TypeStore.UNKNOWN;
@@ -4595,6 +4609,11 @@ pub const HirBuilder = struct {
     }
 
     fn captureIndexForBinding(self: *HirBuilder, binding_id: scope_mod.BindingId) !?u32 {
+        // No function root means no enclosing closure context: there is
+        // nothing to capture FROM. Fabricating a capture here would emit
+        // a `capture_get` into a plain function that reads a closure
+        // environment that does not exist.
+        if (self.current_function_root_scope == null) return null;
         const binding = self.graph.bindings.items[binding_id];
         if (self.isScopeWithinFunctionRoot(binding.scope_id)) return null;
 
@@ -4730,11 +4749,21 @@ pub const HirBuilder = struct {
                     });
                 }
                 const capture_index: u32 = @intCast(self.current_capture_list.items.len);
+                // The capture carries the binding's recorded ownership —
+                // a hardcoded `.shared` would silently downgrade a unique
+                // or borrowed value at the closure boundary. Mirrors
+                // `captureIndexForBinding`.
+                const graph_binding = self.graph.bindings.items[binding_id];
+                const capture_ownership = if (graph_binding.type_id) |prov| switch (prov.ownership) {
+                    .shared => Ownership.shared,
+                    .unique => Ownership.unique,
+                    .borrowed => Ownership.borrowed,
+                } else Ownership.shared;
                 try self.current_capture_list.append(self.allocator, .{
                     .binding_id = binding_id,
                     .name = binding.name,
                     .type_id = binding.type_id,
-                    .ownership = .shared,
+                    .ownership = capture_ownership,
                 });
                 try self.current_capture_map.put(binding_id, capture_index);
                 return try self.create(Expr, .{
@@ -6550,16 +6579,40 @@ pub const HirBuilder = struct {
                         if (try self.buildBindingReferenceById(binding_id, resolved_type, v.meta.span)) |ref| {
                             return ref;
                         }
+                        // A lexical occurrence inside a clause with NO live
+                        // storage is an extraction gap (today: a bind nested
+                        // beneath the first parameter-pattern level, which
+                        // the one-level extraction scans cannot reach).
+                        // Falling through would misresolve the local to a
+                        // same-named function or fabricate a capture; fail
+                        // closed with the precise cause instead.
+                        try self.errors.append(self.allocator, .{
+                            .message = try std.fmt.allocPrint(
+                                self.allocator,
+                                "nested pattern binding `{s}` has no extractable storage in this clause — binds nested beneath the first pattern level of a parameter are not supported yet",
+                                .{self.interner.get(v.name)},
+                            ),
+                            .span = v.meta.span,
+                            .label = "bound in a nested pattern position",
+                        });
+                        return try self.create(Expr, .{
+                            .kind = .nil_lit,
+                            .type_id = types_mod.TypeStore.UNKNOWN,
+                            .span = v.meta.span,
+                        });
                     }
-                } else if (try self.buildInternalBindingReference(
-                    v.name,
-                    self.resolveInternalBindingType(v.name) orelse types_mod.TypeStore.UNKNOWN,
-                    v.meta.span,
-                )) |internal_ref| {
-                    // Compiler-generated references carry no collector
+                } else if (self.synthetic_references.contains(expr)) {
+                    // Compiler-minted references carry no collector
                     // identity and resolve exclusively through the
-                    // internal-local table.
-                    return internal_ref;
+                    // internal-local table; unregistered spellings never
+                    // reach it.
+                    if (try self.buildInternalBindingReference(
+                        v.name,
+                        self.resolveInternalBindingType(v.name) orelse types_mod.TypeStore.UNKNOWN,
+                        v.meta.span,
+                    )) |internal_ref| {
+                        return internal_ref;
+                    }
                 }
                 if (self.resolveFunctionValueGroup(v.name)) |group_id| {
                     return try self.buildFunctionValueExpr(group_id, try self.resolveFunctionValueType(v.name), v.meta.span);
@@ -6973,13 +7026,15 @@ pub const HirBuilder = struct {
                                 callee_expr = binding_ref;
                                 break :blk .{ .closure = callee_expr.? };
                             }
-                        } else if (try self.buildInternalBindingReference(
-                            vr.name,
-                            self.resolveInternalBindingType(vr.name) orelse types_mod.TypeStore.UNKNOWN,
-                            vr.meta.span,
-                        )) |internal_ref| {
-                            callee_expr = internal_ref;
-                            break :blk .{ .closure = callee_expr.? };
+                        } else if (self.synthetic_references.contains(call.callee)) {
+                            if (try self.buildInternalBindingReference(
+                                vr.name,
+                                self.resolveInternalBindingType(vr.name) orelse types_mod.TypeStore.UNKNOWN,
+                                vr.meta.span,
+                            )) |internal_ref| {
+                                callee_expr = internal_ref;
+                                break :blk .{ .closure = callee_expr.? };
+                            }
                         }
                     }
                     const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
@@ -8298,6 +8353,7 @@ pub const HirBuilder = struct {
         const internal_ref = try self.create(ast.Expr, .{
             .var_ref = .{ .meta = meta, .name = internal_name },
         });
+        try self.registerSyntheticReference(internal_ref);
         const do_raise_call = try self.buildDoRaiseCallForReraise(internal_ref, meta);
         const raise_ast = try self.create(ast.Expr, .{
             .raise_expr = .{ .meta = meta, .value = do_raise_call },
@@ -10044,6 +10100,7 @@ pub const HirBuilder = struct {
         const recv_ref = try self.create(ast.Expr, .{
             .var_ref = .{ .meta = .{ .span = span }, .name = recv_name_id },
         });
+        try self.registerSyntheticReference(recv_ref);
         const inner_call_ast = try self.create(ast.Expr, .{
             .call = .{ .meta = .{ .span = span }, .callee = recv_ref, .args = call.args },
         });
@@ -10101,8 +10158,10 @@ pub const HirBuilder = struct {
         const callee_type_id: types_mod.TypeId = switch (call.callee.*) {
             .var_ref => |vr| if (self.graph.referenceOccurrence(call.callee)) |binding_id|
                 try self.resolveBindingTypeById(binding_id)
+            else if (self.synthetic_references.contains(call.callee))
+                self.resolveInternalBindingType(vr.name) orelse types_mod.TypeStore.UNKNOWN
             else
-                self.resolveInternalBindingType(vr.name) orelse types_mod.TypeStore.UNKNOWN,
+                types_mod.TypeStore.UNKNOWN,
             else => return null,
         };
         if (callee_type_id == types_mod.TypeStore.UNKNOWN) return null;
@@ -12465,6 +12524,209 @@ test "P0-07 unrecorded source references never resolve through the completed sco
     const lowered = try builder.buildExpr(&reference);
     try std.testing.expect(lowered.kind != .local_get);
     try std.testing.expect(lowered.kind != .param_get);
+}
+
+test "P0-07 unregistered internal-spelled references cannot reach internal storage" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const internal_name = try interner.intern("__err");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+    builder.current_clause_scope = try graph.createScope(graph.prelude_scope, .function);
+
+    // An error-pipe handler is being lowered: the compiler-internal
+    // `__err` local is live while SOURCE handler statements lower.
+    try builder.current_internal_bindings.append(allocator, .{
+        .name = internal_name,
+        .local_index = 9,
+        .type_id = types_mod.TypeStore.I64,
+    });
+
+    // A SOURCE reference spelled `__err` (no collector occurrence, and
+    // not minted by the builder) must not read the compiler-internal
+    // storage: compiler-internal values are not lexically addressable
+    // from source spelling.
+    const source_reference = ast.Expr{ .var_ref = .{
+        .meta = makeHirTestMeta(),
+        .name = internal_name,
+    } };
+    const lowered = try builder.buildExpr(&source_reference);
+    try std.testing.expect(lowered.kind != .local_get);
+
+    // The builder's own minted reference — registered as synthetic —
+    // resolves through the internal table.
+    const minted_reference = try builder.create(ast.Expr, .{ .var_ref = .{
+        .meta = makeHirTestMeta(),
+        .name = internal_name,
+    } });
+    try builder.registerSyntheticReference(minted_reference);
+    const minted_lowered = try builder.buildExpr(minted_reference);
+    try std.testing.expect(minted_lowered.kind == .local_get);
+    try std.testing.expectEqual(@as(u32, 9), minted_lowered.kind.local_get);
+}
+
+test "P0-07 parent capture adopts the binding's recorded ownership" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const parent_scope = try graph.createScope(graph.prelude_scope, .function);
+    const parent_binding = try graph.createBinding(
+        value_name,
+        parent_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    graph.bindings.items[parent_binding].type_id = .{
+        .type_id = types_mod.TypeStore.I64,
+        .ownership = .unique,
+        .source_span = makeHirTestMeta().span,
+    };
+
+    try builder.parent_assignment_bindings.append(allocator, .{
+        .binding_id = parent_binding,
+        .name = value_name,
+        .local_index = 4,
+        .type_id = types_mod.TypeStore.I64,
+    });
+
+    const reference = (try builder.buildBindingReferenceById(
+        parent_binding,
+        types_mod.TypeStore.I64,
+        makeHirTestMeta().span,
+    )) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(reference.kind == .capture_get);
+    try std.testing.expectEqual(@as(usize, 1), builder.current_capture_list.items.len);
+    // The capture must carry the binding's recorded ownership, not a
+    // hardcoded `.shared` that silently downgrades a unique value.
+    try std.testing.expectEqual(Ownership.unique, builder.current_capture_list.items[0].ownership);
+}
+
+test "P0-07 effect-polymorphic param preference consumes pattern occurrence identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const callback_name = try interner.intern("callback");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    builder.current_clause_scope = binding_scope;
+
+    const plain_function_type = try type_store.addType(.{ .function = .{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.NIL,
+    } });
+    const effect_var = try type_store.freshVar();
+    const polymorphic_function_type = try type_store.addType(.{ .function = .{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.NIL,
+        .effect_var = effect_var,
+    } });
+
+    // The parameter's canonical identity carries the effect-polymorphic
+    // provenance recorded by the type checker.
+    const parameter_binding = try graph.createBinding(
+        callback_name,
+        binding_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    graph.bindings.items[parameter_binding].type_id = .{
+        .type_id = polymorphic_function_type,
+        .source_span = makeHirTestMeta().span,
+    };
+    // A later same-named body rebinding overwrites the completed scope
+    // map with a binding that carries NO effect-polymorphic provenance,
+    // so a name-based lookup drops the effect variable.
+    _ = try graph.createBinding(
+        callback_name,
+        binding_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+
+    const parameter_pattern = ast.Pattern{ .bind = .{
+        .meta = makeHirTestMeta(),
+        .name = callback_name,
+    } };
+    try graph.recordPatternOccurrence(&parameter_pattern, .{ .fresh_bind = parameter_binding });
+    const param = ast.Param{
+        .meta = makeHirTestMeta(),
+        .pattern = &parameter_pattern,
+        .type_annotation = null,
+    };
+
+    try std.testing.expectEqual(
+        polymorphic_function_type,
+        builder.preferEffectPolymorphicParamType(param, plain_function_type),
+    );
+}
+
+test "P0-07 nested parameter binds fail closed instead of fabricating captures" {
+    const source =
+        \\pub struct Test {
+        \\  pub fn deep({{x}} :: {{i64}}) -> i64 {
+        \\    x
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var type_store = try types_mod.TypeStore.init(alloc, parser.interner);
+    defer type_store.deinit();
+
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, &type_store);
+    defer builder.deinit();
+    _ = try builder.buildProgram(&program);
+
+    // A bind nested beneath the first pattern level has no extraction
+    // storage; before this diagnostic the body reference fell through to
+    // the closure-capture path and silently emitted `capture_get` in a
+    // plain function. The clause must fail closed instead.
+    var found_diagnostic = false;
+    for (builder.errors.items) |err| {
+        if (std.mem.indexOf(u8, err.message, "nested pattern binding") != null) {
+            found_diagnostic = true;
+        }
+    }
+    try std.testing.expect(found_diagnostic);
 }
 
 test "HIR build simple function" {
