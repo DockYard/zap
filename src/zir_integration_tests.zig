@@ -8965,6 +8965,61 @@ test "P0-07: an unbound pin in a function-head pattern renders a source diagnost
 }
 
 // ============================================================
+// P0-07 assignment-destructure equality is enforced at run time
+// (security remediation Wave 4)
+//
+// `{x, x} = pair` binds one canonical binding twice, so the two positions
+// carry a match obligation between them — not a rebind that lets the
+// second value win. Two halves of this are already proven elsewhere:
+// `src/hir.zig` proves the equality check is EMITTED, and
+// `test/pattern_matching_test.zap` proves the equal case yields the shared
+// value. Neither can observe the UNEQUAL case, and that is the half a
+// silent rebind would break.
+//
+// It is asserted here rather than under `test/` because the failure is
+// only observable as a process outcome. A failed destructure aborts with
+// `match_error`, which `try`/`rescue` does not catch; the abort is also
+// not contained per-process, so a child spawned by a Zest parent cannot
+// report it back through `Process.await_signal` either — it takes the
+// whole runtime down with it.
+//
+// The markers on both sides of the destructure are what make the cell
+// discriminating. A silent rebind prints both, plus whichever of the two
+// values won the binding, and exits 0; enforcement prints only the first
+// and dies nonzero naming the fault.
+// ============================================================
+
+test "P0-07: an unequal repeated assignment aborts instead of rebinding" {
+    var result = try compileAndRun(
+        \\pub struct TestProg {
+        \\  fn assign_dup(pair :: {i64, i64}) -> i64 {
+        \\    {x, x} = pair
+        \\    x
+        \\  }
+        \\
+        \\  pub fn main() -> u8 {
+        \\    IO.puts("before")
+        \\    bound = assign_dup({4, 5})
+        \\    IO.puts("after")
+        \\    IO.puts(Integer.to_string(bound))
+        \\    0
+        \\  }
+        \\}
+    );
+    defer result.deinit();
+
+    try std.testing.expectEqualStrings("before\n", result.stdout);
+    try std.testing.expect(result.exit_code != 0);
+    if (std.mem.indexOf(u8, result.stderr, "match_error") == null) {
+        std.debug.print(
+            "\n=== MISSING match_error ===\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+            .{ result.stdout, result.stderr },
+        );
+        return error.Unexpected;
+    }
+}
+
+// ============================================================
 // P0-07 binary-pattern lowering — no silent struct drop
 // (security remediation Wave 4, security-critic must-fix INV-5)
 //
