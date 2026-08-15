@@ -506,6 +506,32 @@ pub struct PatternMatchingTest {
     }
   }
 
+  describe("a case guard reads its parameter, not the scrutinee (P0-07 R2-F8)") {
+    # A case expression numbers its scrutinees from zero, and a guard
+    # expression numbers its parameters from zero. Resolving a guard's
+    # parameter reference against the scrutinee numbering first makes a
+    # guard silently read the value being matched instead of the value it
+    # names. Every assertion below is the exact inverse of the answer the
+    # guard produced before the two numberings were separated.
+    test("the case scrutinee does not shadow the first parameter") {
+      assert(bool_gate(true, false) == :yes)
+    }
+
+    test("the case scrutinee does not shadow the first parameter, inverted") {
+      assert(bool_gate(false, true) == :no)
+    }
+
+    # Destructuring the scrutinee mints further scrutinee numbers, so the
+    # collision is not confined to the first parameter.
+    test("a destructured element does not shadow the second parameter") {
+      assert(tuple_gate(0, true, {false, 7}) == :yes)
+    }
+
+    test("a destructured element does not shadow the second parameter, inverted") {
+      assert(tuple_gate(0, false, {true, 7}) == :no)
+    }
+  }
+
   # ---- P0-07 fixtures ----
 
   # The canonical outer-scope pin: `expected` is a trusted outer
@@ -626,5 +652,24 @@ pub struct PatternMatchingTest {
 
   fn head_unify(_ :: i64, _ :: i64) -> Atom {
     :distinct
+  }
+
+  # R2-F8 fixtures. `flag` is the value the guard names; the case
+  # scrutinee is deliberately the same type so a misresolution produces a
+  # wrong answer instead of a type error.
+  fn bool_gate(flag :: Bool, supplied :: Bool) -> Atom {
+    case supplied {
+      x if flag -> :yes
+      _ -> :no
+    }
+  }
+
+  # `pad` pushes `flag` to the second parameter, and destructuring the
+  # scrutinee mints the scrutinee number that would collide with it.
+  fn tuple_gate(pad :: i64, flag :: Bool, pair :: {Bool, i64}) -> Atom {
+    case pair {
+      {a, b} if flag -> :yes
+      _ -> :no
+    }
   }
 }
