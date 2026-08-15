@@ -178,10 +178,10 @@ pub struct BinaryPatternTest {
   #
   # A parameter pattern may pin an EARLIER parameter of the same
   # clause. The pin's comparison value is resolved once, when the
-  # pattern is compiled, from the canonical binding's storage; the
-  # clause publishes its parameter identities only after every
-  # parameter pattern is compiled, so the pin against parameter 0 sees
-  # no parameter at all and the segment lowering refuses it.
+  # pattern is compiled, from the canonical binding's storage, so the
+  # clause must publish each parameter's identity as that parameter is
+  # compiled rather than after the whole head is. Parameter N reaches
+  # parameters 0..N-1 only: never itself, never one to its right.
   # ============================================================
 
   describe("a function-head binary segment can pin an earlier parameter (P0-07)") {
@@ -203,7 +203,71 @@ pub struct BinaryPatternTest {
     }
   }
 
+  # ============================================================
+  # P0-07 - a slice-typed binary segment compared by CONTENT
+  #
+  # A pinned or repeated segment whose type is `String` holds bytes,
+  # not a number. Deciding it needs a length-then-bytes comparison of
+  # the two slices; a numeric compare of whatever the two slices are
+  # represented by would decide identity, not equality.
+  # ============================================================
+
+  describe("a slice-typed binary segment is compared by content (P0-07)") {
+    test("a prefix equal to the pinned string matches the arm") {
+      assert(prefix_pin("AB", "ABCD") == :allow)
+    }
+
+    test("a prefix different from the pinned string falls through") {
+      assert(prefix_pin("AB", "XYCD") == :deny)
+    }
+
+    test("equal content built separately still matches") {
+      # Neither slice is the other: `expected` is assembled at runtime
+      # and `data` is a literal, so a representation compare decides
+      # :deny here while a content compare decides :allow.
+      assert(prefix_pin("A" <> "B", "ABCD") == :allow)
+    }
+
+    test("a pinned string longer than the segment never matches") {
+      # The segment is exactly two bytes wide, so a three-byte pinned
+      # value cannot equal it. A comparison that only checked the
+      # leading bytes would wrongly allow this.
+      assert(prefix_pin("ABC", "ABCD") == :deny)
+    }
+
+    test("a pinned string shorter than the segment never matches") {
+      assert(prefix_pin("A", "ABCD") == :deny)
+    }
+
+    test("a binary too short for the segment fails the structural shape") {
+      assert(prefix_pin("AB", "A") == :deny)
+    }
+
+    test("a repeated slice segment must match its earlier occurrence") {
+      assert(repeated_prefix("ABABzz") == :allow)
+      assert(repeated_prefix("ABCDzz") == :deny)
+    }
+  }
+
   # --- Binary pattern helpers ---
+
+  # P0-07 shape C: the pinned segment is slice-typed, so deciding it is
+  # a content comparison of two byte ranges.
+  fn prefix_pin(expected :: String, data :: String) -> Atom {
+    case data {
+      <<^expected::String-size(2), _rest::String>> -> :allow
+      _ -> :deny
+    }
+  }
+
+  # The same content comparison, reached through a repeated name rather
+  # than a pin: the second `pair` must equal the first.
+  fn repeated_prefix(data :: String) -> Atom {
+    case data {
+      <<pair::String-size(2), pair::String-size(2), _rest::String>> -> :allow
+      _ -> :deny
+    }
+  }
 
   # P0-07 shape B: the pin names `expected`, an earlier parameter of the
   # same clause. Its comparison value is that parameter's argument.
