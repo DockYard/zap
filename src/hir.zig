@@ -1603,25 +1603,23 @@ fn compileTaggedVariantSwitch(
         });
     }
 
-    // Default: only the wildcard rows survive (no variant constructor).
+    // Default: every non-variant-constructor row — wildcards, pins,
+    // repeated binds — with the column INTACT (see the tuple compiler's
+    // fallback for the rationale).
     var default_rows: std.ArrayList(PatternRow) = .empty;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
-        if (!isWildcardPattern(row.patterns[0])) continue;
-        const tail = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-        try default_rows.append(allocator, .{
-            .patterns = tail,
-            .body_index = row.body_index,
-            .guard = row.guard,
-        });
+        const pat = row.patterns[0];
+        if (!isWildcardPattern(pat) and pat.?.* == .tagged_variant_match) continue;
+        try default_rows.append(allocator, row);
     }
     const default_decision = try compilePatternMatrixWithBindings(
         allocator,
         .{
             .rows = try default_rows.toOwnedSlice(allocator),
-            .column_count = @intCast(remaining_scrutinees.len),
+            .column_count = matrix.column_count,
         },
-        remaining_scrutinees,
+        scrutinee_ids,
         next_id,
         bound_scrutinees,
     );
@@ -1706,14 +1704,15 @@ fn compileStructFields(
                 .body_index = row.body_index,
                 .guard = row.guard,
             });
-            try failure_rows.append(allocator, .{
-                .patterns = tail,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+            try failure_rows.append(allocator, row);
             continue;
         }
-        if (head.?.* != .struct_match) continue;
+        if (head.?.* != .struct_match) {
+            // Pins, repeated binds, and other shapes keep their own test
+            // on the shape-mismatch path, column intact.
+            try failure_rows.append(allocator, row);
+            continue;
+        }
         const sm = head.?.struct_match;
         var new_pats: std.ArrayList(?*const MatchPattern) = .empty;
         for (field_names.items) |fname| {
@@ -1748,9 +1747,9 @@ fn compileStructFields(
         allocator,
         .{
             .rows = try failure_rows.toOwnedSlice(allocator),
-            .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
+            .column_count = matrix.column_count,
         },
-        remaining_scrutinees,
+        scrutinee_ids,
         next_id,
         bound_scrutinees,
     );
@@ -1871,14 +1870,15 @@ fn compileMapFields(
                 .body_index = row.body_index,
                 .guard = row.guard,
             });
-            try failure_rows.append(allocator, .{
-                .patterns = tail,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+            try failure_rows.append(allocator, row);
             continue;
         }
-        if (head.?.* != .map_match) continue;
+        if (head.?.* != .map_match) {
+            // Pins, repeated binds, and other shapes keep their own test
+            // on the shape-mismatch path, column intact.
+            try failure_rows.append(allocator, row);
+            continue;
+        }
         const mm = head.?.map_match;
         var new_pats: std.ArrayList(?*const MatchPattern) = .empty;
         for (keys.items) |k| {
@@ -1913,9 +1913,9 @@ fn compileMapFields(
         allocator,
         .{
             .rows = try failure_rows.toOwnedSlice(allocator),
-            .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
+            .column_count = matrix.column_count,
         },
-        remaining_scrutinees,
+        scrutinee_ids,
         next_id,
         bound_scrutinees,
     );
@@ -2065,9 +2065,26 @@ fn compileAtomSwitch(
     next_id: *u32,
     bound_scrutinees: *BoundScrutinees,
 ) anyerror!*const Decision {
-    // Collect distinct atom values
-    var distinct_atoms: std.ArrayList(ast.StringId) = .empty;
+    // Same prefix rule as the literal switch: the switch consumes only
+    // the maximal LEADING run of atom-literal and wildcard rows. Rows
+    // from the first other-constraint row (a pin, a repeated bind,
+    // another shape) onward carry into every case and into the default
+    // with the column INTACT, so they keep their own tests on every
+    // path instead of being silently dropped.
+    var prefix_len: usize = 0;
     for (matrix.rows) |row| {
+        if (row.patterns.len == 0) break;
+        const pat = row.patterns[0];
+        if (isWildcardPattern(pat) or (pat.?.* == .literal and pat.?.literal == .atom)) {
+            prefix_len += 1;
+        } else break;
+    }
+    const prefix_rows = matrix.rows[0..prefix_len];
+    const suffix_rows = matrix.rows[prefix_len..];
+
+    // Collect distinct atom values from the prefix only.
+    var distinct_atoms: std.ArrayList(ast.StringId) = .empty;
+    for (prefix_rows) |row| {
         if (row.patterns.len == 0) continue;
         const pat = row.patterns[0];
         if (isWildcardPattern(pat)) continue;
@@ -2087,33 +2104,37 @@ fn compileAtomSwitch(
     }
 
     var switch_cases: std.ArrayList(SwitchCase) = .empty;
+    const proven_wildcard = try allocator.create(MatchPattern);
+    proven_wildcard.* = .wildcard;
     for (distinct_atoms.items) |atom_id| {
         var sub_rows: std.ArrayList(PatternRow) = .empty;
-        for (matrix.rows) |row| {
+        for (prefix_rows) |row| {
             if (row.patterns.len == 0) continue;
             const pat = row.patterns[0];
             if (isWildcardPattern(pat)) {
-                const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-                try sub_rows.append(allocator, .{
-                    .patterns = new_pats,
-                    .body_index = row.body_index,
-                    .guard = row.guard,
-                });
+                try sub_rows.append(allocator, row);
             } else if (pat.?.* == .literal and pat.?.literal == .atom and pat.?.literal.atom == atom_id) {
-                const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
+                // The atom is PROVEN on this case branch: rewrite the
+                // column to a wildcard so the sub-matrix keeps a uniform
+                // column count with the appended suffix rows.
+                const rewritten = try allocator.alloc(?*const MatchPattern, row.patterns.len);
+                @memcpy(rewritten, row.patterns);
+                rewritten[0] = proven_wildcard;
                 try sub_rows.append(allocator, .{
-                    .patterns = new_pats,
+                    .patterns = rewritten,
                     .body_index = row.body_index,
                     .guard = row.guard,
                 });
             }
         }
+        for (suffix_rows) |row| {
+            try sub_rows.append(allocator, row);
+        }
 
-        const new_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
         const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try sub_rows.toOwnedSlice(allocator),
-            .column_count = matrix.column_count - 1,
-        }, new_scrutinees, next_id, bound_scrutinees);
+            .column_count = matrix.column_count,
+        }, scrutinee_ids, next_id, bound_scrutinees);
 
         try switch_cases.append(allocator, .{
             .tag = atom_id,
@@ -2122,25 +2143,22 @@ fn compileAtomSwitch(
         });
     }
 
-    // Default
+    // Default: prefix wildcard rows plus every suffix row, in original
+    // order, column intact.
     var default_rows: std.ArrayList(PatternRow) = .empty;
-    for (matrix.rows) |row| {
+    for (prefix_rows) |row| {
         if (row.patterns.len == 0) continue;
-        const pat = row.patterns[0];
-        if (isWildcardPattern(pat)) {
-            const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try default_rows.append(allocator, .{
-                .patterns = new_pats,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+        if (isWildcardPattern(row.patterns[0])) {
+            try default_rows.append(allocator, row);
         }
     }
-    const new_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
+    for (suffix_rows) |row| {
+        try default_rows.append(allocator, row);
+    }
     const default_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try default_rows.toOwnedSlice(allocator),
-        .column_count = matrix.column_count - 1,
-    }, new_scrutinees, next_id, bound_scrutinees);
+        .column_count = matrix.column_count,
+    }, scrutinee_ids, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
     d.* = .{ .switch_tag = .{
@@ -2322,28 +2340,25 @@ fn compileTupleCheck(
     // Sort arities ascending so we test smallest first
     std.sort.pdq(u32, arities.items, {}, std.sort.asc(u32));
 
-    // Build wildcard-only failure base
-    const remaining_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
-    var wildcard_rows: std.ArrayList(PatternRow) = .empty;
+    // Failure base: every row whose column is NOT a tuple constructor —
+    // wildcards, pins, repeated binds — with the column INTACT, so an
+    // equality-constrained row that follows the tuple rows keeps its own
+    // test on the shape-mismatch path instead of being silently dropped.
+    var fallback_rows: std.ArrayList(PatternRow) = .empty;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
         const pat = row.patterns[0];
-        if (isWildcardPattern(pat)) {
-            const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try wildcard_rows.append(allocator, .{
-                .patterns = new_pats,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+        if (isWildcardPattern(pat) or pat.?.* != .tuple) {
+            try fallback_rows.append(allocator, row);
         }
     }
 
     var current_failure: *const Decision = undefined;
-    if (wildcard_rows.items.len > 0) {
+    if (fallback_rows.items.len > 0) {
         current_failure = try compilePatternMatrixWithBindings(allocator, .{
-            .rows = try wildcard_rows.toOwnedSlice(allocator),
-            .column_count = matrix.column_count - 1,
-        }, remaining_scrutinees, next_id, bound_scrutinees);
+            .rows = try fallback_rows.toOwnedSlice(allocator),
+            .column_count = matrix.column_count,
+        }, scrutinee_ids, next_id, bound_scrutinees);
     } else {
         const f = try allocator.create(Decision);
         f.* = .failure;
@@ -2464,19 +2479,20 @@ fn compileListCheck(
 
     const remaining_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
 
-    // Build wildcard failure base
-    var wildcard_rows: std.ArrayList(PatternRow) = .empty;
+    // Failure base: every non-list-constructor row, column intact (see
+    // the tuple compiler's fallback for the rationale).
+    var fallback_rows: std.ArrayList(PatternRow) = .empty;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
-        if (isWildcardPattern(row.patterns[0])) {
-            const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try wildcard_rows.append(allocator, .{ .patterns = new_pats, .body_index = row.body_index, .guard = row.guard });
+        const pat = row.patterns[0];
+        if (isWildcardPattern(pat) or pat.?.* != .list) {
+            try fallback_rows.append(allocator, row);
         }
     }
     var current_failure = try compilePatternMatrixWithBindings(allocator, .{
-        .rows = try wildcard_rows.toOwnedSlice(allocator),
-        .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
-    }, remaining_scrutinees, next_id, bound_scrutinees);
+        .rows = try fallback_rows.toOwnedSlice(allocator),
+        .column_count = matrix.column_count,
+    }, scrutinee_ids, next_id, bound_scrutinees);
 
     // For each unique length, build a check_list node
     var i: usize = lengths.items.len;
@@ -2637,9 +2653,17 @@ fn compileListConsCheck(
         if (row.patterns.len == 0) continue;
         const pat = row.patterns[0];
         if (isWildcardPattern(pat)) {
-            try failure_rows.append(allocator, .{ .patterns = row.patterns, .body_index = row.body_index, .guard = row.guard });
-        } else if (pat.?.* == .list and pat.?.list.len < head_count) {
-            try failure_rows.append(allocator, .{ .patterns = row.patterns, .body_index = row.body_index, .guard = row.guard });
+            try failure_rows.append(allocator, row);
+        } else if (pat.?.* == .list_cons) {
+            // A cons row requires at least `head_count` elements (the
+            // minimum across cons rows) and cannot match the short list.
+        } else if (pat.?.* == .list and pat.?.list.len >= head_count) {
+            // A fixed-length row at least as long as the peel cannot
+            // match the short list either.
+        } else {
+            // Shorter fixed-length rows, pins, repeated binds, and other
+            // shapes keep their own test on the short-list path.
+            try failure_rows.append(allocator, row);
         }
     }
     const failure = try compilePatternMatrixWithBindings(allocator, .{
@@ -2746,29 +2770,23 @@ fn compileBinaryCheck(
 ) anyerror!*const Decision {
     const remaining_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
 
-    // Wildcard rows form the terminal failure: when no binary pattern
-    // matches, fall through to wildcard-only matrix (which may itself
-    // contain further constructors on remaining columns).
-    var wildcard_rows: std.ArrayList(PatternRow) = .empty;
+    // Failure base: every non-binary-constructor row, column intact (see
+    // the tuple compiler's fallback for the rationale).
+    var fallback_rows: std.ArrayList(PatternRow) = .empty;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
         const pat = row.patterns[0];
-        if (isWildcardPattern(pat)) {
-            const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try wildcard_rows.append(allocator, .{
-                .patterns = new_pats,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+        if (isWildcardPattern(pat) or pat.?.* != .binary_match) {
+            try fallback_rows.append(allocator, row);
         }
     }
 
     const wildcard_failure: *const Decision = blk: {
-        if (wildcard_rows.items.len > 0) {
+        if (fallback_rows.items.len > 0) {
             break :blk try compilePatternMatrixWithBindings(allocator, .{
-                .rows = try wildcard_rows.toOwnedSlice(allocator),
-                .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
-            }, remaining_scrutinees, next_id, bound_scrutinees);
+                .rows = try fallback_rows.toOwnedSlice(allocator),
+                .column_count = matrix.column_count,
+            }, scrutinee_ids, next_id, bound_scrutinees);
         }
         const f = try allocator.create(Decision);
         f.* = .failure;
@@ -12783,6 +12801,155 @@ test "P0-07 out-of-matrix pins load from attached storage" {
     try std.testing.expect(load.storage == storage_expr);
     try std.testing.expect(load.scrutinee_id >= 50);
     try std.testing.expect(load.next.* == .guard);
+}
+
+test "P0-07 atom switch keeps pin rows reachable on every path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Row order: atom literal first, pin second, wildcard last. The pin
+    // row must stay reachable both when the scrutinee equals the atom
+    // (pin may equal it too — but the literal row wins first-match) and
+    // on the default path.
+    const atom_lit = try allocator.create(MatchPattern);
+    atom_lit.* = .{ .literal = .{ .atom = 7 } };
+    const storage_expr = try allocator.create(Expr);
+    storage_expr.* = .{
+        .kind = .{ .local_get = 6 },
+        .type_id = types_mod.TypeStore.UNKNOWN,
+        .span = .{ .start = 0, .end = 0 },
+    };
+    const pin = try allocator.create(MatchPattern);
+    pin.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 300, .storage = storage_expr } };
+    const wild = try allocator.create(MatchPattern);
+    wild.* = .wildcard;
+
+    const row0 = [_]?*const MatchPattern{atom_lit};
+    const row1 = [_]?*const MatchPattern{pin};
+    const row2 = [_]?*const MatchPattern{wild};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row0, .body_index = 0, .guard = null },
+        .{ .patterns = &row1, .body_index = 1, .guard = null },
+        .{ .patterns = &row2, .body_index = 2, .guard = null },
+    };
+
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1 },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    var reachable = std.AutoHashMap(u32, void).init(allocator);
+    try collectAllReachableBodies(decision, &reachable);
+    try std.testing.expect(reachable.contains(0));
+    try std.testing.expect(reachable.contains(1));
+    try std.testing.expect(reachable.contains(2));
+}
+
+test "P0-07 tuple check keeps pin rows reachable on the default path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // Row order: tuple shape first, whole-value pin second, wildcard
+    // last. A scrutinee that fails the tuple test (or its elements) must
+    // still run the pin's equality before falling to the wildcard.
+    const int_lit = try allocator.create(MatchPattern);
+    int_lit.* = .{ .literal = .{ .int = 3 } };
+    const elems = [_]*const MatchPattern{int_lit};
+    const tuple_pat = try allocator.create(MatchPattern);
+    tuple_pat.* = .{ .tuple = &elems };
+
+    const storage_expr = try allocator.create(Expr);
+    storage_expr.* = .{
+        .kind = .{ .local_get = 6 },
+        .type_id = types_mod.TypeStore.UNKNOWN,
+        .span = .{ .start = 0, .end = 0 },
+    };
+    const pin = try allocator.create(MatchPattern);
+    pin.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 300, .storage = storage_expr } };
+    const wild = try allocator.create(MatchPattern);
+    wild.* = .wildcard;
+
+    const row0 = [_]?*const MatchPattern{tuple_pat};
+    const row1 = [_]?*const MatchPattern{pin};
+    const row2 = [_]?*const MatchPattern{wild};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row0, .body_index = 0, .guard = null },
+        .{ .patterns = &row1, .body_index = 1, .guard = null },
+        .{ .patterns = &row2, .body_index = 2, .guard = null },
+    };
+
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1 },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    var reachable = std.AutoHashMap(u32, void).init(allocator);
+    try collectAllReachableBodies(decision, &reachable);
+    try std.testing.expect(reachable.contains(0));
+    try std.testing.expect(reachable.contains(1));
+    try std.testing.expect(reachable.contains(2));
+}
+
+/// Reachability walker covering every Decision variant. Distinct from
+/// `collectReachableBodies` (guard/bind-only) so shape-node tests do not
+/// silently accept an unexpected tree.
+fn collectAllReachableBodies(
+    decision: *const Decision,
+    reachable: *std.AutoHashMap(u32, void),
+) !void {
+    switch (decision.*) {
+        .success => |leaf| try reachable.put(leaf.body_index, {}),
+        .failure => {},
+        .guard => |node| {
+            try collectAllReachableBodies(node.success, reachable);
+            try collectAllReachableBodies(node.failure, reachable);
+        },
+        .bind => |node| try collectAllReachableBodies(node.next, reachable),
+        .pin_load => |node| try collectAllReachableBodies(node.next, reachable),
+        .switch_tag => |node| {
+            for (node.cases) |case| try collectAllReachableBodies(case.next, reachable);
+            try collectAllReachableBodies(node.default, reachable);
+        },
+        .switch_literal => |node| {
+            for (node.cases) |case| try collectAllReachableBodies(case.next, reachable);
+            try collectAllReachableBodies(node.default, reachable);
+        },
+        .check_tuple => |node| {
+            try collectAllReachableBodies(node.success, reachable);
+            try collectAllReachableBodies(node.failure, reachable);
+        },
+        .check_list => |node| {
+            try collectAllReachableBodies(node.success, reachable);
+            try collectAllReachableBodies(node.failure, reachable);
+        },
+        .check_list_cons => |node| {
+            try collectAllReachableBodies(node.success, reachable);
+            try collectAllReachableBodies(node.failure, reachable);
+        },
+        .check_binary => |node| {
+            try collectAllReachableBodies(node.success, reachable);
+            try collectAllReachableBodies(node.failure, reachable);
+        },
+        else => return error.UnexpectedDecisionShape,
+    }
 }
 
 test "P0-07 pin guards partition rows by exact binding identity" {
