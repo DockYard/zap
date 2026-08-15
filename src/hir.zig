@@ -1251,6 +1251,17 @@ fn compilePatternMatrixWithBindings(
     // later compile to equality checks against this exact scrutinee. Source
     // spelling is diagnostic metadata only: same-spelled shadowed bindings
     // must remain distinct entries.
+    //
+    // The map is deliberately SHARED across every row rather than scoped
+    // per row. The key is a collector-issued canonical BindingId, so two
+    // rows spelling the same name hold two distinct bindings in two
+    // distinct scopes and the key space is partitioned by construction:
+    // no row can observe another row's entry. Row isolation follows from
+    // identity, not from map lifetime. Clearing per row would add no
+    // safety and would instead mask a collision — and a collision here
+    // means canonical identity was already violated upstream, which must
+    // surface loudly rather than be absorbed at this seam. Pinned by
+    // "P0-07 distinct rows never share a binding identity" below.
     if (scrutinee_ids.len > 0) {
         for (matrix.rows) |row| {
             if (row.patterns.len == 0) continue;
@@ -13029,6 +13040,80 @@ test "P0-07 assignment destructure enforces repeated-bind equality" {
         }
     }
     try std.testing.expect(found_enforcement);
+}
+
+test "P0-07 distinct rows never share a binding identity" {
+    // `compilePatternMatrixWithBindings` threads ONE `bound_scrutinees`
+    // map through every row of a matrix. That sharing is only sound
+    // because rows cannot collide in its key space, and they cannot
+    // collide because the key is a collector-issued canonical BindingId
+    // rather than the source spelling. Two rows below deliberately spell
+    // the same name in the same column: if the collector ever issued a
+    // single id for both, one row's recorded scrutinee would silently
+    // answer the other row's equality check — the exact confusion the
+    // canonical-identity work exists to prevent.
+    const source =
+        \\pub struct Test {
+        \\  pub fn pick(pair :: {i64, i64}) -> i64 {
+        \\    case pair {
+        \\      {x, 1} -> x
+        \\      {x, 2} -> x
+        \\      _ -> 0
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var type_store = try types_mod.TypeStore.init(alloc, parser.interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, &type_store);
+    defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
+
+    var first_row: ?PatternBinding = null;
+    var second_row: ?PatternBinding = null;
+    for (hir_program.structs[0].functions[0].clauses[0].body.stmts) |stmt| {
+        if (stmt != .expr) continue;
+        if (stmt.expr.kind != .case) continue;
+        for (stmt.expr.kind.case.arms) |arm| {
+            const arm_pattern = arm.pattern orelse continue;
+            if (arm_pattern.* != .tuple) continue;
+            if (arm_pattern.tuple.len == 0) continue;
+            const leading = arm_pattern.tuple[0];
+            if (leading.* != .fresh_bind) continue;
+            if (first_row == null) {
+                first_row = leading.fresh_bind;
+            } else if (second_row == null) {
+                second_row = leading.fresh_bind;
+            }
+        }
+    }
+
+    // Both guards exist so the assertions below cannot pass vacuously: a
+    // fixture that stopped producing two binding rows would otherwise
+    // report success while proving nothing.
+    const earlier = first_row orelse return error.MissingFirstBindingRow;
+    const later = second_row orelse return error.MissingSecondBindingRow;
+
+    // Same spelling is the premise of the fixture, not an accident.
+    try std.testing.expectEqualStrings(
+        parser.interner.get(earlier.name),
+        parser.interner.get(later.name),
+    );
+    // Distinct identity is what partitions the shared map's key space.
+    try std.testing.expect(earlier.binding_id != later.binding_id);
 }
 
 test "P0-07 atom switch keeps pin rows reachable on every path" {
