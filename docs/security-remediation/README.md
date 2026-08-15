@@ -4,7 +4,7 @@ This directory is the repository-tracked control plane for Zap's whole-language 
 
 ## Current release posture
 
-The campaign is initialized, but no P0 program is closed by this documentation checkpoint. All 17 P0 programs remain release blockers with status `planned` in [`ledger.json`](ledger.json). Historical audit judgments establish the backlog and its initial severity; they are not remediation approval.
+Eight of the 17 P0 programs are `verified` in [`ledger.json`](ledger.json): P0-03, P0-08, P0-11, P0-12, P0-13, P0-14, P0-16, and P0-17. P0-07 is `implementing`, and the remaining eight are still `planned`. The P1-02-A prerequisite is also `verified`, but it is a P1 and is not counted among the 17. Every P0 that is not `verified` remains a release blocker. Historical audit judgments establish the backlog and its initial severity; they are not remediation approval, and a `verified` program is closed only for the exact commit set recorded against it.
 
 Until the applicable programs are `verified`, do not claim that Zap provides any of the following without a narrow qualification backed by current evidence:
 
@@ -52,21 +52,44 @@ The campaign forbids generated-Zig fallback, Zap-controlled source-text interpol
 | --- | --- | --- | --- | --- | --- | --- |
 | P0-01 | 4 | planned | P1-02-A | none | unreviewed | Specify explicit abortive CFG and ownership invariants. |
 | P0-02 | 5 | planned | P1-02-A, P1-PROG-03 | none | unreviewed | Specify sealed resources and producer-authoritative transport. |
-| P0-03 | 5 | planned | — | none | unreviewed | Commit original-domain index reproducers first. |
+| P0-03 | 5 | verified | — | P0-03-CS-04 | approved | Closed. Evidence: `evidence/P0-03.md`. |
 | P0-04 | 6 | planned | P1-PROG-04 | none | unreviewed | Specify scheduler provenance and transitive blocking effects. |
 | P0-05 | 4 | planned | P1-02-A | none | unreviewed | Specify one canonical ImplId and method-witness pipeline. |
 | P0-06 | 4 | planned | P1-02-A | none | unreviewed | Commit tuple-kind/arity extraction reproducers first. |
-| P0-07 | 4 | planned | P1-02-A | none | unreviewed | Specify BindingId and row-local proof propagation. |
-| P0-08 | 1 | planned | — | none | unreviewed | Design paired typed ZIR declaration APIs with no text coexistence. |
+| P0-07 | 4 | implementing | P1-02-A | P0-07-CS-05 | unreviewed | Migrate the free-text critic history into the structured critic fields, then run the full suite and flip to verified. |
+| P0-08 | 1 | verified | — | P0-08-CS-04 | approved | Closed. Evidence: `evidence/P0-08.md`. |
 | P0-09 | 5 | planned | P1-PROG-03 | none | unreviewed | Specify fail-closed root-provider admission. |
 | P0-10 | 5 | planned | P0-01, P1-05-F | none | unreviewed | Separate and sequence primitive sealing and proof-bearing reset. |
-| P0-11 | 1 | planned | — | none | unreviewed | Commit atom race/quota/OOM reproducers first. |
-| P0-12 | 1 | planned | — | none | unreviewed | Commit concurrent RuntimeInfo generation reproducers first. |
-| P0-13 | 1 | planned | — | none | unreviewed | Commit hostname boundary and producer-cap reproducers first. |
-| P0-14 | 5 | planned | — | none | unreviewed | Specify fork probing plus all-root build admission. |
+| P0-11 | 1 | verified | — | P0-11-CS-02 | approved | Closed. Evidence: `evidence/P0-11.md`. |
+| P0-12 | 1 | verified | — | P0-12-CS-02 | approved | Closed. Evidence: `evidence/P0-12.md`. |
+| P0-13 | 1 | verified | — | P0-13-CS-02 | approved | Closed. Evidence: `evidence/P0-13.md`. |
+| P0-14 | 5 | verified | — | P0-14-CS-21 | approved | Closed. Evidence: `evidence/P0-14.md`. |
 | P0-15 | 4 | planned | P1-02-A | none | unreviewed | Specify recursive TypeId-derived Term descriptors. |
-| P0-16 | 1 | planned | — | none | unreviewed | Freeze typed DNS/IP identity and path-policy corpus. |
-| P0-17 | 1 | planned | — | none | unreviewed | Commit exact-fit/one-byte-over flight reproducers first. |
+| P0-16 | 1 | verified | — | P0-16-CS-03 | approved | Closed. Evidence: `evidence/P0-16.md`. |
+| P0-17 | 1 | verified | — | P0-17-CS-02 | approved | Closed. Evidence: `evidence/P0-17.md`. |
+
+This table is derived from `ledger.json` and had drifted: it previously showed all seventeen programs as `planned` with no checkpoint, while the ledger recorded eight as `verified` and one as `implementing`. The ledger is authoritative whenever the two disagree; regenerate the Status, Checkpoint, and Critic gate columns from it rather than editing them by hand.
+
+## Campaign-discovered findings (`CD-NN`)
+
+Not every defect this campaign must fix came from the audit. Findings discovered while implementing a program are recorded in the same `ledger.json` `programs` array under a separate `CD-NN` namespace, chosen so they can never be confused with the audit's normalized `P0-NN`, `P1-NN-X`, and `P1-PROG-NN` identifiers.
+
+A `CD-NN` entry differs from an audit program in three deliberate ways:
+
+- **It carries no `audit_refs`.** The audit artifact is not tracked in this repository (`audit_source.repository_tracked` is `false`), and an audit identifier is never invented to fill a schema slot. An entry with no audit provenance says so by omitting the field.
+- **It records a `verification_state`** that separates what was re-read from source on the stated date from what is carried forward from an earlier session and has not been re-executed. A finding recorded from memory is labelled as such.
+- **It names a `relates_to` set** rather than claiming independence. Several `CD-NN` findings are expected to fold into an audit program once the overlap is confirmed; folding one in and retiring the `CD` entry is the preferred outcome, because the campaign tracks work once or not at all.
+
+`CD-NN` entries omit `branch_checkpoint` until work starts on them, and the commit-set gate skips programs that have none, so seeding a finding costs nothing at the gate.
+
+| ID | Relates to | Priority | Summary |
+| --- | --- | --- | --- |
+| CD-01 | P0-07, P1-02-A | P1 | Binary-segment size and extraction lookups scan every case arm, so one arm can be lowered against another arm's local. |
+| CD-02 | P0-07 | P2 | A pinned or repeated `utf8` segment is refused in the body-time walk as if it had been discarded. |
+| CD-03 | CD-01, P0-07 | P1 | A malformed ZIR local reference panics the fork in Sema instead of producing a diagnostic. |
+| CD-04 | P0-07 | P2 | The pin operator is legal in every pattern position except an assignment left-hand side. |
+| CD-05 | P0-01 | P1 | `match_error` aborts the whole runtime rather than terminating only the faulting process. |
+| CD-06 | P0-07 | P1 | Six pre-existing `test/*.zap` files fail without reporting a test summary. |
 
 ## Status vocabulary
 
