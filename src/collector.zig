@@ -94,6 +94,14 @@ pub const Collector = struct {
     /// to avoid injecting a self-import. Optional so unit tests that
     /// don't care about auto-import can pass null.
     kernel_name_id: ?ast.StringId,
+    /// True only while a staged refresh deliberately re-collects a
+    /// substituted declaration into this graph. Desugar reuses unchanged
+    /// subtrees of the expanded AST, so a re-collected declaration can
+    /// contain nodes that already carry occurrences from the superseded
+    /// walk; the refresh walk replaces those records. Outside refresh the
+    /// occurrence-conflict invariant stays fully strict — a conflict there
+    /// means two walks genuinely disagreed about the same generation.
+    occurrence_refresh: bool = false,
     pub const Error = struct {
         message: []const u8,
         span: ast.SourceSpan,
@@ -898,12 +906,26 @@ pub const Collector = struct {
     /// nodes. Incremental staged expansion reuses the surface graph from the
     /// raw AST, then substitutes cached expanded/desugared AST per struct; the
     /// graph must therefore be refreshed before type checking or HIR reads it.
+    ///
+    /// A family whose clause references already point at exactly the current
+    /// declarations is left untouched: re-collecting the same AST nodes into
+    /// the same graph would mint a second set of bindings for the same
+    /// pattern nodes and trip the occurrence-conflict invariant. Only
+    /// families whose declarations were actually substituted are refreshed,
+    /// and those carry fresh AST nodes with no recorded occurrences.
     pub fn refreshStructFunctionDeclarations(self: *Collector, program: *const ast.Program) !void {
         for (program.structs) |*mod| {
             const mod_scope = self.graph.findStructScope(mod.name) orelse continue;
 
-            var refreshed_keys = std.AutoHashMap(scope.FamilyKey, void).init(self.allocator);
-            defer refreshed_keys.deinit();
+            var current_decls = std.AutoHashMap(
+                scope.FamilyKey,
+                std.ArrayListUnmanaged(*const ast.FunctionDecl),
+            ).init(self.allocator);
+            defer {
+                var cleanup = current_decls.valueIterator();
+                while (cleanup.next()) |decl_list| decl_list.deinit(self.allocator);
+                current_decls.deinit();
+            }
 
             for (mod.items) |item| {
                 const func = switch (item) {
@@ -912,24 +934,72 @@ pub const Collector = struct {
                 };
                 const arity: u32 = if (func.clauses.len > 0) @intCast(func.clauses[0].params.len) else 0;
                 const key = scope.FamilyKey{ .name = func.name, .arity = arity };
-                const refreshed = try refreshed_keys.getOrPut(key);
-                if (refreshed.found_existing) continue;
-                if (self.graph.getScope(mod_scope).function_families.get(key)) |family_id| {
-                    self.graph.getFamilyMut(family_id).clauses.clearRetainingCapacity();
-                }
+                const entry = try current_decls.getOrPut(key);
+                if (!entry.found_existing) entry.value_ptr.* = .empty;
+                try entry.value_ptr.append(self.allocator, func);
             }
 
-            for (mod.items) |item| {
-                const func = switch (item) {
-                    .function, .priv_function => |decl| decl,
-                    else => continue,
-                };
-                try self.collectFunction(func, mod_scope);
+            var family_iter = current_decls.iterator();
+            while (family_iter.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const decls = entry.value_ptr.items;
+                if (self.graph.getScope(mod_scope).function_families.get(key)) |family_id| {
+                    if (familyClausesMatchDecls(self.graph.getFamily(family_id), decls)) continue;
+                    self.retireFamilyClauseScopes(family_id);
+                    self.graph.getFamilyMut(family_id).clauses.clearRetainingCapacity();
+                }
+                const previous_refresh = self.occurrence_refresh;
+                self.occurrence_refresh = true;
+                defer self.occurrence_refresh = previous_refresh;
+                for (decls) |func| {
+                    try self.collectFunction(func, mod_scope);
+                }
             }
         }
     }
 
+    /// Retire the function scopes of every clause a family currently
+    /// references. Called immediately before a staged refresh replaces the
+    /// family's declarations: the superseded walk's bindings must stop
+    /// being scope-set resolution candidates, otherwise the fresh walk's
+    /// identically-stamped re-collection ties with them and every
+    /// reference to those parameters goes ambiguous.
+    fn retireFamilyClauseScopes(self: *Collector, family_id: scope.FunctionFamilyId) void {
+        for (self.graph.getFamily(family_id).clauses.items) |clause_ref| {
+            if (clause_ref.clause_index >= clause_ref.decl.clauses.len) continue;
+            const old_scope = clause_ref.decl.clauses[clause_ref.clause_index].meta.scope_id;
+            // scope_id 0 is the prelude — the default for a clause that was
+            // never collected — and must never be retired.
+            if (old_scope != 0) self.graph.retireScope(old_scope);
+        }
+    }
+
+    /// Whether a function family's clause references are exactly the clauses
+    /// of `decls`, in declaration order — the "nothing was substituted" case
+    /// staged refresh must leave alone.
+    fn familyClausesMatchDecls(
+        family: *const scope.FunctionFamily,
+        decls: []const *const ast.FunctionDecl,
+    ) bool {
+        var clause_index: usize = 0;
+        for (decls) |decl| {
+            for (0..decl.clauses.len) |decl_clause_index| {
+                if (clause_index >= family.clauses.items.len) return false;
+                const clause_ref = family.clauses.items[clause_index];
+                if (clause_ref.decl != decl) return false;
+                if (clause_ref.clause_index != decl_clause_index) return false;
+                clause_index += 1;
+            }
+        }
+        return clause_index == family.clauses.items.len;
+    }
+
     pub fn refreshImplDeclaration(self: *Collector, impl_entry: *scope.ImplEntry, impl_d: *const ast.ImplDecl) !void {
+        // The impl was not substituted: the graph already references exactly
+        // this declaration, and re-collecting the same AST nodes would mint
+        // duplicate bindings for the same pattern nodes.
+        if (impl_entry.decl == impl_d) return;
+
         var old_family_ids: std.ArrayListUnmanaged(scope.FunctionFamilyId) = .empty;
         defer old_family_ids.deinit(self.allocator);
 
@@ -960,6 +1030,7 @@ pub const Collector = struct {
         }
 
         for (old_family_ids.items) |family_id| {
+            self.retireFamilyClauseScopes(family_id);
             self.graph.getFamilyMut(family_id).clauses.clearRetainingCapacity();
         }
         self.graph.getScopeMut(impl_entry.scope_id).function_families.clearRetainingCapacity();
@@ -968,6 +1039,9 @@ pub const Collector = struct {
         impl_entry.target_type = impl_d.target_type;
         impl_entry.decl = impl_d;
         impl_entry.is_private = impl_d.is_private;
+        const previous_refresh = self.occurrence_refresh;
+        self.occurrence_refresh = true;
+        defer self.occurrence_refresh = previous_refresh;
         for (impl_d.functions) |func| {
             try self.collectFunction(func, impl_entry.scope_id);
         }
@@ -1539,6 +1613,30 @@ pub const Collector = struct {
         );
     }
 
+    /// Record a pattern occurrence, superseding a stale record when a
+    /// staged refresh is deliberately re-collecting a substituted
+    /// declaration (see `occurrence_refresh`).
+    fn recordPatternOccurrenceCollected(
+        self: *Collector,
+        pattern: *const ast.Pattern,
+        occurrence: scope.PatternOccurrence,
+    ) !void {
+        if (self.occurrence_refresh) self.graph.removePatternOccurrence(pattern);
+        try self.graph.recordPatternOccurrence(pattern, occurrence);
+    }
+
+    /// Record a source-reference occurrence, superseding a stale record
+    /// when a staged refresh is deliberately re-collecting a substituted
+    /// declaration (see `occurrence_refresh`).
+    fn recordReferenceOccurrenceCollected(
+        self: *Collector,
+        reference: *const ast.Expr,
+        binding_id: scope.BindingId,
+    ) !void {
+        if (self.occurrence_refresh) self.graph.removeReferenceOccurrence(reference);
+        try self.graph.recordReferenceOccurrence(reference, binding_id);
+    }
+
     fn resolvePatternPinsBudgeted(
         self: *Collector,
         pattern: *const ast.Pattern,
@@ -1555,7 +1653,7 @@ pub const Collector = struct {
                     pin.name,
                     pin.meta.scopes,
                 )) {
-                    .resolved => |binding_id| try self.graph.recordPatternOccurrence(
+                    .resolved => |binding_id| try self.recordPatternOccurrenceCollected(
                         pattern,
                         .{ .lexical_pin = binding_id },
                     ),
@@ -1625,7 +1723,7 @@ pub const Collector = struct {
         switch (pattern.*) {
             .bind => |bind| {
                 if (ast.isDiscardBindName(self.interner.get(bind.name))) {
-                    try self.graph.recordPatternOccurrence(pattern, .discard);
+                    try self.recordPatternOccurrenceCollected(pattern, .discard);
                     return;
                 }
 
@@ -1634,7 +1732,7 @@ pub const Collector = struct {
                     .scopes = bind.meta.scopes.slice(),
                 };
                 if (row_context.find(key)) |binding_id| {
-                    try self.graph.recordPatternOccurrence(
+                    try self.recordPatternOccurrenceCollected(
                         pattern,
                         .{ .repeated_bind = binding_id },
                     );
@@ -1649,7 +1747,7 @@ pub const Collector = struct {
                     bind.meta.scopes,
                 );
                 try row_context.put(key, binding_id);
-                try self.graph.recordPatternOccurrence(
+                try self.recordPatternOccurrenceCollected(
                     pattern,
                     .{ .fresh_bind = binding_id },
                 );
@@ -1741,7 +1839,7 @@ pub const Collector = struct {
                     );
                 }
             },
-            .wildcard => try self.graph.recordPatternOccurrence(pattern, .discard),
+            .wildcard => try self.recordPatternOccurrenceCollected(pattern, .discard),
             .literal, .pin => {},
         }
     }
@@ -1790,7 +1888,7 @@ pub const Collector = struct {
                     vr.name,
                     vr.meta.scopes,
                 )) {
-                    .resolved => |binding_id| try self.graph.recordReferenceOccurrence(expr, binding_id),
+                    .resolved => |binding_id| try self.recordReferenceOccurrenceCollected(expr, binding_id),
                     .absent, .ambiguous => {},
                 }
             },

@@ -222,6 +222,13 @@ pub const Scope = struct {
     macros: std.AutoHashMap(FamilyKey, MacroFamilyId),
     imports: std.ArrayList(ImportedScope),
     aliases: std.AutoHashMap(ast.StringId, ast.StringId),
+    /// True once a staged refresh superseded this scope's declaration walk.
+    /// Bindings living in a retired scope (or under one) belong to a
+    /// substituted AST generation: scope-set resolution must not present
+    /// them as candidates, otherwise the fresh walk's identically-stamped
+    /// re-collection of the same declaration is indistinguishable from
+    /// them and every reference goes ambiguous.
+    retired: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, id: ScopeId, parent: ?ScopeId, kind: ScopeKind) Scope {
         return .{
@@ -811,6 +818,24 @@ pub const ScopeGraph = struct {
         return id;
     }
 
+    /// Mark a scope as superseded by a staged refresh. Bindings under it
+    /// stop being scope-set resolution candidates; see `Scope.retired`.
+    pub fn retireScope(self: *ScopeGraph, scope_id: ScopeId) void {
+        self.getScopeMut(scope_id).retired = true;
+    }
+
+    /// Whether `scope_id` or any of its ancestors was retired by a staged
+    /// refresh.
+    pub fn scopeChainRetired(self: *const ScopeGraph, scope_id: ScopeId) bool {
+        var current: ?ScopeId = scope_id;
+        while (current) |sid| {
+            const s = self.getScope(sid);
+            if (s.retired) return true;
+            current = s.parent;
+        }
+        return false;
+    }
+
     pub fn getScope(self: *const ScopeGraph, id: ScopeId) *const Scope {
         return &self.scopes.items[id];
     }
@@ -872,6 +897,26 @@ pub const ScopeGraph = struct {
         reference: *const ast.Expr,
     ) ?BindingId {
         return self.reference_occurrences.get(reference);
+    }
+
+    /// Drop a pattern's recorded occurrence. Only staged refresh
+    /// re-collection may use this, immediately before re-recording the
+    /// node under its substituted declaration.
+    pub fn removePatternOccurrence(
+        self: *ScopeGraph,
+        pattern: *const ast.Pattern,
+    ) void {
+        _ = self.pattern_occurrences.remove(pattern);
+    }
+
+    /// Drop a source reference's recorded occurrence. Only staged refresh
+    /// re-collection may use this, immediately before re-recording the
+    /// node under its substituted declaration.
+    pub fn removeReferenceOccurrence(
+        self: *ScopeGraph,
+        reference: *const ast.Expr,
+    ) void {
+        _ = self.reference_occurrences.remove(reference);
     }
 
     /// Create a binding with an explicit hygiene scope set (Flatt 2016).
@@ -1055,6 +1100,15 @@ pub const ScopeGraph = struct {
         var tied: bool = false;
         for (self.bindings.items) |binding| {
             if (binding.name != name) continue;
+            if (self.scopeChainRetired(binding.scope_id)) continue;
+            // An empty scope set carries no hygiene claim: such bindings
+            // are plain source and resolve ONLY through the lexical chain.
+            // Admitting them here would make every same-named source
+            // binding graph-wide a tied candidate for any stamped
+            // reference — and a lone one anywhere in the graph would even
+            // win outright, capturing the reference across struct
+            // boundaries.
+            if (binding.scopes.isEmpty()) continue;
             if (!binding.scopes.subsetOf(reference_scopes)) continue;
             const candidate_len = binding.scopes.len();
             if (best == null or candidate_len > best_len) {

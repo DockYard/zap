@@ -9093,26 +9093,53 @@ pub const TypeChecker = struct {
                 // dependency that must propagate.
                 param_type = try self.makeClosureParamEffectPolymorphic(param, param_type, clause);
                 const qualified = QualifiedType.init(param_type, self.resolveParamOwnership(param, param_type));
-                // Destructure the annotated type into exact collector-selected
-                // pattern identities. `recordParamBindingTypes` no-ops on
-                // type-variable-bearing annotations so generic
-                // monomorphisation is not pinned to a concrete specialisation.
-                try self.recordParamBindingTypes(
-                    param.pattern,
-                    param_type,
-                    qualified.ownership,
-                    ta.getMeta().span,
-                );
-            } else if (inferred_sig) |sig| {
-                if (param_idx < sig.param_types.len and sig.param_types[param_idx] != TypeStore.UNKNOWN) {
-                    const param_type = sig.param_types[param_idx];
-                    const qualified = QualifiedType.init(param_type, self.resolveParamOwnership(param, param_type));
+                if (param.pattern.* == .bind) {
+                    // A direct bind records its annotated type on the exact
+                    // collector-selected identity even when the annotation
+                    // carries type variables — `collection :: enumerable`
+                    // and effect-polymorphic closure params NEED the
+                    // recorded type var so downstream constraint and
+                    // ownership checks can see it.
+                    try self.recordPatternBindingQualifiedType(
+                        param.pattern,
+                        qualified,
+                        ta.getMeta().span,
+                    );
+                } else {
+                    // Compound patterns destructure the annotated type into
+                    // exact collector-selected inner identities.
+                    // `recordParamBindingTypes` no-ops on
+                    // type-variable-bearing annotations so generic
+                    // monomorphisation is not pinned to a concrete
+                    // specialisation.
                     try self.recordParamBindingTypes(
                         param.pattern,
                         param_type,
                         qualified.ownership,
-                        param.pattern.getMeta().span,
+                        ta.getMeta().span,
                     );
+                }
+            } else if (inferred_sig) |sig| {
+                if (param_idx < sig.param_types.len and sig.param_types[param_idx] != TypeStore.UNKNOWN) {
+                    const param_type = sig.param_types[param_idx];
+                    const qualified = QualifiedType.init(param_type, self.resolveParamOwnership(param, param_type));
+                    if (param.pattern.* == .bind) {
+                        // Same direct-bind rule as the annotated branch:
+                        // record on the exact identity without the
+                        // compound-destructuring type-var guard.
+                        try self.recordPatternBindingQualifiedType(
+                            param.pattern,
+                            qualified,
+                            param.pattern.getMeta().span,
+                        );
+                    } else {
+                        try self.recordParamBindingTypes(
+                            param.pattern,
+                            param_type,
+                            qualified.ownership,
+                            param.pattern.getMeta().span,
+                        );
+                    }
                 }
             } else if (param.pattern.* == .literal) {
                 // Infer type from literal pattern — no annotation needed
@@ -12286,6 +12313,7 @@ test "inferBodyBindings records assignment binding type" {
         .value = &value_expr,
     };
     const statements = [_]ast.Stmt{.{ .assignment = &assignment }};
+    try graph.recordPatternOccurrence(&pattern, .{ .fresh_bind = binding_scope.binding_id });
 
     try checker.inferBodyBindings(statements[0..]);
 
@@ -12681,6 +12709,7 @@ test "inferBodyBindings propagates inferExpr OutOfMemory" {
         .value = &value_expr,
     };
     const statements = [_]ast.Stmt{.{ .assignment = &assignment }};
+    try graph.recordPatternOccurrence(&pattern, .{ .fresh_bind = binding_scope.binding_id });
 
     failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(error.OutOfMemory, checker.inferBodyBindings(statements[0..]));
@@ -12770,6 +12799,7 @@ test "inferBodyBindings propagates recordBindingType OutOfMemory" {
         .value = &value_expr,
     };
     const statements = [_]ast.Stmt{.{ .assignment = &assignment }};
+    try graph.recordPatternOccurrence(&pattern, .{ .fresh_bind = binding_scope.binding_id });
 
     failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(error.OutOfMemory, checker.inferBodyBindings(statements[0..]));

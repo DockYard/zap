@@ -4386,8 +4386,9 @@ pub fn collectAllFromUnits(
             ) catch |err| return failCollectionPhase(alloc, &diag_engine, all_source_units, options, err);
         }
 
-        if (program.top_items.len > 0) {
-            const top_only = ast.Program{ .structs = &.{}, .top_items = program.top_items };
+        const initial_residual_top_items = try residualTopItems(alloc, &program, interner);
+        if (initial_residual_top_items.len > 0) {
+            const top_only = ast.Program{ .structs = &.{}, .top_items = initial_residual_top_items };
             collectProgramSurfaceForProject(
                 alloc,
                 &diag_engine,
@@ -4511,8 +4512,9 @@ pub fn collectAllFromUnits(
             "final struct collection",
         ) catch |err| return failCollectionPhase(alloc, &diag_engine, all_source_units, options, err);
     }
-    if (desugared_program.top_items.len > 0) {
-        const top_only = ast.Program{ .structs = &.{}, .top_items = desugared_program.top_items };
+    const final_residual_top_items = try residualTopItems(alloc, &desugared_program, interner);
+    if (final_residual_top_items.len > 0) {
+        const top_only = ast.Program{ .structs = &.{}, .top_items = final_residual_top_items };
         collectProgramSurfaceForProject(
             alloc,
             &diag_engine,
@@ -4654,8 +4656,9 @@ fn collectAllFromParsedPrograms(
             ) catch |err| return failCollectionPhase(alloc, &diag_engine, all_source_units, options, err);
         }
 
-        if (program.top_items.len > 0) {
-            const top_only = ast.Program{ .structs = &.{}, .top_items = program.top_items };
+        const initial_residual_top_items = try residualTopItems(alloc, &program, interner);
+        if (initial_residual_top_items.len > 0) {
+            const top_only = ast.Program{ .structs = &.{}, .top_items = initial_residual_top_items };
             collectProgramSurfaceForProject(
                 alloc,
                 &diag_engine,
@@ -4775,8 +4778,9 @@ fn collectAllFromParsedPrograms(
             "final struct collection",
         ) catch |err| return failCollectionPhase(alloc, &diag_engine, all_source_units, options, err);
     }
-    if (desugared_program.top_items.len > 0) {
-        const top_only = ast.Program{ .structs = &.{}, .top_items = desugared_program.top_items };
+    const final_residual_top_items = try residualTopItems(alloc, &desugared_program, interner);
+    if (final_residual_top_items.len > 0) {
+        const top_only = ast.Program{ .structs = &.{}, .top_items = final_residual_top_items };
         collectProgramSurfaceForProject(
             alloc,
             &diag_engine,
@@ -11478,6 +11482,51 @@ fn buildStructPrograms(
     return result;
 }
 
+/// The top-level items NOT claimed by any per-struct program built from
+/// `program` — the complement of `buildStructPrograms`' impl claiming.
+/// Every AST declaration must be collected into a scope graph exactly
+/// once: an impl whose target struct is in this program is collected
+/// through that struct's program, so collecting it again through a
+/// whole-`top_items` pass would mint a second set of bindings for the
+/// same pattern nodes and trip the collector's occurrence-conflict
+/// invariant. Uses the same name-rendering match as
+/// `buildStructPrograms` so claim and residual can never disagree.
+fn residualTopItems(
+    alloc: std.mem.Allocator,
+    program: *const ast.Program,
+    interner: *const ast.StringInterner,
+) ![]const ast.TopItem {
+    var struct_names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (struct_names.items) |name| alloc.free(name);
+        struct_names.deinit(alloc);
+    }
+    for (program.structs) |mod| {
+        try struct_names.append(alloc, try structNameToOwnedString(alloc, mod.name, interner));
+    }
+
+    var residual: std.ArrayList(ast.TopItem) = .empty;
+    for (program.top_items) |item| {
+        const impl = switch (item) {
+            .impl_decl => |id| id,
+            .priv_impl_decl => |id| id,
+            else => {
+                try residual.append(alloc, item);
+                continue;
+            },
+        };
+        var claimed = false;
+        for (struct_names.items) |name| {
+            if (structNameMatchesString(impl.target_type, name, interner)) {
+                claimed = true;
+                break;
+            }
+        }
+        if (!claimed) try residual.append(alloc, item);
+    }
+    return try residual.toOwnedSlice(alloc);
+}
+
 /// Compare an AST StructName against a dotted string like "Integer" or "Foo.Bar".
 fn structNameMatchesString(name: ast.StructName, target: []const u8, interner: *const ast.StringInterner) bool {
     var idx: usize = 0;
@@ -14293,6 +14342,57 @@ test "buildStructPrograms stores per-struct AST programs" {
     try std.testing.expectEqual(@as(usize, 1), struct_programs[0].program.structs.len);
     try std.testing.expectEqualStrings("Bar.Baz", struct_programs[1].name);
     try std.testing.expectEqual(@as(usize, 1), struct_programs[1].program.structs.len);
+}
+
+test "residualTopItems excludes impls claimed by struct programs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source =
+        "pub struct Sized {\n" ++
+        "  pub fn size() -> i64\n" ++
+        "}\n" ++
+        "pub struct Widget {\n" ++
+        "}\n" ++
+        "pub impl Sized for Widget {\n" ++
+        "  pub fn size() -> i64 {\n" ++
+        "    1\n" ++
+        "  }\n" ++
+        "}\n" ++
+        "pub impl Sized for Gadget {\n" ++
+        "  pub fn size() -> i64 {\n" ++
+        "    2\n" ++
+        "  }\n" ++
+        "}\n";
+
+    var parser = try zap.Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    const struct_programs = try buildStructPrograms(alloc, &program, parser.interner);
+    var claimed_impls: usize = 0;
+    for (struct_programs) |entry| claimed_impls += entry.program.top_items.len;
+    try std.testing.expectEqual(@as(usize, 1), claimed_impls);
+
+    // The Widget impl is claimed by Widget's per-struct program, so the
+    // residual pass must not present it for a second collection. The
+    // Gadget impl has no owning struct here and stays residual, and the
+    // non-impl top items (the struct declaration markers) always stay:
+    // the surface pass needs them for attribute attachment and never
+    // re-collects a struct through them.
+    const residual = try residualTopItems(alloc, &program, parser.interner);
+    try std.testing.expectEqual(@as(usize, 3), residual.len);
+    var residual_impls: usize = 0;
+    for (residual) |item| {
+        const impl = switch (item) {
+            .impl_decl => |impl| impl,
+            .priv_impl_decl => |impl| impl,
+            else => continue,
+        };
+        residual_impls += 1;
+        try std.testing.expect(structNameMatchesString(impl.target_type, "Gadget", parser.interner));
+    }
+    try std.testing.expectEqual(@as(usize, 1), residual_impls);
 }
 
 test "buildCompilationUnits derives units from struct programs" {
