@@ -2605,19 +2605,20 @@
        "0c743ee4a548e3846fb0a028d662ab90c458b1d7",
        "37a9506cd7a66e48a3025918cbb11a0784e883ee",
        "cb5c32f0b2ede15e4b95df2e94b60ef67817e2a9",
-       "c828bb80e095770eba47403f1b42a52cfb775e1e"
+       "c828bb80e095770eba47403f1b42a52cfb775e1e",
+       "2c3abbeab1599c5a4a9e1a539d0c417fa95e2f97"
       ],
       "fork_commits": [],
       "dependency_commits": [
        "261f1f9ed02d1d0523ad713571984c7861de404d"
       ],
       "atomicity": "implementation checkpoint: the TypeChecker consumed collector pattern provenance (with the discard repair pair), then the collector gained source-position reference occurrences with a complete expression walk, then HIR/IR/monomorphize consumed canonical identity for storage, captures, references, totality, and clone paths. The unnamed tip commit repairs the fallout the full suite surfaced: single-owner impl collection, staged-refresh supersede with scope retirement, hygiene-candidate exclusion of empty scope sets, direct-bind type-var annotation recording, and provenance-complete unit-test harnesses. No Zig fork source changed.",
-      "compatibility_state": "implementation_green_on_full_suite_modulo_reconciliation (fork-zig `zig build test`: 4034/4045 passed, 8 skipped, 3 failed — the stale pre-reconciliation ledger gate now green standalone, and the two direct-resolver contract tests updated to the hardened empty-set rule in e0fc430f; fiber stack-probing and -fstack-check steps require the fork zig driver binary — the stock asdf zig rejects aarch64 stack checking, verified environmental via the identical command red under asdf zig and green under the fork zig)",
+      "compatibility_state": "implementation_green_on_full_suite (fork-zig `zig build test -Dzap-compiler-lib=~/projects/zig/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=zap-deps/aarch64-macos-none/llvm-libs` exits 0 at c828bb8/2c3abbe — first fully green complete sequential suite of this program; prior run 4039/4048 with the single OOM-harness fix landing after. The fork zig DRIVER binary is required: stock asdf zig rejects -fstack-check on aarch64-macos, verified environmental against the pre-implementation baseline 5219624c)",
       "summary": "Canonical identity consumption and pipeline repair. Source references resolve exclusively through collector-recorded occurrences (sequential rebinding can no longer select the newest same-named binding), compiler-internal locals are unreachable from occurrence-bearing source references, repeated binds and lexical pins are excluded from every optimized total-pattern gate, monomorphize clones preserve binding identity, impls are collected exactly once, staged refresh retires superseded scopes and supersedes occurrences, and empty scope sets no longer participate as hygiene candidates."
      }
     ],
     "active_commit_set_id": "P0-07-CS-04",
-    "last_good_commit_set_id": "P0-07-CS-03",
+    "last_good_commit_set_id": "P0-07-CS-04",
     "checkpoint_state": "in_progress",
     "checkpoint_required_before_context_boundary": true
    },
