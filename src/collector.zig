@@ -1086,16 +1086,28 @@ pub const Collector = struct {
 
             // Parameters share one source-row equality context and are
             // collected sequentially, so completed earlier parameters are
-            // visible to explicit pins in later parameters.
+            // visible to explicit pins in later parameters. Each default is
+            // walked BEFORE its own parameter's pattern: a default may
+            // reference earlier parameters only — never itself or later
+            // parameters, which are not yet in the scope at that point.
             var row_context = PatternRowContext{ .allocator = self.allocator };
             defer row_context.deinit();
             for (clause.params) |param| {
+                if (param.default) |default_value| {
+                    try self.collectExprScopesBudgeted(default_value, fn_scope, budget);
+                }
                 try self.collectPatternSemanticsBudgeted(
                     param.pattern,
                     fn_scope,
                     &row_context,
                     budget,
                 );
+            }
+
+            // The clause refinement (`fn f(n) -> T if n > 0`) references
+            // the completed parameter row.
+            if (clause.refinement) |refinement| {
+                try self.collectExprScopesBudgeted(refinement, fn_scope, budget);
             }
 
             // Collect body statements (hoisting local defs).
@@ -1163,16 +1175,25 @@ pub const Collector = struct {
             // Macro clauses use the same source-row pattern semantics as
             // function clauses. Completed earlier parameters are available
             // to lexical pins in later parameters, while repeated names are
-            // equality obligations local to this one clause.
+            // equality obligations local to this one clause. Defaults are
+            // walked before their own parameter's pattern for the same
+            // earlier-parameters-only visibility rule.
             var row_context = PatternRowContext{ .allocator = self.allocator };
             defer row_context.deinit();
             for (clause.params) |param| {
+                if (param.default) |default_value| {
+                    try self.collectExprScopesBudgeted(default_value, fn_scope, budget);
+                }
                 try self.collectPatternSemanticsBudgeted(
                     param.pattern,
                     fn_scope,
                     &row_context,
                     budget,
                 );
+            }
+
+            if (clause.refinement) |refinement| {
+                try self.collectExprScopesBudgeted(refinement, fn_scope, budget);
             }
 
             if (clause.body) |body| {
@@ -1753,7 +1774,28 @@ pub const Collector = struct {
         defer budget.leave();
 
         switch (expr.*) {
+            .var_ref => |vr| {
+                // Record which lexical binding is visible at THIS source
+                // position. The scope maps only contain bindings collected
+                // so far, so resolving here — during the authoritative
+                // source-order walk — is what preserves earlier-occurrence
+                // identity under sequential rebinding. References that do
+                // not name a lexical binding (function references, struct
+                // names) resolve absent and are legitimately unrecorded;
+                // ambiguity is a hygiene conflict that must not invent an
+                // identity, so it is left for the reference's consumer to
+                // reject.
+                switch (self.graph.resolveBindingHygienicStrict(
+                    parent_scope,
+                    vr.name,
+                    vr.meta.scopes,
+                )) {
+                    .resolved => |binding_id| try self.graph.recordReferenceOccurrence(expr, binding_id),
+                    .absent, .ambiguous => {},
+                }
+            },
             .if_expr => |ie| {
+                try self.collectExprScopesBudgeted(ie.condition, parent_scope, budget);
                 const then_scope = try self.graph.createScope(parent_scope, .block);
                 try self.collectBlockBudgeted(ie.then_block, then_scope, budget);
                 if (ie.else_block) |else_block| {
@@ -1772,15 +1814,12 @@ pub const Collector = struct {
                 // unique scope is through this in-place `meta.scope_id`
                 // write.
                 for (ce.clauses) |*clause| {
-                    const clause_scope = try self.graph.createScope(parent_scope, .case_clause);
-                    try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(clause.meta.span), clause_scope);
-                    @constCast(&clause.meta).scope_id = clause_scope;
-                    try self.collectPatternBindingsBudgeted(clause.pattern, clause_scope, budget);
-                    try self.collectBlockBudgeted(clause.body, clause_scope, budget);
+                    try self.collectCaseClauseBudgeted(clause, parent_scope, budget);
                 }
             },
             .cond_expr => |cond| {
                 for (cond.clauses) |clause| {
+                    try self.collectExprScopesBudgeted(clause.condition, parent_scope, budget);
                     const clause_scope = try self.graph.createScope(parent_scope, .block);
                     try self.collectBlockBudgeted(clause.body, clause_scope, budget);
                 }
@@ -1789,11 +1828,7 @@ pub const Collector = struct {
                 // Message-pattern arms carry pattern bindings, so each is a
                 // `.case_clause` scope keyed by span (mirrors `.case_expr`).
                 for (re.clauses) |*clause| {
-                    const clause_scope = try self.graph.createScope(parent_scope, .case_clause);
-                    try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(clause.meta.span), clause_scope);
-                    @constCast(&clause.meta).scope_id = clause_scope;
-                    try self.collectPatternBindingsBudgeted(clause.pattern, clause_scope, budget);
-                    try self.collectBlockBudgeted(clause.body, clause_scope, budget);
+                    try self.collectCaseClauseBudgeted(clause, parent_scope, budget);
                 }
                 if (re.after) |after| {
                     try self.collectExprScopesBudgeted(after.duration, parent_scope, budget);
@@ -1810,11 +1845,7 @@ pub const Collector = struct {
                 const body_scope = try self.graph.createScope(parent_scope, .block);
                 try self.collectBlockBudgeted(tr.body, body_scope, budget);
                 for (tr.rescue_clauses) |*clause| {
-                    const clause_scope = try self.graph.createScope(parent_scope, .case_clause);
-                    try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(clause.meta.span), clause_scope);
-                    @constCast(&clause.meta).scope_id = clause_scope;
-                    try self.collectPatternBindingsBudgeted(clause.pattern, clause_scope, budget);
-                    try self.collectBlockBudgeted(clause.body, clause_scope, budget);
+                    try self.collectCaseClauseBudgeted(clause, parent_scope, budget);
                 }
                 if (tr.after_block) |cleanup| {
                     const after_scope = try self.graph.createScope(parent_scope, .block);
@@ -1870,9 +1901,146 @@ pub const Collector = struct {
             .field_access => |fa| {
                 try self.collectExprScopesBudgeted(fa.object, parent_scope, budget);
             },
-            // For other expressions, we don't create new scopes
-            else => {},
+            .map => |mp| {
+                if (mp.update_source) |update_source| {
+                    try self.collectExprScopesBudgeted(update_source, parent_scope, budget);
+                }
+                for (mp.fields) |field| {
+                    try self.collectExprScopesBudgeted(field.key, parent_scope, budget);
+                    try self.collectExprScopesBudgeted(field.value, parent_scope, budget);
+                }
+            },
+            .struct_expr => |se| {
+                for (se.fields) |field| {
+                    try self.collectExprScopesBudgeted(field.value, parent_scope, budget);
+                }
+            },
+            .range => |rng| {
+                try self.collectExprScopesBudgeted(rng.start, parent_scope, budget);
+                try self.collectExprScopesBudgeted(rng.end, parent_scope, budget);
+                if (rng.step) |step_expr| {
+                    try self.collectExprScopesBudgeted(step_expr, parent_scope, budget);
+                }
+            },
+            .pipe => |pipe_expr| {
+                try self.collectExprScopesBudgeted(pipe_expr.lhs, parent_scope, budget);
+                try self.collectExprScopesBudgeted(pipe_expr.rhs, parent_scope, budget);
+            },
+            .unwrap => |unwrap_expr| {
+                try self.collectExprScopesBudgeted(unwrap_expr.expr, parent_scope, budget);
+            },
+            .string_interpolation => |interpolation| {
+                for (interpolation.parts) |part| {
+                    switch (part) {
+                        .expr => |part_expr| try self.collectExprScopesBudgeted(part_expr, parent_scope, budget),
+                        .literal => {},
+                    }
+                }
+            },
+            .list_cons_expr => |cons| {
+                try self.collectExprScopesBudgeted(cons.head, parent_scope, budget);
+                try self.collectExprScopesBudgeted(cons.tail, parent_scope, budget);
+            },
+            .panic_expr => |panic_expr| {
+                try self.collectExprScopesBudgeted(panic_expr.message, parent_scope, budget);
+            },
+            .raise_expr => |raise_expr| {
+                try self.collectExprScopesBudgeted(raise_expr.value, parent_scope, budget);
+            },
+            .error_pipe => |error_pipe| {
+                try self.collectExprScopesBudgeted(error_pipe.chain, parent_scope, budget);
+                switch (error_pipe.handler) {
+                    .block => |handler_clauses| {
+                        for (handler_clauses) |*clause| {
+                            try self.collectCaseClauseBudgeted(clause, parent_scope, budget);
+                        }
+                    },
+                    .function => |handler_expr| try self.collectExprScopesBudgeted(handler_expr, parent_scope, budget),
+                }
+            },
+            .for_expr => |for_expr| {
+                try self.collectExprScopesBudgeted(for_expr.iterable, parent_scope, budget);
+                const loop_scope = try self.graph.createScope(parent_scope, .block);
+                try self.collectPatternBindingsBudgeted(for_expr.var_pattern, loop_scope, budget);
+                if (for_expr.filter) |filter_expr| {
+                    try self.collectExprScopesBudgeted(filter_expr, loop_scope, budget);
+                }
+                try self.collectExprScopesBudgeted(for_expr.body, loop_scope, budget);
+            },
+            .with_expr => |with_expr| {
+                // Each step's expression is evaluated before its pattern
+                // binds, and every later step sees the earlier bindings, so
+                // one sequentially-populated child scope models the chain.
+                const with_scope = try self.graph.createScope(parent_scope, .block);
+                for (with_expr.steps) |step| {
+                    try self.collectExprScopesBudgeted(step.expr, with_scope, budget);
+                    try self.collectPatternBindingsBudgeted(step.pattern, with_scope, budget);
+                }
+                const do_scope = try self.graph.createScope(with_scope, .block);
+                try self.collectBlockBudgeted(with_expr.do_body, do_scope, budget);
+                if (with_expr.else_clauses) |else_clauses| {
+                    for (else_clauses) |*clause| {
+                        try self.collectCaseClauseBudgeted(clause, parent_scope, budget);
+                    }
+                }
+            },
+            .intrinsic => |intrinsic_expr| {
+                for (intrinsic_expr.args) |arg| {
+                    try self.collectExprScopesBudgeted(arg, parent_scope, budget);
+                }
+            },
+            .type_annotated => |annotated| {
+                try self.collectExprScopesBudgeted(annotated.expr, parent_scope, budget);
+            },
+            .binary_literal => |binary_literal| {
+                for (binary_literal.segments) |segment| {
+                    switch (segment.value) {
+                        .expr => |segment_expr| try self.collectExprScopesBudgeted(segment_expr, parent_scope, budget),
+                        .pattern, .string_literal => {},
+                    }
+                }
+            },
+            // Quote bodies are macro-time template syntax: identifiers
+            // inside them are not references in the enclosing lexical
+            // scope, so walking them would fabricate bindings and
+            // occurrences for code that only exists after expansion.
+            .quote_expr, .unquote_expr, .unquote_splicing_expr => {},
+            // Leaves with no sub-expressions and no lexical identity.
+            .int_literal,
+            .float_literal,
+            .string_literal,
+            .atom_literal,
+            .bool_literal,
+            .nil_literal,
+            .struct_ref,
+            .attr_ref,
+            .function_ref,
+            .poison,
+            => {},
         }
+    }
+
+    /// Collect one case-style clause (case arm, receive arm, rescue arm,
+    /// error-pipe handler arm): a dedicated `.case_clause` scope, the
+    /// pattern's bindings, the guard — which sees those bindings — and the
+    /// body. The span→scope registration and in-place `meta.scope_id`
+    /// write mirror `.case_expr` so the type checker and HIR resolve each
+    /// clause to its unique scope even when desugar-generated clauses
+    /// share the synthetic span 0:0.
+    fn collectCaseClauseBudgeted(
+        self: *Collector,
+        clause: *const ast.CaseClause,
+        parent_scope: scope.ScopeId,
+        budget: *CollectorAstWalkBudget,
+    ) !void {
+        const clause_scope = try self.graph.createScope(parent_scope, .case_clause);
+        try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(clause.meta.span), clause_scope);
+        @constCast(&clause.meta).scope_id = clause_scope;
+        try self.collectPatternBindingsBudgeted(clause.pattern, clause_scope, budget);
+        if (clause.guard) |guard_expr| {
+            try self.collectExprScopesBudgeted(guard_expr, clause_scope, budget);
+        }
+        try self.collectBlockBudgeted(clause.body, clause_scope, budget);
     }
 };
 
@@ -3150,6 +3318,175 @@ test "P0-07 collector keeps same-spelling hygienic binders distinct within a row
         else => return error.ExpectedFreshSecondHygienicBinding,
     };
     try std.testing.expect(first_binding != second_binding);
+}
+
+fn expectFreshPatternBinding(
+    collector: *const Collector,
+    pattern: *const ast.Pattern,
+) !scope.BindingId {
+    return switch (collector.graph.patternOccurrence(pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => error.ExpectedFreshPatternBinding,
+    };
+}
+
+test "P0-07 collector records sequential source-position reference identity" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn rebind() -> i64 {
+        \\    x = 1
+        \\    y = x
+        \\    x = 2
+        \\    y
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const body = function.clauses[0].body.?;
+    const first_x_binding = try expectFreshPatternBinding(&collector, body[0].assignment.pattern);
+    const y_binding = try expectFreshPatternBinding(&collector, body[1].assignment.pattern);
+    const second_x_binding = try expectFreshPatternBinding(&collector, body[2].assignment.pattern);
+    try std.testing.expect(first_x_binding != second_x_binding);
+
+    // The RHS of `y = x` occurs before `x = 2`, so its identity is the
+    // FIRST x binding — the completed scope map alone would report the
+    // second and hand the reference the wrong storage.
+    const rhs_reference = body[1].assignment.value;
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, first_x_binding),
+        collector.graph.referenceOccurrence(rhs_reference),
+    );
+
+    const trailing_reference = body[3].expr;
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, y_binding),
+        collector.graph.referenceOccurrence(trailing_reference),
+    );
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+}
+
+test "P0-07 collector resolves each rebinding reference to the previously visible identity" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn accumulate(x :: i64) -> i64 {
+        \\    x = x + 100
+        \\    x = x + 1
+        \\    x
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const parameter_binding = try expectFreshPatternBinding(
+        &collector,
+        function.clauses[0].params[0].pattern,
+    );
+    const body = function.clauses[0].body.?;
+    const first_rebinding = try expectFreshPatternBinding(&collector, body[0].assignment.pattern);
+    const second_rebinding = try expectFreshPatternBinding(&collector, body[1].assignment.pattern);
+    try std.testing.expect(parameter_binding != first_rebinding);
+    try std.testing.expect(first_rebinding != second_rebinding);
+
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, parameter_binding),
+        collector.graph.referenceOccurrence(body[0].assignment.value.binary_op.lhs),
+    );
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, first_rebinding),
+        collector.graph.referenceOccurrence(body[1].assignment.value.binary_op.lhs),
+    );
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, second_rebinding),
+        collector.graph.referenceOccurrence(body[2].expr),
+    );
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+}
+
+test "P0-07 collector records reference identity inside nested expression forms" {
+    const source =
+        \\pub struct Shapes {
+        \\  pub fn observe(flag :: Bool) -> i64 {
+        \\    x = 1
+        \\    pair = %{a: x}
+        \\    x = 2
+        \\    if flag {
+        \\      x
+        \\    } else {
+        \\      0
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const flag_binding = try expectFreshPatternBinding(
+        &collector,
+        function.clauses[0].params[0].pattern,
+    );
+    const body = function.clauses[0].body.?;
+    const first_x_binding = try expectFreshPatternBinding(&collector, body[0].assignment.pattern);
+    const second_x_binding = try expectFreshPatternBinding(&collector, body[2].assignment.pattern);
+    try std.testing.expect(first_x_binding != second_x_binding);
+
+    // Map-literal values were previously outside the expression walk, so
+    // `x` inside `%{a: x}` had no recorded identity at all.
+    const map_value_reference = body[1].assignment.value.map.fields[0].value;
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, first_x_binding),
+        collector.graph.referenceOccurrence(map_value_reference),
+    );
+
+    // The `if` condition was previously outside the expression walk.
+    const if_expr = body[3].expr.if_expr;
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, flag_binding),
+        collector.graph.referenceOccurrence(if_expr.condition),
+    );
+
+    // References inside the branch blocks see the rebinding that precedes
+    // the `if` in source order.
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, second_x_binding),
+        collector.graph.referenceOccurrence(if_expr.then_block[0].expr),
+    );
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
 }
 
 test "collectPatternBindings rejects macro-produced patterns beyond traversal budget" {

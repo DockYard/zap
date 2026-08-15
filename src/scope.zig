@@ -677,6 +677,16 @@ pub const ScopeGraph = struct {
     /// this exact AST generation. Pattern pointers are never serialized or
     /// reused across recollection because BindingId values are graph-local.
     pattern_occurrences: std.AutoHashMap(*const ast.Pattern, PatternOccurrence),
+    /// Records, for each source reference expression in this exact AST
+    /// generation, the lexical binding that was visible at that source
+    /// position during authoritative source-order collection. A completed
+    /// scope's name map only remembers the LATEST same-named binding, so
+    /// this map is the only carrier of earlier-occurrence identity under
+    /// sequential rebinding. References that do not resolve to a lexical
+    /// binding (function references, struct names) are simply absent.
+    /// Expression pointers are never serialized or reused across
+    /// recollection because BindingId values are graph-local.
+    reference_occurrences: std.AutoHashMap(*const ast.Expr, BindingId),
     /// Maps each NativeTypeKind to the StringId of the user-visible
     /// stdlib struct that opts in via `@native_type = "<kind>"`. Empty
     /// when no struct has registered for that kind. See `NativeTypeKind`
@@ -707,6 +717,7 @@ pub const ScopeGraph = struct {
             .node_scope_map = std.AutoHashMap(u64, ScopeId).init(allocator),
             .type_name_to_id = std.AutoHashMap(ast.StringId, TypeId).init(allocator),
             .pattern_occurrences = std.AutoHashMap(*const ast.Pattern, PatternOccurrence).init(allocator),
+            .reference_occurrences = std.AutoHashMap(*const ast.Expr, BindingId).init(allocator),
             .native_type_names = std.EnumArray(NativeTypeKind, ?ast.StringId).initFill(null),
         };
         errdefer graph.deinit();
@@ -790,6 +801,7 @@ pub const ScopeGraph = struct {
         self.node_scope_map.deinit();
         self.type_name_to_id.deinit();
         self.pattern_occurrences.deinit();
+        self.reference_occurrences.deinit();
     }
 
     pub fn createScope(self: *ScopeGraph, parent: ?ScopeId, kind: ScopeKind) !ScopeId {
@@ -831,6 +843,35 @@ pub const ScopeGraph = struct {
         pattern: *const ast.Pattern,
     ) ?PatternOccurrence {
         return self.pattern_occurrences.get(pattern);
+    }
+
+    /// Record the lexical binding visible at a source reference during
+    /// authoritative source-order collection. Re-recording the same
+    /// identity is idempotent; a contradiction means two collection walks
+    /// disagreed about the same AST generation and must fail loudly
+    /// rather than let either walk silently win.
+    pub fn recordReferenceOccurrence(
+        self: *ScopeGraph,
+        reference: *const ast.Expr,
+        binding_id: BindingId,
+    ) (std.mem.Allocator.Error || error{ConflictingReferenceOccurrence})!void {
+        const entry = try self.reference_occurrences.getOrPut(reference);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = binding_id;
+            return;
+        }
+        if (entry.value_ptr.* != binding_id) {
+            return error.ConflictingReferenceOccurrence;
+        }
+    }
+
+    /// The lexical binding recorded for a source reference, or null when
+    /// the reference does not name a lexical binding in this generation.
+    pub fn referenceOccurrence(
+        self: *const ScopeGraph,
+        reference: *const ast.Expr,
+    ) ?BindingId {
+        return self.reference_occurrences.get(reference);
     }
 
     /// Create a binding with an explicit hygiene scope set (Flatt 2016).
@@ -2309,5 +2350,41 @@ test "P0-07 scope identity substrate rejects conflicting occurrence provenance" 
     try std.testing.expectError(
         error.ConflictingPatternOccurrence,
         graph.recordPatternOccurrence(&pattern, .{ .repeated_bind = 4 }),
+    );
+}
+
+test "P0-07 scope identity substrate records generation-local source reference occurrences" {
+    const allocator = std.testing.allocator;
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
+
+    var first_reference = ast.Expr{
+        .var_ref = .{
+            .meta = .{ .span = .{ .start = 30, .end = 31 } },
+            .name = 111,
+        },
+    };
+    var second_reference = ast.Expr{
+        .var_ref = .{
+            .meta = .{ .span = .{ .start = 32, .end = 33 } },
+            .name = 111,
+        },
+    };
+
+    try graph.recordReferenceOccurrence(&first_reference, 7);
+    try graph.recordReferenceOccurrence(&second_reference, 9);
+    try graph.recordReferenceOccurrence(&second_reference, 9);
+
+    try std.testing.expectEqual(
+        @as(?BindingId, 7),
+        graph.referenceOccurrence(&first_reference),
+    );
+    try std.testing.expectEqual(
+        @as(?BindingId, 9),
+        graph.referenceOccurrence(&second_reference),
+    );
+    try std.testing.expectError(
+        error.ConflictingReferenceOccurrence,
+        graph.recordReferenceOccurrence(&second_reference, 7),
     );
 }
