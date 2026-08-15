@@ -5632,6 +5632,29 @@ pub const HirBuilder = struct {
         else
             null;
 
+        // A parameter pattern may reference an earlier parameter of the same
+        // clause: a binary segment pin such as
+        // `fn f(expected :: i64, <<^expected::u8, _rest::String>> :: String)`
+        // resolves its comparison value eagerly, while the pattern is being
+        // compiled, through `buildBindingReferenceById`. So this clause's
+        // parameter table is published one parameter at a time, as each is
+        // compiled, rather than in one go afterwards. Growing it in step with
+        // the loop also states the scoping rule structurally: a parameter
+        // reaches only the parameters to its left, never itself and never one
+        // to its right.
+        //
+        // Starting from empty matters as much as growing. The enclosing
+        // function's parameters are NOT in scope here — a reference to one
+        // from inside a nested closure is a capture, not a `param_get` in
+        // this frame — and every sibling binding table is already reset for
+        // the same reason before a nested group is built.
+        var param_names: std.ArrayList(?ast.StringId) = .empty;
+        var param_binding_ids: std.ArrayList(?scope_mod.BindingId) = .empty;
+        var param_types: std.ArrayList(TypeId) = .empty;
+        self.current_param_names = param_names.items;
+        self.current_param_binding_ids = param_binding_ids.items;
+        self.current_param_types = param_types.items;
+
         var params: std.ArrayList(TypedParam) = .empty;
         for (clause.params, 0..) |param, param_idx| {
             var type_id = if (param.type_annotation) |ann|
@@ -5675,6 +5698,13 @@ pub const HirBuilder = struct {
                 .pattern = match_pattern,
                 .default = default_expr,
             });
+
+            try param_names.append(self.allocator, direct_binding.name);
+            try param_binding_ids.append(self.allocator, direct_binding.binding_id);
+            try param_types.append(self.allocator, type_id);
+            self.current_param_names = param_names.items;
+            self.current_param_binding_ids = param_binding_ids.items;
+            self.current_param_types = param_types.items;
         }
 
         const return_type = if (clause.return_type) |rt|
@@ -5684,15 +5714,7 @@ pub const HirBuilder = struct {
         else
             types_mod.TypeStore.NEVER;
 
-        // Track param names for var_ref resolution
-        var param_names: std.ArrayList(?ast.StringId) = .empty;
-        var param_binding_ids: std.ArrayList(?scope_mod.BindingId) = .empty;
-        var param_types: std.ArrayList(TypeId) = .empty;
-        for (params.items) |p| {
-            try param_names.append(self.allocator, p.name);
-            try param_binding_ids.append(self.allocator, p.binding_id);
-            try param_types.append(self.allocator, p.type_id);
-        }
+        // Freeze the incrementally-published table for the rest of the clause.
         self.current_param_names = try param_names.toOwnedSlice(self.allocator);
         self.current_param_binding_ids = try param_binding_ids.toOwnedSlice(self.allocator);
         self.current_param_types = try param_types.toOwnedSlice(self.allocator);
