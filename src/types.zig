@@ -12207,6 +12207,7 @@ test "var_ref inference propagates referenced binding OutOfMemory" {
         .meta = testNodeMeta(),
         .name = value_name,
     } };
+    try graph.recordReferenceOccurrence(&expr, binding_scope.binding_id);
 
     try std.testing.expectError(error.OutOfMemory, checker.inferExpr(&expr));
     try std.testing.expectEqual(@as(u32, 0), checker.infer_depth);
