@@ -6256,6 +6256,29 @@ pub const IrBuilder = struct {
         });
     }
 
+    /// Record a located refusal for a binary pattern segment this lowerer
+    /// cannot lower. Every such refusal used to be a bare Zig error, which the
+    /// pipeline turned into an unlocated "Error during IR lowering" — and, on
+    /// the merged-IR path, into no output at all. Pointing at the segment is
+    /// the difference between a fixable message and a build that exits 1 in
+    /// silence.
+    ///
+    /// `message` and `help` are borrowed all the way through rendering, so a
+    /// formatted message must be allocated on `self.allocator` (the pipeline
+    /// arena, which outlives diagnostic routing) and never on the stack.
+    fn reportBinarySegmentRefusal(
+        self: *IrBuilder,
+        span: ast.SourceSpan,
+        message: []const u8,
+        help: []const u8,
+    ) std.mem.Allocator.Error!void {
+        try self.errors.append(self.allocator, .{
+            .message = message,
+            .span = span,
+            .help = help,
+        });
+    }
+
     fn enterRecursiveStructuralBudget(self: *IrBuilder, budget: *RecursiveStructuralBudget) !void {
         if (budget.depth >= budget.max_depth or budget.remaining_nodes == 0) {
             if (!budget.reported) {
@@ -10856,9 +10879,23 @@ pub const IrBuilder = struct {
                     // so a field that straddles a byte boundary cannot be
                     // lowered by this scheme. Reject it with a diagnostic
                     // instead of underflowing the `u8` shift (audit ir-1--07).
-                    if (tracker.is_dynamic) return error.BinaryPatternSubByteAfterDynamic;
+                    if (tracker.is_dynamic) {
+                        try self.reportBinarySegmentRefusal(
+                            seg.span,
+                            "a binary pattern segment narrower than one byte cannot follow a variable-size segment",
+                            "the bit position after a variable-size segment is only known at runtime; give the earlier segments a fixed size, or widen this one to a whole number of bytes",
+                        );
+                        return error.BinaryPatternSubByteAfterDynamic;
+                    }
                     const bit_in_byte = tracker.bitOffsetInByte();
-                    if (bit_in_byte + int_spec.bits > 8) return error.BinaryPatternBitStraddle;
+                    if (bit_in_byte + int_spec.bits > 8) {
+                        try self.reportBinarySegmentRefusal(
+                            seg.span,
+                            "a binary pattern segment narrower than one byte cannot cross a byte boundary",
+                            "reorder or resize the preceding sub-byte segments so their widths add up to whole bytes before this one",
+                        );
+                        return error.BinaryPatternBitStraddle;
+                    }
                     const shift: u8 = 8 - bit_in_byte - @as(u8, @intCast(int_spec.bits));
                     const offset = try tracker.current();
                     if (binding_local) |dest| {
@@ -10931,8 +10968,18 @@ pub const IrBuilder = struct {
                             // A `size(name)` whose `name` is not an earlier
                             // binary binding cannot be lowered correctly; fail
                             // loudly rather than slicing at local 0 (ir-1--09).
-                            const var_local = resolver.resolve(var_name) orelse
+                            const var_local = resolver.resolve(var_name) orelse {
+                                try self.reportBinarySegmentRefusal(
+                                    seg.span,
+                                    try std.fmt.allocPrint(
+                                        self.allocator,
+                                        "binary segment size refers to `{s}`, which no earlier segment of this pattern binds",
+                                        .{self.interner.get(var_name)},
+                                    ),
+                                    "a size name must be bound by an earlier segment of the same binary pattern, as in `<<length::integer, body::String-size(length)>>`",
+                                );
                                 return error.BinarySizeVarUnresolved;
+                            };
                             const offset = try tracker.current();
                             if (binding_local) |dest| {
                                 try self.current_instrs.append(self.allocator, .{
@@ -10992,10 +11039,26 @@ pub const IrBuilder = struct {
                     // positioned. Reject rather than silently mis-aligning
                     // every later segment (the prior code skipped the advance
                     // entirely — audit ir-1--01).
+                    try self.reportBinarySegmentRefusal(
+                        seg.span,
+                        "a discarded `utf8` binary segment cannot be skipped",
+                        "a UTF-8 code point has a runtime width, so the following segments can only be positioned if it is bound; name it, as in `codepoint::utf8`",
+                    );
                     return error.BinaryPatternUnboundUtf8;
                 }
             },
-            .utf16, .utf32 => return error.BinaryPatternUtf16Utf32Unsupported,
+            .utf16, .utf32 => {
+                try self.reportBinarySegmentRefusal(
+                    seg.span,
+                    try std.fmt.allocPrint(
+                        self.allocator,
+                        "binary pattern segment type `{s}` is not supported",
+                        .{@tagName(seg.type_spec)},
+                    ),
+                    "match the bytes with `String-size(...)` and decode them, or use `utf8`",
+                );
+                return error.BinaryPatternUtf16Utf32Unsupported;
+            },
         }
     }
 
@@ -11152,9 +11215,27 @@ pub const IrBuilder = struct {
                         // content comparison, not the numeric eq emitted
                         // below. Fail loudly rather than compare
                         // representations.
-                        .string, .utf8, .utf16, .utf32 => return error.BinaryPinUnsupportedSegment,
+                        .string, .utf8, .utf16, .utf32 => {
+                            try self.reportBinarySegmentRefusal(
+                                seg.span,
+                                try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "a pinned binary segment of type `{s}` is not supported",
+                                    .{@tagName(seg.type_spec)},
+                                ),
+                                "comparing this segment needs a runtime content comparison; bind it instead and compare in a guard",
+                            );
+                            return error.BinaryPinUnsupportedSegment;
+                        },
                     }
-                    const storage = pin.storage orelse return error.UnboundPinScrutinee;
+                    const storage = pin.storage orelse {
+                        try self.reportBinarySegmentRefusal(
+                            seg.span,
+                            "the pinned value in this binary segment is not bound at this point",
+                            "a pin compares against a value bound earlier; bind the name before the pattern that pins it",
+                        );
+                        return error.UnboundPinScrutinee;
+                    };
                     const temp = self.next_local;
                     self.next_local += 1;
                     extract_dest = temp;
@@ -11163,10 +11244,27 @@ pub const IrBuilder = struct {
                 .repeated_bind => |repeat| {
                     switch (seg.type_spec) {
                         .default, .integer, .float => {},
-                        .string, .utf8, .utf16, .utf32 => return error.BinaryPinUnsupportedSegment,
+                        .string, .utf8, .utf16, .utf32 => {
+                            try self.reportBinarySegmentRefusal(
+                                seg.span,
+                                try std.fmt.allocPrint(
+                                    self.allocator,
+                                    "a repeated binary segment of type `{s}` is not supported",
+                                    .{@tagName(seg.type_spec)},
+                                ),
+                                "matching this segment against its earlier occurrence needs a runtime content comparison; bind the two under different names and compare in a guard",
+                            );
+                            return error.BinaryPinUnsupportedSegment;
+                        },
                     }
-                    const fresh_local = fresh_temps.get(repeat.binding_id) orelse
+                    const fresh_local = fresh_temps.get(repeat.binding_id) orelse {
+                        try self.reportBinarySegmentRefusal(
+                            seg.span,
+                            "this binary segment repeats a name that no earlier segment of the pattern binds",
+                            "a repeated name must first appear as a binding in an earlier segment of the same binary pattern",
+                        );
                         return error.UnboundPinScrutinee;
+                    };
                     const temp = self.next_local;
                     self.next_local += 1;
                     extract_dest = temp;
@@ -27755,6 +27853,7 @@ test "findBinaryVarLocal returns null for an unresolved size variable, never loc
         .endianness = .big,
         .size = null,
         .string_literal = null,
+        .span = .{ .start = 0, .end = 0 },
     };
     const bindings = [_]hir_mod.BinaryBinding{.{
         .binding_id = 0,

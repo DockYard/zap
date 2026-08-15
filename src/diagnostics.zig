@@ -386,6 +386,9 @@ pub const DiagnosticEngine = struct {
     /// backtrace. Null when no interner is available (e.g. a runtime/leak
     /// engine), in which case the backtrace falls back to a generic label.
     interner: ?*const ast.StringInterner = null,
+    /// How many recorded diagnostics a renderer has already flushed to the
+    /// user. See `hasUnrenderedDiagnostics`.
+    rendered_count: usize = 0,
     mutex: std.atomic.Mutex = .unlocked,
 
     pub fn init(allocator: std.mem.Allocator) DiagnosticEngine {
@@ -522,6 +525,23 @@ pub const DiagnosticEngine = struct {
             if (d.severity == .@"error") return true;
         }
         return false;
+    }
+
+    /// True when at least one recorded diagnostic has not reached the user.
+    ///
+    /// The compile pipelines render at more than one point: a phase's own
+    /// failure path, the batch render after merged IR, and the `defer_render`
+    /// safety net that guarantees an erroring pipeline never exits silently.
+    /// A diagnostic that reaches two of those would be printed twice, so a
+    /// renderer marks what it flushed and the safety net stays quiet when
+    /// there is nothing left to say.
+    pub fn hasUnrenderedDiagnostics(self: *const DiagnosticEngine) bool {
+        return self.diagnostics.items.len > self.rendered_count;
+    }
+
+    /// Record that every diagnostic held right now has been flushed.
+    pub fn markRendered(self: *DiagnosticEngine) void {
+        self.rendered_count = self.diagnostics.items.len;
     }
 
     /// True when a reported error would NOT otherwise halt the build at the

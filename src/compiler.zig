@@ -5028,9 +5028,7 @@ const Pipeline = struct {
     }
 
     fn clearProgress(self: *const Pipeline) void {
-        if (self.options.show_progress and (self.progress_enabled or self.options.progress != null)) {
-            progressClear(self.options);
-        }
+        clearProgressLine(self.options, self.progress_enabled);
     }
 
     /// Generic-message failure: the underlying call returned an error
@@ -7031,6 +7029,11 @@ fn compileStructsToPreFinalIr(
     struct_order: []const []const u8,
     options: CompileOptions,
 ) CompileError!PreFinalIrResult {
+    // Every phase this driver runs — HIR, monomorphize, IR — is a
+    // `defer_render` pipeline whose diagnostics are meant to be flushed by
+    // whoever finishes the program. Nothing finishes it on an error return, so
+    // the flush has to happen here or the build exits silently.
+    errdefer renderDeferredDiagnosticsOnError(ctx, alloc, options);
     var phase_timer = ZapTimer.start();
     var per_struct_timer = ZapTimer.start();
     var hir_results: std.ArrayListUnmanaged(StructHirResult) = .empty;
@@ -7098,19 +7101,7 @@ fn compileStructsToPreFinalIr(
     var mono_next = group_id_offset;
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
-    // A monomorphize failure propagates out of this driver immediately —
-    // it never reaches the batch diagnostic render below — and callers
-    // classify `HirFailed` as "diagnostic already on screen". Under
-    // `defer_render` that assumption only holds if we render HERE;
-    // without this the build exits 1 with the diagnostics silently
-    // stranded in the engine.
-    combined_hir = pipeline.runMonomorphize(&combined_hir, shared_store, &mono_next) catch |err| {
-        if (err != error.OutOfMemory and ctx.diag_engine.hasErrors()) {
-            pipeline.clearProgress();
-            emitContextDiagnostics(ctx, alloc) catch return error.OutOfMemory;
-        }
-        return err;
-    };
+    combined_hir = try pipeline.runMonomorphize(&combined_hir, shared_store, &mono_next);
     if (profilingEnabled()) {
         std.debug.print("\n[stage Phase3-Monomorphize] ms={d}\n", .{phase_timer.lapMs()});
     } else {
@@ -7124,6 +7115,13 @@ fn compileStructsToPreFinalIr(
     var combined_arc_ownership = zap.arc_liveness.ProgramArcOwnership.init(alloc);
     errdefer combined_arc_ownership.deinit();
 
+    // Set when any struct fails IR lowering. The loop keeps going so every
+    // struct's diagnostics are collected in one pass, but the failure is not
+    // forgotten: dropping a struct and returning a structurally incomplete
+    // program lets the build either die later with no explanation or, worse,
+    // succeed while missing the code that failed to lower.
+    var any_struct_failed_lowering = false;
+
     for (combined_hir.structs, 0..) |mod, mod_index| {
         const mod_name_str = if (mod.name.parts.len > 0) ctx.interner.get(mod.name.parts[mod.name.parts.len - 1]) else "unknown";
         progressStage(options, "[ir {d}/{d}] {s}", .{ mod_index + 1, combined_hir.structs.len, mod_name_str });
@@ -7133,7 +7131,10 @@ fn compileStructsToPreFinalIr(
         };
         per_struct_timer.reset();
         const mod_lower = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, pipeline.boxed_impl_specs) catch |err| switch (err) {
-            error.IrFailed => continue,
+            error.IrFailed => {
+                any_struct_failed_lowering = true;
+                continue;
+            },
             error.OutOfMemory => return error.OutOfMemory,
             else => return err,
         };
@@ -7181,6 +7182,8 @@ fn compileStructsToPreFinalIr(
         _ = phase_timer.lapMs();
     }
 
+    if (any_struct_failed_lowering) return error.IrFailed;
+
     return .{
         .shared_store = shared_store,
         .program = .{
@@ -7202,6 +7205,10 @@ fn finishMergedIr(
 ) CompileError!CompileResult {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
     pipeline.defer_render = true;
+    // Analysis and every ARC pass below can bail out before the batch render at
+    // the end of this function. Without this net those exits strand whatever
+    // the frontend already recorded and the build fails having printed nothing.
+    errdefer renderDeferredDiagnosticsOnError(ctx, alloc, options);
     var phase_timer = ZapTimer.start();
 
     progressStage(options, "Analysis: escape and contification", .{});
@@ -11750,6 +11757,38 @@ fn emitContextDiagnostics(ctx: *const CompilationContext, alloc: std.mem.Allocat
     try emitDiagnostics(engine, alloc);
 }
 
+/// Erase the in-place progress line, if one is being drawn, before writing
+/// something durable to the terminal. `Pipeline.clearProgress` is the common
+/// caller; the deferred-render safety net uses it without a pipeline in hand.
+fn clearProgressLine(options: CompileOptions, progress_enabled: bool) void {
+    if (options.show_progress and (progress_enabled or options.progress != null)) {
+        progressClear(options);
+    }
+}
+
+/// Flush any diagnostic a `defer_render` driver is still holding when that
+/// driver exits through an error.
+///
+/// `Pipeline.defer_render` suppresses the per-phase render on the promise that
+/// the driver renders once at the end. Every error return before that final
+/// render breaks the promise, and a broken promise is not a cosmetic problem:
+/// the recorded diagnostic never reaches the user, and the build exits nonzero
+/// having printed nothing at all about why. Installing this as an `errdefer`
+/// covers exactly the error returns — including ones added later — so no
+/// future edit can reintroduce a silent failure by adding another `try`.
+///
+/// It is deliberately infallible. It runs while an error is already in flight,
+/// so an OOM inside the renderer must not replace the original failure.
+fn renderDeferredDiagnosticsOnError(
+    ctx: *CompilationContext,
+    alloc: std.mem.Allocator,
+    options: CompileOptions,
+) void {
+    if (!ctx.diag_engine.hasUnrenderedDiagnostics()) return;
+    clearProgressLine(options, false);
+    emitContextDiagnostics(ctx, alloc) catch {};
+}
+
 fn structNameToOwnedString(
     alloc: std.mem.Allocator,
     name: ast.StructName,
@@ -11796,6 +11835,12 @@ fn emitDiagnostics(diag_engine: *zap.DiagnosticEngine, alloc: std.mem.Allocator)
             writeStdoutAll("\n");
         },
     }
+
+    // Everything the engine held has now reached the user. The deferred-render
+    // safety net (`renderDeferredDiagnosticsOnError`) consults this watermark so
+    // a pipeline that renders on its own success path and then fails does not
+    // print the same diagnostics a second time.
+    diag_engine.markRendered();
 }
 
 /// Route an internal compiler error (ICE) through the unified diagnostic path

@@ -941,6 +941,12 @@ pub const BinaryMatchSegment = struct {
     endianness: ast.Endianness,
     size: ?ast.BinarySegmentSize,
     string_literal: ?ast.StringId,
+    /// Source position of this segment within its binary pattern. IR lowering
+    /// rejects several segment shapes it cannot lower (an unsupported type, a
+    /// size naming no earlier segment, a pin whose scrutinee never bound); the
+    /// span is what lets those refusals point at the offending segment instead
+    /// of failing the whole compile with no location.
+    span: ast.SourceSpan,
 };
 
 pub const ListConsMatch = struct {
@@ -6274,6 +6280,7 @@ pub const HirBuilder = struct {
                 .endianness = seg.endianness,
                 .size = seg.size,
                 .string_literal = string_lit,
+                .span = seg.meta.span,
             });
         }
         return try result.toOwnedSlice(self.allocator);
