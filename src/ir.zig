@@ -10609,6 +10609,14 @@ pub const IrBuilder = struct {
             if (prefix_cond) |pc| {
                 condition = if (condition) |c| try self.emitAnd(c, pc) else pc;
             }
+
+            // Pinned and repeated segments are equality constraints and
+            // belong to the clause's condition: a failed equality falls
+            // through to the next clause.
+            const pin_cond = try self.emitBinaryPinChecks(pat.binary_match.segments, data_local, .{ .clause = clause });
+            if (pin_cond) |pc| {
+                condition = if (condition) |c| try self.emitAnd(c, pc) else pc;
+            }
         }
         return condition;
     }
@@ -11082,6 +11090,120 @@ pub const IrBuilder = struct {
 
             try self.lowerBinarySegment(&tracker, .{ .case_arms = case_arms }, seg, data_local, binding_local);
         }
+    }
+
+    /// Emit equality checks for equality-constrained binary segments:
+    /// a lexical pin compares the segment's extracted value against the
+    /// pin's canonical storage; a repeated bind compares it against the
+    /// same row's fresh segment. Walks with its own `BinOffsetTracker`
+    /// so every segment advances the offset exactly as extraction does.
+    /// Returns the ANDed condition local, or null when no segment is
+    /// equality-constrained. Runs at CONDITION time, before the guarded
+    /// body, so a failed equality falls through to the next arm instead
+    /// of matching.
+    fn emitBinaryPinChecks(
+        self: *IrBuilder,
+        segments: []const hir_mod.BinaryMatchSegment,
+        data_local: LocalId,
+        resolver: BinarySizeResolver,
+    ) !?LocalId {
+        var relevant = false;
+        for (segments) |seg| {
+            const pat = seg.pattern orelse continue;
+            switch (pat.*) {
+                .lexical_pin, .repeated_bind => relevant = true,
+                else => {},
+            }
+        }
+        if (!relevant) return null;
+
+        // Fresh segments referenced by a later repeated bind must be
+        // extracted here too, so the repeat has a value to compare with
+        // (the ordinary binding extraction runs later, inside the
+        // guarded body).
+        var referenced_fresh = std.AutoHashMap(scope_mod.BindingId, void).init(self.allocator);
+        defer referenced_fresh.deinit();
+        for (segments) |seg| {
+            const pat = seg.pattern orelse continue;
+            if (pat.* == .repeated_bind) {
+                try referenced_fresh.put(pat.repeated_bind.binding_id, {});
+            }
+        }
+        var fresh_temps = std.AutoHashMap(scope_mod.BindingId, LocalId).init(self.allocator);
+        defer fresh_temps.deinit();
+
+        var condition: ?LocalId = null;
+        var tracker: BinOffsetTracker = .{};
+        for (segments) |seg| {
+            if (seg.string_literal) |sl| {
+                try tracker.flushBits(self);
+                try tracker.advanceBytes(self, self.interner.get(sl).len);
+                continue;
+            }
+
+            var extract_dest: ?LocalId = null;
+            var equality_rhs: ?LocalId = null;
+            var record_fresh: ?scope_mod.BindingId = null;
+            if (seg.pattern) |pat| switch (pat.*) {
+                .lexical_pin => |pin| {
+                    switch (seg.type_spec) {
+                        .default, .integer, .float => {},
+                        // Slice-typed segment equality needs a runtime
+                        // content comparison, not the numeric eq emitted
+                        // below. Fail loudly rather than compare
+                        // representations.
+                        .string, .utf8, .utf16, .utf32 => return error.BinaryPinUnsupportedSegment,
+                    }
+                    const storage = pin.storage orelse return error.UnboundPinScrutinee;
+                    const temp = self.next_local;
+                    self.next_local += 1;
+                    extract_dest = temp;
+                    equality_rhs = try self.lowerExpr(storage);
+                },
+                .repeated_bind => |repeat| {
+                    switch (seg.type_spec) {
+                        .default, .integer, .float => {},
+                        .string, .utf8, .utf16, .utf32 => return error.BinaryPinUnsupportedSegment,
+                    }
+                    const fresh_local = fresh_temps.get(repeat.binding_id) orelse
+                        return error.UnboundPinScrutinee;
+                    const temp = self.next_local;
+                    self.next_local += 1;
+                    extract_dest = temp;
+                    equality_rhs = fresh_local;
+                },
+                .fresh_bind => |fresh| {
+                    if (referenced_fresh.contains(fresh.binding_id)) {
+                        const temp = self.next_local;
+                        self.next_local += 1;
+                        extract_dest = temp;
+                        record_fresh = fresh.binding_id;
+                    }
+                },
+                else => {},
+            };
+
+            try self.lowerBinarySegment(&tracker, resolver, seg, data_local, extract_dest);
+
+            if (record_fresh) |fresh_id| {
+                try fresh_temps.put(fresh_id, extract_dest.?);
+            }
+            if (extract_dest != null and equality_rhs != null) {
+                const eq_local = self.next_local;
+                self.next_local += 1;
+                try self.current_instrs.append(self.allocator, .{
+                    .binary_op = .{
+                        .dest = eq_local,
+                        .op = .eq,
+                        .lhs = extract_dest.?,
+                        .rhs = equality_rhs.?,
+                        .result_type = .bool_type,
+                    },
+                });
+                condition = if (condition) |c| try self.emitAnd(c, eq_local) else eq_local;
+            }
+        }
+        return condition;
     }
 
     /// Emit index_get instructions to populate tuple binding locals.
@@ -13241,6 +13363,12 @@ pub const IrBuilder = struct {
                 if (try self.emitBinaryPrefixChecks(cb.segments, scrutinee_local)) |prefix_cond| {
                     condition_local = try self.emitAnd(condition_local, prefix_cond);
                 }
+                // Pinned and repeated segments are equality constraints:
+                // their comparisons belong to the CONDITION, so a failed
+                // equality falls through to the next arm.
+                if (try self.emitBinaryPinChecks(cb.segments, scrutinee_local, .{ .case_arms = case_arms })) |pin_cond| {
+                    condition_local = try self.emitAnd(condition_local, pin_cond);
+                }
 
                 var frame = self.pushInstructionBuffer();
                 errdefer frame.discardAndRestore();
@@ -13877,9 +14005,18 @@ pub const IrBuilder = struct {
                     try self.lowerDecisionTreeForDispatch(cb.success, clauses, scrutinee_map);
                 }
 
+                var dispatch_condition = len_check_local;
+                if (clauses.len == 1) {
+                    // Pinned and repeated segments are equality constraints;
+                    // a failed equality must fall through to cb.failure. The
+                    // multi-clause branch above emits them per clause.
+                    if (try self.emitBinaryPinChecks(cb.segments, scrutinee_local, .{ .clause = &clauses[0] })) |pin_cond| {
+                        dispatch_condition = try self.emitAnd(dispatch_condition, pin_cond);
+                    }
+                }
                 const success_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
-                    .guard_block = .{ .condition = len_check_local, .body = success_body },
+                    .guard_block = .{ .condition = dispatch_condition, .body = success_body },
                 });
                 try self.lowerDecisionTreeForDispatch(cb.failure, clauses, scrutinee_map);
             },
