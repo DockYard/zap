@@ -2226,10 +2226,20 @@ test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of t
 
     _ = try testAppendBindingWithScopes(&graph, name, hidden_scopes);
 
-    // A second binding the reference CAN see — empty set ⊆ anything.
-    var visible_scopes: ScopeSet = .{};
-    defer visible_scopes.deinit(alloc);
-    const visible_id = try testAppendBindingWithScopes(&graph, name, visible_scopes);
+    // An empty-set binding carries NO hygiene claim: it is plain source
+    // and resolves only through the lexical chain. It must not be a
+    // scope-set candidate — otherwise a lone same-named source binding
+    // anywhere in the graph would capture every stamped reference.
+    var plain_scopes: ScopeSet = .{};
+    defer plain_scopes.deinit(alloc);
+    _ = try testAppendBindingWithScopes(&graph, name, plain_scopes);
+
+    // A binding stamped with a subset of the reference's set IS a
+    // candidate and wins.
+    var stamped_scopes: ScopeSet = .{};
+    defer stamped_scopes.deinit(alloc);
+    try stamped_scopes.add(alloc, 1);
+    const stamped_id = try testAppendBindingWithScopes(&graph, name, stamped_scopes);
 
     var ref_scopes: ScopeSet = .{};
     defer ref_scopes.deinit(alloc);
@@ -2237,7 +2247,7 @@ test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of t
     try ref_scopes.add(alloc, 2);
 
     const resolved = graph.resolveBindingByScopes(ref_scopes, name);
-    try std.testing.expectEqual(@as(?BindingId, visible_id), resolved);
+    try std.testing.expectEqual(@as(?BindingId, stamped_id), resolved);
 
     // With NO visible binding, the result must be null even though the
     // hidden binding shares the name.

@@ -9546,12 +9546,13 @@ test "Flatt-2016 hygiene: swap-macro discriminates user vs template identifiers 
     try std.testing.expect(template_ref.meta.scopes.len() > 0);
     try std.testing.expectEqual(@as(usize, 0), user_ref.meta.scopes.len());
 
-    // The discriminating property: if we register two synthetic
-    // bindings — one whose scope set matches the template ref, one
-    // whose scope set is empty — then a reference carrying each side's
-    // scope set must resolve to the correct binding. This is the
-    // contract `resolveBindingByScopes` provides; the swap-macro is
-    // the canonical case it discriminates.
+    // The discriminating property: a binding whose scope set matches
+    // the template ref resolves through the scope-set path, while the
+    // user's empty-set binding carries no hygiene claim and resolves
+    // ONLY through the lexical chain. The swap-macro is the canonical
+    // case the split discriminates: the template's hidden `tmp` never
+    // captures the user's `tmp`, and the user's `tmp` never becomes a
+    // graph-wide candidate for stamped references.
     // `addOne` returns a pointer into the bindings ArrayList; a
     // subsequent append can reallocate that list and invalidate the
     // earlier pointer, so we capture the assigned ids by value before
@@ -9584,12 +9585,19 @@ test "Flatt-2016 hygiene: swap-macro discriminates user vs template identifiers 
         };
     }
 
-    // Reference scope sets:
-    //   template_ref's set must dominate template_binding.scopes
-    //   user_ref's set is empty; only the user_binding (with empty
-    //   scopes) is a subset, so it wins.
+    // Resolution split:
+    //   template_ref's stamped set selects the template binding via the
+    //   scope-set path — the empty-set user binding is not a candidate.
+    //   user_ref's set is empty, so it resolves through the lexical
+    //   chain and finds the user binding registered in its scope.
+    try collector.graph.getScopeMut(collector.graph.prelude_scope).bindings.put(tmp_name, user_binding_id);
+
     const template_resolved = collector.graph.resolveBindingByScopes(template_ref.meta.scopes, tmp_name);
-    const user_resolved = collector.graph.resolveBindingByScopes(user_ref.meta.scopes, tmp_name);
+    const user_resolved = collector.graph.resolveBindingHygienic(
+        collector.graph.prelude_scope,
+        tmp_name,
+        user_ref.meta.scopes,
+    );
 
     try std.testing.expect(template_resolved != null);
     try std.testing.expect(user_resolved != null);
