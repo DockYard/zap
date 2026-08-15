@@ -56,7 +56,7 @@ The campaign forbids generated-Zig fallback, Zap-controlled source-text interpol
 | P0-04 | 6 | planned | P1-PROG-04 | none | unreviewed | Specify scheduler provenance and transitive blocking effects. |
 | P0-05 | 4 | planned | P1-02-A | none | unreviewed | Specify one canonical ImplId and method-witness pipeline. |
 | P0-06 | 4 | planned | P1-02-A | none | unreviewed | Commit tuple-kind/arity extraction reproducers first. |
-| P0-07 | 4 | implementing | P1-02-A | P0-07-CS-05 | changes_requested | Round-2 re-critic raised 4 blocking findings, all reproduced. Guard-failure row continuation is fixed; remaining in order: structural pin equality, occurrence identity through macro expansion, zero-byte exit. See `evidence/P0-07.md` round-2 section. |
+| P0-07 | 4 | implementing | P1-02-A | P0-07-CS-06 | changes_requested | Round-2 re-critic raised 4 blocking findings, all reproduced. Guard-failure row continuation (R2-F3) and the scrutinee/parameter namespace collision (`CD-08`, campaign-discovered, not a critic finding) are fixed; remaining in order: structural pin equality, occurrence identity through macro expansion, zero-byte exit. See `evidence/P0-07.md` round-2 section. |
 | P0-08 | 1 | verified | — | P0-08-CS-04 | approved | Closed. Evidence: `evidence/P0-08.md`. |
 | P0-09 | 5 | planned | P1-PROG-03 | none | unreviewed | Specify fail-closed root-provider admission. |
 | P0-10 | 5 | planned | P0-01, P1-05-F | none | unreviewed | Separate and sequence primitive sealing and proof-bearing reset. |
@@ -90,6 +90,8 @@ A `CD-NN` entry differs from an audit program in three deliberate ways:
 | CD-04 | P0-07 | P2 | The pin operator is legal in every pattern position except an assignment left-hand side. |
 | CD-05 | P0-01 | P1 | `match_error` aborts the whole runtime rather than terminating only the faulting process. |
 | CD-06 | P0-07 | P1 | Six pre-existing `test/*.zap` files fail without reporting a test summary. |
+| CD-07 | P0-07 | P1 | Embedded Zig lib extraction is a non-atomic, unsynchronized write to a machine-global directory, so two concurrent `zap` invocations destroy each other's extraction. |
+| CD-08 | P0-07, R2-F2, R2-F4 | P0 | A case guard resolved a parameter reference against the scrutinee numbering, so the guard silently read the value being matched. Fixed in P0-07 `CS-06`. |
 
 ## Status vocabulary
 
