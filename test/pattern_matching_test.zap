@@ -532,6 +532,74 @@ pub struct PatternMatchingTest {
     }
   }
 
+  describe("a pin over an aggregate compares contents (P0-07 R2-F2)") {
+    # The guard the pattern compiler emits carried no type, so it lowered
+    # to a raw machine `==`. For a list-typed pin that compared the cell
+    # POINTER: a caller supplying an equal-but-distinct list was ALLOWED
+    # past a denylist and REJECTED by an allowlist. The comparison must be
+    # the same one a written `==` performs.
+    test("an equal-but-distinct list is denied by a denylist") {
+      assert(list_denylist([1, 2], [1, 2]) == :deny)
+    }
+
+    test("a distinct list is allowed past a denylist") {
+      assert(list_denylist([1, 2], [3, 4]) == :allow)
+    }
+
+    test("an equal-but-distinct list is allowed by an allowlist") {
+      assert(list_allowlist([1, 2], [1, 2]) == :allow)
+    }
+
+    test("a distinct list is denied by an allowlist") {
+      assert(list_allowlist([1, 2], [3, 4]) == :deny)
+    }
+  }
+
+  describe("a pin over a String or tuple compiles and compares (P0-07 R2-F6)") {
+    # A String-typed pin is the most common authorization shape in the
+    # language, and it did not compile at all: the untyped guard reached
+    # the backend as a machine `==` over a slice, and the refusal arrived
+    # as an UNLOCATED error naming a generated file in a cache directory.
+    # It failed closed, but it drove the developer to hand-roll the
+    # comparison and lose the guarantee.
+    test("an equal token is allowed") {
+      assert(string_pin("secret", "secret") == :allow)
+    }
+
+    test("an unequal token is denied") {
+      assert(string_pin("secret", "guess") == :deny)
+    }
+
+    test("an equal-but-distinct tuple is allowed") {
+      assert(tuple_pin({1, 2}, {1, 2}) == :allow)
+    }
+
+    test("an unequal tuple is denied") {
+      assert(tuple_pin({1, 2}, {3, 4}) == :deny)
+    }
+  }
+
+  describe("a repeated bind over an aggregate compares contents (P0-07 R2-F2)") {
+    # A repeated name and a lexical pin lower through the same guard, so
+    # the identity comparison reached both. `{x, x}` over two equal lists
+    # answered `:different`.
+    test("two equal-but-distinct lists unify") {
+      assert(list_unify([1, 2], [1, 2]) == :same)
+    }
+
+    test("two distinct lists do not unify") {
+      assert(list_unify([1, 2], [3, 4]) == :different)
+    }
+
+    test("two equal strings unify") {
+      assert(string_unify("a", "a") == :same)
+    }
+
+    test("two distinct strings do not unify") {
+      assert(string_unify("a", "b") == :different)
+    }
+  }
+
   # ---- P0-07 fixtures ----
 
   # The canonical outer-scope pin: `expected` is a trusted outer
@@ -670,6 +738,51 @@ pub struct PatternMatchingTest {
     case pair {
       {a, b} if flag -> :yes
       _ -> :no
+    }
+  }
+
+  # R2-F2 / R2-F6 fixtures. Both polarities are covered because an
+  # identity comparison inverts a denylist and an allowlist in opposite
+  # directions, and only one of the two looks like a bypass.
+  fn list_denylist(blocked :: [i64], supplied :: [i64]) -> Atom {
+    case supplied {
+      ^blocked -> :deny
+      _ -> :allow
+    }
+  }
+
+  fn list_allowlist(permitted :: [i64], supplied :: [i64]) -> Atom {
+    case supplied {
+      ^permitted -> :allow
+      _ -> :deny
+    }
+  }
+
+  fn string_pin(expected :: String, supplied :: String) -> Atom {
+    case supplied {
+      ^expected -> :allow
+      _ -> :deny
+    }
+  }
+
+  fn tuple_pin(expected :: {i64, i64}, supplied :: {i64, i64}) -> Atom {
+    case supplied {
+      ^expected -> :allow
+      _ -> :deny
+    }
+  }
+
+  fn list_unify(left :: [i64], right :: [i64]) -> Atom {
+    case {left, right} {
+      {x, x} -> :same
+      _ -> :different
+    }
+  }
+
+  fn string_unify(left :: String, right :: String) -> Atom {
+    case {left, right} {
+      {x, x} -> :same
+      _ -> :different
     }
   }
 }
