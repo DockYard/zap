@@ -1986,6 +1986,11 @@ fn compileLiteralSwitch(
     // strip column, recurse. Suffix rows are appended with the column
     // intact: a pin there may still equal this literal at runtime and
     // must run its own test before any later row matches.
+    // Fast path: with no suffix rows there is nothing to carry — use the
+    // original stripped-column construction so pin-free matrices (the
+    // overwhelmingly common case) pay no duplication cost.
+    const literal_has_suffix = suffix_rows.len != 0;
+
     var cases: std.ArrayList(LiteralCase) = .empty;
     const proven_wildcard = try allocator.create(MatchPattern);
     proven_wildcard.* = .wildcard;
@@ -1996,6 +2001,17 @@ fn compileLiteralSwitch(
             const pat = row.patterns[0];
             const is_this_literal = !isWildcardPattern(pat) and
                 pat.?.* == .literal and literalEquals(pat.?.literal, dv.value);
+            if (!literal_has_suffix) {
+                if (isWildcardPattern(pat) or is_this_literal) {
+                    const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
+                    try sub_rows.append(allocator, .{
+                        .patterns = new_pats,
+                        .body_index = row.body_index,
+                        .guard = row.guard,
+                    });
+                }
+                continue;
+            }
             if (isWildcardPattern(pat)) {
                 try sub_rows.append(allocator, row);
             } else if (is_this_literal) {
@@ -2018,10 +2034,14 @@ fn compileLiteralSwitch(
             try sub_rows.append(allocator, row);
         }
 
+        const case_column_count = if (literal_has_suffix) matrix.column_count else matrix.column_count - 1;
+        const case_scrutinees = if (literal_has_suffix)
+            scrutinee_ids
+        else if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
         const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try sub_rows.toOwnedSlice(allocator),
-            .column_count = matrix.column_count,
-        }, scrutinee_ids, next_id, bound_scrutinees);
+            .column_count = case_column_count,
+        }, case_scrutinees, next_id, bound_scrutinees);
 
         try cases.append(allocator, .{
             .value = dv.value,
@@ -2030,23 +2050,35 @@ fn compileLiteralSwitch(
     }
 
     // Default: prefix wildcard rows plus every suffix row, in original
-    // order, column intact. Prefix literal rows are excluded — on the
-    // default path the scrutinee equals none of them.
+    // order — column intact when a suffix exists, stripped otherwise.
     var default_rows: std.ArrayList(PatternRow) = .empty;
     for (prefix_rows) |row| {
         if (row.patterns.len == 0) continue;
         if (isWildcardPattern(row.patterns[0])) {
-            try default_rows.append(allocator, row);
+            if (literal_has_suffix) {
+                try default_rows.append(allocator, row);
+            } else {
+                const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
+                try default_rows.append(allocator, .{
+                    .patterns = new_pats,
+                    .body_index = row.body_index,
+                    .guard = row.guard,
+                });
+            }
         }
     }
     for (suffix_rows) |row| {
         try default_rows.append(allocator, row);
     }
 
+    const default_column_count = if (literal_has_suffix) matrix.column_count else matrix.column_count - 1;
+    const default_scrutinees = if (literal_has_suffix)
+        scrutinee_ids
+    else if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
     const default_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try default_rows.toOwnedSlice(allocator),
-        .column_count = matrix.column_count,
-    }, scrutinee_ids, next_id, bound_scrutinees);
+        .column_count = default_column_count,
+    }, default_scrutinees, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
     d.* = .{ .switch_literal = .{
@@ -2103,6 +2135,11 @@ fn compileAtomSwitch(
         }
     }
 
+    // Fast path: with no suffix rows there is nothing to carry — use the
+    // original stripped-column construction so pin-free matrices pay no
+    // duplication cost.
+    const atom_has_suffix = suffix_rows.len != 0;
+
     var switch_cases: std.ArrayList(SwitchCase) = .empty;
     const proven_wildcard = try allocator.create(MatchPattern);
     proven_wildcard.* = .wildcard;
@@ -2111,9 +2148,22 @@ fn compileAtomSwitch(
         for (prefix_rows) |row| {
             if (row.patterns.len == 0) continue;
             const pat = row.patterns[0];
+            const is_this_atom = !isWildcardPattern(pat) and
+                pat.?.* == .literal and pat.?.literal == .atom and pat.?.literal.atom == atom_id;
+            if (!atom_has_suffix) {
+                if (isWildcardPattern(pat) or is_this_atom) {
+                    const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
+                    try sub_rows.append(allocator, .{
+                        .patterns = new_pats,
+                        .body_index = row.body_index,
+                        .guard = row.guard,
+                    });
+                }
+                continue;
+            }
             if (isWildcardPattern(pat)) {
                 try sub_rows.append(allocator, row);
-            } else if (pat.?.* == .literal and pat.?.literal == .atom and pat.?.literal.atom == atom_id) {
+            } else if (is_this_atom) {
                 // The atom is PROVEN on this case branch: rewrite the
                 // column to a wildcard so the sub-matrix keeps a uniform
                 // column count with the appended suffix rows.
@@ -2131,10 +2181,14 @@ fn compileAtomSwitch(
             try sub_rows.append(allocator, row);
         }
 
+        const case_column_count = if (atom_has_suffix) matrix.column_count else matrix.column_count - 1;
+        const case_scrutinees = if (atom_has_suffix)
+            scrutinee_ids
+        else if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
         const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try sub_rows.toOwnedSlice(allocator),
-            .column_count = matrix.column_count,
-        }, scrutinee_ids, next_id, bound_scrutinees);
+            .column_count = case_column_count,
+        }, case_scrutinees, next_id, bound_scrutinees);
 
         try switch_cases.append(allocator, .{
             .tag = atom_id,
@@ -2144,21 +2198,34 @@ fn compileAtomSwitch(
     }
 
     // Default: prefix wildcard rows plus every suffix row, in original
-    // order, column intact.
+    // order — column intact when a suffix exists, stripped otherwise.
     var default_rows: std.ArrayList(PatternRow) = .empty;
     for (prefix_rows) |row| {
         if (row.patterns.len == 0) continue;
         if (isWildcardPattern(row.patterns[0])) {
-            try default_rows.append(allocator, row);
+            if (atom_has_suffix) {
+                try default_rows.append(allocator, row);
+            } else {
+                const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
+                try default_rows.append(allocator, .{
+                    .patterns = new_pats,
+                    .body_index = row.body_index,
+                    .guard = row.guard,
+                });
+            }
         }
     }
     for (suffix_rows) |row| {
         try default_rows.append(allocator, row);
     }
+    const default_column_count = if (atom_has_suffix) matrix.column_count else matrix.column_count - 1;
+    const default_scrutinees = if (atom_has_suffix)
+        scrutinee_ids
+    else if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
     const default_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try default_rows.toOwnedSlice(allocator),
-        .column_count = matrix.column_count,
-    }, scrutinee_ids, next_id, bound_scrutinees);
+        .column_count = default_column_count,
+    }, default_scrutinees, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
     d.* = .{ .switch_tag = .{
@@ -15475,4 +15542,80 @@ test "propagateUnifiedTypeToElement returns budget error for deeply nested list 
         error.HirCollectionTypeBudgetExceeded,
         propagateUnifiedTypeToElement(&store, current_expr, current_unified_type, &budget),
     );
+}
+
+test "P0-07 pin-free literal and atom switches consume one level per column" {
+    // A literal/atom switch over a pin-free column PROVES the column on
+    // every case branch, so the column must be stripped before recursing.
+    // Carrying it forward as a `proven_wildcard` instead costs one extra
+    // recursion level per (case x remaining column), which inflates
+    // decision-node consumption from 2n^2 - n + 2 to 3n^2 - n + 2 for an
+    // n-column, n-row all-distinct matrix. That extra n^2 term is charged
+    // against MAX_PATTERN_MATRIX_DECISION_NODES, so a program that
+    // compiled before the pin work would start failing with
+    // PatternMatrixDecisionBudgetExceeded.
+    //
+    // The expected count is derived, not observed. For a k-column,
+    // single-row all-literal matrix the compiler spends
+    //   S(k) = 1 (this level) + S(k-1) (the one case) + 1 (empty default)
+    //   S(0) = 1                      =>  S(k) = 2k + 1
+    // and the n-row top level spends
+    //   T(n) = 1 + n * S(n-1) + 1     =>  T(n) = 2n^2 - n + 2.
+    for ([_]u32{ 1, 2, 3, 4, 5 }) |column_count| {
+        const expected_nodes = 2 * column_count * column_count - column_count + 2;
+        try std.testing.expectEqual(
+            expected_nodes,
+            try pinFreeSwitchDecisionNodes(column_count, .int),
+        );
+        try std.testing.expectEqual(
+            expected_nodes,
+            try pinFreeSwitchDecisionNodes(column_count, .atom),
+        );
+    }
+}
+
+const PinFreeSwitchLiteralKind = enum { int, atom };
+
+/// Compiles an all-distinct, pin-free `column_count` x `column_count`
+/// literal matrix and reports the decision nodes it consumed.
+fn pinFreeSwitchDecisionNodes(column_count: u32, kind: PinFreeSwitchLiteralKind) !u32 {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var rows: std.ArrayList(PatternRow) = .empty;
+    for (0..column_count) |row_index| {
+        const patterns = try allocator.alloc(?*const MatchPattern, column_count);
+        for (0..column_count) |column_index| {
+            const distinct_value: u32 = @intCast(row_index * 100 + column_index + 1);
+            const literal = try allocator.create(MatchPattern);
+            literal.* = .{ .literal = switch (kind) {
+                .int => .{ .int = distinct_value },
+                .atom => .{ .atom = distinct_value },
+            } };
+            patterns[column_index] = literal;
+        }
+        try rows.append(allocator, .{
+            .patterns = patterns,
+            .body_index = @intCast(row_index),
+            .guard = null,
+        });
+    }
+
+    const scrutinee_ids = try allocator.alloc(u32, column_count);
+    for (0..column_count) |index| scrutinee_ids[index] = @intCast(index);
+
+    var next_id: u32 = 900;
+    var bound_scrutinees = BoundScrutinees.init(allocator);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    _ = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = rows.items, .column_count = column_count },
+        scrutinee_ids,
+        &next_id,
+        &bound_scrutinees,
+    );
+    return budget.nodes;
 }
