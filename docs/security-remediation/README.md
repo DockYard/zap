@@ -56,7 +56,7 @@ The campaign forbids generated-Zig fallback, Zap-controlled source-text interpol
 | P0-04 | 6 | planned | P1-PROG-04 | none | unreviewed | Specify scheduler provenance and transitive blocking effects. |
 | P0-05 | 4 | planned | P1-02-A | none | unreviewed | Specify one canonical ImplId and method-witness pipeline. |
 | P0-06 | 4 | planned | P1-02-A | none | unreviewed | Commit tuple-kind/arity extraction reproducers first. |
-| P0-07 | 4 | implementing | P1-02-A | P0-07-CS-05 | unreviewed | Migrate the free-text critic history into the structured critic fields, then run the full suite and flip to verified. |
+| P0-07 | 4 | implementing | P1-02-A | P0-07-CS-05 | changes_requested | Round-2 re-critic raised 4 blocking findings, all reproduced. Fix in order: guard-failure row continuation, structural pin equality, occurrence identity through macro expansion, zero-byte exit. See `evidence/P0-07.md` round-2 section. |
 | P0-08 | 1 | verified | — | P0-08-CS-04 | approved | Closed. Evidence: `evidence/P0-08.md`. |
 | P0-09 | 5 | planned | P1-PROG-03 | none | unreviewed | Specify fail-closed root-provider admission. |
 | P0-10 | 5 | planned | P0-01, P1-05-F | none | unreviewed | Separate and sequence primitive sealing and proof-bearing reset. |
