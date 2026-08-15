@@ -173,7 +173,47 @@ pub struct BinaryPatternTest {
     }
   }
 
+  # ============================================================
+  # P0-07 - a pin in a function-head binary parameter
+  #
+  # A parameter pattern may pin an EARLIER parameter of the same
+  # clause. The pin's comparison value is resolved once, when the
+  # pattern is compiled, from the canonical binding's storage; the
+  # clause publishes its parameter identities only after every
+  # parameter pattern is compiled, so the pin against parameter 0 sees
+  # no parameter at all and the segment lowering refuses it.
+  # ============================================================
+
+  describe("a function-head binary segment can pin an earlier parameter (P0-07)") {
+    test("a first byte equal to the pinned parameter matches the clause") {
+      assert(head_pin_classify(65, "AB") == :allow)
+    }
+
+    test("a first byte different from the pinned parameter falls through") {
+      assert(head_pin_classify(66, "AB") == :deny)
+    }
+
+    test("an empty binary fails the structural shape") {
+      assert(head_pin_classify(65, "") == :deny)
+    }
+
+    test("the pin tracks the argument, not the first clause's shape") {
+      assert(head_pin_classify(104, "hello") == :allow)
+      assert(head_pin_classify(65, "hello") == :deny)
+    }
+  }
+
   # --- Binary pattern helpers ---
+
+  # P0-07 shape B: the pin names `expected`, an earlier parameter of the
+  # same clause. Its comparison value is that parameter's argument.
+  fn head_pin_classify(expected :: i64, <<^expected::u8, _rest::String>> :: String) -> Atom {
+    :allow
+  }
+
+  fn head_pin_classify(_expected :: i64, _data :: String) -> Atom {
+    :deny
+  }
 
   # P0-07 shape A: the pin sits AFTER a variable-size segment, so its
   # byte offset is a runtime value derived from `len`. Both the pin
