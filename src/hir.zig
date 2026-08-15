@@ -1322,6 +1322,13 @@ fn isWildcardPattern(pat: ?*const MatchPattern) bool {
     };
 }
 
+fn allWildcardPatterns(pats: []const ?*const MatchPattern) bool {
+    for (pats) |pat| {
+        if (!isWildcardPattern(pat)) return false;
+    }
+    return true;
+}
+
 fn stripColumnAndRecurse(
     allocator: std.mem.Allocator,
     matrix: PatternMatrix,
@@ -2323,10 +2330,15 @@ fn compilePinGuard(
         .span = .{ .start = 0, .end = 0 },
     };
 
-    // Success rows: ONLY rows whose column-0 constraint is THIS exact
-    // binding identity, plus wildcard rows (which match regardless).
-    // A row pinning a DIFFERENT binding is proven by its own equality,
-    // never by this one.
+    // Success rows: EVERY row, in source order, with the column intact.
+    // Proving this equality discharges the column-0 constraint of the
+    // rows carrying this exact binding identity, so theirs is replaced
+    // by a wildcard in place. It proves nothing about any other row: a
+    // row constrained by a different binding, by a literal, or by a
+    // constructor is still reachable here, because a row whose equality
+    // holds can still be rejected by its guard or by a later column.
+    // Keeping only the pinned and wildcard rows is what let a failed
+    // guard skip the intervening rows and select the wildcard.
     var match_rows: std.ArrayList(PatternRow) = .empty;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
@@ -2336,14 +2348,24 @@ fn compilePinGuard(
             .lexical_pin => |binding| binding.binding_id == binding_id.?,
             else => false,
         };
-        if (isWildcardPattern(pat) or same_binding) {
-            const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try match_rows.append(allocator, .{
-                .patterns = new_pats,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+        if (!same_binding) {
+            try match_rows.append(allocator, row);
+            continue;
         }
+        const discharged = try allocator.alloc(?*const MatchPattern, row.patterns.len);
+        @memcpy(discharged, row.patterns);
+        discharged[0] = null;
+        try match_rows.append(allocator, .{
+            .patterns = discharged,
+            .body_index = row.body_index,
+            .guard = row.guard,
+        });
+        // A discharged row with no surviving constraint matches
+        // unconditionally, so no later row is reachable past it. Without
+        // this cut every nested equality would copy the rows it did not
+        // consume into both continuations, growing the tree
+        // exponentially in the number of pinned columns.
+        if (row.guard == null and allWildcardPatterns(row.patterns[1..])) break;
     }
 
     // Failure rows: every row EXCEPT the ones consumed by this equality,
@@ -2365,12 +2387,16 @@ fn compilePinGuard(
         try remaining_rows.append(allocator, row);
     }
 
-    const new_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
-
+    // Both continuations keep the column: the equality consumed the
+    // constraint on the rows that carried this binding, not the column
+    // itself. Recursion terminates on (column count, number of distinct
+    // binding identities constrained in column 0), which strictly
+    // decreases -- no row reaching either continuation still constrains
+    // column 0 with THIS binding.
     const success = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try match_rows.toOwnedSlice(allocator),
-        .column_count = matrix.column_count - 1,
-    }, new_scrutinees, next_id, bound_scrutinees);
+        .column_count = matrix.column_count,
+    }, scrutinee_ids, next_id, bound_scrutinees);
 
     const failure = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try remaining_rows.toOwnedSlice(allocator),

@@ -380,6 +380,30 @@ pub struct PatternMatchingTest {
     test("a passing guard still selects the first row") {
       assert(guarded_pin(101, 7, 101) == :first)
     }
+
+    # R2-F3. The three assertions above only ever reach the later rows by
+    # FAILING row 1's equality. When the equality PASSES and only the
+    # guard fails, the continuation must still carry every row the
+    # equality did not consume, with the pinned column intact.
+    test("a passing equality with a failed guard still tries the next pinned row") {
+      assert(guarded_pin(5, 5, 5) == :second)
+    }
+
+    test("a passing equality with a failed guard still tries an intervening literal row") {
+      assert(guarded_pin_literal(5, 5) == :second)
+    }
+
+    test("a failing equality still reaches the literal row") {
+      assert(guarded_pin_literal(9, 5) == :second)
+    }
+
+    test("a passing equality with a failed guard and no later match reports the wildcard") {
+      assert(guarded_pin_literal(7, 7) == :neither)
+    }
+
+    test("a passing equality with a passing guard still selects the pinned row") {
+      assert(guarded_pin_literal(101, 101) == :first)
+    }
   }
 
   describe("same-clause pin in a multi-clause function head (P0-07 regression guard)") {
@@ -519,6 +543,18 @@ pub struct PatternMatchingTest {
       ^expected if expected > 100 -> :first
       ^other -> :second
       _ -> :deny
+    }
+  }
+
+  # INV-4 (literal successor, R2-F3): row 1's pin equality PASSES and its
+  # guard then fails. The LITERAL row sitting between the pinned row and
+  # the wildcard must still be tried. A guard-failure continuation built
+  # from only the pinned and wildcard rows drops it and reports :neither.
+  fn guarded_pin_literal(expected :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      ^expected if expected > 100 -> :first
+      5 -> :second
+      _ -> :neither
     }
   }
 
