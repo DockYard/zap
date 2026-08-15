@@ -8963,3 +8963,62 @@ test "P0-07: an unbound pin in a function-head pattern renders a source diagnost
         "pinned variable `missing_authority` not found in scope",
     );
 }
+
+// ============================================================
+// P0-07 binary-pattern lowering — no silent struct drop
+// (security remediation Wave 4, security-critic must-fix INV-5)
+//
+// Every binary-segment lowering failure used to leave the compiler in one
+// of two indistinguishable-from-crash states, because the per-struct IR
+// loop in `compileStructsToPreFinalIr` ran under `Pipeline.defer_render`:
+//
+//   * `error.IrFailed => continue` DROPPED the whole struct and kept
+//     compiling, so the recorded diagnostic was never rendered and the
+//     build exited 1 with zero bytes on stdout AND stderr;
+//   * every other error returned straight out of the loop, also without
+//     rendering the deferred diagnostics.
+//
+// On top of the stranding, the binary lowering paths raised bare Zig
+// errors with no diagnostic-engine entry at all, so even a rendering loop
+// had nothing source-located to print. Both halves are required: a pin or
+// size reference that cannot be lowered must name its own segment at its
+// own source position.
+// ============================================================
+
+test "P0-07: an unsupported binary segment type renders a located diagnostic" {
+    try expectCompileFailsWithDiagnostic(
+        \\pub struct TestProg {
+        \\  fn decode(data :: String) -> Atom {
+        \\    case data {
+        \\      <<point::utf16, _rest::String>> -> :ok
+        \\      _ -> :error
+        \\    }
+        \\  }
+        \\
+        \\  pub fn main() -> u8 {
+        \\    if decode("AB") == :ok { 0 } else { 1 }
+        \\  }
+        \\}
+    ,
+        "binary pattern segment type `utf16` is not supported",
+    );
+}
+
+test "P0-07: an unresolved binary size reference renders a located diagnostic" {
+    try expectCompileFailsWithDiagnostic(
+        \\pub struct TestProg {
+        \\  fn decode(data :: String) -> Atom {
+        \\    case data {
+        \\      <<_body::String-size(absent_length)>> -> :ok
+        \\      _ -> :error
+        \\    }
+        \\  }
+        \\
+        \\  pub fn main() -> u8 {
+        \\    if decode("AB") == :ok { 0 } else { 1 }
+        \\  }
+        \\}
+    ,
+        "binary segment size refers to `absent_length`",
+    );
+}
