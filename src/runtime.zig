@@ -1415,21 +1415,35 @@ pub const ProtocolBox = extern struct {
 /// named carrier.
 pub const EmptyTuple = struct {};
 
-/// Structural value equality for Zap `==` / `!=` on COMPOSITE (tuple)
-/// operands. Zig's `==` rejects aggregate types outright, and a flat
-/// bytewise compare is wrong for any element that carries a pointer
-/// (a `String` is a `[]const u8` slice; a nested container is a cell
-/// pointer), so equality must recurse structurally:
+/// Structural value equality for Zap `==` / `!=` on every operand Zig's
+/// own `==` cannot compare correctly. Zig's `==` rejects aggregate types
+/// outright, and a flat bytewise compare is wrong for any element that
+/// carries a pointer (a `String` is a `[]const u8` slice; a nested
+/// container is a cell pointer), so equality must recurse structurally:
 ///
 ///   * `String` (`[]const u8`) compares by CONTENT (`std.mem.eql`),
 ///     matching every other string-equality site in the runtime and
 ///     the `.string_eq` binop lowering.
+///   * A `Term` compares via `Term.eql`.
+///   * An inline-header collection cell (`List(T)`, `Map(K, V)`) compares
+///     by CONTENT via the cell type's own `equals`, which recurses back
+///     here per element. Cell IDENTITY is deliberately NOT observable
+///     through `==`: Zap follows Elixir, where `[1, 2] == [1, 2]` and
+///     `%{a: 1} == %{a: 1}` are both true for independently built values.
+///     The comparison runs on the cell's VIEW, so the null cell and a
+///     zero-length cell are both the empty collection and compare equal.
 ///   * A tuple / struct compares element-wise, recursing so nested
-///     tuples and string elements are handled at any depth.
+///     tuples, string elements, and collection elements are handled at
+///     any depth.
+///   * A tagged union compares active tags, then the active payloads.
 ///   * An optional compares null-ness, then the payloads.
 ///   * Scalars (ints, floats, bools, `Atom`'s `u32`, enum tags) and
 ///     opaque pointer-shaped values fall through to Zig's `==` — the
 ///     same identity/value semantics they already carry elsewhere.
+///
+/// The structural recursion terminates because Zap collections are
+/// immutable — `push`/`put` return a fresh cell rather than mutating a
+/// shared one — so no cell can reach itself.
 ///
 /// The two independent `anytype` parameters let the ZIR backend emit
 /// a single `@import("zap_runtime").valuesEqual(lhs, rhs)` call for a
@@ -1446,6 +1460,15 @@ pub const EmptyTuple = struct {};
 pub fn valuesEqual(a: anytype, b: anytype) bool {
     const A = @TypeOf(a);
     if (A == []const u8) return std.mem.eql(u8, a, b);
+    if (A == Term) return Term.eql(a, b);
+    // Checked before the `.optional` / `.pointer` arms below, which would
+    // otherwise compare the cell POINTER: for a collection cell the null
+    // pointer is the empty collection, not "absent", so null-ness is not a
+    // distinguishing property and the cell's own view-based `equals` owns
+    // the whole comparison.
+    if (comptime ArcRuntime.valuePointsToInlineHeaderCell(A)) {
+        return inlineHeaderCellType(A).equals(a, b);
+    }
     return switch (@typeInfo(A)) {
         .@"struct" => |struct_info| structural: {
             inline for (struct_info.fields) |field| {
@@ -1455,11 +1478,22 @@ pub fn valuesEqual(a: anytype, b: anytype) bool {
             }
             break :structural true;
         },
+        .@"union" => |union_info| tagged: {
+            if (union_info.tag_type == null) {
+                @compileError("valuesEqual: untagged union " ++ @typeName(A) ++
+                    " has no comparable active payload");
+            }
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) break :tagged false;
+            break :tagged switch (std.meta.activeTag(a)) {
+                inline else => |tag| valuesEqual(@field(a, @tagName(tag)), @field(b, @tagName(tag))),
+            };
+        },
         .optional => optional: {
             if (a == null and b == null) break :optional true;
             if (a == null or b == null) break :optional false;
             break :optional valuesEqual(a.?, b.?);
         },
+        .void => true,
         else => a == b,
     };
 }
@@ -14671,12 +14705,31 @@ pub fn List(comptime T: type) type {
             return cloneViewRangeRetainingChildren(view, drop_count, view.len - drop_count);
         }
 
+        /// Structural equality: equal lengths and pairwise-equal elements.
+        /// Backs Zap's `==` / `!=` on a list operand (via `valuesEqual`), so
+        /// two independently built lists holding equal elements ARE equal —
+        /// cell identity is not observable through `==`.
+        ///
+        /// Compared through the VIEW rather than the cell pointer: the null
+        /// cell, a zero-length cell, and an exhausted iterator cursor are all
+        /// the empty list and must compare equal to each other.
+        pub fn equals(left: ?*const Self, right: ?*const Self) bool {
+            const left_view = View.fromOptional(left);
+            const right_view = View.fromOptional(right);
+            if (left_view.len != right_view.len) return false;
+            var i: u32 = 0;
+            while (i < left_view.len) : (i += 1) {
+                if (!valuesEqual(left_view.slotAtConst(i).*, right_view.slotAtConst(i).*)) return false;
+            }
+            return true;
+        }
+
         /// True when any element equals `value`.
         pub fn contains(vec: ?*const Self, value: T) bool {
             const view = View.fromOptional(vec);
             var i: u32 = 0;
             while (i < view.len) : (i += 1) {
-                if (elementsEqual(view.slotAtConst(i).*, value)) return true;
+                if (valuesEqual(view.slotAtConst(i).*, value)) return true;
             }
             return false;
         }
@@ -15230,12 +15283,6 @@ pub fn List(comptime T: type) type {
 
         fn defaultElement() T {
             return defaultElementOf(T);
-        }
-
-        fn elementsEqual(left: T, right: T) bool {
-            if (T == Term) return Term.eql(left, right);
-            if (T == []const u8) return std.mem.eql(u8, left, right);
-            return std.mem.eql(u8, std.mem.asBytes(&left), std.mem.asBytes(&right));
         }
 
         // -------------------------------------------------------------------
@@ -21956,8 +22003,11 @@ fn termPointsToInlineHeaderCell(comptime T: type) bool {
 }
 
 /// Recover the concrete inline-header cell type from a `?*const Cell` /
-/// `*const Cell` pointer type that satisfies `termPointsToInlineHeaderCell`.
-fn termCellType(comptime T: type) type {
+/// `*const Cell` pointer type that satisfies
+/// `ArcRuntime.valuePointsToInlineHeaderCell` (equivalently, the `Term`-local
+/// mirror `termPointsToInlineHeaderCell`). Used both by `Term` boxing and by
+/// `valuesEqual`, which dispatches structural equality to `Cell.equals`.
+fn inlineHeaderCellType(comptime T: type) type {
     const info = @typeInfo(T);
     const ptr_info = switch (info) {
         .optional => |opt| @typeInfo(opt.child),
@@ -22074,7 +22124,7 @@ pub const Term = union(enum) {
     /// `.list`/`.map` variant with its lifecycle vtable. Does NOT retain —
     /// the caller moved an owned reference in (see `from`).
     fn termBoxFromCell(comptime T: type, value: T) Term {
-        const Cell = termCellType(T);
+        const Cell = inlineHeaderCellType(T);
         const data_ptr: ?*const anyopaque = blk: {
             if (@typeInfo(T) == .optional) {
                 break :blk if (value) |cell| @as(?*const anyopaque, @ptrCast(cell)) else null;
@@ -22139,7 +22189,7 @@ pub const Term = union(enum) {
     /// `*const Cell`; a `null` `data_ptr` (empty-collection sentinel) yields a
     /// `null` optional or `default` for a non-optional target.
     fn termCellFromBox(comptime T: type, t: Term, default: T) T {
-        const Cell = termCellType(T);
+        const Cell = inlineHeaderCellType(T);
         const want_map = comptime termCellIsMap(Cell);
         const box: TermBox = blk: {
             if (want_map) {
@@ -22623,6 +22673,33 @@ pub fn Map(comptime K: type, comptime V: type) type {
 
         pub fn isEmpty(map: ?*const Self) bool {
             return View.fromOptional(map).len == 0;
+        }
+
+        /// Structural equality: equal entry counts and, for every entry on
+        /// the left, a right-hand entry under the same key with an equal
+        /// value. Backs Zap's `==` / `!=` on a map operand (via
+        /// `valuesEqual`), so two independently built maps holding the same
+        /// entries ARE equal — cell identity is not observable through `==`.
+        ///
+        /// Insertion order is not part of a map's value, so the right side is
+        /// probed BY KEY rather than walked positionally. Equal counts plus
+        /// left-subset-of-right is full equality because keys are unique
+        /// within a map.
+        ///
+        /// Compared through the VIEW rather than the cell pointer: the null
+        /// cell, a zero-length cell, and an exhausted iterator cursor are all
+        /// the empty map and must compare equal to each other.
+        pub fn equals(left: ?*const Self, right: ?*const Self) bool {
+            const left_view = View.fromOptional(left);
+            const right_view = View.fromOptional(right);
+            if (left_view.len != right_view.len) return false;
+            var index: u32 = 0;
+            while (index < left_view.len) : (index += 1) {
+                const left_entry = left_view.entryAtConst(index);
+                const right_entry = right_view.findEntryConst(left_entry.key) orelse return false;
+                if (!valuesEqual(left_entry.value, right_entry.value)) return false;
+            }
+            return true;
         }
 
         pub fn empty() ?*const Self {

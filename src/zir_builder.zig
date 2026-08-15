@@ -387,7 +387,7 @@ fn mapBinopTag(op: ir.BinaryOp.Op, result_type: ir.ZigType, overflow_traps: bool
         .gte => @intFromEnum(Zir.Inst.Tag.cmp_gte),
         .bool_and, .bool_or => null,
         .string_eq, .string_neq => null,
-        .tuple_eq, .tuple_neq => null,
+        .structural_eq, .structural_neq => null,
         .concat => null,
         .in_list, .in_range => null,
     };
@@ -8035,16 +8035,20 @@ pub const ZirDriver = struct {
                         if (ref == error_ref) return error.EmitFailed;
                     }
                     try self.setLocal(bo.dest, ref);
-                } else if (bo.op == .tuple_eq or bo.op == .tuple_neq) {
-                    // Structural tuple comparison via
-                    // @import("zap_runtime").valuesEqual(lhs, rhs). Zig's
-                    // `==` rejects aggregate types, and a bytewise compare
-                    // is wrong for pointer-bearing elements (a `String`
-                    // slice, a nested container), so the generic runtime
-                    // helper recurses element-wise (strings by content,
-                    // nested tuples structurally). The helper's `anytype`
-                    // signature resolves the concrete element handling
-                    // from the operands' comptime type at the call site.
+                } else if (bo.op == .structural_eq or bo.op == .structural_neq) {
+                    // Structural comparison via
+                    // @import("zap_runtime").valuesEqual(lhs, rhs), for
+                    // every operand Zig's own `==` cannot compare
+                    // correctly: it rejects aggregate types outright, and
+                    // for a list or map it compares the cell POINTER. A
+                    // bytewise compare is equally wrong for any
+                    // pointer-bearing element (a `String` slice, a nested
+                    // container), so the generic runtime helper recurses
+                    // element-wise — strings by content, nested tuples and
+                    // collection cells structurally. The helper's
+                    // `anytype` signature resolves the concrete element
+                    // handling from the operands' comptime type at the
+                    // call site.
                     const lhs = try self.refForLocal(bo.lhs);
                     const rhs = try self.refForLocal(bo.rhs);
 
@@ -8057,8 +8061,8 @@ pub const ZirDriver = struct {
                     var ref = zir_builder_emit_call_ref(self.handle, values_equal_fn, &call_args, 2);
                     if (ref == error_ref) return error.EmitFailed;
 
-                    // For tuple_neq, negate the structural-equality result.
-                    if (bo.op == .tuple_neq) {
+                    // For structural_neq, negate the equality result.
+                    if (bo.op == .structural_neq) {
                         ref = zir_builder_emit_bool_not(self.handle, ref);
                         if (ref == error_ref) return error.EmitFailed;
                     }

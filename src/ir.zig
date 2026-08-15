@@ -2624,13 +2624,16 @@ pub const BinaryOp = struct {
         neq,
         string_eq,
         string_neq,
-        // Structural equality for COMPOSITE (tuple) operands. Zig's
-        // `==` rejects aggregate types, so these lower to a
-        // `zap_runtime.valuesEqual` call that recurses element-wise
-        // (strings by content, nested tuples structurally). Selected
-        // by `.binary` lowering when both operands are tuples.
-        tuple_eq,
-        tuple_neq,
+        // Structural equality for operands Zig's own `==` cannot compare
+        // correctly: a TUPLE (Zig's `==` rejects aggregates outright) and a
+        // LIST or MAP (these lower to a cell pointer, so Zig's `==` compiles
+        // but answers cell IDENTITY instead of contents). Both lower to a
+        // `zap_runtime.valuesEqual` call that recurses element-wise — strings
+        // by content, nested tuples and collection cells structurally.
+        // Selected by `.binary` lowering via
+        // `IrBuilder.operandNeedsStructuralEquality`.
+        structural_eq,
+        structural_neq,
         lt,
         gt,
         lte,
@@ -6705,23 +6708,41 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// True when a `==`/`!=` operand is a TUPLE — the value shape Zig's
-    /// `==` refuses. Checks the IR builder's recorded local ZigType
-    /// first (populated for most locals during lowering), then falls
-    /// back to the HIR expression's TypeId in the type store. Used by
-    /// `.binary` lowering to route composite equality through the
-    /// structural `zap_runtime.valuesEqual` helper.
-    fn operandZigTypeIsTuple(
+    /// True when a `==`/`!=` operand is a value shape Zig's own `==`
+    /// cannot compare correctly, so the comparison must route through the
+    /// structural `zap_runtime.valuesEqual` helper. Two distinct failures
+    /// are covered: a TUPLE, which Zig's `==` refuses outright, and a LIST
+    /// or MAP, which lowers to a cell pointer, so Zig's `==` compiles but
+    /// answers cell IDENTITY instead of contents — the silent wrong answer.
+    ///
+    /// Checks the IR builder's recorded local ZigType first (populated for
+    /// most locals during lowering), then falls back to the HIR
+    /// expression's TypeId in the type store.
+    fn operandNeedsStructuralEquality(
         self: *const IrBuilder,
         operand_local: LocalId,
         operand_type_id: types_mod.TypeId,
     ) bool {
         if (self.known_local_types.get(operand_local)) |local_type| {
-            if (local_type == .tuple) return true;
+            if (zigTypeNeedsStructuralEquality(local_type)) return true;
         }
         const store = self.type_store orelse return false;
         if (operand_type_id >= store.types.items.len) return false;
-        return store.getType(operand_type_id) == .tuple;
+        return switch (store.getType(operand_type_id)) {
+            .tuple, .list, .map => true,
+            else => false,
+        };
+    }
+
+    /// The `ZigType` half of `operandNeedsStructuralEquality`. An optional
+    /// is unwrapped because `?[]const T` still holds a cell pointer, and
+    /// `valuesEqual` compares null-ness before recursing into the payload.
+    fn zigTypeNeedsStructuralEquality(zig_type: ZigType) bool {
+        return switch (zig_type) {
+            .tuple, .list, .map => true,
+            .optional => |payload| zigTypeNeedsStructuralEquality(payload.*),
+            else => false,
+        };
     }
 
     fn binaryResultZigType(
@@ -18741,14 +18762,15 @@ pub const IrBuilder = struct {
                 const lhs_is_string = if (self.known_local_types.get(lhs)) |t| t == .string else (bin.lhs.type_id == types_mod.TypeStore.STRING);
                 const rhs_is_string = if (self.known_local_types.get(rhs)) |t| t == .string else (bin.rhs.type_id == types_mod.TypeStore.STRING);
                 const is_string_cmp = lhs_is_string or rhs_is_string;
-                // Detect COMPOSITE (tuple) comparison — Zig's `==`
-                // rejects aggregate types, so these route through a
-                // structural `zap_runtime.valuesEqual` call. A string
-                // operand takes precedence (a bare `String` compare is
-                // not a tuple compare).
-                const is_tuple_cmp = !is_string_cmp and
-                    (self.operandZigTypeIsTuple(lhs, bin.lhs.type_id) or
-                        self.operandZigTypeIsTuple(rhs, bin.rhs.type_id));
+                // Detect a comparison Zig's own `==` cannot answer
+                // correctly — a tuple (rejected outright) or a list/map
+                // (compiles, but compares the cell POINTER). Both route
+                // through a structural `zap_runtime.valuesEqual` call. A
+                // string operand takes precedence, since `.string_eq`
+                // already compares by content.
+                const is_structural_cmp = !is_string_cmp and
+                    (self.operandNeedsStructuralEquality(lhs, bin.lhs.type_id) or
+                        self.operandNeedsStructuralEquality(rhs, bin.rhs.type_id));
 
                 const ir_op: BinaryOp.Op = switch (bin.op) {
                     .add => .add,
@@ -18756,8 +18778,8 @@ pub const IrBuilder = struct {
                     .mul => .mul,
                     .div => .div,
                     .rem_op => .rem_op,
-                    .equal => if (is_string_cmp) .string_eq else if (is_tuple_cmp) .tuple_eq else .eq,
-                    .not_equal => if (is_string_cmp) .string_neq else if (is_tuple_cmp) .tuple_neq else .neq,
+                    .equal => if (is_string_cmp) .string_eq else if (is_structural_cmp) .structural_eq else .eq,
+                    .not_equal => if (is_string_cmp) .string_neq else if (is_structural_cmp) .structural_neq else .neq,
                     .less => .lt,
                     .greater => .gt,
                     .less_equal => .lte,

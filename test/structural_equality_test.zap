@@ -80,6 +80,26 @@ pub struct StructuralEqualityTest {
     test("two empty maps are equal") {
       assert(map_eq(%{}, %{}) == :same)
     }
+
+    test("entry order is not part of a map's value") {
+      assert(map_eq(%{a: 1, b: 2}, %{b: 2, a: 1}) == :same)
+    }
+
+    # `Map(K, V)` and `%{K => V}` are two spellings of one type; both
+    # must route equality the same way.
+    test("the map sigil spelling compares contents too") {
+      assert(sigil_map_eq(%{a: 1, b: 2}, %{a: 1, b: 2}) == :same)
+    }
+  }
+
+  describe("== on a map recurses into value contents") {
+    test("equal maps holding equal lists are equal") {
+      assert(nested_map_eq(%{a: [1, 2]}, %{a: [1, 2]}) == :same)
+    }
+
+    test("maps whose list values differ are not equal") {
+      assert(nested_map_eq(%{a: [1, 2]}, %{a: [1, 3]}) == :different)
+    }
   }
 
   describe("!= on an aggregate is the negation of ==") {
@@ -118,11 +138,19 @@ pub struct StructuralEqualityTest {
     if left == right { :same } else { :different }
   }
 
-  fn map_eq(left :: Map, right :: Map) -> Atom {
+  fn map_eq(left :: Map(Atom, i64), right :: Map(Atom, i64)) -> Atom {
     if left == right { :same } else { :different }
   }
 
-  fn map_neq(left :: Map, right :: Map) -> Atom {
+  fn map_neq(left :: Map(Atom, i64), right :: Map(Atom, i64)) -> Atom {
     if left != right { :different } else { :same }
+  }
+
+  fn sigil_map_eq(left :: %{Atom => i64}, right :: %{Atom => i64}) -> Atom {
+    if left == right { :same } else { :different }
+  }
+
+  fn nested_map_eq(left :: Map(Atom, [i64]), right :: Map(Atom, [i64])) -> Atom {
+    if left == right { :same } else { :different }
   }
 }
