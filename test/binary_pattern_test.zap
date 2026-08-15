@@ -145,7 +145,45 @@ pub struct BinaryPatternTest {
     }
   }
 
+  # ============================================================
+  # P0-07 - a pin whose position depends on an earlier segment
+  #
+  # Pin comparisons run at CONDITION time, before the guarded body,
+  # so that a failed equality falls through to the next arm. Only
+  # segments feeding a repeated bind are extracted at condition time,
+  # so a `size(name)` reference resolves to the name's canonical
+  # binding local while condition-time code has assigned nothing to
+  # it: the offset arithmetic reads an undefined local and ZIR
+  # emission fails with no source location.
+  # ============================================================
+
+  describe("a binary pin can follow a variable-size segment (P0-07)") {
+    test("an equal byte at the computed position matches") {
+      assert(pinned_after_variable_size(65, "\x02XYA") == :allow)
+    }
+
+    test("a different byte at the computed position falls through") {
+      assert(pinned_after_variable_size(66, "\x02XYA") == :deny)
+    }
+
+    test("the size value shifts the pin to its true position") {
+      # A one-byte body puts the pinned byte at index 2, not index 3.
+      assert(pinned_after_variable_size(65, "\x01XA") == :allow)
+      assert(pinned_after_variable_size(88, "\x01XA") == :deny)
+    }
+  }
+
   # --- Binary pattern helpers ---
+
+  # P0-07 shape A: the pin sits AFTER a variable-size segment, so its
+  # byte offset is a runtime value derived from `len`. Both the pin
+  # comparison and the offset arithmetic must see the same `len`.
+  fn pinned_after_variable_size(expected :: i64, data :: String) -> Atom {
+    case data {
+      <<len::u8, _body::String-size(len), ^expected::u8, _rest::String>> -> :allow
+      _ -> :deny
+    }
+  }
 
   # P0-07 DEFECT-C: `expected` is a lexical outer parameter. The pin in
   # segment 0 must compare the extracted byte against that value before
