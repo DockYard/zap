@@ -2836,9 +2836,12 @@ pub const TypeChecker = struct {
 
     fn exprResultOwnership(self: *TypeChecker, expr: *const ast.Expr, type_id: TypeId) Ownership {
         return switch (expr.*) {
-            .var_ref => |vr| blk: {
-                const scope_id = self.current_scope orelse break :blk self.defaultOwnershipForType(type_id);
-                const binding_id = self.graph.resolveBindingHygienic(scope_id, vr.name, vr.meta.scopes) orelse
+            .var_ref => blk: {
+                // Ownership authority follows the same occurrence identity
+                // as type inference: the completed scope map would hand an
+                // earlier reference the newest same-named binding's
+                // ownership.
+                const binding_id = self.graph.referenceOccurrence(expr) orelse
                     break :blk self.defaultOwnershipForType(type_id);
                 const info = self.ownership_bindings.get(binding_id) orelse
                     break :blk self.defaultOwnershipForType(type_id);
@@ -5677,8 +5680,12 @@ pub const TypeChecker = struct {
         defer budget.leave();
 
         switch (expr.*) {
-            .var_ref => |vr| {
-                const binding_id = self.graph.resolveBindingHygienic(function_scope, vr.name, vr.meta.scopes) orelse return;
+            .var_ref => {
+                // Capture analysis follows the same occurrence identity as
+                // inference: a name-based lookup from the inner scope finds
+                // the nearest same-named binding and wrongly concludes no
+                // capture is needed.
+                const binding_id = self.graph.referenceOccurrence(expr) orelse return;
                 const binding = self.graph.bindings.items[binding_id];
                 if (!self.isScopeWithinFunctionRoot(binding.scope_id, function_scope)) {
                     try captured.put(binding_id, {});
@@ -9427,27 +9434,33 @@ pub const TypeChecker = struct {
                         return TypeStore.UNKNOWN;
                     }
                 }
-                // Resolve type from scope binding
-                if (self.current_scope) |scope_id| {
-                    if (self.graph.resolveBindingHygienic(scope_id, vr.name, vr.meta.scopes)) |bid| {
-                        // Reading a single-`_`-prefixed binding is a
-                        // contradiction: the prefix tells the compiler
-                        // the binding is intentionally unused, so a
-                        // subsequent read either means the prefix is a
-                        // mistake (drop it) or the read is a typo.
-                        // Double-underscore (`__foo`) names are reserved
-                        // for the language-hook namespace and stay
-                        // readable. Bare `_` parses as a discarder
-                        // pattern and never reaches this branch.
-                        try self.rejectUnderscoreVarRead(vr.name, vr.meta.span);
-                        _ = try self.ensureBindingAvailable(bid, vr.meta.span);
-                        try self.referenced_bindings.put(bid, {});
-                        const binding = self.graph.bindings.items[bid];
-                        if (binding.type_id) |prov| {
-                            return prov.type_id;
-                        }
-                        return TypeStore.UNKNOWN;
+                // A collector-recorded occurrence is the sole authority
+                // tying this source reference to a lexical binding. The
+                // completed scope map is never consulted: it only
+                // remembers the LATEST same-named binding, which is the
+                // wrong identity — and the wrong type — for any
+                // reference that occurs before a later rebinding in
+                // source order.
+                if (self.graph.referenceOccurrence(expr)) |bid| {
+                    // Reading a single-`_`-prefixed binding is a
+                    // contradiction: the prefix tells the compiler
+                    // the binding is intentionally unused, so a
+                    // subsequent read either means the prefix is a
+                    // mistake (drop it) or the read is a typo.
+                    // Double-underscore (`__foo`) names are reserved
+                    // for the language-hook namespace and stay
+                    // readable. Bare `_` parses as a discarder
+                    // pattern and never reaches this branch.
+                    try self.rejectUnderscoreVarRead(vr.name, vr.meta.span);
+                    _ = try self.ensureBindingAvailable(bid, vr.meta.span);
+                    try self.referenced_bindings.put(bid, {});
+                    const binding = self.graph.bindings.items[bid];
+                    if (binding.type_id) |prov| {
+                        return prov.type_id;
                     }
+                    return TypeStore.UNKNOWN;
+                }
+                if (self.current_scope) |scope_id| {
                     // Variable not found — try "did you mean?"
                     const var_name = self.interner.get(vr.name);
                     const visible_ids = try self.graph.collectVisibleBindingNames(scope_id, self.allocator);
@@ -12653,6 +12666,138 @@ test "P0-07 annotated parameters record type on the collector-selected identity"
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(TypeStore.I64, canonical_provenance.type_id);
     try std.testing.expect(graph.bindings.items[decoy_binding].type_id == null);
+}
+
+test "P0-07 var_ref inference selects the recorded occurrence identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const earlier_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+    graph.bindings.items[earlier_binding].type_id = .{
+        .type_id = TypeStore.I64,
+        .ownership = .shared,
+        .source_span = testNodeMeta().span,
+    };
+    // A later rebinding of the same spelling overwrites the completed
+    // scope map, so a name-based lookup selects THIS binding's type even
+    // for references that occurred before it in source order.
+    const later_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+    graph.bindings.items[later_binding].type_id = .{
+        .type_id = TypeStore.STRING,
+        .ownership = .shared,
+        .source_span = testNodeMeta().span,
+    };
+
+    var checker = TypeChecker.initWithSharedStore(std.testing.allocator, &store, &interner, &graph);
+    defer checker.deinit();
+    checker.current_scope = binding_scope;
+
+    const reference = ast.Expr{ .var_ref = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+    try graph.recordReferenceOccurrence(&reference, earlier_binding);
+
+    try std.testing.expectEqual(TypeStore.I64, try checker.inferExpr(&reference));
+}
+
+test "P0-07 unrecorded var_refs never infer through the completed scope map" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+    graph.bindings.items[binding].type_id = .{
+        .type_id = TypeStore.I64,
+        .ownership = .shared,
+        .source_span = testNodeMeta().span,
+    };
+
+    var checker = TypeChecker.initWithSharedStore(std.testing.allocator, &store, &interner, &graph);
+    defer checker.deinit();
+    checker.current_scope = binding_scope;
+
+    // No occurrence was recorded for this reference: re-deriving one
+    // from the completed scope map would be fabricated authority.
+    const reference = ast.Expr{ .var_ref = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+
+    try std.testing.expectEqual(TypeStore.UNKNOWN, try checker.inferExpr(&reference));
+}
+
+test "P0-07 capture analysis selects the recorded occurrence identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const outer_scope = try graph.createScope(graph.prelude_scope, .function);
+    const outer_binding = try graph.createBinding(
+        value_name,
+        outer_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+    const inner_scope = try graph.createScope(outer_scope, .function);
+    // Same-spelling binding inside the function root: a name-based
+    // lookup from the inner scope finds THIS one and concludes no
+    // capture is needed.
+    _ = try graph.createBinding(
+        value_name,
+        inner_scope,
+        .variable,
+        testNodeMeta().span,
+    );
+
+    var checker = TypeChecker.initWithSharedStore(std.testing.allocator, &store, &interner, &graph);
+    defer checker.deinit();
+
+    const reference = ast.Expr{ .var_ref = .{
+        .meta = testNodeMeta(),
+        .name = value_name,
+    } };
+    try graph.recordReferenceOccurrence(&reference, outer_binding);
+
+    var captured = std.AutoHashMap(scope_mod.BindingId, void).init(std.testing.allocator);
+    defer captured.deinit();
+    var budget = TypeChecker.AnalysisWalkerBudget{};
+    try checker.collectCapturedBindingsFromExpr(&reference, inner_scope, &captured, &budget);
+
+    try std.testing.expect(captured.contains(outer_binding));
 }
 
 test "inferBodyBindings propagates inferExpr OutOfMemory" {
