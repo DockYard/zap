@@ -7774,7 +7774,7 @@ pub const IrBuilder = struct {
             for (clause.params, 0..) |param, param_index| {
                 if (param.pattern) |pattern| {
                     switch (pattern.*) {
-                        .bind, .wildcard => {},
+                        .fresh_bind, .wildcard => {},
                         // An atom-literal parameter (`Server.request`'s
                         // `:async`) stays compatible with typed-clause
                         // dispatch when the position is discriminated by TYPE
@@ -10273,7 +10273,7 @@ pub const IrBuilder = struct {
                 for (clause.params) |param| {
                     if (param.pattern) |pat| {
                         switch (pat.*) {
-                            .bind, .wildcard => {},
+                            .fresh_bind, .wildcard => {},
                             else => return null,
                         }
                     }
@@ -10306,7 +10306,7 @@ pub const IrBuilder = struct {
                             if (found_literal_param != null) return null;
                             found_literal_param = @intCast(i);
                         },
-                        .bind, .wildcard => {},
+                        .fresh_bind, .wildcard => {},
                         // Any other pattern (tuple/struct/list/binary/map) on a
                         // non-dispatch param is not checked by switch_return.
                         else => return null,
@@ -10374,7 +10374,7 @@ pub const IrBuilder = struct {
                 if (other_idx == param_idx) continue;
                 if (other_param.pattern) |other_pat| {
                     switch (other_pat.*) {
-                        .bind, .wildcard => {},
+                        .fresh_bind, .wildcard => {},
                         else => return null,
                     }
                 }
@@ -10436,7 +10436,7 @@ pub const IrBuilder = struct {
                 if (other_idx == param_idx) continue;
                 if (other_param.pattern) |other_pat| {
                     switch (other_pat.*) {
-                        .bind, .wildcard => {},
+                        .fresh_bind, .wildcard => {},
                         else => return null,
                     }
                 }
@@ -11438,7 +11438,7 @@ pub const IrBuilder = struct {
             // Any arm with a guard disqualifies
             if (arm.guard != null) return null;
 
-            if (pat.* == .wildcard or pat.* == .bind) {
+            if (pat.* == .wildcard or pat.* == .fresh_bind) {
                 // Wildcard/bind is allowed only as the last arm (default)
                 if (!is_last) return null;
                 // Default arm is ok
@@ -11505,12 +11505,12 @@ pub const IrBuilder = struct {
                 const is_last = arm_idx == case_data.arms.len - 1;
                 const pat = arm.pattern.?;
 
-                if (is_last and (pat.* == .wildcard or pat.* == .bind)) {
+                if (is_last and (pat.* == .wildcard or pat.* == .fresh_bind)) {
                     // Default arm
                     const saved = self.current_instrs;
                     self.current_instrs = .empty;
 
-                    if (pat.* == .bind) {
+                    if (pat.* == .fresh_bind) {
                         for (arm.bindings) |binding| {
                             if (binding.kind == .scrutinee) {
                                 try self.emitLocalGet(binding.local_index, scrutinee_local);
@@ -20350,14 +20350,16 @@ fn zigTypeToEncodedName(zig_type: ZigType) ?[]const u8 {
 /// Walks every destructure-binding kind on every clause and returns one past
 /// the maximum local_index used. The result is the lower bound for fresh
 /// Whether a HIR `MatchPattern` is total — guaranteed to match any value of
-/// its declared parameter type without runtime inspection. Bare bindings and
-/// wildcards qualify; literals, tuples, lists, struct patterns, maps, pins,
-/// list-cons, and binary patterns all perform some structural check and so
-/// can fail to match. Used by `__try`-variant generation to decide whether a
+/// its declared parameter type without runtime inspection. Fresh bindings and
+/// wildcards qualify; repeated bindings and lexical pins are runtime equality
+/// constraints, and literals, tuples, lists, struct patterns, maps, list-cons,
+/// and binary patterns all perform some structural check and so can fail to
+/// match. Used by `__try`-variant generation to decide whether a
 /// single-clause function needs a dispatch wrapper for catch-basin callers.
 fn isTotalMatchPattern(pattern: *const hir_mod.MatchPattern) bool {
     return switch (pattern.*) {
-        .wildcard, .bind => true,
+        .wildcard, .fresh_bind => true,
+        .repeated_bind, .lexical_pin => false,
         else => false,
     };
 }
@@ -27590,6 +27592,7 @@ test "findBinaryVarLocal returns null for an unresolved size variable, never loc
         .string_literal = null,
     };
     const bindings = [_]hir_mod.BinaryBinding{.{
+        .binding_id = 0,
         .name = present,
         .param_index = 0,
         .segment_index = 0,
@@ -27817,7 +27820,7 @@ test "maxLocalSetIndexInExpr walks a case nested inside a list_init element" {
     arm_body.* = .{ .stmts = &.{}, .result_type = types_mod.TypeStore.STRING };
 
     const arm_bindings = try alloc.alloc(hir_mod.CaseBinding, 1);
-    arm_bindings[0] = .{ .name = 0, .local_index = 42, .kind = .scrutinee, .element_index = 0 };
+    arm_bindings[0] = .{ .binding_id = 0, .name = 0, .local_index = 42, .kind = .scrutinee, .element_index = 0 };
 
     const arms = try alloc.alloc(hir_mod.CaseArm, 1);
     arms[0] = .{ .pattern = null, .guard = null, .body = arm_body, .bindings = arm_bindings };
@@ -27860,6 +27863,7 @@ test "maxLocalSetIndexInDecision walks bind and success-leaf bindings" {
     bind_source.* = .{ .kind = .{ .param_get = 0 }, .type_id = types_mod.TypeStore.I64, .span = span };
 
     const decision: hir_mod.Decision = .{ .bind = .{
+        .binding_id = 0,
         .name = 0,
         .local_index = 50,
         .source = bind_source,
@@ -28054,6 +28058,7 @@ test "groupInvokesRaisingClosureParam detects invoked raising closure parameter"
 
     const params = try alloc.alloc(hir_mod.TypedParam, 1);
     params[0] = .{
+        .binding_id = null,
         .name = null,
         .type_id = raising_function_type,
         .pattern = null,
@@ -28195,6 +28200,7 @@ test "maxLocalSetIndex scans deep match decisions without native recursion" {
     while (depth < 16_384) : (depth += 1) {
         const next = try alloc.create(hir_mod.Decision);
         next.* = .{ .bind = .{
+            .binding_id = 0,
             .name = 0,
             .local_index = @intCast(depth),
             .source = source,

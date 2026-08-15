@@ -2276,9 +2276,12 @@ const MonomorphContext = struct {
     ) MonomorphWalkError!void {
         try budget.enter(depth);
         switch (pattern.*) {
-            .wildcard, .literal, .pin => {},
-            .bind => |name| {
-                if (ast.isDiscardBindName(self.interner.get(name))) return;
+            // Repeated bindings and lexical pins are equality constraints
+            // against already-existing storage; only a fresh bind consumes
+            // a case-binding storage slot. Discards lower to `.wildcard`
+            // before this walk, so no spelling check is needed here.
+            .wildcard, .literal, .repeated_bind, .lexical_pin => {},
+            .fresh_bind => {
                 try self.recordCaseBindingType(bindings, binding_index, parent_type);
             },
             .tuple => |elements| {
@@ -2363,9 +2366,12 @@ const MonomorphContext = struct {
             },
             .binary_match => |binary_match| {
                 for (binary_match.segments) |segment| {
+                    // Only a fresh bind consumes a binding-type slot;
+                    // repeated binds and lexical pins compare against
+                    // existing storage, and discards lower to `.wildcard`
+                    // before this walk.
                     const segment_pattern = segment.pattern orelse continue;
-                    if (segment_pattern.* != .bind) continue;
-                    if (ast.isDiscardBindName(self.interner.get(segment_pattern.bind))) continue;
+                    if (segment_pattern.* != .fresh_bind) continue;
                     try self.recordCaseBindingType(bindings, binding_index, types_mod.TypeStore.UNKNOWN);
                 }
             },
@@ -3305,6 +3311,7 @@ const MonomorphContext = struct {
                 else
                     try self.applyActiveProtocolParamTypes(try subs.applyToType(self.store, param.type_id));
                 new_params[i] = .{
+                    .binding_id = param.binding_id,
                     .name = param.name,
                     // FCC unified model: a higher-order parameter whose declared
                     // `fn(A) -> R` type carries a polymorphic `effect_var` (#201)
@@ -3768,6 +3775,7 @@ const MonomorphContext = struct {
                 .failure = try self.cloneDecisionBudgeted(cb.failure, budget, depth + 1),
             } },
             .bind => |b| .{ .bind = .{
+                .binding_id = b.binding_id,
                 .name = b.name,
                 .local_index = b.local_index,
                 .source = try self.cloneExprBudgeted(b.source, budget, depth + 1),
@@ -5435,7 +5443,7 @@ fn deepTuplePattern(
     bind_name: ast.StringId,
 ) !*const hir.MatchPattern {
     var current = try allocator.create(hir.MatchPattern);
-    current.* = .{ .bind = bind_name };
+    current.* = .{ .fresh_bind = .{ .name = bind_name, .binding_id = 0 } };
     for (0..depth) |_| {
         const elements = try allocator.alloc(*const hir.MatchPattern, 1);
         elements[0] = current;
@@ -5457,6 +5465,7 @@ fn deepBindDecision(
     for (0..depth) |_| {
         const next = try allocator.create(hir.Decision);
         next.* = .{ .bind = .{
+            .binding_id = 0,
             .name = bind_name,
             .local_index = 0,
             .source = source_expr,
@@ -5872,7 +5881,7 @@ test "protocol constraint replacement compares substituted source params" {
 
     var next_group_id: u32 = 1;
     const source_params = [_]hir.TypedParam{
-        .{ .name = null, .type_id = enumerable_element, .pattern = null },
+        .{ .binding_id = null, .name = null, .type_id = enumerable_element, .pattern = null },
     };
     const concrete_protocol_params = [_]TypeId{list_i64};
     const empty_program = hir.Program{
@@ -6003,6 +6012,7 @@ test "monomorphizer reports oversized generic signatures during discovery" {
 
     const params = try alloc.alloc(hir.TypedParam, 1);
     params[0] = .{
+        .binding_id = null,
         .name = null,
         .type_id = nested_type,
         .pattern = null,
@@ -6154,6 +6164,7 @@ test "generic call scan reports TypeStore.unify graph budget exhaustion" {
     const body = try emptyBlock(alloc);
     const params = try alloc.alloc(hir.TypedParam, 1);
     params[0] = .{
+        .binding_id = null,
         .name = null,
         .type_id = param_type,
         .pattern = null,
@@ -6254,6 +6265,7 @@ test "monomorphizer reports deep pattern local type recording budget exhaustion"
     const pattern = try deepTuplePattern(alloc, MAX_HIR_STRUCTURE_DEPTH + 2, bind_name);
     const bindings = try alloc.alloc(hir.CaseBinding, 1);
     bindings[0] = .{
+        .binding_id = 0,
         .name = bind_name,
         .local_index = 0,
         .kind = .extracted,
@@ -6330,6 +6342,7 @@ test "monomorphizer reports deep clone budget failure with generic context" {
     const generic_body = try blockWithExpr(alloc, generic_body_expr);
     const generic_params = try alloc.alloc(hir.TypedParam, 1);
     generic_params[0] = .{
+        .binding_id = null,
         .name = null,
         .type_id = type_var,
         .pattern = null,

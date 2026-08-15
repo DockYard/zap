@@ -141,6 +141,7 @@ pub const FunctionGroup = struct {
 };
 
 pub const Capture = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     type_id: TypeId,
     ownership: Ownership,
@@ -162,6 +163,7 @@ pub const Clause = struct {
 };
 
 pub const TupleBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     param_index: u32,
     element_index: u32,
@@ -169,6 +171,7 @@ pub const TupleBinding = struct {
 };
 
 pub const StructBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     param_index: u32,
     field_name: ast.StringId,
@@ -180,6 +183,7 @@ pub const StructBinding = struct {
 };
 
 pub const MapBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     param_index: u32,
     key_expr: *const Expr,
@@ -187,6 +191,7 @@ pub const MapBinding = struct {
 };
 
 pub const ListBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     param_index: u32,
     element_index: u32,
@@ -195,6 +200,7 @@ pub const ListBinding = struct {
 
 /// Binding for a cons pattern tail: [_ | tail] binds the remaining list.
 pub const ConsTailBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     param_index: u32,
     start_index: u32,
@@ -202,6 +208,7 @@ pub const ConsTailBinding = struct {
 };
 
 pub const BinaryBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     param_index: u32,
     segment_index: u32,
@@ -210,6 +217,7 @@ pub const BinaryBinding = struct {
 };
 
 pub const TypedParam = struct {
+    binding_id: ?scope_mod.BindingId,
     name: ?ast.StringId,
     type_id: TypeId,
     ownership: Ownership = .shared,
@@ -553,6 +561,7 @@ pub const CaseArm = struct {
 };
 
 pub const CaseBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     local_index: u32,
     kind: CaseBindKind,
@@ -566,6 +575,7 @@ pub const CaseBindKind = enum {
 };
 
 pub const AssignmentBinding = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     local_index: u32,
     type_id: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
@@ -586,6 +596,15 @@ pub const AssignmentBinding = struct {
     /// Null for every binding whose RHS is not a bare untyped integer
     /// literal.
     int_lit_source: ?*const Expr = null,
+};
+
+/// Compiler-generated local whose name is never a source lexical identity.
+/// Internal references are resolved only through this separate table, so HIR
+/// never fabricates a collector `BindingId` for lowering-only temporaries.
+const InternalBinding = struct {
+    name: ast.StringId,
+    local_index: u32,
+    type_id: types_mod.TypeId = types_mod.TypeStore.UNKNOWN,
 };
 
 pub const ListConsHir = struct {
@@ -837,6 +856,7 @@ pub const CheckBinaryNode = struct {
 };
 
 pub const BindNode = struct {
+    binding_id: scope_mod.BindingId,
     name: ast.StringId,
     local_index: u32,
     source: *const Expr,
@@ -937,8 +957,9 @@ pub const PatternMatrix = struct {
 // Compiles a matrix of patterns into a Decision tree.
 // ============================================================
 
-/// Maps bind names to their scrutinee IDs for variable unification (pin patterns).
-pub const BoundScrutinees = std.AutoHashMap(ast.StringId, u32);
+/// Maps canonical lexical binding identities to their scrutinee IDs for
+/// repeated-bind equality checks inside the pattern matrix.
+pub const BoundScrutinees = std.AutoHashMap(scope_mod.BindingId, u32);
 
 pub const MAX_PATTERN_MATRIX_DECISION_NODES: u32 = 200_000;
 pub const MAX_PATTERN_MATRIX_DEPTH: u32 = 4096;
@@ -1191,31 +1212,18 @@ fn compilePatternMatrixWithBindings(
         return d;
     }
 
-    // Record EVERY row's column-0 bind name against this column's
-    // scrutinee id BEFORE classifying or stripping the column. A later
-    // pin (`^name`) in any column resolves its comparison target through
-    // `bound_scrutinees`; the bind it references may live in a row that a
-    // constructor column (a literal/atom/tuple switch) strips without
-    // visiting the all-wildcard path, so recording must happen here at the
-    // single choke point every dispatch flows through — not only in the
-    // `.all_wildcard` arm for row 0. Missing this made a pin fall back to
-    // scrutinee 0 (the first parameter), comparing against the wrong value
-    // (audit finding hir-1--03 / TY-02).
-    //
-    // The mapping is keyed by name → scrutinee id, where the scrutinee id
-    // is positional (fixed per column). Columns are processed left-to-right
-    // and a pin always references a bind at an earlier column on its own
-    // decision path; clauses that bind the same name at *different* columns
-    // necessarily differ at an earlier column and so are routed to disjoint
-    // sub-matrices before the differing bind column is reached. Recording
-    // the current column's bind unconditionally therefore always reflects
-    // the correct positional scrutinee along each path.
+    // Record every row's column-0 FRESH binding identity against this
+    // column's positional scrutinee before classifying or stripping it.
+    // Repeated occurrences carry the same collector-issued BindingId and
+    // later compile to equality checks against this exact scrutinee. Source
+    // spelling is diagnostic metadata only: same-spelled shadowed bindings
+    // must remain distinct entries.
     if (scrutinee_ids.len > 0) {
         for (matrix.rows) |row| {
             if (row.patterns.len == 0) continue;
-            const pat = row.patterns[0];
-            if (pat != null and pat.?.* == .bind) {
-                try bound_scrutinees.put(pat.?.bind, scrutinee_ids[0]);
+            const pat = row.patterns[0] orelse continue;
+            if (pat.* == .fresh_bind) {
+                try bound_scrutinees.put(pat.fresh_bind.binding_id, scrutinee_ids[0]);
             }
         }
     }
@@ -1249,10 +1257,10 @@ fn classifyColumn(matrix: PatternMatrix) ColumnClass {
             has_wildcard = true;
         } else {
             switch (pat.?.*) {
-                .wildcard, .bind => has_wildcard = true,
-                // Pin (variable unification) acts as a constructor — it
-                // constrains which values match via an equality guard.
-                .pin => has_constructor = true,
+                .wildcard, .fresh_bind => has_wildcard = true,
+                // Repeated binds and lexical pins constrain the scrutinee
+                // through an equality guard against their canonical identity.
+                .repeated_bind, .lexical_pin => has_constructor = true,
                 else => has_constructor = true,
             }
         }
@@ -1265,7 +1273,7 @@ fn classifyColumn(matrix: PatternMatrix) ColumnClass {
 fn isWildcardPattern(pat: ?*const MatchPattern) bool {
     if (pat == null) return true;
     return switch (pat.?.*) {
-        .wildcard, .bind => true,
+        .wildcard, .fresh_bind => true,
         else => false,
     };
 }
@@ -1304,8 +1312,9 @@ fn stripColumnAndRecurse(
         .column_count = matrix.column_count - 1,
     }, new_scrutinees, next_id, bound_scrutinees);
 
-    if (first_pat != null and first_pat.?.* == .bind) {
-        // Emit a bind node
+    if (first_pat != null and first_pat.?.* == .fresh_bind) {
+        // Emit storage only for the collector-classified fresh occurrence.
+        const binding = first_pat.?.fresh_bind;
         const scrutinee_expr = try allocator.create(Expr);
         scrutinee_expr.* = .{
             .kind = .{ .param_get = scrutinee_ids[0] },
@@ -1315,7 +1324,8 @@ fn stripColumnAndRecurse(
         const d = try allocator.create(Decision);
         d.* = .{
             .bind = .{
-                .name = first_pat.?.bind,
+                .binding_id = binding.binding_id,
+                .name = binding.name,
                 .local_index = 0, // resolved during IR lowering
                 .source = scrutinee_expr,
                 .next = sub_decision,
@@ -1403,8 +1413,9 @@ fn compileConstructorColumn(
             // Binary constructors -> check_binary
             return compileBinaryCheck(allocator, matrix, scrutinee_ids, scrutinee_expr, next_id, bound_scrutinees);
         },
-        .pin => {
-            // Pin (variable unification) -> guard with equality check
+        .repeated_bind, .lexical_pin => {
+            // Equality-constrained occurrences compare against the storage
+            // selected by their canonical BindingId.
             return compilePinGuard(allocator, matrix, scrutinee_ids, scrutinee_expr, next_id, bound_scrutinees);
         },
         .struct_match => {
@@ -2096,31 +2107,31 @@ fn compilePinGuard(
     next_id: *u32,
     bound_scrutinees: *BoundScrutinees,
 ) anyerror!*const Decision {
-    // Find the pin name from the first non-wildcard row
-    var pin_name: ?ast.StringId = null;
+    // Find the canonical identity carried by the first equality-constrained
+    // occurrence in this column. Repeated binds refer to a fresh occurrence
+    // earlier on the current matrix path; lexical pins may refer to storage
+    // outside the matrix and are handled by the HIR builder's ordinary
+    // identity resolver when no matrix scrutinee exists.
+    var binding_id: ?scope_mod.BindingId = null;
     for (matrix.rows) |row| {
-        if (row.patterns.len > 0 and !isWildcardPattern(row.patterns[0])) {
-            if (row.patterns[0].?.* == .pin) {
-                pin_name = row.patterns[0].?.pin;
-                break;
-            }
-        }
+        if (row.patterns.len == 0 or isWildcardPattern(row.patterns[0])) continue;
+        const pattern = row.patterns[0].?;
+        binding_id = switch (pattern.*) {
+            .repeated_bind => |binding| binding.binding_id,
+            .lexical_pin => |binding| binding.binding_id,
+            else => null,
+        };
+        if (binding_id != null) break;
     }
-    if (pin_name == null) {
+    if (binding_id == null) {
         return stripColumnAndRecurse(allocator, matrix, scrutinee_ids, next_id, bound_scrutinees);
     }
 
-    // Build a guard expression: scrutinee == pinned_variable
-    // The pinned variable is a param_get referencing the earlier binding's
-    // scrutinee, recorded into bound_scrutinees when that bind's column was
-    // processed. The resolver already rejects a pin whose variable is not in
-    // scope ("pinned variable not found in scope"), and TY-02's recording
-    // guarantees every in-scope bind is registered before its column is
-    // stripped — so a missing entry here is a compiler invariant violation,
-    // NOT user error. Surface it loudly rather than silently comparing
-    // against scrutinee 0 (the first parameter), which is never correct and
-    // was the original miscompile (audit finding hir-1--03 / TY-02).
-    const bound_id = bound_scrutinees.get(pin_name.?) orelse return error.UnboundPinScrutinee;
+    // Build a guard expression: scrutinee == the exact earlier scrutinee.
+    // A missing row-local repeated binding is an invariant violation; task
+    // #430 replaces this matrix-local equality-proof state so lexical pins
+    // can select arbitrary lexical storage without branch leakage.
+    const bound_id = bound_scrutinees.get(binding_id.?) orelse return error.UnboundPinScrutinee;
     const pin_var_expr = try allocator.create(Expr);
     pin_var_expr.* = .{
         .kind = .{ .param_get = bound_id },
@@ -2144,7 +2155,9 @@ fn compilePinGuard(
     for (matrix.rows) |row| {
         if (row.patterns.len == 0) continue;
         const pat = row.patterns[0];
-        if (isWildcardPattern(pat) or (pat != null and pat.?.* == .pin)) {
+        if (isWildcardPattern(pat) or (pat != null and
+            (pat.?.* == .repeated_bind or pat.?.* == .lexical_pin)))
+        {
             const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
             try match_rows.append(allocator, .{
                 .patterns = new_pats,
@@ -2984,6 +2997,9 @@ pub const HirBuilder = struct {
     next_group_id: u32,
     next_local: u32,
     current_param_names: []const ?ast.StringId,
+    /// Parallel to `current_param_names`. Non-null only for a parameter whose
+    /// complete pattern is a direct `.fresh_bind`.
+    current_param_binding_ids: []const ?scope_mod.BindingId,
     /// Parallel to `current_param_names`. Holds each parameter's TypeId
     /// so var_ref resolution against a parameter sees the type the type
     /// checker (or `inferred_signatures` for synthetic helpers like
@@ -3007,6 +3023,9 @@ pub const HirBuilder = struct {
     /// tagged-tuple UNION (the Server verdict lowering).
     current_case_scrutinee_type: ?types_mod.TypeId = null,
     current_assignment_bindings: std.ArrayList(AssignmentBinding),
+    /// Lowering-only locals such as error-pipe and callable receiver temporaries.
+    /// Kept separate because they have no collector-issued source identity.
+    current_internal_bindings: std.ArrayList(InternalBinding),
     /// Parent function's assignment bindings — used for closure capture detection.
     /// When a closure references a variable from the parent function's bindings,
     /// it generates capture_get instead of local_get.
@@ -3033,14 +3052,9 @@ pub const HirBuilder = struct {
     /// the type store's `inferred_raises` (the same stable qualified key the
     /// IR backend uses), saved/restored around nested groups.
     current_function_emits_error_union: bool = false,
-    /// Variable names already bound in the current clause's parameters.
-    /// When a bind pattern reuses a name from this set, it becomes a pin
-    /// (equality check) instead of a fresh binding — Elixir-style variable
-    /// unification.
-    clause_bound_names: std.AutoHashMap(ast.StringId, void),
     family_to_group: std.AutoHashMap(scope_mod.FunctionFamilyId, u32),
     group_captures: std.AutoHashMap(u32, []const Capture),
-    current_capture_map: std.AutoHashMap(ast.StringId, u32),
+    current_capture_map: std.AutoHashMap(scope_mod.BindingId, u32),
     current_capture_list: std.ArrayList(Capture),
     /// Maps type variable names to TypeIds within the current function clause,
     /// ensuring `a` in `fn foo(x :: a) -> a` refers to the same type variable.
@@ -3106,6 +3120,7 @@ pub const HirBuilder = struct {
             .next_group_id = 0,
             .next_local = 0,
             .current_param_names = &.{},
+            .current_param_binding_ids = &.{},
             .current_param_types = &.{},
             .current_tuple_bindings = .empty,
             .current_struct_bindings = .empty,
@@ -3115,16 +3130,16 @@ pub const HirBuilder = struct {
             .current_map_bindings = .empty,
             .current_case_bindings = .empty,
             .current_assignment_bindings = .empty,
+            .current_internal_bindings = .empty,
             .parent_assignment_bindings = .empty,
             .current_struct_scope = null,
             .current_clause_scope = null,
             .current_function_root_scope = null,
             .current_function_name = null,
             .current_function_name_id = null,
-            .clause_bound_names = std.AutoHashMap(ast.StringId, void).init(allocator),
             .family_to_group = std.AutoHashMap(scope_mod.FunctionFamilyId, u32).init(allocator),
             .group_captures = std.AutoHashMap(u32, []const Capture).init(allocator),
-            .current_capture_map = std.AutoHashMap(ast.StringId, u32).init(allocator),
+            .current_capture_map = std.AutoHashMap(scope_mod.BindingId, u32).init(allocator),
             .current_capture_list = .empty,
             .hir_type_var_scope = std.StringHashMap(types_mod.TypeId).init(allocator),
             .allow_external_static_references = false,
@@ -3138,6 +3153,7 @@ pub const HirBuilder = struct {
         self.current_capture_map.deinit();
         self.current_capture_list.deinit(self.allocator);
         self.current_assignment_bindings.deinit(self.allocator);
+        self.current_internal_bindings.deinit(self.allocator);
         self.current_tuple_bindings.deinit(self.allocator);
         self.current_struct_bindings.deinit(self.allocator);
         self.current_list_bindings.deinit(self.allocator);
@@ -3492,21 +3508,38 @@ pub const HirBuilder = struct {
         return prov.type_id;
     }
 
-    fn resolveBindingType(self: *const HirBuilder, name: ast.StringId, reference_scopes: scope_mod.ScopeSet) anyerror!types_mod.TypeId {
-        // Elixir-style shadowing: walk assignment bindings in reverse
-        // so the most recent rebinding wins over any earlier ones.
-        // This must mirror `buildBindingReference`'s ordering — both
-        // must agree on which binding `name` resolves to. See that
-        // function for the full rationale (COW ARC containers, etc.).
+    /// Type of a compiler-generated reference resolved exclusively through
+    /// the identity-free internal-local table. Source references never
+    /// take this path: they carry a collector-recorded occurrence and
+    /// resolve through `resolveBindingTypeById`.
+    fn resolveInternalBindingType(self: *const HirBuilder, name: ast.StringId) ?types_mod.TypeId {
+        var internal_index = self.current_internal_bindings.items.len;
+        while (internal_index > 0) {
+            internal_index -= 1;
+            const internal = self.current_internal_bindings.items[internal_index];
+            if (internal.name == name and internal.type_id != types_mod.TypeStore.UNKNOWN) {
+                return internal.type_id;
+            }
+        }
+        return null;
+    }
+
+    /// Type of a source reference whose canonical identity was already
+    /// selected by the collector at that reference's exact source
+    /// position. All storage and type selection below is keyed by that
+    /// identity; source spelling is never consulted.
+    fn resolveBindingTypeById(self: *const HirBuilder, binding_id: scope_mod.BindingId) anyerror!types_mod.TypeId {
+        // Elixir-style rebinding still prefers the most recent storage record,
+        // but only among records carrying this exact collector-issued identity.
         var assignment_idx = self.current_assignment_bindings.items.len;
         while (assignment_idx > 0) {
             assignment_idx -= 1;
             const binding = self.current_assignment_bindings.items[assignment_idx];
-            if (binding.name == name and binding.type_id != types_mod.TypeStore.UNKNOWN) {
+            if (binding.binding_id == binding_id and binding.type_id != types_mod.TypeStore.UNKNOWN) {
                 return binding.type_id;
             }
         }
-        // Parameter resolution: a name that matches a clause
+        // Parameter resolution: a binding that matches a clause
         // parameter prefers the HIR-resolved type from
         // `current_param_types` *only when that type contains type
         // variables*. The two stores can disagree when a type
@@ -3523,15 +3556,13 @@ pub const HirBuilder = struct {
         // fully concrete annotations we keep the scope-graph value
         // because it carries the (post-typecheck) ownership / span
         // provenance that downstream tests rely on.
-        for (self.current_param_names, 0..) |maybe_name, idx| {
-            if (maybe_name) |pn| {
-                if (pn == name and idx < self.current_param_types.len) {
-                    const param_tid = self.current_param_types[idx];
-                    if (param_tid != types_mod.TypeStore.UNKNOWN and
-                        try self.type_store.containsTypeVars(param_tid))
-                    {
-                        return param_tid;
-                    }
+        for (self.current_param_binding_ids, 0..) |maybe_binding_id, idx| {
+            if (maybe_binding_id == binding_id and idx < self.current_param_types.len) {
+                const param_tid = self.current_param_types[idx];
+                if (param_tid != types_mod.TypeStore.UNKNOWN and
+                    try self.type_store.containsTypeVars(param_tid))
+                {
+                    return param_tid;
                 }
             }
         }
@@ -3539,36 +3570,18 @@ pub const HirBuilder = struct {
         // mutating the type at this site after type-checking but before HIR
         // build, so this must take precedence over the in-memory parameter
         // copy populated below.
-        const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
-        if (self.graph.resolveBindingHygienic(scope_id, name, reference_scopes)) |bid| {
-            const binding = self.graph.bindings.items[bid];
-            if (binding.type_id) |prov| {
-                return prov.type_id;
-            }
-        }
-        if (self.current_clause_scope) |cs| {
-            const scope = self.graph.getScope(cs);
-            var it = scope.bindings.iterator();
-            while (it.next()) |entry| {
-                if (entry.key_ptr.* == name) {
-                    const bid = entry.value_ptr.*;
-                    const binding = self.graph.bindings.items[bid];
-                    if (binding.type_id) |prov| {
-                        return prov.type_id;
-                    }
-                }
-            }
+        const graph_binding = self.graph.bindings.items[binding_id];
+        if (graph_binding.type_id) |provenance| {
+            return provenance.type_id;
         }
         // Fall back to in-memory parameter types. The scope graph binding
         // for a parameter doesn't carry an inferred type for synthetic
         // helpers (e.g. for-comp `__for_N`), so this parallel array
         // populated in buildClause is the source of truth in that case.
-        for (self.current_param_names, 0..) |maybe_name, idx| {
-            if (maybe_name) |pn| {
-                if (pn == name and idx < self.current_param_types.len) {
-                    const tid = self.current_param_types[idx];
-                    if (tid != types_mod.TypeStore.UNKNOWN) return tid;
-                }
+        for (self.current_param_binding_ids, 0..) |maybe_binding_id, idx| {
+            if (maybe_binding_id == binding_id and idx < self.current_param_types.len) {
+                const param_type = self.current_param_types[idx];
+                if (param_type != types_mod.TypeStore.UNKNOWN) return param_type;
             }
         }
         return types_mod.TypeStore.UNKNOWN;
@@ -4553,7 +4566,11 @@ pub const HirBuilder = struct {
         var capture_values: std.ArrayList(CaptureValue) = .empty;
         for (group_captures) |capture| {
             try capture_values.append(self.allocator, .{
-                .expr = (try self.buildBindingReference(capture.name, capture.type_id, span, .empty)) orelse return error.OutOfMemory,
+                .expr = (try self.buildBindingReferenceById(
+                    capture.binding_id,
+                    capture.type_id,
+                    span,
+                )) orelse return error.OutOfMemory,
                 .ownership = capture.ownership,
             });
         }
@@ -4581,7 +4598,7 @@ pub const HirBuilder = struct {
         const binding = self.graph.bindings.items[binding_id];
         if (self.isScopeWithinFunctionRoot(binding.scope_id)) return null;
 
-        if (self.current_capture_map.get(binding.name)) |idx| return idx;
+        if (self.current_capture_map.get(binding_id)) |idx| return idx;
 
         const idx: u32 = @intCast(self.current_capture_list.items.len);
         const ownership = if (binding.type_id) |prov| switch (prov.ownership) {
@@ -4590,27 +4607,49 @@ pub const HirBuilder = struct {
             .borrowed => Ownership.borrowed,
         } else Ownership.shared;
         try self.current_capture_list.append(self.allocator, .{
+            .binding_id = binding_id,
             .name = binding.name,
             .type_id = if (binding.type_id) |prov| prov.type_id else types_mod.TypeStore.UNKNOWN,
             .ownership = ownership,
         });
-        try self.current_capture_map.put(binding.name, idx);
+        try self.current_capture_map.put(binding_id, idx);
         return idx;
     }
 
-    /// Build the lowered Expr for a reference to `name`. `reference_scopes`
-    /// carries the Flatt-2016 hygiene marks of the source-level identifier
-    /// when the caller has a node to extract them from; pass `.empty` for
-    /// synthetic references created during lowering (capture closures,
-    /// etc.) where there is no user-written identifier whose scope set
-    /// would matter — those fall through to the lexical-chain walker via
-    /// `resolveBindingHygienic`.
-    fn buildBindingReference(
+    /// Build the lowered Expr for a source reference. Hygienic resolution is
+    /// performed before any lexical storage is inspected; the resolved
+    /// `BindingId` is the sole semantic lookup key.
+    /// Storage for a compiler-generated reference, resolved exclusively
+    /// through the identity-free internal-local table. Source references
+    /// never take this path: they carry a collector-recorded occurrence
+    /// and resolve through `buildBindingReferenceById`.
+    fn buildInternalBindingReference(
         self: *HirBuilder,
         name: ast.StringId,
         type_id: TypeId,
         span: ast.SourceSpan,
-        reference_scopes: scope_mod.ScopeSet,
+    ) anyerror!?*const Expr {
+        var internal_index = self.current_internal_bindings.items.len;
+        while (internal_index > 0) {
+            internal_index -= 1;
+            const internal = self.current_internal_bindings.items[internal_index];
+            if (internal.name == name) {
+                return try self.create(Expr, .{
+                    .kind = .{ .local_get = internal.local_index },
+                    .type_id = type_id,
+                    .span = span,
+                });
+            }
+        }
+        return null;
+    }
+
+    /// Select lexical storage for an already-resolved canonical identity.
+    fn buildBindingReferenceById(
+        self: *HirBuilder,
+        binding_id: scope_mod.BindingId,
+        type_id: TypeId,
+        span: ast.SourceSpan,
     ) anyerror!?*const Expr {
         // Elixir-style shadowing: assignment bindings (`name = expr`)
         // shadow parameters of the same name, and the most recent
@@ -4629,53 +4668,51 @@ pub const HirBuilder = struct {
         while (assignment_idx > 0) {
             assignment_idx -= 1;
             const binding = self.current_assignment_bindings.items[assignment_idx];
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
-        for (self.current_param_names, 0..) |param_name, idx| {
-            if (param_name) |pn| {
-                if (pn == name) {
-                    return try self.create(Expr, .{
-                        .kind = .{ .param_get = @intCast(idx) },
-                        .type_id = type_id,
-                        .span = span,
-                    });
-                }
+        for (self.current_param_binding_ids, 0..) |maybe_binding_id, idx| {
+            if (maybe_binding_id == binding_id) {
+                return try self.create(Expr, .{
+                    .kind = .{ .param_get = @intCast(idx) },
+                    .type_id = type_id,
+                    .span = span,
+                });
             }
         }
         for (self.current_tuple_bindings.items) |binding| {
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
         for (self.current_struct_bindings.items) |binding| {
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
         for (self.current_list_bindings.items) |binding| {
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
         for (self.current_cons_tail_bindings.items) |binding| {
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
         for (self.current_binary_bindings.items) |binding| {
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
         for (self.current_map_bindings.items) |binding| {
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
         for (self.current_case_bindings.items) |binding| {
-            if (binding.name == name) {
+            if (binding.binding_id == binding_id) {
                 return try self.create(Expr, .{ .kind = .{ .local_get = binding.local_index }, .type_id = type_id, .span = span });
             }
         }
@@ -4684,35 +4721,36 @@ pub const HirBuilder = struct {
         // from the enclosing function that need to be captured, not accessed
         // directly via local_get.
         for (self.parent_assignment_bindings.items) |binding| {
-            if (binding.name == name) {
-                // Create a capture for this parent binding
-                const capture_type = binding.type_id;
-                const idx: u32 = @intCast(self.current_capture_list.items.len);
+            if (binding.binding_id == binding_id) {
+                if (self.current_capture_map.get(binding_id)) |existing_index| {
+                    return try self.create(Expr, .{
+                        .kind = .{ .capture_get = existing_index },
+                        .type_id = type_id,
+                        .span = span,
+                    });
+                }
+                const capture_index: u32 = @intCast(self.current_capture_list.items.len);
                 try self.current_capture_list.append(self.allocator, .{
+                    .binding_id = binding_id,
                     .name = binding.name,
-                    .type_id = capture_type,
+                    .type_id = binding.type_id,
                     .ownership = .shared,
                 });
-                try self.current_capture_map.put(binding.name, idx);
+                try self.current_capture_map.put(binding_id, capture_index);
                 return try self.create(Expr, .{
-                    .kind = .{ .capture_get = idx },
+                    .kind = .{ .capture_get = capture_index },
                     .type_id = type_id,
                     .span = span,
                 });
             }
         }
 
-        if (self.current_clause_scope) |scope_id| {
-            if (self.graph.resolveBindingHygienic(scope_id, name, reference_scopes)) |binding_id| {
-                const capture_result = try self.captureIndexForBinding(binding_id);
-                if (capture_result) |capture_idx| {
-                    return try self.create(Expr, .{
-                        .kind = .{ .capture_get = capture_idx },
-                        .type_id = type_id,
-                        .span = span,
-                    });
-                }
-            }
+        if (try self.captureIndexForBinding(binding_id)) |capture_index| {
+            return try self.create(Expr, .{
+                .kind = .{ .capture_get = capture_index },
+                .type_id = type_id,
+                .span = span,
+            });
         }
 
         return null;
@@ -5068,15 +5106,17 @@ pub const HirBuilder = struct {
         // to `x` against `add`'s param list and synthesise a spurious
         // capture in the parent.
         const saved_param_names = self.current_param_names;
+        const saved_param_binding_ids = self.current_param_binding_ids;
         const saved_param_types = self.current_param_types;
         self.current_function_root_scope = if (func.clauses.len > 0) self.graph.resolveClauseScope(func.clauses[0].meta) else null;
-        self.current_capture_map = std.AutoHashMap(ast.StringId, u32).init(self.allocator);
+        self.current_capture_map = std.AutoHashMap(scope_mod.BindingId, u32).init(self.allocator);
         self.current_capture_list = .empty;
 
         // Save parent function's local bindings. These need to be available
         // for capture detection — when a closure references a parent's local
         // variable, it should generate a capture_get, not a local_get.
         const saved_assignment_bindings = self.current_assignment_bindings;
+        const saved_internal_bindings = self.current_internal_bindings;
         const saved_tuple_bindings = self.current_tuple_bindings;
         const saved_struct_bindings = self.current_struct_bindings;
         const saved_list_bindings = self.current_list_bindings;
@@ -5088,6 +5128,7 @@ pub const HirBuilder = struct {
         const saved_parent_bindings = self.parent_assignment_bindings;
         self.parent_assignment_bindings = self.current_assignment_bindings;
         self.current_assignment_bindings = .empty;
+        self.current_internal_bindings = .empty;
         self.current_tuple_bindings = .empty;
         self.current_struct_bindings = .empty;
         self.current_list_bindings = .empty;
@@ -5153,8 +5194,10 @@ pub const HirBuilder = struct {
         self.current_function_emits_error_union = saved_emits_error_union;
         self.try_scope_depth = saved_try_scope_depth;
         self.current_param_names = saved_param_names;
+        self.current_param_binding_ids = saved_param_binding_ids;
         self.current_param_types = saved_param_types;
         self.current_assignment_bindings = saved_assignment_bindings;
+        self.current_internal_bindings = saved_internal_bindings;
         self.current_tuple_bindings = saved_tuple_bindings;
         self.current_struct_bindings = saved_struct_bindings;
         self.current_list_bindings = saved_list_bindings;
@@ -5378,11 +5421,6 @@ pub const HirBuilder = struct {
         else
             null;
 
-        // Track bound names for variable unification. When a bind pattern
-        // reuses a name from an earlier parameter, compilePattern converts
-        // it to a pin (equality guard) — like Elixir's variable unification.
-        self.clause_bound_names.clearRetainingCapacity();
-
         var params: std.ArrayList(TypedParam) = .empty;
         for (clause.params, 0..) |param, param_idx| {
             var type_id = if (param.type_annotation) |ann|
@@ -5415,23 +5453,17 @@ pub const HirBuilder = struct {
             type_id = self.preferEffectPolymorphicParamType(param, type_id);
 
             const match_pattern = try self.compileParamPattern(param);
-
-            const name = if (param.pattern.* == .bind) param.pattern.bind.name else null;
+            const direct_binding = directParamBinding(match_pattern);
             const default_expr = if (param.default) |def| try self.buildExpr(def) else null;
             try params.append(self.allocator, .{
-                .name = name,
+                .binding_id = direct_binding.binding_id,
+                .name = direct_binding.name,
                 .type_id = type_id,
                 .ownership = self.resolveParamOwnership(param, type_id),
                 .ownership_explicit = param.ownership_explicit,
                 .pattern = match_pattern,
                 .default = default_expr,
             });
-
-            // Bound names are recorded progressively inside compilePattern
-            // itself (at each `.bind` site, descending every sub-pattern
-            // shape), so a separate post-pass is neither needed nor correct
-            // here — see the `.bind` arm of compilePattern and audit finding
-            // hir-1--02 / TY-07.
         }
 
         const return_type = if (clause.return_type) |rt|
@@ -5443,12 +5475,15 @@ pub const HirBuilder = struct {
 
         // Track param names for var_ref resolution
         var param_names: std.ArrayList(?ast.StringId) = .empty;
+        var param_binding_ids: std.ArrayList(?scope_mod.BindingId) = .empty;
         var param_types: std.ArrayList(TypeId) = .empty;
         for (params.items) |p| {
             try param_names.append(self.allocator, p.name);
+            try param_binding_ids.append(self.allocator, p.binding_id);
             try param_types.append(self.allocator, p.type_id);
         }
         self.current_param_names = try param_names.toOwnedSlice(self.allocator);
+        self.current_param_binding_ids = try param_binding_ids.toOwnedSlice(self.allocator);
         self.current_param_types = try param_types.toOwnedSlice(self.allocator);
 
         // Process tuple patterns to create bindings for destructured variables
@@ -5457,11 +5492,13 @@ pub const HirBuilder = struct {
             if (param.pattern) |pat| {
                 if (pat.* == .tuple) {
                     for (pat.tuple, 0..) |sub_pat, elem_idx| {
-                        if (sub_pat.* == .bind) {
+                        if (sub_pat.* == .fresh_bind) {
+                            const binding = sub_pat.fresh_bind;
                             const local_idx = self.next_local;
                             self.next_local += 1;
                             try self.current_tuple_bindings.append(self.allocator, .{
-                                .name = sub_pat.bind,
+                                .binding_id = binding.binding_id,
+                                .name = binding.name,
                                 .param_index = @intCast(param_idx),
                                 .element_index = @intCast(elem_idx),
                                 .local_index = local_idx,
@@ -5478,11 +5515,13 @@ pub const HirBuilder = struct {
             if (param.pattern) |pat| {
                 if (pat.* == .struct_match) {
                     for (pat.struct_match.field_bindings) |fb| {
-                        if (fb.pattern.* == .bind) {
+                        if (fb.pattern.* == .fresh_bind) {
+                            const binding = fb.pattern.fresh_bind;
                             const local_idx = self.next_local;
                             self.next_local += 1;
                             try self.current_struct_bindings.append(self.allocator, .{
-                                .name = fb.pattern.bind,
+                                .binding_id = binding.binding_id,
+                                .name = binding.name,
                                 .param_index = @intCast(param_idx),
                                 .field_name = fb.field_name,
                                 .local_index = local_idx,
@@ -5501,11 +5540,13 @@ pub const HirBuilder = struct {
             if (param.pattern) |pat| {
                 if (pat.* == .list) {
                     for (pat.list, 0..) |sub_pat, elem_idx| {
-                        if (sub_pat.* == .bind) {
+                        if (sub_pat.* == .fresh_bind) {
+                            const binding = sub_pat.fresh_bind;
                             const local_idx = self.next_local;
                             self.next_local += 1;
                             try self.current_list_bindings.append(self.allocator, .{
-                                .name = sub_pat.bind,
+                                .binding_id = binding.binding_id,
+                                .name = binding.name,
                                 .param_index = @intCast(param_idx),
                                 .element_index = @intCast(elem_idx),
                                 .local_index = local_idx,
@@ -5518,22 +5559,26 @@ pub const HirBuilder = struct {
                 // them via local_get instead of falling through to capture_get.
                 if (pat.* == .list_cons) {
                     for (pat.list_cons.heads, 0..) |head_pat, elem_idx| {
-                        if (head_pat.* == .bind) {
+                        if (head_pat.* == .fresh_bind) {
+                            const binding = head_pat.fresh_bind;
                             const local_idx = self.next_local;
                             self.next_local += 1;
                             try self.current_list_bindings.append(self.allocator, .{
-                                .name = head_pat.bind,
+                                .binding_id = binding.binding_id,
+                                .name = binding.name,
                                 .param_index = @intCast(param_idx),
                                 .element_index = @intCast(elem_idx),
                                 .local_index = local_idx,
                             });
                         }
                     }
-                    if (pat.list_cons.tail.* == .bind) {
+                    if (pat.list_cons.tail.* == .fresh_bind) {
+                        const binding = pat.list_cons.tail.fresh_bind;
                         const tail_local_idx = self.next_local;
                         self.next_local += 1;
                         try self.current_cons_tail_bindings.append(self.allocator, .{
-                            .name = pat.list_cons.tail.bind,
+                            .binding_id = binding.binding_id,
+                            .name = binding.name,
                             .param_index = @intCast(param_idx),
                             .start_index = @intCast(pat.list_cons.heads.len),
                             .local_index = tail_local_idx,
@@ -5550,17 +5595,13 @@ pub const HirBuilder = struct {
                 if (pat.* == .binary_match) {
                     for (pat.binary_match.segments, 0..) |seg, seg_idx| {
                         if (seg.pattern) |sub_pat| {
-                            if (sub_pat.* == .bind) {
-                                // Skip user-discard bindings (`_x`) but
-                                // keep `__synth` names — see
-                                // `ast.isDiscardBindName` for the
-                                // distinction.
-                                const name_str = self.interner.get(sub_pat.bind);
-                                if (ast.isDiscardBindName(name_str)) continue;
+                            if (sub_pat.* == .fresh_bind) {
+                                const binding = sub_pat.fresh_bind;
                                 const local_idx = self.next_local;
                                 self.next_local += 1;
                                 try self.current_binary_bindings.append(self.allocator, .{
-                                    .name = sub_pat.bind,
+                                    .binding_id = binding.binding_id,
+                                    .name = binding.name,
                                     .param_index = @intCast(param_idx),
                                     .segment_index = @intCast(seg_idx),
                                     .local_index = local_idx,
@@ -5579,12 +5620,14 @@ pub const HirBuilder = struct {
             if (param.pattern) |pat| {
                 if (pat.* == .map_match) {
                     for (pat.map_match.field_bindings) |fb| {
-                        if (fb.pattern.* == .bind) {
+                        if (fb.pattern.* == .fresh_bind) {
+                            const binding = fb.pattern.fresh_bind;
                             const local_idx = self.next_local;
                             self.next_local += 1;
                             const key_hir = try self.buildExpr(fb.key);
                             try self.current_map_bindings.append(self.allocator, .{
-                                .name = fb.pattern.bind,
+                                .binding_id = binding.binding_id,
+                                .name = binding.name,
                                 .param_index = @intCast(param_idx),
                                 .key_expr = key_hir,
                                 .local_index = local_idx,
@@ -5646,6 +5689,22 @@ pub const HirBuilder = struct {
     // ============================================================
     // Pattern compilation (spec §17)
     // ============================================================
+
+    const DirectParamBinding = struct {
+        binding_id: ?scope_mod.BindingId,
+        name: ?ast.StringId,
+    };
+
+    fn directParamBinding(pattern: ?*const MatchPattern) DirectParamBinding {
+        const compiled = pattern orelse return .{ .binding_id = null, .name = null };
+        return switch (compiled.*) {
+            .fresh_bind => |binding| .{
+                .binding_id = binding.binding_id,
+                .name = binding.name,
+            },
+            else => .{ .binding_id = null, .name = null },
+        };
+    }
 
     fn compileParamPattern(self: *HirBuilder, param: ast.Param) anyerror!?*const MatchPattern {
         var budget = HirPatternLoweringBudget{};
@@ -5777,24 +5836,23 @@ pub const HirBuilder = struct {
                     if (t.elements.len > 0 and t.elements[0].* == .literal and t.elements[0].literal == .atom) {
                         if (self.taggedUnionMemberForTag(scrutinee_type, t.elements[0].literal.atom.value, t.elements.len) != null) {
                             const union_def_name = try self.taggedTupleUnionHirName(scrutinee_type);
-                            // Payload = this tuple pattern with the tag slot
-                            // WILDCARDED: the variant dispatch already proves
-                            // the tag (declared-union payload patterns never
-                            // re-check their discriminant either).
-                            const payload_elements = try self.allocator.alloc(*const ast.Pattern, t.elements.len);
-                            const head_wildcard = try self.create(ast.Pattern, .{
-                                .wildcard = .{ .meta = t.elements[0].getMeta() },
-                            });
-                            payload_elements[0] = head_wildcard;
-                            for (t.elements[1..], 1..) |element, element_index| {
-                                payload_elements[element_index] = element;
-                            }
-                            const payload_tuple = try self.create(ast.Pattern, .{
-                                .tuple = .{ .meta = t.meta, .elements = payload_elements },
-                            });
+                            // Build the HIR tuple payload directly. The variant
+                            // dispatch already proves the atom tag, so slot 0 is
+                            // a HIR wildcard; only original source AST nodes are
+                            // recursively compiled and therefore require collector
+                            // provenance.
+                            const payload_elements = try self.allocator.alloc(*const MatchPattern, t.elements.len);
+                            payload_elements[0] = try self.create(MatchPattern, .wildcard);
                             self.current_case_scrutinee_type = null;
                             defer self.current_case_scrutinee_type = scrutinee_type;
-                            const payload = try self.compilePatternBudgeted(payload_tuple, budget);
+                            for (t.elements[1..], 1..) |element, element_index| {
+                                payload_elements[element_index] =
+                                    (try self.compilePatternBudgeted(element, budget)) orelse
+                                    return error.InvalidPatternOccurrence;
+                            }
+                            const payload = try self.create(MatchPattern, .{
+                                .tuple = payload_elements,
+                            });
                             return try self.create(MatchPattern, .{
                                 .tagged_variant_match = .{
                                     .receiver_name = union_def_name,
@@ -5961,25 +6019,11 @@ pub const HirBuilder = struct {
         };
     }
 
-    /// Compile a `case`/`with`/`for`/`rescue` ARM pattern with an isolated
-    /// variable-unification scope. Each arm pattern is an independent
-    /// binding scope: a name repeated WITHIN the arm pattern (e.g.
-    /// `{x, x}` or `%{a: v, b: v}`) unifies into an equality pin, but the
-    /// arm must NOT pin against names bound in the enclosing function
-    /// clause — a case arm rebinding a parameter name shadows it, per
-    /// Elixir semantics. We therefore save, reset, compile, and restore
-    /// `clause_bound_names` around the arm pattern so neither enclosing
-    /// binds leak in (which would mis-emit a pin against an unbound
-    /// scrutinee) nor this arm's binds leak to sibling arms or the
-    /// enclosing clause. (`clause_bound_names` is consulted only by
-    /// compilePattern, so restoring immediately after is sufficient.)
+    /// Compile a `case`/`with`/`for`/`rescue` arm pattern. The collector has
+    /// already classified every source occurrence as fresh, repeated, pinned,
+    /// or discarded within the arm's lexical scope, so HIR must preserve that
+    /// provenance rather than recomputing same-spelling semantics.
     fn compileArmPattern(self: *HirBuilder, pattern: *const ast.Pattern) anyerror!?*const MatchPattern {
-        const saved_bound_names = self.clause_bound_names;
-        self.clause_bound_names = std.AutoHashMap(ast.StringId, void).init(self.allocator);
-        defer {
-            self.clause_bound_names.deinit();
-            self.clause_bound_names = saved_bound_names;
-        }
         return try self.compilePattern(pattern);
     }
 
@@ -6142,23 +6186,31 @@ pub const HirBuilder = struct {
                     // with an extractor expression that reads from a local
                     // holding the parent compound value.
                     if (assign.pattern.* == .bind) {
-                        // Track a bare untyped integer-literal RHS so a
-                        // later binary-operator operand referencing this
-                        // binding can adopt its peer's concrete integer
-                        // type (range-checked). See
-                        // `AssignmentBinding.int_lit_source` and
-                        // `unifyIntLiteralOperandType`.
-                        const int_lit_source: ?*const Expr =
-                            if (value.kind == .int_lit and value.type_id == types_mod.TypeStore.I64)
-                                value
-                            else
-                                null;
-                        try self.current_assignment_bindings.append(self.allocator, .{
-                            .name = assign.pattern.bind.name,
-                            .local_index = value_local,
-                            .type_id = value.type_id,
-                            .int_lit_source = int_lit_source,
-                        });
+                        const occurrence = self.graph.patternOccurrence(assign.pattern) orelse
+                            return error.MissingPatternOccurrence;
+                        switch (occurrence) {
+                            .fresh_bind => |binding_id| {
+                                // Track a bare untyped integer-literal RHS so a
+                                // later binary-operator operand referencing this
+                                // binding can adopt its peer's concrete integer
+                                // type (range-checked). See
+                                // `AssignmentBinding.int_lit_source` and
+                                // `unifyIntLiteralOperandType`.
+                                const int_lit_source: ?*const Expr =
+                                    if (value.kind == .int_lit and value.type_id == types_mod.TypeStore.I64)
+                                        value
+                                    else
+                                        null;
+                                try self.current_assignment_bindings.append(self.allocator, .{
+                                    .binding_id = binding_id,
+                                    .name = assign.pattern.bind.name,
+                                    .local_index = value_local,
+                                    .type_id = value.type_id,
+                                    .int_lit_source = int_lit_source,
+                                });
+                            },
+                            .repeated_bind, .lexical_pin, .discard => {},
+                        }
                     } else {
                         try self.lowerAssignmentDestructure(
                             assign.pattern,
@@ -6486,18 +6538,31 @@ pub const HirBuilder = struct {
                 .span = v.meta.span,
             }),
             .var_ref => |v| {
-                var resolved_type = try self.resolveBindingType(v.name, v.meta.scopes);
-                if (resolved_type == types_mod.TypeStore.UNKNOWN) {
-                    resolved_type = try self.resolveFunctionValueType(v.name);
-                }
-
-                if (self.current_clause_scope != null) {
-                    if (try self.buildBindingReference(v.name, resolved_type, v.meta.span, v.meta.scopes)) |ref| {
-                        return ref;
+                // A collector-recorded occurrence is the sole authority
+                // tying this source reference to a lexical binding. The
+                // completed scope map is never consulted here: it only
+                // remembers the LATEST same-named binding, which is the
+                // wrong identity for any reference that occurs before a
+                // later rebinding in source order.
+                if (self.graph.referenceOccurrence(expr)) |binding_id| {
+                    const resolved_type = try self.resolveBindingTypeById(binding_id);
+                    if (self.current_clause_scope != null) {
+                        if (try self.buildBindingReferenceById(binding_id, resolved_type, v.meta.span)) |ref| {
+                            return ref;
+                        }
                     }
+                } else if (try self.buildInternalBindingReference(
+                    v.name,
+                    self.resolveInternalBindingType(v.name) orelse types_mod.TypeStore.UNKNOWN,
+                    v.meta.span,
+                )) |internal_ref| {
+                    // Compiler-generated references carry no collector
+                    // identity and resolve exclusively through the
+                    // internal-local table.
+                    return internal_ref;
                 }
                 if (self.resolveFunctionValueGroup(v.name)) |group_id| {
-                    return try self.buildFunctionValueExpr(group_id, resolved_type, v.meta.span);
+                    return try self.buildFunctionValueExpr(group_id, try self.resolveFunctionValueType(v.name), v.meta.span);
                 }
                 const name_text = self.interner.get(v.name);
                 if (self.type_store.resolveTypeName(name_text)) |type_id| {
@@ -6902,9 +6967,18 @@ pub const HirBuilder = struct {
                         break :blk .{ .closure = callee_expr.? };
                     }
                     if (self.current_clause_scope != null) {
-                        const binding_type = try self.resolveBindingType(vr.name, vr.meta.scopes);
-                        if (try self.buildBindingReference(vr.name, binding_type, vr.meta.span, vr.meta.scopes)) |binding_ref| {
-                            callee_expr = binding_ref;
+                        if (self.graph.referenceOccurrence(call.callee)) |binding_id| {
+                            const binding_type = try self.resolveBindingTypeById(binding_id);
+                            if (try self.buildBindingReferenceById(binding_id, binding_type, vr.meta.span)) |binding_ref| {
+                                callee_expr = binding_ref;
+                                break :blk .{ .closure = callee_expr.? };
+                            }
+                        } else if (try self.buildInternalBindingReference(
+                            vr.name,
+                            self.resolveInternalBindingType(vr.name) orelse types_mod.TypeStore.UNKNOWN,
+                            vr.meta.span,
+                        )) |internal_ref| {
+                            callee_expr = internal_ref;
                             break :blk .{ .closure = callee_expr.? };
                         }
                     }
@@ -6999,7 +7073,11 @@ pub const HirBuilder = struct {
                         var full_args: std.ArrayList(CallArg) = .empty;
                         for (group_captures) |capture| {
                             try full_args.append(self.allocator, .{
-                                .expr = (try self.buildBindingReference(capture.name, capture.type_id, call.meta.span, .empty)) orelse return error.OutOfMemory,
+                                .expr = (try self.buildBindingReferenceById(
+                                    capture.binding_id,
+                                    capture.type_id,
+                                    call.meta.span,
+                                )) orelse return error.OutOfMemory,
                                 .mode = switch (capture.ownership) {
                                     .shared => .share,
                                     .unique => .move,
@@ -8011,16 +8089,21 @@ pub const HirBuilder = struct {
 
         // Phase 3.a (#185) "unrescued types propagate" rule: when the user
         // did not write a total catch-all, append a synthetic final arm
-        // that re-raises the recovered `Error`. Building it as
-        // `__rescue_unmatched__ -> raise __rescue_unmatched__` reuses the
-        // ordinary `raise` lowering verbatim — inside an enclosing `try`
-        // it routes to `recoverable_raise` (propagates to the outer
-        // handler); at top level it routes to `do_raise` (the Phase 2
-        // crash report). The IR dispatch makes this arm the terminal
+        // that re-raises the recovered `Error`. The wildcard arm reads the
+        // existing `error_local` through the identity-free internal-local path
+        // and reuses ordinary `raise` lowering verbatim — inside an enclosing
+        // `try` it routes to `recoverable_raise` (propagates to the outer
+        // handler); at top level it routes to `do_raise` (the Phase 2 crash
+        // report). The IR dispatch makes this arm the terminal
         // `else`, so an error matching none of the user arms is never
         // silently swallowed.
         if (!has_user_catch_all) {
-            try self.appendRescueReraiseArm(&arms, &discriminators, tr.meta);
+            try self.appendRescueReraiseArm(
+                &arms,
+                &discriminators,
+                error_local,
+                tr.meta,
+            );
         }
 
         const arm_slice = try arms.toOwnedSlice(self.allocator);
@@ -8167,56 +8250,61 @@ pub const HirBuilder = struct {
     }
 
     /// Append the synthetic re-raise catch-all arm (Phase 3.a, #185).
-    /// Builds `__rescue_unmatched__ -> raise __rescue_unmatched__` through
-    /// the ordinary `raise` lowering: the binding resolves to the recovered
-    /// `Error` box (the IR dispatch wires the bind local to `error_local`),
-    /// and the `raise` re-raises it — recoverable when nested in an
-    /// enclosing `try`, aborting via the crash report at top level. The arm
-    /// carries a `catch_all` discriminator so the IR dispatch emits it as
-    /// the terminal `else` with no runtime type test.
+    /// The arm is a wildcard and its body reads the already-allocated rescue
+    /// `error_local` directly. No source pattern, source binding, or fabricated
+    /// `BindingId` participates in this compiler-internal path.
     fn appendRescueReraiseArm(
         self: *HirBuilder,
         arms: *std.ArrayList(CaseArm),
         discriminators: *std.ArrayList(RescueDiscriminator),
+        error_local: u32,
         meta: ast.NodeMeta,
     ) anyerror!void {
-        const interner_mut = @constCast(self.interner);
-        const bind_name = try interner_mut.intern("__rescue_unmatched__");
-
-        // The bind pattern, registered as a top-level (scrutinee) case
-        // binding so a `var_ref` to it inside the arm body resolves to the
-        // recovered box via `buildBindingReference`'s `current_case_bindings`
-        // lookup, and the IR dispatch wires its local to `error_local`.
-        const start_idx = self.current_case_bindings.items.len;
-        const bind_pattern = try self.create(MatchPattern, .{ .bind = bind_name });
-        try self.collectCasePatternBindings(bind_pattern, true, meta.span);
-
-        // The body: `raise __rescue_unmatched__`. Build the AST `raise`
-        // (whose value is `Kernel.do_raise(<var>)`, exactly what the desugar
-        // produces for a user `raise e`) and lower it through `buildExpr` so
-        // the recoverable-vs-abort selection (`try_scope_depth`) and the
-        // `Never`-stamping fire identically to a hand-written re-raise arm.
-        const var_ref = try self.create(ast.Expr, .{
-            .var_ref = .{ .meta = meta, .name = bind_name },
+        const wildcard_pattern = try self.create(MatchPattern, .wildcard);
+        const error_value = try self.create(Expr, .{
+            .kind = .{ .local_get = error_local },
+            .type_id = types_mod.TypeStore.UNKNOWN,
+            .span = meta.span,
         });
-        const do_raise_call = try self.buildDoRaiseCallForReraise(var_ref, meta);
+        const arm_body = try self.buildSyntheticReraiseBody(error_value, meta);
+
+        try arms.append(self.allocator, .{
+            .pattern = wildcard_pattern,
+            .guard = null,
+            .body = arm_body,
+            .bindings = &.{},
+        });
+        try discriminators.append(self.allocator, .catch_all);
+    }
+
+    /// Lower the synthetic rescue catch-all re-raise from an identity-free HIR
+    /// local. The transient AST node carries no lexical identifier; only the
+    /// ordinary raise-call construction is reused.
+    fn buildSyntheticReraiseBody(
+        self: *HirBuilder,
+        error_value: *const Expr,
+        meta: ast.NodeMeta,
+    ) anyerror!*const Block {
+        const interner_mut = @constCast(self.interner);
+        const internal_name = try interner_mut.intern("__rescue_unmatched__");
+        const internal_base = self.current_internal_bindings.items.len;
+        try self.current_internal_bindings.append(self.allocator, .{
+            .name = internal_name,
+            .local_index = error_value.kind.local_get,
+            .type_id = error_value.type_id,
+        });
+        defer self.current_internal_bindings.shrinkRetainingCapacity(internal_base);
+
+        const internal_ref = try self.create(ast.Expr, .{
+            .var_ref = .{ .meta = meta, .name = internal_name },
+        });
+        const do_raise_call = try self.buildDoRaiseCallForReraise(internal_ref, meta);
         const raise_ast = try self.create(ast.Expr, .{
             .raise_expr = .{ .meta = meta, .value = do_raise_call },
         });
         const raise_stmt = try self.allocator.alloc(ast.Stmt, 1);
         raise_stmt[0] = .{ .expr = raise_ast };
-        const arm_body = try self.buildBlock(raise_stmt);
-
-        const clause_slice = self.current_case_bindings.items[start_idx..];
-        const bindings = try self.allocator.dupe(CaseBinding, clause_slice);
-        try arms.append(self.allocator, .{
-            .pattern = bind_pattern,
-            .guard = null,
-            .body = arm_body,
-            .bindings = bindings,
-        });
-        try discriminators.append(self.allocator, .catch_all);
-        self.current_case_bindings.shrinkRetainingCapacity(start_idx);
+        return try self.buildBlock(raise_stmt);
     }
 
     /// Build the `Kernel.do_raise(<value>)` AST call the synthetic re-raise
@@ -8707,20 +8795,16 @@ pub const HirBuilder = struct {
                 const interner_mut: *ast.StringInterner = @constCast(self.interner);
                 const err_name = try interner_mut.intern("__err");
 
-                // Make `__err` resolvable as a normal binding for the
-                // duration of the case build. Restored on exit so the
-                // surrounding scope sees no leaked binding.
-                try self.current_assignment_bindings.append(self.allocator, .{
+                // Make `__err` resolvable only through the compiler-internal
+                // local table. It has no source binding and therefore no
+                // collector-issued `BindingId`.
+                const internal_bindings_base = self.current_internal_bindings.items.len;
+                try self.current_internal_bindings.append(self.allocator, .{
                     .name = err_name,
                     .local_index = err_local,
                     .type_id = types_mod.TypeStore.UNKNOWN,
                 });
-                const saved_bindings_len = self.current_assignment_bindings.items.len;
-                defer {
-                    if (self.current_assignment_bindings.items.len == saved_bindings_len) {
-                        _ = self.current_assignment_bindings.pop();
-                    }
-                }
+                defer self.current_internal_bindings.shrinkRetainingCapacity(internal_bindings_base);
 
                 const scrutinee_expr = try self.create(Expr, .{
                     .kind = .{ .local_get = err_local },
@@ -9945,15 +10029,15 @@ pub const HirBuilder = struct {
         });
         const recv_set: Stmt = .{ .local_set = .{ .index = recv_local, .value = typed_callee, .name = recv_name_id } };
 
-        // Make the receiver resolvable as a `Callable`-typed binding for the
-        // duration of the inner-call build, then restore so it does not leak.
-        const bindings_base = self.current_assignment_bindings.items.len;
-        try self.current_assignment_bindings.append(self.allocator, .{
+        // Make the receiver resolvable only as a compiler-internal local for
+        // the duration of the inner-call build. It has no source identity.
+        const internal_bindings_base = self.current_internal_bindings.items.len;
+        try self.current_internal_bindings.append(self.allocator, .{
             .name = recv_name_id,
             .local_index = recv_local,
             .type_id = callee_type_id,
         });
-        defer self.current_assignment_bindings.shrinkRetainingCapacity(bindings_base);
+        defer self.current_internal_bindings.shrinkRetainingCapacity(internal_bindings_base);
 
         // `__callable_recv_N(args)` — a `var_ref` implicit call that the
         // boxed-`Callable` dispatch rewrites to `Callable.call(recv, {args})`.
@@ -10015,7 +10099,10 @@ pub const HirBuilder = struct {
         // stored in a struct field is read into a local first
         // (`f = recv.op; f(x)`), so the `var_ref` case covers it.
         const callee_type_id: types_mod.TypeId = switch (call.callee.*) {
-            .var_ref => |vr| try self.resolveBindingType(vr.name, vr.meta.scopes),
+            .var_ref => |vr| if (self.graph.referenceOccurrence(call.callee)) |binding_id|
+                try self.resolveBindingTypeById(binding_id)
+            else
+                self.resolveInternalBindingType(vr.name) orelse types_mod.TypeStore.UNKNOWN,
             else => return null,
         };
         if (callee_type_id == types_mod.TypeStore.UNKNOWN) return null;
@@ -10937,18 +11024,12 @@ pub const HirBuilder = struct {
         defer budget.leave();
 
         switch (pat.*) {
-            .bind => |name| {
-                const name_str = self.interner.get(name);
-                // Skip user-intent discards (`_x`) but keep compiler-
-                // synthesised names (`__next_state`, `__err`, …) — those
-                // back generated bindings the IR's bind-decision-tree
-                // handler must resolve to extract decomposed values
-                // (e.g. the cont-arm tail in a for-comprehension).
-                if (ast.isDiscardBindName(name_str)) return;
+            .fresh_bind => |binding| {
                 const local_idx = self.next_local;
                 self.next_local += 1;
                 try self.current_case_bindings.append(self.allocator, .{
-                    .name = name,
+                    .binding_id = binding.binding_id,
+                    .name = binding.name,
                     .local_index = local_idx,
                     .kind = if (is_top_level) .scrutinee else .extracted,
                     .element_index = 0,
@@ -10983,15 +11064,13 @@ pub const HirBuilder = struct {
             .binary_match => |bm| {
                 for (bm.segments, 0..) |seg, seg_idx| {
                     if (seg.pattern) |sub_pat| {
-                        if (sub_pat.* != .bind) continue;
-                        const name_str = self.interner.get(sub_pat.bind);
-                        // Same discard convention as the case-pattern
-                        // collector — see `ast.isDiscardBindName`.
-                        if (ast.isDiscardBindName(name_str)) continue;
+                        if (sub_pat.* != .fresh_bind) continue;
+                        const binding = sub_pat.fresh_bind;
                         const local_idx = self.next_local;
                         self.next_local += 1;
                         try self.current_case_bindings.append(self.allocator, .{
-                            .name = sub_pat.bind,
+                            .binding_id = binding.binding_id,
+                            .name = binding.name,
                             .local_index = local_idx,
                             .kind = .binary_element,
                             .element_index = @intCast(seg_idx),
@@ -11009,7 +11088,7 @@ pub const HirBuilder = struct {
                     try self.collectCasePatternBindingsBudgeted(payload_pat, false, diagnostic_span, budget);
                 }
             },
-            .wildcard, .literal, .pin => {},
+            .wildcard, .literal, .repeated_bind, .lexical_pin => {},
         }
     }
 
@@ -11052,15 +11131,23 @@ pub const HirBuilder = struct {
             .wildcard, .literal => {},
             .pin => {},
             .paren => |inner| try self.lowerAssignmentDestructureBudgeted(inner.inner, parent_local, parent_type, span, out_stmts, budget),
-            .bind => |b| {
-                // A bind nested in a compound: alias the parent's local (no
-                // copy, no extraction). The parent extractor already produced
-                // a fresh local; the bind just gives it a name.
-                try self.current_assignment_bindings.append(self.allocator, .{
-                    .name = b.name,
-                    .local_index = parent_local,
-                    .type_id = parent_type,
-                });
+            .bind => |bind| {
+                const occurrence = self.graph.patternOccurrence(pat) orelse
+                    return error.MissingPatternOccurrence;
+                switch (occurrence) {
+                    .fresh_bind => |binding_id| {
+                        // A fresh bind nested in a compound aliases the parent's
+                        // extracted local. Repeated occurrences and pins are
+                        // equality constraints and allocate no lexical storage.
+                        try self.current_assignment_bindings.append(self.allocator, .{
+                            .binding_id = binding_id,
+                            .name = bind.name,
+                            .local_index = parent_local,
+                            .type_id = parent_type,
+                        });
+                    },
+                    .repeated_bind, .lexical_pin, .discard => {},
+                }
             },
             .tuple => |tp| {
                 const parent_typ = self.type_store.getType(parent_type);
@@ -11377,11 +11464,15 @@ fn makeHirDeepParenPattern(
 fn makeHirDeepMatchTuple(
     allocator: std.mem.Allocator,
     interner: *ast.StringInterner,
+    binding_id: scope_mod.BindingId,
     depth: usize,
 ) !*const MatchPattern {
     const name = try interner.intern("value");
     var current = try allocator.create(MatchPattern);
-    current.* = .{ .bind = name };
+    current.* = .{ .fresh_bind = .{
+        .name = name,
+        .binding_id = binding_id,
+    } };
     for (0..depth) |_| {
         const elements = try allocator.alloc(*const MatchPattern, 1);
         elements[0] = current;
@@ -11961,6 +12052,7 @@ test "P0-07 HIR binding records carry canonical identities" {
     try std.testing.expect(@hasField(BinaryBinding, "binding_id"));
     try std.testing.expect(@hasField(CaseBinding, "binding_id"));
     try std.testing.expect(@hasField(AssignmentBinding, "binding_id"));
+    try std.testing.expect(@hasField(BindNode, "binding_id"));
 }
 
 test "P0-07 HIR distinguishes fresh repeats from lexical pins" {
@@ -12120,6 +12212,96 @@ test "P0-07 capture deduplication uses canonical identity" {
     try std.testing.expectEqual(@as(usize, 2), builder.current_capture_list.items.len);
 }
 
+test "P0-07 direct parameter identity comes only from fresh bind provenance" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(allocator);
+    defer graph.deinit();
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .pattern_bind,
+        makeHirTestMeta().span,
+    );
+
+    var type_store = try types_mod.TypeStore.init(allocator, &interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const fresh_ast = ast.Pattern{ .bind = .{
+        .meta = makeHirTestMeta(),
+        .name = value_name,
+    } };
+    const repeated_ast = ast.Pattern{ .bind = .{
+        .meta = makeHirTestMeta(),
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(&fresh_ast, .{ .fresh_bind = canonical_binding });
+    try graph.recordPatternOccurrence(&repeated_ast, .{ .repeated_bind = canonical_binding });
+
+    const fresh = (try builder.compilePattern(&fresh_ast)) orelse
+        return error.TestUnexpectedResult;
+    const repeated = (try builder.compilePattern(&repeated_ast)) orelse
+        return error.TestUnexpectedResult;
+
+    const fresh_identity = HirBuilder.directParamBinding(fresh);
+    try std.testing.expectEqual(value_name, fresh_identity.name.?);
+    try std.testing.expectEqual(canonical_binding, fresh_identity.binding_id.?);
+
+    const repeated_identity = HirBuilder.directParamBinding(repeated);
+    try std.testing.expectEqual(@as(?ast.StringId, null), repeated_identity.name);
+    try std.testing.expectEqual(@as(?scope_mod.BindingId, null), repeated_identity.binding_id);
+}
+
+test "P0-07 case storage allocation ignores repeated binds and lexical pins" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .pattern_bind,
+        makeHirTestMeta().span,
+    );
+
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(std.testing.allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const fresh = MatchPattern{ .fresh_bind = .{
+        .name = value_name,
+        .binding_id = canonical_binding,
+    } };
+    const repeated = MatchPattern{ .repeated_bind = .{
+        .name = value_name,
+        .binding_id = canonical_binding,
+    } };
+    const lexical_pin = MatchPattern{ .lexical_pin = .{
+        .name = value_name,
+        .binding_id = canonical_binding,
+    } };
+
+    try builder.collectCasePatternBindings(&fresh, true, makeHirTestMeta().span);
+    try builder.collectCasePatternBindings(&repeated, true, makeHirTestMeta().span);
+    try builder.collectCasePatternBindings(&lexical_pin, true, makeHirTestMeta().span);
+
+    try std.testing.expectEqual(@as(usize, 1), builder.current_case_bindings.items.len);
+    try std.testing.expectEqual(canonical_binding, builder.current_case_bindings.items[0].binding_id);
+}
+
 test "P0-07 synthetic capture injection selects storage by canonical identity" {
     if (comptime @hasField(Capture, "binding_id") and
         @hasField(AssignmentBinding, "binding_id"))
@@ -12146,16 +12328,19 @@ test "P0-07 synthetic capture injection selects storage by canonical identity" {
 
         var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
         defer type_store.deinit();
-        var builder = HirBuilder.init(std.testing.allocator, &interner, &graph, &type_store);
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
         defer builder.deinit();
 
-        try builder.current_assignment_bindings.append(std.testing.allocator, .{
+        try builder.current_assignment_bindings.append(allocator, .{
             .binding_id = canonical_binding,
             .name = value_name,
             .local_index = 11,
             .type_id = types_mod.TypeStore.I64,
         });
-        try builder.current_assignment_bindings.append(std.testing.allocator, .{
+        try builder.current_assignment_bindings.append(allocator, .{
             .binding_id = decoy_binding,
             .name = value_name,
             .local_index = 22,
@@ -12181,6 +12366,105 @@ test "P0-07 synthetic capture injection selects storage by canonical identity" {
     } else {
         try std.testing.expect(false);
     }
+}
+
+test "P0-07 source references select storage by recorded occurrence identity" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const earlier_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    // A later rebinding of the same spelling overwrites the completed
+    // scope map, so any name-based lookup now selects THIS binding even
+    // for references that occurred before it in source order.
+    _ = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+    builder.current_clause_scope = binding_scope;
+
+    // Mid-lowering state: only the earlier binding's storage exists yet —
+    // exactly the state while lowering `y = x` in `x = 1; y = x; x = 2`.
+    try builder.current_assignment_bindings.append(allocator, .{
+        .binding_id = earlier_binding,
+        .name = value_name,
+        .local_index = 7,
+        .type_id = types_mod.TypeStore.I64,
+    });
+
+    const reference = ast.Expr{ .var_ref = .{
+        .meta = makeHirTestMeta(),
+        .name = value_name,
+    } };
+    try graph.recordReferenceOccurrence(&reference, earlier_binding);
+
+    const lowered = try builder.buildExpr(&reference);
+    try std.testing.expectEqual(@as(usize, 0), builder.errors.items.len);
+    try std.testing.expect(lowered.kind == .local_get);
+    try std.testing.expectEqual(@as(u32, 7), lowered.kind.local_get);
+    try std.testing.expectEqual(types_mod.TypeStore.I64, lowered.type_id);
+}
+
+test "P0-07 unrecorded source references never resolve through the completed scope map" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("value");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+    builder.current_clause_scope = binding_scope;
+
+    try builder.current_assignment_bindings.append(allocator, .{
+        .binding_id = binding,
+        .name = value_name,
+        .local_index = 3,
+        .type_id = types_mod.TypeStore.I64,
+    });
+
+    // No occurrence was recorded for this reference: it is not a source
+    // lexical reference in this generation, so re-deriving one from the
+    // completed scope map would be fabricated authority.
+    const reference = ast.Expr{ .var_ref = .{
+        .meta = makeHirTestMeta(),
+        .name = value_name,
+    } };
+
+    const lowered = try builder.buildExpr(&reference);
+    try std.testing.expect(lowered.kind != .local_get);
+    try std.testing.expect(lowered.kind != .param_get);
 }
 
 test "HIR build simple function" {
@@ -12461,7 +12745,18 @@ test "collectCasePatternBindings rejects macro-produced match patterns beyond bi
     var builder = HirBuilder.init(std.testing.allocator, &interner, &graph, &type_store);
     defer builder.deinit();
 
-    const pattern = try makeHirDeepMatchTuple(allocator, &interner, MAX_HIR_MATCH_PATTERN_BINDING_DEPTH + 1);
+    const binding_id = try graph.createBinding(
+        try interner.intern("value"),
+        graph.prelude_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    const pattern = try makeHirDeepMatchTuple(
+        allocator,
+        &interner,
+        binding_id,
+        MAX_HIR_MATCH_PATTERN_BINDING_DEPTH + 1,
+    );
 
     try std.testing.expectError(
         error.HirMatchPatternBindingBudgetExceeded,
