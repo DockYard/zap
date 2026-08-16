@@ -132,6 +132,54 @@ pub struct MacroHygieneTest {
     }
   }
 
+  # Rebinding one name repeatedly inside a single macro-quoted body.
+  #
+  # Each `accumulated = ...` registers another binding of one name in one
+  # scope, all stamped by the same expansion, so they carry IDENTICAL scope
+  # sets. Scope sets cannot discriminate them and must not try: bindings
+  # that make the same hygiene claim are the same hygiene identity, and
+  # which one a reference names is ordinary lexical shadowing — the most
+  # recent binding visible at that source position.
+  #
+  # Failing to tie-break makes the second read onward resolve to nothing:
+  #
+  #   error: I cannot find a variable named `accumulated`
+  #
+  # The first read stays green either way, because only one binding of the
+  # name exists when it is resolved. So a single rebinding cannot pin this;
+  # the chain has to be at least three long.
+  describe("a name rebound repeatedly inside one macro-quoted body") {
+    test("every read sees the binding that immediately precedes it") {
+      accumulated = 1
+      accumulated = accumulated + 10
+      accumulated = accumulated + 100
+      assert(accumulated == 111)
+    }
+
+    test("a rebinding chain still reads back correctly beside a sibling chain") {
+      accumulated = 2
+      accumulated = accumulated + 20
+      accumulated = accumulated + 200
+      assert(accumulated == 222)
+    }
+  }
+
+  # The same chain in a plain `fn` body, whose patterns never round-trip
+  # through the macro pattern codec. It is green today and is kept as the
+  # control: a failure here would mean the defect is not codec-specific.
+  describe("the same rebinding chain outside any macro body") {
+    test("a plain function rebinds a name repeatedly") {
+      assert(rebinding_chain_in_plain_function() == 111)
+    }
+  }
+
+  fn rebinding_chain_in_plain_function() -> i64 {
+    accumulated = 1
+    accumulated = accumulated + 10
+    accumulated = accumulated + 100
+    accumulated
+  }
+
   fn sibling_user_binder_first() -> i64 {
     sibling_binder("first") {
       accumulated_total = 42

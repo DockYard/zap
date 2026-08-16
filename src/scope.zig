@@ -2197,6 +2197,73 @@ test "resolveBindingByScopes ignores bindings whose scope does not enclose the r
     );
 }
 
+test "resolveBindingByScopes shadows between bindings that make the same hygiene claim" {
+    const alloc = std.testing.allocator;
+    var graph = try ScopeGraph.init(alloc);
+    defer graph.deinit();
+
+    const name: ast.StringId = 77;
+    const body_scope = try graph.createScope(graph.prelude_scope, .block);
+
+    // `x = 1; x = x + 1; x = x + 1` registers three bindings of one name in
+    // one scope, all stamped by the same expansion. Identical scope sets
+    // mean identical hygiene claims, so scope sets cannot discriminate them
+    // and must not be asked to: choosing between them is ordinary lexical
+    // shadowing. Resolution runs during the source-order collection walk,
+    // so the bindings that exist at a reference are exactly those that
+    // precede it, and the most recent one is the one it names.
+    var stamped: ScopeSet = .{};
+    defer stamped.deinit(alloc);
+    try stamped.add(alloc, 1);
+
+    _ = try testAppendBindingWithScopes(&graph, name, body_scope, stamped);
+    _ = try testAppendBindingWithScopes(&graph, name, body_scope, stamped);
+    const most_recent = try testAppendBindingWithScopes(&graph, name, body_scope, stamped);
+
+    var reference_scopes: ScopeSet = .{};
+    defer reference_scopes.deinit(alloc);
+    try reference_scopes.add(alloc, 1);
+    try reference_scopes.add(alloc, 2);
+
+    try std.testing.expectEqual(
+        @as(?BindingId, most_recent),
+        graph.resolveBindingByScopes(body_scope, reference_scopes, name),
+    );
+
+    // A strictly more specific claim still wins outright over the whole
+    // shadowing chain: hygiene refinement is not weakened by the tie-break.
+    var more_specific: ScopeSet = .{};
+    defer more_specific.deinit(alloc);
+    try more_specific.add(alloc, 1);
+    try more_specific.add(alloc, 2);
+    const specific_binding = try testAppendBindingWithScopes(&graph, name, body_scope, more_specific);
+
+    try std.testing.expectEqual(
+        @as(?BindingId, specific_binding),
+        graph.resolveBindingByScopes(body_scope, reference_scopes, name),
+    );
+
+    // And a DIFFERENT claim of the same size is still a genuine conflict.
+    // Two expansions that stamp incomparable sets have no shadowing
+    // relation to fall back on, so this must keep failing closed.
+    var rival: ScopeSet = .{};
+    defer rival.deinit(alloc);
+    try rival.add(alloc, 2);
+    try rival.add(alloc, 3);
+    _ = try testAppendBindingWithScopes(&graph, name, body_scope, rival);
+
+    var wide_reference: ScopeSet = .{};
+    defer wide_reference.deinit(alloc);
+    try wide_reference.add(alloc, 1);
+    try wide_reference.add(alloc, 2);
+    try wide_reference.add(alloc, 3);
+
+    try std.testing.expectEqual(
+        HygienicResolution.ambiguous,
+        graph.resolveBindingByScopesStrict(body_scope, wide_reference, name),
+    );
+}
+
 test "resolveBindingByScopes returns null when no binding matches name" {
     const alloc = std.testing.allocator;
     var graph = try ScopeGraph.init(alloc);
