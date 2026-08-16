@@ -13250,6 +13250,14 @@ pub const ZirDriver = struct {
     ///     prong body keep working. The result Ref is read from `case_dest`
     ///     after the body.
     ///
+    /// The body is emitted through `emitFlattenedGuardSequence`, not a plain
+    /// loop, for the same reason `emitFlatCaseBlock` does it: decision-tree
+    /// lowering of a refutable sub-pattern or an arm guard puts a
+    /// `guard_block` in the prong body, and a `guard_block` emitted flat
+    /// falls through into the trailing default ops so both branches run
+    /// unconditionally. `current_case_dest` is set above precisely so the
+    /// flattener resolves each branch's result to this prong's dest.
+    ///
     /// Every body instruction — including `call_named` — is emitted through
     /// the normal `emitInstruction` path. The `call_named` handler resolves
     /// its target through the Zap-side program table (`findFunctionByName`)
@@ -13288,9 +13296,7 @@ pub const ZirDriver = struct {
         var capture_open = true;
         errdefer if (capture_open) self.discardCapture();
 
-        for (instrs) |bi| {
-            try self.emitInstruction(bi);
-        }
+        try self.emitFlattenedGuardSequence(instrs);
         var captured_len: u32 = 0;
         const captured_ptr = self.endCapture(&captured_len);
         capture_open = false;
