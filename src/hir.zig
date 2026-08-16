@@ -1410,6 +1410,42 @@ fn stripColumnAndRecurse(
     return sub_decision;
 }
 
+/// Whether the rule chosen for `constructor` leaves column 0 intact on the
+/// rows it does not consume.
+///
+/// The literal and atom switches partition rows by value and carry a
+/// non-matching row into their default arm with its column untouched; the
+/// pin guard keeps the column in both continuations, discharging it only
+/// on the rows carrying the identity it just proved. Every other rule
+/// replaces column 0 with sub-columns drawn from inside the scrutinee, or
+/// strips it outright, so a row constraining the scrutinee AS A WHOLE has
+/// nowhere left to live once the rule has run.
+///
+/// This switch is exhaustive on purpose: a new pattern kind must state
+/// which side it is on rather than inherit an answer.
+fn preservesUnconsumedColumn(constructor: *const MatchPattern) bool {
+    return switch (constructor.*) {
+        .literal, .repeated_bind, .lexical_pin => true,
+        // Decompose the scrutinee into sub-columns.
+        .tuple, .list, .list_cons, .struct_match, .map_match, .binary_match, .tagged_variant_match => false,
+        // Reached only through the variable rule, which strips the column.
+        .wildcard, .fresh_bind => false,
+    };
+}
+
+/// Whether column 0 carries an equality-constrained occurrence — a `^pin`
+/// or a repeated binding — anywhere in the matrix.
+fn columnHasEqualityConstraint(matrix: PatternMatrix) bool {
+    for (matrix.rows) |row| {
+        if (row.patterns.len == 0 or isWildcardPattern(row.patterns[0])) continue;
+        switch (row.patterns[0].?.*) {
+            .repeated_bind, .lexical_pin => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
 fn compileConstructorColumn(
     allocator: std.mem.Allocator,
     matrix: PatternMatrix,
@@ -1441,20 +1477,19 @@ fn compileConstructorColumn(
         .span = .{ .start = 0, .end = 0 },
     };
 
-    // Check if any row has a list_cons pattern — if so, prefer compileListConsCheck
-    // because it handles both cons and empty patterns correctly.
-    var has_list_cons = false;
-    for (matrix.rows) |row| {
-        if (row.patterns.len > 0 and !isWildcardPattern(row.patterns[0])) {
-            if (row.patterns[0].?.* == .list_cons) {
-                has_list_cons = true;
-                break;
-            }
-        }
-    }
-
-    if (has_list_cons) {
-        return compileListConsCheck(allocator, matrix, scrutinee_ids, scrutinee_expr, next_id, bound_scrutinees);
+    // An equality-constrained occurrence constrains the scrutinee as a
+    // whole, so it cannot be carried through a rule that decomposes that
+    // scrutinee: the decomposed matrix has no column left to hold it, and
+    // every such rule below drops the row instead. Prove or refute the
+    // equality first. compilePinGuard keeps EVERY row, in source order,
+    // in both of its continuations, so an earlier row still wins exactly
+    // where it would have won; pattern tests are pure, so testing the
+    // equality sooner is unobservable. The recursion terminates because
+    // each guard removes one binding identity from the column — replaced
+    // by a wildcard on the success side, dropped with its rows on the
+    // failure side.
+    if (!preservesUnconsumedColumn(first_constructor.?) and columnHasEqualityConstraint(matrix)) {
+        return compilePinGuard(allocator, matrix, scrutinee_ids, scrutinee_expr, next_id, bound_scrutinees);
     }
 
     switch (first_constructor.?.*) {
@@ -1476,6 +1511,21 @@ fn compileConstructorColumn(
         },
         .list => {
             // List constructors -> check_list (same structure as check_tuple but for slices)
+            //
+            // A list column may mix fixed-length rows with cons rows.
+            // compileListCheck tests one exact length and cannot express a
+            // cons row's "non-empty, head and tail" obligation, so the whole
+            // column goes to compileListConsCheck when any row is a cons.
+            // The preference is scoped to this arm: a column whose first
+            // constructor is some other kind must dispatch on ITS OWN first
+            // constructor, or a later cons row claims the column and the
+            // rows ahead of it are tested out of source order.
+            for (matrix.rows) |row| {
+                if (row.patterns.len == 0 or isWildcardPattern(row.patterns[0])) continue;
+                if (row.patterns[0].?.* == .list_cons) {
+                    return compileListConsCheck(allocator, matrix, scrutinee_ids, scrutinee_expr, next_id, bound_scrutinees);
+                }
+            }
             return compileListCheck(allocator, matrix, scrutinee_ids, scrutinee_expr, next_id, bound_scrutinees);
         },
         .list_cons => {
