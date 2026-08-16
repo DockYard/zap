@@ -2844,23 +2844,17 @@
      },
      {
       "id": "P0-07-CS-17",
-      "status": "implementation_checkpoint",
-      "branch": "security/remediation-wave-4-p0-07-pattern-identity",
-      "changes": [
+      "created_at": "2026-08-16",
+      "zap_commits": [
        "903cf8a8004cc98a8d161cb714876e6aeb052773",
-       "ffd36723d93ab5776b0768f4d397cdefe12fa72a"
+       "ffd36723d93ab5776b0768f4d397cdefe12fa72a",
+       "47e5bc24068c29caeec7d7df0355f0a6ef20be51"
       ],
-      "atomicity": "DOCUMENTATION AND MEASUREMENT CHECKPOINT, no compiler behavior change. The set begins with 903cf8a8004cc98a8d161cb714876e6aeb052773, the inherited CS-16 ledger-only tail immediately after CS-16's last declared SHA 39094a322c10c318b14f833b1fe024f6052255f9, then includes the ledger-only fabricated-span design decision at ffd36723d93ab5776b0768f4d397cdefe12fa72a. This reconciliation commit is the one allowed unnamed tail until CS-18 declares it.",
-      "summary": "Closed lead item (S) by measuring all 64 top-level Zap test files, replaying the 20 non-pass rows through correctly scoped manifest projects, and replaying all 13 survivors against the pre-campaign binary. All 13 current survivors also fail at a56502176e325007516b6ce60605d9fca538132c; the oracle found zero P0-07 regressions.",
-      "implementation_summary": "Records 33 direct passes, 11 vacuous sibling fixtures, seven single-file-mode false failures that pass when scoped correctly, and 13 pre-existing survivors. It replaces CD-06's lower-bound catalogue, binds three exact fork-panic signatures to CD-03, attaches the recoverable-raise terminus to P0-01, confirms CD-10 byte-identical at baseline, and opens CD-16 through CD-20 for the remaining independently owned causes.",
+      "fork_commits": [],
+      "dependency_commits": [],
+      "atomicity": "DOCUMENTATION AND MEASUREMENT CHECKPOINT, no compiler behavior change. The set begins with 903cf8a8004cc98a8d161cb714876e6aeb052773, the inherited CS-16 ledger-only tail immediately after CS-16's last declared SHA 39094a322c10c318b14f833b1fe024f6052255f9; ffd36723d93ab5776b0768f4d397cdefe12fa72a records the fabricated-span design decision; and 47e5bc24068c29caeec7d7df0355f0a6ef20be51 records the measured suite oracle and initial CS-17 reconciliation. All three commits touch only docs/security-remediation/. This schema-repair reconciliation commit is the one allowed unnamed tail until CS-18 declares it.",
       "compatibility_state": "NO CAMPAIGN REGRESSION. Seven survivors match baseline exactly or modulo generated hashes, ordinals, thread ids, and addresses; macro_test reaches the same root cause one layer deeper; three baseline fork panics now fail closed as CollectFailed; and two baseline fork panics now time out in monomorphization. Every changed shape removes a baseline panic rather than turning a passing suite into a failure.",
-      "evidence_ids": [
-       "P0-07-EV-SUITE-01"
-      ],
-      "next_action": "Proceed directly to item (3): execute the already-written site-1 fabricated-span red in src/hir.zig, observe the expected failure, and commit that red before changing PatternBinding. Item (S) is closed and must not be repeated absent invalidating compiler changes.",
-      "tests_changed": [
-       "docs/security-remediation/ledger.json (measurement and ownership records only; no test source changed)"
-      ]
+      "summary": "Closed lead item (S) as P0-07-EV-SUITE-01 by measuring all 64 top-level Zap test files, replaying the 20 non-pass rows through correctly scoped manifest projects, and replaying all 13 survivors against the pre-campaign binary. All 13 current survivors also fail at a56502176e325007516b6ce60605d9fca538132c; the oracle found zero P0-07 regressions. The record includes 33 direct passes, 11 vacuous sibling fixtures, seven single-file-mode false failures that pass when scoped correctly, and 13 pre-existing survivors. It replaces CD-06's lower-bound catalogue, binds three exact fork-panic signatures to CD-03, attaches the recoverable-raise terminus to P0-01, confirms CD-10 byte-identical at baseline, and opens CD-16 through CD-20 for the remaining independently owned causes. The next action is item (3), beginning with the already-written site-1 fabricated-span red in src/hir.zig; item (S) must not be repeated absent an invalidating compiler change."
      }
     ],
     "active_commit_set_id": "P0-07-CS-17",
