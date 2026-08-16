@@ -640,11 +640,11 @@ pub struct PatternMatchingTest {
   }
 
   describe("a refutable constructor payload matches (P0-07 R2-F7)") {
-    # A constructor pattern whose payload is anything other than an
-    # irrefutable bind never matched: control fell through to the
-    # wildcard no matter what the payload held. Every constructor
-    # pattern already in the suite binds its payload, so nothing caught
-    # this.
+    # A union-variant arm whose body needs a conditional never took that
+    # conditional: control fell through to the trailing arm no matter
+    # what the payload held. Every constructor pattern already in the
+    # suite binds its payload irrefutably, which emits no conditional at
+    # all, so nothing caught this.
     #
     # These allowlist cells fail CLOSED, which is broken but safe. The
     # denylist block below is the same defect and it fails OPEN.
@@ -690,6 +690,48 @@ pub struct PatternMatchingTest {
 
     test("an unbanned payload passes a literal denylist") {
       assert(payload_literal_denylist(2) == :allow)
+    }
+  }
+
+  describe("any conditional inside a union arm runs (P0-07 R2-F7)") {
+    # The two blocks above were written when the defect looked like a
+    # payload-refutability bug. It is not. A GUARD is not a payload
+    # pattern, and a guard inside a union arm is dropped identically --
+    # which is what proves the variable is the arm body's conditional
+    # control flow, not the payload.
+    #
+    # The remaining cells fix the other candidate variables in turn:
+    # payload type, the presence of a wildcard row, and nesting depth.
+    test("a guard inside a union arm discriminates") {
+      assert(guard_in_arm(7) == :seven)
+    }
+
+    test("a guard inside a union arm rejects") {
+      assert(guard_in_arm(9) == :other)
+    }
+
+    test("an atom payload literal is not special") {
+      assert(atom_payload(:yes) == :hit)
+    }
+
+    test("a string payload literal is not special") {
+      assert(string_payload("yes") == :hit)
+    }
+
+    test("no wildcard row is needed to lose the arm") {
+      assert(no_wildcard_row(7) == :seven)
+    }
+
+    test("a union nested inside a tuple loses it too") {
+      assert(union_in_tuple(7) == :hit)
+    }
+
+    test("a stdlib Option is not special either") {
+      assert(option_payload(7) == :seven)
+    }
+
+    test("an irrefutable bind emits no conditional and is the control") {
+      assert(two_variants_bind(7) == 7)
     }
   }
 
@@ -931,6 +973,87 @@ pub struct PatternMatchingTest {
   # this plain `case`, so `with` was never the variable.
   fn wrap_result(value :: i64) -> Result(i64, String) {
     Result(i64, String).Ok(value)
+  }
+
+  # The widened R2-F7 fixtures. A local two-variant union keeps these
+  # independent of anything stdlib `Result` does.
+  pub union Box {
+    Held :: i64
+    Spare :: i64
+  }
+
+  pub union Tagged {
+    Named :: Atom
+    Worded :: String
+  }
+
+  fn wrap_box(value :: i64) -> Box {
+    Box.Held(value)
+  }
+
+  # A guard, not a payload pattern. Dropped identically.
+  fn guard_in_arm(supplied :: i64) -> Atom {
+    case wrap_box(supplied) {
+      Box.Held(held) if held == 7 -> :seven
+      _ -> :other
+    }
+  }
+
+  fn wrap_named(value :: Atom) -> Tagged {
+    Tagged.Named(value)
+  }
+
+  fn atom_payload(supplied :: Atom) -> Atom {
+    case wrap_named(supplied) {
+      Tagged.Named(:yes) -> :hit
+      _ -> :miss
+    }
+  }
+
+  fn wrap_worded(value :: String) -> Tagged {
+    Tagged.Worded(value)
+  }
+
+  fn string_payload(supplied :: String) -> Atom {
+    case wrap_worded(supplied) {
+      Tagged.Worded("yes") -> :hit
+      _ -> :miss
+    }
+  }
+
+  # An explicit sibling variant instead of a wildcard row, to rule out
+  # the wildcard as the thing swallowing the arm.
+  fn no_wildcard_row(supplied :: i64) -> Atom {
+    case wrap_box(supplied) {
+      Box.Held(7) -> :seven
+      Box.Held(_) -> :other
+      Box.Spare(_) -> :spare
+    }
+  }
+
+  # A tuple carries a refutable child correctly on its own, so the tuple
+  # is not the variable -- the union inside it is.
+  fn union_in_tuple(supplied :: i64) -> Atom {
+    case {wrap_box(supplied), 0} {
+      {Box.Held(7), _} -> :hit
+      _ -> :miss
+    }
+  }
+
+  fn option_payload(supplied :: i64) -> Atom {
+    case Option(i64).Some(supplied) {
+      Option.Some(7) -> :seven
+      _ -> :other
+    }
+  }
+
+  # The control: an irrefutable bind in every arm emits no conditional,
+  # so there is nothing for the trailing arm to clobber.
+  fn two_variants_bind(supplied :: i64) -> i64 {
+    case wrap_box(supplied) {
+      Box.Held(held) -> held
+      Box.Spare(spare) -> spare
+    }
   }
 
   fn payload_bind(supplied :: i64) -> Atom {
