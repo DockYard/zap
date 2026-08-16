@@ -30925,6 +30925,24 @@ test "P0-07 Map Term keys find equal distinct boxed aggregates" {
     );
 }
 
+test "P0-07 Map Term keys hash equal signed zeros identically" {
+    const TermKeyMap = Map(Term, i64);
+
+    const positive_zero = Term.from(@as(f64, 0.0));
+    const negative_zero = Term.from(@as(f64, -0.0));
+    try std.testing.expect(Term.eql(positive_zero, negative_zero));
+
+    var lookup: ?*const TermKeyMap = TermKeyMap.empty();
+    defer TermKeyMap.release(lookup);
+    lookup = TermKeyMap.put(lookup, positive_zero, 7) orelse
+        @panic("signed-zero key insert failed");
+
+    try std.testing.expectEqual(
+        @as(i64, 7),
+        TermKeyMap.get(lookup, negative_zero, -1),
+    );
+}
+
 test "Term boxing a List into Map(K, Term) keeps the cell alive and frees it once (runtime-3--02 ownership)" {
     // Ownership/refcount correctness under the host REFCOUNTED model: a List
     // value stored into a heterogeneous `Map(atom, Term)` must be retained by
