@@ -13247,6 +13247,16 @@ test "P0-07 a repeated bind's equality guard carries the repeat's span" {
         makeHirTestMeta().span,
     );
 
+    // The matrix owns the original scrutinee occurrence. Constructor-column
+    // synthesis must carry this position into the left-hand operand rather
+    // than inventing byte zero for an expression that came from this matrix.
+    const matrix_span = ast.SourceSpan{
+        .start = 53,
+        .end = 60,
+        .line = 9,
+        .col = 6,
+        .source_id = 3,
+    };
     // The SECOND occurrence of `x` in `{x, x}` is where the equality is
     // written, and is the position a reader is pointed at when it fails.
     const repeat_span = ast.SourceSpan{
@@ -13279,7 +13289,7 @@ test "P0-07 a repeated bind's equality guard carries the repeat's span" {
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
+        .{ .rows = &rows, .column_count = 1, .span = matrix_span },
         &.{0},
         &next_id,
         &bound,
@@ -13289,6 +13299,9 @@ test "P0-07 a repeated bind's equality guard carries the repeat's span" {
     const condition = decision.guard.condition;
     try std.testing.expectEqual(repeat_span, condition.span);
     try std.testing.expect(condition.kind == .binary);
+    const lhs = condition.kind.binary.lhs;
+    try std.testing.expect(lhs.kind == .scrutinee_get);
+    try std.testing.expectEqual(matrix_span, lhs.span);
     const rhs = condition.kind.binary.rhs;
     try std.testing.expect(rhs.kind == .scrutinee_get);
     try std.testing.expectEqual(repeat_span, rhs.span);
