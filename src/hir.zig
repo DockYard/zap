@@ -9503,24 +9503,23 @@ pub const HirBuilder = struct {
                 // on the corresponding stdlib struct (see ScopeGraph
                 // `NativeTypeKind`), so users can shadow `List`/`Map`
                 // safely without triggering compiler-special handling.
-                if (n.args.len > 0) {
-                    if (self.isNativeTypeName(.map, n.name) and n.args.len == 2) {
-                        // FCC unified model — a `fn(A) -> R` map key/value is a
-                        // container-element first-class-closure position, so it
-                        // takes the boxed `Callable({A}, R)` existential
-                        // (`resolveCollectionElementType` redirects `fn` ->
-                        // `Callable`; non-`fn` resolves normally). Keeps the HIR
-                        // and TypeChecker resolvers in agreement (the Phase-0
-                        // three-paths invariant) for a `Map(K, fn(A) -> R)`
-                        // RETURN type. A bare `fn` PARAM is untouched.
-                        const key_t = try self.resolveCollectionElementType(n.args[0], budget);
-                        const value_t = try self.resolveCollectionElementType(n.args[1], budget);
-                        return try store_ptr.addType(.{ .map = .{ .key = key_t, .value = value_t } });
-                    }
-                    if (self.isNativeTypeName(.list, n.name) and n.args.len == 1) {
-                        const elem_t = try self.resolveCollectionElementType(n.args[0], budget);
-                        return try store_ptr.addType(.{ .list = .{ .element = elem_t } });
-                    }
+                if (self.isNativeTypeName(.map, n.name)) {
+                    if (n.args.len != 2) return types_mod.TypeStore.UNKNOWN;
+                    // FCC unified model — a `fn(A) -> R` map key/value is a
+                    // container-element first-class-closure position, so it
+                    // takes the boxed `Callable({A}, R)` existential
+                    // (`resolveCollectionElementType` redirects `fn` ->
+                    // `Callable`; non-`fn` resolves normally). Keeps the HIR
+                    // and TypeChecker resolvers in agreement (the Phase-0
+                    // three-paths invariant) for a `Map(K, fn(A) -> R)`
+                    // RETURN type. A bare `fn` PARAM is untouched.
+                    const key_t = try self.resolveCollectionElementType(n.args[0], budget);
+                    const value_t = try self.resolveCollectionElementType(n.args[1], budget);
+                    return try store_ptr.addType(.{ .map = .{ .key = key_t, .value = value_t } });
+                }
+                if (n.args.len > 0 and self.isNativeTypeName(.list, n.name) and n.args.len == 1) {
+                    const elem_t = try self.resolveCollectionElementType(n.args[0], budget);
+                    return try store_ptr.addType(.{ .list = .{ .element = elem_t } });
                 }
 
                 // First check builtins

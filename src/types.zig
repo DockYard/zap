@@ -11737,29 +11737,31 @@ pub const TypeChecker = struct {
                 // struct (see `ScopeGraph.NativeTypeKind`); a user who
                 // shadows `Map`/`List` with their own struct doesn't get
                 // those sugar mappings.
-                if (tn.args.len > 0) {
-                    if (self.isNativeTypeName(.map, tn.name) and tn.args.len == 2) {
-                        // FCC unified model — a `fn(A) -> R` map value/key is a
-                        // first-class-closure position INSIDE a container, so it
-                        // escapes and takes the boxed `Callable({A}, R)`
-                        // existential representation (same redirect as a
-                        // `fn`-typed struct FIELD via `resolveFieldTypeExpr`).
-                        // Without this the declared value stayed `.function`
-                        // (bare fn-ptr) while a `%{k => fn(..){..}}` body literal
-                        // produced a boxed `Callable` — a `Map(_, function)` vs
-                        // `Map(_, ProtocolBox)` mismatch that broke a
-                        // `Map(K, fn(A) -> R)` RETURN type. A bare top-level
-                        // `fn`-typed PARAM is NOT a container element and is
-                        // resolved elsewhere, so the #201 devirtualized
-                        // direct-call param path is untouched.
-                        const key_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[0]));
-                        const value_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[1]));
-                        return try self.store.addType(.{ .map = .{ .key = key_t, .value = value_t } });
+                if (self.isNativeTypeName(.map, tn.name)) {
+                    if (tn.args.len != 2) {
+                        try self.reportParametricArityMismatch(name, 2, tn.args.len, type_expr.getMeta().span);
+                        return TypeStore.ERROR;
                     }
-                    if (self.isNativeTypeName(.list, tn.name) and tn.args.len == 1) {
-                        const elem_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[0]));
-                        return try self.store.addType(.{ .list = .{ .element = elem_t } });
-                    }
+                    // FCC unified model — a `fn(A) -> R` map value/key is a
+                    // first-class-closure position INSIDE a container, so it
+                    // escapes and takes the boxed `Callable({A}, R)`
+                    // existential representation (same redirect as a
+                    // `fn`-typed struct FIELD via `resolveFieldTypeExpr`).
+                    // Without this the declared value stayed `.function`
+                    // (bare fn-ptr) while a `%{k => fn(..){..}}` body literal
+                    // produced a boxed `Callable` — a `Map(_, function)` vs
+                    // `Map(_, ProtocolBox)` mismatch that broke a
+                    // `Map(K, fn(A) -> R)` RETURN type. A bare top-level
+                    // `fn`-typed PARAM is NOT a container element and is
+                    // resolved elsewhere, so the #201 devirtualized
+                    // direct-call param path is untouched.
+                    const key_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[0]));
+                    const value_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[1]));
+                    return try self.store.addType(.{ .map = .{ .key = key_t, .value = value_t } });
+                }
+                if (tn.args.len > 0 and self.isNativeTypeName(.list, tn.name) and tn.args.len == 1) {
+                    const elem_t = try self.callableConstraintFromFunctionTypeId(try self.resolveTypeExpr(tn.args[0]));
+                    return try self.store.addType(.{ .list = .{ .element = elem_t } });
                 }
 
                 const resolved_builtin_or_meta = self.store.resolveTypeName(name);
