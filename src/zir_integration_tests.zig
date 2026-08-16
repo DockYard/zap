@@ -8964,6 +8964,45 @@ test "P0-07: an unbound pin in a function-head pattern renders a source diagnost
     );
 }
 
+// A pin reaching collection from a MACRO EXPANSION takes a different route
+// to the same diagnostic, and that route used to lose it. The two cells
+// above are collected in the initial pass, whose caller drains
+// `collector.errors` into the diagnostic engine. A macro-expanded clause is
+// re-collected afterwards by `reCollectFunctionsInProgram`, and nothing
+// drained that queue: the staged pipeline read `errorCount()` as its
+// baseline, saw no growth, and type-checked a clause whose pattern had
+// never received an occurrence. The located "not found in scope" error was
+// stranded in the queue while the user got
+// `staged struct type check failed with internal compiler error:
+// MissingPatternOccurrence` attributed to offset 0 of the source map --
+// which named an unrelated stdlib file and no line at all.
+//
+// `never_bound_anywhere` is bound in neither the macro nor the caller, so
+// this cell asserts the diagnostic on its merits rather than on how pin
+// hygiene resolves a name that DOES exist. It stays valid whatever the
+// macro-introduced-pin work concludes.
+test "P0-07: an unbound pin inside a macro expansion renders a source diagnostic" {
+    try expectCompileFailsWithDiagnostic(
+        \\pub struct TestProg {
+        \\  pub macro unbound_pin_gate(supplied_expr :: Expr) -> Expr {
+        \\    quote {
+        \\      case unquote(supplied_expr) {
+        \\        ^never_bound_anywhere -> 1
+        \\        _ -> 0
+        \\      }
+        \\    }
+        \\  }
+        \\
+        \\  pub fn main() -> u8 {
+        \\    supplied = 42
+        \\    (unbound_pin_gate(supplied) :: u8)
+        \\  }
+        \\}
+    ,
+        "pinned variable `never_bound_anywhere` not found in scope",
+    );
+}
+
 // ============================================================
 // P0-07 assignment-destructure equality is enforced at run time
 // (security remediation Wave 4)

@@ -6284,7 +6284,7 @@ fn cachedOrExpandStagedStruct(
                 cache.macro_expansion_dependencies,
                 entry.macro_expansion_dependencies,
             );
-            try reCollectFunctionsInProgram(collector, &entry.program);
+            try reCollectFunctionsInProgram(diag_engine, collector, &entry.program);
             try updateImplDeclsInProgram(collector, &entry.program);
             return .{ .program = entry.program, .cache_hit = true };
         }
@@ -6320,7 +6320,7 @@ fn cachedOrExpandStagedStruct(
         cache.macro_expansion_dependencies.items[dependency_start..],
     );
     artifact.program = try cloneAstProgramOwned(artifact_alloc, expanded_program, interner, diag_engine);
-    try reCollectFunctionsInProgram(collector, &artifact.program);
+    try reCollectFunctionsInProgram(diag_engine, collector, &artifact.program);
     try updateImplDeclsInProgram(collector, &artifact.program);
     try cache.new_expanded_structs.append(alloc, artifact);
     return .{ .program = artifact.program, .cache_hit = false };
@@ -6459,7 +6459,7 @@ fn expandAndDesugarStagedStruct(
         );
     }
 
-    try reCollectFunctionsInProgram(collector, &expanded);
+    try reCollectFunctionsInProgram(diag_engine, collector, &expanded);
     try updateImplDeclsInProgram(collector, &expanded);
 
     var desugarer = zap.Desugarer.initWithSharedClosureCounter(alloc, interner, &collector.graph, shared_closure_counter);
@@ -6474,7 +6474,7 @@ fn expandAndDesugarStagedStruct(
     // against it. Without this the per-struct type-check fails to resolve
     // `__closure_N` in project mode (see `registerSynthesizedClosureTypes`).
     try registerSynthesizedClosureTypes(collector, &desugared);
-    try reCollectFunctionsInProgram(collector, &desugared);
+    try reCollectFunctionsInProgram(diag_engine, collector, &desugared);
     try updateImplDeclsInProgram(collector, &desugared);
     try expandGraphImplsForProgram(
         alloc,
@@ -6890,11 +6890,34 @@ fn lookupStructProgramInSlice(struct_programs: []const StructProgram, struct_nam
     return null;
 }
 
-fn reCollectFunctionsInProgram(collector: *zap.Collector, program: *const ast.Program) CompileError!void {
+/// Re-collect a staged struct's functions after macro expansion or desugaring.
+///
+/// `refreshStructFunctionDeclarations` appends to `collector.errors` rather
+/// than reporting, so a failure it records — most notably an unresolvable
+/// pattern pin in a macro-expanded clause — is invisible until something
+/// drains that queue. Nothing downstream does: the staged pipeline reads
+/// `diag_engine.errorCount()` as its baseline, sees no growth, and proceeds to
+/// type-check a clause whose pattern never received an occurrence. The result
+/// is an unlocated `internal compiler error` that replaces the real, located
+/// diagnostic. Draining here keeps the queued errors attached to the phase
+/// that produced them and fails closed.
+fn reCollectFunctionsInProgram(
+    diag_engine: *zap.diagnostics.DiagnosticEngine,
+    collector: *zap.Collector,
+    program: *const ast.Program,
+) CompileError!void {
+    const error_start_index = collector.errors.items.len;
     collector.refreshStructFunctionDeclarations(program) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CollectFailed,
+        else => {
+            reportCollectorErrorsSince(diag_engine, collector, error_start_index) catch return error.OutOfMemory;
+            return error.CollectFailed;
+        },
     };
+    if (collector.errors.items.len > error_start_index) {
+        reportCollectorErrorsSince(diag_engine, collector, error_start_index) catch return error.OutOfMemory;
+        return error.CollectFailed;
+    }
 }
 
 /// Register the closure structs synthesized by the closure-literal desugar
