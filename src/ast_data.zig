@@ -3933,10 +3933,20 @@ fn ctValueToPatternBudgeted(
     try budget.enter();
     defer budget.leave();
 
-    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    // Bare CtValues carry no encoded metadata — only tuple-shaped values have
+    // a meta keyword list — so the bare arms below decode with an empty span.
+    const bare_meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
 
     if (value == .tuple and value.tuple.elems.len == 3) {
         const form = value.tuple.elems[0];
+        // metadata is value.tuple.elems[1] — we extract span/scopes from it,
+        // exactly as `ctValueToExprBudgeted` does. Ownership of the decoded
+        // scope set passes to whichever arm returns a node holding `meta`.
+        const meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
+        errdefer {
+            var decoded_meta = meta;
+            decoded_meta.scopes.deinit(alloc);
+        }
         const pat_args = value.tuple.elems[2];
 
         // Wildcard: {:_, meta, nil}
@@ -4142,6 +4152,11 @@ fn ctValueToPatternBudgeted(
                 return pat;
             }
         }
+
+        // A tuple is never a bare list, so falling out of this block would
+        // reach the same refusal below — but past the errdefer that releases
+        // the decoded scope set.
+        return error.InvalidCtValueShape;
     }
 
     // Bare list → list pattern
@@ -4154,7 +4169,7 @@ fn ctValueToPatternBudgeted(
         const pat = try alloc.create(ast.Pattern);
         errdefer alloc.destroy(pat);
         const element_slice = try elems.takeOwnedSlice();
-        pat.* = .{ .list = .{ .meta = meta, .elements = element_slice } };
+        pat.* = .{ .list = .{ .meta = bare_meta, .elements = element_slice } };
         return pat;
     }
 
