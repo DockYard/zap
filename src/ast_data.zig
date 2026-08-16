@@ -6747,6 +6747,75 @@ test "round-trip: bind pattern hygiene scopes survive CtValue conversion" {
     );
 }
 
+test "hygiene: the scope walker marks a pin pattern like any other reference" {
+    // `^x` is a variable REFERENCE, so Flatt-2016 resolution compares its
+    // scope set against the binder's. A macro-introduced pin therefore has
+    // to carry the macro's introduction scope out of the expansion exactly
+    // as a bare identifier does, or it can never name a macro-introduced
+    // binding.
+    //
+    // A pin cannot take the walker's identifier fast path: that path
+    // requires an empty args slot, and a pin encodes the pinned name INTO
+    // its args as `{:^, meta, [name]}`. The walker's non-identifier arm used
+    // to forward `elems[1]` verbatim, so pins left every expansion with an
+    // empty scope set while binds left it marked.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const orig = try alloc.create(ast.Pattern);
+    orig.* = .{ .pin = .{
+        .meta = .{ .span = .{ .start = 31, .end = 40 } },
+        .name = try interner.intern("expected"),
+    } };
+
+    const ct = try patternToCtValue(alloc, &interner, &store, orig);
+    const marked = try addScopeToIdentifiers(alloc, &store, ct, 77);
+    const back = try ctValueToPattern(alloc, &interner, marked);
+
+    try std.testing.expect(back.* == .pin);
+    try std.testing.expectEqualSlices(
+        scope_mod.ScopeId,
+        &.{77},
+        back.pin.meta.scopes.slice(),
+    );
+    // Marking a reference must not disturb the span it reports errors at.
+    try std.testing.expectEqual(@as(u32, 31), back.pin.meta.span.start);
+}
+
+test "hygiene: flipping a scope on a pin pattern removes a scope it already carries" {
+    // The macro engine marks an expansion with `add(intro)` and then
+    // `flip(use)`. Flip has to be an involution on a pin for the same reason
+    // it is on an identifier: an argument the caller supplied enters already
+    // carrying the use-site scope, and the flip is what takes it back off so
+    // the argument keeps resolving at the CALLER.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    var scopes: scope_mod.ScopeSet = .empty;
+    try scopes.add(alloc, 5);
+
+    const orig = try alloc.create(ast.Pattern);
+    orig.* = .{ .pin = .{
+        .meta = .{ .span = .{ .start = 31, .end = 40 }, .scopes = scopes },
+        .name = try interner.intern("expected"),
+    } };
+
+    const ct = try patternToCtValue(alloc, &interner, &store, orig);
+    const flipped = try flipScopeOnIdentifiers(alloc, &store, ct, 5);
+    const back = try ctValueToPattern(alloc, &interner, flipped);
+
+    try std.testing.expect(back.* == .pin);
+    try std.testing.expect(back.pin.meta.scopes.isEmpty());
+}
+
 test "ctValueToExpr rejects negative function-ref arity" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
