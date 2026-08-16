@@ -7896,6 +7896,42 @@ fn compileAndLinkOrIce(
     };
 }
 
+test "compileFailureDisposition: a reported front-end failure is not reported twice" {
+    try std.testing.expectEqual(
+        CompileFailureDisposition.already_reported,
+        compileFailureDisposition(error.TypeCheckFailed, true),
+    );
+}
+
+test "compileFailureDisposition: an unreported front-end failure is an internal compiler error" {
+    // The heart of R2-F4. `error.TypeCheckFailed` is a claim about which pass
+    // gave up, not evidence that the user was told anything. A front end that
+    // returns it having rendered nothing has killed the process silently, and
+    // the boundary has to say so rather than trust the tag.
+    try std.testing.expectEqual(
+        CompileFailureDisposition.internal_compiler_error,
+        compileFailureDisposition(error.TypeCheckFailed, false),
+    );
+}
+
+test "compileFailureDisposition: an unreported back-end failure is an internal compiler error" {
+    try std.testing.expectEqual(
+        CompileFailureDisposition.internal_compiler_error,
+        compileFailureDisposition(error.EmitFailed, false),
+    );
+}
+
+test "compileFailureDisposition: a back-end failure stays an internal compiler error after unrelated output" {
+    // A diagnostic rendered earlier in the same compile says nothing about
+    // *this* error. Callers capture the watermark immediately before the
+    // fallible call so unrelated output cannot launder an internal failure
+    // into "already reported".
+    try std.testing.expectEqual(
+        CompileFailureDisposition.internal_compiler_error,
+        compileFailureDisposition(error.EmitFailed, true),
+    );
+}
+
 const CwdRequiredDirCreator = struct {
     fn createDirPath(_: *CwdRequiredDirCreator, dir: []const u8) !void {
         try std.Io.Dir.cwd().createDirPath(global_io, dir);

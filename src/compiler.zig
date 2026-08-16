@@ -11901,6 +11901,62 @@ pub fn emitIceFromError(
     try emitIce(alloc, pass, code, message);
 }
 
+test "internalErrorMessage names the internal error and the enclosing declaration span" {
+    const message = try internalErrorMessage(
+        std.testing.allocator,
+        "code generation / link failed",
+        error.EmitFailed,
+        .{
+            .declaration_name = "GuardHost__head__in__1",
+            .source_path = "test/guard_host.zap",
+            .line = 13,
+            .column = 4,
+        },
+    );
+    defer std.testing.allocator.free(message);
+
+    try std.testing.expectEqualStrings(
+        "code generation / link failed in `GuardHost__head__in__1` (test/guard_host.zap:13:4): EmitFailed",
+        message,
+    );
+}
+
+test "internalErrorMessage omits the location when the declaration carried no debug info" {
+    const message = try internalErrorMessage(
+        std.testing.allocator,
+        "code generation / link failed",
+        error.EmitFailed,
+        .{ .declaration_name = "Synthesized__vtable__0" },
+    );
+    defer std.testing.allocator.free(message);
+
+    try std.testing.expectEqualStrings(
+        "code generation / link failed in `Synthesized__vtable__0`: EmitFailed",
+        message,
+    );
+}
+
+test "internalErrorMessage without attribution keeps the bare context-and-error form" {
+    const message = try internalErrorMessage(
+        std.testing.allocator,
+        "code generation / link failed",
+        error.OutOfMemory,
+        null,
+    );
+    defer std.testing.allocator.free(message);
+
+    try std.testing.expectEqualStrings("code generation / link failed: OutOfMemory", message);
+}
+
+test "emitIceFromError advances the rendered watermark" {
+    // The boundary decides "was the user told?" from the watermark, so the ICE
+    // it emits must itself count as telling them; otherwise a caller that
+    // re-checks after reporting would report again.
+    const before = zap.diagnostics.renderedFlushCount();
+    try emitIceFromError(std.testing.allocator, "test_pass", "Z9999", "context", error.EmitFailed, null);
+    try std.testing.expect(zap.diagnostics.renderedFlushCount() > before);
+}
+
 /// Write `bytes` to STDOUT (fd 1) with a partial-write loop. Used by the
 /// `--error-format=json` path so the machine-readable document goes to the
 /// stdout channel (human progress stays on stderr). Best-effort: a write

@@ -1831,3 +1831,42 @@ test "diagnostic stderr sink: capture wins even when real-stderr emission is ena
     emitStderr("captured-not-printed");
     try std.testing.expectEqualStrings("captured-not-printed", captured.items);
 }
+
+test "rendered watermark: an emission advances the process-wide count" {
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    defer captured.deinit(std.testing.allocator);
+
+    const previous = installStderrCapture(.{ .list = &captured, .allocator = std.testing.allocator });
+    defer _ = installStderrCapture(previous);
+
+    const before = renderedFlushCount();
+    emitStderr("a diagnostic the user can read\n");
+    try std.testing.expect(renderedFlushCount() > before);
+}
+
+test "rendered watermark: an emission the embedder discards still advances the count" {
+    // The watermark answers "did the compiler report this?", not "did bytes
+    // land on fd 2". Where those bytes go is the embedder's policy: the unit
+    // test build discards them, a capture sink swallows them, production
+    // writes them to stderr. Making the count depend on the sink would let a
+    // test-build embedder turn a reported failure back into a silent one.
+    try std.testing.expect(diagnostic_stderr_capture == null);
+    try std.testing.expectEqual(false, diagnostic_stderr_enabled);
+
+    const before = renderedFlushCount();
+    emitStderr("discarded under is_test, still reported\n");
+    try std.testing.expect(renderedFlushCount() > before);
+}
+
+test "rendered watermark: the count never decreases" {
+    // Monotonicity is what makes the count unforgeable: "already reported"
+    // can only ever be earned by actually reporting, never taken back by a
+    // later caller resetting a flag.
+    var observed = renderedFlushCount();
+    for (0..4) |_| {
+        emitStderr("tick\n");
+        const next = renderedFlushCount();
+        try std.testing.expect(next > observed);
+        observed = next;
+    }
+}

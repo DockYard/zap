@@ -15334,3 +15334,87 @@ test "P0-08 typed emissions carry adversarial name bytes as data" {
     try std.testing.expectEqual(@as(i32, 0), zir_builder_union_decl_field_static(handle, adversarial_field_name.ptr, adversarial_field_name.len, @intFromEnum(Zir.Inst.Ref.i64_type)));
     try std.testing.expectEqual(@as(i32, 0), zir_builder_end_union_decl(handle));
 }
+
+test "declarationAttribution converts DWARF zero-based coordinates to source one-based" {
+    // `ir.Function` stores `debug_line`/`debug_column` zero-based for DWARF
+    // (`IrBuilder.zeroBasedSourceCoordinate`), while every source coordinate a
+    // user reads — and `ast.SourceSpan` — is one-based. The conversion happens
+    // here, once, so nothing downstream has to know the DWARF convention.
+    const func = ir.Function{
+        .id = 1,
+        .name = "GuardHost__head__in__1",
+        .struct_name = "GuardHost",
+        .local_name = "head_in",
+        .scope_id = 0,
+        .arity = 1,
+        .params = &.{},
+        .return_type = .bool_type,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+        .debug_source_path = "test/guard_host.zap",
+        .debug_line = 12,
+        .debug_column = 3,
+    };
+
+    const attribution = declarationAttribution(func);
+    try std.testing.expectEqualStrings("GuardHost__head__in__1", attribution.declaration_name);
+    try std.testing.expectEqualStrings("test/guard_host.zap", attribution.source_path.?);
+    try std.testing.expectEqual(@as(u32, 13), attribution.line);
+    try std.testing.expectEqual(@as(u32, 4), attribution.column);
+}
+
+test "declarationAttribution reports no location for a function with no debug path" {
+    // Synthesized declarations (protocol vtables, specializations) carry no
+    // source. Naming a fabricated 1:1 location for them would be inventing
+    // provenance; the attribution says "unknown" instead.
+    const func = ir.Function{
+        .id = 2,
+        .name = "Synthesized__vtable__0",
+        .struct_name = null,
+        .local_name = "vtable",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .bool_type,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    };
+
+    const attribution = declarationAttribution(func);
+    try std.testing.expectEqualStrings("Synthesized__vtable__0", attribution.declaration_name);
+    try std.testing.expect(attribution.source_path == null);
+    try std.testing.expectEqual(@as(u32, 0), attribution.line);
+    try std.testing.expectEqual(@as(u32, 0), attribution.column);
+}
+
+test "every per-function emit failure records the declaration it failed on" {
+    // The CLI boundary can only name the enclosing declaration of an internal
+    // failure if the site that HAS the function records it on the way out.
+    // These are the sites that know; a new one that only logs would leave the
+    // boundary with nothing to attribute.
+    const source = @embedFile("zir_builder.zig");
+    const failure_log = "ZIR emit failed for function";
+    const record_call = "self." ++ "recordFailureAttribution(func)";
+
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var sites_seen: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, failure_log) == null) continue;
+        if (std.mem.indexOf(u8, line, "const failure_log") != null) continue;
+        sites_seen += 1;
+
+        var found_record = false;
+        var remaining_lookahead: usize = 4;
+        while (remaining_lookahead > 0) : (remaining_lookahead -= 1) {
+            const following = lines.next() orelse break;
+            if (std.mem.indexOf(u8, following, record_call) != null) {
+                found_record = true;
+                break;
+            }
+        }
+        try std.testing.expect(found_record);
+    }
+    try std.testing.expect(sites_seen >= 2);
+}
