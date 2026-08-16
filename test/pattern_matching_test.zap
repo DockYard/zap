@@ -639,6 +639,60 @@ pub struct PatternMatchingTest {
     }
   }
 
+  describe("a refutable constructor payload matches (P0-07 R2-F7)") {
+    # A constructor pattern whose payload is anything other than an
+    # irrefutable bind never matched: control fell through to the
+    # wildcard no matter what the payload held. Every constructor
+    # pattern already in the suite binds its payload, so nothing caught
+    # this.
+    #
+    # These allowlist cells fail CLOSED, which is broken but safe. The
+    # denylist block below is the same defect and it fails OPEN.
+    test("an irrefutable bind payload still matches") {
+      assert(payload_bind(7) == :allow)
+    }
+
+    test("a matching literal payload is allowed") {
+      assert(payload_literal_allowlist(7) == :allow)
+    }
+
+    test("a non-matching literal payload is denied") {
+      assert(payload_literal_allowlist(9) == :deny)
+    }
+
+    test("an equal pinned payload is allowed") {
+      assert(payload_pin_allowlist(7, 7) == :allow)
+    }
+
+    test("an unequal pinned payload is denied") {
+      assert(payload_pin_allowlist(7, 9) == :deny)
+    }
+  }
+
+  describe("a denylist keyed on a constructor payload denies (P0-07 R2-F7)") {
+    # The same two shapes in the opposite polarity. Here the
+    # fall-through hands the banned principal the `_ -> :allow` arm, so
+    # the gate admits exactly whom it was written to exclude. Both
+    # "unbanned principal is allowed" cells pass vacuously, so a suite
+    # written only in this polarity reads green while the gate is
+    # bypassed.
+    test("a pinned banned payload is denied") {
+      assert(payload_pin_denylist(1, 1) == :deny)
+    }
+
+    test("an unbanned payload passes a pinned denylist") {
+      assert(payload_pin_denylist(1, 2) == :allow)
+    }
+
+    test("a literal banned payload is denied") {
+      assert(payload_literal_denylist(1) == :deny)
+    }
+
+    test("an unbanned payload passes a literal denylist") {
+      assert(payload_literal_denylist(2) == :allow)
+    }
+  }
+
   # ---- P0-07 fixtures ----
 
   # The canonical outer-scope pin: `expected` is a trusted outer
@@ -867,6 +921,50 @@ pub struct PatternMatchingTest {
     case left {
       candidate if candidate != right -> :different
       _ -> :same
+    }
+  }
+
+  # R2-F7 fixtures. The payload sub-pattern is the only variable across
+  # these five: the bind form is the control, and the literal and pin
+  # forms are the refutable cases. The finding originally blamed `with`,
+  # but src/macro.zig buildWithSteps lowers a `with` step to exactly
+  # this plain `case`, so `with` was never the variable.
+  fn wrap_result(value :: i64) -> Result(i64, String) {
+    Result(i64, String).Ok(value)
+  }
+
+  fn payload_bind(supplied :: i64) -> Atom {
+    case wrap_result(supplied) {
+      Result.Ok(_payload) -> :allow
+      _ -> :deny
+    }
+  }
+
+  fn payload_literal_allowlist(supplied :: i64) -> Atom {
+    case wrap_result(supplied) {
+      Result.Ok(7) -> :allow
+      _ -> :deny
+    }
+  }
+
+  fn payload_pin_allowlist(expected :: i64, supplied :: i64) -> Atom {
+    case wrap_result(supplied) {
+      Result.Ok(^expected) -> :allow
+      _ -> :deny
+    }
+  }
+
+  fn payload_pin_denylist(banned :: i64, principal :: i64) -> Atom {
+    case wrap_result(principal) {
+      Result.Ok(^banned) -> :deny
+      _ -> :allow
+    }
+  }
+
+  fn payload_literal_denylist(principal :: i64) -> Atom {
+    case wrap_result(principal) {
+      Result.Ok(1) -> :deny
+      _ -> :allow
     }
   }
 }
