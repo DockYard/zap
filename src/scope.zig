@@ -836,6 +836,23 @@ pub const ScopeGraph = struct {
         return false;
     }
 
+    /// Whether `candidate_scope` encloses `reference_scope` — it is either
+    /// `reference_scope` itself or one of its ancestors. This is the "is in
+    /// scope at" relation: a reference can only ever name a binding whose
+    /// scope encloses the reference's own.
+    pub fn scopeEncloses(
+        self: *const ScopeGraph,
+        candidate_scope: ScopeId,
+        reference_scope: ScopeId,
+    ) bool {
+        var current: ?ScopeId = reference_scope;
+        while (current) |sid| {
+            if (sid == candidate_scope) return true;
+            current = self.getScope(sid).parent;
+        }
+        return false;
+    }
+
     pub fn getScope(self: *const ScopeGraph, id: ScopeId) *const Scope {
         return &self.scopes.items[id];
     }
@@ -1075,8 +1092,9 @@ pub const ScopeGraph = struct {
         return null;
     }
 
-    /// Flatt-2016 hygiene resolution. Among all bindings with the given
-    /// `name`, considers only those whose `scopes` field is a subset
+    /// Flatt-2016 hygiene resolution. Among the bindings with the given
+    /// `name` that are lexically visible at `scope_id`, considers only
+    /// those whose `scopes` field is a subset
     /// of the reference's `scopes`. Returns the one whose set is
     /// strictly the largest (most-specific match wins). When two or
     /// more candidate bindings tie at the maximum size and neither
@@ -1092,6 +1110,7 @@ pub const ScopeGraph = struct {
     /// resolver while hygiene-aware passes consult this one.
     pub fn resolveBindingByScopesStrict(
         self: *const ScopeGraph,
+        scope_id: ScopeId,
         reference_scopes: ScopeSet,
         name: ast.StringId,
     ) HygienicResolution {
@@ -1109,6 +1128,15 @@ pub const ScopeGraph = struct {
             // win outright, capturing the reference across struct
             // boundaries.
             if (binding.scopes.isEmpty()) continue;
+            // The same hazard, one step subtler: a binding that DOES carry
+            // scopes is still only a candidate where it is lexically
+            // visible. Two sibling macro expansions each binding the same
+            // caller-supplied name produce two scope-carrying bindings in
+            // unrelated scopes, and either can be a subset of the other's
+            // reference set — so an unrestricted scan resolves a reference
+            // into the sibling's binding, or ties and fails closed. Scope
+            // sets refine a lexical candidate set; they never widen it.
+            if (!self.scopeEncloses(binding.scope_id, scope_id)) continue;
             if (!binding.scopes.subsetOf(reference_scopes)) continue;
             const candidate_len = binding.scopes.len();
             if (best == null or candidate_len > best_len) {
@@ -1126,10 +1154,11 @@ pub const ScopeGraph = struct {
 
     pub fn resolveBindingByScopes(
         self: *const ScopeGraph,
+        scope_id: ScopeId,
         reference_scopes: ScopeSet,
         name: ast.StringId,
     ) ?BindingId {
-        return switch (self.resolveBindingByScopesStrict(reference_scopes, name)) {
+        return switch (self.resolveBindingByScopesStrict(scope_id, reference_scopes, name)) {
             .resolved => |binding_id| binding_id,
             .absent, .ambiguous => null,
         };
@@ -1148,7 +1177,7 @@ pub const ScopeGraph = struct {
             return .absent;
         }
 
-        return switch (self.resolveBindingByScopesStrict(reference_scopes, name)) {
+        return switch (self.resolveBindingByScopesStrict(scope_id, reference_scopes, name)) {
             .resolved => |binding_id| .{ .resolved = binding_id },
             .ambiguous => .ambiguous,
             .absent => if (self.resolveBinding(scope_id, name)) |binding_id|
@@ -2095,14 +2124,16 @@ test "scope graph native type registry" {
 // algebra in isolation.
 // ============================================================
 
-/// Test helper: append a Binding with an explicit scope set onto the
-/// graph's bindings list, bypassing scope-table registration. The
-/// resolver under test only consults `graph.bindings`, so this is the
-/// minimal setup that lets a test assert behaviour against synthetic
-/// binding rows.
+/// Test helper: append a Binding with an explicit owning scope and scope
+/// set onto the graph's bindings list, bypassing scope-table
+/// registration. The resolver under test only consults `graph.bindings`,
+/// so this is the minimal setup that lets a test assert behaviour against
+/// synthetic binding rows. `scope_id` matters because hygiene resolution
+/// only considers bindings whose scope encloses the reference's.
 fn testAppendBindingWithScopes(
     graph: *ScopeGraph,
     name: ast.StringId,
+    scope_id: ScopeId,
     scopes: ScopeSet,
 ) !BindingId {
     const id: BindingId = @intCast(graph.bindings.items.len);
@@ -2113,13 +2144,57 @@ fn testAppendBindingWithScopes(
     try graph.bindings.append(graph.allocator, .{
         .id = id,
         .name = name,
-        .scope_id = 0,
+        .scope_id = scope_id,
         .kind = .variable,
         .span = .{ .start = 0, .end = 0 },
         .scopes = cloned_scopes,
     });
     cloned_scopes_transferred = true;
     return id;
+}
+
+test "resolveBindingByScopes ignores bindings whose scope does not enclose the reference" {
+    const alloc = std.testing.allocator;
+    var graph = try ScopeGraph.init(alloc);
+    defer graph.deinit();
+
+    const name: ast.StringId = 55;
+
+    // Two sibling function scopes under the prelude. Neither encloses the
+    // other, so a binding in one is never visible from the other — this is
+    // the shape two sibling macro expansions produce.
+    const first_scope = try graph.createScope(graph.prelude_scope, .function);
+    const second_scope = try graph.createScope(graph.prelude_scope, .function);
+
+    // Both bindings carry a scope set that IS a subset of the reference
+    // set below, so only lexical visibility can separate them.
+    var stamped: ScopeSet = .{};
+    defer stamped.deinit(alloc);
+    try stamped.add(alloc, 1);
+
+    const first_binding = try testAppendBindingWithScopes(&graph, name, first_scope, stamped);
+    _ = try testAppendBindingWithScopes(&graph, name, second_scope, stamped);
+
+    var reference_scopes: ScopeSet = .{};
+    defer reference_scopes.deinit(alloc);
+    try reference_scopes.add(alloc, 1);
+    try reference_scopes.add(alloc, 2);
+
+    // Referenced from inside the first scope: the sibling's binding is not
+    // a candidate at all, so this resolves rather than tying as ambiguous.
+    try std.testing.expectEqual(
+        @as(?BindingId, first_binding),
+        graph.resolveBindingByScopes(first_scope, reference_scopes, name),
+    );
+
+    // Referenced from a third sibling that binds nothing: neither binding
+    // is visible, so hygiene reports absence and the caller falls back to
+    // the lexical chain instead of capturing an unrelated binding.
+    const third_scope = try graph.createScope(graph.prelude_scope, .function);
+    try std.testing.expectEqual(
+        HygienicResolution.absent,
+        graph.resolveBindingByScopesStrict(third_scope, reference_scopes, name),
+    );
 }
 
 test "resolveBindingByScopes returns null when no binding matches name" {
@@ -2131,14 +2206,14 @@ test "resolveBindingByScopes returns null when no binding matches name" {
     defer binding_scopes.deinit(alloc);
     try binding_scopes.add(alloc, 1);
 
-    _ = try testAppendBindingWithScopes(&graph, 100, binding_scopes);
+    _ = try testAppendBindingWithScopes(&graph, 100, 0, binding_scopes);
 
     var ref_scopes: ScopeSet = .{};
     defer ref_scopes.deinit(alloc);
     try ref_scopes.add(alloc, 1);
 
     // Different name → no match.
-    try std.testing.expectEqual(@as(?BindingId, null), graph.resolveBindingByScopes(ref_scopes, 999));
+    try std.testing.expectEqual(@as(?BindingId, null), graph.resolveBindingByScopes(0, ref_scopes, 999));
 }
 
 test "resolveBindingByScopes picks the binding whose scopes is the largest subset" {
@@ -2152,14 +2227,14 @@ test "resolveBindingByScopes picks the binding whose scopes is the largest subse
     var outer_scopes: ScopeSet = .{};
     defer outer_scopes.deinit(alloc);
     try outer_scopes.add(alloc, 1);
-    const outer_id = try testAppendBindingWithScopes(&graph, name, outer_scopes);
+    const outer_id = try testAppendBindingWithScopes(&graph, name, 0, outer_scopes);
 
     // Inner binding: {1, 2} — strictly more specific.
     var inner_scopes: ScopeSet = .{};
     defer inner_scopes.deinit(alloc);
     try inner_scopes.add(alloc, 1);
     try inner_scopes.add(alloc, 2);
-    const inner_id = try testAppendBindingWithScopes(&graph, name, inner_scopes);
+    const inner_id = try testAppendBindingWithScopes(&graph, name, 0, inner_scopes);
 
     // Reference inside inner: {1, 2, 3} — both bindings are subsets.
     var ref_scopes: ScopeSet = .{};
@@ -2168,7 +2243,7 @@ test "resolveBindingByScopes picks the binding whose scopes is the largest subse
     try ref_scopes.add(alloc, 2);
     try ref_scopes.add(alloc, 3);
 
-    const resolved = graph.resolveBindingByScopes(ref_scopes, name);
+    const resolved = graph.resolveBindingByScopes(0, ref_scopes, name);
     try std.testing.expectEqual(@as(?BindingId, inner_id), resolved);
 
     // Reference at outer level: {1} — only the outer binding qualifies.
@@ -2176,7 +2251,7 @@ test "resolveBindingByScopes picks the binding whose scopes is the largest subse
     defer outer_ref.deinit(alloc);
     try outer_ref.add(alloc, 1);
 
-    try std.testing.expectEqual(@as(?BindingId, outer_id), graph.resolveBindingByScopes(outer_ref, name));
+    try std.testing.expectEqual(@as(?BindingId, outer_id), graph.resolveBindingByScopes(0, outer_ref, name));
 }
 
 test "resolveBindingByScopes returns null on ambiguity (tied maximal subsets)" {
@@ -2197,8 +2272,8 @@ test "resolveBindingByScopes returns null on ambiguity (tied maximal subsets)" {
     defer b_scopes.deinit(alloc);
     try b_scopes.add(alloc, 2);
 
-    _ = try testAppendBindingWithScopes(&graph, name, a_scopes);
-    _ = try testAppendBindingWithScopes(&graph, name, b_scopes);
+    _ = try testAppendBindingWithScopes(&graph, name, 0, a_scopes);
+    _ = try testAppendBindingWithScopes(&graph, name, 0, b_scopes);
 
     var ref_scopes: ScopeSet = .{};
     defer ref_scopes.deinit(alloc);
@@ -2207,7 +2282,7 @@ test "resolveBindingByScopes returns null on ambiguity (tied maximal subsets)" {
 
     // Ambiguity contract: returns null. Caller is expected to surface
     // a diagnostic with the candidate spans.
-    try std.testing.expectEqual(@as(?BindingId, null), graph.resolveBindingByScopes(ref_scopes, name));
+    try std.testing.expectEqual(@as(?BindingId, null), graph.resolveBindingByScopes(0, ref_scopes, name));
 }
 
 test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of the reference" {
@@ -2224,7 +2299,7 @@ test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of t
     defer hidden_scopes.deinit(alloc);
     try hidden_scopes.add(alloc, 99);
 
-    _ = try testAppendBindingWithScopes(&graph, name, hidden_scopes);
+    _ = try testAppendBindingWithScopes(&graph, name, 0, hidden_scopes);
 
     // An empty-set binding carries NO hygiene claim: it is plain source
     // and resolves only through the lexical chain. It must not be a
@@ -2232,21 +2307,21 @@ test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of t
     // anywhere in the graph would capture every stamped reference.
     var plain_scopes: ScopeSet = .{};
     defer plain_scopes.deinit(alloc);
-    _ = try testAppendBindingWithScopes(&graph, name, plain_scopes);
+    _ = try testAppendBindingWithScopes(&graph, name, 0, plain_scopes);
 
     // A binding stamped with a subset of the reference's set IS a
     // candidate and wins.
     var stamped_scopes: ScopeSet = .{};
     defer stamped_scopes.deinit(alloc);
     try stamped_scopes.add(alloc, 1);
-    const stamped_id = try testAppendBindingWithScopes(&graph, name, stamped_scopes);
+    const stamped_id = try testAppendBindingWithScopes(&graph, name, 0, stamped_scopes);
 
     var ref_scopes: ScopeSet = .{};
     defer ref_scopes.deinit(alloc);
     try ref_scopes.add(alloc, 1);
     try ref_scopes.add(alloc, 2);
 
-    const resolved = graph.resolveBindingByScopes(ref_scopes, name);
+    const resolved = graph.resolveBindingByScopes(0, ref_scopes, name);
     try std.testing.expectEqual(@as(?BindingId, stamped_id), resolved);
 
     // With NO visible binding, the result must be null even though the
@@ -2257,9 +2332,9 @@ test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of t
     var hidden2: ScopeSet = .{};
     defer hidden2.deinit(alloc);
     try hidden2.add(alloc, 99);
-    _ = try testAppendBindingWithScopes(&graph2, name, hidden2);
+    _ = try testAppendBindingWithScopes(&graph2, name, 0, hidden2);
 
-    try std.testing.expectEqual(@as(?BindingId, null), graph2.resolveBindingByScopes(ref_scopes, name));
+    try std.testing.expectEqual(@as(?BindingId, null), graph2.resolveBindingByScopes(0, ref_scopes, name));
 }
 
 test "P0-07 scope identity substrate distinguishes resolved absent and ambiguous hygiene results" {
@@ -2272,30 +2347,30 @@ test "P0-07 scope identity substrate distinguishes resolved absent and ambiguous
     var first_scopes: ScopeSet = .{};
     defer first_scopes.deinit(allocator);
     try first_scopes.add(allocator, 1);
-    const first_binding = try testAppendBindingWithScopes(&graph, name, first_scopes);
+    const first_binding = try testAppendBindingWithScopes(&graph, name, 0, first_scopes);
 
     var reference_scopes: ScopeSet = .{};
     defer reference_scopes.deinit(allocator);
     try reference_scopes.add(allocator, 1);
     try reference_scopes.add(allocator, 2);
 
-    switch (graph.resolveBindingByScopesStrict(reference_scopes, name)) {
+    switch (graph.resolveBindingByScopesStrict(0, reference_scopes, name)) {
         .resolved => |binding_id| try std.testing.expectEqual(first_binding, binding_id),
         else => return error.ExpectedResolvedBinding,
     }
     try std.testing.expectEqual(
         HygienicResolution.absent,
-        graph.resolveBindingByScopesStrict(reference_scopes, name + 1),
+        graph.resolveBindingByScopesStrict(0, reference_scopes, name + 1),
     );
 
     var second_scopes: ScopeSet = .{};
     defer second_scopes.deinit(allocator);
     try second_scopes.add(allocator, 2);
-    _ = try testAppendBindingWithScopes(&graph, name, second_scopes);
+    _ = try testAppendBindingWithScopes(&graph, name, 0, second_scopes);
 
     try std.testing.expectEqual(
         HygienicResolution.ambiguous,
-        graph.resolveBindingByScopesStrict(reference_scopes, name),
+        graph.resolveBindingByScopesStrict(0, reference_scopes, name),
     );
 }
 
@@ -2340,12 +2415,12 @@ test "P0-07 scope identity substrate never falls back lexically after hygiene am
     var first_scopes: ScopeSet = .{};
     defer first_scopes.deinit(allocator);
     try first_scopes.add(allocator, 1);
-    _ = try testAppendBindingWithScopes(&graph, name, first_scopes);
+    _ = try testAppendBindingWithScopes(&graph, name, 0, first_scopes);
 
     var second_scopes: ScopeSet = .{};
     defer second_scopes.deinit(allocator);
     try second_scopes.add(allocator, 2);
-    _ = try testAppendBindingWithScopes(&graph, name, second_scopes);
+    _ = try testAppendBindingWithScopes(&graph, name, 0, second_scopes);
 
     var reference_scopes: ScopeSet = .{};
     defer reference_scopes.deinit(allocator);

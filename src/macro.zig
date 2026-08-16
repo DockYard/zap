@@ -9613,7 +9613,11 @@ test "Flatt-2016 hygiene: swap-macro discriminates user vs template identifiers 
     //   chain and finds the user binding registered in its scope.
     try collector.graph.getScopeMut(collector.graph.prelude_scope).bindings.put(tmp_name, user_binding_id);
 
-    const template_resolved = collector.graph.resolveBindingByScopes(template_ref.meta.scopes, tmp_name);
+    const template_resolved = collector.graph.resolveBindingByScopes(
+        collector.graph.prelude_scope,
+        template_ref.meta.scopes,
+        tmp_name,
+    );
     const user_resolved = collector.graph.resolveBindingHygienic(
         collector.graph.prelude_scope,
         tmp_name,
