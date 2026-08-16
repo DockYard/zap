@@ -102,12 +102,32 @@ pub struct StructTest {
     }
   }
 
+  describe("Nominal struct equality") {
+    test("direct equality compares independently constructed Point values") {
+      assert(make_point(3, 4) == make_point(3, 4))
+      assert(make_point(3, 4) != make_point(3, 5))
+    }
+
+    test("repeated function-head bindings compare Point values structurally") {
+      assert(same_point(make_point(8, 13), make_point(8, 13)) == :same)
+      assert(same_point(make_point(8, 13), make_point(8, 14)) == :different)
+    }
+  }
+
   fn make_point(x_val :: i64, y_val :: i64) -> Point {
     %Point{x: x_val, y: y_val}
   }
 
   fn sum_point(point :: Point) -> i64 {
     point.x + point.y
+  }
+
+  fn same_point(value :: Point, value :: Point) -> Atom {
+    :same
+  }
+
+  fn same_point(_ :: Point, _ :: Point) -> Atom {
+    :different
   }
 
   describe("Struct pattern matching") {

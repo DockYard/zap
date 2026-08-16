@@ -169,6 +169,18 @@ pub struct TupleTest {
       assert(same_pair(5, 6) == :different)
     }
 
+    test("represented tagged-tuple unions compare active tags and payloads") {
+      assert(tagged_result_equal({:ok, 42}, {:ok, 42}))
+      assert(tagged_result_equal({:ok, 42}, {:ok, 43}) == false)
+      assert(tagged_result_equal({:ok, 42}, {:error, 99}) == false)
+    }
+
+    test("repeated bindings compare represented tagged-tuple union values") {
+      assert(same_tagged_result({:ok, 42}, {:ok, 42}) == :same)
+      assert(same_tagged_result({:ok, 42}, {:ok, 43}) == :different)
+      assert(same_tagged_result({:ok, 42}, {:error, 99}) == :different)
+    }
+
     test("a repeated variable across struct sub-pattern fields matches only equal fields") {
       ## Both struct fields bind the same name `v` in a single case-arm
       ## pattern: the 2nd occurrence must become an equality check, so the
@@ -199,6 +211,18 @@ pub struct TupleTest {
   }
 
   fn same_pair(_ :: i64, _ :: i64) -> Atom {
+    :different
+  }
+
+  fn tagged_result_equal(left :: {:ok, i64} | {:error, i64}, right :: {:ok, i64} | {:error, i64}) -> Bool {
+    left == right
+  }
+
+  fn same_tagged_result(value :: {:ok, i64} | {:error, i64}, value :: {:ok, i64} | {:error, i64}) -> Atom {
+    :same
+  }
+
+  fn same_tagged_result(_ :: {:ok, i64} | {:error, i64}, _ :: {:ok, i64} | {:error, i64}) -> Atom {
     :different
   }
 

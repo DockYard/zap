@@ -516,4 +516,26 @@ pub struct UnionTest {
       assert(mixed3_classify(Mixed3.Failed(7)) == "failed")
     }
   }
+
+  describe("Declared tagged-union equality") {
+    test("direct equality compares active tags and payload values") {
+      assert(Mixed3.Chunk("data") == Mixed3.Chunk("data"))
+      assert(Mixed3.Chunk("data") != Mixed3.Chunk("other"))
+      assert(Mixed3.Chunk("data") != Mixed3.Closed)
+    }
+
+    test("repeated function-head bindings compare tagged-union values structurally") {
+      assert(same_mixed3(Mixed3.Chunk("data"), Mixed3.Chunk("data")) == :same)
+      assert(same_mixed3(Mixed3.Chunk("data"), Mixed3.Chunk("other")) == :different)
+      assert(same_mixed3(Mixed3.Chunk("data"), Mixed3.Closed) == :different)
+    }
+  }
+
+  fn same_mixed3(value :: Mixed3, value :: Mixed3) -> Atom {
+    :same
+  }
+
+  fn same_mixed3(_ :: Mixed3, _ :: Mixed3) -> Atom {
+    :different
+  }
 }
