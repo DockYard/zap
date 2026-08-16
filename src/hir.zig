@@ -1478,7 +1478,7 @@ fn compileConstructorColumn(
     scrutinee_expr.* = .{
         .kind = .{ .scrutinee_get = scrutinee_id },
         .type_id = types_mod.TypeStore.UNKNOWN,
-        .span = .{ .start = 0, .end = 0 },
+        .span = matrix.span,
     };
 
     // An equality-constrained occurrence constrains the scrutinee as a
