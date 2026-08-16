@@ -13033,6 +13033,158 @@ test "P0-07 out-of-matrix pins load from attached storage" {
     try std.testing.expect(load.next.* == .guard);
 }
 
+test "P0-07 a lexical pin's equality guard carries the pin occurrence's span" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const expected_name = try interner.intern("expected");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    builder.current_clause_scope = binding_scope;
+    const outer_binding = try graph.createBinding(
+        expected_name,
+        binding_scope,
+        .variable,
+        makeHirTestMeta().span,
+    );
+    try builder.current_assignment_bindings.append(allocator, .{
+        .binding_id = outer_binding,
+        .name = expected_name,
+        .local_index = 6,
+        .type_id = types_mod.TypeStore.I64,
+    });
+
+    // A span no other node in this fixture carries, complete with the
+    // line/column/source coordinates a diagnostic actually renders. The
+    // equality this pin compiles to belongs AT the pin, so every part of
+    // the position must arrive intact rather than be reconstructed from
+    // byte offsets alone.
+    const pin_span = ast.SourceSpan{
+        .start = 41,
+        .end = 50,
+        .line = 7,
+        .col = 11,
+        .source_id = 3,
+    };
+    const pin_pattern = ast.Pattern{ .pin = .{
+        .meta = .{ .span = pin_span },
+        .name = expected_name,
+    } };
+    try graph.recordPatternOccurrence(&pin_pattern, .{ .lexical_pin = outer_binding });
+    const compiled = (try builder.compilePattern(&pin_pattern)) orelse
+        return error.TestUnexpectedResult;
+
+    const row_patterns = [_]?*const MatchPattern{compiled};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+    };
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1 },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    try std.testing.expect(decision.* == .pin_load);
+    const guard_node = decision.pin_load.next;
+    try std.testing.expect(guard_node.* == .guard);
+    const condition = guard_node.guard.condition;
+    try std.testing.expectEqual(pin_span, condition.span);
+
+    // The synthesized right-hand side is the pin's own comparison value,
+    // so it is attributed to the pin too -- not to byte zero of a file
+    // it never appeared in.
+    try std.testing.expect(condition.kind == .binary);
+    const rhs = condition.kind.binary.rhs;
+    try std.testing.expect(rhs.kind == .scrutinee_get);
+    try std.testing.expectEqual(pin_span, rhs.span);
+}
+
+test "P0-07 a repeated bind's equality guard carries the repeat's span" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("x");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .pattern_bind,
+        makeHirTestMeta().span,
+    );
+
+    // The SECOND occurrence of `x` in `{x, x}` is where the equality is
+    // written, and is the position a reader is pointed at when it fails.
+    const repeat_span = ast.SourceSpan{
+        .start = 61,
+        .end = 62,
+        .line = 9,
+        .col = 14,
+        .source_id = 3,
+    };
+    const repeat_pattern = ast.Pattern{ .bind = .{
+        .meta = .{ .span = repeat_span },
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(&repeat_pattern, .{ .repeated_bind = canonical_binding });
+    const compiled = (try builder.compilePattern(&repeat_pattern)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(compiled.* == .repeated_bind);
+
+    const row_patterns = [_]?*const MatchPattern{compiled};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+    };
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+    // The canonical identity is already bound to an earlier matrix
+    // column, so this takes the in-matrix path with no pin_load wrapper.
+    try bound.put(canonical_binding, 10);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1 },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    try std.testing.expect(decision.* == .guard);
+    const condition = decision.guard.condition;
+    try std.testing.expectEqual(repeat_span, condition.span);
+    try std.testing.expect(condition.kind == .binary);
+    const rhs = condition.kind.binary.rhs;
+    try std.testing.expect(rhs.kind == .scrutinee_get);
+    try std.testing.expectEqual(repeat_span, rhs.span);
+}
+
 test "P0-07 assignment destructure enforces repeated-bind equality" {
     // NOTE: a lexical pin in assignment-LHS position (`{a, ^expected} =
     // pair`) does not PARSE today — the surface fails closed at the
