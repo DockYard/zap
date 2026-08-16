@@ -106,7 +106,10 @@ fn SmallInlineStack(comptime T: type, comptime inline_capacity: usize) type {
 
 const IdentifierScopeTransformFrame = union(enum) {
     visit: CtValue,
-    finish_tuple3: CtValue.CtTupleValue,
+    /// The meta slot to rebuild the pending 3-tuple with. Carried rather than
+    /// re-read from the tuple because a pin's meta is transformed before its
+    /// children are visited.
+    finish_tuple3: CtValue,
     finish_tuple2: CtValue.CtTupleValue,
     finish_list: CtValue.CtListValue,
 };
@@ -4265,10 +4268,10 @@ fn keywordListToMetaBudgeted(
 /// Operation applied to an identifier's scope set during a walk.
 const ScopeOp = enum { add, flip };
 
-/// Apply `op(scope_id)` to the `meta.scopes` of every identifier-shaped
-/// 3-tuple in `value`, returning a fresh CtValue tree. Non-identifier
-/// 3-tuples (calls, operator forms, declarations, blocks, etc.) keep
-/// their meta unchanged but are recursively descended into.
+/// Apply `op(scope_id)` to the `meta.scopes` of every variable reference in
+/// `value` — identifier-shaped 3-tuples and pin forms — returning a fresh
+/// CtValue tree. Every other 3-tuple (calls, operator forms, declarations,
+/// blocks, etc.) keeps its meta unchanged but is recursively descended into.
 pub fn addScopeToIdentifiers(
     alloc: Allocator,
     store: *AllocationStore,
@@ -4279,8 +4282,8 @@ pub fn addScopeToIdentifiers(
 }
 
 /// Same as `addScopeToIdentifiers` but XORs the scope (Flatt's "flip"
-/// operation). On identifiers that already carry the scope, this
-/// removes it; on identifiers that don't, it adds it.
+/// operation). On references that already carry the scope, this
+/// removes it; on references that don't, it adds it.
 pub fn flipScopeOnIdentifiers(
     alloc: Allocator,
     store: *AllocationStore,
@@ -4339,7 +4342,20 @@ fn transformIdentifierScopesWithBudget(
 
                     // Non-identifier 3-tuple: keep meta as-is and transform form/args.
                     // Meta keyword lists contain scalar source/hygiene data, not AST identifiers.
-                    try frames.append(alloc, .{ .finish_tuple3 = current.tuple });
+                    //
+                    // A pin is the exception. `^x` is a variable reference, so its
+                    // scope set has to travel with the macro's introduction scope
+                    // exactly like a bare identifier's or it can never resolve to a
+                    // macro-introduced binding. It cannot take the identifier path
+                    // above because it carries the pinned name in its args, which
+                    // still have to be descended into.
+                    var meta_value = current.tuple.elems[1];
+                    if (isPinTuple(current.tuple)) {
+                        meta_value = try transformMetaScopes(alloc, store, meta_value, scope_id, op);
+                        try appendTemporaryCtValue(alloc, store, &created_values, meta_value);
+                    }
+
+                    try frames.append(alloc, .{ .finish_tuple3 = meta_value });
                     try frames.append(alloc, .{ .visit = current.tuple.elems[2] });
                     try frames.append(alloc, .{ .visit = current.tuple.elems[0] });
                     continue;
@@ -4363,14 +4379,14 @@ fn transformIdentifierScopesWithBudget(
 
                 try results.append(alloc, current);
             },
-            .finish_tuple3 => |tuple| {
+            .finish_tuple3 => |meta_value| {
                 const new_args = results.pop();
                 const new_form = results.pop();
                 const new_elems = try alloc.alloc(CtValue, 3);
                 var new_elems_transferred = false;
                 errdefer if (!new_elems_transferred and new_elems.len > 0) alloc.free(new_elems);
                 new_elems[0] = new_form;
-                new_elems[1] = tuple.elems[1];
+                new_elems[1] = meta_value;
                 new_elems[2] = new_args;
                 const id = try store.alloc(alloc, .tuple, null);
                 const transformed = CtValue{ .tuple = .{ .alloc_id = id, .elems = new_elems } };
@@ -4421,6 +4437,32 @@ fn consumeIdentifierScopeTransformStep(steps_remaining: *usize) CtValueDecodeErr
     return error.StructuralBudgetExceeded;
 }
 
+/// True for a pin form `{:^, meta, [name]}`.
+fn isPinTuple(tuple: CtValue.CtTupleValue) bool {
+    const form = tuple.elems[0];
+    return form == .atom and std.mem.eql(u8, form.atom, "^");
+}
+
+/// Apply `op(scope_id)` to the scope set encoded in a meta keyword list,
+/// returning a fresh keyword list. Decoding to NodeMeta and re-encoding,
+/// rather than editing the keyword list in place, keeps any future NodeMeta
+/// field alive across the transform.
+fn transformMetaScopes(
+    alloc: Allocator,
+    store: *AllocationStore,
+    meta_value: CtValue,
+    scope_id: scope_mod.ScopeId,
+    op: ScopeOp,
+) CtValueDecodeError!CtValue {
+    var meta = try keywordListToMeta(alloc, meta_value);
+    defer meta.scopes.deinit(alloc);
+    switch (op) {
+        .add => try meta.scopes.add(alloc, scope_id),
+        .flip => try meta.scopes.flip(alloc, scope_id),
+    }
+    return metaToList(alloc, store, meta, null);
+}
+
 fn transformIdentifierTupleOnly(
     alloc: Allocator,
     store: *AllocationStore,
@@ -4441,16 +4483,7 @@ fn transformIdentifierTupleOnly(
         form.atom[0] != ':';
     if (!is_identifier) return null;
 
-    // Decode meta, mutate scope set, re-encode. Going through
-    // NodeMeta+metaToList rather than mutating the keyword list
-    // directly means any future fields on NodeMeta are preserved.
-    var meta = try keywordListToMeta(alloc, tuple.elems[1]);
-    defer meta.scopes.deinit(alloc);
-    switch (op) {
-        .add => try meta.scopes.add(alloc, scope_id),
-        .flip => try meta.scopes.flip(alloc, scope_id),
-    }
-    const new_meta = try metaToList(alloc, store, meta, null);
+    const new_meta = try transformMetaScopes(alloc, store, tuple.elems[1], scope_id, op);
     var new_meta_transferred = false;
     errdefer if (!new_meta_transferred) deinitTemporaryCtValue(alloc, store, new_meta);
     const new_elems = try alloc.alloc(CtValue, 3);
