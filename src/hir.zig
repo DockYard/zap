@@ -13307,6 +13307,78 @@ test "P0-07 a repeated bind's equality guard carries the repeat's span" {
     try std.testing.expectEqual(repeat_span, rhs.span);
 }
 
+test "P0-07 pattern scrutinees do not become borrowed call arguments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // A borrowed user guard can follow a synthesized equality guard in the
+    // same decision tree. The equality owns the matrix-only scrutinee
+    // references; the call owns the source binding reference. Keeping those
+    // expression families separate is what makes a `.scrutinee_get` fast path
+    // in `lowerBorrowArgumentExpr` dead code rather than missing behavior.
+    const equality_pattern = try allocator.create(MatchPattern);
+    equality_pattern.* = .{ .repeated_bind = .{
+        .name = 1,
+        .binding_id = 300,
+        .span = makeHirTestMeta().span,
+    } };
+    const borrowed_value = try allocator.create(Expr);
+    borrowed_value.* = .{
+        .kind = .{ .local_get = 6 },
+        .type_id = types_mod.TypeStore.UNKNOWN,
+        .span = makeHirTestMeta().span,
+    };
+    const call_args = [_]CallArg{.{
+        .expr = borrowed_value,
+        .mode = .borrow,
+    }};
+    const user_guard = try allocator.create(Expr);
+    user_guard.* = .{
+        .kind = .{ .call = .{
+            .target = .{ .builtin = "borrow_probe" },
+            .args = &call_args,
+        } },
+        .type_id = types_mod.TypeStore.BOOL,
+        .span = makeHirTestMeta().span,
+    };
+
+    const row_patterns = [_]?*const MatchPattern{equality_pattern};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = user_guard },
+    };
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+    try bound.put(300, 10);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    // Non-vacuity: the matrix produced both synthesized scrutinee reads and a
+    // genuinely borrow-mode call. They remain in consecutive guard nodes
+    // rather than one being rewritten into the other's argument list.
+    try std.testing.expect(decision.* == .guard);
+    const equality = decision.guard.condition;
+    try std.testing.expect(equality.kind == .binary);
+    try std.testing.expect(equality.kind.binary.lhs.kind == .scrutinee_get);
+    try std.testing.expect(equality.kind.binary.rhs.kind == .scrutinee_get);
+
+    const source_guard = decision.guard.success;
+    try std.testing.expect(source_guard.* == .guard);
+    try std.testing.expect(source_guard.guard.condition.kind == .call);
+    const borrowed_call = source_guard.guard.condition.kind.call;
+    try std.testing.expectEqual(@as(usize, 1), borrowed_call.args.len);
+    try std.testing.expectEqual(ValueMode.borrow, borrowed_call.args[0].mode);
+    try std.testing.expect(borrowed_call.args[0].expr.kind == .local_get);
+}
+
 test "P0-07 a fresh bind's stored scrutinee carries the binding occurrence's span" {
     var interner = ast.StringInterner.init(std.testing.allocator);
     defer interner.deinit();
