@@ -6415,7 +6415,6 @@ pub const IrBuilder = struct {
     fn compilePatternMatrixForIr(
         self: *IrBuilder,
         context: PatternMatrixDiagnosticContext,
-        span: ast.SourceSpan,
         matrix: hir_mod.PatternMatrix,
         scrutinee_ids: []const u32,
         next_id: *u32,
@@ -6429,7 +6428,7 @@ pub const IrBuilder = struct {
             options,
         ) catch |err| switch (err) {
             error.PatternMatrixDecisionBudgetExceeded => {
-                try self.reportPatternMatrixBudgetExceeded(context, span);
+                try self.reportPatternMatrixBudgetExceeded(context, matrix.span);
                 return error.PatternMatrixDecisionBudgetExceeded;
             },
             else => return err,
@@ -8764,10 +8763,10 @@ pub const IrBuilder = struct {
             var next_scrutinee_id: u32 = group.arity;
             const decision = try self.compilePatternMatrixForIr(
                 .function_clauses,
-                patternMatrixSpanForFunctionGroup(group),
                 .{
                     .rows = try pattern_rows.toOwnedSlice(self.allocator),
                     .column_count = group.arity,
+                    .span = patternMatrixSpanForFunctionGroup(group),
                 },
                 try scrutinee_ids.toOwnedSlice(self.allocator),
                 &next_scrutinee_id,
@@ -9041,10 +9040,10 @@ pub const IrBuilder = struct {
             var try_next_scrutinee_id: u32 = group.arity;
             const try_decision = try self.compilePatternMatrixForIr(
                 .function_clauses,
-                patternMatrixSpanForFunctionGroup(group),
                 .{
                     .rows = try try_pattern_rows.toOwnedSlice(self.allocator),
                     .column_count = group.arity,
+                    .span = patternMatrixSpanForFunctionGroup(group),
                 },
                 try try_scrutinee_ids.toOwnedSlice(self.allocator),
                 &try_next_scrutinee_id,
@@ -11918,10 +11917,10 @@ pub const IrBuilder = struct {
             var next_scrutinee_id: u32 = 1;
             const decision = try self.compilePatternMatrixForIr(
                 .case_expression,
-                case_data.scrutinee.span,
                 .{
                     .rows = try pattern_rows.toOwnedSlice(self.allocator),
                     .column_count = 1,
+                    .span = case_data.scrutinee.span,
                 },
                 try self.allocSlice(u32, &.{0}),
                 &next_scrutinee_id,
@@ -21786,8 +21785,7 @@ test "IR records pattern matrix budget diagnostics with source span" {
         error.PatternMatrixDecisionBudgetExceeded,
         builder.compilePatternMatrixForIr(
             .case_expression,
-            span,
-            .{ .rows = &rows, .column_count = 1 },
+            .{ .rows = &rows, .column_count = 1, .span = span },
             &scrutinee_ids,
             &next_id,
             .{ .max_nodes = 1, .max_depth = 16 },

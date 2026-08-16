@@ -1005,6 +1005,7 @@ pub const PatternRow = struct {
 pub const PatternMatrix = struct {
     rows: []const PatternRow,
     column_count: u32,
+    span: ast.SourceSpan,
 };
 
 // ============================================================
@@ -1256,6 +1257,7 @@ fn compilePatternMatrixWithBindings(
             const failure = try compilePatternMatrix(allocator, .{
                 .rows = remaining_rows,
                 .column_count = 0,
+                .span = matrix.span,
             }, scrutinee_ids, next_id);
             d.* = .{ .guard = .{
                 .condition = guard_expr,
@@ -1384,6 +1386,7 @@ fn stripColumnAndRecurse(
     const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = new_rows,
         .column_count = matrix.column_count - 1,
+        .span = matrix.span,
     }, new_scrutinees, next_id, bound_scrutinees);
 
     if (first_pat != null and first_pat.?.* == .fresh_bind) {
@@ -1687,6 +1690,7 @@ fn compileTaggedVariantSwitch(
             .{
                 .rows = try sub_rows.toOwnedSlice(allocator),
                 .column_count = sub_column_count,
+                .span = matrix.span,
             },
             try sub_scrutinees.toOwnedSlice(allocator),
             next_id,
@@ -1715,6 +1719,7 @@ fn compileTaggedVariantSwitch(
         .{
             .rows = try default_rows.toOwnedSlice(allocator),
             .column_count = matrix.column_count,
+            .span = matrix.span,
         },
         scrutinee_ids,
         next_id,
@@ -1835,6 +1840,7 @@ fn compileStructFields(
         .{
             .rows = try success_rows.toOwnedSlice(allocator),
             .column_count = @as(u32, @intCast(field_names.items.len)) + (matrix.column_count - 1),
+            .span = matrix.span,
         },
         try combined_ids.toOwnedSlice(allocator),
         next_id,
@@ -1845,6 +1851,7 @@ fn compileStructFields(
         .{
             .rows = try failure_rows.toOwnedSlice(allocator),
             .column_count = matrix.column_count,
+            .span = matrix.span,
         },
         scrutinee_ids,
         next_id,
@@ -2001,6 +2008,7 @@ fn compileMapFields(
         .{
             .rows = try success_rows.toOwnedSlice(allocator),
             .column_count = @as(u32, @intCast(keys.items.len)) + (matrix.column_count - 1),
+            .span = matrix.span,
         },
         try combined_ids.toOwnedSlice(allocator),
         next_id,
@@ -2011,6 +2019,7 @@ fn compileMapFields(
         .{
             .rows = try failure_rows.toOwnedSlice(allocator),
             .column_count = matrix.column_count,
+            .span = matrix.span,
         },
         scrutinee_ids,
         next_id,
@@ -2138,6 +2147,7 @@ fn compileLiteralSwitch(
         const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try sub_rows.toOwnedSlice(allocator),
             .column_count = case_column_count,
+            .span = matrix.span,
         }, case_scrutinees, next_id, bound_scrutinees);
 
         try cases.append(allocator, .{
@@ -2175,6 +2185,7 @@ fn compileLiteralSwitch(
     const default_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try default_rows.toOwnedSlice(allocator),
         .column_count = default_column_count,
+        .span = matrix.span,
     }, default_scrutinees, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
@@ -2285,6 +2296,7 @@ fn compileAtomSwitch(
         const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try sub_rows.toOwnedSlice(allocator),
             .column_count = case_column_count,
+            .span = matrix.span,
         }, case_scrutinees, next_id, bound_scrutinees);
 
         try switch_cases.append(allocator, .{
@@ -2322,6 +2334,7 @@ fn compileAtomSwitch(
     const default_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try default_rows.toOwnedSlice(allocator),
         .column_count = default_column_count,
+        .span = matrix.span,
     }, default_scrutinees, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
@@ -2485,11 +2498,13 @@ fn compilePinGuard(
     const success = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try match_rows.toOwnedSlice(allocator),
         .column_count = matrix.column_count,
+        .span = matrix.span,
     }, scrutinee_ids, next_id, bound_scrutinees);
 
     const failure = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try remaining_rows.toOwnedSlice(allocator),
         .column_count = matrix.column_count,
+        .span = matrix.span,
     }, scrutinee_ids, next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
@@ -2557,6 +2572,7 @@ fn compileTupleCheck(
         current_failure = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try fallback_rows.toOwnedSlice(allocator),
             .column_count = matrix.column_count,
+            .span = matrix.span,
         }, scrutinee_ids, next_id, bound_scrutinees);
     } else {
         const f = try allocator.create(Decision);
@@ -2632,6 +2648,7 @@ fn compileTupleCheck(
         const success_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try success_rows.toOwnedSlice(allocator),
             .column_count = new_col_count,
+            .span = matrix.span,
         }, try new_scrutinee_list.toOwnedSlice(allocator), next_id, bound_scrutinees);
 
         const d = try allocator.create(Decision);
@@ -2691,6 +2708,7 @@ fn compileListCheck(
     var current_failure = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try fallback_rows.toOwnedSlice(allocator),
         .column_count = matrix.column_count,
+        .span = matrix.span,
     }, scrutinee_ids, next_id, bound_scrutinees);
 
     // For each unique length, build a check_list node
@@ -2757,6 +2775,7 @@ fn compileListCheck(
         const success_decision = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try success_rows.toOwnedSlice(allocator),
             .column_count = new_col_count,
+            .span = matrix.span,
         }, try new_scrutinee_list.toOwnedSlice(allocator), next_id, bound_scrutinees);
 
         const d = try allocator.create(Decision);
@@ -2868,6 +2887,7 @@ fn compileListConsCheck(
     const failure = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try failure_rows.toOwnedSlice(allocator),
         .column_count = matrix.column_count,
+        .span = matrix.span,
     }, scrutinee_ids, next_id, bound_scrutinees);
 
     // Allocate scrutinee IDs for the `head_count` peeled heads and one tail.
@@ -2945,6 +2965,7 @@ fn compileListConsCheck(
     const success_decision = try compilePatternMatrixWithBindings(allocator, .{
         .rows = try success_rows.toOwnedSlice(allocator),
         .column_count = new_col_count,
+        .span = matrix.span,
     }, try new_scrutinee_list.toOwnedSlice(allocator), next_id, bound_scrutinees);
 
     const d = try allocator.create(Decision);
@@ -2985,6 +3006,7 @@ fn compileBinaryCheck(
             break :blk try compilePatternMatrixWithBindings(allocator, .{
                 .rows = try fallback_rows.toOwnedSlice(allocator),
                 .column_count = matrix.column_count,
+                .span = matrix.span,
             }, scrutinee_ids, next_id, bound_scrutinees);
         }
         const f = try allocator.create(Decision);
@@ -3032,6 +3054,7 @@ fn compileBinaryCheck(
         const success = try compilePatternMatrixWithBindings(allocator, .{
             .rows = try success_rows.toOwnedSlice(allocator),
             .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
+            .span = matrix.span,
         }, remaining_scrutinees, next_id, bound_scrutinees);
 
         const node = try allocator.create(Decision);
@@ -13102,7 +13125,7 @@ test "P0-07 out-of-matrix pins load from attached storage" {
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1 },
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
         &.{0},
         &next_id,
         &bound,
@@ -13180,7 +13203,7 @@ test "P0-07 a lexical pin's equality guard carries the pin occurrence's span" {
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1 },
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
         &.{0},
         &next_id,
         &bound,
@@ -13256,7 +13279,7 @@ test "P0-07 a repeated bind's equality guard carries the repeat's span" {
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1 },
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
         &.{0},
         &next_id,
         &bound,
@@ -13325,7 +13348,7 @@ test "P0-07 a fresh bind's stored scrutinee carries the binding occurrence's spa
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1 },
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
         &.{0},
         &next_id,
         &bound,
@@ -13505,7 +13528,7 @@ test "P0-07 atom switch keeps pin rows reachable on every path" {
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1 },
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
         &.{0},
         &next_id,
         &bound,
@@ -13564,7 +13587,7 @@ test "P0-07 tuple check keeps pin rows reachable on the default path" {
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1 },
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
         &.{0},
         &next_id,
         &bound,
@@ -13660,7 +13683,7 @@ test "P0-07 pin guards partition rows by exact binding identity" {
     defer active_pattern_matrix_budget = null;
     const decision = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = &rows, .column_count = 1 },
+        .{ .rows = &rows, .column_count = 1, .span = makeHirTestMeta().span },
         &.{0},
         &next_id,
         &bound,
@@ -16090,7 +16113,7 @@ fn pinFreeSwitchDecisionNodes(column_count: u32, kind: PinFreeSwitchLiteralKind)
     defer active_pattern_matrix_budget = null;
     _ = try compilePatternMatrixWithBindings(
         allocator,
-        .{ .rows = rows.items, .column_count = column_count },
+        .{ .rows = rows.items, .column_count = column_count, .span = makeHirTestMeta().span },
         scrutinee_ids,
         &next_id,
         &bound_scrutinees,
