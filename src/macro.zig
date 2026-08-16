@@ -1977,6 +1977,21 @@ pub const MacroEngine = struct {
         };
     }
 
+    /// Decode a quote-body element in STATEMENT position. Binding forms
+    /// (`x = value`) exist only as statements, so decoding them as
+    /// expressions would drop the binder and leave every later read of
+    /// the name unresolvable.
+    fn ctValueToMacroStmt(
+        self: *MacroEngine,
+        value: ctfe.CtValue,
+        span: ast.SourceSpan,
+    ) !ast.Stmt {
+        return ast_data.ctValueToStmt(self.allocator, self.interner, value) catch |err| {
+            try self.reportMalformedMacroCtValue("statement", span, err);
+            unreachable;
+        };
+    }
+
     fn ctValueToMacroStructItem(
         self: *MacroEngine,
         value: ctfe.CtValue,
@@ -3192,17 +3207,23 @@ pub const MacroEngine = struct {
             flipped_vals[index] = flipped;
         }
 
-        // Convert back to ast.Expr
-        if (flipped_vals.len == 1) {
-            return try self.ctValueToMacroExpr(flipped_vals[0], diagnostic_span);
-        }
-
-        // Multiple statements → wrap in block
+        // Convert back to ast.Stmt. Every element of a quote body sits
+        // in statement position, so it must decode as a statement:
+        // decoding an assignment as an expression yields only the value
+        // side and silently loses the binding the template introduced.
         const stmts = try self.allocator.alloc(ast.Stmt, flipped_vals.len);
         errdefer self.allocator.free(stmts);
         for (flipped_vals, 0..) |val, index| {
-            const expr = try self.ctValueToMacroExpr(val, diagnostic_span);
-            stmts[index] = .{ .expr = expr };
+            stmts[index] = try self.ctValueToMacroStmt(val, diagnostic_span);
+        }
+
+        // A lone expression statement is its own value, so it needs no
+        // block. A lone binding form still does: the block is what gives
+        // the introduced binding a scope to live in.
+        if (stmts.len == 1 and stmts[0] == .expr) {
+            const only = stmts[0].expr;
+            self.allocator.free(stmts);
+            return only;
         }
         return try self.create(ast.Expr, .{
             .block = .{

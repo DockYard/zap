@@ -3475,13 +3475,15 @@ fn ctValueToExprBudgeted(
     }
 
     if (std.mem.eql(u8, form_name, "=")) {
-        if (arg_elems.len == 2) {
-            // Assignment — but this returns an Expr, and assignments are Stmts
-            // For now, return the value side
-            const value_expr = try ctValueToExprBudgeted(alloc, interner, arg_elems[1], budget);
-            deinitDecodedMeta(alloc, node_meta);
-            return value_expr;
-        }
+        // An assignment is a STATEMENT: it introduces a binding, and no
+        // expression node can carry that binder. Decoding it here could
+        // only yield the value side, silently dropping the pattern — so
+        // every later read of the bound name resolves to nothing. Fail
+        // closed and let the caller report a located diagnostic;
+        // statement positions decode through `ctValueToStmtBudgeted`,
+        // which reconstructs the `.assignment` intact.
+        deinitDecodedMeta(alloc, node_meta);
+        return error.InvalidCtValueShape;
     }
 
     if (std.mem.eql(u8, form_name, "panic")) {
@@ -3742,7 +3744,12 @@ fn ctValueToExprBudgeted(
 /// Convert a single CtValue element to an ast.Stmt, recognizing assignment
 /// forms {:=, meta, [target, value]} and reconstructing them as proper
 /// `.assignment` statements. All other forms become `.expr` statements.
-fn ctValueToStmt(
+///
+/// Quote bodies MUST decode through here rather than through
+/// `ctValueToExpr`: a statement position can hold binding forms that
+/// have no expression spelling, and decoding one as an expression
+/// would drop the binder.
+pub fn ctValueToStmt(
     alloc: Allocator,
     interner: *ast.StringInterner,
     value: CtValue,
