@@ -8981,25 +8981,47 @@ test "P0-07: an unbound pin in a function-head pattern renders a source diagnost
 // this cell asserts the diagnostic on its merits rather than on how pin
 // hygiene resolves a name that DOES exist. It stays valid whatever the
 // macro-introduced-pin work concludes.
+const unbound_pin_in_macro_source =
+    \\pub struct TestProg {
+    \\  pub macro unbound_pin_gate(supplied_expr :: Expr) -> Expr {
+    \\    quote {
+    \\      case unquote(supplied_expr) {
+    \\        ^never_bound_anywhere -> 1
+    \\        _ -> 0
+    \\      }
+    \\    }
+    \\  }
+    \\
+    \\  pub fn main() -> u8 {
+    \\    supplied = 42
+    \\    (unbound_pin_gate(supplied) :: u8)
+    \\  }
+    \\}
+;
+
 test "P0-07: an unbound pin inside a macro expansion renders a source diagnostic" {
     try expectCompileFailsWithDiagnostic(
-        \\pub struct TestProg {
-        \\  pub macro unbound_pin_gate(supplied_expr :: Expr) -> Expr {
-        \\    quote {
-        \\      case unquote(supplied_expr) {
-        \\        ^never_bound_anywhere -> 1
-        \\        _ -> 0
-        \\      }
-        \\    }
-        \\  }
-        \\
-        \\  pub fn main() -> u8 {
-        \\    supplied = 42
-        \\    (unbound_pin_gate(supplied) :: u8)
-        \\  }
-        \\}
-    ,
+        unbound_pin_in_macro_source,
         "pinned variable `never_bound_anywhere` not found in scope",
+    );
+}
+
+// Surfacing the diagnostic is only half the contract: it also has to point
+// somewhere. `patternToCtValue` writes the pin's span into the CtValue meta
+// keyword list, but `ctValueToPatternBudgeted` never read `elems[1]` back,
+// so every macro-expanded pattern was rehydrated with `{.start = 0, .end = 0}`.
+// The footer in `src/diagnostics.zig` only prints `:line:col` when the line is
+// nonzero, so a zeroed span renders as a bare path — and the path it picks is
+// whichever source map happens to be current, which has named `atom.zap` and
+// `callable.zap` on different runs of this same program.
+//
+// Asserting `test_prog.zap:` (basename AND the colon that introduces the line)
+// pins both halves: the diagnostic names the file the user actually wrote, and
+// it carries a real line number rather than a bare path.
+test "P0-07: an unbound pin inside a macro expansion carries a source location" {
+    try expectCompileFailsWithDiagnostic(
+        unbound_pin_in_macro_source,
+        "test_prog.zap:",
     );
 }
 

@@ -6660,6 +6660,78 @@ test "round-trip: span byte offsets and source_id survive CtValue conversion" {
     try std.testing.expectEqual(@as(u32, 3), span.source_id.?);
 }
 
+test "round-trip: pin pattern span survives CtValue conversion" {
+    // Patterns owe the same round-trip contract as expressions, and used
+    // not to honor it. `patternToCtValue` writes the span into the meta
+    // keyword list, but `ctValueToPatternBudgeted` ignored `elems[1]` and
+    // stamped every rebuilt pattern with `{.start = 0, .end = 0}`.
+    //
+    // A pin is where that surfaced. When a macro-expanded pin fails to
+    // resolve, the collector reports "pinned variable ... not found in
+    // scope" at `pin.meta.span` — so a zeroed span sent the diagnostic to
+    // offset 0 of whatever source map happened to be current, naming an
+    // unrelated stdlib file and no line at all.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    const orig = try alloc.create(ast.Pattern);
+    orig.* = .{ .pin = .{
+        .meta = .{ .span = .{ .start = 142, .end = 145, .line = 7, .col = 12, .source_id = 3 } },
+        .name = try interner.intern("expected"),
+    } };
+
+    const ct = try patternToCtValue(alloc, &interner, &store, orig);
+    const back = try ctValueToPattern(alloc, &interner, ct);
+
+    try std.testing.expect(back.* == .pin);
+    const span = back.pin.meta.span;
+    try std.testing.expectEqual(@as(u32, 142), span.start);
+    try std.testing.expectEqual(@as(u32, 145), span.end);
+    try std.testing.expectEqual(@as(u32, 7), span.line);
+    try std.testing.expectEqual(@as(u32, 12), span.col);
+    try std.testing.expect(span.source_id != null);
+    try std.testing.expectEqual(@as(u32, 3), span.source_id.?);
+}
+
+test "round-trip: bind pattern hygiene scopes survive CtValue conversion" {
+    // The same decoder gap dropped `meta.scopes`, which is what Flatt-2016
+    // hygiene resolves against. A bind encodes identifier-shaped, so the
+    // macro engine's scope walker tags it with the introduction scope on
+    // the way out; decoding must hand that set back or the binding is
+    // registered as if the macro had never marked it.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+
+    var scopes: scope_mod.ScopeSet = .empty;
+    try scopes.add(alloc, 7);
+    try scopes.add(alloc, 11);
+
+    const orig = try alloc.create(ast.Pattern);
+    orig.* = .{ .bind = .{
+        .meta = .{ .span = .{ .start = 20, .end = 28 }, .scopes = scopes },
+        .name = try interner.intern("expected"),
+    } };
+
+    const ct = try patternToCtValue(alloc, &interner, &store, orig);
+    const back = try ctValueToPattern(alloc, &interner, ct);
+
+    try std.testing.expect(back.* == .bind);
+    try std.testing.expectEqual(@as(u32, 20), back.bind.meta.span.start);
+    try std.testing.expectEqualSlices(
+        scope_mod.ScopeId,
+        &.{ 7, 11 },
+        back.bind.meta.scopes.slice(),
+    );
+}
+
 test "ctValueToExpr rejects negative function-ref arity" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
