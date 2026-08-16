@@ -20134,6 +20134,87 @@ test "parametric type expression with wrong arity emits diagnostic" {
     try std.testing.expect(found_arity_diag);
 }
 
+test "bare native Map type annotation reports missing type parameters" {
+    const source =
+        \\@native_type = "map"
+        \\
+        \\pub struct Map {
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn accept(value :: Map) -> Nil {
+        \\    nil
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    var found_arity_diag = false;
+    for (checker.errors.items) |type_err| {
+        if (std.mem.indexOf(u8, type_err.message, "`Map` expects 2 type parameters, got 0") != null) {
+            found_arity_diag = true;
+        }
+    }
+    try std.testing.expect(found_arity_diag);
+}
+
+test "bare native Map expression remains a first-class Type value" {
+    const source =
+        \\pub struct Type {
+        \\  name :: Atom
+        \\}
+        \\
+        \\@native_type = "map"
+        \\
+        \\pub struct Map {
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn map_type() -> Type {
+        \\    Map
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
+
+    const map_type_expr = program.structs[2].items[0].function.clauses[0].body.?[0].expr;
+    const inferred = try checker.inferExpr(map_type_expr);
+    const type_name = parser.interner.lookupExisting("Type") orelse return error.TestUnexpectedResult;
+    const type_type = checker.store.name_to_type.get(type_name) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(type_type, inferred);
+}
+
 test "parametric struct field default referencing a type-var is skipped at declaration" {
     // `pub struct Box(T) { value :: T = 0 }` would false-positive
     // under the declaration-time default validator because the

@@ -14740,6 +14740,100 @@ test "HIR bare struct ref lowers to first-class Type struct init" {
     try std.testing.expectEqualStrings("Arena", parser.interner.get(type_init.fields[0].value.kind.atom_lit));
 }
 
+test "HIR bare native Map type annotation resolves to UNKNOWN" {
+    const source =
+        \\@native_type = "map"
+        \\
+        \\pub struct Map {
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn accept(value :: Map) -> Nil {
+        \\    nil
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    const map_name = parser.interner.lookupExisting("Map") orelse return error.TestUnexpectedResult;
+    const nominal_map_type = checker.store.name_to_type.get(map_name) orelse return error.TestUnexpectedResult;
+
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
+
+    const parameter_type = hir_program.structs[1].functions[0].clauses[0].params[0].type_id;
+    try std.testing.expectEqual(types_mod.TypeStore.UNKNOWN, parameter_type);
+    try std.testing.expect(parameter_type != nominal_map_type);
+}
+
+test "HIR bare native Map expression remains a first-class Type value" {
+    const source =
+        \\pub struct Type {
+        \\  name :: Atom
+        \\}
+        \\
+        \\@native_type = "map"
+        \\
+        \\pub struct Map {
+        \\}
+        \\
+        \\pub struct Probe {
+        \\  pub fn map_type() -> Type {
+        \\    Map
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
+
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
+
+    const expr = hir_program.structs[2].functions[0].clauses[0].body.stmts[0].expr;
+    try std.testing.expect(expr.kind == .struct_init);
+    const type_name = parser.interner.lookupExisting("Type") orelse return error.TestUnexpectedResult;
+    const type_type = checker.store.name_to_type.get(type_name) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(type_type, expr.type_id);
+
+    const type_init = expr.kind.struct_init;
+    try std.testing.expectEqual(@as(usize, 1), type_init.fields.len);
+    try std.testing.expectEqualStrings("name", parser.interner.get(type_init.fields[0].name));
+    try std.testing.expect(type_init.fields[0].value.kind == .atom_lit);
+    try std.testing.expectEqualStrings("Map", parser.interner.get(type_init.fields[0].value.kind.atom_lit));
+}
+
 test "HIR direct function_ref call lowers without closure dispatch" {
     const source =
         \\pub struct Type {
