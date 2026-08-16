@@ -30814,6 +30814,117 @@ test "Term.from round-trips List/Map/tuple values losslessly (runtime-3--02)" {
     try std.testing.expect(Term.eql(tuple_term.tuple[1], Term.from("hi")));
 }
 
+test "P0-07 boxed Term lists compare and hash by contents" {
+    const ListI64 = List(i64);
+
+    var left: ?*const ListI64 = ListI64.new_empty(2) orelse
+        @panic("left list allocation failed");
+    defer ListI64.release(left);
+    left = ListI64.push(left, 1) orelse @panic("left list push failed");
+    left = ListI64.push(left, 2) orelse @panic("left list push failed");
+
+    var equal_right: ?*const ListI64 = ListI64.new_empty(4) orelse
+        @panic("equal list allocation failed");
+    defer ListI64.release(equal_right);
+    equal_right = ListI64.push(equal_right, 1) orelse @panic("equal list push failed");
+    equal_right = ListI64.push(equal_right, 2) orelse @panic("equal list push failed");
+
+    var unequal_right: ?*const ListI64 = ListI64.new_empty(2) orelse
+        @panic("unequal list allocation failed");
+    defer ListI64.release(unequal_right);
+    unequal_right = ListI64.push(unequal_right, 2) orelse @panic("unequal list push failed");
+    unequal_right = ListI64.push(unequal_right, 1) orelse @panic("unequal list push failed");
+
+    const left_term = Term.from(left);
+    const equal_term = Term.from(equal_right);
+    const unequal_term = Term.from(unequal_right);
+    try std.testing.expect(Term.eql(left_term, equal_term));
+    try std.testing.expectEqual(Term.hash(left_term), Term.hash(equal_term));
+    try std.testing.expect(!Term.eql(left_term, unequal_term));
+    try std.testing.expect(Term.hash(left_term) != Term.hash(unequal_term));
+
+    const allocated_empty = ListI64.new_empty(8) orelse
+        @panic("allocated empty list failed");
+    defer ListI64.release(allocated_empty);
+    const sentinel_empty_term = Term.from(ListI64.empty());
+    const allocated_empty_term = Term.from(allocated_empty);
+    try std.testing.expect(Term.eql(sentinel_empty_term, allocated_empty_term));
+    try std.testing.expectEqual(
+        Term.hash(sentinel_empty_term),
+        Term.hash(allocated_empty_term),
+    );
+}
+
+test "P0-07 boxed Term maps compare and hash independent of insertion order" {
+    const MapU32I64 = Map(u32, i64);
+
+    var left: ?*const MapU32I64 = MapU32I64.empty();
+    defer MapU32I64.release(left);
+    left = MapU32I64.put(left, 1, 10) orelse @panic("left map insert failed");
+    left = MapU32I64.put(left, 2, 20) orelse @panic("left map insert failed");
+
+    var equal_right: ?*const MapU32I64 = MapU32I64.empty();
+    defer MapU32I64.release(equal_right);
+    equal_right = MapU32I64.put(equal_right, 2, 20) orelse @panic("equal map insert failed");
+    equal_right = MapU32I64.put(equal_right, 1, 10) orelse @panic("equal map insert failed");
+
+    var unequal_right: ?*const MapU32I64 = MapU32I64.empty();
+    defer MapU32I64.release(unequal_right);
+    unequal_right = MapU32I64.put(unequal_right, 1, 10) orelse @panic("unequal map insert failed");
+    unequal_right = MapU32I64.put(unequal_right, 2, 21) orelse @panic("unequal map insert failed");
+
+    const left_term = Term.from(left);
+    const equal_term = Term.from(equal_right);
+    const unequal_term = Term.from(unequal_right);
+    try std.testing.expect(Term.eql(left_term, equal_term));
+    try std.testing.expectEqual(Term.hash(left_term), Term.hash(equal_term));
+    try std.testing.expect(!Term.eql(left_term, unequal_term));
+}
+
+test "P0-07 Map Term keys find equal distinct boxed aggregates" {
+    const ListI64 = List(i64);
+    const MapU32I64 = Map(u32, i64);
+    const TermKeyMap = Map(Term, i64);
+
+    var stored_list: ?*const ListI64 = ListI64.new_empty(2) orelse
+        @panic("stored list allocation failed");
+    defer ListI64.release(stored_list);
+    stored_list = ListI64.push(stored_list, 3) orelse @panic("stored list push failed");
+    stored_list = ListI64.push(stored_list, 5) orelse @panic("stored list push failed");
+
+    var probe_list: ?*const ListI64 = ListI64.new_empty(2) orelse
+        @panic("probe list allocation failed");
+    defer ListI64.release(probe_list);
+    probe_list = ListI64.push(probe_list, 3) orelse @panic("probe list push failed");
+    probe_list = ListI64.push(probe_list, 5) orelse @panic("probe list push failed");
+
+    var stored_map: ?*const MapU32I64 = MapU32I64.empty();
+    defer MapU32I64.release(stored_map);
+    stored_map = MapU32I64.put(stored_map, 1, 10) orelse @panic("stored map insert failed");
+    stored_map = MapU32I64.put(stored_map, 2, 20) orelse @panic("stored map insert failed");
+
+    var probe_map: ?*const MapU32I64 = MapU32I64.empty();
+    defer MapU32I64.release(probe_map);
+    probe_map = MapU32I64.put(probe_map, 2, 20) orelse @panic("probe map insert failed");
+    probe_map = MapU32I64.put(probe_map, 1, 10) orelse @panic("probe map insert failed");
+
+    var lookup: ?*const TermKeyMap = TermKeyMap.empty();
+    defer TermKeyMap.release(lookup);
+    lookup = TermKeyMap.put(lookup, Term.from(stored_list), 35) orelse
+        @panic("list-key insert failed");
+    lookup = TermKeyMap.put(lookup, Term.from(stored_map), 12) orelse
+        @panic("map-key insert failed");
+
+    try std.testing.expectEqual(
+        @as(i64, 35),
+        TermKeyMap.get(lookup, Term.from(probe_list), -1),
+    );
+    try std.testing.expectEqual(
+        @as(i64, 12),
+        TermKeyMap.get(lookup, Term.from(probe_map), -1),
+    );
+}
+
 test "Term boxing a List into Map(K, Term) keeps the cell alive and frees it once (runtime-3--02 ownership)" {
     // Ownership/refcount correctness under the host REFCOUNTED model: a List
     // value stored into a heterogeneous `Map(atom, Term)` must be retained by
