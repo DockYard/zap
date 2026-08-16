@@ -896,23 +896,36 @@ pub const PatternBinding = struct {
     binding_id: scope_mod.BindingId,
 };
 
-/// A lexical pin occurrence: compares the scrutinee against storage that
-/// already exists OUTSIDE the pattern. The comparison value is resolved
-/// once, at pattern compilation, from the canonical identity — carried
-/// here so the matrix compiler never re-derives it from matrix-local
-/// proof state. `storage` is null only in unit fixtures; production
-/// compilation always attaches it or fails loudly.
-pub const PinBinding = struct {
+/// An equality-constrained occurrence: one that does not bind a fresh
+/// value but compares the scrutinee against a value the canonical
+/// identity already holds. Both such occurrences share this shape --
+/// a repeated bind (the second `x` in `{x, x}`) and a lexical pin
+/// (`^expected`) -- because compilePinGuard treats them uniformly.
+///
+/// `storage` is the comparison value for an out-of-matrix pin, resolved
+/// once at pattern compilation from the canonical identity so the matrix
+/// compiler never re-derives it from matrix-local proof state. It is
+/// null only in unit fixtures and for repeated binds, whose value comes
+/// from an already-bound matrix column; production pin compilation
+/// attaches it or fails loudly.
+///
+/// `span` is where the equality was WRITTEN, and has no default on
+/// purpose. The guard this lowers to is synthesized, so it has no span
+/// of its own to fall back on; a default would let a construction site
+/// silently omit the position and hand every fault inside the
+/// comparison back to byte zero of the file.
+pub const EqualityBinding = struct {
     name: ast.StringId,
     binding_id: scope_mod.BindingId,
+    span: ast.SourceSpan,
     storage: ?*const Expr = null,
 };
 
 pub const MatchPattern = union(enum) {
     wildcard,
     fresh_bind: PatternBinding,
-    repeated_bind: PatternBinding,
-    lexical_pin: PinBinding,
+    repeated_bind: EqualityBinding,
+    lexical_pin: EqualityBinding,
     literal: LiteralValue,
     tuple: []const *const MatchPattern,
     list: []const *const MatchPattern,
@@ -2287,13 +2300,22 @@ fn compilePinGuard(
     // identity resolver when no matrix scrutinee exists.
     var binding_id: ?scope_mod.BindingId = null;
     var pin_storage: ?*const Expr = null;
+    // Where the equality was written. The guard below is synthesized and
+    // has no span of its own, so it takes the span of the occurrence that
+    // selected this identity -- the same occurrence the comparison exists
+    // to enforce, and the position a reader must be handed when it fails.
+    var equality_span: ast.SourceSpan = undefined;
     for (matrix.rows) |row| {
         if (row.patterns.len == 0 or isWildcardPattern(row.patterns[0])) continue;
         const pattern = row.patterns[0].?;
         binding_id = switch (pattern.*) {
-            .repeated_bind => |binding| binding.binding_id,
+            .repeated_bind => |binding| blk: {
+                equality_span = binding.span;
+                break :blk binding.binding_id;
+            },
             .lexical_pin => |binding| blk: {
                 pin_storage = binding.storage;
+                equality_span = binding.span;
                 break :blk binding.binding_id;
             },
             else => null,
@@ -2325,7 +2347,7 @@ fn compilePinGuard(
     pin_var_expr.* = .{
         .kind = .{ .scrutinee_get = rhs_scrutinee },
         .type_id = types_mod.TypeStore.UNKNOWN,
-        .span = .{ .start = 0, .end = 0 },
+        .span = equality_span,
     };
 
     // The operand type is deliberately left UNKNOWN: it is not known here,
@@ -2343,7 +2365,7 @@ fn compilePinGuard(
             .rhs = pin_var_expr,
         } },
         .type_id = types_mod.TypeStore.BOOL,
-        .span = .{ .start = 0, .end = 0 },
+        .span = equality_span,
     };
 
     // Success rows: EVERY row, in source order, with the column intact.
@@ -6095,6 +6117,7 @@ pub const HirBuilder = struct {
                         .repeated_bind = .{
                             .name = bind.name,
                             .binding_id = binding_id,
+                            .span = bind.meta.span,
                         },
                     }),
                     .discard => try self.create(MatchPattern, .wildcard),
@@ -6211,6 +6234,7 @@ pub const HirBuilder = struct {
                 return try self.create(MatchPattern, .{ .lexical_pin = .{
                     .name = pin.name,
                     .binding_id = binding_id,
+                    .span = pin.meta.span,
                     .storage = pin_storage,
                 } });
             },
@@ -11455,6 +11479,7 @@ pub const HirBuilder = struct {
         const pin_pattern = try self.create(MatchPattern, .{ .lexical_pin = .{
             .name = name,
             .binding_id = binding_id,
+            .span = span,
             .storage = storage,
         } });
         const nil_expr = try self.create(Expr, .{
@@ -12700,10 +12725,12 @@ test "P0-07 case storage allocation ignores repeated binds and lexical pins" {
     const repeated = MatchPattern{ .repeated_bind = .{
         .name = value_name,
         .binding_id = canonical_binding,
+        .span = makeHirTestMeta().span,
     } };
     const lexical_pin = MatchPattern{ .lexical_pin = .{
         .name = value_name,
         .binding_id = canonical_binding,
+        .span = makeHirTestMeta().span,
     } };
 
     try builder.collectCasePatternBindings(&fresh, true, makeHirTestMeta().span);
@@ -13001,7 +13028,12 @@ test "P0-07 out-of-matrix pins load from attached storage" {
         .span = .{ .start = 0, .end = 0 },
     };
     const pin = try allocator.create(MatchPattern);
-    pin.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 300, .storage = storage_expr } };
+    pin.* = .{ .lexical_pin = .{
+        .name = 1,
+        .binding_id = 300,
+        .span = makeHirTestMeta().span,
+        .storage = storage_expr,
+    } };
 
     const row_patterns = [_]?*const MatchPattern{pin};
     const rows = [_]PatternRow{
@@ -13328,7 +13360,12 @@ test "P0-07 atom switch keeps pin rows reachable on every path" {
         .span = .{ .start = 0, .end = 0 },
     };
     const pin = try allocator.create(MatchPattern);
-    pin.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 300, .storage = storage_expr } };
+    pin.* = .{ .lexical_pin = .{
+        .name = 1,
+        .binding_id = 300,
+        .span = makeHirTestMeta().span,
+        .storage = storage_expr,
+    } };
     const wild = try allocator.create(MatchPattern);
     wild.* = .wildcard;
 
@@ -13382,7 +13419,12 @@ test "P0-07 tuple check keeps pin rows reachable on the default path" {
         .span = .{ .start = 0, .end = 0 },
     };
     const pin = try allocator.create(MatchPattern);
-    pin.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 300, .storage = storage_expr } };
+    pin.* = .{ .lexical_pin = .{
+        .name = 1,
+        .binding_id = 300,
+        .span = makeHirTestMeta().span,
+        .storage = storage_expr,
+    } };
     const wild = try allocator.create(MatchPattern);
     wild.* = .wildcard;
 
@@ -13469,9 +13511,17 @@ test "P0-07 pin guards partition rows by exact binding identity" {
     // row 2 must remain reachable under its OWN equality with binding
     // `b` — neither proven by the other's guard nor silently dropped.
     const pin_a = try allocator.create(MatchPattern);
-    pin_a.* = .{ .lexical_pin = .{ .name = 1, .binding_id = 100 } };
+    pin_a.* = .{ .lexical_pin = .{
+        .name = 1,
+        .binding_id = 100,
+        .span = .{ .start = 1, .end = 2 },
+    } };
     const pin_b = try allocator.create(MatchPattern);
-    pin_b.* = .{ .lexical_pin = .{ .name = 2, .binding_id = 200 } };
+    pin_b.* = .{ .lexical_pin = .{
+        .name = 2,
+        .binding_id = 200,
+        .span = .{ .start = 3, .end = 4 },
+    } };
 
     const row_a_patterns = [_]?*const MatchPattern{pin_a};
     const row_b_patterns = [_]?*const MatchPattern{pin_b};
