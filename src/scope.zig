@@ -1097,11 +1097,14 @@ pub const ScopeGraph = struct {
     /// those whose `scopes` field is a subset
     /// of the reference's `scopes`. Returns the one whose set is
     /// strictly the largest (most-specific match wins). When two or
-    /// more candidate bindings tie at the maximum size and neither
-    /// dominates the other, the result is `null` — the contract is
+    /// more candidate bindings tie at the maximum size, carry
+    /// *different* sets, and neither dominates the other, the result is
+    /// `null` — the contract is
     /// "no decision" rather than an error code, so the caller (the
     /// resolver/diagnostics pass) can attach a descriptive ambiguity
-    /// diagnostic with the relevant spans. Returns `null` when no
+    /// diagnostic with the relevant spans. Candidates tied at the
+    /// maximum size with the *same* set are not a conflict at all; see
+    /// the shadowing note in the loop. Returns `null` when no
     /// binding's `scopes` is a subset of the reference set, including
     /// the simple "no binding with this name" case.
     ///
@@ -1115,6 +1118,7 @@ pub const ScopeGraph = struct {
         name: ast.StringId,
     ) HygienicResolution {
         var best: ?BindingId = null;
+        var best_scopes: ScopeSet = .empty;
         var best_len: usize = 0;
         var tied: bool = false;
         for (self.bindings.items) |binding| {
@@ -1141,10 +1145,38 @@ pub const ScopeGraph = struct {
             const candidate_len = binding.scopes.len();
             if (best == null or candidate_len > best_len) {
                 best = binding.id;
+                best_scopes = binding.scopes;
                 best_len = candidate_len;
                 tied = false;
             } else if (candidate_len == best_len) {
-                tied = true;
+                // Equal sizes reduce one-way inclusion to set equality, so
+                // `subsetOf` already answers "is this the same hygiene
+                // claim?" and no separate equality predicate is warranted.
+                //
+                // Two bindings making the SAME claim are one hygiene
+                // identity, and hygiene has nothing left to say about
+                // them: which one a reference names is ordinary lexical
+                // shadowing. `x = 1; x = x + 1` registers two bindings of
+                // one name in one scope — assignment creates no scope —
+                // stamped by one expansion, so treating that as a
+                // conflict makes every rebinding chain unresolvable.
+                // Bindings are appended in collection order and resolved
+                // during the source-order walk, so the candidates that
+                // exist here are exactly those preceding the reference
+                // and the last one seen is the most recent. That is the
+                // same winner `resolveBinding` picks, whose per-scope
+                // name map already keeps only the latest binding.
+                //
+                // `tied` is deliberately NOT cleared: a rival claim seen
+                // earlier in the scan conflicts with the whole shadowing
+                // chain, not merely with the member that happened to hold
+                // `best` at the time.
+                if (binding.scopes.subsetOf(best_scopes)) {
+                    best = binding.id;
+                    best_scopes = binding.scopes;
+                } else {
+                    tied = true;
+                }
             }
         }
         if (tied) return .ambiguous;
