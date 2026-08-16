@@ -719,6 +719,57 @@ pub struct PatternMatchingTest {
     test("two distinct strings do not unify") {
       assert(string_unify("a", "b") == :different)
     }
+
+    # A heterogeneous map promotes its values to Term. Repeating the outer
+    # map binding then reaches Term equality for the independently allocated
+    # aggregate value rather than comparing the aggregate cell pointers.
+    test("two equal maps with boxed list values unify") {
+      left = %{payload: [1, 2], marker: 0}
+      right = %{payload: [1, 2], marker: 0}
+
+      result = case {left, right} {
+        {same, same} -> :same
+        _ -> :different
+      }
+
+      assert(result == :same)
+    }
+
+    test("distinct boxed list values do not unify") {
+      left = %{payload: [1, 2], marker: 0}
+      right = %{payload: [1, 3], marker: 0}
+
+      result = case {left, right} {
+        {same, same} -> :same
+        _ -> :different
+      }
+
+      assert(result == :different)
+    }
+
+    test("two equal maps with boxed map values unify") {
+      left = %{payload: %{ok: true}, marker: 0}
+      right = %{payload: %{ok: true}, marker: 0}
+
+      result = case {left, right} {
+        {same, same} -> :same
+        _ -> :different
+      }
+
+      assert(result == :same)
+    }
+
+    test("distinct boxed map values do not unify") {
+      left = %{payload: %{ok: true}, marker: 0}
+      right = %{payload: %{ok: false}, marker: 0}
+
+      result = case {left, right} {
+        {same, same} -> :same
+        _ -> :different
+      }
+
+      assert(result == :different)
+    }
   }
 
   describe("an arm guard compares aggregates by content (CD-09)") {
