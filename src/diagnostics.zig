@@ -163,6 +163,27 @@ pub fn iceDiagnostic(pass: []const u8, code: []const u8, message: []const u8) Di
     };
 }
 
+/// Which declaration an internal compiler failure happened inside.
+///
+/// An ICE raised deep in lowering has no user span of its own, but the
+/// declaration being lowered when it happened is exactly what a bug report
+/// needs: it is the difference between "the compiler failed" and "the compiler
+/// failed on this function, at this line". The site that HAS the declaration
+/// records this on the way out and the CLI boundary reads it back.
+///
+/// `line` and `column` are one-based, the convention every coordinate a user
+/// reads uses. Producers that store DWARF-style zero-based coordinates convert
+/// before constructing, so nothing downstream has to know which convention its
+/// source used. A synthesized declaration (a protocol vtable, a specialization)
+/// carries no source at all and leaves `source_path` null rather than naming a
+/// fabricated location.
+pub const DeclarationAttribution = struct {
+    declaration_name: []const u8,
+    source_path: ?[]const u8 = null,
+    line: u32 = 0,
+    column: u32 = 0,
+};
+
 // ============================================================
 // Color support
 // ============================================================
@@ -293,6 +314,57 @@ var diagnostic_stderr_capture: ?StderrCapture = null;
 /// default to `true` and keep the user-facing diagnostic behavior unchanged.
 var diagnostic_stderr_enabled: bool = !builtin.is_test;
 
+// ============================================================
+// Rendered-diagnostic watermark
+// ============================================================
+//
+// A CLI boundary that catches a compile failure has to answer one question
+// before it decides what to print: has anything already reached the user? The
+// only honest source for that answer is whether a diagnostic was actually
+// emitted. Deriving it from the error value instead — treating
+// `error.TypeCheckFailed` as proof that the type checker said something — is
+// identity reconstructed from a proxy: the tag names which pass gave up, not
+// what the user saw. A pass that gives up having rendered nothing kills the
+// process silently, and a boundary that trusts the tag stays silent with it.
+//
+// The watermark is a monotonic counter rather than a flag for two reasons.
+// Order-independence: a boundary captures the count immediately before the
+// fallible call and compares after, so the answer is specific to THAT call and
+// an unrelated diagnostic rendered earlier in the same compile cannot launder
+// an internal failure into "already reported". Unforgeability: because the
+// count only ever rises, "already reported" can be earned by reporting and
+// never taken back by a later caller resetting a flag.
+//
+// The count advances on EMIT regardless of where the bytes go. Where they go is
+// the embedder's policy (see the sink above): production writes to stderr, a
+// capture sink swallows them, the unit-test build discards them. Making the
+// count sink-dependent would let a test embedder turn a reported failure back
+// into a silent one.
+
+var rendered_flush_count: std.atomic.Value(u64) = .init(0);
+
+/// How many diagnostic emissions this process has performed. Monotonic; only
+/// ever compared against an earlier reading of itself, never against an
+/// absolute value.
+pub fn renderedFlushCount() u64 {
+    return rendered_flush_count.load(.acquire);
+}
+
+/// Record that diagnostic bytes were emitted. Released after the bytes are
+/// written so an observer that sees the higher count also sees the output.
+fn noteRenderedFlush() void {
+    _ = rendered_flush_count.fetchAdd(1, .release);
+}
+
+/// Advance the watermark for a diagnostic that legitimately reached the user
+/// through a channel other than the stderr sink. The only such channel is
+/// `--error-format=json`, which writes the canonical Error IR to stdout so a
+/// tool can consume it; the human answer to "was the user told?" is the same
+/// either way, and a boundary must not read a format choice as silence.
+pub fn noteRenderedFlushForNonStderrSink() void {
+    noteRenderedFlush();
+}
+
 /// Emit already-rendered diagnostic text to the embedder's error stream,
 /// preserving capture-sink allocation failures for callers that must not hide
 /// infrastructure errors.
@@ -303,14 +375,20 @@ var diagnostic_stderr_enabled: bool = !builtin.is_test;
 /// emitter (`compiler.emitDiagnostics`, the stdlib-dir resolver, the memory-
 /// manager-adapter resolver) routes through so none of them hardwire
 /// `std.debug.print` to the global stderr.
+///
+/// Also the point where the rendered-diagnostic watermark advances. An empty
+/// emission does not advance it — a caller that wrote nothing has told the user
+/// nothing — and neither does a capture sink that failed to accept the bytes.
 pub fn emitStderrChecked(bytes: []const u8) std.mem.Allocator.Error!void {
     if (diagnostic_stderr_capture) |capture| {
         try capture.list.appendSlice(capture.allocator, bytes);
+        if (bytes.len > 0) noteRenderedFlush();
         return;
     }
     if (diagnostic_stderr_enabled) {
         std.debug.print("{s}", .{bytes});
     }
+    if (bytes.len > 0) noteRenderedFlush();
 }
 
 /// Emit diagnostic text through `emitStderrChecked`, discarding capture-sink

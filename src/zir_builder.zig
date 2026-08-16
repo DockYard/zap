@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ir = @import("ir.zig");
+const diagnostics = @import("diagnostics.zig");
 const elision = @import("memory/elision.zig");
 const progress_mod = @import("progress.zig");
 const zap_symbol_table = @import("zap_symbol_table.zig");
@@ -663,6 +664,31 @@ fn mapMainReturnType(zig_type: ir.ZigType) BuildError!u32 {
     };
 }
 
+/// Describe a function as the declaration an internal emit failure happened
+/// inside, for the CLI boundary's last-resort report.
+///
+/// `ir.Function` stores `debug_line`/`debug_column` zero-based because that is
+/// what DWARF wants (`IrBuilder.zeroBasedSourceCoordinate` converts on the way
+/// in), while every coordinate a user reads — and `ast.SourceSpan` — is
+/// one-based. The conversion back happens HERE, once, so nothing downstream has
+/// to know which convention the producer used.
+///
+/// A function with no `debug_source_path` is synthesized (a protocol vtable, a
+/// monomorphization) and has no source location at all. It is named without one
+/// rather than given a fabricated 1:1, which would be inventing provenance.
+fn declarationAttribution(func: ir.Function) diagnostics.DeclarationAttribution {
+    const source_path = func.debug_source_path orelse return .{
+        .declaration_name = func.name,
+    };
+
+    return .{
+        .declaration_name = func.name,
+        .source_path = source_path,
+        .line = func.debug_line + 1,
+        .column = func.debug_column + 1,
+    };
+}
+
 /// Compare two Zap module names treating `.` and `_` as equivalent
 /// separators. `ir.Function.struct_name` carries the underscore-mangled
 /// form (`Zest_Runner`) while protocol-vtable instance defs carry the
@@ -1113,6 +1139,16 @@ pub const ZirDriver = struct {
     progress: ?*progress_mod.Reporter = null,
     /// Struct currently being emitted (e.g., "IO", "Zest_Case"). Null when emitting root.
     current_emit_struct: ?[]const u8 = null,
+    /// Where the CLI boundary should say an internal emit failure happened.
+    ///
+    /// An emit failure surfaces at `main` as a bare error value with no span of
+    /// its own, and the boundary that has to report it has no idea which
+    /// declaration was being lowered. Only this driver knows. When a caller
+    /// supplies a slot, the per-function failure paths fill it in on the way out
+    /// so the last-resort report can name the declaration and its source
+    /// location instead of just the error kind. Borrowed from the caller for the
+    /// duration of the build; the driver owns none of it.
+    failure_attribution_slot: ?*?diagnostics.DeclarationAttribution = null,
 
     const ValueRef = union(enum) {
         /// Already-materialized ZIR instruction ref
@@ -4663,6 +4699,7 @@ pub const ZirDriver = struct {
                         self.reuse_backed_tuple_locals.clearRetainingCapacity();
                         self.emitFunction(func) catch |err| {
                             std.log.err("ZIR emit failed for function {s}: {s}", .{ func.name, @errorName(err) });
+                            self.recordFailureAttribution(func);
                             return err;
                         };
                     }
@@ -4905,6 +4942,7 @@ pub const ZirDriver = struct {
                 self.reuse_backed_tuple_locals.clearRetainingCapacity();
                 self.emitFunction(func) catch |err| {
                     std.log.err("ZIR emit failed for function {s}: {s}", .{ func.name, @errorName(err) });
+                    self.recordFailureAttribution(func);
                     return err;
                 };
             }
@@ -6387,6 +6425,22 @@ pub const ZirDriver = struct {
             .atom,
             => unreachable, // handled by mapReturnType
         }
+    }
+
+    /// Record `func` as the declaration an internal emit failure happened
+    /// inside, for the CLI boundary's last-resort report.
+    ///
+    /// Called from the per-function failure paths on the way out. Only the
+    /// OUTERMOST such path gets to write: a nested emission that failed inside a
+    /// callee's lowering would otherwise overwrite the enclosing declaration the
+    /// user actually wrote with a synthesized inner one. First writer wins is
+    /// wrong for the same reason in reverse, so the rule is deliberately "the
+    /// innermost site writes first and later sites do not overwrite" — the
+    /// innermost site is the most specific true statement about where it broke.
+    fn recordFailureAttribution(self: *ZirDriver, func: ir.Function) void {
+        const slot = self.failure_attribution_slot orelse return;
+        if (slot.* != null) return;
+        slot.* = declarationAttribution(func);
     }
 
     fn emitFunction(self: *ZirDriver, func: ir.Function) !void {
@@ -13371,6 +13425,12 @@ pub fn buildAndInject(
     /// or a builder run that emitted no functions); the driver
     /// still records mappings, but they are discarded.
     out_symbol_table: ?*?[]u8,
+    /// When non-null, receives the declaration being lowered at the moment an
+    /// internal emit failure happened, so the CLI boundary that reports the
+    /// failure can name it. Forwarded to `ZirDriver.failure_attribution_slot`;
+    /// written only on failure and left untouched on success. `null` means the
+    /// caller will not report a location.
+    out_failure_attribution: ?*?diagnostics.DeclarationAttribution,
 ) BuildError!void {
     // Register the runtime struct if a path was provided.
     if (progress) |reporter| reporter.stage("ZIR: registering runtime", .{});
@@ -13394,6 +13454,7 @@ pub fn buildAndInject(
     driver.compilation_ctx = compilation_ctx;
     driver.progress = progress;
     driver.arithmetic_overflow_traps = arithmetic_overflow_traps;
+    driver.failure_attribution_slot = out_failure_attribution;
 
     driver.buildProgram(program) catch |err| {
         driver.deinit(); // destroy builder on error path
@@ -13454,6 +13515,9 @@ pub fn buildAndInjectSelected(
     /// the merged result. `null` means the caller does not want a
     /// table (e.g. lib/obj outputs that have no sidecar).
     out_symbol_table: ?*?[]u8,
+    /// Where an internal emit failure happened (see `buildAndInject`).
+    /// Forwarded to `ZirDriver.failure_attribution_slot`.
+    out_failure_attribution: ?*?diagnostics.DeclarationAttribution,
 ) BuildError!void {
     var driver = try ZirDriver.init(allocator);
     driver.lib_mode = lib_mode;
@@ -13471,6 +13535,7 @@ pub fn buildAndInjectSelected(
     driver.arithmetic_overflow_traps = arithmetic_overflow_traps;
     driver.selected_structs = selected_structs;
     driver.selected_emit_root = include_root;
+    driver.failure_attribution_slot = out_failure_attribution;
 
     driver.buildProgram(program) catch |err| {
         driver.deinit();

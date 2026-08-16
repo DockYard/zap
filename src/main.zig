@@ -7853,14 +7853,17 @@ fn writeManifestCacheMetadata(
 /// exact cwd-relative `zap-out/`+`.zap-cache/` behavior. The script
 /// path passes `.layout = .{ .script = .{ .base_dir = <tmp> } }` so
 /// nothing is ever written next to the user's file.
-/// True when `err` is a front-end compile failure that ALREADY emitted a
-/// user-facing diagnostic (parse / collect / macro / desugar / typecheck / HIR
-/// / IR). Such errors are the user's code being wrong — NOT a compiler bug — so
-/// they must propagate as-is (the diagnostic is already on screen) and never be
+/// True when `err` is a front-end compile failure whose CONTRACT is that a
+/// user-facing diagnostic was emitted (parse / collect / macro / desugar /
+/// typecheck / HIR / IR). Such errors describe the user's code being wrong — NOT
+/// a compiler bug — so when the contract held they propagate as-is and are never
 /// re-reported as an ICE. Every OTHER error (`OutOfMemory`, link/system
-/// failures, the incremental-graph internal-invariant violations, any
-/// unexpected error) is a genuine internal failure that `compileAndLinkOrIce`
-/// routes through the structured ICE path.
+/// failures, the incremental-graph internal-invariant violations, any unexpected
+/// error) is a genuine internal failure.
+///
+/// This predicate answers only "which pass gave up, and does that pass claim to
+/// report its own failures?". It is NOT evidence that anything reached the user;
+/// see `compileFailureDisposition`, which is the only thing callers should ask.
 fn isUserDiagnosedCompileError(err: anyerror) bool {
     return switch (err) {
         error.ParseFailed,
@@ -7876,23 +7879,73 @@ fn isUserDiagnosedCompileError(err: anyerror) bool {
     };
 }
 
-/// `compileAndLink`, but any INTERNAL failure (anything that is not a
-/// user-diagnosed front-end error per `isUserDiagnosedCompileError`) is lowered
-/// into a structured `domain=ice` diagnostic and the process exits — instead of
-/// a bare `error: OutOfMemory` + Zig stack trace escaping `main` (Phase 4.b:
-/// "nothing internal ever reaches the user as a bare string"). A user-diagnosed
-/// error propagates unchanged (its diagnostic is already shown). `ice_code` is
-/// the stable `Z9xxx` band code identifying the call site.
+/// What a CLI boundary owes the user for a compile failure.
+const CompileFailureDisposition = enum {
+    /// The failure is already on screen; exit without adding anything.
+    already_reported,
+    /// Nobody told the user, or what they were told was about something else.
+    /// The boundary must report this itself, as an internal compiler error.
+    internal_compiler_error,
+};
+
+/// Decide what a boundary owes the user, from the canonical fact rather than a
+/// proxy for it.
+///
+/// The canonical fact is `diagnostics_rendered`: whether a diagnostic was
+/// actually emitted during the fallible call. Callers obtain it by capturing
+/// `diagnostics.renderedFlushCount()` immediately before the call and comparing
+/// after, so an unrelated diagnostic rendered earlier in the same compile cannot
+/// launder an internal failure into "already reported".
+///
+/// An unreported failure is ALWAYS an internal compiler error, no matter how
+/// user-facing its tag looks. `error.TypeCheckFailed` is a claim about which
+/// pass gave up, not proof the type checker said anything; a pass that returns
+/// it having rendered nothing has killed the process silently, and the boundary
+/// has to say so rather than trust the tag. The error kind only ever gets to
+/// SUPPRESS a second report, never to authorize silence.
+fn compileFailureDisposition(err: anyerror, diagnostics_rendered: bool) CompileFailureDisposition {
+    if (!diagnostics_rendered) return .internal_compiler_error;
+    return if (isUserDiagnosedCompileError(err))
+        .already_reported
+    else
+        .internal_compiler_error;
+}
+
+/// `compileAndLink`, but a failure the user was never told about is lowered into
+/// a structured `domain=ice` diagnostic and the process exits — instead of a
+/// bare `error: OutOfMemory` + Zig stack trace escaping `main`, or (worse) a
+/// silent exit (Phase 4.b: "nothing internal ever reaches the user as a bare
+/// string"). A failure that DID reach the user propagates unchanged. `ice_code`
+/// is the stable `Z9xxx` band code identifying the call site.
+///
+/// This is the single boundary that emits the last-resort report. Inner failure
+/// sites record what they know (see `failure_attribution`) and return the error;
+/// they never report it themselves, or this boundary would have no way to tell
+/// an already-reported internal failure from an unrelated diagnostic.
 fn compileAndLinkOrIce(
     allocator: std.mem.Allocator,
     alloc: std.mem.Allocator,
     ice_code: []const u8,
     inputs: CompileAndLinkInputs,
 ) !BuildArtifact {
-    return compileAndLink(allocator, alloc, inputs) catch |err| {
-        if (isUserDiagnosedCompileError(err)) return err;
-        try compiler.emitIceFromError(alloc, "compile_and_link", ice_code, "code generation / link failed", err);
-        std.process.exit(1);
+    var failure_attribution: ?zap.diagnostics.DeclarationAttribution = null;
+    const rendered_before = zap.diagnostics.renderedFlushCount();
+    return compileAndLink(allocator, alloc, inputs, &failure_attribution) catch |err| {
+        const rendered = zap.diagnostics.renderedFlushCount() > rendered_before;
+        switch (compileFailureDisposition(err, rendered)) {
+            .already_reported => return err,
+            .internal_compiler_error => {
+                try compiler.emitIceFromError(
+                    alloc,
+                    "compile_and_link",
+                    ice_code,
+                    "code generation / link failed",
+                    err,
+                    failure_attribution,
+                );
+                std.process.exit(1);
+            },
+        }
     };
 }
 
@@ -7955,10 +8008,16 @@ fn prepareRequiredOutputCacheDirs(
     try prepareRequiredOutputCacheDirsWithCreator(&creator, backend_cache_dir, out_dir);
 }
 
+/// `out_failure_attribution`, when non-null, receives the declaration being
+/// lowered at the moment an internal failure happened, so `compileAndLinkOrIce`
+/// can name it in the last-resort report. Written only on the failure paths that
+/// have a declaration in hand; left untouched otherwise, which the boundary
+/// renders as "no location" rather than inventing one.
 fn compileAndLink(
     allocator: std.mem.Allocator,
     alloc: std.mem.Allocator,
     inputs: CompileAndLinkInputs,
+    out_failure_attribution: ?*?zap.diagnostics.DeclarationAttribution,
 ) !BuildArtifact {
     const builder = zap.builder;
     const config = inputs.config;
@@ -8357,6 +8416,7 @@ fn compileAndLink(
     // Use per-file pipeline for import-driven discovery, legacy pipeline for glob
     var frontend_node = ScopedProgressNode.start(progress, compile_parent_node, "Frontend compile");
     defer frontend_node.deinit();
+    const rendered_before_frontend = zap.diagnostics.renderedFlushCount();
     var result = compileProjectFrontend(alloc, inputs.source_units, .{
         .show_progress = progress != null,
         .progress = progress,
@@ -8372,10 +8432,15 @@ fn compileAndLink(
         .declared_caps = resolved_manager.declared_caps,
         .spawn_manager_resolver = spawn_manager_accumulator.resolver(),
     }) catch |err| {
-        if (isUserDiagnosedCompileError(err)) {
-            std.process.exit(1);
+        // Exit quietly only when the front end actually rendered something for
+        // THIS failure. A front end that returned a user-facing error tag having
+        // printed nothing has died silently; propagating instead lets
+        // `compileAndLinkOrIce` report it as the internal failure it is.
+        const rendered = zap.diagnostics.renderedFlushCount() > rendered_before_frontend;
+        switch (compileFailureDisposition(err, rendered)) {
+            .already_reported => std.process.exit(1),
+            .internal_compiler_error => return err,
         }
-        return err;
     };
     frontend_node.succeed();
 
@@ -8457,6 +8522,7 @@ fn compileAndLink(
     const has_generated_executable_startup_prologue = hasGeneratedExecutableStartupPrologue(config.kind);
     var backend_node = ScopedProgressNode.start(progress, compile_parent_node, "ZIR/backend/link");
     defer backend_node.deinit();
+    var backend_failure_attribution: ?zap.diagnostics.DeclarationAttribution = null;
     zir_backend.compile(alloc, result.ir_program, .{
         .zig_lib_dir = zig_lib_dir,
         .cache_dir = backend_cache_dir,
@@ -8532,14 +8598,22 @@ fn compileAndLink(
         // `-Dframe-pointers=on|off` CLI flag flows through the same
         // resolution so the user override actually reaches codegen.
         .frame_pointer_policy = zir_backend.FramePointerPolicy.fromOptional(debug_info_resolution.frame_pointers),
+        // Where an internal emit failure happened, for the last-resort report at
+        // `compileAndLinkOrIce`. Only the ZIR builder knows which declaration it
+        // was lowering; without this the boundary can say a compile failed but
+        // not where, which is the difference between a filable bug report and a
+        // shrug.
+        .failure_attribution = &backend_failure_attribution,
     }) catch |err| {
-        // stderr writer removed in 0.16. The error name discriminates
-        // EmitFailed (Zap-side ZIR builder failures) from
-        // CompilationFailed (Sema/AIR/LLVM diagnostics that already
-        // printed their own message), which is genuinely useful when
-        // the compile path is silently dropping diagnostics.
-        std.debug.print("Error: compilation failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
+        // Report nothing here. This site knows the error kind but not whether
+        // anything reached the user, and `error.CompilationFailed` (Sema/AIR/LLVM
+        // diagnostics that printed themselves) is indistinguishable from
+        // `error.EmitFailed` (a Zap-side ZIR builder failure that printed
+        // nothing) by tag alone -- deciding from the tag here is exactly the
+        // defect. Hand the boundary the error plus what we learned about where it
+        // happened and let it consult the render watermark.
+        if (out_failure_attribution) |slot| slot.* = backend_failure_attribution;
+        return err;
     };
     backend_node.succeed();
 

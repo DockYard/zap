@@ -11856,6 +11856,13 @@ fn emitDiagnostics(diag_engine: *zap.DiagnosticEngine, alloc: std.mem.Allocator)
             defer alloc.free(json_text);
             writeStdoutAll(json_text);
             writeStdoutAll("\n");
+            // JSON goes to stdout and so bypasses the stderr sink where the
+            // rendered-diagnostic watermark normally advances. Advance it here
+            // too: a CLI boundary asking "did anything reach the user?" must get
+            // the same answer under `--error-format=json` as under text, or
+            // selecting a machine-readable format would silently convert
+            // reported failures into internal compiler errors.
+            zap.diagnostics.noteRenderedFlushForNonStderrSink();
         },
     }
 
@@ -11883,20 +11890,61 @@ pub fn emitIce(alloc: std.mem.Allocator, pass: []const u8, code: []const u8, mes
     try emitDiagnostics(&engine, alloc);
 }
 
+/// Render the message text for an internal compiler failure: the context the
+/// failure happened in, the declaration it happened inside when that is known,
+/// and the exact error value.
+///
+/// `attribution` is what makes an otherwise-unactionable internal failure
+/// reportable. Without it a user sees only "code generation / link failed:
+/// EmitFailed" and has nowhere to start; with it they see which declaration and
+/// which line. A declaration with no source of its own (a synthesized vtable, a
+/// specialization) is named without a location rather than given a fabricated
+/// one. Caller owns the returned slice.
+pub fn internalErrorMessage(
+    alloc: std.mem.Allocator,
+    context: []const u8,
+    err: anyerror,
+    attribution: ?zap.diagnostics.DeclarationAttribution,
+) std.mem.Allocator.Error![]u8 {
+    const where = attribution orelse {
+        return std.fmt.allocPrint(alloc, "{s}: {s}", .{ context, @errorName(err) });
+    };
+
+    if (where.source_path) |source_path| {
+        return std.fmt.allocPrint(alloc, "{s} in `{s}` ({s}:{d}:{d}): {s}", .{
+            context,
+            where.declaration_name,
+            source_path,
+            where.line,
+            where.column,
+            @errorName(err),
+        });
+    }
+
+    return std.fmt.allocPrint(alloc, "{s} in `{s}`: {s}", .{
+        context,
+        where.declaration_name,
+        @errorName(err),
+    });
+}
+
 /// Map an internal error value to a structured ICE and emit it (Phase 4.b).
 /// Convenience wrapper over `emitIce` that derives the message from
 /// `@errorName(err)`, so a `catch |err| compiler.emitIceFromError(alloc, pass,
-/// code, err)` site replaces a bare `std.debug.print("...: {}", .{err})` escape
-/// with the canonical ICE report. The error is preserved in the message so the
-/// repro carries the exact failure kind (e.g. `OutOfMemory`).
+/// code, err, attribution)` site replaces a bare `std.debug.print("...: {}",
+/// .{err})` escape with the canonical ICE report. The error is preserved in the
+/// message so the repro carries the exact failure kind (e.g. `OutOfMemory`), and
+/// `attribution` names the declaration being processed when the failure happened
+/// (null when the failing pass had no declaration in hand).
 pub fn emitIceFromError(
     alloc: std.mem.Allocator,
     pass: []const u8,
     code: []const u8,
     context: []const u8,
     err: anyerror,
+    attribution: ?zap.diagnostics.DeclarationAttribution,
 ) std.mem.Allocator.Error!void {
-    const message = try std.fmt.allocPrint(alloc, "{s}: {s}", .{ context, @errorName(err) });
+    const message = try internalErrorMessage(alloc, context, err, attribution);
     defer alloc.free(message);
     try emitIce(alloc, pass, code, message);
 }

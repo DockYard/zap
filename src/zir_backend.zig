@@ -371,6 +371,18 @@ pub const CompileOptions = struct {
     /// check a release mode may drop. A build that wants it off must
     /// say so.
     stack_check_policy: StackCheckPolicy = .on,
+    /// Where to record the declaration being lowered when an internal ZIR
+    /// emit failure happens.
+    ///
+    /// An emit failure reaches the CLI as a bare error value with no span of
+    /// its own; the boundary that has to report it knows the error kind but
+    /// not which declaration was in flight. Only the ZIR driver knows that.
+    /// Supplying a slot here is what turns "code generation / link failed:
+    /// EmitFailed" into a report that names a function and a source line.
+    /// Borrowed for the duration of the call; written only on failure and
+    /// left untouched otherwise, so the boundary renders "no location"
+    /// rather than inventing one. `null` — the default — opts out.
+    failure_attribution: ?*?diagnostics.DeclarationAttribution = null,
 };
 
 /// Per-mode debug-info policy. Mirrors the fork's `DebugInfoPolicy`
@@ -854,6 +866,7 @@ pub fn injectAndUpdate(allocator: std.mem.Allocator, program: ir.Program, ctx: *
         options.progress,
         arithmeticOverflowTrapsForMode(options.optimize_mode),
         out_sym_ptr,
+        options.failure_attribution,
     );
 
     // Run Sema + codegen + link.
@@ -1137,6 +1150,7 @@ pub fn injectPreparedAndUpdate(allocator: std.mem.Allocator, program: ir.Program
         options.progress,
         arithmeticOverflowTrapsForMode(options.optimize_mode),
         out_sym_ptr,
+        options.failure_attribution,
     ) catch |inject_err| {
         return abortPreparedUpdateAfterFailure(ctx, .zir_injection, inject_err);
     };
@@ -1201,6 +1215,7 @@ pub fn injectPreparedSelectedAndUpdate(
         struct_names,
         include_root,
         out_sym_ptr,
+        options.failure_attribution,
     ) catch |inject_err| {
         return abortPreparedUpdateAfterFailure(ctx, .selected_zir_injection, inject_err);
     };
