@@ -6709,36 +6709,56 @@ pub const IrBuilder = struct {
 
     /// True when a `==`/`!=` operand is a value shape Zig's own `==`
     /// cannot compare correctly, so the comparison must route through the
-    /// structural `zap_runtime.valuesEqual` helper. Two distinct failures
-    /// are covered: a TUPLE, which Zig's `==` refuses outright, and a LIST
-    /// or MAP, which lowers to a cell pointer, so Zig's `==` compiles but
-    /// answers cell IDENTITY instead of contents — the silent wrong answer.
+    /// structural `zap_runtime.valuesEqual` helper. This includes values Zig
+    /// refuses to compare (tuples, structs, and payload unions) and ARC
+    /// collections whose Zig representation is a cell pointer, where `==`
+    /// would silently answer cell identity instead of value equality.
     ///
-    /// Checks the IR builder's recorded local ZigType first (populated for
-    /// most locals during lowering), then falls back to the HIR
-    /// expression's TypeId in the type store.
+    /// Canonical HIR `TypeId` identity is authoritative. The expression TypeId
+    /// on synthesized pin/repeated-bind guards is deliberately `UNKNOWN`, but
+    /// the operand local inherits the scrutinee or binding's real TypeId through
+    /// `local_hir_types`. The post-lowering ZigType is consulted only after both
+    /// semantic sources because `.struct_ref` is intentionally lossy: it can
+    /// represent a struct, declared union, applied nominal type, or opaque type.
     fn operandNeedsStructuralEquality(
         self: *const IrBuilder,
         operand_local: LocalId,
         operand_type_id: types_mod.TypeId,
     ) bool {
+        if (self.type_store) |store| {
+            if (self.local_hir_types.get(operand_local)) |local_type_id| {
+                if (typeIdNeedsStructuralEquality(store, local_type_id)) return true;
+            }
+            if (typeIdNeedsStructuralEquality(store, operand_type_id)) return true;
+        }
         if (self.known_local_types.get(operand_local)) |local_type| {
             if (zigTypeNeedsStructuralEquality(local_type)) return true;
         }
-        const store = self.type_store orelse return false;
-        if (operand_type_id >= store.types.items.len) return false;
-        return switch (store.getType(operand_type_id)) {
-            .tuple, .list, .map => true,
+        return false;
+    }
+
+    fn typeIdNeedsStructuralEquality(store: *const types_mod.TypeStore, type_id: types_mod.TypeId) bool {
+        if (type_id >= store.types.items.len) return false;
+        return switch (store.getType(type_id)) {
+            .tuple, .list, .map, .struct_type, .tagged_union => true,
+            .applied => |applied| typeIdNeedsStructuralEquality(store, applied.base),
+            .union_type => |union_type| switch (classifyUnionRepresentation(store, union_type.members)) {
+                .optional => |payload_type_id| typeIdNeedsStructuralEquality(store, payload_type_id),
+                .tagged_tuple => true,
+                .general => false,
+            },
             else => false,
         };
     }
 
-    /// The `ZigType` half of `operandNeedsStructuralEquality`. An optional
-    /// is unwrapped because `?[]const T` still holds a cell pointer, and
-    /// `valuesEqual` compares null-ness before recursing into the payload.
+    /// The representation fallback for `operandNeedsStructuralEquality`.
+    /// `.tagged_union` is authoritative because that ZigType is emitted only
+    /// for represented structural tagged-tuple unions. `.struct_ref` is never
+    /// classified here because its nominal meaning is ambiguous without the
+    /// canonical TypeId sidecar.
     fn zigTypeNeedsStructuralEquality(zig_type: ZigType) bool {
         return switch (zig_type) {
-            .tuple, .list, .map => true,
+            .tuple, .list, .map, .tagged_union => true,
             .optional => |payload| zigTypeNeedsStructuralEquality(payload.*),
             else => false,
         };
@@ -21107,6 +21127,44 @@ fn typeIdToZigType(type_id: types_mod.TypeId) TypeWalkError!ZigType {
     return typeIdToZigTypeWithStore(type_id, null);
 }
 
+const UnionRepresentation = union(enum) {
+    optional: types_mod.TypeId,
+    tagged_tuple,
+    general,
+};
+
+/// Classifies a structural TypeStore union by the representation contract used
+/// by IR lowering. Keeping this decision in one helper prevents equality
+/// routing and type lowering from disagreeing about whether a union is an
+/// optional, a represented tagged-tuple sum, or the still-erased general case.
+fn classifyUnionRepresentation(
+    type_store: *const types_mod.TypeStore,
+    members: []const types_mod.TypeId,
+) UnionRepresentation {
+    var nil_count: usize = 0;
+    var non_nil_member: ?types_mod.TypeId = null;
+    var non_nil_count: usize = 0;
+    for (members) |member_type_id| {
+        if (member_type_id == types_mod.TypeStore.NIL) {
+            nil_count += 1;
+        } else {
+            non_nil_count += 1;
+            non_nil_member = member_type_id;
+        }
+    }
+    if (nil_count == 1 and non_nil_count == 1) {
+        return .{ .optional = non_nil_member.? };
+    }
+
+    if (members.len == 0) return .general;
+    for (members) |member_id| {
+        if (member_id >= type_store.types.items.len) return .general;
+        const member = type_store.getType(member_id);
+        if (member != .tuple or member.tuple.tag == null) return .general;
+    }
+    return .tagged_tuple;
+}
+
 /// The synthesized Zig type name for a structural TAGGED-TUPLE union —
 /// a `.union_type` whose every member is a tuple type carrying a literal
 /// atom tag (`{:continue, s} | {:close, Atom, s}`, the Server verdict
@@ -21116,10 +21174,9 @@ fn typeIdToZigType(type_id: types_mod.TypeId) TypeWalkError!ZigType {
 fn taggedTupleUnionDefName(allocator: std.mem.Allocator, type_store: *const types_mod.TypeStore, type_id: types_mod.TypeId) !?[]const u8 {
     const typ = type_store.getType(type_id);
     if (typ != .union_type) return null;
-    if (typ.union_type.members.len == 0) return null;
-    for (typ.union_type.members) |member_id| {
-        const member = type_store.getType(member_id);
-        if (member != .tuple or member.tuple.tag == null) return null;
+    switch (classifyUnionRepresentation(type_store, typ.union_type.members)) {
+        .tagged_tuple => {},
+        else => return null,
     }
     return try std.fmt.allocPrint(allocator, "ZapTaggedUnion_{d}", .{type_id});
 }
@@ -21257,55 +21314,29 @@ fn typeIdToZigTypeWithStoreBudgeted(
                             // A union lowers to a Zig optional (`?T`) ONLY when
                             // it is a GENUINE nullable union — exactly one NIL
                             // member plus exactly one non-NIL member (`T | nil`).
-                            // The optional IS the correct representation for a
-                            // nullable single type, but applying it to ANY
-                            // two-member union is a type-soundness hole: for a
-                            // union of two non-nil members (e.g. `i64 | String`)
-                            // the earlier code kept only the LAST member and
-                            // lowered to `?String`, silently erasing the other
-                            // member's discriminant and applying nil-ness
-                            // semantics to a value that is never null
-                            // (IR-3--01). Count NIL vs non-NIL members
-                            // explicitly and require exactly one of each,
-                            // mirroring the authoritative `saw_payload and
-                            // saw_nil` invariant in `findOptionalUnionTypeId`.
-                            // Every other union configuration — two non-nil
-                            // members, three-plus members with or without nil —
-                            // takes the general path so each variant keeps its
-                            // own runtime identity (today `.any`/`anytype`;
-                            // long-term a real tagged sum-type lowering).
-                            var nil_count: usize = 0;
-                            var non_nil_member: ?types_mod.TypeId = null;
-                            var non_nil_count: usize = 0;
-                            for (ut.members) |member_type_id| {
-                                if (member_type_id == types_mod.TypeStore.NIL) {
-                                    nil_count += 1;
-                                } else {
-                                    non_nil_count += 1;
-                                    non_nil_member = member_type_id;
-                                }
+                            // Every structural tagged-tuple union lowers to its
+                            // synthesized named sum type. All other unions keep
+                            // the existing erased `.any` representation. The
+                            // shared classifier is also consumed by equality
+                            // routing, so the two decisions cannot drift.
+                            switch (classifyUnionRepresentation(ts, ut.members)) {
+                                .optional => |inner| {
+                                    var inner_zig_owner: ?ZigType = try typeIdToZigTypeWithStoreBudgeted(inner, type_store, budget);
+                                    errdefer if (inner_zig_owner) |inner_zig| {
+                                        deinitConstructedZigType(ts.allocator, inner_zig);
+                                    };
+                                    const inner_ptr = try ts.allocator.create(ZigType);
+                                    errdefer ts.allocator.destroy(inner_ptr);
+                                    inner_ptr.* = inner_zig_owner.?;
+                                    inner_zig_owner = null;
+                                    return .{ .optional = inner_ptr };
+                                },
+                                .tagged_tuple => {
+                                    const def_name = (try taggedTupleUnionDefName(ts.allocator, ts, type_id)).?;
+                                    return .{ .tagged_union = def_name };
+                                },
+                                .general => return .any,
                             }
-                            if (nil_count == 1 and non_nil_count == 1) {
-                                const inner = non_nil_member.?;
-                                var inner_zig_owner: ?ZigType = try typeIdToZigTypeWithStoreBudgeted(inner, type_store, budget);
-                                errdefer if (inner_zig_owner) |inner_zig| {
-                                    deinitConstructedZigType(ts.allocator, inner_zig);
-                                };
-                                const inner_ptr = try ts.allocator.create(ZigType);
-                                errdefer ts.allocator.destroy(inner_ptr);
-                                inner_ptr.* = inner_zig_owner.?;
-                                inner_zig_owner = null;
-                                return .{ .optional = inner_ptr };
-                            }
-                            // A structural TAGGED-TUPLE union (the Server
-                            // verdict shape) lowers to its synthesized named
-                            // tagged union — the "real tagged sum-type
-                            // lowering" this fallback always promised.
-                            if (try taggedTupleUnionDefName(ts.allocator, ts, type_id)) |def_name| {
-                                return .{ .tagged_union = def_name };
-                            }
-                            // General union types → anytype
-                            return .any;
                         },
                         .protocol_constraint => |pc| {
                             // Lower a protocol existential to the runtime
