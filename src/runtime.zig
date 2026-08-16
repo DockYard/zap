@@ -14724,6 +14724,23 @@ pub fn List(comptime T: type) type {
             return true;
         }
 
+        fn semanticHash(list: ?*const Self, seed: u64) u64 {
+            const view = View.fromOptional(list);
+            var state = Wyhash.hashU32(seed ^ LIST_HASH_DOMAIN, view.len);
+            var index: u32 = 0;
+            while (index < view.len) : (index += 1) {
+                const element_seed = Wyhash.hashU32(
+                    seed ^ LIST_ELEMENT_HASH_DOMAIN,
+                    index,
+                );
+                state = Wyhash.hashU64(
+                    state,
+                    valueHashSeeded(element_seed, view.slotAtConst(index).*),
+                );
+            }
+            return state;
+        }
+
         /// True when any element equals `value`.
         pub fn contains(vec: ?*const Self, value: T) bool {
             const view = View.fromOptional(vec);
@@ -21914,9 +21931,11 @@ fn listElementValue(comptime Element: type, value: anytype) Element {
 /// hold a `List(Term)`), but a heterogeneous container holding the `Term`
 /// (e.g. `Map(atom, Term)`) still has to retain/release/clone the boxed
 /// cell when the container itself is shared/dropped — and it does NOT know
-/// the concrete cell type. The vtable supplies the three lifecycle
-/// operations monomorphised for the boxed cell, exactly mirroring
-/// `ProtocolBoxVTableHeader` for boxed existentials.
+/// the concrete cell type. Equality and hashing also have to recover that
+/// concrete type so erased aggregates preserve the same value semantics as
+/// their typed cells. The vtable supplies all five operations monomorphised
+/// for the boxed cell, exactly mirroring `ProtocolBoxVTableHeader` for boxed
+/// existentials.
 ///
 /// Every slot is the cell type's own manager-aware method, so a single
 /// indirect call does the right thing under every reclamation model:
@@ -21941,6 +21960,17 @@ pub const TermAggregateVTable = extern struct {
     /// no refcount, so a second owner must own its own buffer). Returns the
     /// erased clone pointer.
     clone: *const fn (cell: ?*const anyopaque) callconv(.c) ?*const anyopaque,
+
+    /// Compare two cells of this exact concrete collection type by value.
+    /// `Term.eql` verifies the vtable witnesses match before calling this slot.
+    equals: *const fn (
+        left: ?*const anyopaque,
+        right: ?*const anyopaque,
+    ) callconv(.c) bool,
+
+    /// Hash this cell's semantic value using a caller-supplied seed. Equal
+    /// sentinel and allocated-empty views must produce the same result.
+    hash: *const fn (cell: ?*const anyopaque, seed: u64) callconv(.c) u64,
 };
 
 /// A `Term` payload for a boxed inline-header collection cell: the erased
@@ -21973,10 +22003,27 @@ fn TermVTableHolder(comptime Cell: type) type {
         fn cloneAdapter(cell: ?*const anyopaque) callconv(.c) ?*const anyopaque {
             return @as(?*const anyopaque, @ptrCast(Cell.cloneForShare(@as(?*const Cell, @ptrCast(@alignCast(cell))))));
         }
+        fn equalsAdapter(
+            left: ?*const anyopaque,
+            right: ?*const anyopaque,
+        ) callconv(.c) bool {
+            return Cell.equals(
+                @as(?*const Cell, @ptrCast(@alignCast(left))),
+                @as(?*const Cell, @ptrCast(@alignCast(right))),
+            );
+        }
+        fn hashAdapter(cell: ?*const anyopaque, seed: u64) callconv(.c) u64 {
+            return Cell.semanticHash(
+                @as(?*const Cell, @ptrCast(@alignCast(cell))),
+                seed,
+            );
+        }
         const vtable = TermAggregateVTable{
             .retain = retainAdapter,
             .release = releaseAdapter,
             .clone = cloneAdapter,
+            .equals = equalsAdapter,
+            .hash = hashAdapter,
         };
     };
 }
@@ -22245,11 +22292,8 @@ pub const Term = union(enum) {
             .bool_val => a.bool_val == b.bool_val,
             .atom => a.atom == b.atom,
             .nil => true,
-            // Boxed collections compare by cell identity (same buffer
-            // pointer), matching the pre-box `?*const anyopaque` semantics:
-            // two distinct cells are never `eql` even if structurally equal.
-            .list => a.list.data_ptr == b.list.data_ptr,
-            .map => a.map.data_ptr == b.map.data_ptr,
+            .list => aggregateBoxesEqual(a.list, b.list),
+            .map => aggregateBoxesEqual(a.map, b.map),
             .tuple => blk: {
                 if (a.tuple.len != b.tuple.len) break :blk false;
                 for (a.tuple, b.tuple) |ea, eb| {
@@ -22260,35 +22304,58 @@ pub const Term = union(enum) {
         };
     }
 
-    /// FNV-1a hash seed for Term values. Used by `Map(K, Term)` to
-    /// hash heterogeneous values when atoms-as-keys still need stable
-    /// hashing of the value type for collision resolution diagnostics.
+    /// Hash a `Term` by semantic value. The fixed public seed makes this
+    /// stable within the runtime API; `Map(Term, V)` uses `hashSeeded`
+    /// directly so each map retains its independently randomized key domain.
     pub fn hash(self: Term) u32 {
+        return @truncate(hashSeeded(TERM_PUBLIC_HASH_SEED, self));
+    }
+
+    fn aggregateBoxesEqual(left: TermBox, right: TermBox) bool {
+        // The shared vtable address is the canonical concrete-cell-type
+        // witness. Never cast the right erased pointer through the left
+        // adapter unless those witnesses agree.
+        if (left.vtable != right.vtable) return false;
+        const vtable = left.vtable orelse {
+            // A null vtable is only valid for the fully empty raw box used by
+            // lifecycle walkers; two such boxes denote the same empty value.
+            return left.data_ptr == null and right.data_ptr == null;
+        };
+        return vtable.equals(left.data_ptr, right.data_ptr);
+    }
+
+    fn aggregateBoxHash(seed: u64, box: TermBox) u64 {
+        const vtable = box.vtable orelse return Wyhash.hashU64(seed, 0);
+        return vtable.hash(box.data_ptr, seed);
+    }
+
+    fn hashSeeded(seed: u64, self: Term) u64 {
+        const tag_seed = Wyhash.hashU32(
+            seed ^ TERM_TAG_HASH_DOMAIN,
+            @intFromEnum(std.meta.activeTag(self)),
+        );
         return switch (self) {
-            .int => |v| @truncate(@as(u64, @bitCast(v))),
-            .float => |v| @truncate(@as(u64, @bitCast(v))),
-            .str => |v| blk: {
-                var h: u32 = 2166136261;
-                for (v) |byte| {
-                    h ^= byte;
-                    h *%= 16777619;
+            .int => |value| valueHashSeeded(tag_seed, value),
+            .float => |value| valueHashSeeded(tag_seed, value),
+            .str => |value| Wyhash.hashBytes(tag_seed, value),
+            .bool_val => |value| Wyhash.hashU32(tag_seed, @intFromBool(value)),
+            .atom => |value| Wyhash.hashU32(tag_seed, value),
+            .nil => Wyhash.hashU64(tag_seed, 0),
+            .list => |box| aggregateBoxHash(tag_seed, box),
+            .map => |box| aggregateBoxHash(tag_seed, box),
+            .tuple => |elements| blk: {
+                var state = Wyhash.hashU64(tag_seed, elements.len);
+                for (elements, 0..) |element, index| {
+                    const element_seed = Wyhash.hashU64(
+                        tag_seed ^ TERM_SEQUENCE_ELEMENT_HASH_DOMAIN,
+                        index,
+                    );
+                    state = Wyhash.hashU64(
+                        state,
+                        hashSeeded(element_seed, element),
+                    );
                 }
-                break :blk h;
-            },
-            .bool_val => |v| if (v) @as(u32, 1) else @as(u32, 0),
-            .atom => |v| v,
-            .nil => 0,
-            // Hash the boxed cell by its buffer identity (consistent with the
-            // `Map(K, Term)` key hasher), matching `eql`'s identity semantics.
-            .list => |box| @truncate(@intFromPtr(box.data_ptr)),
-            .map => |box| @truncate(@intFromPtr(box.data_ptr)),
-            .tuple => |elems| blk: {
-                var h: u32 = 2166136261;
-                for (elems) |elem| {
-                    h ^= hash(elem);
-                    h *%= 16777619;
-                }
-                break :blk h;
+                break :blk state;
             },
         };
     }
@@ -22422,6 +22489,140 @@ const Wyhash = struct {
         };
     }
 };
+
+// Domain separators for semantic value hashing. They keep distinct runtime
+// shapes from sharing attacker-selectable hash inputs while preserving the
+// sole required contract: valuesEqual(a, b) implies identical seeded hashes.
+const TERM_PUBLIC_HASH_SEED: u64 = 0x5a41_5054_4552_4d31;
+const TERM_TAG_HASH_DOMAIN: u64 = 0xa7f4_398d_21c6_b05e;
+const TERM_SEQUENCE_ELEMENT_HASH_DOMAIN: u64 = 0x7429_69db_2f1e_8ca3;
+const LIST_HASH_DOMAIN: u64 = 0x4c49_5354_5f48_4153;
+const LIST_ELEMENT_HASH_DOMAIN: u64 = 0xd0b6_8ae1_9754_23cf;
+const MAP_HASH_DOMAIN: u64 = 0x4d41_505f_4841_5348;
+const MAP_KEY_HASH_DOMAIN: u64 = 0x22af_68c1_e394_57bd;
+const MAP_VALUE_HASH_DOMAIN: u64 = 0x934d_1f76_50ab_c2e8;
+const MAP_ENTRY_HASH_DOMAIN: u64 = 0x619e_43b7_ad08_f52c;
+const MAP_NONLINEAR_HASH_DOMAIN: u64 = 0xe83a_25d9_74c1_60bf;
+const STRUCT_HASH_DOMAIN: u64 = 0x5354_5255_4354_0001;
+const STRUCT_FIELD_HASH_DOMAIN: u64 = 0x6a20_df85_3bc4_197e;
+const UNION_HASH_DOMAIN: u64 = 0x554e_494f_4e00_0001;
+const UNION_PAYLOAD_HASH_DOMAIN: u64 = 0xb819_72e4_5d30_a6cf;
+const OPTIONAL_HASH_DOMAIN: u64 = 0x4f50_5449_4f4e_414c;
+const SEQUENCE_HASH_DOMAIN: u64 = 0x5345_5155_454e_4345;
+const SEQUENCE_ELEMENT_HASH_DOMAIN: u64 = 0x1d76_a9e3_c850_42bf;
+const POINTER_HASH_DOMAIN: u64 = 0x504f_494e_5445_5201;
+
+fn floatHashSeeded(seed: u64, value: anytype) u64 {
+    const FloatType = @TypeOf(value);
+    // Zap equality follows IEEE numeric equality, where +0.0 == -0.0.
+    // Canonicalize both encodings before hashing so equal zero keys probe the
+    // same Map bucket. NaNs are never equal, so preserving their payload bits
+    // does not impose an equality-contract obligation.
+    if (value == 0) return Wyhash.hashU64(seed, 0);
+
+    const Unsigned = std.meta.Int(.unsigned, @bitSizeOf(FloatType));
+    const bits: Unsigned = @bitCast(value);
+    if (@bitSizeOf(FloatType) <= 64) {
+        return Wyhash.hashU64(seed, @intCast(bits));
+    }
+
+    const byte_len = (@bitSizeOf(FloatType) + 7) / 8;
+    var bytes: [byte_len]u8 = undefined;
+    std.mem.writeInt(Unsigned, &bytes, bits, .little);
+    return Wyhash.hashBytes(seed, &bytes);
+}
+
+/// Hash a value with the exact recursive semantics of `valuesEqual`.
+/// Collection pointers delegate to their view-based semantic hash before the
+/// generic optional/pointer cases, so sentinel-empty and allocated-empty
+/// cells agree just as they do under equality.
+fn valueHashSeeded(seed: u64, value: anytype) u64 {
+    const Value = @TypeOf(value);
+    if (Value == []const u8) return Wyhash.hashBytes(seed, value);
+    if (Value == Term) return Term.hashSeeded(seed, value);
+    if (comptime ArcRuntime.valuePointsToInlineHeaderCell(Value)) {
+        return inlineHeaderCellType(Value).semanticHash(value, seed);
+    }
+
+    return switch (@typeInfo(Value)) {
+        .bool => Wyhash.hashU32(seed, @intFromBool(value)),
+        .int, .comptime_int => Wyhash.hash(seed, value),
+        .float => floatHashSeeded(seed, value),
+        .comptime_float => floatHashSeeded(seed, @as(f64, value)),
+        .@"enum" => valueHashSeeded(seed, @intFromEnum(value)),
+        .error_set => Wyhash.hash(seed, @intFromError(value)),
+        .pointer => |pointer_info| pointer: {
+            var state = Wyhash.hashU64(seed ^ POINTER_HASH_DOMAIN, @intFromEnum(pointer_info.size));
+            if (pointer_info.size == .slice) {
+                state = Wyhash.hashU64(state, value.len);
+                break :pointer Wyhash.hashU64(state, @intFromPtr(value.ptr));
+            }
+            break :pointer Wyhash.hashU64(state, @intFromPtr(value));
+        },
+        .@"struct" => |struct_info| structural: {
+            var state = Wyhash.hashU64(seed ^ STRUCT_HASH_DOMAIN, struct_info.fields.len);
+            inline for (struct_info.fields, 0..) |field, index| {
+                const field_seed = Wyhash.hashU64(
+                    seed ^ STRUCT_FIELD_HASH_DOMAIN,
+                    @intCast(index),
+                );
+                state = Wyhash.hashU64(
+                    state,
+                    valueHashSeeded(field_seed, @field(value, field.name)),
+                );
+            }
+            break :structural state;
+        },
+        .@"union" => |union_info| tagged: {
+            if (union_info.tag_type == null) {
+                @compileError("valueHashSeeded: untagged union " ++ @typeName(Value) ++
+                    " has no hashable active payload");
+            }
+            const active_tag = std.meta.activeTag(value);
+            const state = valueHashSeeded(seed ^ UNION_HASH_DOMAIN, @intFromEnum(active_tag));
+            break :tagged switch (active_tag) {
+                inline else => |tag| Wyhash.hashU64(
+                    state,
+                    valueHashSeeded(
+                        seed ^ UNION_PAYLOAD_HASH_DOMAIN,
+                        @field(value, @tagName(tag)),
+                    ),
+                ),
+            };
+        },
+        .optional => optional: {
+            var state = Wyhash.hashU64(seed ^ OPTIONAL_HASH_DOMAIN, @intFromBool(value != null));
+            if (value) |payload| {
+                state = Wyhash.hashU64(state, valueHashSeeded(seed, payload));
+            }
+            break :optional state;
+        },
+        .array => sequence: {
+            var state = Wyhash.hashU64(seed ^ SEQUENCE_HASH_DOMAIN, value.len);
+            for (value, 0..) |element, index| {
+                const element_seed = Wyhash.hashU64(
+                    seed ^ SEQUENCE_ELEMENT_HASH_DOMAIN,
+                    index,
+                );
+                state = Wyhash.hashU64(state, valueHashSeeded(element_seed, element));
+            }
+            break :sequence state;
+        },
+        .vector => |vector_info| sequence: {
+            var state = Wyhash.hashU64(seed ^ SEQUENCE_HASH_DOMAIN, vector_info.len);
+            inline for (0..vector_info.len) |index| {
+                const element_seed = Wyhash.hashU64(
+                    seed ^ SEQUENCE_ELEMENT_HASH_DOMAIN,
+                    index,
+                );
+                state = Wyhash.hashU64(state, valueHashSeeded(element_seed, value[index]));
+            }
+            break :sequence state;
+        },
+        .void, .null => Wyhash.hashU64(seed, 0),
+        else => @compileError("valueHashSeeded: unsupported value type " ++ @typeName(Value)),
+    };
+}
 
 // ============================================================
 // Dense Map constants. Layout described in
@@ -22700,6 +22901,43 @@ pub fn Map(comptime K: type, comptime V: type) type {
                 if (!valuesEqual(left_entry.value, right_entry.value)) return false;
             }
             return true;
+        }
+
+        fn semanticHash(map: ?*const Self, seed: u64) u64 {
+            const view = View.fromOptional(map);
+            var sum: u64 = 0;
+            var nonlinear_sum: u64 = 0;
+            var xor_accumulator: u64 = 0;
+            var index: u32 = 0;
+            while (index < view.len) : (index += 1) {
+                const entry = view.entryAtConst(index);
+                const key_hash = valueHashSeeded(
+                    seed ^ MAP_KEY_HASH_DOMAIN,
+                    entry.key,
+                );
+                const value_hash = valueHashSeeded(
+                    seed ^ MAP_VALUE_HASH_DOMAIN,
+                    entry.value,
+                );
+                const entry_hash = Wyhash.hashU64(
+                    key_hash ^ MAP_ENTRY_HASH_DOMAIN,
+                    value_hash,
+                );
+                sum +%= entry_hash;
+                nonlinear_sum +%= Wyhash.hashU64(
+                    entry_hash ^ MAP_NONLINEAR_HASH_DOMAIN,
+                    entry_hash,
+                );
+                xor_accumulator ^= entry_hash;
+            }
+
+            // All three accumulators are commutative, so insertion order never
+            // changes the result. Their independent combinations avoid the
+            // cancellation weaknesses of using a lone xor or sum accumulator.
+            var state = Wyhash.hashU32(seed ^ MAP_HASH_DOMAIN, view.len);
+            state = Wyhash.hashU64(state, sum);
+            state = Wyhash.hashU64(state, nonlinear_sum);
+            return Wyhash.hashU64(state, xor_accumulator);
         }
 
         pub fn empty() ?*const Self {
@@ -24047,24 +24285,8 @@ pub fn Map(comptime K: type, comptime V: type) type {
             };
         }
 
-        fn hashTerm(seed: u64, t: Term) u64 {
-            return switch (t) {
-                .int => |v| Wyhash.hashU64(seed, @bitCast(v)),
-                .float => |v| Wyhash.hashU64(seed, @bitCast(v)),
-                .str => |v| Wyhash.hashBytes(seed, v),
-                .bool_val => |v| Wyhash.hashU32(seed, if (v) 1 else 0),
-                .atom => |v| Wyhash.hashU32(seed, v),
-                .nil => Wyhash.hashU64(seed, 0),
-                .list => |box| Wyhash.hashU64(seed, @intFromPtr(box.data_ptr)),
-                .map => |box| Wyhash.hashU64(seed, @intFromPtr(box.data_ptr)),
-                .tuple => |elems| blk: {
-                    var h: u64 = seed;
-                    for (elems) |elem| {
-                        h ^= hashTerm(h, elem);
-                    }
-                    break :blk h;
-                },
-            };
+        fn hashTerm(seed: u64, term: Term) u64 {
+            return Term.hashSeeded(seed, term);
         }
 
         // -------------------------------------------------------------------
