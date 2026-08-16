@@ -404,6 +404,127 @@ pub struct PatternMatchingTest {
     test("a passing equality with a passing guard still selects the pinned row") {
       assert(guarded_pin_literal(101, 101) == :first)
     }
+
+    # R2-F3, constructor successor. A literal row needs no successor, so
+    # the four cells above cannot tell a continuation that carries the row
+    # apart from one that also builds what the row destructures. Answering
+    # with the payload binding closes that gap.
+    test("a passing equality with a failed guard still destructures an intervening constructor row") {
+      assert(guarded_pin_constructor({9, 4}, 5, {9, 4}) == 4)
+    }
+
+    test("a failing equality still destructures the constructor row") {
+      assert(guarded_pin_constructor({1, 1}, 5, {9, 6}) == 6)
+    }
+
+    test("a passing equality with a failed guard and no constructor match reports the wildcard") {
+      assert(guarded_pin_constructor({7, 4}, 5, {7, 4}) == 0)
+    }
+
+    test("a passing equality with a passing guard still selects the pinned constructor row") {
+      assert(guarded_pin_constructor({9, 4}, 101, {9, 4}) == 1)
+    }
+
+    test("a failing equality with no constructor match reports the wildcard") {
+      assert(guarded_pin_constructor({1, 1}, 5, {8, 6}) == 0)
+    }
+
+    # The same fallthrough with a LIST pin, so the equality it re-evaluates
+    # compares heap aggregates and its operands are borrowed rather than
+    # copied.
+    test("a passing aggregate equality with a failed guard falls through to the later row") {
+      assert(guarded_pin_list([9, 4], 5, [9, 4]) == :second)
+    }
+
+    test("a failing aggregate equality still reaches the later row") {
+      assert(guarded_pin_list([1], 5, [9, 6]) == :second)
+    }
+
+    test("a passing aggregate equality with a failed guard and no later match reports the wildcard") {
+      assert(guarded_pin_list([7, 4], 5, [7, 4]) == :neither)
+    }
+
+    test("a passing aggregate equality with a passing guard selects the pinned row") {
+      assert(guarded_pin_list([9, 4], 101, [9, 4]) == :first)
+    }
+  }
+
+  describe("an equality-constrained row survives a decomposing rule (P0-07 INV-4)") {
+    # A tuple, map, or cons row decomposes the scrutinee into sub-columns.
+    # An equality-constrained row sharing that column constrains the whole
+    # scrutinee, so the decomposed matrix has nowhere to carry it -- and
+    # dropping it makes the pinned row unreachable. Each shape is asserted
+    # in both directions: the pinned row must win when the equality holds
+    # and the decomposing row does not match, and the decomposing row must
+    # still win when it does.
+    test("a tuple row does not consume the pinned row that follows it") {
+      assert(tuple_then_pin({1, 2}, {1, 2}) == :pinned)
+    }
+
+    test("a tuple row still wins when it matches first") {
+      assert(tuple_then_pin({1, 2}, {9, 2}) == :decomposed)
+    }
+
+    test("a tuple row and a pin that both miss report the wildcard") {
+      assert(tuple_then_pin({1, 2}, {8, 2}) == :neither)
+    }
+
+    test("a map row does not consume the pinned row that follows it") {
+      assert(map_then_pin(%{a: 1}, %{a: 1}) == :pinned)
+    }
+
+    test("a map row still wins when it matches first") {
+      assert(map_then_pin(%{a: 1}, %{a: 9}) == :decomposed)
+    }
+
+    test("a map row and a pin that both miss report the wildcard") {
+      assert(map_then_pin(%{a: 1}, %{a: 8}) == :neither)
+    }
+
+    test("a cons row does not consume the pinned row that follows it") {
+      assert(cons_then_pin([1, 2], [1, 2]) == :pinned)
+    }
+
+    test("a cons row still wins when it matches first") {
+      assert(cons_then_pin([1, 2], [9, 2]) == :decomposed)
+    }
+
+    test("a cons row and a pin that both miss report the wildcard") {
+      assert(cons_then_pin([1, 2], [8, 2]) == :neither)
+    }
+
+    # The reverse order. The pinned row comes first here, so it is the
+    # column's own first constructor -- a dispatch that lets any later
+    # cons row claim the whole column inverts source order and tests the
+    # cons row first.
+    test("a pinned row that precedes a cons row is tested first") {
+      assert(pin_then_cons([9, 4], [9, 4]) == :pinned)
+    }
+
+    test("a cons row that follows a failed pin still matches") {
+      assert(pin_then_cons([1], [9, 6]) == :decomposed)
+    }
+
+    test("a failed pin and an unmatched cons row report the wildcard") {
+      assert(pin_then_cons([1], [8, 6]) == :neither)
+    }
+
+    # The non-decomposing switch rules must keep working unchanged.
+    test("a literal row does not consume the pinned row that follows it") {
+      assert(literal_then_pin(7, 7) == :pinned)
+    }
+
+    test("a literal row still wins when it matches first") {
+      assert(literal_then_pin(7, 9) == :decomposed)
+    }
+
+    test("an atom row does not consume the pinned row that follows it") {
+      assert(atom_then_pin(:blue, :blue) == :pinned)
+    }
+
+    test("an atom row still wins when it matches first") {
+      assert(atom_then_pin(:blue, :red) == :decomposed)
+    }
   }
 
   describe("same-clause pin in a multi-clause function head (P0-07 regression guard)") {
@@ -783,6 +904,91 @@ pub struct PatternMatchingTest {
     case supplied {
       ^expected if expected > 100 -> :first
       5 -> :second
+      _ -> :neither
+    }
+  }
+
+  # INV-4 (constructor successor, R2-F3): the same shape as
+  # guarded_pin_literal, except the row between the pinned row and the
+  # wildcard is a CONSTRUCTOR. Reaching it takes more than carrying the
+  # row into the guard-failure continuation -- its payload successor has
+  # to be built too. The answer is the payload binding itself, so a
+  # continuation that keeps the row but drops its successor cannot
+  # produce the expected value by accident.
+  fn guarded_pin_constructor(expected :: {i64, i64}, limit :: i64, supplied :: {i64, i64}) -> i64 {
+    case supplied {
+      ^expected if limit > 100 -> 1
+      {9, second} -> second
+      _ -> 0
+    }
+  }
+
+  # The pinned value is a LIST, so the synthesized equality compares two
+  # heap aggregates instead of two scalars, and the row that follows it
+  # decomposes the same scrutinee the equality constrains as a whole.
+  fn guarded_pin_list(expected :: [i64], limit :: i64, supplied :: [i64]) -> Atom {
+    case supplied {
+      ^expected if limit > 100 -> :first
+      [9 | _rest] -> :second
+      _ -> :neither
+    }
+  }
+
+  # An equality-constrained occurrence constrains the WHOLE scrutinee, so
+  # it cannot be carried through a rule that decomposes that scrutinee
+  # into sub-columns: the decomposed matrix has no column left to hold
+  # it. Each pair below puts such a row on the far side of a decomposing
+  # rule -- tuple, map, and list-cons -- in both orders, so a decision
+  # tree that discharges the equality only when it happens to come first
+  # cannot pass them.
+  fn tuple_then_pin(expected :: {i64, i64}, supplied :: {i64, i64}) -> Atom {
+    case supplied {
+      {9, _second} -> :decomposed
+      ^expected -> :pinned
+      _ -> :neither
+    }
+  }
+
+  fn map_then_pin(expected :: %{Atom => i64}, supplied :: %{Atom => i64}) -> Atom {
+    case supplied {
+      %{a: 9} -> :decomposed
+      ^expected -> :pinned
+      _ -> :neither
+    }
+  }
+
+  fn cons_then_pin(expected :: [i64], supplied :: [i64]) -> Atom {
+    case supplied {
+      [9 | _rest] -> :decomposed
+      ^expected -> :pinned
+      _ -> :neither
+    }
+  }
+
+  fn pin_then_cons(expected :: [i64], supplied :: [i64]) -> Atom {
+    case supplied {
+      ^expected -> :pinned
+      [9 | _rest] -> :decomposed
+      _ -> :neither
+    }
+  }
+
+  # The two rules that do NOT decompose -- the literal and atom switches
+  # -- already leave a non-matching row's column intact in their default
+  # arm, so they must keep answering correctly once the decomposing rules
+  # are fixed. These pin the exemption rather than the defect.
+  fn literal_then_pin(expected :: i64, supplied :: i64) -> Atom {
+    case supplied {
+      9 -> :decomposed
+      ^expected -> :pinned
+      _ -> :neither
+    }
+  }
+
+  fn atom_then_pin(expected :: Atom, supplied :: Atom) -> Atom {
+    case supplied {
+      :red -> :decomposed
+      ^expected -> :pinned
       _ -> :neither
     }
   }
