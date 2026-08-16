@@ -1415,14 +1415,22 @@ pub const ProtocolBox = extern struct {
 /// named carrier.
 pub const EmptyTuple = struct {};
 
+fn isByteSliceType(comptime Value: type) bool {
+    return switch (@typeInfo(Value)) {
+        .pointer => |pointer_info| pointer_info.size == .slice and
+            pointer_info.child == u8,
+        else => false,
+    };
+}
+
 /// Structural value equality for Zap `==` / `!=` on every operand Zig's
 /// own `==` cannot compare correctly. Zig's `==` rejects aggregate types
 /// outright, and a flat bytewise compare is wrong for any element that
 /// carries a pointer (a `String` is a `[]const u8` slice; a nested
 /// container is a cell pointer), so equality must recurse structurally:
 ///
-///   * `String` (`[]const u8`) compares by CONTENT (`std.mem.eql`),
-///     matching every other string-equality site in the runtime and
+///   * String-shaped byte slices (`[]const u8` and `[]u8`) compare by
+///     CONTENT (`std.mem.eql`), matching every other string-equality site and
 ///     the `.string_eq` binop lowering.
 ///   * A `Term` compares via `Term.eql`.
 ///   * An inline-header collection cell (`List(T)`, `Map(K, V)`) compares
@@ -1459,7 +1467,7 @@ pub const EmptyTuple = struct {};
 /// the field-by-field recursion is well-formed.
 pub fn valuesEqual(a: anytype, b: anytype) bool {
     const A = @TypeOf(a);
-    if (A == []const u8) return std.mem.eql(u8, a, b);
+    if (comptime isByteSliceType(A)) return std.mem.eql(u8, a, b);
     if (A == Term) return Term.eql(a, b);
     // Checked before the `.optional` / `.pointer` arms below, which would
     // otherwise compare the cell POINTER: for a collection cell the null
@@ -22231,10 +22239,11 @@ pub const Term = union(enum) {
 
     /// Recover an inline-header collection cell pointer of static type `T`
     /// (satisfying `termPointsToInlineHeaderCell`) from a boxed `.list`/`.map`
-    /// `Term`. Returns `default` if the variant does not match the requested
-    /// cell kind. The boxed `data_ptr` is reinterpreted back to the concrete
-    /// `*const Cell`; a `null` `data_ptr` (empty-collection sentinel) yields a
-    /// `null` optional or `default` for a non-optional target.
+    /// `Term`. Returns `default` unless both the variant and the canonical
+    /// concrete-cell vtable witness match the requested type. Only then is the
+    /// boxed `data_ptr` reinterpreted back to `*const Cell`; a `null` data
+    /// pointer (empty-collection sentinel) yields a null optional or `default`
+    /// for a non-optional target.
     fn termCellFromBox(comptime T: type, t: Term, default: T) T {
         const Cell = inlineHeaderCellType(T);
         const want_map = comptime termCellIsMap(Cell);
@@ -22244,6 +22253,7 @@ pub const Term = union(enum) {
             }
             break :blk if (t == .list) t.list else return default;
         };
+        if (box.vtable != termVTableFor(Cell)) return default;
         if (@typeInfo(T) == .optional) {
             const raw = box.data_ptr orelse return null;
             return @as(*const Cell, @ptrCast(@alignCast(raw)));
@@ -22479,10 +22489,8 @@ const Wyhash = struct {
             },
             .comptime_int => hashU64(seed, @intCast(value)),
             .bool => hashInt(seed, @intFromBool(value)),
-            .pointer => |ptr_info| blk: {
-                if (ptr_info.size == .slice and ptr_info.child == u8) {
-                    break :blk hashBytes(seed, value);
-                }
+            .pointer => blk: {
+                if (comptime isByteSliceType(T)) break :blk hashBytes(seed, value);
                 break :blk hashU64(seed, @intCast(@intFromPtr(value)));
             },
             else => @compileError("wyhash.hash: unsupported key type " ++ @typeName(T)),
@@ -22538,7 +22546,7 @@ fn floatHashSeeded(seed: u64, value: anytype) u64 {
 /// cells agree just as they do under equality.
 fn valueHashSeeded(seed: u64, value: anytype) u64 {
     const Value = @TypeOf(value);
-    if (Value == []const u8) return Wyhash.hashBytes(seed, value);
+    if (comptime isByteSliceType(Value)) return Wyhash.hashBytes(seed, value);
     if (Value == Term) return Term.hashSeeded(seed, value);
     if (comptime ArcRuntime.valuePointsToInlineHeaderCell(Value)) {
         return inlineHeaderCellType(Value).semanticHash(value, seed);
@@ -24274,13 +24282,9 @@ pub fn Map(comptime K: type, comptime V: type) type {
 
         inline fn keysEqual(a: K, b: K) bool {
             if (K == Term) return Term.eql(a, b);
-            const ti = @typeInfo(K);
-            return switch (ti) {
-                .int, .comptime_int, .bool => a == b,
-                .pointer => |p| if (p.size == .slice and p.child == u8)
-                    std.mem.eql(u8, a, b)
-                else
-                    a == b,
+            if (comptime isByteSliceType(K)) return std.mem.eql(u8, a, b);
+            return switch (@typeInfo(K)) {
+                .int, .comptime_int, .bool, .pointer => a == b,
                 else => @compileError("Map: unsupported key type " ++ @typeName(K)),
             };
         }
