@@ -13267,6 +13267,72 @@ test "P0-07 a repeated bind's equality guard carries the repeat's span" {
     try std.testing.expectEqual(repeat_span, rhs.span);
 }
 
+test "P0-07 a fresh bind's stored scrutinee carries the binding occurrence's span" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const value_name = try interner.intern("x");
+
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var type_store = try types_mod.TypeStore.init(std.testing.allocator, &interner);
+    defer type_store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    defer builder.deinit();
+
+    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+    const canonical_binding = try graph.createBinding(
+        value_name,
+        binding_scope,
+        .pattern_bind,
+        makeHirTestMeta().span,
+    );
+
+    // Where `x` was written. The scrutinee the bind decision stores from
+    // is synthesized and has no position of its own, so it must take the
+    // position of the occurrence that motivated it rather than report
+    // byte zero of a file the binding never appeared in.
+    const bind_span = ast.SourceSpan{
+        .start = 73,
+        .end = 74,
+        .line = 11,
+        .col = 7,
+        .source_id = 3,
+    };
+    const bind_pattern = ast.Pattern{ .bind = .{
+        .meta = .{ .span = bind_span },
+        .name = value_name,
+    } };
+    try graph.recordPatternOccurrence(&bind_pattern, .{ .fresh_bind = canonical_binding });
+    const compiled = (try builder.compilePattern(&bind_pattern)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(compiled.* == .fresh_bind);
+
+    const row_patterns = [_]?*const MatchPattern{compiled};
+    const rows = [_]PatternRow{
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+    };
+    var next_id: u32 = 50;
+    var bound = BoundScrutinees.init(allocator);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    const decision = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = &rows, .column_count = 1 },
+        &.{0},
+        &next_id,
+        &bound,
+    );
+
+    try std.testing.expect(decision.* == .bind);
+    const source = decision.bind.source;
+    try std.testing.expect(source.kind == .scrutinee_get);
+    try std.testing.expectEqual(bind_span, source.span);
+}
+
 test "P0-07 assignment destructure enforces repeated-bind equality" {
     // NOTE: a lexical pin in assignment-LHS position (`{a, ^expected} =
     // pair`) does not PARSE today — the surface fails closed at the
