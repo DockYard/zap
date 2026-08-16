@@ -5446,9 +5446,14 @@ fn deepTuplePattern(
     allocator: Allocator,
     depth: u32,
     bind_name: ast.StringId,
+    span: ast.SourceSpan,
 ) !*const hir.MatchPattern {
     var current = try allocator.create(hir.MatchPattern);
-    current.* = .{ .fresh_bind = .{ .name = bind_name, .binding_id = 0 } };
+    current.* = .{ .fresh_bind = .{
+        .name = bind_name,
+        .binding_id = 0,
+        .span = span,
+    } };
     for (0..depth) |_| {
         const elements = try allocator.alloc(*const hir.MatchPattern, 1);
         elements[0] = current;
@@ -6267,7 +6272,7 @@ test "monomorphizer reports deep pattern local type recording budget exhaustion"
 
     const span = ast.SourceSpan{ .start = 51, .end = 52 };
     const scrutinee = try testExpr(alloc, .{ .int_lit = 1 }, TypeStore.I64, span);
-    const pattern = try deepTuplePattern(alloc, MAX_HIR_STRUCTURE_DEPTH + 2, bind_name);
+    const pattern = try deepTuplePattern(alloc, MAX_HIR_STRUCTURE_DEPTH + 2, bind_name, span);
     const bindings = try alloc.alloc(hir.CaseBinding, 1);
     bindings[0] = .{
         .binding_id = 0,

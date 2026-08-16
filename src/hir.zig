@@ -894,6 +894,7 @@ pub const PinLoadNode = struct {
 pub const PatternBinding = struct {
     name: ast.StringId,
     binding_id: scope_mod.BindingId,
+    span: ast.SourceSpan,
 };
 
 /// An equality-constrained occurrence: one that does not bind a fresh
@@ -1392,7 +1393,7 @@ fn stripColumnAndRecurse(
         scrutinee_expr.* = .{
             .kind = .{ .scrutinee_get = scrutinee_ids[0] },
             .type_id = types_mod.TypeStore.UNKNOWN,
-            .span = .{ .start = 0, .end = 0 },
+            .span = binding.span,
         };
         const d = try allocator.create(Decision);
         d.* = .{
@@ -6161,6 +6162,7 @@ pub const HirBuilder = struct {
                         .fresh_bind = .{
                             .name = bind.name,
                             .binding_id = binding_id,
+                            .span = bind.meta.span,
                         },
                     }),
                     .repeated_bind => |binding_id| try self.create(MatchPattern, .{
@@ -11959,6 +11961,7 @@ fn makeHirDeepMatchTuple(
     current.* = .{ .fresh_bind = .{
         .name = name,
         .binding_id = binding_id,
+        .span = makeHirTestMeta().span,
     } };
     for (0..depth) |_| {
         const elements = try allocator.alloc(*const MatchPattern, 1);
@@ -12771,6 +12774,7 @@ test "P0-07 case storage allocation ignores repeated binds and lexical pins" {
     const fresh = MatchPattern{ .fresh_bind = .{
         .name = value_name,
         .binding_id = canonical_binding,
+        .span = makeHirTestMeta().span,
     } };
     const repeated = MatchPattern{ .repeated_bind = .{
         .name = value_name,
