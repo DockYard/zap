@@ -31165,6 +31165,66 @@ test "P0-07 Map Term keys hash equal signed zeros identically" {
     );
 }
 
+test "P0-07 boxed Term maps hash mutable byte-slice keys by contents" {
+    const MutableStringMap = Map([]u8, i64);
+    const TermKeyMap = Map(Term, i64);
+
+    var left_key = [_]u8{ 'p', 'i', 'n' };
+    var right_key = [_]u8{ 'p', 'i', 'n' };
+
+    var left: ?*const MutableStringMap = MutableStringMap.empty();
+    defer MutableStringMap.release(left);
+    left = MutableStringMap.put(left, left_key[0..], 7) orelse
+        @panic("left mutable-string map insert failed");
+
+    var right: ?*const MutableStringMap = MutableStringMap.empty();
+    defer MutableStringMap.release(right);
+    right = MutableStringMap.put(right, right_key[0..], 7) orelse
+        @panic("right mutable-string map insert failed");
+
+    const left_term = Term.from(left);
+    const right_term = Term.from(right);
+    try std.testing.expect(Term.eql(left_term, right_term));
+    try std.testing.expectEqual(Term.hash(left_term), Term.hash(right_term));
+
+    var lookup: ?*const TermKeyMap = TermKeyMap.empty();
+    defer TermKeyMap.release(lookup);
+    lookup = TermKeyMap.put(lookup, left_term, 23) orelse
+        @panic("mutable-string aggregate key insert failed");
+    try std.testing.expectEqual(
+        @as(i64, 23),
+        TermKeyMap.get(lookup, right_term, -1),
+    );
+}
+
+test "P0-07 Term aggregate extraction rejects mismatched concrete cell types" {
+    const ListTerm = List(Term);
+    const ListI64 = List(i64);
+    const MapU32Term = Map(u32, Term);
+    const MapU32I64 = Map(u32, i64);
+
+    var term_list: ?*const ListTerm = ListTerm.new_empty(1) orelse
+        @panic("Term list allocation failed");
+    defer ListTerm.release(term_list);
+    term_list = ListTerm.push(term_list, Term.from(@as(i64, 5))) orelse
+        @panic("Term list push failed");
+
+    const boxed_list = Term.from(term_list);
+    try std.testing.expect(
+        Term.to(?*const ListI64, boxed_list, null) == null,
+    );
+
+    var term_map: ?*const MapU32Term = MapU32Term.empty();
+    defer MapU32Term.release(term_map);
+    term_map = MapU32Term.put(term_map, 1, Term.from(@as(i64, 9))) orelse
+        @panic("Term map insert failed");
+
+    const boxed_map = Term.from(term_map);
+    try std.testing.expect(
+        Term.to(?*const MapU32I64, boxed_map, null) == null,
+    );
+}
+
 test "Term boxing a List into Map(K, Term) keeps the cell alive and frees it once (runtime-3--02 ownership)" {
     // Ownership/refcount correctness under the host REFCOUNTED model: a List
     // value stored into a heterogeneous `Map(atom, Term)` must be retained by
