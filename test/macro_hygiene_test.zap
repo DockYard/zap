@@ -21,6 +21,16 @@ pub struct MacroHygieneTest {
     }
   }
 
+  # Splices a caller-supplied block through an expansion without introducing
+  # any binding of its own, so whatever the block binds is purely the
+  # caller's. Expanding it twice puts two same-named caller bindings in the
+  # graph, each in its own lexical scope.
+  pub macro sibling_binder(_label :: Expr, body :: Expr) -> Expr {
+    quote {
+      unquote(body)
+    }
+  }
+
   describe("a macro-introduced pin with no caller-site binding of the same name") {
     test("denies a value unequal to the macro's own binding") {
       assert(gate_without_caller_collision(99) == :macro_deny)
@@ -89,6 +99,50 @@ pub struct MacroHygieneTest {
   describe("the assignment-binder shape reached across a file boundary") {
     test("the shipping Kernel or macro reads back its own binding") {
       assert(gate_cross_file_binder() == true)
+    }
+  }
+
+  # Two sibling expansions of one macro, each binding the SAME name from
+  # caller-supplied source. The bindings live in unrelated lexical scopes, so
+  # neither expansion may see the other's binding. Hygiene refines resolution
+  # among bindings that are lexically in scope; it never reaches across a
+  # scope chain to a binding that is not.
+  describe("sibling expansions that each bind the same caller-supplied name") {
+    test("the first expansion reads back its own binding") {
+      assert(sibling_user_binder_first() == 42)
+    }
+
+    test("the second expansion reads back its own binding") {
+      assert(sibling_user_binder_second() == 7)
+    }
+  }
+
+  # The same property stated through Zest itself: a `test` body is a macro
+  # argument, so two sibling bodies binding one name are two sibling
+  # expansions binding one name.
+  describe("sibling test bodies that each bind the same name") {
+    test("the first body reads back its own binding") {
+      shared_binding_name = 42
+      assert(shared_binding_name == 42)
+    }
+
+    test("the second body reads back its own binding") {
+      shared_binding_name = 7
+      assert(shared_binding_name == 7)
+    }
+  }
+
+  fn sibling_user_binder_first() -> i64 {
+    sibling_binder("first") {
+      accumulated_total = 42
+      accumulated_total
+    }
+  }
+
+  fn sibling_user_binder_second() -> i64 {
+    sibling_binder("second") {
+      accumulated_total = 7
+      accumulated_total
     }
   }
 
