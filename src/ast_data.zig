@@ -1540,15 +1540,42 @@ const TemporaryCtValueList = struct {
         return .{ .allocator = allocator, .store = store };
     }
 
+    fn initExactCapacity(
+        allocator: Allocator,
+        store: *AllocationStore,
+        capacity: usize,
+    ) Allocator.Error!TemporaryCtValueList {
+        var result = init(allocator, store);
+        errdefer result.deinit();
+        try result.values.ensureTotalCapacityPrecise(allocator, capacity);
+        return result;
+    }
+
     fn append(self: *TemporaryCtValueList, value: CtValue) Allocator.Error!void {
         errdefer deinitTemporaryCtValue(self.allocator, self.store, value);
         try self.values.append(self.allocator, value);
+    }
+
+    fn appendAssumeCapacity(self: *TemporaryCtValueList, value: CtValue) void {
+        self.values.appendAssumeCapacity(value);
     }
 
     fn toCtList(self: *TemporaryCtValueList) Allocator.Error!CtValue {
         const list = try makeListFromSlice(self.allocator, self.store, self.values.items);
         self.owns_values = false;
         return list;
+    }
+
+    fn toCtListTakingStorage(self: *TemporaryCtValueList) Allocator.Error!CtValue {
+        std.debug.assert(self.values.items.len == self.values.capacity);
+        const allocation_id = try self.store.alloc(self.allocator, .list, null);
+        const elements = self.values.items;
+        self.values = .empty;
+        self.owns_values = false;
+        return .{ .list = .{
+            .alloc_id = allocation_id,
+            .elems = elements,
+        } };
     }
 
     fn takeOnly(self: *TemporaryCtValueList) CtValue {
@@ -8372,6 +8399,62 @@ test "P0-07 R4-F3 late binary encoding failure has linear cleanup lookups" {
     try std.testing.expect(allocation_record_count > segment_count);
     try std.testing.expect(
         lookup_probe_count <= allocation_record_count * 4,
+    );
+}
+
+test "P0-07 R4-F3 cleanup probe counts inspected allocation records" {
+    var store = AllocationStore{};
+    defer store.deinit(std.testing.allocator);
+
+    for (0..8) |_| {
+        _ = try store.alloc(
+            std.testing.allocator,
+            .list,
+            null,
+        );
+    }
+
+    var inspection_count: usize = 0;
+    TemporaryCtAllocationTestProbe.counter = &inspection_count;
+    defer TemporaryCtAllocationTestProbe.counter = null;
+
+    try std.testing.expect(!takeTemporaryCtAllocation(&store, 0));
+    try std.testing.expectEqual(@as(usize, 0), inspection_count);
+
+    try std.testing.expect(!takeTemporaryCtAllocation(&store, 99));
+    try std.testing.expectEqual(@as(usize, 0), inspection_count);
+
+    try std.testing.expect(takeTemporaryCtAllocation(&store, 8));
+    try std.testing.expectEqual(@as(usize, 1), inspection_count);
+
+    try std.testing.expect(!takeTemporaryCtAllocation(&store, 8));
+    try std.testing.expectEqual(@as(usize, 2), inspection_count);
+}
+
+test "P0-07 R4-F3 exact-capacity list transfer shrinks underfilled storage" {
+    var store = AllocationStore{};
+    defer store.deinit(std.testing.allocator);
+
+    var values = try TemporaryCtValueList.initExactCapacity(
+        std.testing.allocator,
+        &store,
+        2,
+    );
+    defer values.deinit();
+
+    values.appendAssumeCapacity(.nil);
+
+    const list = try values.toCtListTakingStorage();
+    defer deinitTemporaryCtValue(
+        std.testing.allocator,
+        &store,
+        list,
+    );
+
+    try std.testing.expect(list == .list);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        list.list.elems.len,
     );
 }
 

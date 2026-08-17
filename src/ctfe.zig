@@ -7464,6 +7464,24 @@ test "AllocationStore.alloc propagates OOM without reserving an id" {
     try testing.expectEqual(@as(u32, 0), allocation_store.count());
 }
 
+test "P0-07 R4-F3 allocation IDs derive from stable record positions" {
+    var allocation_store = AllocationStore{};
+    defer allocation_store.deinit(testing.allocator);
+
+    try allocation_store.records.append(testing.allocator, .{
+        .id = 1,
+        .kind = .list,
+        .source_function = null,
+    });
+
+    const next_id = try allocation_store.alloc(
+        testing.allocator,
+        .tuple,
+        null,
+    );
+    try testing.expectEqual(@as(AllocId, 2), next_id);
+}
+
 fn reserveAllocationStoreCapacity(
     alloc: std.mem.Allocator,
     allocation_store: *AllocationStore,
