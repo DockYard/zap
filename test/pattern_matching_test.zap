@@ -809,6 +809,22 @@ pub struct PatternMatchingTest {
       assert(union_list_unify([1, 2], [3, 4]) == :different)
     }
 
+    test("a different union member is allowed past a denylist") {
+      assert(union_list_denylist([1, 2], :other) == :allow)
+    }
+
+    test("a different union member is denied by an allowlist") {
+      assert(union_list_allowlist([1, 2], :other) == :deny)
+    }
+
+    test("written equality rejects a different union member") {
+      assert(union_list_equality_denylist([1, 2], :other) == :allow)
+    }
+
+    test("different union members do not unify") {
+      assert(union_list_unify([1, 2], :other) == :different)
+    }
+
     test("the bare-list denylist remains a structural control") {
       assert(list_denylist([1, 2], [1, 2]) == :deny)
     }
