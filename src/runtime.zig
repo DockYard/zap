@@ -1474,6 +1474,28 @@ fn isByteSliceType(comptime Value: type) bool {
 pub fn valuesEqual(a: anytype, b: anytype) bool {
     const A = @TypeOf(a);
     const B = @TypeOf(b);
+    const Null = @TypeOf(null);
+
+    // The independently typed operands preserve tuple-literal values, but they
+    // also preserve Zig's dedicated null-literal type instead of coercing it to
+    // the other operand's optional type. Make that pairing explicit and
+    // symmetric: literal null equals exactly an absent optional (or itself).
+    // Collection cells remain unaffected because their empty sentinel is an
+    // optional pointer value, not the null-literal type.
+    if (comptime A == Null) {
+        if (comptime B == Null) return true;
+        return switch (@typeInfo(B)) {
+            .optional => b == null,
+            else => false,
+        };
+    }
+    if (comptime B == Null) {
+        return switch (@typeInfo(A)) {
+            .optional => a == null,
+            else => false,
+        };
+    }
+
     if (comptime isByteSliceType(A)) {
         if (comptime !isByteSliceType(B)) return false;
         return std.mem.eql(u8, a, b);
