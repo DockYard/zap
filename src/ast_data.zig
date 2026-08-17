@@ -6892,6 +6892,38 @@ test "P0-07 R4-F3 binary pattern codec preserves segment and size identity" {
     }
 }
 
+test "P0-07 R4-F3 binary macro codec rejects unrepresentable float widths" {
+    const supported_widths = [_]u16{ 16, 32, 64, 80, 128 };
+    for (supported_widths) |supported_width| {
+        const type_fields = [_]CtValue{
+            .{ .atom = "float" },
+            .{ .int = @intCast(supported_width) },
+        };
+        const encoded_type = CtValue{ .list = .{
+            .alloc_id = 0,
+            .elems = &type_fields,
+        } };
+
+        const decoded_type = try decodedBinarySegmentType(encoded_type);
+        try std.testing.expect(decoded_type == .float);
+        try std.testing.expectEqual(supported_width, decoded_type.float.bits);
+    }
+
+    const invalid_type_fields = [_]CtValue{
+        .{ .atom = "float" },
+        .{ .int = 7 },
+    };
+    const invalid_encoded_type = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &invalid_type_fields,
+    } };
+
+    try std.testing.expectError(
+        error.InvalidCtValueShape,
+        decodedBinarySegmentType(invalid_encoded_type),
+    );
+}
+
 test "hygiene: the scope walker marks a pin pattern like any other reference" {
     // `^x` is a variable REFERENCE, so Flatt-2016 resolution compares its
     // scope set against the binder's. A macro-introduced pin therefore has
