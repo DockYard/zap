@@ -13592,23 +13592,25 @@ pub const IrBuilder = struct {
                 try self.lowerDecisionTreeForCaseNode(cb.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
             },
             .bind => |bind_node| {
-                // Emit binding: resolve scrutinee and assign to binding local
                 const scrutinee_local = try self.resolveScrutinee(bind_node.source, scrutinee_map);
                 const source_scrutinee_id = decisionScrutineeId(bind_node.source) orelse return error.UnresolvedScrutinee;
-                // Find matching CaseBinding by name to get the local_index
+                var binding_local: ?LocalId = null;
                 for (case_arms) |arm| {
                     for (arm.bindings) |binding| {
-                        if (binding.name == bind_node.name) {
-                            try self.emitCaseBindingLocalGet(
-                                binding.local_index,
-                                source_scrutinee_id,
-                                scrutinee_local,
-                                narrowing_context,
-                            );
-                            break;
+                        if (binding.binding_id != bind_node.binding_id) continue;
+                        if (binding_local) |existing_local| {
+                            if (existing_local != binding.local_index) return error.ConflictingPatternBindingStorage;
+                        } else {
+                            binding_local = binding.local_index;
                         }
                     }
                 }
+                try self.emitCaseBindingLocalGet(
+                    binding_local orelse return error.MissingPatternBindingStorage,
+                    source_scrutinee_id,
+                    scrutinee_local,
+                    narrowing_context,
+                );
                 try self.lowerDecisionTreeForCaseNode(bind_node.next, case_arms, scrutinee_map, dest, span, narrowing_context);
             },
             .extract_struct => |es| {
@@ -14174,20 +14176,29 @@ pub const IrBuilder = struct {
             },
             .bind => |bind_node| {
                 const scrutinee_local = try self.resolveScrutinee(bind_node.source, scrutinee_map);
+                var binding_local: ?LocalId = null;
                 for (clauses) |clause| {
                     for (clause.list_bindings) |binding| {
-                        if (binding.name == bind_node.name) {
-                            try self.emitLocalGet(binding.local_index, scrutinee_local);
-                            break;
+                        if (binding.binding_id != bind_node.binding_id) continue;
+                        if (binding_local) |existing_local| {
+                            if (existing_local != binding.local_index) return error.ConflictingPatternBindingStorage;
+                        } else {
+                            binding_local = binding.local_index;
                         }
                     }
                     for (clause.cons_tail_bindings) |binding| {
-                        if (binding.name == bind_node.name) {
-                            try self.emitLocalGet(binding.local_index, scrutinee_local);
-                            break;
+                        if (binding.binding_id != bind_node.binding_id) continue;
+                        if (binding_local) |existing_local| {
+                            if (existing_local != binding.local_index) return error.ConflictingPatternBindingStorage;
+                        } else {
+                            binding_local = binding.local_index;
                         }
                     }
                 }
+                try self.emitLocalGet(
+                    binding_local orelse return error.MissingPatternBindingStorage,
+                    scrutinee_local,
+                );
                 try self.lowerDecisionTreeForDispatch(bind_node.next, clauses, scrutinee_map);
             },
             .extract_struct => |es| {
