@@ -3432,6 +3432,66 @@ test "P0-07 R4-F3 collector records exact earlier binary size binding identity" 
     }
 }
 
+test "P0-07 R4-F3 failed staged refresh clears stale binary size authority" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    const valid_name = try interner.intern("length");
+    const missing_name = try interner.intern("missing");
+    const meta = makeCollectorTestMeta();
+
+    const length_pattern = try allocator.create(ast.Pattern);
+    length_pattern.* = .{ .bind = .{ .meta = meta, .name = valid_name } };
+    const body_pattern = try allocator.create(ast.Pattern);
+    body_pattern.* = .{ .wildcard = .{ .meta = meta } };
+
+    const segments = try allocator.alloc(ast.BinarySegment, 2);
+    segments[0] = .{
+        .meta = meta,
+        .value = .{ .pattern = length_pattern },
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+    };
+    segments[1] = .{
+        .meta = meta,
+        .value = .{ .pattern = body_pattern },
+        .type_spec = .string,
+        .endianness = .big,
+        .size = .{ .variable = .{ .name = valid_name, .meta = meta } },
+    };
+    const binary_pattern = try allocator.create(ast.Pattern);
+    binary_pattern.* = .{ .binary = .{ .meta = meta, .segments = segments } };
+
+    var collector = try Collector.init(allocator, &interner, null);
+    defer collector.deinit();
+    try collector.collectPatternBindings(binary_pattern, collector.graph.prelude_scope);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+
+    const original_binding = switch (collector.graph.patternOccurrence(length_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshBinaryBinding,
+    };
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, original_binding),
+        collector.graph.binarySizeOccurrence(&segments[1]),
+    );
+
+    segments[1].size = .{ .variable = .{ .name = missing_name, .meta = meta } };
+    collector.occurrence_refresh = true;
+    defer collector.occurrence_refresh = false;
+    try collector.collectPatternBindings(binary_pattern, collector.graph.prelude_scope);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, null),
+        collector.graph.binarySizeOccurrence(&segments[1]),
+    );
+}
+
 test "P0-07 R4-F3 collector keeps nested binary provenance live storage linear" {
     const nesting_depth: usize = 192;
     const maximum_live_bytes_per_level: usize = 2 * 1024;
