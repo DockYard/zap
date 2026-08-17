@@ -2169,6 +2169,50 @@ fn makeCollectorDeepParenPattern(
     return current;
 }
 
+fn makeCollectorNestedBinaryPattern(
+    allocator: std.mem.Allocator,
+    interner: *ast.StringInterner,
+    depth: usize,
+) !*const ast.Pattern {
+    const meta = makeCollectorTestMeta();
+    var current = try allocator.create(ast.Pattern);
+    current.* = .{ .wildcard = .{ .meta = meta } };
+
+    var level: usize = depth;
+    while (level > 0) {
+        level -= 1;
+        var name_buffer: [32]u8 = undefined;
+        const name = try interner.intern(try std.fmt.bufPrint(
+            &name_buffer,
+            "nested_binding_{d}",
+            .{level},
+        ));
+        const binding = try allocator.create(ast.Pattern);
+        binding.* = .{ .bind = .{ .meta = meta, .name = name } };
+
+        const segments = try allocator.alloc(ast.BinarySegment, 2);
+        segments[0] = .{
+            .meta = meta,
+            .value = .{ .pattern = binding },
+            .type_spec = .default,
+            .endianness = .big,
+            .size = null,
+        };
+        segments[1] = .{
+            .meta = meta,
+            .value = .{ .pattern = current },
+            .type_spec = .default,
+            .endianness = .big,
+            .size = null,
+        };
+
+        const binary = try allocator.create(ast.Pattern);
+        binary.* = .{ .binary = .{ .meta = meta, .segments = segments } };
+        current = binary;
+    }
+    return current;
+}
+
 fn makeCollectorDeepUnaryExpr(allocator: std.mem.Allocator, depth: usize) !*const ast.Expr {
     const meta = makeCollectorTestMeta();
     var current = try allocator.create(ast.Expr);
@@ -3386,6 +3430,40 @@ test "P0-07 R4-F3 collector records exact earlier binary size binding identity" 
     } else {
         return error.ExpectedBinarySizeOccurrenceAuthority;
     }
+}
+
+test "P0-07 R4-F3 collector keeps nested binary provenance live storage linear" {
+    const nesting_depth: usize = 192;
+    const maximum_live_bytes_per_level: usize = 2 * 1024;
+
+    var pattern_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pattern_arena.deinit();
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const pattern = try makeCollectorNestedBinaryPattern(
+        pattern_arena.allocator(),
+        &interner,
+        nesting_depth,
+    );
+
+    var collector_allocator = std.heap.DebugAllocator(.{
+        .enable_memory_limit = true,
+    }){};
+    defer std.testing.expect(collector_allocator.deinit() == .ok) catch
+        @panic("collector allocator leaked");
+    var collector = try Collector.init(
+        collector_allocator.allocator(),
+        &interner,
+        null,
+    );
+    defer collector.deinit();
+
+    const initialized_live_bytes = collector_allocator.total_requested_bytes;
+    collector_allocator.requested_memory_limit = initialized_live_bytes +
+        nesting_depth * maximum_live_bytes_per_level;
+
+    try collector.collectPatternBindings(pattern, collector.graph.prelude_scope);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
 }
 
 test "P0-07 R4-F3 collector rejects outer later and sibling-arm size authority" {
