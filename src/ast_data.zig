@@ -6892,6 +6892,81 @@ test "P0-07 R4-F3 binary pattern codec preserves segment and size identity" {
     }
 }
 
+test "P0-07 R4-F3 binary pattern codec rejects expression-valued segments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 1 } };
+
+    const value = try allocator.create(ast.Expr);
+    value.* = .{ .int_literal = .{ .meta = meta, .value = 42 } };
+    const segments = [_]ast.BinarySegment{.{
+        .meta = meta,
+        .value = .{ .expr = value },
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+    }};
+    const binary = try allocator.create(ast.Expr);
+    binary.* = .{ .binary_literal = .{
+        .meta = meta,
+        .segments = &segments,
+    } };
+
+    const encoded = try exprToCtValue(
+        allocator,
+        &interner,
+        &store,
+        binary,
+    );
+    try std.testing.expectError(
+        error.InvalidCtValueShape,
+        ctValueToPattern(allocator, &interner, encoded),
+    );
+}
+
+test "P0-07 R4-F3 binary expression codec rejects pattern-valued segments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 1 } };
+
+    const value = try allocator.create(ast.Pattern);
+    value.* = .{ .bind = .{
+        .meta = meta,
+        .name = try interner.intern("captured"),
+    } };
+    const segments = [_]ast.BinarySegment{.{
+        .meta = meta,
+        .value = .{ .pattern = value },
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+    }};
+    const binary = try allocator.create(ast.Pattern);
+    binary.* = .{ .binary = .{
+        .meta = meta,
+        .segments = &segments,
+    } };
+
+    const encoded = try patternToCtValue(
+        allocator,
+        &interner,
+        &store,
+        binary,
+    );
+    try std.testing.expectError(
+        error.InvalidCtValueShape,
+        ctValueToExpr(allocator, &interner, encoded),
+    );
+}
+
 test "P0-07 R4-F3 binary macro codec rejects unrepresentable float widths" {
     const supported_widths = [_]u16{ 16, 32, 64, 80, 128 };
     for (supported_widths) |supported_width| {

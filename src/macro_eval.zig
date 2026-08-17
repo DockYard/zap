@@ -2152,6 +2152,82 @@ test "macro-time case matcher handles deeply nested list patterns iteratively" {
     try std.testing.expect(env.last_capability_error == null);
 }
 
+test "P0-07 R4-F3 macro matcher treats binary segment values context-neutrally" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = AllocationStore{};
+    var env = Env.init(allocator, &store);
+    defer env.deinit();
+
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 1 } };
+    const captured_name = try interner.intern("captured");
+    const captured_pattern = try allocator.create(ast.Pattern);
+    captured_pattern.* = .{ .bind = .{
+        .meta = meta,
+        .name = captured_name,
+    } };
+    const pattern_segments = [_]ast.BinarySegment{.{
+        .meta = meta,
+        .value = .{ .pattern = captured_pattern },
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+    }};
+    const binary_pattern = try allocator.create(ast.Pattern);
+    binary_pattern.* = .{ .binary = .{
+        .meta = meta,
+        .segments = &pattern_segments,
+    } };
+
+    const subject_value = try allocator.create(ast.Expr);
+    subject_value.* = .{ .int_literal = .{
+        .meta = meta,
+        .value = 42,
+    } };
+    const subject_segments = [_]ast.BinarySegment{.{
+        .meta = meta,
+        .value = .{ .expr = subject_value },
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+    }};
+    const binary_subject = try allocator.create(ast.Expr);
+    binary_subject.* = .{ .binary_literal = .{
+        .meta = meta,
+        .segments = &subject_segments,
+    } };
+
+    const encoded_pattern = try ast_data.patternToCtValue(
+        allocator,
+        &interner,
+        &store,
+        binary_pattern,
+    );
+    const encoded_subject = try ast_data.exprToCtValue(
+        allocator,
+        &interner,
+        &store,
+        binary_subject,
+    );
+
+    try std.testing.expect(try matchPattern(
+        &env,
+        encoded_pattern,
+        encoded_subject,
+    ));
+    const captured = env.lookup("captured") orelse
+        return error.ExpectedBinarySegmentCapture;
+    try std.testing.expect(captured == .tuple);
+    try std.testing.expect(captured.tuple.elems[0] == .int);
+    try std.testing.expectEqual(
+        @as(i64, 42),
+        captured.tuple.elems[0].int,
+    );
+}
+
 test "macro-time case matcher keeps ordinary no-match soft" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
