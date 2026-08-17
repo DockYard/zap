@@ -10699,12 +10699,12 @@ pub const IrBuilder = struct {
                 condition = if (condition) |c| try self.emitAnd(c, pc) else pc;
             }
 
-            // Pinned and repeated segments are equality constraints and
-            // belong to the clause's condition: a failed equality falls
+            // Literal, pinned, and repeated segments are value constraints
+            // and belong to the clause's condition: a failed comparison falls
             // through to the next clause.
-            const pin_cond = try self.emitBinaryPinChecks(pat.binary_match.segments, data_local, .{ .clause = clause });
-            if (pin_cond) |pc| {
-                condition = if (condition) |c| try self.emitAnd(c, pc) else pc;
+            const value_condition = try self.emitBinaryValueChecks(pat.binary_match.segments, data_local, .{ .clause = clause });
+            if (value_condition) |segment_condition| {
+                condition = if (condition) |current| try self.emitAnd(current, segment_condition) else segment_condition;
             }
         }
         return condition;
@@ -10818,42 +10818,25 @@ pub const IrBuilder = struct {
         clause: *const hir_mod.Clause,
         data: []const BinaryParamData,
     ) !void {
-        for (clause.params, 0..) |param, param_idx_usize| {
-            const param_idx: u32 = @intCast(param_idx_usize);
-            const pat = param.pattern orelse continue;
-            if (pat.* != .binary_match) continue;
+        for (clause.params, 0..) |param, param_index_usize| {
+            const pattern = param.pattern orelse continue;
+            if (pattern.* != .binary_match) continue;
 
+            const param_index: u32 = @intCast(param_index_usize);
             const data_local = blk: {
-                for (data) |d| {
-                    if (d.param_index == param_idx) break :blk d.data_local;
+                for (data) |entry| {
+                    if (entry.param_index == param_index) break :blk entry.data_local;
                 }
                 // The conditions pass always records every binary param, so
                 // a missing entry is an internal inconsistency.
                 return error.BinaryParamDataMissing;
             };
 
-            var tracker: BinOffsetTracker = .{};
-            for (pat.binary_match.segments, 0..) |seg, seg_idx_usize| {
-                const seg_idx: u32 = @intCast(seg_idx_usize);
-
-                // String-literal prefix segments only advance the offset
-                // here; their value check was emitted by the conditions pass.
-                if (seg.string_literal) |sl| {
-                    try tracker.flushBits(self);
-                    try tracker.advanceBytes(self, self.interner.get(sl).len);
-                    continue;
-                }
-
-                var binding_local: ?LocalId = null;
-                for (clause.binary_bindings) |binding| {
-                    if (binding.param_index == param_idx and binding.segment_index == seg_idx) {
-                        binding_local = binding.local_index;
-                        break;
-                    }
-                }
-
-                try self.lowerBinarySegment(&tracker, .{ .clause = clause }, seg, data_local, binding_local);
-            }
+            try self.emitBinarySegmentExtractions(
+                pattern.binary_match.segments,
+                data_local,
+                .{ .clause = clause },
+            );
         }
     }
 
@@ -11202,13 +11185,12 @@ pub const IrBuilder = struct {
         return null;
     }
 
-    /// Emit binary segment EXTRACTION instructions for case-expression
-    /// bindings, using the shared `lowerBinarySegment` so the offset
-    /// advancement model is identical to the function-clause path (audit
-    /// ir-1--01 / ir-2--02: this path used to freeze offsets after the first
-    /// dynamic segment and silently no-op variable-size string segments).
+    /// Emit binary segment extraction instructions using the same canonical
+    /// binding resolver and offset model for function clauses and case arms.
+    /// The segment's collector-issued `BindingId`, never its source spelling or
+    /// sibling position, selects the destination local.
     ///
-    /// String-literal value checks are NOT emitted here — the caller emits
+    /// String-literal value checks are not emitted here — the caller emits
     /// them via `emitBinaryPrefixChecks` at the guard's outer level so a
     /// failed (possibly non-leading) prefix fails the match. This routine
     /// only advances the tracker past literal segments.
@@ -11216,47 +11198,37 @@ pub const IrBuilder = struct {
         self: *IrBuilder,
         segments: []const hir_mod.BinaryMatchSegment,
         data_local: LocalId,
-        case_arms: []const hir_mod.CaseArm,
+        resolver: BinarySizeResolver,
     ) !void {
         var tracker: BinOffsetTracker = .{};
-        for (segments, 0..) |seg, seg_idx_usize| {
-            const seg_idx: u32 = @intCast(seg_idx_usize);
-
+        for (segments) |segment| {
             // String-literal prefix segments only advance the offset here;
             // their value check is emitted by the caller's
             // `emitBinaryPrefixChecks`.
-            if (seg.string_literal) |sl| {
+            if (segment.string_literal) |string_literal| {
                 try tracker.flushBits(self);
-                try tracker.advanceBytes(self, self.interner.get(sl).len);
+                try tracker.advanceBytes(self, self.interner.get(string_literal).len);
                 continue;
             }
 
-            // Find the binding local for this segment (if any) from case arm
-            // bindings.
-            var binding_local: ?LocalId = null;
-            for (case_arms) |arm| {
-                for (arm.bindings) |binding| {
-                    if (binding.kind == .binary_element and binding.element_index == seg_idx) {
-                        binding_local = binding.local_index;
-                        break;
-                    }
+            const binding_local = if (segment.pattern) |pattern|
+                switch (pattern.*) {
+                    .fresh_bind => |binding| resolver.localForBinding(binding.binding_id),
+                    else => null,
                 }
-                if (binding_local != null) break;
-            }
+            else
+                null;
 
-            try self.lowerBinarySegment(&tracker, .{ .case_arms = case_arms }, seg, data_local, binding_local);
+            try self.lowerBinarySegment(
+                &tracker,
+                resolver,
+                segment,
+                data_local,
+                binding_local,
+            );
         }
     }
 
-    /// Emit equality checks for equality-constrained binary segments:
-    /// a lexical pin compares the segment's extracted value against the
-    /// pin's canonical storage; a repeated bind compares it against the
-    /// same row's fresh segment. Walks with its own `BinOffsetTracker`
-    /// so every segment advances the offset exactly as extraction does.
-    /// Returns the ANDed condition local, or null when no segment is
-    /// equality-constrained. Runs at CONDITION time, before the guarded
-    /// body, so a failed equality falls through to the next arm instead
-    /// of matching.
     /// The equality that decides a pinned or repeated segment of this type.
     ///
     /// A `String` segment lowers to `bin_slice`, which yields a borrowed
@@ -11276,7 +11248,15 @@ pub const IrBuilder = struct {
         };
     }
 
-    fn emitBinaryPinChecks(
+    /// Emit value checks for binary segments. Literal patterns compare the
+    /// extracted segment against their literal value, lexical pins compare
+    /// against canonical storage, and repeated binds compare against the same
+    /// row's fresh segment. Walks with its own `BinOffsetTracker` so every
+    /// segment advances the offset exactly as extraction does. Returns the
+    /// ANDed condition local, or null when no segment constrains a value. Runs
+    /// at CONDITION time, before the guarded body, so a failed comparison
+    /// falls through to the next arm instead of matching.
+    fn emitBinaryValueChecks(
         self: *IrBuilder,
         segments: []const hir_mod.BinaryMatchSegment,
         data_local: LocalId,
@@ -11286,7 +11266,7 @@ pub const IrBuilder = struct {
         for (segments) |seg| {
             const pat = seg.pattern orelse continue;
             switch (pat.*) {
-                .lexical_pin, .repeated_bind => relevant = true,
+                .literal, .lexical_pin, .repeated_bind => relevant = true,
                 else => {},
             }
         }
@@ -11339,10 +11319,17 @@ pub const IrBuilder = struct {
             }
 
             var extract_dest: ?LocalId = null;
+            var literal_value: ?hir_mod.LiteralValue = null;
             var equality_rhs: ?LocalId = null;
             var equality_op: BinaryOp.Op = .eq;
             var record_fresh: ?scope_mod.BindingId = null;
             if (seg.pattern) |pat| switch (pat.*) {
+                .literal => |literal| {
+                    const temp = self.next_local;
+                    self.next_local += 1;
+                    extract_dest = temp;
+                    literal_value = literal;
+                },
                 .lexical_pin => |pin| {
                     equality_op = binarySegmentEqualityOp(seg.type_spec);
                     const storage = pin.storage orelse {
@@ -11403,7 +11390,13 @@ pub const IrBuilder = struct {
             if (record_fresh) |fresh_id| {
                 try fresh_temps.put(fresh_id, extract_dest.?);
             }
-            if (extract_dest != null and equality_rhs != null) {
+            if (literal_value) |literal| {
+                const literal_condition = try self.emitSubPatternCheck(extract_dest.?, literal);
+                condition = if (condition) |current|
+                    try self.emitAnd(current, literal_condition)
+                else
+                    literal_condition;
+            } else if (extract_dest != null and equality_rhs != null) {
                 const eq_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
@@ -11415,7 +11408,7 @@ pub const IrBuilder = struct {
                         .result_type = .bool_type,
                     },
                 });
-                condition = if (condition) |c| try self.emitAnd(c, eq_local) else eq_local;
+                condition = if (condition) |current| try self.emitAnd(current, eq_local) else eq_local;
             }
         }
         return condition;
@@ -11665,15 +11658,6 @@ pub const IrBuilder = struct {
             .binary_op = .{ .dest = result, .op = .bool_and, .lhs = lhs, .rhs = rhs },
         });
         return result;
-    }
-
-    /// AND a refinement predicate with an existing condition, if present.
-    fn emitRefinement(self: *IrBuilder, clause: *const hir_mod.Clause, condition: LocalId) !LocalId {
-        if (clause.refinement) |ref_expr| {
-            const ref_local = try self.lowerExpr(ref_expr);
-            return self.emitAnd(condition, ref_local);
-        }
-        return condition;
     }
 
     /// Emit a check for a literal sub-pattern against an already-extracted element local.
@@ -13562,6 +13546,9 @@ pub const IrBuilder = struct {
                 try self.lowerDecisionTreeForCaseNode(clc.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
             },
             .check_binary => |cb| {
+                const owner_index: usize = @intCast(cb.owner_body_index);
+                if (owner_index >= case_arms.len) return error.MalformedDecisionTree;
+                const owner_arms = case_arms[owner_index .. owner_index + 1];
                 const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
                 const len_check_local = self.next_local;
                 self.next_local += 1;
@@ -13578,11 +13565,11 @@ pub const IrBuilder = struct {
                 if (try self.emitBinaryPrefixChecks(cb.segments, scrutinee_local)) |prefix_cond| {
                     condition_local = try self.emitAnd(condition_local, prefix_cond);
                 }
-                // Pinned and repeated segments are equality constraints:
-                // their comparisons belong to the CONDITION, so a failed
-                // equality falls through to the next arm.
-                if (try self.emitBinaryPinChecks(cb.segments, scrutinee_local, .{ .case_arms = case_arms })) |pin_cond| {
-                    condition_local = try self.emitAnd(condition_local, pin_cond);
+                // Literal, pinned, and repeated segments are value
+                // constraints: their comparisons belong to the CONDITION, so
+                // a failed comparison falls through to the next arm.
+                if (try self.emitBinaryValueChecks(cb.segments, scrutinee_local, .{ .case_arms = owner_arms })) |value_condition| {
+                    condition_local = try self.emitAnd(condition_local, value_condition);
                 }
 
                 var frame = self.pushInstructionBuffer();
@@ -13591,7 +13578,11 @@ pub const IrBuilder = struct {
                 // Emit binary segment extraction instructions for case arm bindings.
                 // Each segment with a bind pattern needs a bin_read_int/bin_read_float/bin_slice
                 // instruction to extract the value into the binding's local.
-                try self.emitBinarySegmentExtractions(cb.segments, scrutinee_local, case_arms);
+                try self.emitBinarySegmentExtractions(
+                    cb.segments,
+                    scrutinee_local,
+                    .{ .case_arms = owner_arms },
+                );
 
                 try self.lowerDecisionTreeForCaseNode(cb.success, case_arms, scrutinee_map, dest, span, narrowing_context);
                 const success_body = try frame.takeOwnedSliceAndRestore();
@@ -13887,32 +13878,14 @@ pub const IrBuilder = struct {
                     // `.list` joins the ARC-managed type set.
                     try self.recordListChildHirType(list_local, binding.local_index, .list);
                 }
-                // Emit binary/struct bindings. A binary pattern's length and
-                // prefix checks gate the body via a guard + match_fail so a
-                // non-matching argument fails the clause instead of binding
-                // zeroed garbage (audit ir-1--02). The offset-correct
-                // extractions go inside the guard.
-                var bin_data: std.ArrayList(BinaryParamData) = .empty;
-                const bin_condition = try self.emitBinaryMatchConditions(clause, &bin_data);
-                if (bin_condition) |condition| {
-                    var frame = self.pushInstructionBuffer();
-                    errdefer frame.discardAndRestore();
-                    try self.emitBinaryExtractions(clause, bin_data.items);
-                    try self.emitStructBindings(clause);
-                    const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                    try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
-                    const guarded_body = try frame.takeOwnedSliceAndRestore();
-                    try self.current_instrs.append(self.allocator, .{
-                        .guard_block = .{ .condition = condition, .body = guarded_body },
-                    });
-                    try self.current_instrs.append(self.allocator, .{
-                        .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
-                    });
-                } else {
-                    try self.emitStructBindings(clause);
-                    const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                    try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
-                }
+                // Every structural condition and binary extraction on this
+                // route has already executed in its decision node. Rechecking
+                // the selected clause here would create a competing dispatch
+                // path and could turn an impossible second check into a
+                // match_fail instead of following the compiled continuation.
+                try self.emitStructBindings(clause);
+                const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
+                try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
             },
             .failure => {
                 if (self.try_mode) {
@@ -14156,79 +14129,43 @@ pub const IrBuilder = struct {
                 try self.lowerDecisionTreeForDispatch(clc.failure, clauses, scrutinee_map);
             },
             .check_binary => |cb| {
+                const owner_index: usize = @intCast(cb.owner_body_index);
+                if (owner_index >= clauses.len) return error.MalformedDecisionTree;
+                const owner_clause = &clauses[owner_index];
                 const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
-                // Emit length check
                 const len_check_local = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
                     .bin_len_check = .{ .dest = len_check_local, .scrutinee = scrutinee_local, .min_len = cb.min_byte_size },
                 });
+
+                var dispatch_condition = len_check_local;
+                if (try self.emitBinaryPrefixChecks(cb.segments, scrutinee_local)) |prefix_condition| {
+                    dispatch_condition = try self.emitAnd(dispatch_condition, prefix_condition);
+                }
+                if (try self.emitBinaryValueChecks(cb.segments, scrutinee_local, .{ .clause = owner_clause })) |value_condition| {
+                    dispatch_condition = try self.emitAnd(dispatch_condition, value_condition);
+                }
+
                 var frame = self.pushInstructionBuffer();
                 errdefer frame.discardAndRestore();
 
-                if (clauses.len > 1) {
-                    // Multi-clause binary dispatch: emit per-clause guarded bodies.
-                    // Each clause with a binary pattern gets its own extraction + guard.
-                    // Clauses without binary patterns (wildcards) are handled by cb.failure.
-                    for (clauses) |clause| {
-                        // Skip clauses that don't have binary patterns (handled by cb.failure)
-                        var has_binary = false;
-                        for (clause.params) |param| {
-                            if (param.pattern) |pat| {
-                                if (pat.* == .binary_match) {
-                                    has_binary = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!has_binary) continue;
+                // A refinement in the success subtree may read a binding from
+                // this binary pattern, so populate the owning clause's exact
+                // BindingId locals before evaluating that subtree. Deferring
+                // extraction to the success leaf leaves guard reads undefined.
+                try self.emitBinarySegmentExtractions(
+                    cb.segments,
+                    scrutinee_local,
+                    .{ .clause = owner_clause },
+                );
 
-                        // Emit this clause's binary length + (offset-aware)
-                        // prefix checks at the per-clause level, then wrap the
-                        // offset-correct extractions and body in a guard
-                        // conditioned on the FULL conjunction. The prior code
-                        // scanned for a single `bin_match_prefix` and dropped
-                        // every later prefix check; this consumes them all
-                        // (audit ir-1--02) and uses the shared offset model
-                        // (audit ir-1--01 / ir-2--02). A clause whose checks
-                        // fail falls through to the next clause's guard, and
-                        // ultimately to `cb.failure`.
-                        var bin_data: std.ArrayList(BinaryParamData) = .empty;
-                        const clause_condition = try self.emitBinaryMatchConditions(&clause, &bin_data);
-
-                        var inner_frame = self.pushInstructionBuffer();
-                        errdefer inner_frame.discardAndRestore();
-                        try self.emitBinaryExtractions(&clause, bin_data.items);
-                        const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                        try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
-                        const clause_body = try inner_frame.takeOwnedSliceAndRestore();
-
-                        if (clause_condition) |cond| {
-                            try self.current_instrs.append(self.allocator, .{
-                                .guard_block = .{ .condition = cond, .body = clause_body },
-                            });
-                        } else {
-                            // No checks (e.g. a zero-width binary pattern) —
-                            // emit the body inline.
-                            for (clause_body) |instr| {
-                                try self.current_instrs.append(self.allocator, instr);
-                            }
-                        }
-                    }
-                } else {
-                    // Single-clause binary: use normal decision tree
-                    try self.lowerDecisionTreeForDispatch(cb.success, clauses, scrutinee_map);
-                }
-
-                var dispatch_condition = len_check_local;
-                if (clauses.len == 1) {
-                    // Pinned and repeated segments are equality constraints;
-                    // a failed equality must fall through to cb.failure. The
-                    // multi-clause branch above emits them per clause.
-                    if (try self.emitBinaryPinChecks(cb.segments, scrutinee_local, .{ .clause = &clauses[0] })) |pin_cond| {
-                        dispatch_condition = try self.emitAnd(dispatch_condition, pin_cond);
-                    }
-                }
+                // Refinements and all remaining columns are represented in the
+                // compiled success subtree. Walking it uniformly is essential:
+                // the former multi-clause bypass rescanned every binary clause,
+                // emitted sibling bodies in this node, and made refinement guard
+                // nodes unreachable.
+                try self.lowerDecisionTreeForDispatch(cb.success, clauses, scrutinee_map);
                 const success_body = try frame.takeOwnedSliceAndRestore();
                 try self.current_instrs.append(self.allocator, .{
                     .guard_block = .{ .condition = dispatch_condition, .body = success_body },

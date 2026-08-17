@@ -860,6 +860,11 @@ pub const CheckListConsNode = struct {
 
 pub const CheckBinaryNode = struct {
     scrutinee: *const Expr,
+    /// Source row whose binary segment identities and binding storage own this
+    /// structural check. IR lowering uses the owner rather than scanning every
+    /// arm/clause, which would resolve pins and extraction locals from a sibling
+    /// row with the same segment positions.
+    owner_body_index: u32,
     min_byte_size: u32,
     segments: []const BinaryMatchSegment,
     success: *const Decision,
@@ -2990,85 +2995,250 @@ fn compileBinaryCheck(
 ) anyerror!*const Decision {
     const remaining_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
 
-    // Failure base: every non-binary-constructor row, column intact (see
-    // the tuple compiler's fallback for the rationale).
-    var fallback_rows: std.ArrayList(PatternRow) = .empty;
-    for (matrix.rows) |row| {
-        if (row.patterns.len == 0) continue;
-        const pat = row.patterns[0];
-        if (isWildcardPattern(pat) or pat.?.* != .binary_match) {
-            try fallback_rows.append(allocator, row);
-        }
-    }
+    // Compile each source row against one shared suffix continuation. A binary
+    // row's structural failure and every failure below its successful check
+    // (including a refinement guard) both resume at the next source row. This
+    // is deliberately row-oriented: grouping all binary rows ahead of a
+    // non-binary fallback reorders interleaved constructors, while retaining
+    // only wildcard rows below a successful binary check drops later binary
+    // and literal successors when that row's guard fails.
+    const terminal = try allocator.create(Decision);
+    terminal.* = .failure;
+    var continuation: *const Decision = terminal;
 
-    const wildcard_failure: *const Decision = blk: {
-        if (fallback_rows.items.len > 0) {
-            break :blk try compilePatternMatrixWithBindings(allocator, .{
-                .rows = try fallback_rows.toOwnedSlice(allocator),
-                .column_count = matrix.column_count,
+    var row_index = matrix.rows.len;
+    while (row_index > 0) {
+        row_index -= 1;
+        const row = matrix.rows[row_index];
+        if (row.patterns.len == 0) continue;
+
+        const pattern = row.patterns[0];
+        if (!isWildcardPattern(pattern) and pattern.?.* == .binary_match) {
+            const segments = pattern.?.binary_match.segments;
+            const tail_patterns = if (row.patterns.len > 1)
+                row.patterns[1..]
+            else
+                @as([]const ?*const MatchPattern, &.{});
+            const tail_rows = try allocator.alloc(PatternRow, 1);
+            tail_rows[0] = .{
+                .patterns = tail_patterns,
+                .body_index = row.body_index,
+                .guard = row.guard,
+            };
+            const row_success = try compilePatternMatrixWithBindings(allocator, .{
+                .rows = tail_rows,
+                .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
                 .span = matrix.span,
-            }, scrutinee_ids, next_id, bound_scrutinees);
+            }, remaining_scrutinees, next_id, bound_scrutinees);
+            const success = try withFailureContinuation(allocator, row_success, continuation, 0);
+
+            const node = try allocator.create(Decision);
+            node.* = .{ .check_binary = .{
+                .scrutinee = scrutinee_expr,
+                .owner_body_index = row.body_index,
+                .min_byte_size = try computeBinaryMinByteSize(segments),
+                .segments = segments,
+                .success = success,
+                .failure = continuation,
+            } };
+            continuation = node;
+            continue;
         }
-        const f = try allocator.create(Decision);
-        f.* = .failure;
-        break :blk f;
-    };
 
-    // Build a per-row chain in REVERSE order so that the first matrix row
-    // ends up at the outermost `check_binary`. Earlier code only handled
-    // the first row's segments and silently dropped clauses 2+; chaining
-    // each row preserves clause order while letting the IR see every
-    // pattern's segment shape.
-    var chain: *const Decision = wildcard_failure;
-    var idx: usize = matrix.rows.len;
-    while (idx > 0) {
-        idx -= 1;
-        const row = matrix.rows[idx];
-        if (row.patterns.len == 0) continue;
-        const pat = row.patterns[0];
-        if (isWildcardPattern(pat)) continue;
-        if (pat.?.* != .binary_match) continue;
-
-        const segments = pat.?.binary_match.segments;
-        const min_byte_size = try computeBinaryMinByteSize(segments);
-
-        const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-        var success_rows: std.ArrayList(PatternRow) = .empty;
-        try success_rows.append(allocator, .{
-            .patterns = new_pats,
-            .body_index = row.body_index,
-            .guard = row.guard,
-        });
-        // Wildcards still need to be reachable from this success branch
-        // when the remaining columns demand them, so keep them in scope.
-        for (matrix.rows) |w| {
-            if (w.patterns.len == 0) continue;
-            if (!isWildcardPattern(w.patterns[0])) continue;
-            const tail = if (w.patterns.len > 1) w.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-            try success_rows.append(allocator, .{
-                .patterns = tail,
-                .body_index = w.body_index,
-                .guard = w.guard,
-            });
-        }
-        const success = try compilePatternMatrixWithBindings(allocator, .{
-            .rows = try success_rows.toOwnedSlice(allocator),
-            .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
+        // Preserve non-binary and wildcard rows at their exact source
+        // position. Their ordinary one-row decision tree may contain nested
+        // constructors; grafting its failure leaves onto the suffix retains
+        // those semantics without duplicating or reclassifying identity.
+        const single_row = try allocator.alloc(PatternRow, 1);
+        single_row[0] = row;
+        const row_decision = try compilePatternMatrixWithBindings(allocator, .{
+            .rows = single_row,
+            .column_count = matrix.column_count,
             .span = matrix.span,
-        }, remaining_scrutinees, next_id, bound_scrutinees);
-
-        const node = try allocator.create(Decision);
-        node.* = .{ .check_binary = .{
-            .scrutinee = scrutinee_expr,
-            .min_byte_size = min_byte_size,
-            .segments = segments,
-            .success = success,
-            .failure = chain,
-        } };
-        chain = node;
+        }, scrutinee_ids, next_id, bound_scrutinees);
+        continuation = try withFailureContinuation(allocator, row_decision, continuation, 0);
     }
 
-    return chain;
+    return continuation;
+}
+
+/// Return `decision` with every terminal failure redirected to `continuation`.
+/// Parent nodes are copied into the matrix allocator; immutable leaves and
+/// payload arrays are shared. Each copied node is charged against the active
+/// pattern-matrix node/depth budget, so hostile row matrices cannot turn
+/// source-order continuation grafting into unbounded compiler work.
+fn withFailureContinuation(
+    allocator: std.mem.Allocator,
+    decision: *const Decision,
+    continuation: *const Decision,
+    relative_depth: u32,
+) anyerror!*const Decision {
+    const child_depth = std.math.add(u32, relative_depth, 1) catch
+        return error.PatternMatrixDecisionBudgetExceeded;
+
+    return switch (decision.*) {
+        .failure => continuation,
+        .success => decision,
+        .guard => |guard_node| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .guard = .{
+                .condition = guard_node.condition,
+                .success = try withFailureContinuation(allocator, guard_node.success, continuation, child_depth),
+                .failure = try withFailureContinuation(allocator, guard_node.failure, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .switch_tag => |switch_node| blk: {
+            const cases = try allocator.alloc(SwitchCase, switch_node.cases.len);
+            for (switch_node.cases, 0..) |case, case_index| {
+                cases[case_index] = .{
+                    .tag = case.tag,
+                    .bindings = case.bindings,
+                    .next = try withFailureContinuation(allocator, case.next, continuation, child_depth),
+                };
+            }
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .switch_tag = .{
+                .scrutinee = switch_node.scrutinee,
+                .cases = cases,
+                .default = try withFailureContinuation(allocator, switch_node.default, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .switch_literal => |switch_node| blk: {
+            const cases = try allocator.alloc(LiteralCase, switch_node.cases.len);
+            for (switch_node.cases, 0..) |case, case_index| {
+                cases[case_index] = .{
+                    .value = case.value,
+                    .next = try withFailureContinuation(allocator, case.next, continuation, child_depth),
+                };
+            }
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .switch_literal = .{
+                .scrutinee = switch_node.scrutinee,
+                .cases = cases,
+                .default = try withFailureContinuation(allocator, switch_node.default, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .switch_variant => |switch_node| blk: {
+            const cases = try allocator.alloc(SwitchVariantCase, switch_node.cases.len);
+            for (switch_node.cases, 0..) |case, case_index| {
+                cases[case_index] = .{
+                    .variant_name = case.variant_name,
+                    .has_payload = case.has_payload,
+                    .payload_scrutinee_id = case.payload_scrutinee_id,
+                    .next = try withFailureContinuation(allocator, case.next, continuation, child_depth),
+                };
+            }
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .switch_variant = .{
+                .scrutinee = switch_node.scrutinee,
+                .receiver_name = switch_node.receiver_name,
+                .cases = cases,
+                .default = try withFailureContinuation(allocator, switch_node.default, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .check_tuple => |check| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .check_tuple = .{
+                .scrutinee = check.scrutinee,
+                .expected_arity = check.expected_arity,
+                .element_scrutinee_ids = check.element_scrutinee_ids,
+                .success = try withFailureContinuation(allocator, check.success, continuation, child_depth),
+                .failure = try withFailureContinuation(allocator, check.failure, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .check_list => |check| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .check_list = .{
+                .scrutinee = check.scrutinee,
+                .expected_length = check.expected_length,
+                .element_scrutinee_ids = check.element_scrutinee_ids,
+                .success = try withFailureContinuation(allocator, check.success, continuation, child_depth),
+                .failure = try withFailureContinuation(allocator, check.failure, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .check_list_cons => |check| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .check_list_cons = .{
+                .scrutinee = check.scrutinee,
+                .head_count = check.head_count,
+                .head_scrutinee_ids = check.head_scrutinee_ids,
+                .tail_scrutinee_id = check.tail_scrutinee_id,
+                .success = try withFailureContinuation(allocator, check.success, continuation, child_depth),
+                .failure = try withFailureContinuation(allocator, check.failure, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .check_binary => |check| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .check_binary = .{
+                .scrutinee = check.scrutinee,
+                .owner_body_index = check.owner_body_index,
+                .min_byte_size = check.min_byte_size,
+                .segments = check.segments,
+                .success = try withFailureContinuation(allocator, check.success, continuation, child_depth),
+                .failure = try withFailureContinuation(allocator, check.failure, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .bind => |bind_node| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .bind = .{
+                .binding_id = bind_node.binding_id,
+                .name = bind_node.name,
+                .local_index = bind_node.local_index,
+                .source = bind_node.source,
+                .next = try withFailureContinuation(allocator, bind_node.next, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .pin_load => |pin_node| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .pin_load = .{
+                .scrutinee_id = pin_node.scrutinee_id,
+                .storage = pin_node.storage,
+                .next = try withFailureContinuation(allocator, pin_node.next, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .extract_struct => |extract| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .extract_struct = .{
+                .scrutinee = extract.scrutinee,
+                .fields = extract.fields,
+                .success = try withFailureContinuation(allocator, extract.success, continuation, child_depth),
+                .failure = try withFailureContinuation(allocator, extract.failure, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+        .extract_map => |extract| blk: {
+            const result = try allocatePatternMatrixContinuationNode(allocator, relative_depth);
+            result.* = .{ .extract_map = .{
+                .scrutinee = extract.scrutinee,
+                .keys = extract.keys,
+                .success = try withFailureContinuation(allocator, extract.success, continuation, child_depth),
+                .failure = try withFailureContinuation(allocator, extract.failure, continuation, child_depth),
+            } };
+            break :blk result;
+        },
+    };
+}
+
+fn allocatePatternMatrixContinuationNode(
+    allocator: std.mem.Allocator,
+    relative_depth: u32,
+) !*Decision {
+    const budget = active_pattern_matrix_budget orelse
+        return error.PatternMatrixDecisionBudgetExceeded;
+    const absolute_depth = std.math.add(u32, active_pattern_matrix_depth, relative_depth) catch
+        return error.PatternMatrixDecisionBudgetExceeded;
+    try budget.enter(absolute_depth);
+    return allocator.create(Decision);
 }
 
 /// Largest binary-pattern width (in bytes) representable downstream — the

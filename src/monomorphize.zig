@@ -3774,6 +3774,7 @@ const MonomorphContext = struct {
             } },
             .check_binary => |cb| .{ .check_binary = .{
                 .scrutinee = try self.cloneExprBudgeted(cb.scrutinee, budget, depth + 1),
+                .owner_body_index = cb.owner_body_index,
                 .min_byte_size = cb.min_byte_size,
                 .segments = cb.segments,
                 .success = try self.cloneDecisionBudgeted(cb.success, budget, depth + 1),
