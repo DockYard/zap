@@ -1,0 +1,17 @@
+pub struct PatternBinaryNestedSizeHeadTest {
+  use Zest.Case
+
+  describe("nested binary bindings can size later function-head segments") {
+    test("a function clause uses the nested binding selected by the collector") {
+      assert(extract_payload("\x02ABCD") == "CD")
+    }
+  }
+
+  fn extract_payload(<<<<length::u8, _inner::String-size(length)>>::String-size(3), payload::String-size(length)>> :: String) -> String {
+    payload
+  }
+
+  fn extract_payload(_data :: String) -> String {
+    "no match"
+  }
+}
