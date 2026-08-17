@@ -321,6 +321,11 @@ pub struct BinaryPatternTest {
       assert(guarded_pinned_binary_head(66, 200, "AB") == 2)
       assert(guarded_pinned_binary_head(66, 200, "XB") == 3)
     }
+
+    test("a binary function-head guard can read a bound segment") {
+      assert(guarded_bound_binary_head("AB") == 1)
+      assert(guarded_bound_binary_head("XB") == 2)
+    }
   }
 
   # --- Guard-continuation helpers (P0-07 R3-F2) ---
@@ -418,6 +423,14 @@ pub struct BinaryPatternTest {
 
   fn guarded_pinned_binary_head(_expected :: i64, _limit :: i64, _data :: String) -> i64 {
     3
+  }
+
+  fn guarded_bound_binary_head(<<first::u8, _rest::String>> :: String) -> i64 if first == 65 {
+    1
+  }
+
+  fn guarded_bound_binary_head(<<_first::u8, _rest::String>> :: String) -> i64 {
+    2
   }
 
   # --- Binary pattern helpers ---
