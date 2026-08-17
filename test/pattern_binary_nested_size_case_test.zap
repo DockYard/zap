@@ -5,6 +5,11 @@ pub struct PatternBinaryNestedSizeCaseTest {
     test("a case arm uses the nested binding selected by the collector") {
       assert(extract_payload("\x02ABCD") == "CD")
     }
+
+    test("a nested size mismatch falls through to the later case arm") {
+      assert(extract_payload("\x03ABCD") == "no match")
+      assert(extract_payload("\x02ABC") == "no match")
+    }
   }
 
   fn extract_payload(data :: String) -> String {
