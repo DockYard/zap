@@ -31102,6 +31102,17 @@ test "Term.from round-trips List/Map/tuple values losslessly (runtime-3--02)" {
     try std.testing.expect(Term.eql(tuple_term.tuple[1], Term.from("hi")));
 }
 
+test "P0-07 valuesEqual compares literal null symmetrically with optionals" {
+    const absent: ?i64 = null;
+    const present: ?i64 = 42;
+
+    try std.testing.expect(valuesEqual(absent, null));
+    try std.testing.expect(valuesEqual(null, absent));
+    try std.testing.expect(!valuesEqual(present, null));
+    try std.testing.expect(!valuesEqual(null, present));
+    try std.testing.expect(valuesEqual(null, null));
+}
+
 test "P0-07 boxed Term lists compare and hash by contents" {
     const ListI64 = List(i64);
 
