@@ -15,6 +15,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const ctfe = @import("ctfe.zig");
+const Lexer = @import("lexer.zig").Lexer;
 const scope_mod = @import("scope.zig");
 const CtValue = ctfe.CtValue;
 const AllocId = ctfe.AllocId;
@@ -33,10 +34,75 @@ fn checkedCtInt(comptime T: type, value: i64) CtValueDecodeError!T {
 
 const CTVALUE_DECODE_MAX_DEPTH: usize = 4096;
 const CTVALUE_DECODE_NODE_BUDGET: usize = 1_000_000;
+const AST_DATA_KIND_META_KEY = "$ast_data_kind";
+const BINARY_PAYLOAD_FORM = "$binary_payload";
+const BINARY_SEGMENT_FORM = "$binary_segment";
+const INTERPOLATION_LITERAL_FORM = "$interpolation_literal";
+
+const CtValueAstDataKind = enum {
+    binary_expression,
+    binary_pattern,
+    string_interpolation,
+};
+
+fn isPrivateAstDataForm(name: []const u8) bool {
+    return std.mem.eql(u8, name, BINARY_PAYLOAD_FORM) or
+        std.mem.eql(u8, name, BINARY_SEGMENT_FORM) or
+        std.mem.eql(u8, name, INTERPOLATION_LITERAL_FORM);
+}
 
 const SourceIdentifierSpellingValidationTestProbe = struct {
     threadlocal var count: ?*usize = null;
 };
+
+const SourceIdentifierSpellingKey = struct {
+    pointer_address: usize,
+    byte_length: usize,
+};
+
+const SourceIdentifierSpellingValidationCache = std.AutoHashMapUnmanaged(
+    SourceIdentifierSpellingKey,
+    bool,
+);
+
+fn isSourceValueIdentifierSpelling(name: []const u8) bool {
+    if (@import("builtin").is_test) {
+        if (SourceIdentifierSpellingValidationTestProbe.count) |count| {
+            count.* += 1;
+        }
+    }
+
+    if (name.len == 0 or name.len > std.math.maxInt(u32)) {
+        return false;
+    }
+
+    var lexer = Lexer.init(name);
+    const token = lexer.next();
+    return token.tag == .identifier and
+        token.loc.start == 0 and
+        @as(usize, token.loc.end) == name.len and
+        lexer.next().tag == .eof;
+}
+
+fn isSourceValueIdentifierSpellingCached(
+    alloc: Allocator,
+    validation_cache: *SourceIdentifierSpellingValidationCache,
+    name: []const u8,
+) Allocator.Error!bool {
+    // Exact slice identity is only a per-walk work cache. Complete lexer
+    // validation remains the semantic authority for every distinct slice.
+    const key = SourceIdentifierSpellingKey{
+        .pointer_address = @intFromPtr(name.ptr),
+        .byte_length = name.len,
+    };
+    if (validation_cache.get(key)) |is_identifier| {
+        return is_identifier;
+    }
+
+    const is_identifier = isSourceValueIdentifierSpelling(name);
+    try validation_cache.put(alloc, key, is_identifier);
+    return is_identifier;
+}
 
 const CtValueDecodeBudget = struct {
     depth_remaining: usize,
@@ -66,8 +132,17 @@ const CtValueDecodeBudget = struct {
     }
 
     fn consumeNode(self: *CtValueDecodeBudget) CtValueDecodeError!void {
-        if (self.nodes_remaining == 0) return error.StructuralBudgetExceeded;
-        self.nodes_remaining -= 1;
+        return self.consumeNodes(1);
+    }
+
+    fn consumeNodes(
+        self: *CtValueDecodeBudget,
+        count: usize,
+    ) CtValueDecodeError!void {
+        if (count > self.nodes_remaining) {
+            return error.StructuralBudgetExceeded;
+        }
+        self.nodes_remaining -= count;
     }
 };
 
@@ -522,23 +597,42 @@ pub fn exprToCtValue(
             return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "__intrinsic__" }, meta, args, &owner);
         },
 
-        // String interpolation: {:<<>>, meta, [parts...]} where each part is a string or expr
+        // String interpolation: {:<<>>, meta, [parts...]}. Literal parts use a
+        // source-impossible private wrapper so a string-valued expression keeps
+        // its expression identity across the codec boundary.
         .string_interpolation => |v| {
             var part_vals = TemporaryCtValueList.init(alloc, store);
             defer part_vals.deinit();
             for (v.parts) |part| {
                 switch (part) {
-                    .literal => |sid| try part_vals.append(try makeTuple3WithTemporaryChildren(alloc, store, .{ .string = interner.get(sid) }, try emptyList(alloc, store), .nil)),
-                    .expr => |e| try part_vals.append(try exprToCtValue(alloc, interner, store, e)),
+                    .literal => |string_id| try part_vals.append(
+                        try makeTuple3WithTemporaryChildren(
+                            alloc,
+                            store,
+                            .{ .atom = INTERPOLATION_LITERAL_FORM },
+                            try emptyList(alloc, store),
+                            .{ .string = interner.get(string_id) },
+                        ),
+                    ),
+                    .expr => |expression| try part_vals.append(
+                        try exprToCtValue(
+                            alloc,
+                            interner,
+                            store,
+                            expression,
+                        ),
+                    ),
                 }
             }
             const args = try part_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(args);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "<<>>" }, meta, args, &owner);
+            return makeTuple3WithNodeMetaAndAstDataKindAndArgs(
+                alloc,
+                store,
+                .{ .atom = "<<>>" },
+                v.meta,
+                .string_interpolation,
+                args,
+            );
         },
         .unwrap => |v| {
             const inner = try exprToCtValue(alloc, interner, store, v.expr);
@@ -757,23 +851,20 @@ pub fn exprToCtValue(
             return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "@" }, meta, args, &owner);
         },
         .binary_literal => |v| {
-            var seg_vals = TemporaryCtValueList.init(alloc, store);
-            defer seg_vals.deinit();
-            for (v.segments) |seg| {
-                const val = switch (seg.value) {
-                    .expr => |e| try exprToCtValue(alloc, interner, store, e),
-                    .pattern => |p| try patternToCtValue(alloc, interner, store, p),
-                    .string_literal => |s| try makeTuple3WithTemporaryChildren(alloc, store, .{ .string = interner.get(s) }, try emptyList(alloc, store), .nil),
-                };
-                try seg_vals.append(val);
-            }
-            const args = try seg_vals.toCtList();
-            var owner = TemporaryCtValueOwner.init(alloc, store);
-            defer owner.deinit();
-            try owner.adopt(args);
-            const meta = try metaToList(alloc, store, v.meta, null);
-            try owner.adopt(meta);
-            return makeTuple3WithOwnedChildren(alloc, store, .{ .atom = "<<>>" }, meta, args, &owner);
+            const args = try binarySegmentsToCtValue(
+                alloc,
+                interner,
+                store,
+                v.segments,
+            );
+            return makeTuple3WithNodeMetaAndAstDataKindAndArgs(
+                alloc,
+                store,
+                .{ .atom = "<<>>" },
+                v.meta,
+                .binary_expression,
+                args,
+            );
         },
         .function_ref => |v| {
             // `{:&, meta, [name, arity]}` for a local capture, with the
@@ -1087,20 +1178,154 @@ pub fn patternToCtValue(
             return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "variant" }, v.meta, args);
         },
         .binary => |v| {
-            // {:<<>>, meta, [segments...]} — simplified representation
-            var seg_vals = TemporaryCtValueList.init(alloc, store);
-            defer seg_vals.deinit();
-            for (v.segments) |seg| {
-                const val = switch (seg.value) {
-                    .pattern => |p| try patternToCtValue(alloc, interner, store, p),
-                    .expr => |e| try exprToCtValue(alloc, interner, store, e),
-                    .string_literal => |s| try makeTuple3WithTemporaryChildren(alloc, store, .{ .string = interner.get(s) }, try emptyList(alloc, store), .nil),
-                };
-                try seg_vals.append(val);
-            }
-            const args = try seg_vals.toCtList();
-            return makeTuple3WithNodeMetaAndArgs(alloc, store, .{ .atom = "<<>>" }, v.meta, args);
+            const args = try binarySegmentsToCtValue(
+                alloc,
+                interner,
+                store,
+                v.segments,
+            );
+            return makeTuple3WithNodeMetaAndAstDataKindAndArgs(
+                alloc,
+                store,
+                .{ .atom = "<<>>" },
+                v.meta,
+                .binary_pattern,
+                args,
+            );
         },
+    };
+}
+
+/// Encode binary segments losslessly for both expression and pattern ASTs.
+///
+/// The argument list begins with `{:$binary_payload, [], nil}` and every
+/// following element is a segment represented as:
+/// `{:$binary_segment, segment_meta,
+///   [value_kind, encoded_value, type_spec, endianness, encoded_size]}`.
+/// The source-impossible payload marker keeps even an empty binary structurally
+/// distinct from an empty interpolation. The enclosing `<<>>` metadata owns the
+/// expression-versus-pattern category, so structurally equivalent segment values
+/// use the same context-neutral role and remain matchable by the macro engine.
+fn binarySegmentsToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    segments: []const ast.BinarySegment,
+) Allocator.Error!CtValue {
+    var encoded_segments = TemporaryCtValueList.init(alloc, store);
+    defer encoded_segments.deinit();
+    try encoded_segments.append(try makeTuple3WithTemporaryChildren(
+        alloc,
+        store,
+        .{ .atom = BINARY_PAYLOAD_FORM },
+        try emptyList(alloc, store),
+        .nil,
+    ));
+    for (segments) |segment| {
+        try encoded_segments.append(try binarySegmentToCtValue(
+            alloc,
+            interner,
+            store,
+            segment,
+        ));
+    }
+    return encoded_segments.toCtList();
+}
+
+fn binarySegmentToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    segment: ast.BinarySegment,
+) Allocator.Error!CtValue {
+    const value_kind: CtValue = switch (segment.value) {
+        .expr, .pattern => .{ .atom = "value" },
+        .string_literal => .{ .atom = "string_literal" },
+    };
+    var args = TemporaryCtValueList.init(alloc, store);
+    defer args.deinit();
+    try args.append(value_kind);
+    try args.append(switch (segment.value) {
+        .expr => |expr| try exprToCtValue(alloc, interner, store, expr),
+        .pattern => |pattern| try patternToCtValue(
+            alloc,
+            interner,
+            store,
+            pattern,
+        ),
+        .string_literal => |string_id| .{
+            .string = interner.get(string_id),
+        },
+    });
+    try args.append(try binarySegmentTypeToCtValue(
+        alloc,
+        store,
+        segment.type_spec,
+    ));
+    try args.append(.{ .atom = @tagName(segment.endianness) });
+    try args.append(try binarySegmentSizeToCtValue(
+        alloc,
+        interner,
+        store,
+        segment.size,
+    ));
+
+    return makeTuple3WithNodeMetaAndArgs(
+        alloc,
+        store,
+        .{ .atom = BINARY_SEGMENT_FORM },
+        segment.meta,
+        try args.toCtList(),
+    );
+}
+
+fn binarySegmentTypeToCtValue(
+    alloc: Allocator,
+    store: *AllocationStore,
+    type_spec: ast.BinarySegmentType,
+) Allocator.Error!CtValue {
+    return switch (type_spec) {
+        .default => .{ .atom = "default" },
+        .string => .{ .atom = "string" },
+        .utf8 => .{ .atom = "utf8" },
+        .utf16 => .{ .atom = "utf16" },
+        .utf32 => .{ .atom = "utf32" },
+        .integer => |integer| makeListWithTemporaryChildren(
+            alloc,
+            store,
+            &.{
+                .{ .atom = "integer" },
+                .{ .bool_val = integer.signed },
+                .{ .int = @intCast(integer.bits) },
+            },
+        ),
+        .float => |float| makeListWithTemporaryChildren(
+            alloc,
+            store,
+            &.{
+                .{ .atom = "float" },
+                .{ .int = @intCast(float.bits) },
+            },
+        ),
+    };
+}
+
+fn binarySegmentSizeToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    size: ?ast.BinarySegmentSize,
+) Allocator.Error!CtValue {
+    const present = size orelse return .nil;
+    return switch (present) {
+        .literal => |literal| .{ .int = @intCast(literal) },
+        .variable => |variable| makeTuple3WithTemporaryChildren(
+            alloc,
+            store,
+            .{ .atom = interner.get(variable.name) },
+            try metaToList(alloc, store, variable.meta, null),
+            .nil,
+        ),
     };
 }
 
@@ -1399,6 +1624,27 @@ fn makeTuple3WithNodeMetaAndArgs(
     return makeTuple3WithOwnedChildren(alloc, store, form, meta, args, &owner);
 }
 
+fn makeTuple3WithNodeMetaAndAstDataKindAndArgs(
+    alloc: Allocator,
+    store: *AllocationStore,
+    form: CtValue,
+    node_meta: ast.NodeMeta,
+    ast_data_kind: CtValueAstDataKind,
+    args: CtValue,
+) !CtValue {
+    var owner = TemporaryCtValueOwner.init(alloc, store);
+    defer owner.deinit();
+    try owner.adopt(args);
+    const meta = try metaToListWithAstDataKind(
+        alloc,
+        store,
+        node_meta,
+        ast_data_kind,
+    );
+    try owner.adopt(meta);
+    return makeTuple3WithOwnedChildren(alloc, store, form, meta, args, &owner);
+}
+
 fn makeTuple3WithEmptyMetaAndArgs(
     alloc: Allocator,
     store: *AllocationStore,
@@ -1418,6 +1664,24 @@ fn metaToList(alloc: Allocator, store: *AllocationStore, meta: ast.NodeMeta, typ
     var pairs = TemporaryCtValueList.init(alloc, store);
     defer pairs.deinit();
     try appendMetaKeywordPairs(alloc, store, &pairs, meta, type_name);
+    return pairs.toCtList();
+}
+
+fn metaToListWithAstDataKind(
+    alloc: Allocator,
+    store: *AllocationStore,
+    meta: ast.NodeMeta,
+    ast_data_kind: CtValueAstDataKind,
+) !CtValue {
+    var pairs = TemporaryCtValueList.init(alloc, store);
+    defer pairs.deinit();
+    try appendMetaKeywordPairs(alloc, store, &pairs, meta, null);
+    try pairs.append(try makeKeywordPair(
+        alloc,
+        store,
+        AST_DATA_KIND_META_KEY,
+        .{ .atom = @tagName(ast_data_kind) },
+    ));
     return pairs.toCtList();
 }
 
@@ -2258,11 +2522,29 @@ fn deinitDecodedTypeParam(alloc: Allocator, type_param: ast.TypeParam) void {
     deinitDecodedMeta(alloc, type_param.meta);
 }
 
+fn deinitDecodedBinarySizeVariable(
+    alloc: Allocator,
+    variable: *const ast.VarRef,
+) void {
+    const mutable_variable: *ast.VarRef = @constCast(variable);
+    deinitDecodedMeta(alloc, mutable_variable.meta);
+    alloc.destroy(mutable_variable);
+}
+
 fn deinitDecodedBinarySegment(alloc: Allocator, segment: ast.BinarySegment) void {
     switch (segment.value) {
         .expr => |expr| deinitDecodedExpr(alloc, expr),
         .pattern => |pattern| deinitDecodedPattern(alloc, pattern),
         .string_literal => {},
+    }
+    if (segment.size) |size| {
+        switch (size) {
+            .literal => {},
+            .variable => |variable| deinitDecodedBinarySizeVariable(
+                alloc,
+                variable,
+            ),
+        }
     }
     deinitDecodedMeta(alloc, segment.meta);
 }
@@ -2436,11 +2718,286 @@ const DecodedCaseClauseList = DecodedListGuard(ast.CaseClause, deinitDecodedCase
 const DecodedCondClauseList = DecodedListGuard(ast.CondClause, deinitDecodedCondClause);
 const DecodedMapPatternFieldList = DecodedListGuard(ast.MapPatternField, deinitDecodedMapPatternField);
 const DecodedStructPatternFieldList = DecodedListGuard(ast.StructPatternField, deinitDecodedStructPatternField);
+const DecodedBinarySegmentList = DecodedListGuard(ast.BinarySegment, deinitDecodedBinarySegment);
 const DecodedTypeMapFieldList = DecodedListGuard(ast.TypeMapField, deinitDecodedTypeMapField);
 const DecodedParamList = DecodedListGuard(ast.Param, deinitDecodedParam);
 const DecodedFunctionClauseList = DecodedListGuard(ast.FunctionClause, deinitDecodedFunctionClause);
 const DecodedStructFieldDeclList = DecodedListGuard(ast.StructFieldDecl, deinitDecodedStructFieldDecl);
 const DecodedUnionVariantList = DecodedListGuard(ast.UnionVariant, deinitDecodedUnionVariant);
+
+fn isEncodedBinarySegment(value: CtValue) bool {
+    if (value != .tuple or value.tuple.elems.len != 3) return false;
+    const form = value.tuple.elems[0];
+    return form == .atom and std.mem.eql(u8, form.atom, BINARY_SEGMENT_FORM);
+}
+
+fn hasEmptyCtMetadata(value: CtValue) bool {
+    return value == .list and value.list.elems.len == 0;
+}
+
+fn isEncodedBinaryPayloadMarker(value: CtValue) bool {
+    return value == .tuple and value.tuple.elems.len == 3 and
+        value.tuple.elems[0] == .atom and
+        std.mem.eql(
+            u8,
+            value.tuple.elems[0].atom,
+            BINARY_PAYLOAD_FORM,
+        ) and
+        hasEmptyCtMetadata(value.tuple.elems[1]) and
+        value.tuple.elems[2] == .nil;
+}
+
+fn encodedInterpolationLiteral(value: CtValue) ?[]const u8 {
+    if (value != .tuple or value.tuple.elems.len != 3 or
+        value.tuple.elems[0] != .atom or
+        !std.mem.eql(
+            u8,
+            value.tuple.elems[0].atom,
+            INTERPOLATION_LITERAL_FORM,
+        ) or
+        !hasEmptyCtMetadata(value.tuple.elems[1]) or
+        value.tuple.elems[2] != .string)
+    {
+        return null;
+    }
+    return value.tuple.elems[2].string;
+}
+
+const BinarySegmentValueContext = enum {
+    expression,
+    pattern,
+};
+
+fn decodedBinarySegmentBudgeted(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+    value_context: BinarySegmentValueContext,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!ast.BinarySegment {
+    try budget.enter();
+    defer budget.leave();
+
+    if (!isEncodedBinarySegment(value)) return error.InvalidCtValueShape;
+    const args = value.tuple.elems[2];
+    if (args != .list or args.list.elems.len != 5) {
+        return error.InvalidCtValueShape;
+    }
+
+    // Reject malformed scalar authority fields before decoding metadata or
+    // children. An invalid role, type, modifier, or size/type combination must
+    // not force attacker-controlled allocation first.
+    const fields = args.list.elems;
+    if (fields[0] != .atom) return error.InvalidCtValueShape;
+    const value_role = fields[0].atom;
+    const is_value_role = std.mem.eql(u8, value_role, "value");
+    const is_string_literal_role = std.mem.eql(
+        u8,
+        value_role,
+        "string_literal",
+    );
+    if (!is_value_role and !is_string_literal_role) {
+        return error.InvalidCtValueShape;
+    }
+    if (is_string_literal_role and fields[1] != .string) {
+        return error.InvalidCtValueShape;
+    }
+
+    const type_spec = try decodedBinarySegmentType(fields[2]);
+    const endianness = try decodedBinaryEndianness(fields[3]);
+    if (!ast.binarySegmentTypeAllowsEndianness(type_spec) and
+        endianness != .big)
+    {
+        return error.InvalidCtValueShape;
+    }
+    if (!isNilCtSlot(fields[4]) and
+        !ast.binarySegmentTypeAllowsExplicitSize(type_spec))
+    {
+        return error.InvalidCtValueShape;
+    }
+
+    const size_preflight = try preflightBinarySegmentSizeBudgeted(
+        fields[4],
+        budget,
+    );
+    const segment_metadata_preflight = try preflightCtValueMetadataBudgeted(
+        value.tuple.elems[1],
+        budget,
+    );
+
+    const segment_value: ast.BinarySegmentValue = if (is_value_role)
+        switch (value_context) {
+            .expression => .{ .expr = try ctValueToExprBudgeted(
+                alloc,
+                interner,
+                fields[1],
+                budget,
+            ) },
+            .pattern => .{ .pattern = try ctValueToPatternBudgeted(
+                alloc,
+                interner,
+                fields[1],
+                budget,
+            ) },
+        }
+    else
+        .{ .string_literal = try interner.intern(fields[1].string) };
+    errdefer deinitDecodedBinarySegmentValue(alloc, segment_value);
+
+    const size = try materializeBinarySegmentSize(
+        alloc,
+        interner,
+        size_preflight,
+    );
+    errdefer if (size) |decoded_size| switch (decoded_size) {
+        .literal => {},
+        .variable => |variable| deinitDecodedBinarySizeVariable(
+            alloc,
+            variable,
+        ),
+    };
+
+    const decoded_segment_metadata = try materializeCtValueMetadata(
+        alloc,
+        segment_metadata_preflight,
+    );
+    const segment_meta = decoded_segment_metadata.node_meta;
+    errdefer deinitDecodedMeta(alloc, segment_meta);
+
+    return .{
+        .meta = segment_meta,
+        .value = segment_value,
+        .type_spec = type_spec,
+        .endianness = endianness,
+        .size = size,
+    };
+}
+
+fn deinitDecodedBinarySegmentValue(
+    alloc: Allocator,
+    value: ast.BinarySegmentValue,
+) void {
+    switch (value) {
+        .expr => |expr| deinitDecodedExpr(alloc, expr),
+        .pattern => |pattern| deinitDecodedPattern(alloc, pattern),
+        .string_literal => {},
+    }
+}
+
+fn decodedBinarySegmentType(
+    value: CtValue,
+) CtValueDecodeError!ast.BinarySegmentType {
+    if (value == .atom) {
+        if (std.mem.eql(u8, value.atom, "default")) return .default;
+        if (std.mem.eql(u8, value.atom, "string")) return .string;
+        if (std.mem.eql(u8, value.atom, "utf8")) return .utf8;
+        if (std.mem.eql(u8, value.atom, "utf16")) return .utf16;
+        if (std.mem.eql(u8, value.atom, "utf32")) return .utf32;
+        return error.InvalidCtValueShape;
+    }
+    if (value != .list or value.list.elems.len < 2) {
+        return error.InvalidCtValueShape;
+    }
+
+    const fields = value.list.elems;
+    if (fields[0] != .atom) return error.InvalidCtValueShape;
+    if (std.mem.eql(u8, fields[0].atom, "integer")) {
+        if (fields.len != 3 or fields[1] != .bool_val or fields[2] != .int) {
+            return error.InvalidCtValueShape;
+        }
+        return .{ .integer = .{
+            .signed = fields[1].bool_val,
+            .bits = try checkedCtInt(u16, fields[2].int),
+        } };
+    }
+    if (std.mem.eql(u8, fields[0].atom, "float")) {
+        if (fields.len != 2 or fields[1] != .int) {
+            return error.InvalidCtValueShape;
+        }
+        const bits = try checkedCtInt(u16, fields[1].int);
+        if (!ast.isRepresentableBinaryFloatWidth(bits)) {
+            return error.InvalidCtValueShape;
+        }
+        return .{ .float = .{ .bits = bits } };
+    }
+    return error.InvalidCtValueShape;
+}
+
+fn decodedBinaryEndianness(value: CtValue) CtValueDecodeError!ast.Endianness {
+    if (value != .atom) return error.InvalidCtValueShape;
+    if (std.mem.eql(u8, value.atom, "big")) return .big;
+    if (std.mem.eql(u8, value.atom, "little")) return .little;
+    if (std.mem.eql(u8, value.atom, "native")) return .native;
+    return error.InvalidCtValueShape;
+}
+
+const PreflightBinarySegmentSize = union(enum) {
+    absent,
+    literal: u32,
+    variable: struct {
+        name: []const u8,
+        metadata: PreflightCtValueMetadata,
+    },
+};
+
+fn preflightBinarySegmentSizeBudgeted(
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!PreflightBinarySegmentSize {
+    if (isNilCtSlot(value)) return .absent;
+    if (value == .int) {
+        return .{ .literal = try checkedCtInt(u32, value.int) };
+    }
+    if (value != .tuple or value.tuple.elems.len != 3) {
+        return error.InvalidCtValueShape;
+    }
+
+    try budget.enter();
+    defer budget.leave();
+
+    const form = value.tuple.elems[0];
+    if (form != .atom or
+        !isSourceValueIdentifierSpelling(form.atom) or
+        value.tuple.elems[2] != .nil)
+    {
+        return error.InvalidCtValueShape;
+    }
+
+    return .{ .variable = .{
+        .name = form.atom,
+        .metadata = try preflightCtValueMetadataBudgeted(
+            value.tuple.elems[1],
+            budget,
+        ),
+    } };
+}
+
+fn materializeBinarySegmentSize(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    preflight: PreflightBinarySegmentSize,
+) Allocator.Error!?ast.BinarySegmentSize {
+    return switch (preflight) {
+        .absent => null,
+        .literal => |literal| .{ .literal = literal },
+        .variable => |variable_preflight| blk: {
+            const decoded_metadata = try materializeCtValueMetadata(
+                alloc,
+                variable_preflight.metadata,
+            );
+            const variable_meta = decoded_metadata.node_meta;
+            errdefer deinitDecodedMeta(alloc, variable_meta);
+
+            const name = try interner.intern(variable_preflight.name);
+            const variable = try alloc.create(ast.VarRef);
+            variable.* = .{
+                .name = name,
+                .meta = variable_meta,
+            };
+            break :blk .{ .variable = variable };
+        },
+    };
+}
 
 fn decodedMapFieldBudgeted(
     alloc: Allocator,
@@ -2495,6 +3052,9 @@ fn decodedBindParamBudgeted(
     type_value: ?CtValue,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!ast.Param {
+    if (!isSourceValueIdentifierSpelling(name)) {
+        return error.InvalidCtValueShape;
+    }
     const name_id = try interner.intern(name);
     const pattern_meta = try cloneDecodedMeta(alloc, node_meta);
     var pattern_meta_owned = true;
@@ -2652,18 +3212,21 @@ fn ctValueToExprBudgeted(
         return expr;
     }
     if (value == .atom) {
-        // Atoms prefixed with ":" are atom literals; otherwise treat as variable references
+        // Atoms prefixed with ":" are atom literals; every unprefixed atom in
+        // expression position must be one complete source identifier token.
         if (value.atom.len > 0 and value.atom[0] == ':') {
             const atom_id = try interner.intern(value.atom[1..]);
             const expr = try alloc.create(ast.Expr);
             expr.* = .{ .atom_literal = .{ .meta = meta, .value = atom_id } };
             return expr;
-        } else if (value.atom.len > 0 and (value.atom[0] == '_' or std.ascii.isLower(value.atom[0]))) {
-            const name_id = try interner.intern(value.atom);
-            const expr = try alloc.create(ast.Expr);
-            expr.* = .{ .var_ref = .{ .meta = meta, .name = name_id } };
-            return expr;
         }
+        if (!isSourceValueIdentifierSpelling(value.atom)) {
+            return error.InvalidCtValueShape;
+        }
+        const name_id = try interner.intern(value.atom);
+        const expr = try alloc.create(ast.Expr);
+        expr.* = .{ .var_ref = .{ .meta = meta, .name = name_id } };
+        return expr;
     }
     if (value == .nil) {
         const expr = try alloc.create(ast.Expr);
@@ -2698,13 +3261,25 @@ fn ctValueToExprBudgeted(
     }
 
     const form = value.tuple.elems[0];
-    // metadata is value.tuple.elems[1] — we extract span/scopes from it
-    const node_meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
-    errdefer {
-        var decoded_meta = node_meta;
-        decoded_meta.scopes.deinit(alloc);
+    if (form == .atom and isPrivateAstDataForm(form.atom)) {
+        return error.InvalidCtValueShape;
     }
+
+    // `$ast_data_kind` is authoritative only for the owning `<<>>` form.
+    // Generic macro metadata forwarding must not contaminate ordinary nodes.
+    const decoded_metadata = try keywordListToMetaAndAstDataKindBudgeted(
+        alloc,
+        value.tuple.elems[1],
+        budget,
+    );
+    const node_meta = decoded_metadata.node_meta;
+    errdefer deinitDecodedMeta(alloc, node_meta);
     const args = value.tuple.elems[2];
+    if (form == .atom and std.mem.eql(u8, form.atom, "<<>>") and
+        args != .list)
+    {
+        return error.InvalidCtValueShape;
+    }
 
     // Wrapped literals: {value, meta, nil} where args is nil
     if (args == .nil) {
@@ -2736,24 +3311,30 @@ fn ctValueToExprBudgeted(
                 break :blk expr;
             },
             .atom => |name| blk: {
-                // Atom with nil args = variable or atom literal
-                // Atoms are prefixed with ":" to distinguish from variables
+                // Atom with nil args = variable or atom literal. Lowercase and
+                // underscore-prefixed forms claim identifier syntax and must be
+                // a complete lexer token; uppercase legacy atoms remain literals.
                 if (name.len > 0 and name[0] == ':') {
                     const atom_id = try interner.intern(name[1..]);
                     const expr = try alloc.create(ast.Expr);
                     expr.* = .{ .atom_literal = .{ .meta = node_meta, .value = atom_id } };
                     break :blk expr;
-                } else if (name.len > 0 and (name[0] == '_' or std.ascii.isLower(name[0]))) {
+                }
+                if (isSourceValueIdentifierSpelling(name)) {
                     const name_id = try interner.intern(name);
                     const expr = try alloc.create(ast.Expr);
                     expr.* = .{ .var_ref = .{ .meta = node_meta, .name = name_id } };
                     break :blk expr;
-                } else {
-                    const atom_id = try interner.intern(name);
-                    const expr = try alloc.create(ast.Expr);
-                    expr.* = .{ .atom_literal = .{ .meta = node_meta, .value = atom_id } };
-                    break :blk expr;
                 }
+                if (name.len > 0 and
+                    (name[0] == '_' or std.ascii.isLower(name[0])))
+                {
+                    return error.InvalidCtValueShape;
+                }
+                const atom_id = try interner.intern(name);
+                const expr = try alloc.create(ast.Expr);
+                expr.* = .{ .atom_literal = .{ .meta = node_meta, .value = atom_id } };
+                break :blk expr;
             },
             else => error.InvalidCtValueShape,
         };
@@ -3288,22 +3869,75 @@ fn ctValueToExprBudgeted(
         return expr;
     }
 
-    // String interpolation: {:<<>>, meta, [parts...]}
+    // Binary expressions and string interpolation share the outer `<<>>`
+    // form, but a source-impossible metadata discriminator is the sole category
+    // authority. Segment classification and decoding happen in one bounded
+    // pass; unmarked legacy and mixed representations fail closed.
     if (std.mem.eql(u8, form_name, "<<>>")) {
-        var parts = DecodedStringPartList.init(alloc);
-        defer parts.deinit();
-        for (arg_elems) |part| {
-            if (part == .tuple and part.tuple.elems.len == 3 and part.tuple.elems[0] == .string) {
-                try parts.append(.{ .literal = try interner.intern(part.tuple.elems[0].string) });
-            } else {
-                try parts.append(.{ .expr = try ctValueToExprBudgeted(alloc, interner, part, budget) });
-            }
+        if (decoded_metadata.ast_data_kind_invalid) {
+            return error.InvalidCtValueShape;
         }
-        const expr = try alloc.create(ast.Expr);
-        errdefer alloc.destroy(expr);
-        const part_slice = try parts.takeOwnedSlice();
-        expr.* = .{ .string_interpolation = .{ .meta = node_meta, .parts = part_slice } };
-        return expr;
+        const ast_data_kind = decoded_metadata.ast_data_kind orelse
+            return error.InvalidCtValueShape;
+        switch (ast_data_kind) {
+            .binary_expression => {
+                if (arg_elems.len == 0) return error.InvalidCtValueShape;
+                try budget.consumeNode();
+                if (!isEncodedBinaryPayloadMarker(arg_elems[0])) {
+                    return error.InvalidCtValueShape;
+                }
+
+                var segments = DecodedBinarySegmentList.init(alloc);
+                defer segments.deinit();
+                for (arg_elems[1..]) |segment| {
+                    try segments.append(try decodedBinarySegmentBudgeted(
+                        alloc,
+                        interner,
+                        segment,
+                        .expression,
+                        budget,
+                    ));
+                }
+                const expr = try alloc.create(ast.Expr);
+                errdefer alloc.destroy(expr);
+                const segment_slice = try segments.takeOwnedSlice();
+                expr.* = .{ .binary_literal = .{
+                    .meta = node_meta,
+                    .segments = segment_slice,
+                } };
+                return expr;
+            },
+            .string_interpolation => {
+                var parts = DecodedStringPartList.init(alloc);
+                defer parts.deinit();
+                for (arg_elems) |part| {
+                    if (encodedInterpolationLiteral(part)) |literal| {
+                        try budget.consumeNode();
+                        try parts.append(.{
+                            .literal = try interner.intern(literal),
+                        });
+                    } else {
+                        try parts.append(.{
+                            .expr = try ctValueToExprBudgeted(
+                                alloc,
+                                interner,
+                                part,
+                                budget,
+                            ),
+                        });
+                    }
+                }
+                const expr = try alloc.create(ast.Expr);
+                errdefer alloc.destroy(expr);
+                const part_slice = try parts.takeOwnedSlice();
+                expr.* = .{ .string_interpolation = .{
+                    .meta = node_meta,
+                    .parts = part_slice,
+                } };
+                return expr;
+            },
+            .binary_pattern => return error.InvalidCtValueShape,
+        }
     }
 
     // Type annotation: {:::, meta, [expr, type]}
@@ -3326,7 +3960,11 @@ fn ctValueToExprBudgeted(
     if (std.mem.eql(u8, form_name, "for")) {
         if (arg_elems.len == 4) {
             const var_pattern: *const ast.Pattern = if (arg_elems[0] == .atom) blk: {
-                const bind_name = try interner.intern(arg_elems[0].atom);
+                const encoded_name = arg_elems[0].atom;
+                if (!isSourceValueIdentifierSpelling(encoded_name)) {
+                    return error.InvalidCtValueShape;
+                }
+                const bind_name = try interner.intern(encoded_name);
                 const pattern_meta = try cloneDecodedMeta(alloc, node_meta);
                 errdefer deinitDecodedMeta(alloc, pattern_meta);
                 const pat = try alloc.create(ast.Pattern);
@@ -3495,7 +4133,6 @@ fn ctValueToExprBudgeted(
         // closed and let the caller report a located diagnostic;
         // statement positions decode through `ctValueToStmtBudgeted`,
         // which reconstructs the `.assignment` intact.
-        deinitDecodedMeta(alloc, node_meta);
         return error.InvalidCtValueShape;
     }
 
@@ -3962,15 +4599,25 @@ fn ctValueToPatternBudgeted(
 
     if (value == .tuple and value.tuple.elems.len == 3) {
         const form = value.tuple.elems[0];
-        // metadata is value.tuple.elems[1] — we extract span/scopes from it,
-        // exactly as `ctValueToExprBudgeted` does. Ownership of the decoded
-        // scope set passes to whichever arm returns a node holding `meta`.
-        const meta = try keywordListToMetaBudgeted(alloc, value.tuple.elems[1], budget);
-        errdefer {
-            var decoded_meta = meta;
-            decoded_meta.scopes.deinit(alloc);
+        if (form == .atom and isPrivateAstDataForm(form.atom)) {
+            return error.InvalidCtValueShape;
         }
+
+        // `$ast_data_kind` is authoritative only for the owning `<<>>` form.
+        // Generic macro metadata forwarding must not contaminate ordinary nodes.
+        const decoded_metadata = try keywordListToMetaAndAstDataKindBudgeted(
+            alloc,
+            value.tuple.elems[1],
+            budget,
+        );
+        const meta = decoded_metadata.node_meta;
+        errdefer deinitDecodedMeta(alloc, meta);
         const pat_args = value.tuple.elems[2];
+        if (form == .atom and std.mem.eql(u8, form.atom, "<<>>") and
+            pat_args != .list)
+        {
+            return error.InvalidCtValueShape;
+        }
 
         // Wildcard: {:_, meta, nil}
         if (form == .atom and std.mem.eql(u8, form.atom, "_") and pat_args == .nil) {
@@ -4017,19 +4664,21 @@ fn ctValueToPatternBudgeted(
                         pat.* = .{ .literal = .{ .atom = .{ .meta = meta, .value = atom_id } } };
                         return pat;
                     }
-                    // Variable binding or atom pattern (legacy bare encoding:
-                    // decide by case — lowercase/underscore reads as a bind).
-                    if (name.len > 0 and (name[0] == '_' or std.ascii.isLower(name[0]))) {
+                    if (isSourceValueIdentifierSpelling(name)) {
                         const name_id = try interner.intern(name);
                         const pat = try alloc.create(ast.Pattern);
                         pat.* = .{ .bind = .{ .meta = meta, .name = name_id } };
                         return pat;
-                    } else {
-                        const atom_id = try interner.intern(name);
-                        const pat = try alloc.create(ast.Pattern);
-                        pat.* = .{ .literal = .{ .atom = .{ .meta = meta, .value = atom_id } } };
-                        return pat;
                     }
+                    if (name.len > 0 and
+                        (name[0] == '_' or std.ascii.isLower(name[0])))
+                    {
+                        return error.InvalidCtValueShape;
+                    }
+                    const atom_id = try interner.intern(name);
+                    const pat = try alloc.create(ast.Pattern);
+                    pat.* = .{ .literal = .{ .atom = .{ .meta = meta, .value = atom_id } } };
+                    return pat;
                 },
                 else => {},
             }
@@ -4037,8 +4686,14 @@ fn ctValueToPatternBudgeted(
 
         // Pin: {:^, meta, [name]}
         if (form == .atom and std.mem.eql(u8, form.atom, "^")) {
-            if (pat_args == .list and pat_args.list.elems.len == 1 and pat_args.list.elems[0] == .atom) {
-                const pin_name = try interner.intern(pat_args.list.elems[0].atom);
+            if (pat_args == .list and pat_args.list.elems.len == 1 and
+                pat_args.list.elems[0] == .atom)
+            {
+                const encoded_name = pat_args.list.elems[0].atom;
+                if (!isSourceValueIdentifierSpelling(encoded_name)) {
+                    return error.InvalidCtValueShape;
+                }
+                const pin_name = try interner.intern(encoded_name);
                 const pat = try alloc.create(ast.Pattern);
                 pat.* = .{ .pin = .{ .meta = meta, .name = pin_name } };
                 return pat;
@@ -4063,6 +4718,49 @@ fn ctValueToPatternBudgeted(
                 pat.* = .{ .list_cons = .{ .meta = meta, .heads = head_slice, .tail = tail } };
                 return pat;
             }
+        }
+
+        // Binary pattern: {:<<>>, meta,
+        // [$binary_payload, $binary_segment...]}. The private outer
+        // discriminator owns the pattern category; segment value roles remain
+        // context-neutral so equivalent expression values can match.
+        if (form == .atom and std.mem.eql(u8, form.atom, "<<>>")) {
+            if (pat_args != .list or
+                decoded_metadata.ast_data_kind_invalid)
+            {
+                return error.InvalidCtValueShape;
+            }
+            const ast_data_kind = decoded_metadata.ast_data_kind orelse
+                return error.InvalidCtValueShape;
+            if (ast_data_kind != .binary_pattern or
+                pat_args.list.elems.len == 0)
+            {
+                return error.InvalidCtValueShape;
+            }
+            try budget.consumeNode();
+            if (!isEncodedBinaryPayloadMarker(pat_args.list.elems[0])) {
+                return error.InvalidCtValueShape;
+            }
+
+            var segments = DecodedBinarySegmentList.init(alloc);
+            defer segments.deinit();
+            for (pat_args.list.elems[1..]) |segment| {
+                try segments.append(try decodedBinarySegmentBudgeted(
+                    alloc,
+                    interner,
+                    segment,
+                    .pattern,
+                    budget,
+                ));
+            }
+            const pat = try alloc.create(ast.Pattern);
+            errdefer alloc.destroy(pat);
+            const segment_slice = try segments.takeOwnedSlice();
+            pat.* = .{ .binary = .{
+                .meta = meta,
+                .segments = segment_slice,
+            } };
+            return pat;
         }
 
         // Tagged-union variant pattern: {:variant, meta, [aliases, payload_or_nil]}.
@@ -4199,6 +4897,24 @@ fn ctValueToPatternBudgeted(
     return error.InvalidCtValueShape;
 }
 
+const DecodedCtValueMetadata = struct {
+    node_meta: ast.NodeMeta,
+    ast_data_kind: ?CtValueAstDataKind,
+    ast_data_kind_invalid: bool,
+};
+
+const PreflightCtValueMetadata = struct {
+    encoded_pairs: []const CtValue,
+    start: u32,
+    end: u32,
+    line: u32,
+    col: u32,
+    source_id: ?u32,
+    ast_data_kind: ?CtValueAstDataKind,
+    ast_data_kind_invalid: bool,
+    encoded_scope_count: usize,
+};
+
 /// Extract metadata from a keyword list CtValue.
 fn keywordListToMeta(alloc: Allocator, value: CtValue) CtValueDecodeError!ast.NodeMeta {
     var budget = CtValueDecodeBudget.default();
@@ -4210,51 +4926,164 @@ fn keywordListToMetaBudgeted(
     value: CtValue,
     budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!ast.NodeMeta {
+    const decoded = try keywordListToMetaAndAstDataKindBudgeted(
+        alloc,
+        value,
+        budget,
+    );
+    return decoded.node_meta;
+}
+
+fn keywordListToMetaAndAstDataKindBudgeted(
+    alloc: Allocator,
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!DecodedCtValueMetadata {
+    const preflight = try preflightCtValueMetadataBudgeted(value, budget);
+    return materializeCtValueMetadata(alloc, preflight);
+}
+
+fn preflightCtValueMetadataBudgeted(
+    value: CtValue,
+    budget: *CtValueDecodeBudget,
+) CtValueDecodeError!PreflightCtValueMetadata {
     try budget.enter();
     defer budget.leave();
+
+    if (value != .list) return error.InvalidCtValueShape;
 
     var start: u32 = 0;
     var end: u32 = 0;
     var line: u32 = 0;
     var col: u32 = 0;
     var source_id: ?u32 = null;
-    var scopes: scope_mod.ScopeSet = .empty;
-    errdefer scopes.deinit(alloc);
-    if (value != .list) return error.InvalidCtValueShape;
+    var ast_data_kind: ?CtValueAstDataKind = null;
+    var saw_ast_data_kind = false;
+    var ast_data_kind_invalid = false;
+    var encoded_scope_count: usize = 0;
 
+    // Reserve the complete top-level shape before inspecting any pair. Nested
+    // scope-list shapes are reserved before their elements are inspected. A
+    // structure outside the aggregate budget therefore fails before a late
+    // malformed value can force work beyond that budget.
+    try budget.consumeNodes(value.list.elems.len);
     for (value.list.elems) |pair| {
-        try budget.consumeNode();
-        if (pair == .tuple and pair.tuple.elems.len == 2 and pair.tuple.elems[0] == .atom) {
-            const key = pair.tuple.elems[0].atom;
-            if (std.mem.eql(u8, key, "start") and pair.tuple.elems[1] == .int) {
-                start = try checkedCtInt(u32, pair.tuple.elems[1].int);
-            } else if (std.mem.eql(u8, key, "end") and pair.tuple.elems[1] == .int) {
-                end = try checkedCtInt(u32, pair.tuple.elems[1].int);
-            } else if (std.mem.eql(u8, key, "line") and pair.tuple.elems[1] == .int) {
-                line = try checkedCtInt(u32, pair.tuple.elems[1].int);
-            } else if (std.mem.eql(u8, key, "col") and pair.tuple.elems[1] == .int) {
-                col = try checkedCtInt(u32, pair.tuple.elems[1].int);
-            } else if (std.mem.eql(u8, key, "source_id") and pair.tuple.elems[1] == .int) {
-                source_id = try checkedCtInt(u32, pair.tuple.elems[1].int);
-            } else if (std.mem.eql(u8, key, "scopes") and pair.tuple.elems[1] == .list) {
-                // Rehydrate the hygiene scope set. The encoded list is
-                // sorted (the encoder calls `meta.scopes.slice()` which
-                // preserves the sorted invariant), but we use `add`
-                // here rather than appending raw so the invariant is
-                // re-established defensively from any source.
-                try budget.consumeNode();
-                for (pair.tuple.elems[1].list.elems) |scope_val| {
-                    try budget.consumeNode();
-                    if (scope_val == .int) {
-                        try scopes.add(alloc, try checkedCtInt(scope_mod.ScopeId, scope_val.int));
-                    }
+        if (pair != .tuple or pair.tuple.elems.len != 2 or
+            pair.tuple.elems[0] != .atom)
+        {
+            continue;
+        }
+
+        const key = pair.tuple.elems[0].atom;
+        const encoded_value = pair.tuple.elems[1];
+        if (std.mem.eql(u8, key, "start") and encoded_value == .int) {
+            start = try checkedCtInt(u32, encoded_value.int);
+        } else if (std.mem.eql(u8, key, "end") and encoded_value == .int) {
+            end = try checkedCtInt(u32, encoded_value.int);
+        } else if (std.mem.eql(u8, key, "line") and encoded_value == .int) {
+            line = try checkedCtInt(u32, encoded_value.int);
+        } else if (std.mem.eql(u8, key, "col") and encoded_value == .int) {
+            col = try checkedCtInt(u32, encoded_value.int);
+        } else if (std.mem.eql(u8, key, "source_id") and
+            encoded_value == .int)
+        {
+            source_id = try checkedCtInt(u32, encoded_value.int);
+        } else if (std.mem.eql(u8, key, "scopes")) {
+            if (encoded_value != .list) {
+                return error.InvalidCtValueShape;
+            }
+
+            const encoded_scopes = encoded_value.list.elems;
+            try budget.consumeNode();
+            try budget.consumeNodes(encoded_scopes.len);
+            for (encoded_scopes) |scope_value| {
+                if (scope_value != .int) {
+                    return error.InvalidCtValueShape;
                 }
+                _ = try checkedCtInt(
+                    scope_mod.ScopeId,
+                    scope_value.int,
+                );
+            }
+            encoded_scope_count = std.math.add(
+                usize,
+                encoded_scope_count,
+                encoded_scopes.len,
+            ) catch return error.StructuralBudgetExceeded;
+        } else if (std.mem.eql(u8, key, AST_DATA_KIND_META_KEY)) {
+            if (saw_ast_data_kind) {
+                ast_data_kind_invalid = true;
+                continue;
+            }
+            saw_ast_data_kind = true;
+            if (encoded_value != .atom) {
+                ast_data_kind_invalid = true;
+                continue;
+            }
+            ast_data_kind = std.meta.stringToEnum(
+                CtValueAstDataKind,
+                encoded_value.atom,
+            );
+            if (ast_data_kind == null) {
+                ast_data_kind_invalid = true;
             }
         }
     }
+
     return .{
-        .span = .{ .start = start, .end = end, .line = line, .col = col, .source_id = source_id },
-        .scopes = scopes,
+        .encoded_pairs = value.list.elems,
+        .start = start,
+        .end = end,
+        .line = line,
+        .col = col,
+        .source_id = source_id,
+        .ast_data_kind = ast_data_kind,
+        .ast_data_kind_invalid = ast_data_kind_invalid,
+        .encoded_scope_count = encoded_scope_count,
+    };
+}
+
+fn materializeCtValueMetadata(
+    alloc: Allocator,
+    preflight: PreflightCtValueMetadata,
+) Allocator.Error!DecodedCtValueMetadata {
+    var unsorted_scopes: std.ArrayListUnmanaged(scope_mod.ScopeId) = .empty;
+    defer unsorted_scopes.deinit(alloc);
+    try unsorted_scopes.ensureTotalCapacityPrecise(
+        alloc,
+        preflight.encoded_scope_count,
+    );
+    for (preflight.encoded_pairs) |pair| {
+        if (pair != .tuple or pair.tuple.elems.len != 2 or
+            pair.tuple.elems[0] != .atom or
+            !std.mem.eql(u8, pair.tuple.elems[0].atom, "scopes"))
+        {
+            continue;
+        }
+        for (pair.tuple.elems[1].list.elems) |scope_value| {
+            const scope_id = std.math.cast(
+                scope_mod.ScopeId,
+                scope_value.int,
+            ) orelse unreachable;
+            unsorted_scopes.appendAssumeCapacity(scope_id);
+        }
+    }
+
+    return .{
+        .node_meta = .{
+            .span = .{
+                .start = preflight.start,
+                .end = preflight.end,
+                .line = preflight.line,
+                .col = preflight.col,
+                .source_id = preflight.source_id,
+            },
+            .scopes = scope_mod.ScopeSet.fromOwnedUnsorted(
+                &unsorted_scopes,
+            ),
+        },
+        .ast_data_kind = preflight.ast_data_kind,
+        .ast_data_kind_invalid = preflight.ast_data_kind_invalid,
     };
 }
 
@@ -4338,7 +5167,10 @@ fn transformIdentifierScopesWithBudget(
     op: ScopeOp,
     max_steps: usize,
 ) CtValueDecodeError!CtValue {
-    var steps_remaining = max_steps;
+    var budget = CtValueDecodeBudget.init(
+        CTVALUE_DECODE_MAX_DEPTH,
+        max_steps,
+    );
     var frames: SmallInlineStack(IdentifierScopeTransformFrame, IDENTIFIER_SCOPE_TRANSFORM_INLINE_STACK_CAPACITY) = .{};
     defer frames.deinit(alloc);
     var results: SmallInlineStack(CtValue, IDENTIFIER_SCOPE_TRANSFORM_INLINE_STACK_CAPACITY) = .{};
@@ -4346,15 +5178,24 @@ fn transformIdentifierScopesWithBudget(
     var created_values: std.ArrayListUnmanaged(CtValue) = .empty;
     defer created_values.deinit(alloc);
     errdefer deinitTemporaryCtValueSlice(alloc, store, created_values.items);
+    var source_identifier_validation_cache: SourceIdentifierSpellingValidationCache = .empty;
+    defer source_identifier_validation_cache.deinit(alloc);
 
+    try budget.consumeNode();
     try frames.append(alloc, .{ .visit = value });
     while (frames.len() != 0) {
         switch (frames.pop()) {
             .visit => |current| {
-                try consumeIdentifierScopeTransformStep(&steps_remaining);
-
                 if (current == .tuple and current.tuple.elems.len == 3) {
-                    if (try transformIdentifierTupleOnly(alloc, store, current.tuple, scope_id, op)) |transformed| {
+                    if (try transformIdentifierTupleOnly(
+                        alloc,
+                        store,
+                        current.tuple,
+                        scope_id,
+                        op,
+                        &budget,
+                        &source_identifier_validation_cache,
+                    )) |transformed| {
                         try appendTemporaryCtValue(alloc, store, &created_values, transformed);
                         try results.append(alloc, transformed);
                         continue;
@@ -4369,9 +5210,17 @@ fn transformIdentifierScopesWithBudget(
                     // macro-introduced binding. It cannot take the identifier path
                     // above because it carries the pinned name in its args, which
                     // still have to be descended into.
+                    try budget.consumeNodes(2);
                     var meta_value = current.tuple.elems[1];
                     if (isPinTuple(current.tuple)) {
-                        meta_value = try transformMetaScopes(alloc, store, meta_value, scope_id, op);
+                        meta_value = try transformMetaScopes(
+                            alloc,
+                            store,
+                            meta_value,
+                            scope_id,
+                            op,
+                            &budget,
+                        );
                         try appendTemporaryCtValue(alloc, store, &created_values, meta_value);
                     }
 
@@ -4382,12 +5231,14 @@ fn transformIdentifierScopesWithBudget(
                 }
 
                 if (current == .tuple and current.tuple.elems.len == 2) {
+                    try budget.consumeNode();
                     try frames.append(alloc, .{ .finish_tuple2 = current.tuple });
                     try frames.append(alloc, .{ .visit = current.tuple.elems[1] });
                     continue;
                 }
 
                 if (current == .list) {
+                    try budget.consumeNodes(current.list.elems.len);
                     try frames.append(alloc, .{ .finish_list = current.list });
                     var index = current.list.elems.len;
                     while (index > 0) {
@@ -4449,14 +5300,6 @@ fn transformIdentifierScopesWithBudget(
     return results.pop();
 }
 
-fn consumeIdentifierScopeTransformStep(steps_remaining: *usize) CtValueDecodeError!void {
-    if (steps_remaining.* > 0) {
-        steps_remaining.* -= 1;
-        return;
-    }
-    return error.StructuralBudgetExceeded;
-}
-
 /// True for a pin form `{:^, meta, [name]}`.
 fn isPinTuple(tuple: CtValue.CtTupleValue) bool {
     const form = tuple.elems[0];
@@ -4473,8 +5316,9 @@ fn transformMetaScopes(
     meta_value: CtValue,
     scope_id: scope_mod.ScopeId,
     op: ScopeOp,
+    budget: *CtValueDecodeBudget,
 ) CtValueDecodeError!CtValue {
-    var meta = try keywordListToMeta(alloc, meta_value);
+    var meta = try keywordListToMetaBudgeted(alloc, meta_value, budget);
     defer meta.scopes.deinit(alloc);
     switch (op) {
         .add => try meta.scopes.add(alloc, scope_id),
@@ -4489,26 +5333,32 @@ fn transformIdentifierTupleOnly(
     tuple: CtValue.CtTupleValue,
     scope_id: scope_mod.ScopeId,
     op: ScopeOp,
+    budget: *CtValueDecodeBudget,
+    validation_cache: *SourceIdentifierSpellingValidationCache,
 ) CtValueDecodeError!?CtValue {
     // Identifier shape: 3-tuple `{atom_name, meta_kw_list, nil}` whose
-    // form atom is a bare identifier (not a `:`-prefixed atom literal).
-    // The args slot must be `.nil` — variable references have no args;
-    // calls (which also use a 3-tuple shape) carry their args in the
-    // third slot.
+    // complete form spelling lexes as one source identifier. Positive lexical
+    // classification keeps private structural wrappers out of the hygiene
+    // authority without hardcoding their names here.
     const form = tuple.elems[0];
     const args = tuple.elems[2];
-    if (@import("builtin").is_test and form == .atom and args == .nil) {
-        if (SourceIdentifierSpellingValidationTestProbe.count) |count| {
-            count.* += 1;
-        }
-    }
     const is_identifier = form == .atom and
         args == .nil and
-        form.atom.len > 0 and
-        form.atom[0] != ':';
+        try isSourceValueIdentifierSpellingCached(
+            alloc,
+            validation_cache,
+            form.atom,
+        );
     if (!is_identifier) return null;
 
-    const new_meta = try transformMetaScopes(alloc, store, tuple.elems[1], scope_id, op);
+    const new_meta = try transformMetaScopes(
+        alloc,
+        store,
+        tuple.elems[1],
+        scope_id,
+        op,
+        budget,
+    );
     var new_meta_transferred = false;
     errdefer if (!new_meta_transferred) deinitTemporaryCtValue(alloc, store, new_meta);
     const new_elems = try alloc.alloc(CtValue, 3);
@@ -5687,14 +6537,13 @@ fn createTestPattern(alloc: Allocator, pattern: ast.Pattern) !*const ast.Pattern
 }
 
 fn binarySizeVariableForAstDataTest(
+    alloc: Allocator,
     name: ast.StringId,
     meta: ast.NodeMeta,
-) ast.BinarySegmentSize {
-    const Variable = @FieldType(ast.BinarySegmentSize, "variable");
-    if (comptime @typeInfo(Variable) == .@"struct") {
-        return .{ .variable = .{ .name = name, .meta = meta } };
-    }
-    return .{ .variable = name };
+) Allocator.Error!ast.BinarySegmentSize {
+    const variable = try alloc.create(ast.VarRef);
+    variable.* = .{ .name = name, .meta = meta };
+    return .{ .variable = variable };
 }
 
 fn createCtListForAstDataTest(
@@ -7322,8 +8171,12 @@ test "P0-07 R4-F3 binary pattern codec preserves segment and size identity" {
             .meta = .{ .span = .{ .start = 26, .end = 59 } },
             .value = .{ .pattern = body_pattern },
             .type_spec = .string,
-            .endianness = .little,
-            .size = binarySizeVariableForAstDataTest(length_name, size_meta),
+            .endianness = .big,
+            .size = try binarySizeVariableForAstDataTest(
+                alloc,
+                length_name,
+                size_meta,
+            ),
         },
     };
     const original = try createTestPattern(alloc, .{ .binary = .{
@@ -7349,25 +8202,20 @@ test "P0-07 R4-F3 binary pattern codec preserves segment and size identity" {
     try std.testing.expect(decoded_body.value.pattern.* == .bind);
     try std.testing.expectEqual(body_name, decoded_body.value.pattern.bind.name);
     try std.testing.expect(decoded_body.type_spec == .string);
-    try std.testing.expectEqual(ast.Endianness.little, decoded_body.endianness);
+    try std.testing.expectEqual(ast.Endianness.big, decoded_body.endianness);
 
     const decoded_size = decoded_body.size orelse
         return error.ExpectedBinarySizeVariable;
     switch (decoded_size) {
         .literal => return error.ExpectedBinarySizeVariable,
         .variable => |variable| {
-            const Variable = @FieldType(ast.BinarySegmentSize, "variable");
-            if (comptime @typeInfo(Variable) == .@"struct") {
-                try std.testing.expectEqual(length_name, variable.name);
-                try std.testing.expectEqual(size_meta.span, variable.meta.span);
-                try std.testing.expectEqualSlices(
-                    scope_mod.ScopeId,
-                    &.{ 17, 23 },
-                    variable.meta.scopes.slice(),
-                );
-            } else {
-                return error.ExpectedBinarySizeVariableMetadata;
-            }
+            try std.testing.expectEqual(length_name, variable.name);
+            try std.testing.expectEqual(size_meta.span, variable.meta.span);
+            try std.testing.expectEqualSlices(
+                scope_mod.ScopeId,
+                &.{ 17, 23 },
+                variable.meta.scopes.slice(),
+            );
         },
     }
 }
@@ -7724,37 +8572,16 @@ test "P0-07 R4-F3 binary codec classification consumes structural node budget" {
         &store,
         binary,
     );
-    const encoded_segment = encoded_binary.tuple.elems[2].list.elems[0];
-
-    var mixed_parts: [9]CtValue = undefined;
-    for (mixed_parts[0..8], 0..) |*part, index| {
-        part.* = .{ .int = @intCast(index) };
-    }
-    mixed_parts[8] = encoded_segment;
-    const empty_meta_fields = [_]CtValue{};
-    const outer_fields = [_]CtValue{
-        .{ .atom = "<<>>" },
-        .{ .list = .{
-            .alloc_id = 0,
-            .elems = &empty_meta_fields,
-        } },
-        .{ .list = .{
-            .alloc_id = 0,
-            .elems = &mixed_parts,
-        } },
-    };
-    const mixed_value = CtValue{ .tuple = .{
-        .alloc_id = 0,
-        .elems = &outer_fields,
-    } };
-
-    var budget = CtValueDecodeBudget.init(100, 5);
+    // The encoded value is structurally valid. A budget that covers only the
+    // outer tuple and metadata-list roots must fail while classifying the
+    // private category pair, before binary payload decoding can begin.
+    var budget = CtValueDecodeBudget.init(100, 2);
     try std.testing.expectError(
         error.StructuralBudgetExceeded,
         ctValueToExprBudgeted(
             allocator,
             &interner,
-            mixed_value,
+            encoded_binary,
             &budget,
         ),
     );

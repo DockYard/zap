@@ -5778,26 +5778,75 @@ pub const Parser = struct {
             if (self.check(.identifier) or self.check(.type_identifier)) {
                 const type_tok = self.advance();
                 const type_text = type_tok.slice(self.source);
-                type_spec = parseBinaryTypeSpec(type_text);
+                type_spec = parseBinaryTypeSpec(type_text) orelse {
+                    try self.addRichError(
+                        "unknown binary segment type",
+                        ast.SourceSpan.from(type_tok.loc),
+                        "this type specifier is not recognized",
+                        "use String, utf8, utf16, utf32, u<bits>, i<bits>, or f16/f32/f64/f80/f128",
+                    );
+                    return error.ParseError;
+                };
 
-                // Parse optional endianness: -big, -little, -native
+                // Parse an optional endianness or explicit-size modifier.
                 if (self.check(.minus)) {
                     _ = self.advance();
-                    if (self.check(.identifier)) {
-                        const end_tok = self.advance();
-                        const end_text = end_tok.slice(self.source);
-                        if (std.mem.eql(u8, end_text, "big")) {
-                            endianness = .big;
-                        } else if (std.mem.eql(u8, end_text, "little")) {
-                            endianness = .little;
-                        } else if (std.mem.eql(u8, end_text, "native")) {
-                            endianness = .native;
-                        } else if (std.mem.eql(u8, end_text, "size")) {
-                            // String-size(n) syntax
-                            _ = try self.expect(.left_paren);
-                            size = try self.parseBinarySize();
-                            _ = try self.expect(.right_paren);
+                    if (!self.check(.identifier)) {
+                        try self.addRichError(
+                            "unknown binary segment modifier",
+                            self.currentSpan(),
+                            "expected big, little, native, or size(...)",
+                            "use a supported binary segment modifier after `-`",
+                        );
+                        return error.ParseError;
+                    }
+
+                    const modifier_token = self.advance();
+                    const modifier = modifier_token.slice(self.source);
+                    if (std.mem.eql(u8, modifier, "size")) {
+                        if (!ast.binarySegmentTypeAllowsExplicitSize(
+                            type_spec,
+                        )) {
+                            try self.addRichError(
+                                "size(...) is only valid for byte-string binary segments",
+                                ast.SourceSpan.from(modifier_token.loc),
+                                "this segment type has a fixed binary width",
+                                "use size(...) only with a byte-string segment",
+                            );
+                            return error.ParseError;
                         }
+                        _ = try self.expect(.left_paren);
+                        size = try self.parseBinarySize();
+                        _ = try self.expect(.right_paren);
+                    } else if (std.mem.eql(u8, modifier, "big") or
+                        std.mem.eql(u8, modifier, "little") or
+                        std.mem.eql(u8, modifier, "native"))
+                    {
+                        if (!ast.binarySegmentTypeAllowsEndianness(
+                            type_spec,
+                        )) {
+                            try self.addRichError(
+                                "endianness is only valid for integer and float binary segments",
+                                ast.SourceSpan.from(modifier_token.loc),
+                                "this segment type has no numeric byte order",
+                                "remove the endianness modifier from this segment",
+                            );
+                            return error.ParseError;
+                        }
+                        endianness = if (std.mem.eql(u8, modifier, "big"))
+                            .big
+                        else if (std.mem.eql(u8, modifier, "little"))
+                            .little
+                        else
+                            .native;
+                    } else {
+                        try self.addRichError(
+                            "unknown binary segment modifier",
+                            ast.SourceSpan.from(modifier_token.loc),
+                            "this modifier is not recognized",
+                            "use big, little, native, or size(...)",
+                        );
+                        return error.ParseError;
                     }
                 }
             }
@@ -5834,7 +5883,10 @@ pub const Parser = struct {
         }
         if (self.check(.identifier)) {
             const tok = self.advance();
-            return .{ .variable = try self.internToken(tok) };
+            return .{ .variable = try self.create(ast.VarRef, .{
+                .name = try self.internToken(tok),
+                .meta = .{ .span = ast.SourceSpan.from(tok.loc) },
+            }) };
         }
         try self.addRichError(
             "I was expecting a size value (number or variable)",
@@ -5845,7 +5897,7 @@ pub const Parser = struct {
         return error.ParseError;
     }
 
-    fn parseBinaryTypeSpec(text: []const u8) ast.BinarySegmentType {
+    fn parseBinaryTypeSpec(text: []const u8) ?ast.BinarySegmentType {
         // Integer types: u8, u16, u32, u64, i8, i16, i32, i64, and arbitrary widths
         if (text.len >= 2 and (text[0] == 'u' or text[0] == 'i')) {
             const signed = text[0] == 'i';
@@ -5856,7 +5908,7 @@ pub const Parser = struct {
         // Float types: f16, f32, f64, f80, f128
         if (text.len >= 2 and text[0] == 'f') {
             if (std.fmt.parseInt(u16, text[1..], 10)) |bits| {
-                if (bits == 16 or bits == 32 or bits == 64 or bits == 80 or bits == 128) {
+                if (ast.isRepresentableBinaryFloatWidth(bits)) {
                     return .{ .float = .{ .bits = bits } };
                 }
             } else |_| {}
@@ -5867,8 +5919,7 @@ pub const Parser = struct {
         if (std.mem.eql(u8, text, "utf8")) return .utf8;
         if (std.mem.eql(u8, text, "utf16")) return .utf16;
         if (std.mem.eql(u8, text, "utf32")) return .utf32;
-        // Default to u8 for unknown types
-        return .default;
+        return null;
     }
 
     // ============================================================
@@ -10308,25 +10359,20 @@ test "P0-07 R4-F3 binary size variables retain identifier metadata" {
     switch (size) {
         .literal => return error.ExpectedBinarySizeVariable,
         .variable => |variable| {
-            const Variable = @FieldType(ast.BinarySegmentSize, "variable");
-            if (comptime @typeInfo(Variable) == .@"struct") {
-                const identifier_start = std.mem.lastIndexOf(u8, source, "length") orelse
-                    return error.ExpectedSizeIdentifier;
-                try std.testing.expectEqualStrings(
-                    "length",
-                    parser.interner.get(variable.name),
-                );
-                try std.testing.expectEqual(
-                    @as(u32, @intCast(identifier_start)),
-                    variable.meta.span.start,
-                );
-                try std.testing.expectEqual(
-                    @as(u32, @intCast(identifier_start + "length".len)),
-                    variable.meta.span.end,
-                );
-            } else {
-                return error.ExpectedBinarySizeVariableMetadata;
-            }
+            const identifier_start = std.mem.lastIndexOf(u8, source, "length") orelse
+                return error.ExpectedSizeIdentifier;
+            try std.testing.expectEqualStrings(
+                "length",
+                parser.interner.get(variable.name),
+            );
+            try std.testing.expectEqual(
+                @as(u32, @intCast(identifier_start)),
+                variable.meta.span.start,
+            );
+            try std.testing.expectEqual(
+                @as(u32, @intCast(identifier_start + "length".len)),
+                variable.meta.span.end,
+            );
         },
     }
 }

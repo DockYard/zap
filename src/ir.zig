@@ -11013,17 +11013,17 @@ pub const IrBuilder = struct {
                             }
                             try tracker.advanceBytes(self, n);
                         },
-                        .variable => |var_name| {
-                            // A `size(name)` whose `name` is not an earlier
-                            // binary binding cannot be lowered correctly; fail
-                            // loudly rather than slicing at local 0 (ir-1--09).
-                            const var_local = resolver.resolve(var_name) orelse {
+                        .variable => |variable| {
+                            // The collector selected the exact earlier binding;
+                            // lowering must honor that identity rather than
+                            // rediscovering authority from source spelling.
+                            const var_local = resolver.localForBinding(variable.binding_id) orelse {
                                 try self.reportBinarySegmentRefusal(
-                                    seg.span,
+                                    variable.span,
                                     try std.fmt.allocPrint(
                                         self.allocator,
-                                        "binary segment size refers to `{s}`, which no earlier segment of this pattern binds",
-                                        .{self.interner.get(var_name)},
+                                        "binary segment size refers to `{s}`, whose selected earlier binding has no runtime local",
+                                        .{self.interner.get(variable.name)},
                                     ),
                                     "a size name must be bound by an earlier segment of the same binary pattern, as in `<<length::integer, body::String-size(length)>>`",
                                 );
@@ -11120,37 +11120,10 @@ pub const IrBuilder = struct {
         clause: *const hir_mod.Clause,
         case_arms: []const hir_mod.CaseArm,
 
-        /// Returns the local for the earlier segment named `var_name`, or
-        /// `null` when no such segment binding exists. The caller fails the
-        /// compile loudly on `null` rather than defaulting to local 0 (which
-        /// silently sliced an unrelated value — audit ir-1--09).
-        fn resolve(self: BinarySizeResolver, var_name: ast.StringId) ?LocalId {
-            switch (self) {
-                .clause => |clause| {
-                    for (clause.binary_bindings) |binding| {
-                        if (binding.name == var_name) return binding.local_index;
-                    }
-                    return null;
-                },
-                .case_arms => |arms| {
-                    for (arms) |arm| {
-                        for (arm.bindings) |binding| {
-                            if (binding.kind == .binary_element and binding.name == var_name)
-                                return binding.local_index;
-                        }
-                    }
-                    return null;
-                },
-            }
-        }
-
         /// Returns the local that holds the segment binding with this
         /// canonical identity, or `null` when the resolver's binding list
-        /// does not carry it. `resolve` answers a source-level `size(name)`
-        /// reference and must therefore match on the written name; this
-        /// answers "where does THIS occurrence's binding live", which the
-        /// occurrence's `BindingId` already states exactly, so no name or
-        /// segment position is consulted.
+        /// does not carry it. The collector has already resolved the source
+        /// occurrence, so no name or segment position is consulted here.
         fn localForBinding(self: BinarySizeResolver, binding_id: scope_mod.BindingId) ?LocalId {
             switch (self) {
                 .clause => |clause| {
@@ -11171,19 +11144,6 @@ pub const IrBuilder = struct {
             }
         }
     };
-
-    /// Resolve a binary segment `size(name)` reference to the local holding an
-    /// EARLIER same-clause segment binding of that name. Returns `null` when
-    /// the name is not an earlier binary binding so the caller can fail the
-    /// compile loudly: returning `LocalId 0` (the former behavior) silently
-    /// fed an UNRELATED local into `bin_slice`'s dynamic length/offset,
-    /// extracting a wrong slice with no diagnostic (audit finding ir-1--09).
-    fn findBinaryVarLocal(clause: *const hir_mod.Clause, var_name: ast.StringId) ?LocalId {
-        for (clause.binary_bindings) |binding| {
-            if (binding.name == var_name) return binding.local_index;
-        }
-        return null;
-    }
 
     /// Emit binary segment extraction instructions using the same canonical
     /// binding resolver and offset model for function clauses and case arms.
@@ -11300,8 +11260,8 @@ pub const IrBuilder = struct {
         for (segments) |seg| {
             const size = seg.size orelse continue;
             switch (size) {
-                .variable => |size_name| {
-                    if (resolver.resolve(size_name)) |size_local| {
+                .variable => |variable| {
+                    if (resolver.localForBinding(variable.binding_id)) |size_local| {
                         try size_reference_locals.put(size_local, {});
                     }
                 },
@@ -26673,7 +26633,6 @@ test "IR renders importable payload type for Option over a plain user struct" {
     try std.testing.expectEqualStrings("Marker", some_payload_type.struct_ref);
 }
 
-
 test "IR emits per-instantiation vtables for parametric impls" {
     // The 1.2.5.a populator skipped any impl with type params. 1.2.5.b
     // lifts the guard via the `applied_specializations` enumeration:
@@ -27832,29 +27791,23 @@ test "collectValueEscapingFunctions handles 16k nested child streams without nat
 }
 
 // ============================================================
-// A binary `size(name)` reference that is not an earlier segment
-// binding must NOT silently resolve to local 0 (audit finding
-// ir-1--09).
-//
-// `findBinaryVarLocal` returned `LocalId 0` on a miss, feeding an
-// UNRELATED local into `bin_slice`'s dynamic length/offset — a
-// silent wrong extraction. It now returns `?LocalId`; the caller
-// (`emitBinaryBindings`) fails the compile with
-// `error.BinarySizeVarUnresolved` instead. This unit test pins
-// the resolver contract and is revert-sensitive: the pre-fix
-// code returned a valid `LocalId 0` for an absent name.
+// A binary `size(name)` reference must select the collector-issued
+// binding identity, never whichever same-spelling binding happens
+// to appear first. An absent identity must also remain unresolved
+// rather than fabricating local 0 (audit finding ir-1--09).
 // ============================================================
 
-test "findBinaryVarLocal returns null for an unresolved size variable, never local 0" {
+test "binary size resolver selects exact BindingId and never fabricates local 0" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     var interner = ast.StringInterner.init(alloc);
-    const present = try interner.intern("len");
-    const absent = try interner.intern("not_a_segment");
+    const binding_name = try interner.intern("len");
+    const decoy_binding_id: scope_mod.BindingId = 3;
+    const selected_binding_id: scope_mod.BindingId = 5;
+    const absent_binding_id: scope_mod.BindingId = 8;
 
-    // One earlier segment binding named `len` at local 7.
     const segment = hir_mod.BinaryMatchSegment{
         .pattern = null,
         .type_spec = .{ .integer = .{ .signed = false, .bits = 8 } },
@@ -27863,33 +27816,48 @@ test "findBinaryVarLocal returns null for an unresolved size variable, never loc
         .string_literal = null,
         .span = .{ .start = 0, .end = 0 },
     };
-    const bindings = [_]hir_mod.BinaryBinding{.{
-        .binding_id = 0,
-        .name = present,
-        .param_index = 0,
-        .segment_index = 0,
-        .local_index = 7,
-        .segment = segment,
-    }};
+    const bindings = [_]hir_mod.BinaryBinding{
+        .{
+            .binding_id = decoy_binding_id,
+            .name = binding_name,
+            .param_index = 0,
+            .segment_index = 0,
+            .local_index = 7,
+            .segment = segment,
+        },
+        .{
+            .binding_id = selected_binding_id,
+            .name = binding_name,
+            .param_index = 0,
+            .segment_index = 1,
+            .local_index = 11,
+            .segment = segment,
+        },
+    };
 
-    var clause: hir_mod.Clause = .{
+    const clause: hir_mod.Clause = .{
         .params = &.{},
         .return_type = types_mod.TypeStore.NIL,
-        .decision = undefined, // findBinaryVarLocal never reads these
+        .decision = undefined, // BinarySizeResolver reads only binary_bindings.
         .body = undefined,
         .refinement = null,
         .tuple_bindings = &.{},
         .binary_bindings = &bindings,
     };
+    const resolver = IrBuilder.BinarySizeResolver{ .clause = &clause };
 
-    // A present name resolves to its binding local.
-    try std.testing.expectEqual(@as(?LocalId, 7), IrBuilder.findBinaryVarLocal(&clause, present));
-    // An absent name resolves to null (NOT a fabricated local 0).
-    try std.testing.expectEqual(@as(?LocalId, null), IrBuilder.findBinaryVarLocal(&clause, absent));
-
-    // And with NO bindings at all, an absent name is still null.
-    clause.binary_bindings = &.{};
-    try std.testing.expectEqual(@as(?LocalId, null), IrBuilder.findBinaryVarLocal(&clause, present));
+    try std.testing.expectEqual(
+        @as(?LocalId, 11),
+        resolver.localForBinding(selected_binding_id),
+    );
+    try std.testing.expectEqual(
+        @as(?LocalId, 7),
+        resolver.localForBinding(decoy_binding_id),
+    );
+    try std.testing.expectEqual(
+        @as(?LocalId, null),
+        resolver.localForBinding(absent_binding_id),
+    );
 }
 
 // ============================================================
@@ -28396,15 +28364,11 @@ fn binarySizeVariableForIrTest(
     name: ast.StringId,
     span: ast.SourceSpan,
 ) IrTestBinaryMatchSize {
-    const Variable = @FieldType(IrTestBinaryMatchSize, "variable");
-    if (comptime @typeInfo(Variable) == .@"struct") {
-        return .{ .variable = .{
-            .binding_id = binding_id,
-            .name = name,
-            .span = span,
-        } };
-    }
-    return .{ .variable = name };
+    return .{ .variable = .{
+        .binding_id = binding_id,
+        .name = name,
+        .span = span,
+    } };
 }
 
 test "P0-07 R4-F3 case bind lowering uses BindNode local identity" {
@@ -29336,15 +29300,15 @@ test "P1-02-A: symbol mangling is injective over adversarial operator and unders
     const alloc = arena.allocator();
 
     const corpus = [_][]const u8{
-        "a+",        "a_plus",   "a__plus",  "+",         "_plus",
-        "a-b",       "a_minus",  "a*b",      "a_star",    "a/b",
-        "a_slash",   "a<b",      "a_lt",     "a>b",       "a_gt",
-        "a=b",       "a_eq",     "a|b",      "a_pipe",    "a&b",
-        "a_amp",     "a^b",      "a_caret",  "a~b",       "a_tilde",
-        "a%b",       "a_pct",    "a@b",      "a_at",      "a#b",
-        "a_hash",    "a$b",      "a_dollar", "a.b",       "a_dot",
-        "a:b",       "a_colon",  "a_b",      "a__b",      "_",
-        "__",        "___",      "x",        "x_y",       "x__y",
+        "a+",      "a_plus",  "a__plus",  "+",      "_plus",
+        "a-b",     "a_minus", "a*b",      "a_star", "a/b",
+        "a_slash", "a<b",     "a_lt",     "a>b",    "a_gt",
+        "a=b",     "a_eq",    "a|b",      "a_pipe", "a&b",
+        "a_amp",   "a^b",     "a_caret",  "a~b",    "a_tilde",
+        "a%b",     "a_pct",   "a@b",      "a_at",   "a#b",
+        "a_hash",  "a$b",     "a_dollar", "a.b",    "a_dot",
+        "a:b",     "a_colon", "a_b",      "a__b",   "_",
+        "__",      "___",     "x",        "x_y",    "x__y",
     };
     var mangled: std.StringHashMapUnmanaged(void) = .empty;
     defer mangled.deinit(alloc);

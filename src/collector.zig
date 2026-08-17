@@ -3422,14 +3422,10 @@ test "P0-07 R4-F3 collector records exact earlier binary size binding identity" 
     };
     try std.testing.expect(outer_binding != segment_binding);
 
-    if (comptime @hasDecl(scope.ScopeGraph, "binarySizeOccurrence")) {
-        try std.testing.expectEqual(
-            @as(?scope.BindingId, segment_binding),
-            collector.graph.binarySizeOccurrence(&binary_pattern.segments[1]),
-        );
-    } else {
-        return error.ExpectedBinarySizeOccurrenceAuthority;
-    }
+    try std.testing.expectEqual(
+        @as(?scope.BindingId, segment_binding),
+        collector.graph.binarySizeOccurrence(&binary_pattern.segments[1]),
+    );
 }
 
 test "P0-07 R4-F3 failed staged refresh clears stale binary size authority" {
@@ -3447,6 +3443,10 @@ test "P0-07 R4-F3 failed staged refresh clears stale binary size authority" {
     length_pattern.* = .{ .bind = .{ .meta = meta, .name = valid_name } };
     const body_pattern = try allocator.create(ast.Pattern);
     body_pattern.* = .{ .wildcard = .{ .meta = meta } };
+    const valid_size_variable = try allocator.create(ast.VarRef);
+    valid_size_variable.* = .{ .name = valid_name, .meta = meta };
+    const missing_size_variable = try allocator.create(ast.VarRef);
+    missing_size_variable.* = .{ .name = missing_name, .meta = meta };
 
     const segments = try allocator.alloc(ast.BinarySegment, 2);
     segments[0] = .{
@@ -3461,7 +3461,7 @@ test "P0-07 R4-F3 failed staged refresh clears stale binary size authority" {
         .value = .{ .pattern = body_pattern },
         .type_spec = .string,
         .endianness = .big,
-        .size = .{ .variable = .{ .name = valid_name, .meta = meta } },
+        .size = .{ .variable = valid_size_variable },
     };
     const binary_pattern = try allocator.create(ast.Pattern);
     binary_pattern.* = .{ .binary = .{ .meta = meta, .segments = segments } };
@@ -3480,7 +3480,7 @@ test "P0-07 R4-F3 failed staged refresh clears stale binary size authority" {
         collector.graph.binarySizeOccurrence(&segments[1]),
     );
 
-    segments[1].size = .{ .variable = .{ .name = missing_name, .meta = meta } };
+    segments[1].size = .{ .variable = missing_size_variable };
     collector.occurrence_refresh = true;
     defer collector.occurrence_refresh = false;
     try collector.collectPatternBindings(binary_pattern, collector.graph.prelude_scope);

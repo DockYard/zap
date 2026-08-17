@@ -1434,9 +1434,33 @@ pub const BinarySegmentType = union(enum) {
     utf32,
 };
 
+/// Return whether a binary float width has an exact language-level spelling.
+pub fn isRepresentableBinaryFloatWidth(bits: u16) bool {
+    return switch (bits) {
+        16, 32, 64, 80, 128 => true,
+        else => false,
+    };
+}
+
+/// Return whether an explicit byte order is meaningful for this segment type.
+pub fn binarySegmentTypeAllowsEndianness(type_spec: BinarySegmentType) bool {
+    return switch (type_spec) {
+        .integer, .float => true,
+        else => false,
+    };
+}
+
+/// Return whether `size(...)` is meaningful for this binary segment type.
+pub fn binarySegmentTypeAllowsExplicitSize(type_spec: BinarySegmentType) bool {
+    return switch (type_spec) {
+        .string => true,
+        else => false,
+    };
+}
+
 pub const BinarySegmentSize = union(enum) {
     literal: u32,
-    variable: StringId,
+    variable: *const VarRef,
 };
 
 pub const BinarySegmentValue = union(enum) {

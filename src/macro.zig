@@ -5880,6 +5880,15 @@ fn stampExpansionBinarySegmentFrame(
 ) !void {
     const mut: *ast.BinarySegment = @constCast(segment);
     stampMetaIfUnset(&mut.meta, info);
+    if (mut.size) |size| {
+        switch (size) {
+            .variable => |variable| {
+                const mutable_variable: *ast.VarRef = @constCast(variable);
+                stampMetaIfUnset(&mutable_variable.meta, info);
+            },
+            .literal => {},
+        }
+    }
     switch (segment.value) {
         .expr => |expr| try stack.append(allocator, .{ .expr = expr }),
         .pattern => |pattern| try stack.append(allocator, .{ .pattern = pattern }),
@@ -10478,14 +10487,13 @@ fn makeExpansionInfoForStampTest() ast.ExpansionInfo {
 }
 
 fn binarySizeVariableForStampTest(
+    alloc: std.mem.Allocator,
     name: ast.StringId,
     meta: ast.NodeMeta,
-) ast.BinarySegmentSize {
-    const Variable = @FieldType(ast.BinarySegmentSize, "variable");
-    if (comptime @typeInfo(Variable) == .@"struct") {
-        return .{ .variable = .{ .name = name, .meta = meta } };
-    }
-    return .{ .variable = name };
+) std.mem.Allocator.Error!ast.BinarySegmentSize {
+    const variable = try alloc.create(ast.VarRef);
+    variable.* = .{ .name = name, .meta = meta };
+    return .{ .variable = variable };
 }
 
 test "macro result flattening handles deeply nested __block__ iteratively" {
@@ -10604,7 +10612,8 @@ test "P0-07 R4-F3 macro expansion stamps binary size variable provenance" {
         .value = .{ .pattern = wildcard },
         .type_spec = .string,
         .endianness = .big,
-        .size = binarySizeVariableForStampTest(
+        .size = try binarySizeVariableForStampTest(
+            alloc,
             length_name,
             .{ .span = .{ .start = 50, .end = 56 } },
         ),
@@ -10633,13 +10642,8 @@ test "P0-07 R4-F3 macro expansion stamps binary size variable provenance" {
     switch (size) {
         .literal => return error.ExpectedBinarySizeVariable,
         .variable => |variable| {
-            const Variable = @FieldType(ast.BinarySegmentSize, "variable");
-            if (comptime @typeInfo(Variable) == .@"struct") {
-                try std.testing.expect(variable.meta.expansion == &info);
-                try std.testing.expectEqual(length_name, variable.name);
-            } else {
-                return error.ExpectedBinarySizeVariableMetadata;
-            }
+            try std.testing.expect(variable.meta.expansion == &info);
+            try std.testing.expectEqual(length_name, variable.name);
         },
     }
 }

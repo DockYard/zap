@@ -14100,7 +14100,12 @@ fn remapBinarySegment(alloc: std.mem.Allocator, seg: *ast.BinarySegment, remap: 
     }
     if (seg.size) |*size| {
         switch (size.*) {
-            .variable => |v| size.* = .{ .variable = remap[v] },
+            .variable => |variable| {
+                const mutable = try alloc.create(ast.VarRef);
+                mutable.* = variable.*;
+                mutable.name = remap[variable.name];
+                size.* = .{ .variable = mutable };
+            },
             .literal => {},
         }
     }

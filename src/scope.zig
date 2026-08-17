@@ -83,6 +83,37 @@ pub const ScopeSet = struct {
         return false;
     }
 
+    /// Take ownership of an unsorted scope list, canonicalizing it in place.
+    ///
+    /// Sorting once and compacting duplicates avoids the quadratic shifts of
+    /// repeated sorted insertion while preserving the list's original capacity
+    /// so `deinit` releases the exact allocation that was transferred.
+    pub fn fromOwnedUnsorted(
+        unsorted: *std.ArrayListUnmanaged(ScopeId),
+    ) ScopeSet {
+        std.sort.heap(
+            ScopeId,
+            unsorted.items,
+            {},
+            std.sort.asc(ScopeId),
+        );
+
+        var unique_len: usize = 0;
+        for (unsorted.items) |scope_id| {
+            if (unique_len == 0 or
+                unsorted.items[unique_len - 1] != scope_id)
+            {
+                unsorted.items[unique_len] = scope_id;
+                unique_len += 1;
+            }
+        }
+        unsorted.items = unsorted.items[0..unique_len];
+
+        const result = ScopeSet{ .items = unsorted.* };
+        unsorted.* = .empty;
+        return result;
+    }
+
     /// Add `scope_id` to the set. Idempotent — re-adding a present
     /// scope is a no-op. Maintains the sorted invariant.
     pub fn add(self: *ScopeSet, allocator: std.mem.Allocator, scope_id: ScopeId) !void {
@@ -694,6 +725,12 @@ pub const ScopeGraph = struct {
     /// Expression pointers are never serialized or reused across
     /// recollection because BindingId values are graph-local.
     reference_occurrences: std.AutoHashMap(*const ast.Expr, BindingId),
+    /// Records the exact earlier-segment binding selected for each dynamic
+    /// binary-size reference. The segment pointer identifies the source
+    /// occurrence because one segment can carry at most one size reference;
+    /// BindingId remains the canonical semantic authority. Like the other
+    /// occurrence maps, these pointers and ids are generation-local.
+    binary_size_occurrences: std.AutoHashMap(*const ast.BinarySegment, BindingId),
     /// Maps each NativeTypeKind to the StringId of the user-visible
     /// stdlib struct that opts in via `@native_type = "<kind>"`. Empty
     /// when no struct has registered for that kind. See `NativeTypeKind`
@@ -725,6 +762,7 @@ pub const ScopeGraph = struct {
             .type_name_to_id = std.AutoHashMap(ast.StringId, TypeId).init(allocator),
             .pattern_occurrences = std.AutoHashMap(*const ast.Pattern, PatternOccurrence).init(allocator),
             .reference_occurrences = std.AutoHashMap(*const ast.Expr, BindingId).init(allocator),
+            .binary_size_occurrences = std.AutoHashMap(*const ast.BinarySegment, BindingId).init(allocator),
             .native_type_names = std.EnumArray(NativeTypeKind, ?ast.StringId).initFill(null),
         };
         errdefer graph.deinit();
@@ -809,6 +847,7 @@ pub const ScopeGraph = struct {
         self.type_name_to_id.deinit();
         self.pattern_occurrences.deinit();
         self.reference_occurrences.deinit();
+        self.binary_size_occurrences.deinit();
     }
 
     pub fn createScope(self: *ScopeGraph, parent: ?ScopeId, kind: ScopeKind) !ScopeId {
@@ -916,6 +955,33 @@ pub const ScopeGraph = struct {
         return self.reference_occurrences.get(reference);
     }
 
+    /// Record the canonical binding selected for one binary segment's dynamic
+    /// size reference. Re-recording the same identity is idempotent; a
+    /// contradiction means collection disagreed about one AST generation.
+    pub fn recordBinarySizeOccurrence(
+        self: *ScopeGraph,
+        segment: *const ast.BinarySegment,
+        binding_id: BindingId,
+    ) (std.mem.Allocator.Error || error{ConflictingBinarySizeOccurrence})!void {
+        const entry = try self.binary_size_occurrences.getOrPut(segment);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = binding_id;
+            return;
+        }
+        if (entry.value_ptr.* != binding_id) {
+            return error.ConflictingBinarySizeOccurrence;
+        }
+    }
+
+    /// Return the exact earlier-segment binding selected for this binary-size
+    /// occurrence, or null when the segment has no recorded size authority.
+    pub fn binarySizeOccurrence(
+        self: *const ScopeGraph,
+        segment: *const ast.BinarySegment,
+    ) ?BindingId {
+        return self.binary_size_occurrences.get(segment);
+    }
+
     /// Drop a pattern's recorded occurrence. Only staged refresh
     /// re-collection may use this, immediately before re-recording the
     /// node under its substituted declaration.
@@ -934,6 +1000,15 @@ pub const ScopeGraph = struct {
         reference: *const ast.Expr,
     ) void {
         _ = self.reference_occurrences.remove(reference);
+    }
+
+    /// Drop a binary-size occurrence immediately before staged refresh
+    /// re-collection records the substituted declaration's authority.
+    pub fn removeBinarySizeOccurrence(
+        self: *ScopeGraph,
+        segment: *const ast.BinarySegment,
+    ) void {
+        _ = self.binary_size_occurrences.remove(segment);
     }
 
     /// Create a binding with an explicit hygiene scope set (Flatt 2016).
@@ -2628,56 +2703,49 @@ test "P0-07 scope identity substrate records generation-local source reference o
 }
 
 test "P0-07 R4-F3 scope identity substrate records binary size occurrences" {
-    if (comptime @hasDecl(ScopeGraph, "recordBinarySizeOccurrence") and
-        @hasDecl(ScopeGraph, "binarySizeOccurrence") and
-        @hasDecl(ScopeGraph, "removeBinarySizeOccurrence"))
-    {
-        const allocator = std.testing.allocator;
-        var graph = try ScopeGraph.init(allocator);
-        defer graph.deinit();
+    const allocator = std.testing.allocator;
+    var graph = try ScopeGraph.init(allocator);
+    defer graph.deinit();
 
-        const function_scope = try graph.createScope(graph.prelude_scope, .function);
-        const selected_binding = try graph.createBinding(
-            121,
-            function_scope,
-            .pattern_bind,
-            .{ .start = 40, .end = 46 },
-        );
-        const conflicting_binding = try graph.createBinding(
-            121,
-            function_scope,
-            .pattern_bind,
-            .{ .start = 50, .end = 56 },
-        );
+    const function_scope = try graph.createScope(graph.prelude_scope, .function);
+    const selected_binding = try graph.createBinding(
+        121,
+        function_scope,
+        .pattern_bind,
+        .{ .start = 40, .end = 46 },
+    );
+    const conflicting_binding = try graph.createBinding(
+        121,
+        function_scope,
+        .pattern_bind,
+        .{ .start = 50, .end = 56 },
+    );
 
-        var wildcard_pattern = ast.Pattern{
-            .wildcard = .{ .meta = .{ .span = .{ .start = 60, .end = 61 } } },
-        };
-        var segment = ast.BinarySegment{
-            .meta = .{ .span = .{ .start = 60, .end = 80 } },
-            .value = .{ .pattern = &wildcard_pattern },
-            .type_spec = .string,
-            .endianness = .big,
-            .size = null,
-        };
+    var wildcard_pattern = ast.Pattern{
+        .wildcard = .{ .meta = .{ .span = .{ .start = 60, .end = 61 } } },
+    };
+    var segment = ast.BinarySegment{
+        .meta = .{ .span = .{ .start = 60, .end = 80 } },
+        .value = .{ .pattern = &wildcard_pattern },
+        .type_spec = .string,
+        .endianness = .big,
+        .size = null,
+    };
 
-        try graph.recordBinarySizeOccurrence(&segment, selected_binding);
-        try graph.recordBinarySizeOccurrence(&segment, selected_binding);
-        try std.testing.expectEqual(
-            @as(?BindingId, selected_binding),
-            graph.binarySizeOccurrence(&segment),
-        );
-        try std.testing.expectError(
-            error.ConflictingBinarySizeOccurrence,
-            graph.recordBinarySizeOccurrence(&segment, conflicting_binding),
-        );
+    try graph.recordBinarySizeOccurrence(&segment, selected_binding);
+    try graph.recordBinarySizeOccurrence(&segment, selected_binding);
+    try std.testing.expectEqual(
+        @as(?BindingId, selected_binding),
+        graph.binarySizeOccurrence(&segment),
+    );
+    try std.testing.expectError(
+        error.ConflictingBinarySizeOccurrence,
+        graph.recordBinarySizeOccurrence(&segment, conflicting_binding),
+    );
 
-        graph.removeBinarySizeOccurrence(&segment);
-        try std.testing.expectEqual(
-            @as(?BindingId, null),
-            graph.binarySizeOccurrence(&segment),
-        );
-    } else {
-        return error.ExpectedBinarySizeOccurrenceAuthority;
-    }
+    graph.removeBinarySizeOccurrence(&segment);
+    try std.testing.expectEqual(
+        @as(?BindingId, null),
+        graph.binarySizeOccurrence(&segment),
+    );
 }
