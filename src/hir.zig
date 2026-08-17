@@ -12022,6 +12022,17 @@ fn makeHirTestMeta() ast.NodeMeta {
     return .{ .span = .{ .start = 0, .end = 1 } };
 }
 
+fn binarySizeVariableForHirTest(
+    name: ast.StringId,
+    meta: ast.NodeMeta,
+) ast.BinarySegmentSize {
+    const Variable = @FieldType(ast.BinarySegmentSize, "variable");
+    if (comptime @typeInfo(Variable) == .@"struct") {
+        return .{ .variable = .{ .name = name, .meta = meta } };
+    }
+    return .{ .variable = name };
+}
+
 const OneShotAllocFailAllocator = struct {
     backing_allocator: std.mem.Allocator,
     fail_next_alloc: bool = false,
@@ -12742,6 +12753,104 @@ test "P0-07 HIR distinguishes fresh repeats from lexical pins" {
     try std.testing.expect(std.meta.stringToEnum(PatternTag, "fresh_bind") != null);
     try std.testing.expect(std.meta.stringToEnum(PatternTag, "repeated_bind") != null);
     try std.testing.expect(std.meta.stringToEnum(PatternTag, "lexical_pin") != null);
+}
+
+test "P0-07 R4-F3 HIR carries collector-selected binary size identity" {
+    if (comptime @hasDecl(scope_mod.ScopeGraph, "recordBinarySizeOccurrence")) {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        const length_name = try interner.intern("length");
+        const body_name = try interner.intern("body");
+
+        var graph = try scope_mod.ScopeGraph.init(allocator);
+        defer graph.deinit();
+        const binding_scope = try graph.createScope(graph.prelude_scope, .function);
+        const length_binding = try graph.createBinding(
+            length_name,
+            binding_scope,
+            .pattern_bind,
+            .{ .start = 10, .end = 16 },
+        );
+        const body_binding = try graph.createBinding(
+            body_name,
+            binding_scope,
+            .pattern_bind,
+            .{ .start = 26, .end = 30 },
+        );
+
+        var type_store = try types_mod.TypeStore.init(allocator, &interner);
+        defer type_store.deinit();
+        var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+        defer builder.deinit();
+
+        var length_pattern = ast.Pattern{ .bind = .{
+            .meta = .{ .span = .{ .start = 10, .end = 16 } },
+            .name = length_name,
+        } };
+        var body_pattern = ast.Pattern{ .bind = .{
+            .meta = .{ .span = .{ .start = 26, .end = 30 } },
+            .name = body_name,
+        } };
+        try graph.recordPatternOccurrence(
+            &length_pattern,
+            .{ .fresh_bind = length_binding },
+        );
+        try graph.recordPatternOccurrence(
+            &body_pattern,
+            .{ .fresh_bind = body_binding },
+        );
+
+        const size_meta = ast.NodeMeta{
+            .span = .{
+                .start = 52,
+                .end = 58,
+                .line = 4,
+                .col = 31,
+                .source_id = 9,
+            },
+        };
+        var segments = [_]ast.BinarySegment{
+            .{
+                .meta = .{ .span = .{ .start = 10, .end = 20 } },
+                .value = .{ .pattern = &length_pattern },
+                .type_spec = .{ .integer = .{ .signed = false, .bits = 8 } },
+                .endianness = .big,
+                .size = null,
+            },
+            .{
+                .meta = .{ .span = .{ .start = 26, .end = 59 } },
+                .value = .{ .pattern = &body_pattern },
+                .type_spec = .string,
+                .endianness = .big,
+                .size = binarySizeVariableForHirTest(length_name, size_meta),
+            },
+        };
+        try graph.recordBinarySizeOccurrence(&segments[1], length_binding);
+
+        const compiled = try builder.compileBinarySegments(&segments);
+        const compiled_size = compiled[1].size orelse
+            return error.ExpectedBinarySizeVariable;
+        switch (compiled_size) {
+            .literal => return error.ExpectedBinarySizeVariable,
+            .variable => |variable| {
+                const Size = @typeInfo(@FieldType(BinaryMatchSegment, "size")).optional.child;
+                const Variable = @FieldType(Size, "variable");
+                if (comptime @typeInfo(Variable) == .@"struct") {
+                    try std.testing.expectEqual(length_binding, variable.binding_id);
+                    try std.testing.expectEqual(length_name, variable.name);
+                    try std.testing.expectEqual(size_meta.span, variable.span);
+                } else {
+                    return error.ExpectedBinarySizeBindingIdentity;
+                }
+            },
+        }
+    } else {
+        return error.ExpectedBinarySizeOccurrenceAuthority;
+    }
 }
 
 test "P0-07 HIR pattern compilation consumes collector-selected identity" {

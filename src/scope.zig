@@ -2626,3 +2626,58 @@ test "P0-07 scope identity substrate records generation-local source reference o
         graph.recordReferenceOccurrence(&second_reference, 7),
     );
 }
+
+test "P0-07 R4-F3 scope identity substrate records binary size occurrences" {
+    if (comptime @hasDecl(ScopeGraph, "recordBinarySizeOccurrence") and
+        @hasDecl(ScopeGraph, "binarySizeOccurrence") and
+        @hasDecl(ScopeGraph, "removeBinarySizeOccurrence"))
+    {
+        const allocator = std.testing.allocator;
+        var graph = try ScopeGraph.init(allocator);
+        defer graph.deinit();
+
+        const function_scope = try graph.createScope(graph.prelude_scope, .function);
+        const selected_binding = try graph.createBinding(
+            121,
+            function_scope,
+            .pattern_bind,
+            .{ .start = 40, .end = 46 },
+        );
+        const conflicting_binding = try graph.createBinding(
+            121,
+            function_scope,
+            .pattern_bind,
+            .{ .start = 50, .end = 56 },
+        );
+
+        var wildcard_pattern = ast.Pattern{
+            .wildcard = .{ .meta = .{ .span = .{ .start = 60, .end = 61 } } },
+        };
+        var segment = ast.BinarySegment{
+            .meta = .{ .span = .{ .start = 60, .end = 80 } },
+            .value = .{ .pattern = &wildcard_pattern },
+            .type_spec = .string,
+            .endianness = .big,
+            .size = null,
+        };
+
+        try graph.recordBinarySizeOccurrence(&segment, selected_binding);
+        try graph.recordBinarySizeOccurrence(&segment, selected_binding);
+        try std.testing.expectEqual(
+            @as(?BindingId, selected_binding),
+            graph.binarySizeOccurrence(&segment),
+        );
+        try std.testing.expectError(
+            error.ConflictingBinarySizeOccurrence,
+            graph.recordBinarySizeOccurrence(&segment, conflicting_binding),
+        );
+
+        graph.removeBinarySizeOccurrence(&segment);
+        try std.testing.expectEqual(
+            @as(?BindingId, null),
+            graph.binarySizeOccurrence(&segment),
+        );
+    } else {
+        return error.ExpectedBinarySizeOccurrenceAuthority;
+    }
+}

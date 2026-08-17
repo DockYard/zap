@@ -3336,6 +3336,113 @@ test "P0-07 collector records pins through nested map struct and binary patterns
     try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
 }
 
+test "P0-07 R4-F3 collector records exact earlier binary size binding identity" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn binary_gate(length, data) -> String {
+        \\    case data {
+        \\      <<length::u8, body::String-size(length)>> -> body
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+
+    const function = program.structs[0].items[0].function;
+    const outer_pattern = function.clauses[0].params[0].pattern;
+    const case_expr = function.clauses[0].body.?[0].expr.case_expr;
+    const binary_pattern = case_expr.clauses[0].pattern.binary;
+    const length_pattern = switch (binary_pattern.segments[0].value) {
+        .pattern => |pattern| pattern,
+        else => return error.ExpectedBinaryPatternSegment,
+    };
+    const outer_binding = switch (collector.graph.patternOccurrence(outer_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshOuterBinding,
+    };
+    const segment_binding = switch (collector.graph.patternOccurrence(length_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshBinaryBinding,
+    };
+    try std.testing.expect(outer_binding != segment_binding);
+
+    if (comptime @hasDecl(scope.ScopeGraph, "binarySizeOccurrence")) {
+        try std.testing.expectEqual(
+            @as(?scope.BindingId, segment_binding),
+            collector.graph.binarySizeOccurrence(&binary_pattern.segments[1]),
+        );
+    } else {
+        return error.ExpectedBinarySizeOccurrenceAuthority;
+    }
+}
+
+test "P0-07 R4-F3 collector rejects outer later and sibling-arm size authority" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn outer_not_valid(length, data) -> Atom {
+        \\    case data {
+        \\      <<body::String-size(length)>> -> :outer
+        \\    }
+        \\  }
+        \\  pub fn forward_not_valid(data) -> Atom {
+        \\    case data {
+        \\      <<body::String-size(length), length::u8>> -> :forward
+        \\    }
+        \\  }
+        \\  pub fn arm_not_valid(data) -> Atom {
+        \\    case data {
+        \\      <<length::u8, body::String-size(length)>> -> :valid
+        \\      <<body::String-size(length)>> -> :sibling
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    try std.testing.expectEqual(@as(usize, 3), collector.errors.items.len);
+    const expected_message =
+        "binary segment size variable `length` is not bound by an earlier segment of this binary pattern";
+    for (collector.errors.items) |collect_error| {
+        try std.testing.expectEqualStrings(expected_message, collect_error.message);
+    }
+
+    var size_identifier_starts: [4]u32 = undefined;
+    var cursor: usize = 0;
+    for (&size_identifier_starts) |*start| {
+        const relative = std.mem.indexOf(u8, source[cursor..], "size(length)") orelse
+            return error.ExpectedSizeIdentifier;
+        const absolute = cursor + relative + "size(".len;
+        start.* = @intCast(absolute);
+        cursor = absolute + "length".len;
+    }
+    try std.testing.expectEqual(size_identifier_starts[0], collector.errors.items[0].span.start);
+    try std.testing.expectEqual(size_identifier_starts[1], collector.errors.items[1].span.start);
+    try std.testing.expectEqual(size_identifier_starts[3], collector.errors.items[2].span.start);
+}
+
 test "P0-07 collector resolves assignment RHS before introducing LHS identity" {
     const source =
         \\pub struct Identity {

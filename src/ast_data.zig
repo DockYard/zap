@@ -5668,6 +5668,17 @@ fn createTestPattern(alloc: Allocator, pattern: ast.Pattern) !*const ast.Pattern
     return node;
 }
 
+fn binarySizeVariableForAstDataTest(
+    name: ast.StringId,
+    meta: ast.NodeMeta,
+) ast.BinarySegmentSize {
+    const Variable = @FieldType(ast.BinarySegmentSize, "variable");
+    if (comptime @typeInfo(Variable) == .@"struct") {
+        return .{ .variable = .{ .name = name, .meta = meta } };
+    }
+    return .{ .variable = name };
+}
+
 fn createTestTypeExpr(alloc: Allocator, type_expr: ast.TypeExpr) !*const ast.TypeExpr {
     const node = try alloc.create(ast.TypeExpr);
     node.* = type_expr;
@@ -6785,6 +6796,100 @@ test "round-trip: bind pattern hygiene scopes survive CtValue conversion" {
         &.{ 7, 11 },
         back.bind.meta.scopes.slice(),
     );
+}
+
+test "P0-07 R4-F3 binary pattern codec preserves segment and size identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+    const length_name = try interner.intern("length");
+    const body_name = try interner.intern("body");
+
+    var size_scopes: scope_mod.ScopeSet = .empty;
+    try size_scopes.add(alloc, 17);
+    try size_scopes.add(alloc, 23);
+    const size_meta = ast.NodeMeta{
+        .span = .{
+            .start = 52,
+            .end = 58,
+            .line = 4,
+            .col = 31,
+            .source_id = 9,
+        },
+        .scopes = size_scopes,
+    };
+
+    const length_pattern = try createTestPattern(alloc, .{ .bind = .{
+        .meta = .{ .span = .{ .start = 10, .end = 16 } },
+        .name = length_name,
+    } });
+    const body_pattern = try createTestPattern(alloc, .{ .bind = .{
+        .meta = .{ .span = .{ .start = 26, .end = 30 } },
+        .name = body_name,
+    } });
+    const segments = [_]ast.BinarySegment{
+        .{
+            .meta = .{ .span = .{ .start = 10, .end = 20 } },
+            .value = .{ .pattern = length_pattern },
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 8 } },
+            .endianness = .big,
+            .size = null,
+        },
+        .{
+            .meta = .{ .span = .{ .start = 26, .end = 59 } },
+            .value = .{ .pattern = body_pattern },
+            .type_spec = .string,
+            .endianness = .little,
+            .size = binarySizeVariableForAstDataTest(length_name, size_meta),
+        },
+    };
+    const original = try createTestPattern(alloc, .{ .binary = .{
+        .meta = .{ .span = .{ .start = 8, .end = 61 } },
+        .segments = &segments,
+    } });
+
+    const encoded = try patternToCtValue(alloc, &interner, &store, original);
+    const decoded = try ctValueToPattern(alloc, &interner, encoded);
+    defer deinitDecodedPattern(alloc, decoded);
+
+    try std.testing.expect(decoded.* == .binary);
+    try std.testing.expectEqual(@as(usize, 2), decoded.binary.segments.len);
+    const decoded_length = decoded.binary.segments[0];
+    const decoded_body = decoded.binary.segments[1];
+    try std.testing.expect(decoded_length.value == .pattern);
+    try std.testing.expect(decoded_length.value.pattern.* == .bind);
+    try std.testing.expectEqual(length_name, decoded_length.value.pattern.bind.name);
+    try std.testing.expect(decoded_length.type_spec == .integer);
+    try std.testing.expectEqual(@as(u16, 8), decoded_length.type_spec.integer.bits);
+    try std.testing.expect(!decoded_length.type_spec.integer.signed);
+    try std.testing.expect(decoded_body.value == .pattern);
+    try std.testing.expect(decoded_body.value.pattern.* == .bind);
+    try std.testing.expectEqual(body_name, decoded_body.value.pattern.bind.name);
+    try std.testing.expect(decoded_body.type_spec == .string);
+    try std.testing.expectEqual(ast.Endianness.little, decoded_body.endianness);
+
+    const decoded_size = decoded_body.size orelse
+        return error.ExpectedBinarySizeVariable;
+    switch (decoded_size) {
+        .literal => return error.ExpectedBinarySizeVariable,
+        .variable => |variable| {
+            const Variable = @FieldType(ast.BinarySegmentSize, "variable");
+            if (comptime @typeInfo(Variable) == .@"struct") {
+                try std.testing.expectEqual(length_name, variable.name);
+                try std.testing.expectEqual(size_meta.span, variable.meta.span);
+                try std.testing.expectEqualSlices(
+                    scope_mod.ScopeId,
+                    &.{ 17, 23 },
+                    variable.meta.scopes.slice(),
+                );
+            } else {
+                return error.ExpectedBinarySizeVariableMetadata;
+            }
+        },
+    }
 }
 
 test "hygiene: the scope walker marks a pin pattern like any other reference" {

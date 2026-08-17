@@ -10292,6 +10292,45 @@ test "binary segment size: out-of-range size raises a diagnostic, never folds to
     try std.testing.expect(saw_size_error);
 }
 
+test "P0-07 R4-F3 binary size variables retain identifier metadata" {
+    const source = "<<length::u8, body::String-size(length)>>";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    defer parser.deinit();
+
+    const pattern = try parser.parsePattern();
+    try std.testing.expect(pattern.* == .binary);
+    try std.testing.expectEqual(@as(usize, 2), pattern.binary.segments.len);
+
+    const size = pattern.binary.segments[1].size orelse
+        return error.ExpectedBinarySizeVariable;
+    switch (size) {
+        .literal => return error.ExpectedBinarySizeVariable,
+        .variable => |variable| {
+            const Variable = @FieldType(ast.BinarySegmentSize, "variable");
+            if (comptime @typeInfo(Variable) == .@"struct") {
+                const identifier_start = std.mem.lastIndexOf(u8, source, "length") orelse
+                    return error.ExpectedSizeIdentifier;
+                try std.testing.expectEqualStrings(
+                    "length",
+                    parser.interner.get(variable.name),
+                );
+                try std.testing.expectEqual(
+                    @as(u32, @intCast(identifier_start)),
+                    variable.meta.span.start,
+                );
+                try std.testing.expectEqual(
+                    @as(u32, @intCast(identifier_start + "length".len)),
+                    variable.meta.span.end,
+                );
+            } else {
+                return error.ExpectedBinarySizeVariableMetadata;
+            }
+        },
+    }
+}
+
 test "parser rejects expression nesting before native stack overflow" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -28387,6 +28387,26 @@ test "lowerDecisionTreeForCase reports structural budget for deep guard chains" 
     try std.testing.expect(builder.errors.items[0].help != null);
 }
 
+const IrTestBinaryMatchSize = @typeInfo(
+    @FieldType(hir_mod.BinaryMatchSegment, "size"),
+).optional.child;
+
+fn binarySizeVariableForIrTest(
+    binding_id: scope_mod.BindingId,
+    name: ast.StringId,
+    span: ast.SourceSpan,
+) IrTestBinaryMatchSize {
+    const Variable = @FieldType(IrTestBinaryMatchSize, "variable");
+    if (comptime @typeInfo(Variable) == .@"struct") {
+        return .{ .variable = .{
+            .binding_id = binding_id,
+            .name = name,
+            .span = span,
+        } };
+    }
+    return .{ .variable = name };
+}
+
 test "P0-07 R4-F3 case bind lowering uses BindNode local identity" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -28647,6 +28667,218 @@ test "P0-07 R4-F3 cons-tail bind lowering uses BindNode local identity" {
         }
     }
     try std.testing.expectEqual(@as(usize, 1), local_get_count);
+}
+
+test "P0-07 R4-F3 dynamic binary size lowering selects local by BindingId" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+
+    const binding_name = try interner.intern("length");
+    const decoy_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 0, .end = 6 },
+    );
+    const selected_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 10, .end = 16 },
+    );
+
+    const body = try testBlock(alloc, &.{});
+    const decoy_bindings = [_]hir_mod.CaseBinding{.{
+        .binding_id = decoy_binding_id,
+        .name = binding_name,
+        .local_index = 17,
+        .kind = .binary_element,
+        .element_index = 0,
+    }};
+    const selected_bindings = [_]hir_mod.CaseBinding{.{
+        .binding_id = selected_binding_id,
+        .name = binding_name,
+        .local_index = 42,
+        .kind = .binary_element,
+        .element_index = 0,
+    }};
+    const arms = [_]hir_mod.CaseArm{
+        .{ .pattern = null, .guard = null, .body = body, .bindings = &decoy_bindings },
+        .{ .pattern = null, .guard = null, .body = body, .bindings = &selected_bindings },
+    };
+    const segment = hir_mod.BinaryMatchSegment{
+        .pattern = null,
+        .type_spec = .string,
+        .endianness = .big,
+        .size = binarySizeVariableForIrTest(
+            selected_binding_id,
+            binding_name,
+            .{ .start = 52, .end = 58 },
+        ),
+        .string_literal = null,
+        .span = .{ .start = 26, .end = 59 },
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    var tracker: BinOffsetTracker = .{};
+    try builder.lowerBinarySegment(
+        &tracker,
+        .{ .case_arms = &arms },
+        segment,
+        7,
+        99,
+    );
+
+    var slice_count: usize = 0;
+    for (builder.current_instrs.items) |instruction| {
+        switch (instruction) {
+            .bin_slice => |slice| {
+                slice_count += 1;
+                try std.testing.expectEqual(@as(LocalId, 99), slice.dest);
+                const length = slice.length orelse
+                    return error.ExpectedDynamicBinarySize;
+                switch (length) {
+                    .static => return error.ExpectedDynamicBinarySize,
+                    .dynamic => |local| try std.testing.expectEqual(
+                        @as(LocalId, 42),
+                        local,
+                    ),
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), slice_count);
+}
+
+test "P0-07 R4-F3 condition-time binary size extraction selects local by BindingId" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+
+    const binding_name = try interner.intern("length");
+    const decoy_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 0, .end = 6 },
+    );
+    const selected_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 10, .end = 16 },
+    );
+
+    const fresh_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = binding_name,
+        .binding_id = selected_binding_id,
+        .span = .{ .start = 10, .end = 16 },
+    } };
+    const literal_pattern = hir_mod.MatchPattern{ .literal = .{ .int = 7 } };
+    const length_segment = hir_mod.BinaryMatchSegment{
+        .pattern = &fresh_pattern,
+        .type_spec = .{ .integer = .{ .signed = false, .bits = 8 } },
+        .endianness = .big,
+        .size = null,
+        .string_literal = null,
+        .span = .{ .start = 10, .end = 20 },
+    };
+    const segments = [_]hir_mod.BinaryMatchSegment{
+        length_segment,
+        .{
+            .pattern = null,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = binarySizeVariableForIrTest(
+                selected_binding_id,
+                binding_name,
+                .{ .start = 52, .end = 58 },
+            ),
+            .string_literal = null,
+            .span = .{ .start = 26, .end = 59 },
+        },
+        .{
+            .pattern = &literal_pattern,
+            .type_spec = .default,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 61, .end = 62 },
+        },
+    };
+
+    const binary_bindings = [_]hir_mod.BinaryBinding{
+        .{
+            .binding_id = decoy_binding_id,
+            .name = binding_name,
+            .param_index = 0,
+            .segment_index = 0,
+            .local_index = 17,
+            .segment = length_segment,
+        },
+        .{
+            .binding_id = selected_binding_id,
+            .name = binding_name,
+            .param_index = 0,
+            .segment_index = 0,
+            .local_index = 42,
+            .segment = length_segment,
+        },
+    };
+    const body = try testBlock(alloc, &.{});
+    const clause = hir_mod.Clause{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = try testFailureDecision(alloc),
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .binary_bindings = &binary_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+    _ = try builder.emitBinaryValueChecks(
+        &segments,
+        7,
+        .{ .clause = &clause },
+    );
+
+    var canonical_size_reads: usize = 0;
+    for (builder.current_instrs.items) |instruction| {
+        switch (instruction) {
+            .bin_read_int => |read| {
+                if (read.dest == 42) {
+                    canonical_size_reads += 1;
+                    try std.testing.expectEqual(@as(LocalId, 7), read.source);
+                    try std.testing.expectEqual(@as(u16, 8), read.bits);
+                    switch (read.offset) {
+                        .static => |offset| try std.testing.expectEqual(
+                            @as(u32, 0),
+                            offset,
+                        ),
+                        .dynamic => return error.ExpectedStaticInitialOffset,
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), canonical_size_reads);
 }
 
 test "scanExprForTryVariants handles deep expression chains without native recursion" {

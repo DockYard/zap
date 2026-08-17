@@ -10477,6 +10477,17 @@ fn makeExpansionInfoForStampTest() ast.ExpansionInfo {
     };
 }
 
+fn binarySizeVariableForStampTest(
+    name: ast.StringId,
+    meta: ast.NodeMeta,
+) ast.BinarySegmentSize {
+    const Variable = @FieldType(ast.BinarySegmentSize, "variable");
+    if (comptime @typeInfo(Variable) == .@"struct") {
+        return .{ .variable = .{ .name = name, .meta = meta } };
+    }
+    return .{ .variable = name };
+}
+
 test "macro result flattening handles deeply nested __block__ iteratively" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -10573,6 +10584,64 @@ test "macro expansion stamping handles deeply nested pattern trees iteratively" 
         current = current.tuple.elements[0];
     }
     try std.testing.expect(current.getMeta().expansion == &info);
+}
+
+test "P0-07 R4-F3 macro expansion stamps binary size variable provenance" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    const length_name = try interner.intern("length");
+
+    const wildcard = try alloc.create(ast.Pattern);
+    wildcard.* = .{ .wildcard = .{
+        .meta = .{ .span = .{ .start = 30, .end = 31 } },
+    } };
+    var segments = [_]ast.BinarySegment{.{
+        .meta = .{ .span = .{ .start = 30, .end = 58 } },
+        .value = .{ .pattern = wildcard },
+        .type_spec = .string,
+        .endianness = .big,
+        .size = binarySizeVariableForStampTest(
+            length_name,
+            .{ .span = .{ .start = 50, .end = 56 } },
+        ),
+    }};
+    const pattern = try alloc.create(ast.Pattern);
+    pattern.* = .{ .binary = .{
+        .meta = .{ .span = .{ .start = 28, .end = 60 } },
+        .segments = &segments,
+    } };
+
+    var info = makeExpansionInfoForStampTest();
+    var errors: std.ArrayList(MacroEngine.Error) = .empty;
+    defer errors.deinit(alloc);
+    try stampExpansionOnPatternWithBudget(
+        alloc,
+        &errors,
+        pattern,
+        &info,
+        info.call_site,
+        EXPANSION_STAMP_STEP_BUDGET,
+    );
+    try std.testing.expectEqual(@as(usize, 0), errors.items.len);
+    try std.testing.expect(segments[0].meta.expansion == &info);
+
+    const size = segments[0].size orelse return error.ExpectedBinarySizeVariable;
+    switch (size) {
+        .literal => return error.ExpectedBinarySizeVariable,
+        .variable => |variable| {
+            const Variable = @FieldType(ast.BinarySegmentSize, "variable");
+            if (comptime @typeInfo(Variable) == .@"struct") {
+                try std.testing.expect(variable.meta.expansion == &info);
+                try std.testing.expectEqual(length_name, variable.name);
+            } else {
+                return error.ExpectedBinarySizeVariableMetadata;
+            }
+        },
+    }
 }
 
 test "macro expansion stamping handles deeply nested type trees iteratively" {
