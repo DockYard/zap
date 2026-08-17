@@ -1,3 +1,7 @@
+pub struct BinaryGuardPoint {
+  value :: i64
+}
+
 pub struct BinaryPatternTest {
   use Zest.Case
 
@@ -247,6 +251,173 @@ pub struct BinaryPatternTest {
       assert(repeated_prefix("ABABzz") == :allow)
       assert(repeated_prefix("ABCDzz") == :deny)
     }
+  }
+
+  # ============================================================
+  # P0-07 — guarded binary rows preserve source-order successors (R3-F2)
+  #
+  # A binary row that passes its structural check but fails its guard must
+  # resume at the next source row. The binary matrix compiler previously
+  # built the matched row's guard-failure continuation from wildcards only,
+  # dropping later binary and literal rows. The non-binary cases below are
+  # controls for the shared source-order residual-row contract.
+  # ============================================================
+
+  describe("guarded binary rows preserve source-order successors (P0-07 R3-F2)") {
+    test("a failed binary case guard reaches the next binary row") {
+      assert(guarded_binary_case(0, "AB") == 2)
+      assert(guarded_binary_case(200, "AB") == 1)
+    }
+
+    test("a failed binary case guard reaches the next string literal row") {
+      assert(guarded_binary_literal_case(0, "AB") == 2)
+      assert(guarded_binary_literal_case(200, "AB") == 1)
+    }
+
+    test("a wildcard remains the terminal binary successor") {
+      assert(guarded_binary_wildcard_case(0, "AB") == 3)
+      assert(guarded_binary_wildcard_case(200, "AB") == 1)
+    }
+
+    test("a scalar pin guard reaches its pinned successor") {
+      assert(guarded_scalar_pin_case(65, 65, 0, 65) == 2)
+      assert(guarded_scalar_pin_case(65, 65, 200, 65) == 1)
+    }
+
+    test("a tuple guard reaches the next tuple row") {
+      assert(guarded_tuple_case(0, {65, 66}) == 2)
+      assert(guarded_tuple_case(200, {65, 66}) == 1)
+    }
+
+    test("a fixed-list guard reaches the next fixed-list row") {
+      assert(guarded_list_case(0, [65, 66]) == 2)
+      assert(guarded_list_case(200, [65, 66]) == 1)
+    }
+
+    test("a cons guard reaches the next cons row") {
+      assert(guarded_cons_case(0, [65, 66]) == 2)
+      assert(guarded_cons_case(200, [65, 66]) == 1)
+    }
+
+    test("a map guard reaches the next map row") {
+      assert(guarded_map_case(0, %{tag: 65}) == 2)
+      assert(guarded_map_case(200, %{tag: 65}) == 1)
+    }
+
+    test("a struct guard reaches the next struct row") {
+      assert(guarded_struct_case(0, %BinaryGuardPoint{value: 65}) == 2)
+      assert(guarded_struct_case(200, %BinaryGuardPoint{value: 65}) == 1)
+    }
+
+    test("a failed binary function-head guard reaches the next binary clause") {
+      assert(guarded_binary_head(0, "AB") == 2)
+      assert(guarded_binary_head(200, "AB") == 1)
+      assert(guarded_binary_head(0, "XB") == 3)
+    }
+
+    test("a failed pinned-binary head guard reaches the next binary clause") {
+      assert(guarded_pinned_binary_head(65, 0, "AB") == 2)
+      assert(guarded_pinned_binary_head(65, 200, "AB") == 1)
+      assert(guarded_pinned_binary_head(66, 200, "AB") == 2)
+      assert(guarded_pinned_binary_head(66, 200, "XB") == 3)
+    }
+  }
+
+  # --- Guard-continuation helpers (P0-07 R3-F2) ---
+
+  fn guarded_binary_case(limit :: i64, data :: String) -> i64 {
+    case data {
+      <<65::u8, _rest::String>> if limit > 100 -> 1
+      <<65::u8, _other::String>> -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_binary_literal_case(limit :: i64, data :: String) -> i64 {
+    case data {
+      <<65::u8, _rest::String>> if limit > 100 -> 1
+      "AB" -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_binary_wildcard_case(limit :: i64, data :: String) -> i64 {
+    case data {
+      <<65::u8, _rest::String>> if limit > 100 -> 1
+      _ -> 3
+    }
+  }
+
+  fn guarded_scalar_pin_case(expected :: i64, successor :: i64, limit :: i64, supplied :: i64) -> i64 {
+    case supplied {
+      ^expected if limit > 100 -> 1
+      ^successor -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_tuple_case(limit :: i64, pair :: {i64, i64}) -> i64 {
+    case pair {
+      {65, _right} if limit > 100 -> 1
+      {65, _other} -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_list_case(limit :: i64, values :: [i64]) -> i64 {
+    case values {
+      [65, _right] if limit > 100 -> 1
+      [65, _other] -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_cons_case(limit :: i64, values :: [i64]) -> i64 {
+    case values {
+      [65 | _rest] if limit > 100 -> 1
+      [65 | _other] -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_map_case(limit :: i64, values :: %{Atom => i64}) -> i64 {
+    case values {
+      %{tag: 65} if limit > 100 -> 1
+      %{tag: 65} -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_struct_case(limit :: i64, point :: BinaryGuardPoint) -> i64 {
+    case point {
+      %BinaryGuardPoint{value: 65} if limit > 100 -> 1
+      %BinaryGuardPoint{value: 65} -> 2
+      _ -> 3
+    }
+  }
+
+  fn guarded_binary_head(limit :: i64, <<65::u8, _rest::String>> :: String) -> i64 if limit > 100 {
+    1
+  }
+
+  fn guarded_binary_head(_limit :: i64, <<65::u8, _other::String>> :: String) -> i64 {
+    2
+  }
+
+  fn guarded_binary_head(_limit :: i64, _data :: String) -> i64 {
+    3
+  }
+
+  fn guarded_pinned_binary_head(expected :: i64, limit :: i64, <<^expected::u8, _rest::String>> :: String) -> i64 if limit > 100 {
+    1
+  }
+
+  fn guarded_pinned_binary_head(_expected :: i64, _limit :: i64, <<65::u8, _other::String>> :: String) -> i64 {
+    2
+  }
+
+  fn guarded_pinned_binary_head(_expected :: i64, _limit :: i64, _data :: String) -> i64 {
+    3
   }
 
   # --- Binary pattern helpers ---
