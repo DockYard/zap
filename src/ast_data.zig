@@ -1212,9 +1212,15 @@ fn binarySegmentsToCtValue(
     store: *AllocationStore,
     segments: []const ast.BinarySegment,
 ) Allocator.Error!CtValue {
-    var encoded_segments = TemporaryCtValueList.init(alloc, store);
+    const encoded_segment_count = std.math.add(usize, segments.len, 1) catch
+        return error.OutOfMemory;
+    var encoded_segments = try TemporaryCtValueList.initExactCapacity(
+        alloc,
+        store,
+        encoded_segment_count,
+    );
     defer encoded_segments.deinit();
-    try encoded_segments.append(try makeTuple3WithTemporaryChildren(
+    encoded_segments.appendAssumeCapacity(try makeTuple3WithTemporaryChildren(
         alloc,
         store,
         .{ .atom = BINARY_PAYLOAD_FORM },
@@ -1222,14 +1228,14 @@ fn binarySegmentsToCtValue(
         .nil,
     ));
     for (segments) |segment| {
-        try encoded_segments.append(try binarySegmentToCtValue(
+        encoded_segments.appendAssumeCapacity(try binarySegmentToCtValue(
             alloc,
             interner,
             store,
             segment,
         ));
     }
-    return encoded_segments.toCtList();
+    return encoded_segments.toCtListTakingStorage();
 }
 
 fn binarySegmentToCtValue(
@@ -1242,10 +1248,10 @@ fn binarySegmentToCtValue(
         .expr, .pattern => .{ .atom = "value" },
         .string_literal => .{ .atom = "string_literal" },
     };
-    var args = TemporaryCtValueList.init(alloc, store);
+    var args = try TemporaryCtValueList.initExactCapacity(alloc, store, 5);
     defer args.deinit();
-    try args.append(value_kind);
-    try args.append(switch (segment.value) {
+    args.appendAssumeCapacity(value_kind);
+    args.appendAssumeCapacity(switch (segment.value) {
         .expr => |expr| try exprToCtValue(alloc, interner, store, expr),
         .pattern => |pattern| try patternToCtValue(
             alloc,
@@ -1257,13 +1263,13 @@ fn binarySegmentToCtValue(
             .string = interner.get(string_id),
         },
     });
-    try args.append(try binarySegmentTypeToCtValue(
+    args.appendAssumeCapacity(try binarySegmentTypeToCtValue(
         alloc,
         store,
         segment.type_spec,
     ));
-    try args.append(.{ .atom = @tagName(segment.endianness) });
-    try args.append(try binarySegmentSizeToCtValue(
+    args.appendAssumeCapacity(.{ .atom = @tagName(segment.endianness) });
+    args.appendAssumeCapacity(try binarySegmentSizeToCtValue(
         alloc,
         interner,
         store,
@@ -1275,7 +1281,7 @@ fn binarySegmentToCtValue(
         store,
         .{ .atom = BINARY_SEGMENT_FORM },
         segment.meta,
-        try args.toCtList(),
+        try args.toCtListTakingStorage(),
     );
 }
 
@@ -1393,24 +1399,8 @@ fn prefixedAtomLiteralName(
     return interner.get(interned_id);
 }
 
-const TemporaryCtAllocationTestProbe = struct {
-    threadlocal var counter: ?*usize = null;
-};
-
 fn takeTemporaryCtAllocation(store: *AllocationStore, alloc_id: AllocId) bool {
-    if (alloc_id == 0) return false;
-    for (store.records.items) |*record| {
-        if (@import("builtin").is_test) {
-            if (TemporaryCtAllocationTestProbe.counter) |counter| {
-                counter.* += 1;
-            }
-        }
-        if (record.id == alloc_id) {
-            record.id = 0;
-            return true;
-        }
-    }
-    return false;
+    return store.claim(alloc_id);
 }
 
 fn deinitTemporaryCtValueSlice(alloc: Allocator, store: *AllocationStore, values: []const CtValue) void {
@@ -1567,10 +1557,16 @@ const TemporaryCtValueList = struct {
     }
 
     fn toCtListTakingStorage(self: *TemporaryCtValueList) Allocator.Error!CtValue {
-        std.debug.assert(self.values.items.len == self.values.capacity);
+        const elements = if (self.values.items.len == self.values.capacity)
+            self.values.toOwnedSliceAssert()
+        else
+            try self.values.toOwnedSlice(self.allocator);
+        errdefer {
+            deinitTemporaryCtValueSlice(self.allocator, self.store, elements);
+            if (elements.len > 0) self.allocator.free(elements);
+        }
+
         const allocation_id = try self.store.alloc(self.allocator, .list, null);
-        const elements = self.values.items;
-        self.values = .empty;
         self.owns_values = false;
         return .{ .list = .{
             .alloc_id = allocation_id,
@@ -8388,8 +8384,8 @@ test "P0-07 R4-F3 late binary encoding failure has linear cleanup lookups" {
     );
     const allocator = failing_allocator.allocator();
     var lookup_probe_count: usize = 0;
-    TemporaryCtAllocationTestProbe.counter = &lookup_probe_count;
-    defer TemporaryCtAllocationTestProbe.counter = null;
+    ctfe.AllocationClaimTestProbe.inspected_record_count = &lookup_probe_count;
+    defer ctfe.AllocationClaimTestProbe.inspected_record_count = null;
 
     try std.testing.expectError(
         error.OutOfMemory,
@@ -8415,8 +8411,8 @@ test "P0-07 R4-F3 cleanup probe counts inspected allocation records" {
     }
 
     var inspection_count: usize = 0;
-    TemporaryCtAllocationTestProbe.counter = &inspection_count;
-    defer TemporaryCtAllocationTestProbe.counter = null;
+    ctfe.AllocationClaimTestProbe.inspected_record_count = &inspection_count;
+    defer ctfe.AllocationClaimTestProbe.inspected_record_count = null;
 
     try std.testing.expect(!takeTemporaryCtAllocation(&store, 0));
     try std.testing.expectEqual(@as(usize, 0), inspection_count);

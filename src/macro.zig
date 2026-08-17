@@ -2397,17 +2397,6 @@ pub const MacroEngine = struct {
         }
     };
 
-    fn takeTemporaryCtAllocation(store: *ctfe.AllocationStore, alloc_id: ctfe.AllocId) bool {
-        if (alloc_id == 0) return false;
-        for (store.records.items) |*record| {
-            if (record.id == alloc_id) {
-                record.id = 0;
-                return true;
-            }
-        }
-        return false;
-    }
-
     fn deinitTemporaryCtValueSlice(
         allocator: std.mem.Allocator,
         store: *ctfe.AllocationStore,
@@ -2446,32 +2435,32 @@ pub const MacroEngine = struct {
     ) void {
         switch (value) {
             .tuple => |tuple_value| {
-                if (!takeTemporaryCtAllocation(store, tuple_value.alloc_id)) return;
+                if (!store.claim(tuple_value.alloc_id)) return;
                 deinitTemporaryCtValueSlice(allocator, store, tuple_value.elems);
                 if (tuple_value.elems.len > 0) allocator.free(tuple_value.elems);
             },
             .list => |list_value| {
-                if (!takeTemporaryCtAllocation(store, list_value.alloc_id)) return;
+                if (!store.claim(list_value.alloc_id)) return;
                 deinitTemporaryCtValueSlice(allocator, store, list_value.elems);
                 if (list_value.elems.len > 0) allocator.free(list_value.elems);
             },
             .map => |map_value| {
-                if (!takeTemporaryCtAllocation(store, map_value.alloc_id)) return;
+                if (!store.claim(map_value.alloc_id)) return;
                 deinitTemporaryCtMapEntries(allocator, store, map_value.entries);
                 if (map_value.entries.len > 0) allocator.free(map_value.entries);
             },
             .struct_val => |struct_value| {
-                if (!takeTemporaryCtAllocation(store, struct_value.alloc_id)) return;
+                if (!store.claim(struct_value.alloc_id)) return;
                 deinitTemporaryCtFieldValues(allocator, store, struct_value.fields);
                 if (struct_value.fields.len > 0) allocator.free(struct_value.fields);
             },
             .union_val => |union_value| {
-                if (!takeTemporaryCtAllocation(store, union_value.alloc_id)) return;
+                if (!store.claim(union_value.alloc_id)) return;
                 deinitTemporaryCtValue(allocator, store, union_value.payload.*);
                 allocator.destroy(@constCast(union_value.payload));
             },
             .closure => |closure_value| {
-                if (!takeTemporaryCtAllocation(store, closure_value.alloc_id)) return;
+                if (!store.claim(closure_value.alloc_id)) return;
                 deinitTemporaryCtValueSlice(allocator, store, closure_value.captures);
                 if (closure_value.captures.len > 0) allocator.free(closure_value.captures);
             },

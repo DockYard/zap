@@ -108,19 +108,46 @@ pub const AllocKind = enum {
     string_concat,
 };
 
+/// Test instrumentation for the number of allocation records inspected by
+/// `AllocationStore.claim`.
+pub const AllocationClaimTestProbe = struct {
+    pub threadlocal var inspected_record_count: ?*usize = null;
+};
+
 pub const AllocationStore = struct {
-    next_id: AllocId = 1,
     records: std.ArrayListUnmanaged(AllocationRecord) = .empty,
 
     pub fn alloc(self: *AllocationStore, allocator: std.mem.Allocator, kind: AllocKind, source_fn: ?ir.FunctionId) std.mem.Allocator.Error!AllocId {
-        const id = self.next_id;
+        const record_count = std.math.add(usize, self.records.items.len, 1) catch
+            return error.OutOfMemory;
+        const id = std.math.cast(AllocId, record_count) orelse
+            return error.OutOfMemory;
         try self.records.append(allocator, .{
             .id = id,
             .kind = kind,
             .source_function = source_fn,
         });
-        self.next_id += 1;
         return id;
+    }
+
+    /// Claim a live allocation record by its issued ID.
+    ///
+    /// IDs are one-based stable record positions, so lookup is constant time.
+    /// Zero, out-of-range, and already-claimed IDs return false.
+    pub fn claim(self: *AllocationStore, alloc_id: AllocId) bool {
+        if (alloc_id == 0) return false;
+        const record_index = std.math.cast(usize, alloc_id - 1) orelse return false;
+        if (record_index >= self.records.items.len) return false;
+
+        if (@import("builtin").is_test) {
+            if (AllocationClaimTestProbe.inspected_record_count) |counter| {
+                counter.* += 1;
+            }
+        }
+        const record = &self.records.items[record_index];
+        if (record.id != alloc_id) return false;
+        record.id = 0;
+        return true;
     }
 
     pub fn deinit(self: *AllocationStore, allocator: std.mem.Allocator) void {
@@ -128,7 +155,7 @@ pub const AllocationStore = struct {
     }
 
     pub fn count(self: *const AllocationStore) u32 {
-        return self.next_id - 1;
+        return std.math.cast(AllocId, self.records.items.len) orelse unreachable;
     }
 };
 
@@ -7578,7 +7605,6 @@ test "P4J2: function reference builder frees nested type when allocation store f
         .kind = .list,
         .source_function = null,
     });
-    interp.allocation_store.next_id = 2;
 
     var temp_scope = ConstExprTempScope.init(testing.allocator);
     defer temp_scope.deinit();

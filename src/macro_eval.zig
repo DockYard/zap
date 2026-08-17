@@ -233,7 +233,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                             env.alloc,
                             env.store,
                             substituted,
-                            temporary_values.first_owned_alloc_id,
+                            temporary_values.first_owned_record_index,
                         );
                         return unwrapped;
                     }
@@ -437,7 +437,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                                 env.store,
                                 new_elems,
                                 initialized_count,
-                                temporary_values.first_owned_alloc_id,
+                                temporary_values.first_owned_record_index,
                             );
                             if (new_elems.len > 0) env.alloc.free(new_elems);
                         };
@@ -447,7 +447,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                         initialized_count += list.list.elems.len;
                         const id = try env.store.alloc(env.alloc, .list, null);
                         new_elems_transferred = true;
-                        deinitTemporaryCtAggregateShell(env.alloc, env.store, list, temporary_values.first_owned_alloc_id);
+                        deinitTemporaryCtAggregateShell(env.alloc, env.store, list, temporary_values.first_owned_record_index);
                         return CtValue{ .list = .{ .alloc_id = id, .elems = new_elems } };
                     }
                 }
@@ -521,7 +521,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                             env.store,
                             combined,
                             initialized_count,
-                            temporary_values.first_owned_alloc_id,
+                            temporary_values.first_owned_record_index,
                         );
                         if (combined.len > 0) env.alloc.free(combined);
                     };
@@ -532,14 +532,14 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                     const id = try env.store.alloc(env.alloc, .list, null);
                     combined_transferred = true;
                     if (left == .list) {
-                        deinitTemporaryCtAggregateShell(env.alloc, env.store, left, temporary_values.first_owned_alloc_id);
+                        deinitTemporaryCtAggregateShell(env.alloc, env.store, left, temporary_values.first_owned_record_index);
                     } else {
-                        deinitTemporaryCtValue(env.alloc, env.store, left, temporary_values.first_owned_alloc_id);
+                        deinitTemporaryCtValue(env.alloc, env.store, left, temporary_values.first_owned_record_index);
                     }
                     if (right == .list) {
-                        deinitTemporaryCtAggregateShell(env.alloc, env.store, right, temporary_values.first_owned_alloc_id);
+                        deinitTemporaryCtAggregateShell(env.alloc, env.store, right, temporary_values.first_owned_record_index);
                     } else {
-                        deinitTemporaryCtValue(env.alloc, env.store, right, temporary_values.first_owned_alloc_id);
+                        deinitTemporaryCtValue(env.alloc, env.store, right, temporary_values.first_owned_record_index);
                     }
                     return CtValue{ .list = .{ .alloc_id = id, .elems = combined } };
                 }
@@ -560,7 +560,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                     try temporary_values.adopt(outer);
                     if (outer != .list) {
                         const id = try env.store.alloc(env.alloc, .list, null);
-                        deinitTemporaryCtValue(env.alloc, env.store, outer, temporary_values.first_owned_alloc_id);
+                        deinitTemporaryCtValue(env.alloc, env.store, outer, temporary_values.first_owned_record_index);
                         return CtValue{ .list = .{ .alloc_id = id, .elems = &.{} } };
                     }
                     var total: usize = 0;
@@ -576,7 +576,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                             env.store,
                             combined,
                             initialized_count,
-                            temporary_values.first_owned_alloc_id,
+                            temporary_values.first_owned_record_index,
                         );
                         if (combined.len > 0) env.alloc.free(combined);
                     };
@@ -595,9 +595,9 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                     const id = try env.store.alloc(env.alloc, .list, null);
                     combined_transferred = true;
                     for (outer.list.elems) |e| {
-                        deinitTemporaryCtAggregateShell(env.alloc, env.store, e, temporary_values.first_owned_alloc_id);
+                        deinitTemporaryCtAggregateShell(env.alloc, env.store, e, temporary_values.first_owned_record_index);
                     }
-                    deinitTemporaryCtAggregateShell(env.alloc, env.store, outer, temporary_values.first_owned_alloc_id);
+                    deinitTemporaryCtAggregateShell(env.alloc, env.store, outer, temporary_values.first_owned_record_index);
                     return CtValue{ .list = .{ .alloc_id = id, .elems = combined } };
                 }
             }
@@ -708,7 +708,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                         env.store,
                         elems,
                         initialized_count,
-                        temporary_values.first_owned_alloc_id,
+                        temporary_values.first_owned_record_index,
                     );
                     if (elems.len > 0) env.alloc.free(elems);
                 };
@@ -743,7 +743,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                     env.alloc,
                     env.store,
                     lane_count_result,
-                    temporary_values.first_owned_alloc_id,
+                    temporary_values.first_owned_record_index,
                 );
                 const lane_count: usize = @intCast(lane_count_raw.int);
                 if (lane_count == 0) {
@@ -751,7 +751,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                         env.alloc,
                         env.store,
                         lane_type,
-                        temporary_values.first_owned_alloc_id,
+                        temporary_values.first_owned_record_index,
                     );
                 }
 
@@ -838,7 +838,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                         env.store,
                         entries,
                         initialized_count,
-                        temporary_values.first_owned_alloc_id,
+                        temporary_values.first_owned_record_index,
                     );
                     if (entries.len > 0) env.alloc.free(entries);
                 };
@@ -1001,7 +1001,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                         env.alloc,
                         env.store,
                         name_raw,
-                        temporary_values.first_owned_alloc_id,
+                        temporary_values.first_owned_record_index,
                     );
                     const empty = try ast_data.emptyList(env.alloc, env.store);
                     try temporary_values.adopt(empty);
@@ -1011,7 +1011,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                             env.alloc,
                             env.store,
                             args_raw,
-                            temporary_values.first_owned_alloc_id,
+                            temporary_values.first_owned_record_index,
                         );
                     }
                     return try ast_data.makeTuple3(env.alloc, env.store, .{ .atom = call_atom }, empty, args_list);
@@ -1154,7 +1154,7 @@ fn evalInner(env: *Env, value: CtValue) MacroEvalError!CtValue {
                 env.store,
                 elems,
                 initialized_count,
-                temporary_values.first_owned_alloc_id,
+                temporary_values.first_owned_record_index,
             );
             if (elems.len > 0) env.alloc.free(elems);
         };
@@ -1447,25 +1447,25 @@ fn SmallInlineStack(comptime T: type, comptime inline_capacity: usize) type {
 const TemporaryCtValueOwner = struct {
     allocator: Allocator,
     store: *AllocationStore,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
     roots: std.ArrayListUnmanaged(CtValue) = .empty,
 
     fn init(allocator: Allocator, store: *AllocationStore) TemporaryCtValueOwner {
         return .{
             .allocator = allocator,
             .store = store,
-            .first_owned_alloc_id = store.next_id,
+            .first_owned_record_index = store.records.items.len,
         };
     }
 
     fn adopt(self: *TemporaryCtValueOwner, value: CtValue) Allocator.Error!void {
-        errdefer deinitTemporaryCtValue(self.allocator, self.store, value, self.first_owned_alloc_id);
+        errdefer deinitTemporaryCtValue(self.allocator, self.store, value, self.first_owned_record_index);
         try self.roots.append(self.allocator, value);
     }
 
     fn deinitValues(self: *TemporaryCtValueOwner) void {
         for (self.roots.items) |value| {
-            deinitTemporaryCtValue(self.allocator, self.store, value, self.first_owned_alloc_id);
+            deinitTemporaryCtValue(self.allocator, self.store, value, self.first_owned_record_index);
         }
     }
 
@@ -1474,29 +1474,25 @@ const TemporaryCtValueOwner = struct {
     }
 };
 
-fn takeTemporaryCtAllocation(
+fn claimOwnedTemporaryCtAllocation(
     store: *AllocationStore,
     alloc_id: ctfe.AllocId,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) bool {
-    if (alloc_id == 0 or alloc_id < first_owned_alloc_id) return false;
-    for (store.records.items) |*record| {
-        if (record.id == alloc_id) {
-            record.id = 0;
-            return true;
-        }
-    }
-    return false;
+    if (alloc_id == 0) return false;
+    const record_index = std.math.cast(usize, alloc_id - 1) orelse return false;
+    if (record_index < first_owned_record_index) return false;
+    return store.claim(alloc_id);
 }
 
 fn deinitTemporaryCtValueSlice(
     allocator: Allocator,
     store: *AllocationStore,
     values: []const CtValue,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) void {
     for (values) |value| {
-        deinitTemporaryCtValue(allocator, store, value, first_owned_alloc_id);
+        deinitTemporaryCtValue(allocator, store, value, first_owned_record_index);
     }
 }
 
@@ -1504,11 +1500,11 @@ fn deinitTemporaryCtMapEntries(
     allocator: Allocator,
     store: *AllocationStore,
     entries: []const CtValue.CtMapEntry,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) void {
     for (entries) |entry| {
-        deinitTemporaryCtValue(allocator, store, entry.key, first_owned_alloc_id);
-        deinitTemporaryCtValue(allocator, store, entry.value, first_owned_alloc_id);
+        deinitTemporaryCtValue(allocator, store, entry.key, first_owned_record_index);
+        deinitTemporaryCtValue(allocator, store, entry.value, first_owned_record_index);
     }
 }
 
@@ -1516,10 +1512,10 @@ fn deinitTemporaryCtFieldValues(
     allocator: Allocator,
     store: *AllocationStore,
     fields: []const CtValue.CtFieldValue,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) void {
     for (fields) |field| {
-        deinitTemporaryCtValue(allocator, store, field.value, first_owned_alloc_id);
+        deinitTemporaryCtValue(allocator, store, field.value, first_owned_record_index);
     }
 }
 
@@ -1527,37 +1523,37 @@ fn deinitTemporaryCtValue(
     allocator: Allocator,
     store: *AllocationStore,
     value: CtValue,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) void {
     switch (value) {
         .tuple => |tuple_value| {
-            if (!takeTemporaryCtAllocation(store, tuple_value.alloc_id, first_owned_alloc_id)) return;
-            deinitTemporaryCtValueSlice(allocator, store, tuple_value.elems, first_owned_alloc_id);
+            if (!claimOwnedTemporaryCtAllocation(store, tuple_value.alloc_id, first_owned_record_index)) return;
+            deinitTemporaryCtValueSlice(allocator, store, tuple_value.elems, first_owned_record_index);
             if (tuple_value.elems.len > 0) allocator.free(tuple_value.elems);
         },
         .list => |list_value| {
-            if (!takeTemporaryCtAllocation(store, list_value.alloc_id, first_owned_alloc_id)) return;
-            deinitTemporaryCtValueSlice(allocator, store, list_value.elems, first_owned_alloc_id);
+            if (!claimOwnedTemporaryCtAllocation(store, list_value.alloc_id, first_owned_record_index)) return;
+            deinitTemporaryCtValueSlice(allocator, store, list_value.elems, first_owned_record_index);
             if (list_value.elems.len > 0) allocator.free(list_value.elems);
         },
         .map => |map_value| {
-            if (!takeTemporaryCtAllocation(store, map_value.alloc_id, first_owned_alloc_id)) return;
-            deinitTemporaryCtMapEntries(allocator, store, map_value.entries, first_owned_alloc_id);
+            if (!claimOwnedTemporaryCtAllocation(store, map_value.alloc_id, first_owned_record_index)) return;
+            deinitTemporaryCtMapEntries(allocator, store, map_value.entries, first_owned_record_index);
             if (map_value.entries.len > 0) allocator.free(map_value.entries);
         },
         .struct_val => |struct_value| {
-            if (!takeTemporaryCtAllocation(store, struct_value.alloc_id, first_owned_alloc_id)) return;
-            deinitTemporaryCtFieldValues(allocator, store, struct_value.fields, first_owned_alloc_id);
+            if (!claimOwnedTemporaryCtAllocation(store, struct_value.alloc_id, first_owned_record_index)) return;
+            deinitTemporaryCtFieldValues(allocator, store, struct_value.fields, first_owned_record_index);
             if (struct_value.fields.len > 0) allocator.free(struct_value.fields);
         },
         .union_val => |union_value| {
-            if (!takeTemporaryCtAllocation(store, union_value.alloc_id, first_owned_alloc_id)) return;
-            deinitTemporaryCtValue(allocator, store, union_value.payload.*, first_owned_alloc_id);
+            if (!claimOwnedTemporaryCtAllocation(store, union_value.alloc_id, first_owned_record_index)) return;
+            deinitTemporaryCtValue(allocator, store, union_value.payload.*, first_owned_record_index);
             allocator.destroy(@constCast(union_value.payload));
         },
         .closure => |closure_value| {
-            if (!takeTemporaryCtAllocation(store, closure_value.alloc_id, first_owned_alloc_id)) return;
-            deinitTemporaryCtValueSlice(allocator, store, closure_value.captures, first_owned_alloc_id);
+            if (!claimOwnedTemporaryCtAllocation(store, closure_value.alloc_id, first_owned_record_index)) return;
+            deinitTemporaryCtValueSlice(allocator, store, closure_value.captures, first_owned_record_index);
             if (closure_value.captures.len > 0) allocator.free(closure_value.captures);
         },
         .int,
@@ -1579,31 +1575,31 @@ fn deinitTemporaryCtAggregateShell(
     allocator: Allocator,
     store: *AllocationStore,
     value: CtValue,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) void {
     switch (value) {
         .tuple => |tuple_value| {
-            if (!takeTemporaryCtAllocation(store, tuple_value.alloc_id, first_owned_alloc_id)) return;
+            if (!claimOwnedTemporaryCtAllocation(store, tuple_value.alloc_id, first_owned_record_index)) return;
             if (tuple_value.elems.len > 0) allocator.free(tuple_value.elems);
         },
         .list => |list_value| {
-            if (!takeTemporaryCtAllocation(store, list_value.alloc_id, first_owned_alloc_id)) return;
+            if (!claimOwnedTemporaryCtAllocation(store, list_value.alloc_id, first_owned_record_index)) return;
             if (list_value.elems.len > 0) allocator.free(list_value.elems);
         },
         .map => |map_value| {
-            if (!takeTemporaryCtAllocation(store, map_value.alloc_id, first_owned_alloc_id)) return;
+            if (!claimOwnedTemporaryCtAllocation(store, map_value.alloc_id, first_owned_record_index)) return;
             if (map_value.entries.len > 0) allocator.free(map_value.entries);
         },
         .struct_val => |struct_value| {
-            if (!takeTemporaryCtAllocation(store, struct_value.alloc_id, first_owned_alloc_id)) return;
+            if (!claimOwnedTemporaryCtAllocation(store, struct_value.alloc_id, first_owned_record_index)) return;
             if (struct_value.fields.len > 0) allocator.free(struct_value.fields);
         },
         .union_val => |union_value| {
-            if (!takeTemporaryCtAllocation(store, union_value.alloc_id, first_owned_alloc_id)) return;
+            if (!claimOwnedTemporaryCtAllocation(store, union_value.alloc_id, first_owned_record_index)) return;
             allocator.destroy(@constCast(union_value.payload));
         },
         .closure => |closure_value| {
-            if (!takeTemporaryCtAllocation(store, closure_value.alloc_id, first_owned_alloc_id)) return;
+            if (!claimOwnedTemporaryCtAllocation(store, closure_value.alloc_id, first_owned_record_index)) return;
             if (closure_value.captures.len > 0) allocator.free(closure_value.captures);
         },
         else => {},
@@ -1615,9 +1611,9 @@ fn deinitInitializedTemporaryCtValues(
     store: *AllocationStore,
     values: []const CtValue,
     initialized_count: usize,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) void {
-    deinitTemporaryCtValueSlice(allocator, store, values[0..initialized_count], first_owned_alloc_id);
+    deinitTemporaryCtValueSlice(allocator, store, values[0..initialized_count], first_owned_record_index);
 }
 
 fn deinitInitializedTemporaryCtMapEntries(
@@ -1625,9 +1621,9 @@ fn deinitInitializedTemporaryCtMapEntries(
     store: *AllocationStore,
     entries: []const CtValue.CtMapEntry,
     initialized_count: usize,
-    first_owned_alloc_id: ctfe.AllocId,
+    first_owned_record_index: usize,
 ) void {
-    deinitTemporaryCtMapEntries(allocator, store, entries[0..initialized_count], first_owned_alloc_id);
+    deinitTemporaryCtMapEntries(allocator, store, entries[0..initialized_count], first_owned_record_index);
 }
 
 fn resultAliasesCtValue(result: CtValue, candidate: CtValue) bool {
@@ -3137,7 +3133,7 @@ fn substituteUnquotesEvalWithBudget(
                         env.store,
                         new_tuple,
                         initialized_count,
-                        created_values.first_owned_alloc_id,
+                        created_values.first_owned_record_index,
                     );
                     if (new_tuple.len > 0) env.alloc.free(new_tuple);
                 };
@@ -3167,7 +3163,7 @@ fn substituteUnquotesEvalWithBudget(
                         env.store,
                         new_elems,
                         initialized_count,
-                        created_values.first_owned_alloc_id,
+                        created_values.first_owned_record_index,
                     );
                     if (new_elems.len > 0) env.alloc.free(new_elems);
                 };
@@ -3216,7 +3212,7 @@ fn substituteUnquotesEvalWithBudget(
                         env.store,
                         new_elems,
                         output_index,
-                        created_values.first_owned_alloc_id,
+                        created_values.first_owned_record_index,
                     );
                     if (new_elems.len > 0) env.alloc.free(new_elems);
                 };
@@ -3611,14 +3607,14 @@ fn evalCompiledQualifiedFunction(
     interpreter.steps_remaining = interpreter.step_budget;
     if (!interpreter.function_by_name.contains(compiled_name)) return null;
 
-    const first_owned_alloc_id = env.store.next_id;
+    const first_owned_record_index = env.store.records.items.len;
     const arg_values = env.alloc.alloc(CtValue, arg_forms.len) catch return MacroEvalError.OutOfMemory;
     var initialized_count: usize = 0;
     var transferred_arg_index: ?usize = null;
     defer {
         for (arg_values[0..initialized_count], 0..) |arg_value, index| {
             if (transferred_arg_index == null or transferred_arg_index.? != index) {
-                deinitTemporaryCtValue(env.alloc, env.store, arg_value, first_owned_alloc_id);
+                deinitTemporaryCtValue(env.alloc, env.store, arg_value, first_owned_record_index);
             }
         }
         if (arg_values.len > 0) env.alloc.free(arg_values);
@@ -4125,7 +4121,7 @@ fn forComprehensionIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!Ct
         // other shape as "not iterable at comptime" — caller code
         // can catch the nil result and surface a useful error.
         else => {
-            deinitTemporaryCtValue(env.alloc, env.store, iterable_ct, temporary_values.first_owned_alloc_id);
+            deinitTemporaryCtValue(env.alloc, env.store, iterable_ct, temporary_values.first_owned_record_index);
             return .nil;
         },
     };
@@ -4163,13 +4159,13 @@ fn forComprehensionIntrinsic(env: *Env, args: []const CtValue) MacroEvalError!Ct
             env.alloc,
             env.store,
             slice,
-            temporary_values.first_owned_alloc_id,
+            temporary_values.first_owned_record_index,
         );
         if (slice.len > 0) env.alloc.free(slice);
     };
     const id = try env.store.alloc(env.alloc, .list, null);
     slice_transferred = true;
-    deinitTemporaryCtAggregateShell(env.alloc, env.store, iterable_ct, temporary_values.first_owned_alloc_id);
+    deinitTemporaryCtAggregateShell(env.alloc, env.store, iterable_ct, temporary_values.first_owned_record_index);
     return CtValue{ .list = .{ .alloc_id = id, .elems = slice } };
 }
 
@@ -5773,7 +5769,7 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
         .nil => .nil,
         .void => .void,
         .tuple => |elems| blk: {
-            const first_owned_alloc_id = env.store.next_id;
+            const first_owned_record_index = env.store.records.items.len;
             const result = try env.alloc.alloc(CtValue, elems.len);
             var initialized_count: usize = 0;
             errdefer {
@@ -5782,7 +5778,7 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
                     env.store,
                     result,
                     initialized_count,
-                    first_owned_alloc_id,
+                    first_owned_record_index,
                 );
                 if (result.len > 0) env.alloc.free(result);
             }
@@ -5794,7 +5790,7 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
             break :blk CtValue{ .tuple = .{ .alloc_id = id, .elems = result } };
         },
         .list => |elems| blk: {
-            const first_owned_alloc_id = env.store.next_id;
+            const first_owned_record_index = env.store.records.items.len;
             const result = try env.alloc.alloc(CtValue, elems.len);
             var initialized_count: usize = 0;
             errdefer {
@@ -5803,7 +5799,7 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
                     env.store,
                     result,
                     initialized_count,
-                    first_owned_alloc_id,
+                    first_owned_record_index,
                 );
                 if (result.len > 0) env.alloc.free(result);
             }
@@ -5815,20 +5811,20 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
             break :blk CtValue{ .list = .{ .alloc_id = id, .elems = result } };
         },
         .map => |entries| blk: {
-            const first_owned_alloc_id = env.store.next_id;
+            const first_owned_record_index = env.store.records.items.len;
             const result = try env.alloc.alloc(CtValue.CtMapEntry, entries.len);
             var initialized_count: usize = 0;
             var partial_key: ?CtValue = null;
             errdefer {
                 if (partial_key) |key| {
-                    deinitTemporaryCtValue(env.alloc, env.store, key, first_owned_alloc_id);
+                    deinitTemporaryCtValue(env.alloc, env.store, key, first_owned_record_index);
                 }
                 deinitInitializedTemporaryCtMapEntries(
                     env.alloc,
                     env.store,
                     result,
                     initialized_count,
-                    first_owned_alloc_id,
+                    first_owned_record_index,
                 );
                 if (result.len > 0) env.alloc.free(result);
             }
@@ -5847,7 +5843,7 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
             break :blk CtValue{ .map = .{ .alloc_id = id, .entries = result } };
         },
         .struct_val => |struct_value| blk: {
-            const first_owned_alloc_id = env.store.next_id;
+            const first_owned_record_index = env.store.records.items.len;
             const result = try env.alloc.alloc(CtValue.CtFieldValue, struct_value.fields.len);
             var initialized_count: usize = 0;
             errdefer {
@@ -5855,7 +5851,7 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
                     env.alloc,
                     env.store,
                     result[0..initialized_count],
-                    first_owned_alloc_id,
+                    first_owned_record_index,
                 );
                 if (result.len > 0) env.alloc.free(result);
             }
@@ -5876,9 +5872,13 @@ fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtV
     };
 }
 
-fn expectNoActiveTemporaryCtAllocations(store: *const AllocationStore, first_owned_alloc_id: ctfe.AllocId) !void {
-    for (store.records.items) |record| {
-        try std.testing.expect(record.id == 0 or record.id < first_owned_alloc_id);
+fn expectNoActiveTemporaryCtAllocations(
+    store: *const AllocationStore,
+    first_owned_record_index: usize,
+) !void {
+    try std.testing.expect(first_owned_record_index <= store.records.items.len);
+    for (store.records.items[first_owned_record_index..]) |record| {
+        try std.testing.expectEqual(@as(ctfe.AllocId, 0), record.id);
     }
 }
 
@@ -5913,9 +5913,9 @@ fn exerciseConstValueImportAllocationFailures(allocator: Allocator) !void {
     var env = Env.init(allocator, &store);
     defer env.deinit();
 
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     const result = try constValueToCtValue(&env, constValueImportCoverageValue());
-    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
 
     try std.testing.expect(result == .struct_val);
     try std.testing.expectEqual(@as(usize, 3), result.struct_val.fields.len);
@@ -5945,10 +5945,10 @@ test "P4J2: constValueToCtValue unwinds initialized nested aggregate before late
         .{ .list = &second_child_elems },
     };
 
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     try std.testing.expectError(error.OutOfMemory, constValueToCtValue(&env, .{ .list = &outer_elems }));
     try std.testing.expect(failing_allocator.has_induced_failure);
-    try expectNoActiveTemporaryCtAllocations(&store, first_owned_alloc_id);
+    try expectNoActiveTemporaryCtAllocations(&store, first_owned_record_index);
 }
 
 test "P4J2: constValueToCtValue unwinds initialized nested aggregate on final store failure" {
@@ -5967,11 +5967,11 @@ test "P4J2: constValueToCtValue unwinds initialized nested aggregate on final st
     const child_elems = [_]ctfe.ConstValue{.{ .int = 1 }};
     const outer_elems = [_]ctfe.ConstValue{.{ .list = &child_elems }};
 
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     failing_allocator.fail_index = failing_allocator.alloc_index + 2;
     try std.testing.expectError(error.OutOfMemory, constValueToCtValue(&env, .{ .list = &outer_elems }));
     try std.testing.expect(failing_allocator.has_induced_failure);
-    try expectNoActiveTemporaryCtAllocations(&store, first_owned_alloc_id);
+    try expectNoActiveTemporaryCtAllocations(&store, first_owned_record_index);
 }
 
 fn slugifyString(alloc: Allocator, input: []const u8) ![]const u8 {
@@ -6196,9 +6196,9 @@ fn exerciseQuoteUnquoteSubstitutionAllocationFailures(allocator: Allocator) !voi
     const root_elems = [_]CtValue{ .{ .atom = "tuple" }, .nil, root_args };
     const root = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &root_elems } };
 
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     const result = try substituteUnquotesEval(&env, root);
-    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
 
     try std.testing.expect(result == .tuple);
     try std.testing.expectEqual(@as(usize, 3), result.tuple.elems.len);
@@ -6220,9 +6220,9 @@ fn evalAndDeinitTemporaryResultForAllocationFailureTest(
     env: *Env,
     call: CtValue,
 ) !CtValue {
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     const result = try eval(env, call);
-    errdefer deinitTemporaryCtValue(allocator, store, result, first_owned_alloc_id);
+    errdefer deinitTemporaryCtValue(allocator, store, result, first_owned_record_index);
     return result;
 }
 
@@ -6239,9 +6239,9 @@ fn exerciseAggregateIntrinsicAllocationFailures(allocator: Allocator) !void {
         const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &args_elems } };
         const call_elems = [_]CtValue{ .{ .atom = "prepend" }, .nil, args };
         const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
-        const first_owned_alloc_id = store.next_id;
+        const first_owned_record_index = store.records.items.len;
         const result = try evalAndDeinitTemporaryResultForAllocationFailureTest(allocator, &store, &env, call);
-        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
         try std.testing.expect(result == .list);
         try std.testing.expectEqual(@as(usize, 2), result.list.elems.len);
     }
@@ -6255,9 +6255,9 @@ fn exerciseAggregateIntrinsicAllocationFailures(allocator: Allocator) !void {
         const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &args_elems } };
         const call_elems = [_]CtValue{ .{ .atom = "list_concat" }, .nil, args };
         const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
-        const first_owned_alloc_id = store.next_id;
+        const first_owned_record_index = store.records.items.len;
         const result = try evalAndDeinitTemporaryResultForAllocationFailureTest(allocator, &store, &env, call);
-        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
         try std.testing.expect(result == .list);
         try std.testing.expectEqual(@as(usize, 2), result.list.elems.len);
     }
@@ -6271,9 +6271,9 @@ fn exerciseAggregateIntrinsicAllocationFailures(allocator: Allocator) !void {
         const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &args_elems } };
         const call_elems = [_]CtValue{ .{ .atom = "list_flatten" }, .nil, args };
         const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
-        const first_owned_alloc_id = store.next_id;
+        const first_owned_record_index = store.records.items.len;
         const result = try evalAndDeinitTemporaryResultForAllocationFailureTest(allocator, &store, &env, call);
-        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
         try std.testing.expect(result == .list);
         try std.testing.expectEqual(@as(usize, 2), result.list.elems.len);
     }
@@ -6283,9 +6283,9 @@ fn exerciseAggregateIntrinsicAllocationFailures(allocator: Allocator) !void {
         const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &args_elems } };
         const call_elems = [_]CtValue{ .{ .atom = "tuple" }, .nil, args };
         const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
-        const first_owned_alloc_id = store.next_id;
+        const first_owned_record_index = store.records.items.len;
         const result = try evalAndDeinitTemporaryResultForAllocationFailureTest(allocator, &store, &env, call);
-        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
         try std.testing.expect(result == .tuple);
         try std.testing.expectEqual(@as(usize, 2), result.tuple.elems.len);
     }
@@ -6297,9 +6297,9 @@ fn exerciseAggregateIntrinsicAllocationFailures(allocator: Allocator) !void {
         const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &args_elems } };
         const call_elems = [_]CtValue{ .{ .atom = "%{}" }, .nil, args };
         const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
-        const first_owned_alloc_id = store.next_id;
+        const first_owned_record_index = store.records.items.len;
         const result = try evalAndDeinitTemporaryResultForAllocationFailureTest(allocator, &store, &env, call);
-        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
         try std.testing.expect(result == .map);
         try std.testing.expectEqual(@as(usize, 1), result.map.entries.len);
     }
@@ -6311,9 +6311,9 @@ fn exerciseAggregateIntrinsicAllocationFailures(allocator: Allocator) !void {
         const args = CtValue{ .list = .{ .alloc_id = 0, .elems = &args_elems } };
         const call_elems = [_]CtValue{ .{ .atom = "for" }, .nil, args };
         const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
-        const first_owned_alloc_id = store.next_id;
+        const first_owned_record_index = store.records.items.len;
         const result = try evalAndDeinitTemporaryResultForAllocationFailureTest(allocator, &store, &env, call);
-        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+        defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
         try std.testing.expect(result == .list);
         try std.testing.expectEqual(@as(usize, 1), result.list.elems.len);
     }
@@ -6588,9 +6588,9 @@ fn exerciseTypeTupleConstructionOwnership(allocator: Allocator) !void {
     const call_elems = [_]CtValue{ .{ .atom = "type_tuple" }, .nil, call_args };
     const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
 
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     const result = try eval(&env, call);
-    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
 
     try std.testing.expect(result == .tuple);
     try std.testing.expectEqual(@as(usize, 3), result.tuple.elems.len);
@@ -6619,9 +6619,9 @@ fn exerciseTypeAnnotateConstructionOwnership(allocator: Allocator) !void {
     const call_elems = [_]CtValue{ .{ .atom = "type_annotate" }, .nil, call_args };
     const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
 
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     const result = try eval(&env, call);
-    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
 
     try std.testing.expect(result == .tuple);
     try std.testing.expectEqual(@as(usize, 3), result.tuple.elems.len);
@@ -6663,9 +6663,9 @@ fn exerciseMakeCallConstructionOwnership(allocator: Allocator) !void {
     const call_elems = [_]CtValue{ .{ .atom = "make_call" }, .nil, call_args };
     const call = CtValue{ .tuple = .{ .alloc_id = 0, .elems = &call_elems } };
 
-    const first_owned_alloc_id = store.next_id;
+    const first_owned_record_index = store.records.items.len;
     const result = try eval(&env, call);
-    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_alloc_id);
+    defer deinitTemporaryCtValue(allocator, &store, result, first_owned_record_index);
 
     try std.testing.expect(result == .tuple);
     try std.testing.expectEqual(@as(usize, 3), result.tuple.elems.len);
