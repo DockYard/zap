@@ -1476,12 +1476,24 @@ pub fn valuesEqual(a: anytype, b: anytype) bool {
     const B = @TypeOf(b);
     const Null = @TypeOf(null);
 
+    // Collection values use an optional cell pointer, but their null sentinel
+    // means EMPTY COLLECTION rather than Zap nil. Classify either operand
+    // before literal-null or generic-optional handling so nil, ordinary
+    // optional absence, lists, and maps cannot collapse into one pointer domain.
+    // The cell type owns equality for matching collection representations;
+    // every cross-domain pairing is unequal.
+    if (comptime ArcRuntime.valuePointsToInlineHeaderCell(A) or
+        ArcRuntime.valuePointsToInlineHeaderCell(B))
+    {
+        if (comptime A != B) return false;
+        return inlineHeaderCellType(A).equals(a, b);
+    }
+
     // The independently typed operands preserve tuple-literal values, but they
     // also preserve Zig's dedicated null-literal type instead of coercing it to
     // the other operand's optional type. Make that pairing explicit and
-    // symmetric: literal null equals exactly an absent optional (or itself).
-    // Collection cells remain unaffected because their empty sentinel is an
-    // optional pointer value, not the null-literal type.
+    // symmetric: literal null equals exactly an absent non-collection optional
+    // (or itself). Collection sentinels were classified above.
     if (comptime A == Null) {
         if (comptime B == Null) return true;
         return switch (@typeInfo(B)) {
@@ -1503,15 +1515,6 @@ pub fn valuesEqual(a: anytype, b: anytype) bool {
     if (A == Term) {
         if (B != Term) return false;
         return Term.eql(a, b);
-    }
-    // Checked before the `.optional` / `.pointer` arms below, which would
-    // otherwise compare the cell POINTER: for a collection cell the null
-    // pointer is the empty collection, not "absent", so null-ness is not a
-    // distinguishing property and the cell's own view-based `equals` owns
-    // the whole comparison.
-    if (comptime ArcRuntime.valuePointsToInlineHeaderCell(A)) {
-        if (A != B) return false;
-        return inlineHeaderCellType(A).equals(a, b);
     }
     return switch (@typeInfo(A)) {
         .@"struct" => |a_info| switch (@typeInfo(B)) {
