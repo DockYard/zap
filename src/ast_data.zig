@@ -34,6 +34,10 @@ fn checkedCtInt(comptime T: type, value: i64) CtValueDecodeError!T {
 const CTVALUE_DECODE_MAX_DEPTH: usize = 4096;
 const CTVALUE_DECODE_NODE_BUDGET: usize = 1_000_000;
 
+const SourceIdentifierSpellingValidationTestProbe = struct {
+    threadlocal var count: ?*usize = null;
+};
+
 const CtValueDecodeBudget = struct {
     depth_remaining: usize,
     nodes_remaining: usize,
@@ -4493,6 +4497,11 @@ fn transformIdentifierTupleOnly(
     // third slot.
     const form = tuple.elems[0];
     const args = tuple.elems[2];
+    if (@import("builtin").is_test and form == .atom and args == .nil) {
+        if (SourceIdentifierSpellingValidationTestProbe.count) |count| {
+            count.* += 1;
+        }
+    }
     const is_identifier = form == .atom and
         args == .nil and
         form.atom.len > 0 and
@@ -6571,6 +6580,69 @@ test "identifier scope transform returns structured budget exhaustion" {
     );
 }
 
+test "P0-07 R4-F3 scope transform reserves wide fanout before frame spill" {
+    const child_count = IDENTIFIER_SCOPE_TRANSFORM_INLINE_STACK_CAPACITY + 1;
+    var children: [child_count]CtValue = undefined;
+    for (&children) |*child| child.* = .nil;
+    const wide_list = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &children,
+    } };
+
+    var no_storage: [0]u8 = .{};
+    var fixed_buffer = std.heap.FixedBufferAllocator.init(&no_storage);
+    const decode_allocator = fixed_buffer.allocator();
+    var store = AllocationStore{};
+
+    try std.testing.expectError(
+        error.StructuralBudgetExceeded,
+        transformIdentifierScopesWithBudget(
+            decode_allocator,
+            &store,
+            wide_list,
+            77,
+            .add,
+            1,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 scope transform memoizes aliased identifier validation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var store = AllocationStore{};
+    defer store.deinit(allocator);
+
+    const identifier = try makeIdentifierCtForScopeTransformTest(
+        allocator,
+        &store,
+        "shared_identifier",
+    );
+    const identifier_count = 128;
+    var identifiers: [identifier_count]CtValue = undefined;
+    for (&identifiers) |*aliased_identifier| {
+        aliased_identifier.* = identifier;
+    }
+    const aliased_list = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &identifiers,
+    } };
+
+    var validation_count: usize = 0;
+    SourceIdentifierSpellingValidationTestProbe.count = &validation_count;
+    defer SourceIdentifierSpellingValidationTestProbe.count = null;
+
+    const transformed = try addScopeToIdentifiers(
+        allocator,
+        &store,
+        aliased_list,
+        77,
+    );
+    try std.testing.expect(transformed == .list);
+    try std.testing.expectEqual(@as(usize, 1), validation_count);
+}
+
 test "P0-07 R4-F3 scope transforms preserve private codec wrapper metadata" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -8294,6 +8366,90 @@ test "P0-07 R4-F3 malformed binary metadata rejects before child allocation" {
         &.{
             .{ .atom = "value" },
             .{ .int = 42 },
+            .{ .atom = "default" },
+            .{ .atom = "big" },
+            .nil,
+        },
+    );
+    var no_storage: [0]u8 = .{};
+    var fixed_buffer = std.heap.FixedBufferAllocator.init(&no_storage);
+    const decode_allocator = fixed_buffer.allocator();
+    var interner = ast.StringInterner.init(decode_allocator);
+    var budget = CtValueDecodeBudget.default();
+
+    try std.testing.expectError(
+        error.InvalidCtValueShape,
+        ctValueToExprBudgeted(
+            decode_allocator,
+            &interner,
+            encoded,
+            &budget,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 valid binary size defers allocation until child validation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input_allocator = arena.allocator();
+
+    const encoded_size = try createWrappedCtValueForAstDataTest(
+        input_allocator,
+        .{ .atom = "length" },
+        try createCtListForAstDataTest(input_allocator, &.{}),
+        .nil,
+    );
+    const encoded = try createEncodedBinaryExpressionForAstDataTest(
+        input_allocator,
+        try createCtListForAstDataTest(input_allocator, &.{}),
+        &.{
+            .{ .atom = "value" },
+            .void,
+            .{ .atom = "string" },
+            .{ .atom = "big" },
+            encoded_size,
+        },
+    );
+    var no_storage: [0]u8 = .{};
+    var fixed_buffer = std.heap.FixedBufferAllocator.init(&no_storage);
+    const decode_allocator = fixed_buffer.allocator();
+    var interner = ast.StringInterner.init(decode_allocator);
+    var budget = CtValueDecodeBudget.default();
+
+    try std.testing.expectError(
+        error.InvalidCtValueShape,
+        ctValueToExprBudgeted(
+            decode_allocator,
+            &interner,
+            encoded,
+            &budget,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 valid binary metadata defers allocation until child validation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input_allocator = arena.allocator();
+
+    const encoded_scopes = try createCtListForAstDataTest(
+        input_allocator,
+        &.{.{ .int = 7 }},
+    );
+    const scopes_pair = try createCtTupleForAstDataTest(
+        input_allocator,
+        &.{ .{ .atom = "scopes" }, encoded_scopes },
+    );
+    const segment_metadata = try createCtListForAstDataTest(
+        input_allocator,
+        &.{scopes_pair},
+    );
+    const encoded = try createEncodedBinaryExpressionForAstDataTest(
+        input_allocator,
+        segment_metadata,
+        &.{
+            .{ .atom = "value" },
+            .void,
             .{ .atom = "default" },
             .{ .atom = "big" },
             .nil,
