@@ -31135,6 +31135,25 @@ test "P0-07 valuesEqual compares literal null symmetrically with optionals" {
     try std.testing.expect(valuesEqual(null, null));
 }
 
+test "P0-07 valuesEqual keeps nil distinct from empty collections" {
+    const ListI64 = List(i64);
+    const MapI64I64 = Map(i64, i64);
+    const empty_list: ?*const ListI64 = null;
+    const empty_map: ?*const MapI64I64 = null;
+    const absent_scalar: ?i64 = null;
+
+    try std.testing.expect(!valuesEqual(null, empty_list));
+    try std.testing.expect(!valuesEqual(empty_list, null));
+    try std.testing.expect(!valuesEqual(null, empty_map));
+    try std.testing.expect(!valuesEqual(empty_map, null));
+    try std.testing.expect(!valuesEqual(absent_scalar, empty_list));
+    try std.testing.expect(!valuesEqual(empty_list, absent_scalar));
+    try std.testing.expect(!valuesEqual(empty_list, empty_map));
+    try std.testing.expect(!valuesEqual(empty_map, empty_list));
+    try std.testing.expect(valuesEqual(empty_list, empty_list));
+    try std.testing.expect(valuesEqual(empty_map, empty_map));
+}
+
 test "P0-07 boxed Term lists compare and hash by contents" {
     const ListI64 = List(i64);
 
