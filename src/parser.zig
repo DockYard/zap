@@ -10331,6 +10331,59 @@ test "P0-07 R4-F3 binary size variables retain identifier metadata" {
     }
 }
 
+test "P0-07 R4-F3 parser rejects unknown binary segment types" {
+    const source = "<<value :: mystery>>";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    defer parser.deinit();
+
+    try std.testing.expectError(error.ParseError, parser.parsePattern());
+    try std.testing.expect(parser.errors.items.len >= 1);
+    var saw_unknown_type = false;
+    for (parser.errors.items) |parse_error| {
+        if (std.mem.indexOf(
+            u8,
+            parse_error.message,
+            "unknown binary segment type",
+        ) != null) {
+            saw_unknown_type = true;
+        }
+    }
+    try std.testing.expect(saw_unknown_type);
+}
+
+test "P0-07 R4-F3 parser rejects size on non-string binary segments" {
+    const sources = [_][]const u8{
+        "<<value :: u8-size(1)>>",
+        "<<value :: f32-size(1)>>",
+        "<<value :: utf8-size(1)>>",
+        "<<value :: utf16-size(1)>>",
+        "<<value :: utf32-size(1)>>",
+    };
+
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), source);
+        defer parser.deinit();
+
+        try std.testing.expectError(error.ParseError, parser.parsePattern());
+        try std.testing.expect(parser.errors.items.len >= 1);
+        var saw_invalid_size = false;
+        for (parser.errors.items) |parse_error| {
+            if (std.mem.indexOf(
+                u8,
+                parse_error.message,
+                "size(...) is only valid for String",
+            ) != null) {
+                saw_invalid_size = true;
+            }
+        }
+        try std.testing.expect(saw_invalid_size);
+    }
+}
+
 test "parser rejects expression nesting before native stack overflow" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

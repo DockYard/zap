@@ -6967,6 +6967,239 @@ test "P0-07 R4-F3 binary expression codec rejects pattern-valued segments" {
     );
 }
 
+test "P0-07 R4-F3 binary codec does not confuse source calls with private segments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 1 } };
+
+    const callee = try allocator.create(ast.Expr);
+    callee.* = .{ .var_ref = .{
+        .meta = meta,
+        .name = try interner.intern("binary_segment"),
+    } };
+    const call_arguments = [_]*const ast.Expr{};
+    const call = try allocator.create(ast.Expr);
+    call.* = .{ .call = .{
+        .meta = meta,
+        .callee = callee,
+        .args = &call_arguments,
+    } };
+    const parts = [_]ast.StringPart{.{ .expr = call }};
+    const interpolation = try allocator.create(ast.Expr);
+    interpolation.* = .{ .string_interpolation = .{
+        .meta = meta,
+        .parts = &parts,
+    } };
+
+    const encoded = try exprToCtValue(
+        allocator,
+        &interner,
+        &store,
+        interpolation,
+    );
+    const decoded = try ctValueToExpr(
+        allocator,
+        &interner,
+        encoded,
+    );
+
+    try std.testing.expect(decoded.* == .string_interpolation);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        decoded.string_interpolation.parts.len,
+    );
+    const decoded_call = switch (decoded.string_interpolation.parts[0]) {
+        .expr => |expr| expr,
+        .literal => return error.ExpectedInterpolationCall,
+    };
+    try std.testing.expect(decoded_call.* == .call);
+    try std.testing.expect(decoded_call.call.callee.* == .var_ref);
+    try std.testing.expectEqualStrings(
+        "binary_segment",
+        interner.get(decoded_call.call.callee.var_ref.name),
+    );
+}
+
+test "P0-07 R4-F3 binary codec preserves empty interpolation identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = AllocationStore{};
+    const no_parts = [_]ast.StringPart{};
+    const interpolation = try allocator.create(ast.Expr);
+    interpolation.* = .{ .string_interpolation = .{
+        .meta = .{ .span = .{ .start = 0, .end = 1 } },
+        .parts = &no_parts,
+    } };
+
+    const encoded = try exprToCtValue(
+        allocator,
+        &interner,
+        &store,
+        interpolation,
+    );
+    const decoded = try ctValueToExpr(
+        allocator,
+        &interner,
+        encoded,
+    );
+
+    try std.testing.expect(decoded.* == .string_interpolation);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        decoded.string_interpolation.parts.len,
+    );
+}
+
+test "P0-07 R4-F3 binary codec classification consumes structural node budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 1 } };
+
+    const segment_value = try allocator.create(ast.Expr);
+    segment_value.* = .{ .int_literal = .{
+        .meta = meta,
+        .value = 42,
+    } };
+    const segments = [_]ast.BinarySegment{.{
+        .meta = meta,
+        .value = .{ .expr = segment_value },
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+    }};
+    const binary = try allocator.create(ast.Expr);
+    binary.* = .{ .binary_literal = .{
+        .meta = meta,
+        .segments = &segments,
+    } };
+    const encoded_binary = try exprToCtValue(
+        allocator,
+        &interner,
+        &store,
+        binary,
+    );
+    const encoded_segment = encoded_binary.tuple.elems[2].list.elems[0];
+
+    var mixed_parts: [9]CtValue = undefined;
+    for (mixed_parts[0..8], 0..) |*part, index| {
+        part.* = .{ .int = @intCast(index) };
+    }
+    mixed_parts[8] = encoded_segment;
+    const empty_meta_fields = [_]CtValue{};
+    const outer_fields = [_]CtValue{
+        .{ .atom = "<<>>" },
+        .{ .list = .{
+            .alloc_id = 0,
+            .elems = &empty_meta_fields,
+        } },
+        .{ .list = .{
+            .alloc_id = 0,
+            .elems = &mixed_parts,
+        } },
+    };
+    const mixed_value = CtValue{ .tuple = .{
+        .alloc_id = 0,
+        .elems = &outer_fields,
+    } };
+
+    var budget = CtValueDecodeBudget.init(100, 5);
+    try std.testing.expectError(
+        error.StructuralBudgetExceeded,
+        ctValueToExprBudgeted(
+            allocator,
+            &interner,
+            mixed_value,
+            &budget,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 binary macro codec rejects size on non-string segments" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 1 } };
+
+    const segment_value = try allocator.create(ast.Expr);
+    segment_value.* = .{ .int_literal = .{
+        .meta = meta,
+        .value = 42,
+    } };
+    const valid_segments = [_]ast.BinarySegment{.{
+        .meta = meta,
+        .value = .{ .expr = segment_value },
+        .type_spec = .string,
+        .endianness = .big,
+        .size = .{ .literal = 1 },
+    }};
+    const binary = try allocator.create(ast.Expr);
+    binary.* = .{ .binary_literal = .{
+        .meta = meta,
+        .segments = &valid_segments,
+    } };
+
+    const unsupported_types = [_]ast.BinarySegmentType{
+        .default,
+        .{ .integer = .{ .signed = false, .bits = 8 } },
+        .{ .float = .{ .bits = 32 } },
+        .utf8,
+        .utf16,
+        .utf32,
+    };
+    for (unsupported_types) |unsupported_type| {
+        const encoded = try exprToCtValue(
+            allocator,
+            &interner,
+            &store,
+            binary,
+        );
+        const valid_segment = encoded.tuple.elems[2].list.elems[0];
+        var segment_fields = valid_segment.tuple.elems[2].list.elems[0..5].*;
+        segment_fields[2] = try binarySegmentTypeToCtValue(
+            allocator,
+            &store,
+            unsupported_type,
+        );
+        const wrapper_fields = [_]CtValue{
+            valid_segment.tuple.elems[0],
+            valid_segment.tuple.elems[1],
+            .{ .list = .{
+                .alloc_id = 0,
+                .elems = &segment_fields,
+            } },
+        };
+        const invalid_segment = CtValue{ .tuple = .{
+            .alloc_id = 0,
+            .elems = &wrapper_fields,
+        } };
+        var budget = CtValueDecodeBudget.default();
+
+        try std.testing.expectError(
+            error.InvalidCtValueShape,
+            decodedBinarySegmentBudgeted(
+                allocator,
+                &interner,
+                invalid_segment,
+                &budget,
+            ),
+        );
+    }
+}
+
 test "P0-07 R4-F3 binary macro codec rejects unrepresentable float widths" {
     const supported_widths = [_]u16{ 16, 32, 64, 80, 128 };
     for (supported_widths) |supported_width| {
