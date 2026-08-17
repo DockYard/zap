@@ -10353,6 +10353,58 @@ test "P0-07 R4-F3 parser rejects unknown binary segment types" {
     try std.testing.expect(saw_unknown_type);
 }
 
+test "P0-07 R4-F3 parser rejects unknown binary segment modifiers" {
+    const source = "<<value :: u16-littel>>";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    defer parser.deinit();
+
+    try std.testing.expectError(error.ParseError, parser.parsePattern());
+    try std.testing.expect(parser.errors.items.len >= 1);
+    var saw_unknown_modifier = false;
+    for (parser.errors.items) |parse_error| {
+        if (std.mem.indexOf(
+            u8,
+            parse_error.message,
+            "unknown binary segment modifier",
+        ) != null) {
+            saw_unknown_modifier = true;
+        }
+    }
+    try std.testing.expect(saw_unknown_modifier);
+}
+
+test "P0-07 R4-F3 parser rejects endianness on nonnumeric binary segments" {
+    const sources = [_][]const u8{
+        "<<value :: String-little>>",
+        "<<value :: utf8-native>>",
+        "<<value :: utf16-little>>",
+        "<<value :: utf32-native>>",
+    };
+
+    for (sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), source);
+        defer parser.deinit();
+
+        try std.testing.expectError(error.ParseError, parser.parsePattern());
+        try std.testing.expect(parser.errors.items.len >= 1);
+        var saw_invalid_endianness = false;
+        for (parser.errors.items) |parse_error| {
+            if (std.mem.indexOf(
+                u8,
+                parse_error.message,
+                "endianness is only valid for integer and float binary segments",
+            ) != null) {
+                saw_invalid_endianness = true;
+            }
+        }
+        try std.testing.expect(saw_invalid_endianness);
+    }
+}
+
 test "P0-07 R4-F3 parser rejects size on non-string binary segments" {
     const sources = [_][]const u8{
         "<<value :: u8-size(1)>>",
@@ -10375,7 +10427,7 @@ test "P0-07 R4-F3 parser rejects size on non-string binary segments" {
             if (std.mem.indexOf(
                 u8,
                 parse_error.message,
-                "size(...) is only valid for String",
+                "size(...) is only valid for byte-string binary segments",
             ) != null) {
                 saw_invalid_size = true;
             }
