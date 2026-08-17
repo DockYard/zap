@@ -1445,9 +1445,15 @@ fn isByteSliceType(comptime Value: type) bool {
 ///     any depth.
 ///   * A tagged union compares active tags, then the active payloads.
 ///   * An optional compares null-ness, then the payloads.
+///   * Values from different members of an erased general union compare
+///     unequal before any member-specific operation is instantiated. Anonymous
+///     tuple types remain shape-compatible because Zig encodes comptime tuple
+///     literal values in otherwise-distinct structural types; distinct nominal
+///     struct and union types remain distinct values.
 ///   * Scalars (ints, floats, bools, `Atom`'s `u32`, enum tags) and
-///     opaque pointer-shaped values fall through to Zig's `==` — the
-///     same identity/value semantics they already carry elsewhere.
+///     opaque pointer-shaped values of the same concrete type fall through to
+///     Zig's `==` — the same identity/value semantics they already carry
+///     elsewhere.
 ///
 /// The structural recursion terminates because Zap collections are
 /// immutable — `push`/`put` return a fresh cell rather than mutating a
@@ -1467,26 +1473,55 @@ fn isByteSliceType(comptime Value: type) bool {
 /// the field-by-field recursion is well-formed.
 pub fn valuesEqual(a: anytype, b: anytype) bool {
     const A = @TypeOf(a);
-    if (comptime isByteSliceType(A)) return std.mem.eql(u8, a, b);
-    if (A == Term) return Term.eql(a, b);
+    const B = @TypeOf(b);
+    if (comptime isByteSliceType(A)) {
+        if (comptime !isByteSliceType(B)) return false;
+        return std.mem.eql(u8, a, b);
+    }
+    if (A == Term) {
+        if (B != Term) return false;
+        return Term.eql(a, b);
+    }
     // Checked before the `.optional` / `.pointer` arms below, which would
     // otherwise compare the cell POINTER: for a collection cell the null
     // pointer is the empty collection, not "absent", so null-ness is not a
     // distinguishing property and the cell's own view-based `equals` owns
     // the whole comparison.
     if (comptime ArcRuntime.valuePointsToInlineHeaderCell(A)) {
+        if (A != B) return false;
         return inlineHeaderCellType(A).equals(a, b);
     }
     return switch (@typeInfo(A)) {
-        .@"struct" => |struct_info| structural: {
-            inline for (struct_info.fields) |field| {
-                if (!valuesEqual(@field(a, field.name), @field(b, field.name))) {
+        .@"struct" => |a_info| switch (@typeInfo(B)) {
+            .@"struct" => |b_info| structural: {
+                // Separately-written nominal structs are distinct values even
+                // when their fields happen to have the same representation.
+                // Anonymous tuples are the exception: comptime literal values
+                // make their Zig types distinct, while Zap equality remains
+                // positional and structural.
+                if (A != B and (!a_info.is_tuple or !b_info.is_tuple)) {
                     break :structural false;
                 }
-            }
-            break :structural true;
+                if (a_info.fields.len != b_info.fields.len) {
+                    break :structural false;
+                }
+                inline for (a_info.fields, b_info.fields) |a_field, b_field| {
+                    if (!std.mem.eql(u8, a_field.name, b_field.name)) {
+                        break :structural false;
+                    }
+                    if (!valuesEqual(
+                        @field(a, a_field.name),
+                        @field(b, b_field.name),
+                    )) {
+                        break :structural false;
+                    }
+                }
+                break :structural true;
+            },
+            else => false,
         },
         .@"union" => |union_info| tagged: {
+            if (A != B) break :tagged false;
             if (union_info.tag_type == null) {
                 @compileError("valuesEqual: untagged union " ++ @typeName(A) ++
                     " has no comparable active payload");
@@ -1496,13 +1531,16 @@ pub fn valuesEqual(a: anytype, b: anytype) bool {
                 inline else => |tag| valuesEqual(@field(a, @tagName(tag)), @field(b, @tagName(tag))),
             };
         },
-        .optional => optional: {
-            if (a == null and b == null) break :optional true;
-            if (a == null or b == null) break :optional false;
-            break :optional valuesEqual(a.?, b.?);
+        .optional => switch (@typeInfo(B)) {
+            .optional => optional: {
+                if (a == null and b == null) break :optional true;
+                if (a == null or b == null) break :optional false;
+                break :optional valuesEqual(a.?, b.?);
+            },
+            else => false,
         },
-        .void => true,
-        else => a == b,
+        .void => B == void,
+        else => if (comptime A == B) a == b else false,
     };
 }
 
@@ -11233,6 +11271,27 @@ pub const ArcRuntime = struct {
         };
     }
 
+    /// True iff `T` has the pointer shape accepted by the generic ARC
+    /// dispatchers. Erased general-union parameters retain their active
+    /// member's concrete Zig type, so a call scheduled for an ARC-bearing
+    /// union must become a no-op when that invocation carries a scalar member.
+    /// Keeping this check inside the generic runtime boundary makes retain and
+    /// release total over every canonical union member without pretending that
+    /// a scalar is an ARC cell.
+    fn isArcDispatchPointer(comptime T: type) bool {
+        if (comptime pointerChildIsErasedOpaque(T)) return false;
+        const pointer_info = switch (@typeInfo(T)) {
+            .optional => |optional_info| switch (@typeInfo(optional_info.child)) {
+                .pointer => |info| info,
+                else => return false,
+            },
+            .pointer => |info| info,
+            else => return false,
+        };
+        if (pointer_info.size != .one) return false;
+        return @typeInfo(pointer_info.child) != .@"fn";
+    }
+
     fn typeHasArcChildren(comptime T: type) bool {
         if (comptime isProtocolBox(T)) return true;
         // `Term` owns ARC children through its `.list`/`.map` box vtables and
@@ -12117,6 +12176,7 @@ pub const ArcRuntime = struct {
             releaseChildrenAny(@TypeOf(ptr), allocator, ptr);
             return;
         }
+        if (comptime !isArcDispatchPointer(@TypeOf(ptr))) return;
         if (comptime reclamation_model == .bulk_or_never or reclamation_model == .traced) {
             // BULK_OR_NEVER / TRACED — pure elision. The manager reclaims in
             // bulk (Arena at program exit), never (NoOp/Leak), or via tracing
@@ -12710,6 +12770,7 @@ pub const ArcRuntime = struct {
             retainChildrenAny(@TypeOf(ptr), ptr);
             return;
         }
+        if (comptime !isArcDispatchPointer(@TypeOf(ptr))) return;
         // Phase 6: codegen elides every retainAny call under no-REFCOUNT_V1.
         if (comptime !refcount_v1_active) return;
         // Phase 6 inline: the body is small enough (5 loads + 3 panics +
@@ -12928,6 +12989,7 @@ pub const ArcRuntime = struct {
             retainChildrenAny(@TypeOf(ptr), ptr);
             return;
         }
+        if (comptime !isArcDispatchPointer(@TypeOf(ptr))) return;
         // Phase 6: codegen elides every retainAnyPersistent call under no-REFCOUNT_V1.
         if (comptime !refcount_v1_active) return;
         // Phase 6 inline: same rationale as `retainAny`. Preflight body

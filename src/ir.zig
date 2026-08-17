@@ -6707,12 +6707,12 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// True when a `==`/`!=` operand is a value shape Zig's own `==`
-    /// cannot compare correctly, so the comparison must route through the
-    /// structural `zap_runtime.valuesEqual` helper. This includes values Zig
-    /// refuses to compare (tuples, structs, and payload unions) and ARC
-    /// collections whose Zig representation is a cell pointer, where `==`
-    /// would silently answer cell identity instead of value equality.
+    /// True when a `==`/`!=` operand cannot safely use Zig's own `==`, so the
+    /// comparison must route through `zap_runtime.valuesEqual`. This includes
+    /// values Zig refuses to compare (tuples, structs, and payload unions), ARC
+    /// collections whose Zig representation is a cell pointer, and erased
+    /// general unions whose canonical members can instantiate the two generic
+    /// operands with different concrete Zig types.
     ///
     /// Canonical HIR `TypeId` identity is authoritative. The expression TypeId
     /// on synthesized pin/repeated-bind guards is deliberately `UNKNOWN`, but
@@ -6745,10 +6745,26 @@ pub const IrBuilder = struct {
             .union_type => |union_type| switch (classifyUnionRepresentation(store, union_type.members)) {
                 .optional => |payload_type_id| typeIdNeedsStructuralEquality(store, payload_type_id),
                 .tagged_tuple => true,
-                .general => false,
+                .general => generalUnionNeedsRuntimeEquality(store, union_type.members),
             },
             else => false,
         };
+    }
+
+    /// General unions lower to `anytype`, so each invocation retains the
+    /// concrete Zig type of the active canonical member. Native `==` is not a
+    /// total operation across those independently instantiated types: it is
+    /// either ill-typed (for example a list cell versus an atom) or observes
+    /// representation identity for an aggregate member. Derive the route from
+    /// the union's canonical TypeId set, never from its erased Zig storage.
+    fn generalUnionNeedsRuntimeEquality(
+        store: *const types_mod.TypeStore,
+        member_type_ids: []const types_mod.TypeId,
+    ) bool {
+        for (member_type_ids) |member_type_id| {
+            if (typeIdNeedsStructuralEquality(store, member_type_id)) return true;
+        }
+        return member_type_ids.len > 1;
     }
 
     /// The representation fallback for `operandNeedsStructuralEquality`.
