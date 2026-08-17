@@ -28376,6 +28376,268 @@ test "lowerDecisionTreeForCase reports structural budget for deep guard chains" 
     try std.testing.expect(builder.errors.items[0].help != null);
 }
 
+test "P0-07 R4-F3 case bind lowering uses BindNode local identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+
+    const binding_name = try interner.intern("authority");
+    const decoy_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 0, .end = 9 },
+    );
+    const selected_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 10, .end = 19 },
+    );
+
+    const source = try testExpr(alloc, .{ .scrutinee_get = 0 });
+    const decision: hir_mod.Decision = .{ .bind = .{
+        .binding_id = selected_binding_id,
+        .name = binding_name,
+        .local_index = 42,
+        .source = source,
+        .next = try testFailureDecision(alloc),
+    } };
+
+    const body = try testBlock(alloc, &.{});
+    const decoy_bindings = try alloc.alloc(hir_mod.CaseBinding, 1);
+    decoy_bindings[0] = .{
+        .binding_id = decoy_binding_id,
+        .name = binding_name,
+        .local_index = 17,
+        .kind = .extracted,
+        .element_index = 0,
+    };
+    const selected_bindings = try alloc.alloc(hir_mod.CaseBinding, 1);
+    selected_bindings[0] = .{
+        .binding_id = selected_binding_id,
+        .name = binding_name,
+        .local_index = 42,
+        .kind = .extracted,
+        .element_index = 0,
+    };
+    const arms = try alloc.alloc(hir_mod.CaseArm, 2);
+    arms[0] = .{ .pattern = null, .guard = null, .body = body, .bindings = decoy_bindings };
+    arms[1] = .{ .pattern = null, .guard = null, .body = body, .bindings = selected_bindings };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    var scrutinee_map = std.AutoHashMap(u32, LocalId).init(alloc);
+    defer scrutinee_map.deinit();
+    try scrutinee_map.put(0, 7);
+
+    try builder.lowerDecisionTreeForCase(&decision, arms, &scrutinee_map, 99);
+
+    var local_get_count: usize = 0;
+    for (builder.current_instrs.items) |instruction| {
+        switch (instruction) {
+            .local_get => |local_get| {
+                local_get_count += 1;
+                try std.testing.expectEqual(@as(LocalId, 42), local_get.dest);
+                try std.testing.expectEqual(@as(LocalId, 7), local_get.source);
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), local_get_count);
+}
+
+test "P0-07 R4-F3 list bind lowering uses BindNode local identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+
+    const binding_name = try interner.intern("authority");
+    const decoy_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 0, .end = 9 },
+    );
+    const selected_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 10, .end = 19 },
+    );
+
+    const source = try testExpr(alloc, .{ .scrutinee_get = 0 });
+    const decision: hir_mod.Decision = .{ .bind = .{
+        .binding_id = selected_binding_id,
+        .name = binding_name,
+        .local_index = 52,
+        .source = source,
+        .next = try testFailureDecision(alloc),
+    } };
+
+    const body = try testBlock(alloc, &.{});
+    const clause_decision = try testFailureDecision(alloc);
+    const decoy_bindings = try alloc.alloc(hir_mod.ListBinding, 1);
+    decoy_bindings[0] = .{
+        .binding_id = decoy_binding_id,
+        .name = binding_name,
+        .param_index = 0,
+        .element_index = 0,
+        .local_index = 27,
+    };
+    const selected_bindings = try alloc.alloc(hir_mod.ListBinding, 1);
+    selected_bindings[0] = .{
+        .binding_id = selected_binding_id,
+        .name = binding_name,
+        .param_index = 0,
+        .element_index = 0,
+        .local_index = 52,
+    };
+    const clauses = try alloc.alloc(hir_mod.Clause, 2);
+    clauses[0] = .{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = clause_decision,
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .list_bindings = decoy_bindings,
+    };
+    clauses[1] = .{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = clause_decision,
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .list_bindings = selected_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    var scrutinee_map = std.AutoHashMap(u32, LocalId).init(alloc);
+    defer scrutinee_map.deinit();
+    try scrutinee_map.put(0, 8);
+
+    try builder.lowerDecisionTreeForDispatch(&decision, clauses, &scrutinee_map);
+
+    var local_get_count: usize = 0;
+    for (builder.current_instrs.items) |instruction| {
+        switch (instruction) {
+            .local_get => |local_get| {
+                local_get_count += 1;
+                try std.testing.expectEqual(@as(LocalId, 52), local_get.dest);
+                try std.testing.expectEqual(@as(LocalId, 8), local_get.source);
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), local_get_count);
+}
+
+test "P0-07 R4-F3 cons-tail bind lowering uses BindNode local identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+
+    const binding_name = try interner.intern("authority");
+    const decoy_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 0, .end = 9 },
+    );
+    const selected_binding_id = try graph.createBinding(
+        binding_name,
+        graph.prelude_scope,
+        .pattern_bind,
+        .{ .start = 10, .end = 19 },
+    );
+
+    const source = try testExpr(alloc, .{ .scrutinee_get = 0 });
+    const decision: hir_mod.Decision = .{ .bind = .{
+        .binding_id = selected_binding_id,
+        .name = binding_name,
+        .local_index = 62,
+        .source = source,
+        .next = try testFailureDecision(alloc),
+    } };
+
+    const body = try testBlock(alloc, &.{});
+    const clause_decision = try testFailureDecision(alloc);
+    const decoy_bindings = try alloc.alloc(hir_mod.ConsTailBinding, 1);
+    decoy_bindings[0] = .{
+        .binding_id = decoy_binding_id,
+        .name = binding_name,
+        .param_index = 0,
+        .start_index = 1,
+        .local_index = 37,
+    };
+    const selected_bindings = try alloc.alloc(hir_mod.ConsTailBinding, 1);
+    selected_bindings[0] = .{
+        .binding_id = selected_binding_id,
+        .name = binding_name,
+        .param_index = 0,
+        .start_index = 1,
+        .local_index = 62,
+    };
+    const clauses = try alloc.alloc(hir_mod.Clause, 2);
+    clauses[0] = .{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = clause_decision,
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .cons_tail_bindings = decoy_bindings,
+    };
+    clauses[1] = .{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = clause_decision,
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .cons_tail_bindings = selected_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    var scrutinee_map = std.AutoHashMap(u32, LocalId).init(alloc);
+    defer scrutinee_map.deinit();
+    try scrutinee_map.put(0, 9);
+
+    try builder.lowerDecisionTreeForDispatch(&decision, clauses, &scrutinee_map);
+
+    var local_get_count: usize = 0;
+    for (builder.current_instrs.items) |instruction| {
+        switch (instruction) {
+            .local_get => |local_get| {
+                local_get_count += 1;
+                try std.testing.expectEqual(@as(LocalId, 62), local_get.dest);
+                try std.testing.expectEqual(@as(LocalId, 9), local_get.source);
+            },
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), local_get_count);
+}
+
 test "scanExprForTryVariants handles deep expression chains without native recursion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
