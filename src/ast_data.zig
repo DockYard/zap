@@ -6756,6 +6756,60 @@ test "round-trip: NodeMeta.scopes survives CtValue conversion" {
     try std.testing.expectEqual(@as(scope_mod.ScopeId, 5), slice[2]);
 }
 
+test "P0-07 R4-F3 scope metadata canonicalizes with one exact allocation" {
+    const encoded_scope_count = 64;
+    var encoded_scopes: [encoded_scope_count]CtValue = undefined;
+    for (&encoded_scopes, 0..) |*encoded_scope, index| {
+        const descending_scope: scope_mod.ScopeId = if (index ==
+            encoded_scope_count - 1)
+            1
+        else
+            @intCast(encoded_scope_count - 1 - index);
+        encoded_scope.* = .{ .int = @intCast(descending_scope) };
+    }
+
+    const scope_pair_fields = [_]CtValue{
+        .{ .atom = "scopes" },
+        .{ .list = .{
+            .alloc_id = 0,
+            .elems = &encoded_scopes,
+        } },
+    };
+    const metadata_fields = [_]CtValue{.{ .tuple = .{
+        .alloc_id = 0,
+        .elems = &scope_pair_fields,
+    } }};
+    const encoded_metadata = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &metadata_fields,
+    } };
+
+    const exact_storage_size = encoded_scope_count *
+        @sizeOf(scope_mod.ScopeId);
+    var exact_storage: [exact_storage_size]u8 align(@alignOf(scope_mod.ScopeId)) = undefined;
+    var fixed_buffer = std.heap.FixedBufferAllocator.init(&exact_storage);
+    const allocator = fixed_buffer.allocator();
+    var budget = CtValueDecodeBudget.default();
+
+    const decoded = try keywordListToMetaBudgeted(
+        allocator,
+        encoded_metadata,
+        &budget,
+    );
+    defer deinitDecodedMeta(allocator, decoded);
+
+    try std.testing.expectEqual(
+        @as(usize, encoded_scope_count - 1),
+        decoded.scopes.len(),
+    );
+    for (decoded.scopes.slice(), 1..) |scope_id, expected_scope_id| {
+        try std.testing.expectEqual(
+            @as(scope_mod.ScopeId, @intCast(expected_scope_id)),
+            scope_id,
+        );
+    }
+}
+
 test "round-trip: empty NodeMeta.scopes stays empty" {
     // The encoding must omit the `scopes` keyword pair when the set is
     // empty so pre-hygiene CtValues stay byte-compatible (existing
