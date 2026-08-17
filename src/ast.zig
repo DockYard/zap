@@ -1748,6 +1748,28 @@ test "source span merge" {
     try std.testing.expectEqual(@as(u32, 20), merged.end);
 }
 
+test "P0-07 R4-F3 binary size metadata reuses compact VarRef carrier" {
+    const Variable = @FieldType(BinarySegmentSize, "variable");
+    try std.testing.expect(Variable == *const VarRef);
+
+    const BaselineBinarySegmentSize = union(enum) {
+        literal: u32,
+        variable: StringId,
+    };
+    const BaselineBinarySegment = struct {
+        meta: NodeMeta,
+        value: BinarySegmentValue,
+        type_spec: BinarySegmentType,
+        endianness: Endianness,
+        size: ?BaselineBinarySegmentSize,
+    };
+
+    try std.testing.expect(
+        @sizeOf(BinarySegment) <=
+            @sizeOf(BaselineBinarySegment) + @sizeOf(usize),
+    );
+}
+
 test "string interner" {
     var interner = StringInterner.init(std.testing.allocator);
     defer interner.deinit();
