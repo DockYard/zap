@@ -1164,9 +1164,18 @@ fn prefixedAtomLiteralName(
     return interner.get(interned_id);
 }
 
+const TemporaryCtAllocationTestProbe = struct {
+    threadlocal var counter: ?*usize = null;
+};
+
 fn takeTemporaryCtAllocation(store: *AllocationStore, alloc_id: AllocId) bool {
     if (alloc_id == 0) return false;
     for (store.records.items) |*record| {
+        if (@import("builtin").is_test) {
+            if (TemporaryCtAllocationTestProbe.counter) |counter| {
+                counter.* += 1;
+            }
+        }
         if (record.id == alloc_id) {
             record.id = 0;
             return true;
@@ -5738,6 +5747,34 @@ fn createEncodedBinarySegmentForAstDataTest(
     );
 }
 
+fn createEncodedBinarySegmentTypeForAstDataTest(
+    allocator: Allocator,
+    type_spec: ast.BinarySegmentType,
+) !CtValue {
+    return switch (type_spec) {
+        .default => .{ .atom = "default" },
+        .string => .{ .atom = "string" },
+        .utf8 => .{ .atom = "utf8" },
+        .utf16 => .{ .atom = "utf16" },
+        .utf32 => .{ .atom = "utf32" },
+        .integer => |integer| createCtListForAstDataTest(
+            allocator,
+            &.{
+                .{ .atom = "integer" },
+                .{ .bool_val = integer.signed },
+                .{ .int = @intCast(integer.bits) },
+            },
+        ),
+        .float => |float| createCtListForAstDataTest(
+            allocator,
+            &.{
+                .{ .atom = "float" },
+                .{ .int = @intCast(float.bits) },
+            },
+        ),
+    };
+}
+
 fn createEncodedBinaryExpressionForAstDataTest(
     allocator: Allocator,
     segment_metadata: CtValue,
@@ -6534,6 +6571,236 @@ test "identifier scope transform returns structured budget exhaustion" {
     );
 }
 
+test "P0-07 R4-F3 scope transforms preserve private codec wrapper metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var store = AllocationStore{};
+    defer store.deinit(allocator);
+
+    const payload_metadata = try emptyList(allocator, &store);
+    const segment_metadata = try metaToList(
+        allocator,
+        &store,
+        .{ .span = .{ .start = 4, .end = 8 } },
+        null,
+    );
+    const interpolation_metadata = try metaToList(
+        allocator,
+        &store,
+        .{ .span = .{ .start = 10, .end = 18 } },
+        null,
+    );
+    const size_identifier = try makeIdentifierCtForScopeTransformTest(
+        allocator,
+        &store,
+        "length",
+    );
+    const segment_fields = [_]CtValue{
+        .{ .atom = "value" },
+        .{ .string = "payload" },
+        .{ .atom = "string" },
+        .{ .atom = "big" },
+        size_identifier,
+    };
+    const wrappers = [_]CtValue{
+        try makeTuple3(
+            allocator,
+            &store,
+            .{ .atom = "$binary_payload" },
+            payload_metadata,
+            .nil,
+        ),
+        try makeTuple3(
+            allocator,
+            &store,
+            .{ .atom = "$binary_segment" },
+            segment_metadata,
+            try makeList(allocator, &store, &segment_fields),
+        ),
+        try makeTuple3(
+            allocator,
+            &store,
+            .{ .atom = "$interpolation_literal" },
+            interpolation_metadata,
+            .{ .string = "literal" },
+        ),
+    };
+    const value = try makeList(allocator, &store, &wrappers);
+    const expected_metadata_ids = [_]AllocId{
+        payload_metadata.list.alloc_id,
+        segment_metadata.list.alloc_id,
+        interpolation_metadata.list.alloc_id,
+    };
+
+    var all_wrapper_metadata_preserved = true;
+    for ([_]ScopeOp{ .add, .flip }) |op| {
+        const transformed = try transformIdentifierScopesWithBudget(
+            allocator,
+            &store,
+            value,
+            91,
+            op,
+            64,
+        );
+        try std.testing.expect(transformed == .list);
+        try std.testing.expectEqual(
+            @as(usize, wrappers.len),
+            transformed.list.elems.len,
+        );
+        for (transformed.list.elems, expected_metadata_ids) |wrapper, expected_metadata_id| {
+            try std.testing.expect(wrapper == .tuple);
+            const transformed_metadata = wrapper.tuple.elems[1];
+            try std.testing.expect(transformed_metadata == .list);
+            all_wrapper_metadata_preserved = all_wrapper_metadata_preserved and
+                transformed_metadata.list.alloc_id == expected_metadata_id;
+        }
+
+        const transformed_segment_fields = transformed.list.elems[1]
+            .tuple.elems[2];
+        try std.testing.expect(transformed_segment_fields == .list);
+        const transformed_size_identifier = transformed_segment_fields
+            .list.elems[4];
+        try std.testing.expect(transformed_size_identifier == .tuple);
+        var transformed_identifier_metadata = try keywordListToMeta(
+            allocator,
+            transformed_size_identifier.tuple.elems[1],
+        );
+        defer transformed_identifier_metadata.scopes.deinit(allocator);
+        try std.testing.expect(
+            transformed_identifier_metadata.scopes.contains(91),
+        );
+    }
+
+    try std.testing.expect(all_wrapper_metadata_preserved);
+}
+
+test "P0-07 R4-F3 scope transform shares one metadata structural budget" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var store = AllocationStore{};
+    defer store.deinit(allocator);
+
+    const encoded_scope_count = 32;
+    var encoded_scopes: [encoded_scope_count]CtValue = undefined;
+    for (&encoded_scopes, 0..) |*encoded_scope, index| {
+        encoded_scope.* = .{ .int = @intCast(index + 1) };
+    }
+    const scope_pair_fields = [_]CtValue{
+        .{ .atom = "scopes" },
+        .{ .list = .{ .alloc_id = 0, .elems = &encoded_scopes } },
+    };
+    const metadata_fields = [_]CtValue{.{ .tuple = .{
+        .alloc_id = 0,
+        .elems = &scope_pair_fields,
+    } }};
+    const shared_metadata = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &metadata_fields,
+    } };
+    const first_identifier_fields = [_]CtValue{
+        .{ .atom = "first" },
+        shared_metadata,
+        .nil,
+    };
+    const second_identifier_fields = [_]CtValue{
+        .{ .atom = "second" },
+        shared_metadata,
+        .nil,
+    };
+    const identifiers = [_]CtValue{
+        .{ .tuple = .{
+            .alloc_id = 0,
+            .elems = &first_identifier_fields,
+        } },
+        .{ .tuple = .{
+            .alloc_id = 0,
+            .elems = &second_identifier_fields,
+        } },
+    };
+    const value = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &identifiers,
+    } };
+
+    try std.testing.expectError(
+        error.StructuralBudgetExceeded,
+        transformIdentifierScopesWithBudget(
+            allocator,
+            &store,
+            value,
+            91,
+            .add,
+            identifiers.len + 1,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 metadata preflight honors budget before malformed tail" {
+    const encoded_scopes = [_]CtValue{
+        .{ .int = 1 },
+        .{ .int = 2 },
+        .{ .int = 3 },
+        .{ .atom = "malformed" },
+    };
+    const scope_pair_fields = [_]CtValue{
+        .{ .atom = "scopes" },
+        .{ .list = .{ .alloc_id = 0, .elems = &encoded_scopes } },
+    };
+    const metadata_fields = [_]CtValue{.{ .tuple = .{
+        .alloc_id = 0,
+        .elems = &scope_pair_fields,
+    } }};
+    const encoded_metadata = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &metadata_fields,
+    } };
+    var budget = CtValueDecodeBudget.init(100, 3);
+
+    try std.testing.expectError(
+        error.StructuralBudgetExceeded,
+        keywordListToMetaBudgeted(
+            std.testing.allocator,
+            encoded_metadata,
+            &budget,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 metadata rejects invalid scope before reserving its tail" {
+    const encoded_scope_count = 64;
+    var encoded_scopes: [encoded_scope_count]CtValue = undefined;
+    encoded_scopes[0] = .{ .int = -1 };
+    for (encoded_scopes[1..], 1..) |*encoded_scope, index| {
+        encoded_scope.* = .{ .int = @intCast(index) };
+    }
+    const scope_pair_fields = [_]CtValue{
+        .{ .atom = "scopes" },
+        .{ .list = .{ .alloc_id = 0, .elems = &encoded_scopes } },
+    };
+    const metadata_fields = [_]CtValue{.{ .tuple = .{
+        .alloc_id = 0,
+        .elems = &scope_pair_fields,
+    } }};
+    const encoded_metadata = CtValue{ .list = .{
+        .alloc_id = 0,
+        .elems = &metadata_fields,
+    } };
+    var no_storage: [0]u8 = .{};
+    var fixed_buffer = std.heap.FixedBufferAllocator.init(&no_storage);
+    var budget = CtValueDecodeBudget.default();
+
+    try std.testing.expectError(
+        error.InvalidCtValueInteger,
+        keywordListToMetaBudgeted(
+            fixed_buffer.allocator(),
+            encoded_metadata,
+            &budget,
+        ),
+    );
+}
+
 fn makeNestedTypeListCtForDecodeTest(
     alloc: Allocator,
     store: *AllocationStore,
@@ -7033,6 +7300,161 @@ test "P0-07 R4-F3 binary pattern codec preserves segment and size identity" {
     }
 }
 
+test "P0-07 R4-F3 empty binary encoding uses only final CtValue storage" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var store = AllocationStore{};
+    try store.records.ensureTotalCapacityPrecise(std.testing.allocator, 16);
+    defer store.deinit(std.testing.allocator);
+
+    var counting_allocator = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{},
+    );
+    const allocator = counting_allocator.allocator();
+    const no_segments = [_]ast.BinarySegment{};
+    const binary = ast.Expr{ .binary_literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .segments = &no_segments,
+    } };
+
+    const encoded = try exprToCtValue(
+        allocator,
+        &interner,
+        &store,
+        &binary,
+    );
+    defer deinitTemporaryCtValue(allocator, &store, encoded);
+    try std.testing.expect(encoded == .tuple);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        encoded.tuple.elems[2].list.elems.len,
+    );
+    try std.testing.expectEqual(@as(usize, 0), counting_allocator.resize_index);
+    try std.testing.expectEqual(@as(usize, 7), counting_allocator.allocations);
+}
+
+test "P0-07 R4-F3 binary segment encoding avoids a growable five-field temporary" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var store = AllocationStore{};
+    try store.records.ensureTotalCapacityPrecise(std.testing.allocator, 16);
+    defer store.deinit(std.testing.allocator);
+
+    const payload_name = try interner.intern("payload");
+    const segment = ast.BinarySegment{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .value = .{ .string_literal = payload_name },
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+    };
+    const segments = [_]ast.BinarySegment{segment};
+    const binary = ast.Expr{ .binary_literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .segments = &segments,
+    } };
+    var counting_allocator = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{},
+    );
+    const allocator = counting_allocator.allocator();
+
+    const encoded = try exprToCtValue(
+        allocator,
+        &interner,
+        &store,
+        &binary,
+    );
+    defer deinitTemporaryCtValue(allocator, &store, encoded);
+    try std.testing.expect(encoded == .tuple);
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        encoded.tuple.elems[2].list.elems.len,
+    );
+    const encoded_segment = encoded.tuple.elems[2].list.elems[1];
+    try std.testing.expect(encoded_segment == .tuple);
+    try std.testing.expectEqual(
+        @as(usize, 5),
+        encoded_segment.tuple.elems[2].list.elems.len,
+    );
+    try std.testing.expectEqual(@as(usize, 0), counting_allocator.resize_index);
+    try std.testing.expectEqual(@as(usize, 10), counting_allocator.allocations);
+}
+
+test "P0-07 R4-F3 late binary encoding failure has linear cleanup lookups" {
+    const segment_count: usize = 64;
+    const allocation_record_capacity = segment_count * 16 + 32;
+
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    const payload_name = try interner.intern("payload");
+
+    var segments: [segment_count]ast.BinarySegment = undefined;
+    for (&segments) |*segment| {
+        segment.* = .{
+            .meta = .{ .span = .{ .start = 0, .end = 0 } },
+            .value = .{ .string_literal = payload_name },
+            .type_spec = .default,
+            .endianness = .big,
+            .size = null,
+        };
+    }
+    const binary = ast.Expr{ .binary_literal = .{
+        .meta = .{ .span = .{ .start = 0, .end = 0 } },
+        .segments = &segments,
+    } };
+
+    const successful_allocation_count = successful: {
+        var store = AllocationStore{};
+        try store.records.ensureTotalCapacityPrecise(
+            std.testing.allocator,
+            allocation_record_capacity,
+        );
+        defer store.deinit(std.testing.allocator);
+
+        var counting_allocator = std.testing.FailingAllocator.init(
+            std.testing.allocator,
+            .{},
+        );
+        const allocator = counting_allocator.allocator();
+        const encoded = try exprToCtValue(
+            allocator,
+            &interner,
+            &store,
+            &binary,
+        );
+        defer deinitTemporaryCtValue(allocator, &store, encoded);
+        break :successful counting_allocator.allocations;
+    };
+    try std.testing.expect(successful_allocation_count > 0);
+
+    var store = AllocationStore{};
+    try store.records.ensureTotalCapacityPrecise(
+        std.testing.allocator,
+        allocation_record_capacity,
+    );
+    defer store.deinit(std.testing.allocator);
+    var failing_allocator = std.testing.FailingAllocator.init(
+        std.testing.allocator,
+        .{ .fail_index = successful_allocation_count - 1 },
+    );
+    const allocator = failing_allocator.allocator();
+    var lookup_probe_count: usize = 0;
+    TemporaryCtAllocationTestProbe.counter = &lookup_probe_count;
+    defer TemporaryCtAllocationTestProbe.counter = null;
+
+    try std.testing.expectError(
+        error.OutOfMemory,
+        exprToCtValue(allocator, &interner, &store, &binary),
+    );
+    const allocation_record_count = store.records.items.len;
+    try std.testing.expect(allocation_record_count > segment_count);
+    try std.testing.expect(
+        lookup_probe_count <= allocation_record_count * 4,
+    );
+}
+
 test "P0-07 R4-F3 binary pattern codec rejects expression-valued segments" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -7272,27 +7694,6 @@ test "P0-07 R4-F3 binary macro codec rejects size on non-string segments" {
     const allocator = arena.allocator();
 
     var interner = ast.StringInterner.init(allocator);
-    var store = AllocationStore{};
-    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 1 } };
-
-    const segment_value = try allocator.create(ast.Expr);
-    segment_value.* = .{ .int_literal = .{
-        .meta = meta,
-        .value = 42,
-    } };
-    const valid_segments = [_]ast.BinarySegment{.{
-        .meta = meta,
-        .value = .{ .expr = segment_value },
-        .type_spec = .string,
-        .endianness = .big,
-        .size = .{ .literal = 1 },
-    }};
-    const binary = try allocator.create(ast.Expr);
-    binary.* = .{ .binary_literal = .{
-        .meta = meta,
-        .segments = &valid_segments,
-    } };
-
     const unsupported_types = [_]ast.BinarySegmentType{
         .default,
         .{ .integer = .{ .signed = false, .bits = 8 } },
@@ -7302,39 +7703,28 @@ test "P0-07 R4-F3 binary macro codec rejects size on non-string segments" {
         .utf32,
     };
     for (unsupported_types) |unsupported_type| {
-        const encoded = try exprToCtValue(
+        const encoded = try createEncodedBinaryExpressionForAstDataTest(
             allocator,
-            &interner,
-            &store,
-            binary,
+            try createCtListForAstDataTest(allocator, &.{}),
+            &.{
+                .{ .atom = "value" },
+                .{ .int = 42 },
+                try createEncodedBinarySegmentTypeForAstDataTest(
+                    allocator,
+                    unsupported_type,
+                ),
+                .{ .atom = "big" },
+                .{ .int = 1 },
+            },
         );
-        const valid_segment = encoded.tuple.elems[2].list.elems[0];
-        var segment_fields = valid_segment.tuple.elems[2].list.elems[0..5].*;
-        segment_fields[2] = try binarySegmentTypeToCtValue(
-            allocator,
-            &store,
-            unsupported_type,
-        );
-        const wrapper_fields = [_]CtValue{
-            valid_segment.tuple.elems[0],
-            valid_segment.tuple.elems[1],
-            .{ .list = .{
-                .alloc_id = 0,
-                .elems = &segment_fields,
-            } },
-        };
-        const invalid_segment = CtValue{ .tuple = .{
-            .alloc_id = 0,
-            .elems = &wrapper_fields,
-        } };
         var budget = CtValueDecodeBudget.default();
 
         try std.testing.expectError(
             error.InvalidCtValueShape,
-            decodedBinarySegmentBudgeted(
+            ctValueToExprBudgeted(
                 allocator,
                 &interner,
-                invalid_segment,
+                encoded,
                 &budget,
             ),
         );
@@ -7342,34 +7732,58 @@ test "P0-07 R4-F3 binary macro codec rejects size on non-string segments" {
 }
 
 test "P0-07 R4-F3 binary macro codec rejects unrepresentable float widths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
     const supported_widths = [_]u16{ 16, 32, 64, 80, 128 };
     for (supported_widths) |supported_width| {
-        const type_fields = [_]CtValue{
-            .{ .atom = "float" },
-            .{ .int = @intCast(supported_width) },
-        };
-        const encoded_type = CtValue{ .list = .{
-            .alloc_id = 0,
-            .elems = &type_fields,
-        } };
+        const encoded = try createEncodedBinaryExpressionForAstDataTest(
+            allocator,
+            try createCtListForAstDataTest(allocator, &.{}),
+            &.{
+                .{ .atom = "value" },
+                .{ .int = 42 },
+                try createEncodedBinarySegmentTypeForAstDataTest(
+                    allocator,
+                    .{ .float = .{ .bits = supported_width } },
+                ),
+                .{ .atom = "big" },
+                .nil,
+            },
+        );
+        const decoded = try ctValueToExpr(allocator, &interner, encoded);
+        defer deinitDecodedExpr(allocator, decoded);
 
-        const decoded_type = try decodedBinarySegmentType(encoded_type);
+        try std.testing.expect(decoded.* == .binary_literal);
+        const decoded_type = decoded.binary_literal.segments[0].type_spec;
         try std.testing.expect(decoded_type == .float);
         try std.testing.expectEqual(supported_width, decoded_type.float.bits);
     }
 
-    const invalid_type_fields = [_]CtValue{
-        .{ .atom = "float" },
-        .{ .int = 7 },
-    };
-    const invalid_encoded_type = CtValue{ .list = .{
-        .alloc_id = 0,
-        .elems = &invalid_type_fields,
-    } };
+    const invalid_encoded_type = try createCtListForAstDataTest(
+        allocator,
+        &.{
+            .{ .atom = "float" },
+            .{ .int = 7 },
+        },
+    );
+    const invalid_encoded = try createEncodedBinaryExpressionForAstDataTest(
+        allocator,
+        try createCtListForAstDataTest(allocator, &.{}),
+        &.{
+            .{ .atom = "value" },
+            .{ .int = 42 },
+            invalid_encoded_type,
+            .{ .atom = "big" },
+            .nil,
+        },
+    );
 
     try std.testing.expectError(
         error.InvalidCtValueShape,
-        decodedBinarySegmentType(invalid_encoded_type),
+        ctValueToExpr(allocator, &interner, invalid_encoded),
     );
 }
 
@@ -7683,7 +8097,7 @@ test "P0-07 R4-F3 binary decoder rejects meaningless endianness" {
     const allocator = arena.allocator();
 
     var interner = ast.StringInterner.init(allocator);
-    const encoded_segment = try createEncodedBinarySegmentForAstDataTest(
+    const encoded = try createEncodedBinaryExpressionForAstDataTest(
         allocator,
         try createCtListForAstDataTest(allocator, &.{}),
         &.{
@@ -7698,11 +8112,10 @@ test "P0-07 R4-F3 binary decoder rejects meaningless endianness" {
 
     try std.testing.expectError(
         error.InvalidCtValueShape,
-        decodedBinarySegmentBudgeted(
+        ctValueToExprBudgeted(
             allocator,
             &interner,
-            encoded_segment,
-            .expression,
+            encoded,
             &budget,
         ),
     );
@@ -7727,7 +8140,7 @@ test "P0-07 R4-F3 binary size variables require source identifiers" {
             try createCtListForAstDataTest(allocator, &.{}),
             .nil,
         );
-        const encoded_segment = try createEncodedBinarySegmentForAstDataTest(
+        const encoded = try createEncodedBinaryExpressionForAstDataTest(
             allocator,
             try createCtListForAstDataTest(allocator, &.{}),
             &.{
@@ -7742,11 +8155,10 @@ test "P0-07 R4-F3 binary size variables require source identifiers" {
 
         try std.testing.expectError(
             error.InvalidCtValueShape,
-            decodedBinarySegmentBudgeted(
+            ctValueToExprBudgeted(
                 allocator,
                 &interner,
-                encoded_segment,
-                .expression,
+                encoded,
                 &budget,
             ),
         );
@@ -7765,7 +8177,7 @@ test "P0-07 R4-F3 wrapped nil remains an absent binary size" {
         try createCtListForAstDataTest(allocator, &.{}),
         .nil,
     );
-    const encoded_segment = try createEncodedBinarySegmentForAstDataTest(
+    const encoded = try createEncodedBinaryExpressionForAstDataTest(
         allocator,
         try createCtListForAstDataTest(allocator, &.{}),
         &.{
@@ -7778,15 +8190,19 @@ test "P0-07 R4-F3 wrapped nil remains an absent binary size" {
     );
     var budget = CtValueDecodeBudget.default();
 
-    const decoded_segment = try decodedBinarySegmentBudgeted(
+    const decoded = try ctValueToExprBudgeted(
         allocator,
         &interner,
-        encoded_segment,
-        .expression,
+        encoded,
         &budget,
     );
-    defer deinitDecodedBinarySegment(allocator, decoded_segment);
-    try std.testing.expect(decoded_segment.size == null);
+    defer deinitDecodedExpr(allocator, decoded);
+    try std.testing.expect(decoded.* == .binary_literal);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        decoded.binary_literal.segments.len,
+    );
+    try std.testing.expect(decoded.binary_literal.segments[0].size == null);
 }
 
 test "P0-07 R4-F3 fixed segment fields reject before metadata allocation" {
@@ -7806,7 +8222,7 @@ test "P0-07 R4-F3 fixed segment fields reject before metadata allocation" {
         input_allocator,
         &.{scopes_pair},
     );
-    const encoded_segment = try createEncodedBinarySegmentForAstDataTest(
+    const encoded = try createEncodedBinaryExpressionForAstDataTest(
         input_allocator,
         segment_metadata,
         &.{
@@ -7825,11 +8241,76 @@ test "P0-07 R4-F3 fixed segment fields reject before metadata allocation" {
     var budget = CtValueDecodeBudget.default();
     try std.testing.expectError(
         error.InvalidCtValueShape,
-        decodedBinarySegmentBudgeted(
+        ctValueToExprBudgeted(
             decode_allocator,
             &interner,
-            encoded_segment,
-            .expression,
+            encoded,
+            &budget,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 malformed binary size rejects before child allocation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input_allocator = arena.allocator();
+
+    const encoded = try createEncodedBinaryExpressionForAstDataTest(
+        input_allocator,
+        try createCtListForAstDataTest(input_allocator, &.{}),
+        &.{
+            .{ .atom = "value" },
+            .{ .int = 42 },
+            .{ .atom = "string" },
+            .{ .atom = "big" },
+            .{ .bool_val = true },
+        },
+    );
+    var no_storage: [0]u8 = .{};
+    var fixed_buffer = std.heap.FixedBufferAllocator.init(&no_storage);
+    const decode_allocator = fixed_buffer.allocator();
+    var interner = ast.StringInterner.init(decode_allocator);
+    var budget = CtValueDecodeBudget.default();
+
+    try std.testing.expectError(
+        error.InvalidCtValueShape,
+        ctValueToExprBudgeted(
+            decode_allocator,
+            &interner,
+            encoded,
+            &budget,
+        ),
+    );
+}
+
+test "P0-07 R4-F3 malformed binary metadata rejects before child allocation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const input_allocator = arena.allocator();
+
+    const encoded = try createEncodedBinaryExpressionForAstDataTest(
+        input_allocator,
+        .{ .bool_val = true },
+        &.{
+            .{ .atom = "value" },
+            .{ .int = 42 },
+            .{ .atom = "default" },
+            .{ .atom = "big" },
+            .nil,
+        },
+    );
+    var no_storage: [0]u8 = .{};
+    var fixed_buffer = std.heap.FixedBufferAllocator.init(&no_storage);
+    const decode_allocator = fixed_buffer.allocator();
+    var interner = ast.StringInterner.init(decode_allocator);
+    var budget = CtValueDecodeBudget.default();
+
+    try std.testing.expectError(
+        error.InvalidCtValueShape,
+        ctValueToExprBudgeted(
+            decode_allocator,
+            &interner,
+            encoded,
             &budget,
         ),
     );
