@@ -772,6 +772,56 @@ pub struct PatternMatchingTest {
     }
   }
 
+  describe("erased union equality follows member semantics (P0-07 R3-F1)") {
+    # `[i64] | Atom` uses general-union storage. Equality must still be
+    # derived from the semantic member TypeIds, never from the erased slot.
+    # Both authorization polarities and every equality-producing surface are
+    # covered because a storage comparison fails open in only one polarity.
+    test("an equal-but-distinct union list is denied by a denylist") {
+      assert(union_list_denylist([1, 2], [1, 2]) == :deny)
+    }
+
+    test("a distinct union list is allowed past a denylist") {
+      assert(union_list_denylist([1, 2], [3, 4]) == :allow)
+    }
+
+    test("an equal-but-distinct union list is allowed by an allowlist") {
+      assert(union_list_allowlist([1, 2], [1, 2]) == :allow)
+    }
+
+    test("a distinct union list is denied by an allowlist") {
+      assert(union_list_allowlist([1, 2], [3, 4]) == :deny)
+    }
+
+    test("written equality denies an equal-but-distinct union list") {
+      assert(union_list_equality_denylist([1, 2], [1, 2]) == :deny)
+    }
+
+    test("written equality allows a distinct union list") {
+      assert(union_list_equality_denylist([1, 2], [3, 4]) == :allow)
+    }
+
+    test("two equal-but-distinct union lists unify") {
+      assert(union_list_unify([1, 2], [1, 2]) == :same)
+    }
+
+    test("two distinct union lists do not unify") {
+      assert(union_list_unify([1, 2], [3, 4]) == :different)
+    }
+
+    test("the bare-list denylist remains a structural control") {
+      assert(list_denylist([1, 2], [1, 2]) == :deny)
+    }
+
+    test("the bare-list denylist allows a distinct list") {
+      assert(list_denylist([1, 2], [3, 4]) == :allow)
+    }
+
+    test("the bare-list repeated binding remains a structural control") {
+      assert(list_unify([1, 2], [1, 2]) == :same)
+    }
+  }
+
   describe("an arm guard compares aggregates by content (CD-09)") {
     # A written arm guard — `case supplied { token if token == expected -> }`
     # — is the canonical authorization shape in this family of languages,
@@ -1147,6 +1197,37 @@ pub struct PatternMatchingTest {
     case supplied {
       ^permitted -> :allow
       _ -> :deny
+    }
+  }
+
+  # R3-F1 fixtures. The union annotation is the only semantic variable from
+  # the bare-list controls above; it must not change content equality into
+  # erased-slot identity.
+  fn union_list_denylist(blocked :: [i64] | Atom, supplied :: [i64] | Atom) -> Atom {
+    case supplied {
+      ^blocked -> :deny
+      _ -> :allow
+    }
+  }
+
+  fn union_list_allowlist(permitted :: [i64] | Atom, supplied :: [i64] | Atom) -> Atom {
+    case supplied {
+      ^permitted -> :allow
+      _ -> :deny
+    }
+  }
+
+  fn union_list_equality_denylist(blocked :: [i64] | Atom, supplied :: [i64] | Atom) -> Atom {
+    case supplied == blocked {
+      true -> :deny
+      _ -> :allow
+    }
+  }
+
+  fn union_list_unify(left :: [i64] | Atom, right :: [i64] | Atom) -> Atom {
+    case {left, right} {
+      {same, same} -> :same
+      _ -> :different
     }
   }
 
