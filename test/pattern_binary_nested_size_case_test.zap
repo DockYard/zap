@@ -7,6 +7,7 @@ pub struct PatternBinaryNestedSizeCaseTest {
     }
 
     test("a nested size mismatch falls through to the later case arm") {
+      assert(extract_payload("\x03ABCDE") == "no match")
       assert(extract_payload("\x03ABCD") == "no match")
       assert(extract_payload("\x02ABC") == "no match")
     }

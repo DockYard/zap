@@ -7,6 +7,7 @@ pub struct PatternBinaryNestedSizeHeadTest {
     }
 
     test("a nested size mismatch falls through to the later function clause") {
+      assert(extract_payload("\x03ABCDE") == "no match")
       assert(extract_payload("\x03ABCD") == "no match")
       assert(extract_payload("\x02ABC") == "no match")
     }
