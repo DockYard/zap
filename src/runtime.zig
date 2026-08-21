@@ -21342,11 +21342,10 @@ pub const BinaryHelpers = struct {
     pub fn rangeInBounds(data: []const u8, offset: i64, length: i64) bool {
         if (offset < 0 or length < 0) return false;
 
-        const start: u128 = @intCast(offset);
-        const requested: u128 = @intCast(length);
-        const frame_length: u128 = @intCast(data.len);
-        if (start > frame_length) return false;
-        return requested <= frame_length - start;
+        const start = std.math.cast(usize, offset) orelse return false;
+        const requested = std.math.cast(usize, length) orelse return false;
+        if (start > data.len) return false;
+        return requested <= data.len - start;
     }
 
     // --- Integer reads (byte-aligned) ---
