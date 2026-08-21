@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const scope = @import("scope.zig");
 
@@ -57,6 +58,8 @@ const PatternRowContext = struct {
     fresh_binding_log: std.ArrayListUnmanaged(scope.BindingId) = .empty,
     binary_authorities: std.AutoHashMapUnmanaged(scope.BindingId, void) = .empty,
     binary_authority_log: std.ArrayListUnmanaged(scope.BindingId) = .empty,
+    binary_authority_publication_work: if (builtin.is_test) usize else void =
+        if (builtin.is_test) 0 else {},
 
     fn deinit(self: *PatternRowContext) void {
         self.binary_authority_log.deinit(self.allocator);
@@ -100,6 +103,7 @@ const PatternRowContext = struct {
     ) !void {
         std.debug.assert(checkpoint <= self.fresh_binding_log.items.len);
         for (self.fresh_binding_log.items[checkpoint..]) |binding_id| {
+            if (builtin.is_test) self.binary_authority_publication_work += 1;
             const entry = try self.binary_authorities.getOrPut(
                 self.allocator,
                 binding_id,
@@ -3631,6 +3635,78 @@ test "P0-07 R4-F3 collector keeps nested binary provenance live storage linear" 
 
     try collector.collectPatternBindings(pattern, collector.graph.prelude_scope);
     try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+}
+
+test "P0-07 R4-F3 collector bounds nested binary authority publication work linearly" {
+    const nesting_depth: usize = 192;
+    const maximum_publication_work = nesting_depth * 2;
+    const no_scopes = [_]scope.ScopeId{};
+
+    var row_context = PatternRowContext{ .allocator = std.testing.allocator };
+    defer row_context.deinit();
+
+    const authority_checkpoints = try std.testing.allocator.alloc(
+        usize,
+        nesting_depth,
+    );
+    defer std.testing.allocator.free(authority_checkpoints);
+    const nested_segment_checkpoints = try std.testing.allocator.alloc(
+        usize,
+        nesting_depth,
+    );
+    defer std.testing.allocator.free(nested_segment_checkpoints);
+
+    for (0..nesting_depth) |level| {
+        authority_checkpoints[level] =
+            row_context.binaryAuthorityCheckpoint();
+
+        const binding_checkpoint = row_context.freshBindingCheckpoint();
+        const binding_id: scope.BindingId = @intCast(level + 1);
+        try row_context.put(.{
+            .name = @intCast(level + 1),
+            .scopes = &no_scopes,
+        }, binding_id);
+        try row_context.publishFreshBindingsSince(binding_checkpoint);
+        try std.testing.expect(
+            row_context.containsBinaryAuthority(binding_id),
+        );
+
+        nested_segment_checkpoints[level] =
+            row_context.freshBindingCheckpoint();
+    }
+
+    var level = nesting_depth;
+    while (level > 0) {
+        level -= 1;
+        if (level + 1 < nesting_depth) {
+            const child_binding_id: scope.BindingId = @intCast(level + 2);
+            try std.testing.expect(
+                !row_context.containsBinaryAuthority(child_binding_id),
+            );
+        }
+
+        try row_context.publishFreshBindingsSince(
+            nested_segment_checkpoints[level],
+        );
+        if (level + 1 < nesting_depth) {
+            const child_binding_id: scope.BindingId = @intCast(level + 2);
+            try std.testing.expect(
+                row_context.containsBinaryAuthority(child_binding_id),
+            );
+        }
+        row_context.rollbackBinaryAuthorities(
+            authority_checkpoints[level],
+        );
+    }
+
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        row_context.binaryAuthorityCheckpoint(),
+    );
+    try std.testing.expect(
+        row_context.binary_authority_publication_work <=
+            maximum_publication_work,
+    );
 }
 
 test "P0-07 R4-F3 collector rejects outer later and sibling-arm size authority" {
