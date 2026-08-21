@@ -5865,6 +5865,8 @@ pub const IrBuilder = struct {
     current_instrs: std.ArrayList(Instruction),
     binary_binding_local_preparation_count: if (builtin_module.is_test) usize else void =
         if (builtin_module.is_test) 0 else {},
+    case_binding_storage_candidate_visit_count: if (builtin_module.is_test) usize else void =
+        if (builtin_module.is_test) 0 else {},
     decision_tree_lowering_budget: ?RecursiveStructuralBudget = null,
     error_pipe_try_lowering_budget: ?RecursiveStructuralBudget = null,
     /// Phase 3.b — true while lowering the statements of a `try { … }` body
@@ -14391,6 +14393,7 @@ pub const IrBuilder = struct {
                 var binding_local: ?LocalId = null;
                 for (case_arms) |arm| {
                     for (arm.bindings) |binding| {
+                        if (builtin_module.is_test) self.case_binding_storage_candidate_visit_count += 1;
                         if (binding.binding_id != bind_node.binding_id) continue;
                         if (binding_local) |existing_local| {
                             if (existing_local != binding.local_index) return error.ConflictingPatternBindingStorage;
@@ -29312,6 +29315,85 @@ test "P0-07 R4-F3 case bind lowering uses BindNode local identity" {
         }
     }
     try std.testing.expectEqual(@as(usize, 1), local_get_count);
+}
+
+test "P0-07 R4-F3 case binding storage visits each candidate once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    const arm_count = 16;
+    const bindings_per_arm = 4;
+    const total_binding_count = arm_count * bindings_per_arm;
+    const selected_arm_index = 7;
+    const binding_name = try interner.intern("authority");
+    const body = try testBlock(alloc, &.{});
+    const arms = try alloc.alloc(hir_mod.CaseArm, arm_count);
+    var selected_binding_ids: [bindings_per_arm]scope_mod.BindingId = undefined;
+    var selected_binding_locals: [bindings_per_arm]LocalId = undefined;
+
+    for (arms, 0..) |*arm, arm_index| {
+        const bindings = try alloc.alloc(hir_mod.CaseBinding, bindings_per_arm);
+        for (bindings, 0..) |*binding, binding_index| {
+            const candidate_index = arm_index * bindings_per_arm + binding_index;
+            const binding_id: scope_mod.BindingId = @intCast(100 + candidate_index);
+            const local_index: LocalId = @intCast(200 + candidate_index);
+            binding.* = .{
+                .binding_id = binding_id,
+                .name = binding_name,
+                .local_index = local_index,
+                .kind = .extracted,
+                .element_index = 0,
+            };
+            if (arm_index == selected_arm_index) {
+                selected_binding_ids[binding_index] = binding_id;
+                selected_binding_locals[binding_index] = local_index;
+            }
+        }
+        arm.* = .{
+            .pattern = null,
+            .guard = null,
+            .body = body,
+            .bindings = bindings,
+        };
+    }
+
+    const source = try testExpr(alloc, .{ .scrutinee_get = 0 });
+    var decision = try testFailureDecision(alloc);
+    var selected_index = selected_binding_ids.len;
+    while (selected_index > 0) {
+        selected_index -= 1;
+        const bind_decision = try alloc.create(hir_mod.Decision);
+        bind_decision.* = .{ .bind = .{
+            .binding_id = selected_binding_ids[selected_index],
+            .name = binding_name,
+            .local_index = selected_binding_locals[selected_index],
+            .source = source,
+            .next = decision,
+        } };
+        decision = bind_decision;
+    }
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    var scrutinee_map = std.AutoHashMap(u32, LocalId).init(alloc);
+    defer scrutinee_map.deinit();
+    try scrutinee_map.put(0, 7);
+
+    try builder.lowerDecisionTreeForCase(decision, arms, &scrutinee_map, 99);
+
+    var local_get_count: usize = 0;
+    for (builder.current_instrs.items) |instruction| {
+        if (instruction == .local_get) local_get_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, bindings_per_arm), local_get_count);
+    try std.testing.expectEqual(
+        @as(usize, total_binding_count),
+        builder.case_binding_storage_candidate_visit_count,
+    );
 }
 
 test "P0-07 R4-F3 list bind lowering uses BindNode local identity" {
