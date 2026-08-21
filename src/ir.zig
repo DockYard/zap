@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin_module = @import("builtin");
 const ast = @import("ast.zig");
 const types_mod = @import("types.zig");
 const hir_mod = @import("hir.zig");
@@ -5862,6 +5863,8 @@ pub const IrBuilder = struct {
     next_local: LocalId,
     current_blocks: std.ArrayList(Block),
     current_instrs: std.ArrayList(Instruction),
+    binary_binding_local_preparation_count: if (builtin_module.is_test) usize else void =
+        if (builtin_module.is_test) 0 else {},
     decision_tree_lowering_budget: ?RecursiveStructuralBudget = null,
     error_pipe_try_lowering_budget: ?RecursiveStructuralBudget = null,
     /// Phase 3.b — true while lowering the statements of a `try { … }` body
@@ -11469,6 +11472,7 @@ pub const IrBuilder = struct {
         self: *IrBuilder,
         source: BinarySizeResolver,
     ) !BinaryBindingLocalMap {
+        if (builtin_module.is_test) self.binary_binding_local_preparation_count += 1;
         var locals = BinaryBindingLocalMap.init(self.allocator);
         errdefer locals.deinit();
 
@@ -30067,6 +30071,10 @@ test "P0-07 R4-F3 utf8 condition and extraction share one decode" {
         Utf8ReadCounter.visit,
     );
     try std.testing.expectEqual(@as(usize, 1), counter.count);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        builder.binary_binding_local_preparation_count,
+    );
 }
 
 test "P0-07 R4-F3 utf8 read plan keys structural sites not binding identity" {
