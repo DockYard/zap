@@ -3743,6 +3743,56 @@ test "P0-07 R4-F3 collector bounds nested binary authority publication work line
     );
 }
 
+test "P0-07 R4-F3 collector rejects malformed binary authority publication in ReleaseFast" {
+    if (builtin.mode != .ReleaseFast) return;
+
+    var future_checkpoint = PatternRowContext{
+        .allocator = std.testing.allocator,
+        .fresh_binding_count = 1,
+    };
+    defer future_checkpoint.deinit();
+
+    try std.testing.expectError(
+        error.MalformedBinaryAuthorityState,
+        future_checkpoint.publishFreshBindingsSince(2),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        future_checkpoint.binaryAuthorityCheckpoint(),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        future_checkpoint.binary_authority_publication_work,
+    );
+
+    var overlapping_range = PatternRowContext{
+        .allocator = std.testing.allocator,
+        .fresh_binding_count = 3,
+    };
+    defer overlapping_range.deinit();
+    try overlapping_range.binary_authority_ranges.append(
+        overlapping_range.allocator,
+        .{ .start = 0, .end = 2 },
+    );
+
+    try std.testing.expectError(
+        error.MalformedBinaryAuthorityState,
+        overlapping_range.publishFreshBindingsSince(1),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        overlapping_range.binaryAuthorityCheckpoint(),
+    );
+    try std.testing.expectEqual(
+        BinaryAuthorityRange{ .start = 0, .end = 2 },
+        overlapping_range.binary_authority_ranges.items[0],
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        overlapping_range.binary_authority_publication_work,
+    );
+}
+
 test "P0-07 R4-F3 collector rejects outer later and sibling-arm size authority" {
     const source =
         \\pub struct Identity {
