@@ -34511,3 +34511,18 @@ test "Float.parse_optional returns null for invalid input" {
     try std.testing.expectEqual(@as(?f64, -0.5), Float.parse_optional("-0.5"));
     try std.testing.expectEqual(@as(?f64, null), Float.parse_optional("hello"));
 }
+
+test "BinaryHelpers.utf8Decode accepts canonical multibyte slices" {
+    try std.testing.expectEqual(
+        @as(u64, 0x80),
+        BinaryHelpers.utf8Decode("\xC2\x80", 0, 2),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 0x800),
+        BinaryHelpers.utf8Decode("\xE0\xA0\x80", 0, 3),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 0x10FFFF),
+        BinaryHelpers.utf8Decode("\xF4\x8F\xBF\xBF", 0, 4),
+    );
+}
