@@ -45,30 +45,37 @@ const PatternRowKeyContext = struct {
     }
 };
 
+const PatternRowBinding = struct {
+    binding_id: scope.BindingId,
+    fresh_index: usize,
+};
+
 const PatternRowBindingMap = std.HashMapUnmanaged(
     PatternRowKey,
-    scope.BindingId,
+    PatternRowBinding,
     PatternRowKeyContext,
     std.hash_map.default_max_load_percentage,
 );
 
+const BinaryAuthorityRange = struct {
+    start: usize,
+    end: usize,
+};
+
 const PatternRowContext = struct {
     allocator: std.mem.Allocator,
     first_bindings: PatternRowBindingMap = .empty,
-    fresh_binding_log: std.ArrayListUnmanaged(scope.BindingId) = .empty,
-    binary_authorities: std.AutoHashMapUnmanaged(scope.BindingId, void) = .empty,
-    binary_authority_log: std.ArrayListUnmanaged(scope.BindingId) = .empty,
+    fresh_binding_count: usize = 0,
+    binary_authority_ranges: std.ArrayListUnmanaged(BinaryAuthorityRange) = .empty,
     binary_authority_publication_work: if (builtin.is_test) usize else void =
         if (builtin.is_test) 0 else {},
 
     fn deinit(self: *PatternRowContext) void {
-        self.binary_authority_log.deinit(self.allocator);
-        self.binary_authorities.deinit(self.allocator);
-        self.fresh_binding_log.deinit(self.allocator);
+        self.binary_authority_ranges.deinit(self.allocator);
         self.first_bindings.deinit(self.allocator);
     }
 
-    fn find(self: *const PatternRowContext, key: PatternRowKey) ?scope.BindingId {
+    fn find(self: *const PatternRowContext, key: PatternRowKey) ?PatternRowBinding {
         return self.first_bindings.get(key);
     }
 
@@ -77,52 +84,68 @@ const PatternRowContext = struct {
         key: PatternRowKey,
         binding_id: scope.BindingId,
     ) !void {
-        try self.first_bindings.put(self.allocator, key, binding_id);
-        errdefer _ = self.first_bindings.remove(key);
-        try self.fresh_binding_log.append(self.allocator, binding_id);
+        std.debug.assert(self.first_bindings.get(key) == null);
+        const fresh_index = self.fresh_binding_count;
+        try self.first_bindings.put(self.allocator, key, .{
+            .binding_id = binding_id,
+            .fresh_index = fresh_index,
+        });
+        self.fresh_binding_count += 1;
     }
 
     fn freshBindingCheckpoint(self: *const PatternRowContext) usize {
-        return self.fresh_binding_log.items.len;
+        return self.fresh_binding_count;
     }
 
     fn binaryAuthorityCheckpoint(self: *const PatternRowContext) usize {
-        return self.binary_authority_log.items.len;
+        return self.binary_authority_ranges.items.len;
     }
 
     fn containsBinaryAuthority(
         self: *const PatternRowContext,
-        binding_id: scope.BindingId,
+        fresh_index: usize,
     ) bool {
-        return self.binary_authorities.contains(binding_id);
+        var low: usize = 0;
+        var high = self.binary_authority_ranges.items.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const range = self.binary_authority_ranges.items[middle];
+            if (fresh_index < range.start) {
+                high = middle;
+            } else if (fresh_index >= range.end) {
+                low = middle + 1;
+            } else {
+                return true;
+            }
+        }
+        return false;
     }
 
     fn publishFreshBindingsSince(
         self: *PatternRowContext,
         checkpoint: usize,
     ) !void {
-        std.debug.assert(checkpoint <= self.fresh_binding_log.items.len);
-        for (self.fresh_binding_log.items[checkpoint..]) |binding_id| {
-            if (builtin.is_test) self.binary_authority_publication_work += 1;
-            const entry = try self.binary_authorities.getOrPut(
-                self.allocator,
-                binding_id,
-            );
-            if (entry.found_existing) continue;
-            errdefer _ = self.binary_authorities.remove(binding_id);
-            try self.binary_authority_log.append(self.allocator, binding_id);
+        std.debug.assert(checkpoint <= self.fresh_binding_count);
+        if (checkpoint == self.fresh_binding_count) return;
+        if (self.binary_authority_ranges.items.len > 0) {
+            const previous = self.binary_authority_ranges.items[
+                self.binary_authority_ranges.items.len - 1
+            ];
+            std.debug.assert(previous.end <= checkpoint);
         }
+        try self.binary_authority_ranges.append(self.allocator, .{
+            .start = checkpoint,
+            .end = self.fresh_binding_count,
+        });
+        if (builtin.is_test) self.binary_authority_publication_work += 1;
     }
 
     fn rollbackBinaryAuthorities(
         self: *PatternRowContext,
         checkpoint: usize,
     ) void {
-        std.debug.assert(checkpoint <= self.binary_authority_log.items.len);
-        while (self.binary_authority_log.items.len > checkpoint) {
-            const binding_id = self.binary_authority_log.pop().?;
-            std.debug.assert(self.binary_authorities.remove(binding_id));
-        }
+        std.debug.assert(checkpoint <= self.binary_authority_ranges.items.len);
+        self.binary_authority_ranges.shrinkRetainingCapacity(checkpoint);
     }
 };
 
@@ -1785,10 +1808,10 @@ pub const Collector = struct {
                     .name = bind.name,
                     .scopes = bind.meta.scopes.slice(),
                 };
-                if (row_context.find(key)) |binding_id| {
+                if (row_context.find(key)) |binding| {
                     try self.recordPatternOccurrenceCollected(
                         pattern,
-                        .{ .repeated_bind = binding_id },
+                        .{ .repeated_bind = binding.binding_id },
                     );
                     return;
                 }
@@ -1890,13 +1913,13 @@ pub const Collector = struct {
                                     .name = variable.name,
                                     .scopes = variable.meta.scopes.slice(),
                                 };
-                                if (row_context.find(key)) |binding_id| {
+                                if (row_context.find(key)) |binding| {
                                     if (row_context.containsBinaryAuthority(
-                                        binding_id,
+                                        binding.fresh_index,
                                     )) {
                                         try self.graph.recordBinarySizeOccurrence(
                                             segment,
-                                            binding_id,
+                                            binding.binding_id,
                                         );
                                     } else {
                                         try self.addMissingBinarySizeBindingError(
@@ -3655,6 +3678,11 @@ test "P0-07 R4-F3 collector bounds nested binary authority publication work line
         nesting_depth,
     );
     defer std.testing.allocator.free(nested_segment_checkpoints);
+    const binding_fresh_indexes = try std.testing.allocator.alloc(
+        usize,
+        nesting_depth,
+    );
+    defer std.testing.allocator.free(binding_fresh_indexes);
 
     for (0..nesting_depth) |level| {
         authority_checkpoints[level] =
@@ -3662,13 +3690,17 @@ test "P0-07 R4-F3 collector bounds nested binary authority publication work line
 
         const binding_checkpoint = row_context.freshBindingCheckpoint();
         const binding_id: scope.BindingId = @intCast(level + 1);
-        try row_context.put(.{
+        const key = PatternRowKey{
             .name = @intCast(level + 1),
             .scopes = &no_scopes,
-        }, binding_id);
+        };
+        try row_context.put(key, binding_id);
+        const binding = row_context.find(key).?;
+        try std.testing.expectEqual(binding_id, binding.binding_id);
+        binding_fresh_indexes[level] = binding.fresh_index;
         try row_context.publishFreshBindingsSince(binding_checkpoint);
         try std.testing.expect(
-            row_context.containsBinaryAuthority(binding_id),
+            row_context.containsBinaryAuthority(binding.fresh_index),
         );
 
         nested_segment_checkpoints[level] =
@@ -3679,9 +3711,10 @@ test "P0-07 R4-F3 collector bounds nested binary authority publication work line
     while (level > 0) {
         level -= 1;
         if (level + 1 < nesting_depth) {
-            const child_binding_id: scope.BindingId = @intCast(level + 2);
             try std.testing.expect(
-                !row_context.containsBinaryAuthority(child_binding_id),
+                !row_context.containsBinaryAuthority(
+                    binding_fresh_indexes[level + 1],
+                ),
             );
         }
 
@@ -3689,9 +3722,10 @@ test "P0-07 R4-F3 collector bounds nested binary authority publication work line
             nested_segment_checkpoints[level],
         );
         if (level + 1 < nesting_depth) {
-            const child_binding_id: scope.BindingId = @intCast(level + 2);
             try std.testing.expect(
-                row_context.containsBinaryAuthority(child_binding_id),
+                row_context.containsBinaryAuthority(
+                    binding_fresh_indexes[level + 1],
+                ),
             );
         }
         row_context.rollbackBinaryAuthorities(
