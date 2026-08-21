@@ -2291,33 +2291,37 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
         .bin_read_int => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
             hasher.update(std.mem.asBytes(&v.source));
+            hashBinOffset(hasher, v.offset);
             hasher.update(std.mem.asBytes(&v.bits));
             hasher.update(&[_]u8{@intFromEnum(v.endianness)});
             hasher.update(&[_]u8{@intFromBool(v.signed)});
+            hasher.update(std.mem.asBytes(&v.bit_offset));
         },
         .bin_read_float => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
             hasher.update(std.mem.asBytes(&v.source));
+            hashBinOffset(hasher, v.offset);
             hasher.update(std.mem.asBytes(&v.bits));
             hasher.update(&[_]u8{@intFromEnum(v.endianness)});
         },
         .bin_slice => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
             hasher.update(std.mem.asBytes(&v.source));
-            if (v.length) |len| switch (len) {
-                .static => |s| hasher.update(std.mem.asBytes(&s)),
-                .dynamic => |d| hasher.update(std.mem.asBytes(&d)),
-            };
+            hashBinOffset(hasher, v.offset);
+            hasher.update(&[_]u8{@intFromBool(v.length != null)});
+            if (v.length) |length| hashBinOffset(hasher, length);
         },
         .bin_read_utf8 => |v| {
             hasher.update(std.mem.asBytes(&v.dest_valid));
             hasher.update(std.mem.asBytes(&v.dest_codepoint));
             hasher.update(std.mem.asBytes(&v.dest_len));
             hasher.update(std.mem.asBytes(&v.source));
+            hashBinOffset(hasher, v.offset);
         },
         .bin_match_prefix => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
             hasher.update(std.mem.asBytes(&v.source));
+            hashBinOffset(hasher, v.offset);
             hasher.update(v.expected);
         },
         .retain => |v| hasher.update(std.mem.asBytes(&v.value)),
