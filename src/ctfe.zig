@@ -15220,6 +15220,156 @@ fn hashOneInstruction(instr: ir.Instruction) u64 {
     return hasher.final();
 }
 
+test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes offsets" {
+    const at_zero = ir.Instruction{ .bin_read_int = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 0 },
+        .bits = 16,
+        .signed = false,
+        .endianness = .big,
+    } };
+    const at_eight = ir.Instruction{ .bin_read_int = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 8 },
+        .bits = 16,
+        .signed = false,
+        .endianness = .big,
+    } };
+
+    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_eight));
+}
+
+test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes bit offsets" {
+    const bit_zero = ir.Instruction{ .bin_read_int = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 2 },
+        .bits = 4,
+        .signed = false,
+        .endianness = .big,
+        .bit_offset = 0,
+    } };
+    const bit_four = ir.Instruction{ .bin_read_int = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 2 },
+        .bits = 4,
+        .signed = false,
+        .endianness = .big,
+        .bit_offset = 4,
+    } };
+
+    try testing.expect(hashOneInstruction(bit_zero) != hashOneInstruction(bit_four));
+}
+
+test "P0-07 R4-F3 CTFE bin_read_float hash distinguishes offsets" {
+    const at_zero = ir.Instruction{ .bin_read_float = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 0 },
+        .bits = 64,
+        .endianness = .little,
+    } };
+    const at_eight = ir.Instruction{ .bin_read_float = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 8 },
+        .bits = 64,
+        .endianness = .little,
+    } };
+
+    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_eight));
+}
+
+test "P0-07 R4-F3 CTFE bin_slice hash distinguishes offsets" {
+    const at_zero = ir.Instruction{ .bin_slice = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 0 },
+        .length = .{ .static = 4 },
+    } };
+    const at_eight = ir.Instruction{ .bin_slice = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 8 },
+        .length = .{ .static = 4 },
+    } };
+
+    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_eight));
+}
+
+test "P0-07 R4-F3 CTFE bin_slice hash distinguishes length presence" {
+    const rest = ir.Instruction{ .bin_slice = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 3 },
+        .length = null,
+    } };
+    const empty = ir.Instruction{ .bin_slice = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 3 },
+        .length = .{ .static = 0 },
+    } };
+
+    try testing.expect(hashOneInstruction(rest) != hashOneInstruction(empty));
+}
+
+test "P0-07 R4-F3 CTFE bin_slice hash distinguishes length tags" {
+    const static_length = ir.Instruction{ .bin_slice = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 3 },
+        .length = .{ .static = 7 },
+    } };
+    const dynamic_length = ir.Instruction{ .bin_slice = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 3 },
+        .length = .{ .dynamic = 7 },
+    } };
+
+    try testing.expect(hashOneInstruction(static_length) != hashOneInstruction(dynamic_length));
+}
+
+test "P0-07 R4-F3 CTFE bin_read_utf8 hash distinguishes offsets" {
+    const at_zero = ir.Instruction{ .bin_read_utf8 = .{
+        .dest_valid = 0,
+        .dest_codepoint = 1,
+        .dest_len = 2,
+        .source = 3,
+        .offset = .{ .static = 0 },
+    } };
+    const at_four = ir.Instruction{ .bin_read_utf8 = .{
+        .dest_valid = 0,
+        .dest_codepoint = 1,
+        .dest_len = 2,
+        .source = 3,
+        .offset = .{ .static = 4 },
+    } };
+
+    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_four));
+}
+
+test "P0-07 R4-F3 CTFE bin_match_prefix hash distinguishes offsets" {
+    const at_zero = ir.Instruction{ .bin_match_prefix = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 0 },
+        .expected = "ok",
+    } };
+    const at_four = ir.Instruction{ .bin_match_prefix = .{
+        .dest = 0,
+        .source = 1,
+        .offset = .{ .static = 4 },
+        .expected = "ok",
+    } };
+
+    try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_four));
+}
+
 // GAP-P1-06: two `union_switch` instructions that differ ONLY in their
 // catch-all `_` prong (`else_instrs` / `else_result`) must hash to
 // distinct values, or a CTFE memoization cache keyed on this hash returns
