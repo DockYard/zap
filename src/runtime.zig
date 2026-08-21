@@ -21502,12 +21502,12 @@ pub const BinaryHelpers = struct {
         if (o + l > data.len or l == 0 or l > 4) return 0xFFFD;
         const end = o + l;
         const byte_slice = data[o..end];
-        // utf8Decode expects a fixed-size array per length
+        // utf8Decode accepts an exact-length slice for each encoded width.
         return switch (l) {
             1 => @intCast(byte_slice[0]),
-            2 => @intCast(std.unicode.utf8Decode(byte_slice[0..2].*) catch 0xFFFD),
-            3 => @intCast(std.unicode.utf8Decode(byte_slice[0..3].*) catch 0xFFFD),
-            4 => @intCast(std.unicode.utf8Decode(byte_slice[0..4].*) catch 0xFFFD),
+            2 => @intCast(std.unicode.utf8Decode(byte_slice[0..2]) catch 0xFFFD),
+            3 => @intCast(std.unicode.utf8Decode(byte_slice[0..3]) catch 0xFFFD),
+            4 => @intCast(std.unicode.utf8Decode(byte_slice[0..4]) catch 0xFFFD),
             else => 0xFFFD,
         };
     }
