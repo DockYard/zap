@@ -81,6 +81,12 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("zap_atom_interner", .{
         .root_source_file = b.path("src/runtime/atom_interner.zig"),
     });
+    // P0-07: runtime and CTFE share one strict UTF-8 decoder authority.
+    // Register the same named module the generated runtime receives from the
+    // trusted-module staging path in `src/zir_backend.zig`.
+    mod.addAnonymousImport("zap_binary_utf8", .{
+        .root_source_file = b.path("src/runtime/binary_utf8.zig"),
+    });
     // -----------------------------------------------------------------------
     // Setup step: download pre-built deps
     // -----------------------------------------------------------------------

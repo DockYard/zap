@@ -32,6 +32,12 @@ const socket_io_source = @embedFile("runtime/concurrency/socket_io.zig");
 // runs before the kernel's init entry is ever called.
 const atom_interner_source = @embedFile("runtime/atom_interner.zig");
 
+// P0-07: the one strict UTF-8 decoder authority shared by generated runtime
+// pattern matching and compiler CTFE. It is self-contained and receives the
+// current logical frame as a slice, so nested patterns cannot inspect bytes in
+// an adjacent outer frame.
+const binary_utf8_source = @embedFile("runtime/binary_utf8.zig");
+
 // ---------------------------------------------------------------------------
 // Extern declarations for the C-ABI functions in libzig_compiler.a
 // ---------------------------------------------------------------------------
@@ -581,6 +587,13 @@ pub fn createContext(allocator: std.mem.Allocator, options: CompileOptions) Comp
         // prologue's bootstrap freeze barrier references it in every
         // generated executable.
         stageTrustedModule(allocator, ctx, options.cache_dir, &trusted_scope, "zap_atom_interner", atom_interner_source) catch |err| {
+            zir_compilation_destroy(ctx);
+            return err;
+        };
+        // P0-07: generated runtime pattern matching imports the same strict
+        // decoder source CTFE uses in the host compiler. Staging one sibling
+        // module keeps malformed-input behavior and nominal widths identical.
+        stageTrustedModule(allocator, ctx, options.cache_dir, &trusted_scope, "zap_binary_utf8", binary_utf8_source) catch |err| {
             zir_compilation_destroy(ctx);
             return err;
         };

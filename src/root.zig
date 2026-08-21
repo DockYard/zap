@@ -186,6 +186,7 @@ test {
     // take its exactly-once branch instead). The test is correct under
     // ANY order; this placement keeps the failure-injection phase live.
     _ = @import("runtime/atom_interner_test.zig");
+    _ = @import("runtime/binary_utf8_test.zig");
     _ = @import("runtime.zig");
     _ = @import("diagnostics.zig");
     _ = @import("error_ir.zig");
