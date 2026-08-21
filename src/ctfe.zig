@@ -15374,6 +15374,64 @@ test "P0-07 R4-F3 CTFE bin_match_prefix hash distinguishes offsets" {
     try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_four));
 }
 
+test "P0-07 R4-F3 CTFE binary_op hash distinguishes result types" {
+    const integer_result = ir.Instruction{ .binary_op = .{
+        .dest = 0,
+        .op = .add,
+        .lhs = 1,
+        .rhs = 2,
+        .result_type = .i64,
+    } };
+    const boolean_result = ir.Instruction{ .binary_op = .{
+        .dest = 0,
+        .op = .add,
+        .lhs = 1,
+        .rhs = 2,
+        .result_type = .bool_type,
+    } };
+
+    try testing.expect(hashOneInstruction(integer_result) != hashOneInstruction(boolean_result));
+}
+
+test "P0-07 R4-F3 CTFE call_builtin hash distinguishes result types" {
+    const integer_result = ir.Instruction{ .call_builtin = .{
+        .dest = 0,
+        .name = "Runtime.value",
+        .args = &.{},
+        .arg_modes = &.{},
+        .result_type = .i64,
+    } };
+    const boolean_result = ir.Instruction{ .call_builtin = .{
+        .dest = 0,
+        .name = "Runtime.value",
+        .args = &.{},
+        .arg_modes = &.{},
+        .result_type = .bool_type,
+    } };
+
+    try testing.expect(hashOneInstruction(integer_result) != hashOneInstruction(boolean_result));
+}
+
+test "P0-07 R4-F3 CTFE call_builtin hash distinguishes runtime bridge origin" {
+    const user_dispatch = ir.Instruction{ .call_builtin = .{
+        .dest = 0,
+        .name = "Runtime.value",
+        .args = &.{},
+        .arg_modes = &.{},
+        .result_type = .i64,
+    } };
+    const runtime_bridge = ir.Instruction{ .call_builtin = .{
+        .dest = 0,
+        .name = "Runtime.value",
+        .args = &.{},
+        .arg_modes = &.{},
+        .result_type = .i64,
+        .runtime_bridge = true,
+    } };
+
+    try testing.expect(hashOneInstruction(user_dispatch) != hashOneInstruction(runtime_bridge));
+}
+
 // GAP-P1-06: two `union_switch` instructions that differ ONLY in their
 // catch-all `_` prong (`else_instrs` / `else_result`) must hash to
 // distinct values, or a CTFE memoization cache keyed on this hash returns
