@@ -125,14 +125,16 @@ const PatternRowContext = struct {
         self: *PatternRowContext,
         checkpoint: usize,
     ) !void {
-        std.debug.assert(checkpoint <= self.fresh_binding_count);
-        if (checkpoint == self.fresh_binding_count) return;
+        if (checkpoint > self.fresh_binding_count)
+            return error.MalformedBinaryAuthorityState;
         if (self.binary_authority_ranges.items.len > 0) {
             const previous = self.binary_authority_ranges.items[
                 self.binary_authority_ranges.items.len - 1
             ];
-            std.debug.assert(previous.end <= checkpoint);
+            if (previous.end > checkpoint)
+                return error.MalformedBinaryAuthorityState;
         }
+        if (checkpoint == self.fresh_binding_count) return;
         try self.binary_authority_ranges.append(self.allocator, .{
             .start = checkpoint,
             .end = self.fresh_binding_count,
