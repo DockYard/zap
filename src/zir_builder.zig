@@ -13654,70 +13654,130 @@ test "mapBinopTag: per-mode integer overflow policy (checked vs wrapping)" {
     );
 }
 
-test "P0-07 R4-F3 bin_len_check keeps static fast path and dynamic strict helper path" {
-    const source = @embedFile("zir_builder.zig");
-    const branch_start = std.mem.indexOf(
-        u8,
-        source,
-        "            .bin_len_check => |blc| {",
-    ) orelse return error.TestUnexpectedResult;
-    const branch_end = std.mem.indexOfPos(
-        u8,
-        source,
-        branch_start,
-        "            .bin_read_int => |bri| {",
-    ) orelse return error.TestUnexpectedResult;
-    const branch_source = source[branch_start..branch_end];
-    const dynamic_marker =
-        "                } else {\n" ++
-        "                    // A dynamic start or width requires the subtraction-based";
-    const dynamic_start = std.mem.indexOf(u8, branch_source, dynamic_marker) orelse
-        return error.TestUnexpectedResult;
-    const static_source = branch_source[0..dynamic_start];
-    const dynamic_source = branch_source[dynamic_start..];
+test "P0-07 R4-F3 bin_len_check emits static and dynamic routes through ZirDriver" {
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
 
-    try std.testing.expect(std.mem.indexOf(u8, static_source, "std.math.add(") != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        static_source,
-        "catch return error.EmitFailed",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        static_source,
-        "const len_ref = zir_builder_emit_field_val(",
-    ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, static_source, "data_ref, \"len\", 3") != null);
-    try std.testing.expect(std.mem.indexOf(u8, static_source, "Zir.Inst.Tag.cmp_gte") != null);
+    const function_name = "p007_bin_len_check_routes";
     try std.testing.expectEqual(
-        @as(usize, 1),
-        std.mem.count(u8, static_source, "zir_builder_emit_binop"),
+        @as(i32, 0),
+        zir_builder_begin_func(
+            driver.handle,
+            function_name.ptr,
+            @intCast(function_name.len),
+            @intFromEnum(Zir.Inst.Ref.bool_type),
+        ),
     );
-    try std.testing.expectEqual(
-        @as(usize, 0),
-        std.mem.count(u8, static_source, "zir_builder_emit_call_ref"),
-    );
-    try std.testing.expect(std.mem.indexOf(u8, static_source, "rangeInBounds") == null);
+    defer _ = zir_builder_end_func(driver.handle);
 
-    try std.testing.expect(std.mem.indexOf(u8, dynamic_source, "rangeInBounds") != null);
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        dynamic_source,
-        "const args = [_]u32{ data_ref, offset_ref, length_ref };",
-    ) != null);
-    try std.testing.expectEqual(
-        @as(usize, 1),
-        std.mem.count(u8, dynamic_source, "zir_builder_emit_call_ref"),
+    const scrutinee_local: ir.LocalId = 0;
+    const dynamic_offset_local: ir.LocalId = 1;
+    const dynamic_length_local: ir.LocalId = 2;
+    const scrutinee_ref = zir_builder_emit_param(
+        driver.handle,
+        "data".ptr,
+        "data".len,
+        @intFromEnum(Zir.Inst.Ref.slice_const_u8_type),
+    );
+    const dynamic_offset_ref = zir_builder_emit_param(
+        driver.handle,
+        "offset".ptr,
+        "offset".len,
+        @intFromEnum(Zir.Inst.Ref.i64_type),
+    );
+    const dynamic_length_ref = zir_builder_emit_param(
+        driver.handle,
+        "length".ptr,
+        "length".len,
+        @intFromEnum(Zir.Inst.Ref.i64_type),
+    );
+    try std.testing.expect(scrutinee_ref != error_ref);
+    try std.testing.expect(dynamic_offset_ref != error_ref);
+    try std.testing.expect(dynamic_length_ref != error_ref);
+    try driver.setLocal(scrutinee_local, scrutinee_ref);
+    try driver.setLocal(dynamic_offset_local, dynamic_offset_ref);
+    try driver.setLocal(dynamic_length_local, dynamic_length_ref);
+
+    const routes = [_]struct {
+        destination: ir.LocalId,
+        offset: ir.BinOffset,
+        length: ir.BinOffset,
+        expected_global_instruction_count: u32,
+    }{
+        .{
+            .destination = 3,
+            .offset = .{ .static = 4 },
+            .length = .{ .static = 8 },
+            .expected_global_instruction_count = 3,
+        },
+        .{
+            .destination = 4,
+            .offset = .{ .dynamic = dynamic_offset_local },
+            .length = .{ .static = 8 },
+            .expected_global_instruction_count = 9,
+        },
+        .{
+            .destination = 5,
+            .offset = .{ .static = 4 },
+            .length = .{ .dynamic = dynamic_length_local },
+            .expected_global_instruction_count = 9,
+        },
+        .{
+            .destination = 6,
+            .offset = .{ .dynamic = dynamic_offset_local },
+            .length = .{ .dynamic = dynamic_length_local },
+            .expected_global_instruction_count = 8,
+        },
+    };
+
+    for (routes) |route| {
+        const instruction_count_before = zir_builder_get_inst_count(driver.handle);
+        try driver.emitInstruction(.{ .bin_len_check = .{
+            .dest = route.destination,
+            .scrutinee = scrutinee_local,
+            .offset = route.offset,
+            .length = route.length,
+        } });
+        const instruction_count_after = zir_builder_get_inst_count(driver.handle);
+        try std.testing.expectEqual(
+            instruction_count_before + route.expected_global_instruction_count,
+            instruction_count_after,
+        );
+
+        const destination = driver.local_refs.get(route.destination) orelse
+            return error.TestUnexpectedResult;
+        const destination_ref = switch (destination) {
+            .inst => |ref| ref,
+            .decl => return error.TestUnexpectedResult,
+        };
+        try std.testing.expect(destination_ref != error_ref);
+        try std.testing.expectEqual(
+            instruction_count_after - 1,
+            zir_builder_ref_to_inst_index(driver.handle, destination_ref),
+        );
+    }
+
+    const overflow_destination: ir.LocalId = 7;
+    const instruction_count_before_overflow = zir_builder_get_inst_count(driver.handle);
+    const body_instruction_count_before_overflow = zir_builder_get_body_inst_count(driver.handle);
+    try std.testing.expectError(
+        error.EmitFailed,
+        driver.emitInstruction(.{ .bin_len_check = .{
+            .dest = overflow_destination,
+            .scrutinee = scrutinee_local,
+            .offset = .{ .static = std.math.maxInt(u32) },
+            .length = .{ .static = 1 },
+        } }),
     );
     try std.testing.expectEqual(
-        @as(usize, 0),
-        std.mem.count(u8, dynamic_source, "zir_builder_emit_binop"),
+        instruction_count_before_overflow,
+        zir_builder_get_inst_count(driver.handle),
     );
-    try std.testing.expect(std.mem.indexOf(
-        u8,
-        dynamic_source,
-        ".dynamic => |local| try self.refForLocal(local)",
-    ) != null);
+    try std.testing.expectEqual(
+        body_instruction_count_before_overflow,
+        zir_builder_get_body_inst_count(driver.handle),
+    );
+    try std.testing.expect(driver.local_refs.get(overflow_destination) == null);
 }
 
 test "mapReturnType routes optional returns through complex ret_ty emission" {
