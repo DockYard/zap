@@ -2058,6 +2058,7 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
             hasher.update(&[_]u8{@intFromEnum(v.op)});
             hasher.update(std.mem.asBytes(&v.lhs));
             hasher.update(std.mem.asBytes(&v.rhs));
+            hashZigType(hasher, v.result_type);
         },
         .unary_op => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
@@ -2108,6 +2109,8 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
             hasher.update(v.name);
             hashLocalIds(hasher, v.args);
             for (v.arg_modes) |mode| hasher.update(&[_]u8{@intFromEnum(mode)});
+            hashZigType(hasher, v.result_type);
+            hasher.update(&[_]u8{@intFromBool(v.runtime_bridge)});
         },
         .tail_call => |v| {
             hasher.update(v.name);
