@@ -5183,6 +5183,7 @@ pub fn collectDefs(instr: ir.Instruction) DefList {
         .bin_read_float => |x| out.append(x.dest),
         .bin_slice => |x| out.append(x.dest),
         .bin_read_utf8 => |x| {
+            out.append(x.dest_valid);
             out.append(x.dest_codepoint);
             out.append(x.dest_len);
         },

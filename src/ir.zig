@@ -2616,6 +2616,10 @@ pub const BinaryOp = struct {
 
     pub const Op = enum {
         add,
+        /// Saturating addition used by binary-pattern offset tracking. Unlike
+        /// source arithmetic, advancing a rejected pattern must never trap or
+        /// wrap before its bounds predicate can route control to the next row.
+        add_sat,
         sub,
         mul,
         div,
@@ -3160,7 +3164,11 @@ pub const OptionalUnwrap = struct {
 pub const BinLenCheck = struct {
     dest: LocalId,
     scrutinee: LocalId,
-    min_len: u32,
+    /// Start and requested width within `scrutinee`. Static checks remain a
+    /// single `len >= offset + length` comparison; dynamic checks lower to the
+    /// overflow-safe runtime predicate `offset <= len and length <= len-offset`.
+    offset: BinOffset,
+    length: BinOffset,
 };
 
 pub const BinReadInt = struct {
@@ -3189,6 +3197,7 @@ pub const BinSlice = struct {
 };
 
 pub const BinReadUtf8 = struct {
+    dest_valid: LocalId,
     dest_codepoint: LocalId,
     dest_len: LocalId,
     source: LocalId,
@@ -3270,6 +3279,7 @@ const TypeWalkBudget = struct {
 
 const IrStructuralBudgetContext = enum {
     decision_tree_lowering,
+    binary_pattern_lowering,
     try_variant_scan,
     error_pipe_try_lowering,
     local_reservation_scan,
@@ -3385,13 +3395,15 @@ fn raisingClosureScanFrameSpan(frame: RaisingClosureScanFrame, fallback: ast.Sou
 /// that stopped advancing after the first variable-size segment (audit
 /// ir-1--01 / ir-2--02).
 ///
-/// While no dynamic-size segment has been seen the offset is a compile-time
+/// While no dynamic-size segment has been seen the offset is a checked `u64`
 /// constant (`static_bytes` whole bytes plus `bit_offset` sub-byte bits).
-/// Once a runtime-sized segment (`String-size(var)`, `utf8`) is consumed
-/// the accumulated constant is folded into a runtime local (`dynamic_local`)
-/// and every later advance emits `const_int` + `add` to produce a fresh
-/// running-offset local. All arithmetic is `u64` with explicit overflow
-/// diagnostics (audit ir-1--07).
+/// Once a runtime-sized segment (`String-size(var)`, `utf8`) is consumed, the
+/// accumulated constant is folded into an `i64` runtime local
+/// (`dynamic_local`). Every later advance uses mode-independent saturating
+/// addition: a rejected pattern may reach an extreme or negative source size,
+/// but offset bookkeeping must never trap or wrap before the strict range
+/// predicate routes control to the row's failure continuation (audit
+/// ir-1--07).
 const BinOffsetTracker = struct {
     /// Whole bytes consumed so far; valid while `!is_dynamic`.
     static_bytes: u64 = 0,
@@ -3452,7 +3464,7 @@ const BinOffsetTracker = struct {
         const new_offset = builder.next_local;
         builder.next_local += 1;
         try builder.current_instrs.append(builder.allocator, .{
-            .binary_op = .{ .dest = new_offset, .op = .add, .lhs = self.dynamic_local, .rhs = delta_local },
+            .binary_op = .{ .dest = new_offset, .op = .add_sat, .lhs = self.dynamic_local, .rhs = delta_local, .result_type = .i64 },
         });
         self.dynamic_local = new_offset;
     }
@@ -3489,7 +3501,7 @@ const BinOffsetTracker = struct {
             const new_offset = builder.next_local;
             builder.next_local += 1;
             try builder.current_instrs.append(builder.allocator, .{
-                .binary_op = .{ .dest = new_offset, .op = .add, .lhs = base_local, .rhs = len_local },
+                .binary_op = .{ .dest = new_offset, .op = .add_sat, .lhs = base_local, .rhs = len_local, .result_type = .i64 },
             });
             self.dynamic_local = new_offset;
             self.is_dynamic = true;
@@ -3498,7 +3510,7 @@ const BinOffsetTracker = struct {
         const new_offset = builder.next_local;
         builder.next_local += 1;
         try builder.current_instrs.append(builder.allocator, .{
-            .binary_op = .{ .dest = new_offset, .op = .add, .lhs = self.dynamic_local, .rhs = len_local },
+            .binary_op = .{ .dest = new_offset, .op = .add_sat, .lhs = self.dynamic_local, .rhs = len_local, .result_type = .i64 },
         });
         self.dynamic_local = new_offset;
     }
@@ -6052,6 +6064,11 @@ pub const IrBuilder = struct {
     /// that publishes it; this is a borrowed view, saved and restored around
     /// the region that needs it.
     active_scrutinee_map: ?*std.AutoHashMap(u32, LocalId) = null,
+    /// Exact BindingId-to-storage authority for the function-clause decision
+    /// tree currently being lowered. The pointed-to table is stack-owned by
+    /// `lowerDecisionTreeForDispatchWithSpan` and valid only for that scoped
+    /// traversal.
+    active_dispatch_binding_storage: ?ActiveDispatchBindingStorage = null,
     /// Contextual type supplied by a call argument slot while lowering the
     /// argument expression. Used for empty container literals whose own HIR
     /// type is intentionally underconstrained.
@@ -6253,6 +6270,7 @@ pub const IrBuilder = struct {
     ) !void {
         const message = switch (context) {
             .decision_tree_lowering => "IR lowering is too structurally complex: decision tree lowering budget exceeded",
+            .binary_pattern_lowering => "IR lowering is too structurally complex: binary-pattern lowering budget exceeded",
             .try_variant_scan => "IR lowering is too structurally complex: try-variant scan budget exceeded",
             .error_pipe_try_lowering => "IR lowering is too structurally complex: error-pipe try lowering budget exceeded",
             .local_reservation_scan => "IR lowering is too structurally complex: local-reservation scan budget exceeded",
@@ -8702,11 +8720,12 @@ pub const IrBuilder = struct {
                 // ir-1--02); in that case the guarded body emits its own
                 // `ret`, so the dispatch's trailing ret is suppressed
                 // (`result = null`).
-                var bin_data: std.ArrayList(BinaryParamData) = .empty;
+                var binary_plan: BinaryMatchPlan = .{};
+                defer binary_plan.deinit(self.allocator);
                 const bin_condition: ?LocalId = if (is_nil_clause)
                     null
                 else
-                    try self.emitBinaryMatchConditions(&clause, &bin_data);
+                    try self.emitBinaryMatchConditions(&clause, &binary_plan);
 
                 var body_result: ?LocalId = null;
                 if (bin_condition) |condition| {
@@ -8714,7 +8733,7 @@ pub const IrBuilder = struct {
                     self.current_instrs = .empty;
                     try self.emitTupleBindings(&clause);
                     try self.emitStructBindings(&clause);
-                    try self.emitBinaryExtractions(&clause, bin_data.items);
+                    try self.emitBinaryExtractions(&clause, &binary_plan);
                     try self.emitMapBindings(&clause);
                     const inner_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
                     if (!self.currentInstrsEndInTerminator()) {
@@ -8732,7 +8751,7 @@ pub const IrBuilder = struct {
                     if (!is_nil_clause) {
                         try self.emitTupleBindings(&clause);
                         try self.emitStructBindings(&clause);
-                        try self.emitBinaryExtractions(&clause, bin_data.items);
+                        try self.emitBinaryExtractions(&clause, &binary_plan);
                         try self.emitMapBindings(&clause);
                     }
                     body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
@@ -8809,26 +8828,17 @@ pub const IrBuilder = struct {
                 .{},
             );
 
-            // Set up scrutinee_map: map scrutinee IDs to param_get locals
+            // Seed each positional scrutinee with the parameter's one canonical
+            // entry-local. Creating a second raw `param_get` here would split one
+            // runtime ownership slot across two locals and make a direct
+            // BindingId appear to have no authoritative decision-tree storage.
             var scrutinee_map = std.AutoHashMap(u32, LocalId).init(self.allocator);
             defer scrutinee_map.deinit();
             for (0..group.arity) |i| {
-                const param_local = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .param_get = .{ .dest = param_local, .index = @intCast(i) },
-                });
-                // Track known types for Phase 3
-                const param_type = try typeIdToZigTypeWithStore(first_clause.params[i].type_id, self.type_store);
-                if (param_type != .any) {
-                    try self.known_local_types.put(param_local, param_type);
-                }
-                // Track HIR type so `emitLocalGet` can decide whether a
-                // pattern-binding `.local_get` from this param requires a
-                // follow-up `.retain`.
-                try self.local_hir_types.put(param_local, first_clause.params[i].type_id);
-                try self.param_backed_locals.put(param_local, {});
-                try scrutinee_map.put(@intCast(i), param_local);
+                const param_index: u32 = @intCast(i);
+                const param_local = self.current_param_locals.get(param_index) orelse
+                    return error.MissingPatternBindingStorage;
+                try scrutinee_map.put(param_index, param_local);
             }
 
             try self.lowerDecisionTreeForDispatchWithSpan(decision, group.clauses, &scrutinee_map, patternMatrixSpanForFunctionGroup(group));
@@ -10608,12 +10618,107 @@ pub const IrBuilder = struct {
         return union_name;
     }
 
-    /// Emit binary extraction instructions to populate binary binding locals.
-    /// Records the runtime data local for one binary-pattern parameter so
-    /// the match-condition and extraction passes share a single `param_get`.
+    const BinarySegmentSite = struct {
+        visit_index: usize,
+    };
+
+    const BinaryUtf8Decode = struct {
+        site: BinarySegmentSite,
+        valid_local: LocalId,
+        codepoint_local: LocalId,
+        width_local: LocalId,
+        fresh_binding_id: ?scope_mod.BindingId,
+        span: ast.SourceSpan,
+    };
+
+    /// Prepared reads owned by one condition/extraction pair. Entries remain in
+    /// structural traversal order so extraction reuses the exact condition-time
+    /// UTF-8 decode without a hash lookup or identity reconstructed from names.
+    const BinaryReadPlan = struct {
+        utf8_decodes: std.ArrayList(BinaryUtf8Decode) = .empty,
+
+        fn deinit(self: *BinaryReadPlan, allocator: std.mem.Allocator) void {
+            self.utf8_decodes.deinit(allocator);
+        }
+
+        fn recordUtf8(
+            self: *BinaryReadPlan,
+            allocator: std.mem.Allocator,
+            decode: BinaryUtf8Decode,
+        ) !void {
+            if (self.utf8_decodes.items.len > 0) {
+                const previous = self.utf8_decodes.items[self.utf8_decodes.items.len - 1];
+                if (previous.site.visit_index >= decode.site.visit_index) {
+                    return error.BinaryUtf8ReadPlanOutOfOrder;
+                }
+            }
+            try self.utf8_decodes.append(allocator, decode);
+        }
+    };
+
+    /// Shared structural cursor for both traversals of one binary pattern. A
+    /// site is consumed at segment entry, before literal or other early returns,
+    /// and nested frames keep using the same cursor.
+    const BinarySegmentCursor = struct {
+        next_visit_index: usize = 0,
+        next_utf8_index: usize = 0,
+
+        fn takeSite(self: *BinarySegmentCursor) !BinarySegmentSite {
+            const site = BinarySegmentSite{ .visit_index = self.next_visit_index };
+            self.next_visit_index = std.math.add(
+                usize,
+                self.next_visit_index,
+                1,
+            ) catch return error.IrStructuralBudgetExceeded;
+            return site;
+        }
+
+        fn takePreparedUtf8(
+            self: *BinarySegmentCursor,
+            plan: *const BinaryReadPlan,
+            site: BinarySegmentSite,
+        ) !BinaryUtf8Decode {
+            if (self.next_utf8_index >= plan.utf8_decodes.items.len) {
+                return error.BinaryUtf8ReadPlanMissing;
+            }
+            const decode = plan.utf8_decodes.items[self.next_utf8_index];
+            if (decode.site.visit_index != site.visit_index) {
+                return error.BinaryUtf8ReadPlanMismatch;
+            }
+            self.next_utf8_index += 1;
+            return decode;
+        }
+
+        fn requireAllUtf8Consumed(
+            self: *const BinarySegmentCursor,
+            plan: *const BinaryReadPlan,
+        ) !void {
+            if (self.next_utf8_index != plan.utf8_decodes.items.len) {
+                return error.BinaryUtf8ReadPlanNotFullyConsumed;
+            }
+        }
+    };
+
+    const BinaryReadPass = union(enum) {
+        prepare: *BinaryReadPlan,
+        reuse: *const BinaryReadPlan,
+    };
+
+    /// Records one binary-pattern parameter's runtime data local and the reads
+    /// prepared by its match condition for exact reuse by extraction.
     const BinaryParamData = struct {
         param_index: u32,
         data_local: LocalId,
+        reads: BinaryReadPlan = .{},
+    };
+
+    const BinaryMatchPlan = struct {
+        params: std.ArrayList(BinaryParamData) = .empty,
+
+        fn deinit(self: *BinaryMatchPlan, allocator: std.mem.Allocator) void {
+            for (self.params.items) |*param| param.reads.deinit(allocator);
+            self.params.deinit(allocator);
+        }
     };
 
     /// Compute the minimum byte size a binary pattern requires, in `u64`
@@ -10656,13 +10761,17 @@ pub const IrBuilder = struct {
     /// binary params / no checks), so the caller can wrap the extractions
     /// and body in a `guard_block` whose failure edge propagates a match
     /// failure rather than binding zeroed garbage (audit ir-1--02). Each
-    /// binary param's data local is recorded in `out_data` so
-    /// `emitBinaryExtractions` reuses the same `param_get`.
+    /// binary param's data local and prepared reads are recorded in `plan` so
+    /// `emitBinaryExtractions` reuses the same `param_get` and UTF-8 decode.
     fn emitBinaryMatchConditions(
         self: *IrBuilder,
         clause: *const hir_mod.Clause,
-        out_data: *std.ArrayList(BinaryParamData),
+        plan: *BinaryMatchPlan,
     ) !?LocalId {
+        var binding_locals = try self.prepareBinaryBindingLocals(.{ .clause = clause });
+        defer binding_locals.deinit();
+        const resolver = BinarySizeResolver{ .binding_locals = &binding_locals };
+
         var condition: ?LocalId = null;
         for (clause.params, 0..) |param, param_idx_usize| {
             const param_idx: u32 = @intCast(param_idx_usize);
@@ -10674,15 +10783,19 @@ pub const IrBuilder = struct {
             try self.current_instrs.append(self.allocator, .{
                 .param_get = .{ .dest = data_local, .index = param_idx },
             });
-            try out_data.append(self.allocator, .{ .param_index = param_idx, .data_local = data_local });
+            try plan.params.append(self.allocator, .{
+                .param_index = param_idx,
+                .data_local = data_local,
+            });
+            const param_data = &plan.params.items[plan.params.items.len - 1];
 
             const min_bytes = try self.binaryPatternMinBytes(pat.binary_match.segments);
             if (min_bytes > 0) {
-                const len_check = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .bin_len_check = .{ .dest = len_check, .scrutinee = data_local, .min_len = min_bytes },
-                });
+                const len_check = try self.emitBinaryRangeCheck(
+                    data_local,
+                    .{ .static = 0 },
+                    .{ .static = min_bytes },
+                );
                 condition = if (condition) |c| try self.emitAnd(c, len_check) else len_check;
             }
 
@@ -10702,7 +10815,12 @@ pub const IrBuilder = struct {
             // Literal, pinned, and repeated segments are value constraints
             // and belong to the clause's condition: a failed comparison falls
             // through to the next clause.
-            const value_condition = try self.emitBinaryValueChecks(pat.binary_match.segments, data_local, .{ .clause = clause });
+            const value_condition = try self.emitBinaryValueChecks(
+                pat.binary_match.segments,
+                data_local,
+                resolver,
+                &param_data.reads,
+            );
             if (value_condition) |segment_condition| {
                 condition = if (condition) |current| try self.emitAnd(current, segment_condition) else segment_condition;
             }
@@ -10816,16 +10934,20 @@ pub const IrBuilder = struct {
     fn emitBinaryExtractions(
         self: *IrBuilder,
         clause: *const hir_mod.Clause,
-        data: []const BinaryParamData,
+        plan: *const BinaryMatchPlan,
     ) !void {
+        var binding_locals = try self.prepareBinaryBindingLocals(.{ .clause = clause });
+        defer binding_locals.deinit();
+        const resolver = BinarySizeResolver{ .binding_locals = &binding_locals };
+
         for (clause.params, 0..) |param, param_index_usize| {
             const pattern = param.pattern orelse continue;
             if (pattern.* != .binary_match) continue;
 
             const param_index: u32 = @intCast(param_index_usize);
-            const data_local = blk: {
-                for (data) |entry| {
-                    if (entry.param_index == param_index) break :blk entry.data_local;
+            const param_data = blk: {
+                for (plan.params.items) |*entry| {
+                    if (entry.param_index == param_index) break :blk entry;
                 }
                 // The conditions pass always records every binary param, so
                 // a missing entry is an internal inconsistency.
@@ -10834,8 +10956,9 @@ pub const IrBuilder = struct {
 
             try self.emitBinarySegmentExtractions(
                 pattern.binary_match.segments,
-                data_local,
-                .{ .clause = clause },
+                param_data.data_local,
+                resolver,
+                &param_data.reads,
             );
         }
     }
@@ -10852,14 +10975,15 @@ pub const IrBuilder = struct {
     /// no-matching-clause error instead of binding zeroed garbage (audit
     /// ir-1--02). Without binary params it is the plain inline sequence.
     fn emitClauseBindingsAndBody(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
-        var bin_data: std.ArrayList(BinaryParamData) = .empty;
-        const bin_condition = try self.emitBinaryMatchConditions(clause, &bin_data);
+        var binary_plan: BinaryMatchPlan = .{};
+        defer binary_plan.deinit(self.allocator);
+        const bin_condition = try self.emitBinaryMatchConditions(clause, &binary_plan);
 
         if (bin_condition == null) {
             // No binary checks: emit bindings + body inline.
             try self.emitTupleBindings(clause);
             try self.emitStructBindings(clause);
-            try self.emitBinaryExtractions(clause, bin_data.items);
+            try self.emitBinaryExtractions(clause, &binary_plan);
             try self.emitMapBindings(clause);
             const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
             // Phase 3.b: skip the implicit trailing `ret` when the body
@@ -10876,7 +11000,7 @@ pub const IrBuilder = struct {
         self.current_instrs = .empty;
         try self.emitTupleBindings(clause);
         try self.emitStructBindings(clause);
-        try self.emitBinaryExtractions(clause, bin_data.items);
+        try self.emitBinaryExtractions(clause, &binary_plan);
         try self.emitMapBindings(clause);
         const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
         if (!self.currentInstrsEndInTerminator()) {
@@ -10892,21 +11016,78 @@ pub const IrBuilder = struct {
         });
     }
 
+    /// Emit one strict frame-local binary range predicate.
+    fn emitBinaryRangeCheck(
+        self: *IrBuilder,
+        data_local: LocalId,
+        offset: BinOffset,
+        length: BinOffset,
+    ) !LocalId {
+        const range_condition = self.next_local;
+        self.next_local += 1;
+        try self.current_instrs.append(self.allocator, .{
+            .bin_len_check = .{
+                .dest = range_condition,
+                .scrutinee = data_local,
+                .offset = offset,
+                .length = length,
+            },
+        });
+        return range_condition;
+    }
+
+    /// Emit the strict frame-local range predicate for one binary segment and
+    /// conjoin it with the caller's condition. Extraction-only lowering passes
+    /// `null`; the condition pass uses the same segment switch that emits the
+    /// read, so width semantics cannot drift between extraction and validation.
+    fn emitBinaryRangeCondition(
+        self: *IrBuilder,
+        condition: ?*?LocalId,
+        data_local: LocalId,
+        offset: BinOffset,
+        length: BinOffset,
+    ) !void {
+        const accumulator = condition orelse return;
+        const range_condition = try self.emitBinaryRangeCheck(
+            data_local,
+            offset,
+            length,
+        );
+        accumulator.* = if (accumulator.*) |current|
+            try self.emitAnd(current, range_condition)
+        else
+            range_condition;
+    }
+
     /// Lower ONE binary segment to its read instruction(s) and advance the
     /// shared offset tracker. The single source of per-segment lowering for
-    /// both the function-clause and case-expression paths.
+    /// both the function-clause and case-expression paths. When
+    /// `range_condition` is non-null, dynamic coordinates and runtime-derived
+    /// widths contribute strict current-frame bounds predicates to it.
     fn lowerBinarySegment(
         self: *IrBuilder,
         tracker: *BinOffsetTracker,
         resolver: BinarySizeResolver,
         seg: hir_mod.BinaryMatchSegment,
+        site: BinarySegmentSite,
         data_local: LocalId,
         binding_local: ?LocalId,
+        range_condition: ?*?LocalId,
+        read_pass: BinaryReadPass,
+        read_cursor: *BinarySegmentCursor,
     ) !void {
         switch (seg.type_spec) {
             .default => {
                 try tracker.flushBits(self);
                 const offset = try tracker.current();
+                if (tracker.is_dynamic) {
+                    try self.emitBinaryRangeCondition(
+                        range_condition,
+                        data_local,
+                        offset,
+                        .{ .static = 1 },
+                    );
+                }
                 if (binding_local) |dest| {
                     try self.current_instrs.append(self.allocator, .{
                         .bin_read_int = .{
@@ -10964,6 +11145,15 @@ pub const IrBuilder = struct {
                 } else {
                     try tracker.flushBits(self);
                     const offset = try tracker.current();
+                    const byte_count = (@as(u64, int_spec.bits) + 7) / 8;
+                    if (tracker.is_dynamic) {
+                        try self.emitBinaryRangeCondition(
+                            range_condition,
+                            data_local,
+                            offset,
+                            .{ .static = @intCast(byte_count) },
+                        );
+                    }
                     if (binding_local) |dest| {
                         try self.current_instrs.append(self.allocator, .{
                             .bin_read_int = .{
@@ -10976,12 +11166,21 @@ pub const IrBuilder = struct {
                             },
                         });
                     }
-                    try tracker.advanceBytes(self, (@as(u64, int_spec.bits) + 7) / 8);
+                    try tracker.advanceBytes(self, byte_count);
                 }
             },
             .float => |float_spec| {
                 try tracker.flushBits(self);
                 const offset = try tracker.current();
+                const byte_count = @as(u64, float_spec.bits) / 8;
+                if (tracker.is_dynamic) {
+                    try self.emitBinaryRangeCondition(
+                        range_condition,
+                        data_local,
+                        offset,
+                        .{ .static = @intCast(byte_count) },
+                    );
+                }
                 if (binding_local) |dest| {
                     try self.current_instrs.append(self.allocator, .{
                         .bin_read_float = .{
@@ -10993,7 +11192,7 @@ pub const IrBuilder = struct {
                         },
                     });
                 }
-                try tracker.advanceBytes(self, @as(u64, float_spec.bits) / 8);
+                try tracker.advanceBytes(self, byte_count);
             },
             .string => {
                 try tracker.flushBits(self);
@@ -11001,6 +11200,14 @@ pub const IrBuilder = struct {
                     switch (size) {
                         .literal => |n| {
                             const offset = try tracker.current();
+                            if (tracker.is_dynamic) {
+                                try self.emitBinaryRangeCondition(
+                                    range_condition,
+                                    data_local,
+                                    offset,
+                                    .{ .static = n },
+                                );
+                            }
                             if (binding_local) |dest| {
                                 try self.current_instrs.append(self.allocator, .{
                                     .bin_slice = .{
@@ -11030,6 +11237,12 @@ pub const IrBuilder = struct {
                                 return error.BinarySizeVarUnresolved;
                             };
                             const offset = try tracker.current();
+                            try self.emitBinaryRangeCondition(
+                                range_condition,
+                                data_local,
+                                offset,
+                                .{ .dynamic = var_local },
+                            );
                             if (binding_local) |dest| {
                                 try self.current_instrs.append(self.allocator, .{
                                     .bin_slice = .{
@@ -11051,6 +11264,14 @@ pub const IrBuilder = struct {
                     // explicit zero-length slice (audit ir-1--03). Nothing
                     // can follow a rest segment, so no advance is needed.
                     const offset = try tracker.current();
+                    if (tracker.is_dynamic) {
+                        try self.emitBinaryRangeCondition(
+                            range_condition,
+                            data_local,
+                            offset,
+                            .{ .static = 0 },
+                        );
+                    }
                     if (binding_local) |dest| {
                         try self.current_instrs.append(self.allocator, .{
                             .bin_slice = .{
@@ -11066,34 +11287,101 @@ pub const IrBuilder = struct {
             .utf8 => {
                 try tracker.flushBits(self);
                 const offset = try tracker.current();
-                if (binding_local) |dest| {
-                    const len_local = self.next_local;
-                    self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .bin_read_utf8 = .{
-                            .dest_codepoint = dest,
-                            .dest_len = len_local,
-                            .source = data_local,
-                            .offset = offset,
-                        },
-                    });
-                    // UTF-8 is variable width — advance by the runtime byte
-                    // length so later segments read correctly (audit ir-1--01:
-                    // an unbound utf8 segment used to skip the advance).
-                    try tracker.advanceDynamic(self, len_local);
-                } else {
-                    // An unbound utf8 segment (`_::utf8`) consumes a runtime
-                    // width, but with no binding there is no length local to
-                    // advance by, so any following segment cannot be
-                    // positioned. Reject rather than silently mis-aligning
-                    // every later segment (the prior code skipped the advance
-                    // entirely — audit ir-1--01).
-                    try self.reportBinarySegmentRefusal(
-                        seg.span,
-                        "a discarded `utf8` binary segment cannot be skipped",
-                        "a UTF-8 code point has a runtime width, so the following segments can only be positioned if it is bound; name it, as in `codepoint::utf8`",
-                    );
-                    return error.BinaryPatternUnboundUtf8;
+                const fresh_binding_id: ?scope_mod.BindingId = if (seg.pattern) |pattern|
+                    switch (pattern.*) {
+                        .fresh_bind => |binding| binding.binding_id,
+                        else => null,
+                    }
+                else
+                    null;
+
+                switch (read_pass) {
+                    .prepare => |plan| {
+                        const codepoint_local = binding_local orelse {
+                            // A discarded UTF-8 segment provides no observable
+                            // code point and therefore no legitimate runtime
+                            // width carrier. Refuse it in the condition pass.
+                            try self.reportBinarySegmentRefusal(
+                                seg.span,
+                                "a discarded `utf8` binary segment cannot be skipped",
+                                "a UTF-8 code point has a runtime width, so the following segments can only be positioned if it is bound; name it, as in `codepoint::utf8`",
+                            );
+                            return error.BinaryPatternUnboundUtf8;
+                        };
+
+                        // The first-byte predicate authorizes the decoder's
+                        // starter-byte read. The decoder then supplies an
+                        // independent validity proof and nominal width; that
+                        // exact width must also fit the current logical frame.
+                        try self.emitBinaryRangeCondition(
+                            range_condition,
+                            data_local,
+                            offset,
+                            .{ .static = 1 },
+                        );
+                        const valid_local = self.next_local;
+                        self.next_local += 1;
+                        const width_local = self.next_local;
+                        self.next_local += 1;
+                        try self.current_instrs.append(self.allocator, .{
+                            .bin_read_utf8 = .{
+                                .dest_valid = valid_local,
+                                .dest_codepoint = codepoint_local,
+                                .dest_len = width_local,
+                                .source = data_local,
+                                .offset = offset,
+                            },
+                        });
+                        try plan.recordUtf8(self.allocator, .{
+                            .site = site,
+                            .valid_local = valid_local,
+                            .codepoint_local = codepoint_local,
+                            .width_local = width_local,
+                            .fresh_binding_id = fresh_binding_id,
+                            .span = seg.span,
+                        });
+
+                        const condition = range_condition orelse
+                            return error.BinaryUtf8ReadMissingCondition;
+                        condition.* = if (condition.*) |current|
+                            try self.emitAnd(current, valid_local)
+                        else
+                            valid_local;
+                        try self.emitBinaryRangeCondition(
+                            range_condition,
+                            data_local,
+                            offset,
+                            .{ .dynamic = width_local },
+                        );
+                        try tracker.advanceDynamic(self, width_local);
+                    },
+                    .reuse => |plan| {
+                        const decode = try read_cursor.takePreparedUtf8(
+                            plan,
+                            site,
+                        );
+                        if (decode.span.start != seg.span.start or
+                            decode.span.end != seg.span.end or
+                            decode.fresh_binding_id != fresh_binding_id)
+                        {
+                            return error.BinaryUtf8ReadPlanMismatch;
+                        }
+                        if (fresh_binding_id != null) {
+                            if (binding_local == null or
+                                binding_local.? != decode.codepoint_local)
+                            {
+                                return error.BinaryUtf8ReadPlanMismatch;
+                            }
+                        } else if (binding_local != null) {
+                            return error.BinaryUtf8ReadPlanMismatch;
+                        }
+
+                        // The condition pass owns the only decode. Extraction
+                        // advances from its exact prepared width and emits no
+                        // duplicate read, preserving dominance and occurrence
+                        // identity even for repeated pins and nested frames.
+                        try tracker.advanceDynamic(self, decode.width_local);
+                    },
                 }
             },
             .utf16, .utf32 => {
@@ -11111,19 +11399,50 @@ pub const IrBuilder = struct {
         }
     }
 
+    const BinaryBindingLocalMap = std.AutoHashMap(scope_mod.BindingId, LocalId);
+    const BinaryBindingSet = std.AutoHashMap(scope_mod.BindingId, void);
+
+    /// Canonical runtime storage selected for one function-clause pattern
+    /// binding. Direct parameter bindings already live in the function's
+    /// entry-local for that parameter; destructured bindings live in the HIR
+    /// local allocated for their exact collector-issued identity.
+    const DispatchBindingLocation = union(enum) {
+        parameter: u32,
+        local: LocalId,
+    };
+
+    const DispatchBindingStorage = struct {
+        clause_index: u32,
+        location: DispatchBindingLocation,
+    };
+
+    const DispatchBindingStorageMap = std.AutoHashMap(
+        scope_mod.BindingId,
+        DispatchBindingStorage,
+    );
+
+    /// Borrowed exact-ID storage table active while one function-clause
+    /// decision tree is lowered. Recursive decision nodes reuse the prepared
+    /// table; a nested function with a different clause slice temporarily
+    /// replaces it and restores the enclosing table on return.
+    const ActiveDispatchBindingStorage = struct {
+        clauses: []const hir_mod.Clause,
+        storage: *const DispatchBindingStorageMap,
+    };
+
     /// Resolves a binary segment `size(name)` reference to the local that
-    /// holds the value of an EARLIER segment named `name`. The two lowering
-    /// paths store earlier-segment bindings differently — a function clause
-    /// in `clause.binary_bindings`, a case arm in `arm.bindings` — so the
-    /// shared per-segment lowering takes whichever applies.
+    /// holds the value of an EARLIER segment named `name`. Source resolvers
+    /// expose the HIR carriers for one clause or case arm; recursive lowering
+    /// uses one prepared exact-ID table so every lookup remains O(1).
     const BinarySizeResolver = union(enum) {
         clause: *const hir_mod.Clause,
         case_arms: []const hir_mod.CaseArm,
+        binding_locals: *const BinaryBindingLocalMap,
 
         /// Returns the local that holds the segment binding with this
-        /// canonical identity, or `null` when the resolver's binding list
-        /// does not carry it. The collector has already resolved the source
-        /// occurrence, so no name or segment position is consulted here.
+        /// canonical identity, or `null` when the resolver does not carry it.
+        /// The collector has already resolved the source occurrence, so no
+        /// name or segment position is consulted here.
         fn localForBinding(self: BinarySizeResolver, binding_id: scope_mod.BindingId) ?LocalId {
             switch (self) {
                 .clause => |clause| {
@@ -11141,50 +11460,371 @@ pub const IrBuilder = struct {
                     }
                     return null;
                 },
+                .binding_locals => |locals| return locals.get(binding_id),
             }
         }
     };
 
+    fn prepareBinaryBindingLocals(
+        self: *IrBuilder,
+        source: BinarySizeResolver,
+    ) !BinaryBindingLocalMap {
+        var locals = BinaryBindingLocalMap.init(self.allocator);
+        errdefer locals.deinit();
+
+        switch (source) {
+            .clause => |clause| {
+                for (clause.binary_bindings) |binding| {
+                    try self.recordBinaryBindingLocal(
+                        &locals,
+                        binding.binding_id,
+                        binding.local_index,
+                    );
+                }
+            },
+            .case_arms => |arms| {
+                for (arms) |arm| {
+                    for (arm.bindings) |binding| {
+                        if (binding.kind != .binary_element) continue;
+                        try self.recordBinaryBindingLocal(
+                            &locals,
+                            binding.binding_id,
+                            binding.local_index,
+                        );
+                    }
+                }
+            },
+            .binding_locals => |existing| {
+                var iterator = existing.iterator();
+                while (iterator.next()) |entry| {
+                    try self.recordBinaryBindingLocal(
+                        &locals,
+                        entry.key_ptr.*,
+                        entry.value_ptr.*,
+                    );
+                }
+            },
+        }
+        return locals;
+    }
+
+    fn recordBinaryBindingLocal(
+        _: *IrBuilder,
+        locals: *BinaryBindingLocalMap,
+        binding_id: scope_mod.BindingId,
+        local_id: LocalId,
+    ) !void {
+        const entry = try locals.getOrPut(binding_id);
+        if (entry.found_existing) {
+            if (entry.value_ptr.* != local_id) {
+                return error.ConflictingPatternBindingStorage;
+            }
+            return;
+        }
+        entry.value_ptr.* = local_id;
+    }
+
+    fn prepareDispatchBindingStorage(
+        self: *IrBuilder,
+        clauses: []const hir_mod.Clause,
+    ) !DispatchBindingStorageMap {
+        var storage = DispatchBindingStorageMap.init(self.allocator);
+        errdefer storage.deinit();
+
+        for (clauses, 0..) |clause, clause_index| {
+            const owner_clause_index: u32 = @intCast(clause_index);
+
+            for (clause.params, 0..) |param, param_index| {
+                const binding_id = param.binding_id orelse continue;
+                try self.recordDispatchBindingStorage(
+                    &storage,
+                    binding_id,
+                    .{
+                        .clause_index = owner_clause_index,
+                        .location = .{ .parameter = @intCast(param_index) },
+                    },
+                );
+            }
+            for (clause.tuple_bindings) |binding| {
+                try self.recordDispatchBindingStorage(
+                    &storage,
+                    binding.binding_id,
+                    .{
+                        .clause_index = owner_clause_index,
+                        .location = .{ .local = binding.local_index },
+                    },
+                );
+            }
+            for (clause.struct_bindings) |binding| {
+                try self.recordDispatchBindingStorage(
+                    &storage,
+                    binding.binding_id,
+                    .{
+                        .clause_index = owner_clause_index,
+                        .location = .{ .local = binding.local_index },
+                    },
+                );
+            }
+            for (clause.list_bindings) |binding| {
+                try self.recordDispatchBindingStorage(
+                    &storage,
+                    binding.binding_id,
+                    .{
+                        .clause_index = owner_clause_index,
+                        .location = .{ .local = binding.local_index },
+                    },
+                );
+            }
+            for (clause.cons_tail_bindings) |binding| {
+                try self.recordDispatchBindingStorage(
+                    &storage,
+                    binding.binding_id,
+                    .{
+                        .clause_index = owner_clause_index,
+                        .location = .{ .local = binding.local_index },
+                    },
+                );
+            }
+            for (clause.binary_bindings) |binding| {
+                try self.recordDispatchBindingStorage(
+                    &storage,
+                    binding.binding_id,
+                    .{
+                        .clause_index = owner_clause_index,
+                        .location = .{ .local = binding.local_index },
+                    },
+                );
+            }
+            for (clause.map_bindings) |binding| {
+                try self.recordDispatchBindingStorage(
+                    &storage,
+                    binding.binding_id,
+                    .{
+                        .clause_index = owner_clause_index,
+                        .location = .{ .local = binding.local_index },
+                    },
+                );
+            }
+        }
+
+        return storage;
+    }
+
+    fn recordDispatchBindingStorage(
+        _: *IrBuilder,
+        storage: *DispatchBindingStorageMap,
+        binding_id: scope_mod.BindingId,
+        candidate: DispatchBindingStorage,
+    ) !void {
+        const entry = try storage.getOrPut(binding_id);
+        if (entry.found_existing) {
+            if (!dispatchBindingStorageEqual(entry.value_ptr.*, candidate)) {
+                return error.ConflictingPatternBindingStorage;
+            }
+            return;
+        }
+        entry.value_ptr.* = candidate;
+    }
+
+    fn dispatchBindingStorageEqual(
+        existing: DispatchBindingStorage,
+        candidate: DispatchBindingStorage,
+    ) bool {
+        if (existing.clause_index != candidate.clause_index) return false;
+        return switch (existing.location) {
+            .parameter => |existing_parameter| switch (candidate.location) {
+                .parameter => |candidate_parameter| existing_parameter == candidate_parameter,
+                .local => false,
+            },
+            .local => |existing_local| switch (candidate.location) {
+                .parameter => false,
+                .local => |candidate_local| existing_local == candidate_local,
+            },
+        };
+    }
+
+    fn binaryBindingLocal(
+        self: *IrBuilder,
+        resolver: BinarySizeResolver,
+        binding: hir_mod.PatternBinding,
+    ) !LocalId {
+        return resolver.localForBinding(binding.binding_id) orelse {
+            try self.reportBinarySegmentRefusal(
+                binding.span,
+                try std.fmt.allocPrint(
+                    self.allocator,
+                    "binary segment binding `{s}` has no runtime local for its selected identity",
+                    .{self.interner.get(binding.name)},
+                ),
+                "binary pattern storage must preserve the collector-issued binding identity through HIR and IR lowering",
+            );
+            return error.BinaryBindingLocalMissing;
+        };
+    }
+
+    fn requireAssignedBinarySize(
+        self: *IrBuilder,
+        variable: hir_mod.BinaryMatchSizeVariable,
+        assigned_bindings: *const BinaryBindingSet,
+    ) !void {
+        if (assigned_bindings.contains(variable.binding_id)) return;
+        try self.reportBinarySegmentRefusal(
+            variable.span,
+            try std.fmt.allocPrint(
+                self.allocator,
+                "binary segment size refers to `{s}` before its selected binding has been extracted",
+                .{self.interner.get(variable.name)},
+            ),
+            "a size name must resolve to the exact binding extracted by a completed earlier segment of this binary pattern",
+        );
+        return error.BinarySizeBindingNotAssigned;
+    }
+
     /// Emit binary segment extraction instructions using the same canonical
     /// binding resolver and offset model for function clauses and case arms.
-    /// The segment's collector-issued `BindingId`, never its source spelling or
-    /// sibling position, selects the destination local.
-    ///
-    /// String-literal value checks are not emitted here — the caller emits
-    /// them via `emitBinaryPrefixChecks` at the guard's outer level so a
-    /// failed (possibly non-leading) prefix fails the match. This routine
-    /// only advances the tracker past literal segments.
+    /// Nested binaries are extracted in source order: the parent segment is
+    /// sliced once, then every descendant binding is populated before the next
+    /// enclosing segment can consume it as a dynamic size. Exact `BindingId`
+    /// membership proves each dynamic-size local is initialized before use.
     fn emitBinarySegmentExtractions(
         self: *IrBuilder,
         segments: []const hir_mod.BinaryMatchSegment,
         data_local: LocalId,
         resolver: BinarySizeResolver,
+        read_plan: *const BinaryReadPlan,
     ) !void {
+        var assigned_bindings = BinaryBindingSet.init(self.allocator);
+        defer assigned_bindings.deinit();
+        var read_cursor: BinarySegmentCursor = .{};
+
+        const diagnostic_span: ast.SourceSpan = if (segments.len == 0)
+            .{ .start = 0, .end = 0 }
+        else
+            segments[0].span;
+        var budget = RecursiveStructuralBudget.init(
+            .binary_pattern_lowering,
+            diagnostic_span,
+            max_ir_decision_lowering_depth,
+            max_ir_decision_lowering_nodes,
+        );
+        try self.emitBinarySegmentExtractionsBudgeted(
+            segments,
+            data_local,
+            resolver,
+            &assigned_bindings,
+            read_plan,
+            &read_cursor,
+            &budget,
+        );
+        try read_cursor.requireAllUtf8Consumed(read_plan);
+    }
+
+    fn emitBinarySegmentExtractionsBudgeted(
+        self: *IrBuilder,
+        segments: []const hir_mod.BinaryMatchSegment,
+        data_local: LocalId,
+        resolver: BinarySizeResolver,
+        assigned_bindings: *BinaryBindingSet,
+        read_plan: *const BinaryReadPlan,
+        read_cursor: *BinarySegmentCursor,
+        budget: *RecursiveStructuralBudget,
+    ) anyerror!void {
         var tracker: BinOffsetTracker = .{};
         for (segments) |segment| {
-            // String-literal prefix segments only advance the offset here;
-            // their value check is emitted by the caller's
-            // `emitBinaryPrefixChecks`.
-            if (segment.string_literal) |string_literal| {
-                try tracker.flushBits(self);
-                try tracker.advanceBytes(self, self.interner.get(string_literal).len);
-                continue;
-            }
-
-            const binding_local = if (segment.pattern) |pattern|
-                switch (pattern.*) {
-                    .fresh_bind => |binding| resolver.localForBinding(binding.binding_id),
-                    else => null,
-                }
-            else
-                null;
-
-            try self.lowerBinarySegment(
-                &tracker,
-                resolver,
+            const site = try read_cursor.takeSite();
+            try self.emitBinarySegmentExtractionBudgeted(
                 segment,
+                site,
                 data_local,
-                binding_local,
+                resolver,
+                &tracker,
+                assigned_bindings,
+                read_plan,
+                read_cursor,
+                budget,
+            );
+        }
+    }
+
+    fn emitBinarySegmentExtractionBudgeted(
+        self: *IrBuilder,
+        segment: hir_mod.BinaryMatchSegment,
+        site: BinarySegmentSite,
+        data_local: LocalId,
+        resolver: BinarySizeResolver,
+        tracker: *BinOffsetTracker,
+        assigned_bindings: *BinaryBindingSet,
+        read_plan: *const BinaryReadPlan,
+        read_cursor: *BinarySegmentCursor,
+        budget: *RecursiveStructuralBudget,
+    ) anyerror!void {
+        try self.enterRecursiveStructuralBudget(budget);
+        defer self.leaveRecursiveStructuralBudget(budget);
+
+        // String-literal prefix segments only advance the offset here; their
+        // value check is emitted by the enclosing condition pass.
+        if (segment.string_literal) |string_literal| {
+            try tracker.flushBits(self);
+            try tracker.advanceBytes(self, self.interner.get(string_literal).len);
+            return;
+        }
+
+        if (segment.size) |size| switch (size) {
+            .literal => {},
+            .variable => |variable| try self.requireAssignedBinarySize(
+                variable,
+                assigned_bindings,
+            ),
+        };
+
+        var fresh_binding_id: ?scope_mod.BindingId = null;
+        var nested_binary: ?hir_mod.BinaryMatchData = null;
+        const binding_local: ?LocalId = if (segment.pattern) |pattern| switch (pattern.*) {
+            .fresh_bind => |binding| blk: {
+                fresh_binding_id = binding.binding_id;
+                break :blk try self.binaryBindingLocal(resolver, binding);
+            },
+            .binary_match => |binary_match| blk: {
+                if (segment.type_spec != .string) {
+                    try self.reportBinarySegmentRefusal(
+                        segment.span,
+                        "a nested binary pattern requires a String segment",
+                        "give the containing segment a `String-size(...)` type before destructuring its bytes",
+                    );
+                    return error.BinaryPatternNestedNonString;
+                }
+                nested_binary = binary_match;
+                const nested_data_local = self.next_local;
+                self.next_local += 1;
+                break :blk nested_data_local;
+            },
+            else => null,
+        } else null;
+
+        try self.lowerBinarySegment(
+            tracker,
+            resolver,
+            segment,
+            site,
+            data_local,
+            binding_local,
+            null,
+            .{ .reuse = read_plan },
+            read_cursor,
+        );
+
+        if (fresh_binding_id) |binding_id| {
+            try assigned_bindings.put(binding_id, {});
+        }
+        if (nested_binary) |binary_match| {
+            try self.emitBinarySegmentExtractionsBudgeted(
+                binary_match.segments,
+                binding_local.?,
+                resolver,
+                assigned_bindings,
+                read_plan,
+                read_cursor,
+                budget,
             );
         }
     }
@@ -11208,169 +11848,336 @@ pub const IrBuilder = struct {
         };
     }
 
+    const BinaryConditionScanError = error{
+        OutOfMemory,
+        IrStructuralBudgetExceeded,
+    };
+
+    fn collectBinaryConditionRequirements(
+        self: *IrBuilder,
+        segments: []const hir_mod.BinaryMatchSegment,
+        required_bindings: *BinaryBindingSet,
+        relevant: *bool,
+        budget: *RecursiveStructuralBudget,
+    ) BinaryConditionScanError!void {
+        for (segments) |segment| {
+            try self.collectBinaryConditionSegmentRequirements(
+                segment,
+                required_bindings,
+                relevant,
+                budget,
+            );
+        }
+    }
+
+    fn collectBinaryConditionSegmentRequirements(
+        self: *IrBuilder,
+        segment: hir_mod.BinaryMatchSegment,
+        required_bindings: *BinaryBindingSet,
+        relevant: *bool,
+        budget: *RecursiveStructuralBudget,
+    ) BinaryConditionScanError!void {
+        try self.enterRecursiveStructuralBudget(budget);
+        defer self.leaveRecursiveStructuralBudget(budget);
+
+        if (segment.size) |size| switch (size) {
+            .literal => {},
+            .variable => |variable| {
+                relevant.* = true;
+                try required_bindings.put(variable.binding_id, {});
+            },
+        };
+        if (segment.type_spec == .utf8) relevant.* = true;
+
+        const pattern = segment.pattern orelse return;
+        switch (pattern.*) {
+            .literal, .lexical_pin => relevant.* = true,
+            .repeated_bind => |binding| {
+                relevant.* = true;
+                try required_bindings.put(binding.binding_id, {});
+            },
+            .binary_match => |binary_match| {
+                // A nested frame has its own length and prefix obligations,
+                // even when all of its descendants are fresh bindings.
+                relevant.* = true;
+                try self.collectBinaryConditionRequirements(
+                    binary_match.segments,
+                    required_bindings,
+                    relevant,
+                    budget,
+                );
+            },
+            else => {},
+        }
+    }
+
     /// Emit value checks for binary segments. Literal patterns compare the
     /// extracted segment against their literal value, lexical pins compare
-    /// against canonical storage, and repeated binds compare against the same
-    /// row's fresh segment. Walks with its own `BinOffsetTracker` so every
-    /// segment advances the offset exactly as extraction does. Returns the
-    /// ANDed condition local, or null when no segment constrains a value. Runs
-    /// at CONDITION time, before the guarded body, so a failed comparison
-    /// falls through to the next arm instead of matching.
+    /// against canonical storage, and repeated binds compare against the exact
+    /// earlier `BindingId`. The recursive walk also validates nested binary
+    /// length/prefix/value constraints and publishes only those fresh locals
+    /// needed by a later size or repeated-bind condition. Runs before the
+    /// guarded body so every failed nested comparison falls through.
     fn emitBinaryValueChecks(
         self: *IrBuilder,
         segments: []const hir_mod.BinaryMatchSegment,
         data_local: LocalId,
         resolver: BinarySizeResolver,
+        read_plan: *BinaryReadPlan,
     ) !?LocalId {
+        const diagnostic_span: ast.SourceSpan = if (segments.len == 0)
+            .{ .start = 0, .end = 0 }
+        else
+            segments[0].span;
+
+        var required_bindings = BinaryBindingSet.init(self.allocator);
+        defer required_bindings.deinit();
         var relevant = false;
-        for (segments) |seg| {
-            const pat = seg.pattern orelse continue;
-            switch (pat.*) {
-                .literal, .lexical_pin, .repeated_bind => relevant = true,
-                else => {},
-            }
-        }
+        var scan_budget = RecursiveStructuralBudget.init(
+            .binary_pattern_lowering,
+            diagnostic_span,
+            max_ir_decision_lowering_depth,
+            max_ir_decision_lowering_nodes,
+        );
+        try self.collectBinaryConditionRequirements(
+            segments,
+            &required_bindings,
+            &relevant,
+            &scan_budget,
+        );
         if (!relevant) return null;
 
-        // Fresh segments referenced by a later repeated bind must be
-        // extracted here too, so the repeat has a value to compare with
-        // (the ordinary binding extraction runs later, inside the
-        // guarded body).
-        var referenced_fresh = std.AutoHashMap(scope_mod.BindingId, void).init(self.allocator);
-        defer referenced_fresh.deinit();
-        for (segments) |seg| {
-            const pat = seg.pattern orelse continue;
-            if (pat.* == .repeated_bind) {
-                try referenced_fresh.put(pat.repeated_bind.binding_id, {});
-            }
-        }
-        var fresh_temps = std.AutoHashMap(scope_mod.BindingId, LocalId).init(self.allocator);
-        defer fresh_temps.deinit();
+        var assigned_bindings = BinaryBindingSet.init(self.allocator);
+        defer assigned_bindings.deinit();
+        var read_cursor: BinarySegmentCursor = .{};
+        var lowering_budget = RecursiveStructuralBudget.init(
+            .binary_pattern_lowering,
+            diagnostic_span,
+            max_ir_decision_lowering_depth,
+            max_ir_decision_lowering_nodes,
+        );
+        return try self.emitBinaryValueChecksBudgeted(
+            segments,
+            data_local,
+            resolver,
+            &required_bindings,
+            &assigned_bindings,
+            read_plan,
+            &read_cursor,
+            &lowering_budget,
+        );
+    }
 
-        // A pin that sits after a variable-size segment is positioned by that
-        // segment's runtime value: `lowerBinarySegment` advances the tracker
-        // by whatever local `size(name)` resolves to. This walk runs at
-        // condition time, ahead of the guarded body where the ordinary
-        // binding extraction happens, so those segments must be extracted
-        // here too — and into the very local the resolver hands out, not a
-        // private temp it cannot see, or the offset arithmetic reads a local
-        // nothing has assigned.
-        var size_reference_locals = std.AutoHashMap(LocalId, void).init(self.allocator);
-        defer size_reference_locals.deinit();
-        for (segments) |seg| {
-            const size = seg.size orelse continue;
-            switch (size) {
-                .variable => |variable| {
-                    if (resolver.localForBinding(variable.binding_id)) |size_local| {
-                        try size_reference_locals.put(size_local, {});
-                    }
-                },
-                .literal => {},
-            }
-        }
-
+    fn emitBinaryValueChecksBudgeted(
+        self: *IrBuilder,
+        segments: []const hir_mod.BinaryMatchSegment,
+        data_local: LocalId,
+        resolver: BinarySizeResolver,
+        required_bindings: *const BinaryBindingSet,
+        assigned_bindings: *BinaryBindingSet,
+        read_plan: *BinaryReadPlan,
+        read_cursor: *BinarySegmentCursor,
+        budget: *RecursiveStructuralBudget,
+    ) anyerror!?LocalId {
         var condition: ?LocalId = null;
         var tracker: BinOffsetTracker = .{};
-        for (segments) |seg| {
-            if (seg.string_literal) |sl| {
-                try tracker.flushBits(self);
-                try tracker.advanceBytes(self, self.interner.get(sl).len);
-                continue;
-            }
-
-            var extract_dest: ?LocalId = null;
-            var literal_value: ?hir_mod.LiteralValue = null;
-            var equality_rhs: ?LocalId = null;
-            var equality_op: BinaryOp.Op = .eq;
-            var record_fresh: ?scope_mod.BindingId = null;
-            if (seg.pattern) |pat| switch (pat.*) {
-                .literal => |literal| {
-                    const temp = self.next_local;
-                    self.next_local += 1;
-                    extract_dest = temp;
-                    literal_value = literal;
-                },
-                .lexical_pin => |pin| {
-                    equality_op = binarySegmentEqualityOp(seg.type_spec);
-                    const storage = pin.storage orelse {
-                        try self.reportBinarySegmentRefusal(
-                            seg.span,
-                            "the pinned value in this binary segment is not bound at this point",
-                            "a pin compares against a value bound earlier; bind the name before the pattern that pins it",
-                        );
-                        return error.UnboundPinScrutinee;
-                    };
-                    const temp = self.next_local;
-                    self.next_local += 1;
-                    extract_dest = temp;
-                    equality_rhs = try self.lowerExpr(storage);
-                },
-                .repeated_bind => |repeat| {
-                    equality_op = binarySegmentEqualityOp(seg.type_spec);
-                    const fresh_local = fresh_temps.get(repeat.binding_id) orelse {
-                        try self.reportBinarySegmentRefusal(
-                            seg.span,
-                            "this binary segment repeats a name that no earlier segment of the pattern binds",
-                            "a repeated name must first appear as a binding in an earlier segment of the same binary pattern",
-                        );
-                        return error.UnboundPinScrutinee;
-                    };
-                    const temp = self.next_local;
-                    self.next_local += 1;
-                    extract_dest = temp;
-                    equality_rhs = fresh_local;
-                },
-                .fresh_bind => |fresh| {
-                    // Extract into the canonical binding local when a later
-                    // `size(name)` will read it, so the value this walk
-                    // computes and the value the offset arithmetic reads are
-                    // the same storage. A size operand is an integer, so the
-                    // body's later re-extraction of the same local is a plain
-                    // overwrite with no ownership consequence.
-                    const canonical_local = resolver.localForBinding(fresh.binding_id);
-                    const is_size_operand = canonical_local != null and
-                        size_reference_locals.contains(canonical_local.?);
-                    if (is_size_operand) {
-                        extract_dest = canonical_local;
-                        if (referenced_fresh.contains(fresh.binding_id)) {
-                            record_fresh = fresh.binding_id;
-                        }
-                    } else if (referenced_fresh.contains(fresh.binding_id)) {
-                        const temp = self.next_local;
-                        self.next_local += 1;
-                        extract_dest = temp;
-                        record_fresh = fresh.binding_id;
-                    }
-                },
-                else => {},
-            };
-
-            try self.lowerBinarySegment(&tracker, resolver, seg, data_local, extract_dest);
-
-            if (record_fresh) |fresh_id| {
-                try fresh_temps.put(fresh_id, extract_dest.?);
-            }
-            if (literal_value) |literal| {
-                const literal_condition = try self.emitSubPatternCheck(extract_dest.?, literal);
+        for (segments) |segment| {
+            const site = try read_cursor.takeSite();
+            if (try self.emitBinaryValueSegmentCheckBudgeted(
+                segment,
+                site,
+                data_local,
+                resolver,
+                &tracker,
+                required_bindings,
+                assigned_bindings,
+                read_plan,
+                read_cursor,
+                budget,
+            )) |segment_condition| {
                 condition = if (condition) |current|
-                    try self.emitAnd(current, literal_condition)
+                    try self.emitAnd(current, segment_condition)
                 else
-                    literal_condition;
-            } else if (extract_dest != null and equality_rhs != null) {
-                const eq_local = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .binary_op = .{
-                        .dest = eq_local,
-                        .op = equality_op,
-                        .lhs = extract_dest.?,
-                        .rhs = equality_rhs.?,
-                        .result_type = .bool_type,
-                    },
-                });
-                condition = if (condition) |current| try self.emitAnd(current, eq_local) else eq_local;
+                    segment_condition;
             }
         }
+        return condition;
+    }
+
+    fn emitBinaryValueSegmentCheckBudgeted(
+        self: *IrBuilder,
+        segment: hir_mod.BinaryMatchSegment,
+        site: BinarySegmentSite,
+        data_local: LocalId,
+        resolver: BinarySizeResolver,
+        tracker: *BinOffsetTracker,
+        required_bindings: *const BinaryBindingSet,
+        assigned_bindings: *BinaryBindingSet,
+        read_plan: *BinaryReadPlan,
+        read_cursor: *BinarySegmentCursor,
+        budget: *RecursiveStructuralBudget,
+    ) anyerror!?LocalId {
+        try self.enterRecursiveStructuralBudget(budget);
+        defer self.leaveRecursiveStructuralBudget(budget);
+
+        if (segment.string_literal) |string_literal| {
+            try tracker.flushBits(self);
+            try tracker.advanceBytes(self, self.interner.get(string_literal).len);
+            return null;
+        }
+
+        if (segment.size) |size| switch (size) {
+            .literal => {},
+            .variable => |variable| try self.requireAssignedBinarySize(
+                variable,
+                assigned_bindings,
+            ),
+        };
+
+        var extract_dest: ?LocalId = null;
+        var literal_value: ?hir_mod.LiteralValue = null;
+        var equality_rhs: ?LocalId = null;
+        var equality_op: BinaryOp.Op = .eq;
+        var record_fresh: ?scope_mod.BindingId = null;
+        var nested_binary: ?hir_mod.BinaryMatchData = null;
+        if (segment.pattern) |pattern| switch (pattern.*) {
+            .literal => |literal| {
+                extract_dest = self.next_local;
+                self.next_local += 1;
+                literal_value = literal;
+            },
+            .lexical_pin => |pin| {
+                equality_op = binarySegmentEqualityOp(segment.type_spec);
+                const storage = pin.storage orelse {
+                    try self.reportBinarySegmentRefusal(
+                        segment.span,
+                        "the pinned value in this binary segment is not bound at this point",
+                        "a pin compares against a value bound earlier; bind the name before the pattern that pins it",
+                    );
+                    return error.UnboundPinScrutinee;
+                };
+                extract_dest = self.next_local;
+                self.next_local += 1;
+                equality_rhs = try self.lowerExpr(storage);
+            },
+            .repeated_bind => |repeat| {
+                equality_op = binarySegmentEqualityOp(segment.type_spec);
+                if (!assigned_bindings.contains(repeat.binding_id)) {
+                    try self.reportBinarySegmentRefusal(
+                        repeat.span,
+                        "this binary segment repeats an identity that no earlier segment has extracted",
+                        "a repeated name must select the exact binding introduced by an earlier segment of the same pattern row",
+                    );
+                    return error.UnboundPinScrutinee;
+                }
+                equality_rhs = resolver.localForBinding(repeat.binding_id) orelse {
+                    try self.reportBinarySegmentRefusal(
+                        repeat.span,
+                        "this repeated binary binding has no runtime local for its selected identity",
+                        "binary pattern storage must preserve the collector-issued binding identity through HIR and IR lowering",
+                    );
+                    return error.BinaryBindingLocalMissing;
+                };
+                extract_dest = self.next_local;
+                self.next_local += 1;
+            },
+            .fresh_bind => |fresh| {
+                if (segment.type_spec == .utf8 or
+                    required_bindings.contains(fresh.binding_id))
+                {
+                    // UTF-8 is decoded only in the condition pass, so a fresh
+                    // binding must write directly to its canonical body-visible
+                    // local even when no later condition reads it. Other segment
+                    // types keep their existing demand-driven condition extract.
+                    extract_dest = try self.binaryBindingLocal(resolver, fresh);
+                    record_fresh = fresh.binding_id;
+                }
+            },
+            .binary_match => |binary_match| {
+                if (segment.type_spec != .string) {
+                    try self.reportBinarySegmentRefusal(
+                        segment.span,
+                        "a nested binary pattern requires a String segment",
+                        "give the containing segment a `String-size(...)` type before destructuring its bytes",
+                    );
+                    return error.BinaryPatternNestedNonString;
+                }
+                nested_binary = binary_match;
+                extract_dest = self.next_local;
+                self.next_local += 1;
+            },
+            else => {},
+        };
+
+        var condition: ?LocalId = null;
+        try self.lowerBinarySegment(
+            tracker,
+            resolver,
+            segment,
+            site,
+            data_local,
+            extract_dest,
+            &condition,
+            .{ .prepare = read_plan },
+            read_cursor,
+        );
+
+        if (record_fresh) |binding_id| {
+            try assigned_bindings.put(binding_id, {});
+        }
+        if (literal_value) |literal| {
+            const literal_condition = try self.emitSubPatternCheck(extract_dest.?, literal);
+            condition = if (condition) |current|
+                try self.emitAnd(current, literal_condition)
+            else
+                literal_condition;
+        } else if (extract_dest != null and equality_rhs != null) {
+            const equality_condition = self.next_local;
+            self.next_local += 1;
+            try self.current_instrs.append(self.allocator, .{
+                .binary_op = .{
+                    .dest = equality_condition,
+                    .op = equality_op,
+                    .lhs = extract_dest.?,
+                    .rhs = equality_rhs.?,
+                    .result_type = .bool_type,
+                },
+            });
+            condition = if (condition) |current|
+                try self.emitAnd(current, equality_condition)
+            else
+                equality_condition;
+        }
+
+        if (nested_binary) |binary_match| {
+            const min_bytes = try self.binaryPatternMinBytes(binary_match.segments);
+            try self.emitBinaryRangeCondition(
+                &condition,
+                extract_dest.?,
+                .{ .static = 0 },
+                .{ .static = min_bytes },
+            );
+
+            if (try self.emitBinaryPrefixChecks(
+                binary_match.segments,
+                extract_dest.?,
+            )) |prefix_condition| {
+                condition = try self.emitAnd(condition.?, prefix_condition);
+            }
+            if (try self.emitBinaryValueChecksBudgeted(
+                binary_match.segments,
+                extract_dest.?,
+                resolver,
+                required_bindings,
+                assigned_bindings,
+                read_plan,
+                read_cursor,
+                budget,
+            )) |nested_condition| {
+                condition = try self.emitAnd(condition.?, nested_condition);
+            }
+        }
+
         return condition;
     }
 
@@ -13509,12 +14316,21 @@ pub const IrBuilder = struct {
                 const owner_index: usize = @intCast(cb.owner_body_index);
                 if (owner_index >= case_arms.len) return error.MalformedDecisionTree;
                 const owner_arms = case_arms[owner_index .. owner_index + 1];
-                const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
-                const len_check_local = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .bin_len_check = .{ .dest = len_check_local, .scrutinee = scrutinee_local, .min_len = cb.min_byte_size },
+                var binding_locals = try self.prepareBinaryBindingLocals(.{
+                    .case_arms = owner_arms,
                 });
+                defer binding_locals.deinit();
+                const resolver = BinarySizeResolver{
+                    .binding_locals = &binding_locals,
+                };
+                var read_plan: BinaryReadPlan = .{};
+                defer read_plan.deinit(self.allocator);
+                const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
+                const len_check_local = try self.emitBinaryRangeCheck(
+                    scrutinee_local,
+                    .{ .static = 0 },
+                    .{ .static = cb.min_byte_size },
+                );
 
                 // Emit one offset-aware bin_match_prefix per string-literal
                 // segment and AND the results with the length check. Computed
@@ -13528,7 +14344,12 @@ pub const IrBuilder = struct {
                 // Literal, pinned, and repeated segments are value
                 // constraints: their comparisons belong to the CONDITION, so
                 // a failed comparison falls through to the next arm.
-                if (try self.emitBinaryValueChecks(cb.segments, scrutinee_local, .{ .case_arms = owner_arms })) |value_condition| {
+                if (try self.emitBinaryValueChecks(
+                    cb.segments,
+                    scrutinee_local,
+                    resolver,
+                    &read_plan,
+                )) |value_condition| {
                     condition_local = try self.emitAnd(condition_local, value_condition);
                 }
 
@@ -13541,7 +14362,8 @@ pub const IrBuilder = struct {
                 try self.emitBinarySegmentExtractions(
                     cb.segments,
                     scrutinee_local,
-                    .{ .case_arms = owner_arms },
+                    resolver,
+                    &read_plan,
                 );
 
                 try self.lowerDecisionTreeForCaseNode(cb.success, case_arms, scrutinee_map, dest, span, narrowing_context);
@@ -13736,6 +14558,29 @@ pub const IrBuilder = struct {
         scrutinee_map: *std.AutoHashMap(u32, LocalId),
         span: ast.SourceSpan,
     ) anyerror!void {
+        const storage_is_active = if (self.active_dispatch_binding_storage) |active|
+            active.clauses.ptr == clauses.ptr and active.clauses.len == clauses.len
+        else
+            false;
+        if (!storage_is_active) {
+            var storage = try self.prepareDispatchBindingStorage(clauses);
+            defer storage.deinit();
+
+            const saved_storage = self.active_dispatch_binding_storage;
+            self.active_dispatch_binding_storage = .{
+                .clauses = clauses,
+                .storage = &storage,
+            };
+            defer self.active_dispatch_binding_storage = saved_storage;
+
+            return self.lowerDecisionTreeForDispatchWithSpan(
+                decision,
+                clauses,
+                scrutinee_map,
+                span,
+            );
+        }
+
         const budget_root = self.beginDecisionTreeLoweringBudget(span);
         defer self.endDecisionTreeLoweringBudget(budget_root);
         try self.enterDecisionTreeLowering();
@@ -14094,18 +14939,32 @@ pub const IrBuilder = struct {
                 const owner_index: usize = @intCast(cb.owner_body_index);
                 if (owner_index >= clauses.len) return error.MalformedDecisionTree;
                 const owner_clause = &clauses[owner_index];
-                const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
-                const len_check_local = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .bin_len_check = .{ .dest = len_check_local, .scrutinee = scrutinee_local, .min_len = cb.min_byte_size },
+                var binding_locals = try self.prepareBinaryBindingLocals(.{
+                    .clause = owner_clause,
                 });
+                defer binding_locals.deinit();
+                const resolver = BinarySizeResolver{
+                    .binding_locals = &binding_locals,
+                };
+                var read_plan: BinaryReadPlan = .{};
+                defer read_plan.deinit(self.allocator);
+                const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
+                const len_check_local = try self.emitBinaryRangeCheck(
+                    scrutinee_local,
+                    .{ .static = 0 },
+                    .{ .static = cb.min_byte_size },
+                );
 
                 var dispatch_condition = len_check_local;
                 if (try self.emitBinaryPrefixChecks(cb.segments, scrutinee_local)) |prefix_condition| {
                     dispatch_condition = try self.emitAnd(dispatch_condition, prefix_condition);
                 }
-                if (try self.emitBinaryValueChecks(cb.segments, scrutinee_local, .{ .clause = owner_clause })) |value_condition| {
+                if (try self.emitBinaryValueChecks(
+                    cb.segments,
+                    scrutinee_local,
+                    resolver,
+                    &read_plan,
+                )) |value_condition| {
                     dispatch_condition = try self.emitAnd(dispatch_condition, value_condition);
                 }
 
@@ -14119,7 +14978,8 @@ pub const IrBuilder = struct {
                 try self.emitBinarySegmentExtractions(
                     cb.segments,
                     scrutinee_local,
-                    .{ .clause = owner_clause },
+                    resolver,
+                    &read_plan,
                 );
 
                 // Refinements and all remaining columns are represented in the
@@ -14136,29 +14996,24 @@ pub const IrBuilder = struct {
             },
             .bind => |bind_node| {
                 const scrutinee_local = try self.resolveScrutinee(bind_node.source, scrutinee_map);
-                var binding_local: ?LocalId = null;
-                for (clauses) |clause| {
-                    for (clause.list_bindings) |binding| {
-                        if (binding.binding_id != bind_node.binding_id) continue;
-                        if (binding_local) |existing_local| {
-                            if (existing_local != binding.local_index) return error.ConflictingPatternBindingStorage;
-                        } else {
-                            binding_local = binding.local_index;
-                        }
-                    }
-                    for (clause.cons_tail_bindings) |binding| {
-                        if (binding.binding_id != bind_node.binding_id) continue;
-                        if (binding_local) |existing_local| {
-                            if (existing_local != binding.local_index) return error.ConflictingPatternBindingStorage;
-                        } else {
-                            binding_local = binding.local_index;
-                        }
-                    }
+                const source_scrutinee_id = decisionScrutineeId(bind_node.source) orelse return error.UnresolvedScrutinee;
+                const active_storage = self.active_dispatch_binding_storage orelse
+                    return error.MissingPatternBindingStorage;
+                const storage = active_storage.storage.get(bind_node.binding_id) orelse
+                    return error.MissingPatternBindingStorage;
+
+                switch (storage.location) {
+                    .parameter => |parameter_index| {
+                        if (source_scrutinee_id != parameter_index) return error.MalformedDecisionTree;
+                        const canonical_local = self.current_param_locals.get(parameter_index) orelse
+                            return error.MissingPatternBindingStorage;
+                        if (scrutinee_local != canonical_local) return error.MalformedDecisionTree;
+                    },
+                    .local => |binding_local| {
+                        try self.emitLocalGet(binding_local, scrutinee_local);
+                    },
                 }
-                try self.emitLocalGet(
-                    binding_local orelse return error.MissingPatternBindingStorage,
-                    scrutinee_local,
-                );
+
                 try self.lowerDecisionTreeForDispatch(bind_node.next, clauses, scrutinee_map);
             },
             .extract_struct => |es| {
@@ -28633,7 +29488,7 @@ test "P0-07 R4-F3 cons-tail bind lowering uses BindNode local identity" {
     try std.testing.expectEqual(@as(usize, 1), local_get_count);
 }
 
-test "P0-07 R4-F3 dynamic binary size lowering selects local by BindingId" {
+test "P0-07 R4-F3 dynamic binary size lowering selects local by BindingId and carries range coordinates" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -28676,7 +29531,7 @@ test "P0-07 R4-F3 dynamic binary size lowering selects local by BindingId" {
         .{ .pattern = null, .guard = null, .body = body, .bindings = &decoy_bindings },
         .{ .pattern = null, .guard = null, .body = body, .bindings = &selected_bindings },
     };
-    const segment = hir_mod.BinaryMatchSegment{
+    const dynamic_segment = hir_mod.BinaryMatchSegment{
         .pattern = null,
         .type_spec = .string,
         .endianness = .big,
@@ -28688,38 +29543,156 @@ test "P0-07 R4-F3 dynamic binary size lowering selects local by BindingId" {
         .string_literal = null,
         .span = .{ .start = 26, .end = 59 },
     };
+    const fixed_segment = hir_mod.BinaryMatchSegment{
+        .pattern = null,
+        .type_spec = .default,
+        .endianness = .big,
+        .size = null,
+        .string_literal = null,
+        .span = .{ .start = 61, .end = 62 },
+    };
+    const rest_segment = hir_mod.BinaryMatchSegment{
+        .pattern = null,
+        .type_spec = .string,
+        .endianness = .big,
+        .size = null,
+        .string_literal = null,
+        .span = .{ .start = 64, .end = 68 },
+    };
 
     var builder = IrBuilder.init(alloc, &interner);
     defer builder.deinit();
-    var tracker: BinOffsetTracker = .{};
+    var tracker = BinOffsetTracker{ .static_bytes = 1 };
+    var range_condition: ?LocalId = null;
+    var read_plan: IrBuilder.BinaryReadPlan = .{};
+    defer read_plan.deinit(alloc);
+    var read_cursor: IrBuilder.BinarySegmentCursor = .{};
     try builder.lowerBinarySegment(
         &tracker,
         .{ .case_arms = &arms },
-        segment,
+        dynamic_segment,
+        try read_cursor.takeSite(),
         7,
         99,
+        &range_condition,
+        .{ .prepare = &read_plan },
+        &read_cursor,
+    );
+    try builder.lowerBinarySegment(
+        &tracker,
+        .{ .case_arms = &arms },
+        fixed_segment,
+        try read_cursor.takeSite(),
+        7,
+        null,
+        &range_condition,
+        .{ .prepare = &read_plan },
+        &read_cursor,
+    );
+    try builder.lowerBinarySegment(
+        &tracker,
+        .{ .case_arms = &arms },
+        rest_segment,
+        try read_cursor.takeSite(),
+        7,
+        100,
+        &range_condition,
+        .{ .prepare = &read_plan },
+        &read_cursor,
     );
 
-    var slice_count: usize = 0;
+    var range_checks: [3]BinLenCheck = undefined;
+    var range_check_count: usize = 0;
+    var saturating_adds: [2]BinaryOp = undefined;
+    var saturating_add_count: usize = 0;
+    var dynamic_slice_count: usize = 0;
+    var rest_slice_count: usize = 0;
     for (builder.current_instrs.items) |instruction| {
         switch (instruction) {
+            .bin_len_check => |check| {
+                if (range_check_count >= range_checks.len) return error.TooManyRangeChecks;
+                range_checks[range_check_count] = check;
+                range_check_count += 1;
+            },
+            .binary_op => |operation| {
+                if (operation.op != .add_sat) continue;
+                if (saturating_add_count >= saturating_adds.len) return error.TooManySaturatingAdds;
+                saturating_adds[saturating_add_count] = operation;
+                saturating_add_count += 1;
+            },
             .bin_slice => |slice| {
-                slice_count += 1;
-                try std.testing.expectEqual(@as(LocalId, 99), slice.dest);
-                const length = slice.length orelse
-                    return error.ExpectedDynamicBinarySize;
-                switch (length) {
-                    .static => return error.ExpectedDynamicBinarySize,
-                    .dynamic => |local| try std.testing.expectEqual(
-                        @as(LocalId, 42),
-                        local,
-                    ),
+                try std.testing.expectEqual(@as(LocalId, 7), slice.source);
+                if (slice.dest == 99) {
+                    dynamic_slice_count += 1;
+                    switch (slice.offset) {
+                        .static => |offset| try std.testing.expectEqual(@as(u32, 1), offset),
+                        .dynamic => return error.ExpectedStaticInitialOffset,
+                    }
+                    const length = slice.length orelse return error.ExpectedDynamicBinarySize;
+                    switch (length) {
+                        .static => return error.ExpectedDynamicBinarySize,
+                        .dynamic => |local| try std.testing.expectEqual(@as(LocalId, 42), local),
+                    }
+                } else if (slice.dest == 100) {
+                    rest_slice_count += 1;
+                    if (slice.length != null) return error.ExpectedRestSlice;
                 }
             },
             else => {},
         }
     }
-    try std.testing.expectEqual(@as(usize, 1), slice_count);
+
+    try std.testing.expect(range_condition != null);
+    try std.testing.expectEqual(@as(usize, 3), range_check_count);
+    try std.testing.expectEqual(@as(usize, 2), saturating_add_count);
+    try std.testing.expectEqual(@as(usize, 1), dynamic_slice_count);
+    try std.testing.expectEqual(@as(usize, 1), rest_slice_count);
+
+    for (range_checks) |check| {
+        try std.testing.expectEqual(@as(LocalId, 7), check.scrutinee);
+    }
+    switch (range_checks[0].offset) {
+        .static => |offset| try std.testing.expectEqual(@as(u32, 1), offset),
+        .dynamic => return error.ExpectedStaticInitialOffset,
+    }
+    switch (range_checks[0].length) {
+        .static => return error.ExpectedDynamicBinarySize,
+        .dynamic => |local| try std.testing.expectEqual(@as(LocalId, 42), local),
+    }
+    switch (range_checks[1].offset) {
+        .static => return error.ExpectedDynamicOffset,
+        .dynamic => |local| try std.testing.expectEqual(saturating_adds[0].dest, local),
+    }
+    switch (range_checks[1].length) {
+        .static => |length| try std.testing.expectEqual(@as(u32, 1), length),
+        .dynamic => return error.ExpectedStaticWidth,
+    }
+    switch (range_checks[2].offset) {
+        .static => return error.ExpectedDynamicOffset,
+        .dynamic => |local| try std.testing.expectEqual(saturating_adds[1].dest, local),
+    }
+    switch (range_checks[2].length) {
+        .static => |length| try std.testing.expectEqual(@as(u32, 0), length),
+        .dynamic => return error.ExpectedStaticWidth,
+    }
+
+    try std.testing.expectEqual(@as(LocalId, 42), saturating_adds[0].rhs);
+    try std.testing.expectEqual(saturating_adds[0].dest, saturating_adds[1].lhs);
+    var initial_base_found = false;
+    var fixed_width_found = false;
+    for (builder.current_instrs.items) |instruction| switch (instruction) {
+        .const_int => |constant| {
+            if (constant.dest == saturating_adds[0].lhs and constant.value == 1) {
+                initial_base_found = true;
+            }
+            if (constant.dest == saturating_adds[1].rhs and constant.value == 1) {
+                fixed_width_found = true;
+            }
+        },
+        else => {},
+    };
+    try std.testing.expect(initial_base_found);
+    try std.testing.expect(fixed_width_found);
 }
 
 test "P0-07 R4-F3 condition-time binary size extraction selects local by BindingId" {
@@ -28816,13 +29789,20 @@ test "P0-07 R4-F3 condition-time binary size extraction selects local by Binding
     var builder = IrBuilder.init(alloc, &interner);
     defer builder.deinit();
     builder.next_local = 100;
+    var read_plan: IrBuilder.BinaryReadPlan = .{};
+    defer read_plan.deinit(alloc);
     _ = try builder.emitBinaryValueChecks(
         &segments,
         7,
         .{ .clause = &clause },
+        &read_plan,
     );
 
     var canonical_size_reads: usize = 0;
+    var range_checks: [2]BinLenCheck = undefined;
+    var range_check_count: usize = 0;
+    var saturating_adds: [2]BinaryOp = undefined;
+    var saturating_add_count: usize = 0;
     for (builder.current_instrs.items) |instruction| {
         switch (instruction) {
             .bin_read_int => |read| {
@@ -28839,10 +29819,651 @@ test "P0-07 R4-F3 condition-time binary size extraction selects local by Binding
                     }
                 }
             },
+            .bin_len_check => |check| {
+                if (range_check_count >= range_checks.len) return error.TooManyRangeChecks;
+                range_checks[range_check_count] = check;
+                range_check_count += 1;
+            },
+            .binary_op => |operation| {
+                if (operation.op != .add_sat) continue;
+                if (saturating_add_count >= saturating_adds.len) return error.TooManySaturatingAdds;
+                saturating_adds[saturating_add_count] = operation;
+                saturating_add_count += 1;
+            },
             else => {},
         }
     }
+
     try std.testing.expectEqual(@as(usize, 1), canonical_size_reads);
+    try std.testing.expectEqual(@as(usize, 2), range_check_count);
+    try std.testing.expectEqual(@as(usize, 2), saturating_add_count);
+
+    switch (range_checks[0].offset) {
+        .static => |offset| try std.testing.expectEqual(@as(u32, 1), offset),
+        .dynamic => return error.ExpectedStaticInitialOffset,
+    }
+    switch (range_checks[0].length) {
+        .static => return error.ExpectedDynamicBinarySize,
+        .dynamic => |local| try std.testing.expectEqual(@as(LocalId, 42), local),
+    }
+    try std.testing.expectEqual(@as(LocalId, 42), saturating_adds[0].rhs);
+
+    switch (range_checks[1].offset) {
+        .static => return error.ExpectedDynamicOffset,
+        .dynamic => |local| try std.testing.expectEqual(saturating_adds[0].dest, local),
+    }
+    switch (range_checks[1].length) {
+        .static => |length| try std.testing.expectEqual(@as(u32, 1), length),
+        .dynamic => return error.ExpectedStaticWidth,
+    }
+    try std.testing.expectEqual(saturating_adds[0].dest, saturating_adds[1].lhs);
+}
+
+test "P0-07 R4-F3 utf8 condition emits frame-local first-byte and decoded-width proofs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    const binding_name = try interner.intern("codepoint");
+    const fresh_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = binding_name,
+        .binding_id = 41,
+        .span = .{ .start = 2, .end = 11 },
+    } };
+    const segment = hir_mod.BinaryMatchSegment{
+        .pattern = &fresh_pattern,
+        .type_spec = .utf8,
+        .endianness = .big,
+        .size = null,
+        .string_literal = null,
+        .span = .{ .start = 0, .end = 18 },
+    };
+    const binary_bindings = [_]hir_mod.BinaryBinding{.{
+        .binding_id = 41,
+        .name = binding_name,
+        .param_index = 0,
+        .segment_index = 0,
+        .local_index = 42,
+        .segment = segment,
+    }};
+    const body = try testBlock(alloc, &.{});
+    const clause = hir_mod.Clause{
+        .params = &.{},
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = try testFailureDecision(alloc),
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .binary_bindings = &binary_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+    var read_plan: IrBuilder.BinaryReadPlan = .{};
+    defer read_plan.deinit(alloc);
+    const condition = try builder.emitBinaryValueChecks(
+        &.{segment},
+        7,
+        .{ .clause = &clause },
+        &read_plan,
+    );
+
+    var range_checks: [2]BinLenCheck = undefined;
+    var range_check_count: usize = 0;
+    var utf8_read: ?BinReadUtf8 = null;
+    var saturating_add: ?BinaryOp = null;
+    var boolean_ands: [2]BinaryOp = undefined;
+    var boolean_and_count: usize = 0;
+    for (builder.current_instrs.items) |instruction| switch (instruction) {
+        .bin_len_check => |check| {
+            if (range_check_count >= range_checks.len) return error.TooManyRangeChecks;
+            range_checks[range_check_count] = check;
+            range_check_count += 1;
+        },
+        .bin_read_utf8 => |read| {
+            if (utf8_read != null) return error.TooManyUtf8Reads;
+            utf8_read = read;
+        },
+        .binary_op => |operation| switch (operation.op) {
+            .add_sat => {
+                if (saturating_add != null) return error.TooManySaturatingAdds;
+                saturating_add = operation;
+            },
+            .bool_and => {
+                if (boolean_and_count >= boolean_ands.len) return error.TooManyBooleanConjunctions;
+                boolean_ands[boolean_and_count] = operation;
+                boolean_and_count += 1;
+            },
+            else => {},
+        },
+        else => {},
+    };
+
+    try std.testing.expect(condition != null);
+    try std.testing.expectEqual(@as(usize, 2), range_check_count);
+    const read = utf8_read orelse return error.ExpectedUtf8Read;
+    const advance = saturating_add orelse return error.ExpectedSaturatingAdd;
+    try std.testing.expectEqual(@as(LocalId, 42), read.dest_codepoint);
+    try std.testing.expect(read.dest_valid != read.dest_codepoint);
+    try std.testing.expect(read.dest_valid != read.dest_len);
+    try std.testing.expectEqual(@as(usize, 2), boolean_and_count);
+    const validity_conjunction = boolean_ands[0];
+    try std.testing.expect(
+        validity_conjunction.lhs == read.dest_valid or
+            validity_conjunction.rhs == read.dest_valid,
+    );
+    const controlling_conjunction = boolean_ands[1];
+    try std.testing.expectEqual(condition.?, controlling_conjunction.dest);
+    try std.testing.expect(
+        controlling_conjunction.lhs == validity_conjunction.dest or
+            controlling_conjunction.rhs == validity_conjunction.dest,
+    );
+    try std.testing.expectEqual(@as(LocalId, 7), read.source);
+    switch (read.offset) {
+        .static => |offset| try std.testing.expectEqual(@as(u32, 0), offset),
+        .dynamic => return error.ExpectedStaticInitialOffset,
+    }
+
+    for (range_checks) |check| {
+        try std.testing.expectEqual(@as(LocalId, 7), check.scrutinee);
+        switch (check.offset) {
+            .static => |offset| try std.testing.expectEqual(@as(u32, 0), offset),
+            .dynamic => return error.ExpectedStaticInitialOffset,
+        }
+    }
+    switch (range_checks[0].length) {
+        .static => |length| try std.testing.expectEqual(@as(u32, 1), length),
+        .dynamic => return error.ExpectedStaticWidth,
+    }
+    switch (range_checks[1].length) {
+        .static => return error.ExpectedDynamicUtf8Width,
+        .dynamic => |local| try std.testing.expectEqual(read.dest_len, local),
+    }
+    try std.testing.expectEqual(read.dest_len, advance.rhs);
+
+    var zero_base_found = false;
+    for (builder.current_instrs.items) |instruction| switch (instruction) {
+        .const_int => |constant| {
+            if (constant.dest == advance.lhs and constant.value == 0) {
+                zero_base_found = true;
+            }
+        },
+        else => {},
+    };
+    try std.testing.expect(zero_base_found);
+}
+
+test "P0-07 R4-F3 utf8 condition and extraction share one decode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    const binding_name = try interner.intern("codepoint");
+    const fresh_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = binding_name,
+        .binding_id = 41,
+        .span = .{ .start = 2, .end = 11 },
+    } };
+    const segment = hir_mod.BinaryMatchSegment{
+        .pattern = &fresh_pattern,
+        .type_spec = .utf8,
+        .endianness = .big,
+        .size = null,
+        .string_literal = null,
+        .span = .{ .start = 0, .end = 18 },
+    };
+    const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{
+        .segments = &.{segment},
+    } };
+    const params = [_]hir_mod.TypedParam{.{
+        .binding_id = null,
+        .name = null,
+        .type_id = types_mod.TypeStore.STRING,
+        .pattern = &binary_pattern,
+    }};
+    const binary_bindings = [_]hir_mod.BinaryBinding{.{
+        .binding_id = 41,
+        .name = binding_name,
+        .param_index = 0,
+        .segment_index = 0,
+        .local_index = 42,
+        .segment = segment,
+    }};
+    const body = try testBlock(alloc, &.{});
+    const clause = hir_mod.Clause{
+        .params = &params,
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = try testFailureDecision(alloc),
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .binary_bindings = &binary_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+    try builder.emitClauseBindingsAndBody(&clause);
+
+    const Utf8ReadCounter = struct {
+        count: usize = 0,
+
+        fn visit(context: *@This(), instruction: *const Instruction) void {
+            if (instruction.* == .bin_read_utf8) context.count += 1;
+        }
+    };
+    var counter = Utf8ReadCounter{};
+    try forEachInstructionInStream(
+        alloc,
+        builder.current_instrs.items,
+        &counter,
+        Utf8ReadCounter.visit,
+    );
+    try std.testing.expectEqual(@as(usize, 1), counter.count);
+}
+
+test "P0-07 R4-F3 utf8 read plan keys structural sites not binding identity" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    const prefix = try interner.intern("!");
+    const codepoint_name = try interner.intern("codepoint");
+    const outer_name = try interner.intern("outer");
+    const pin_storage = hir_mod.Expr{
+        .kind = .{ .local_get = 6 },
+        .type_id = types_mod.TypeStore.U64,
+        .span = .{ .start = 0, .end = 5 },
+    };
+    const first_pin = hir_mod.MatchPattern{ .lexical_pin = .{
+        .name = outer_name,
+        .binding_id = 99,
+        .span = .{ .start = 12, .end = 18 },
+        .storage = &pin_storage,
+    } };
+    const second_pin = hir_mod.MatchPattern{ .lexical_pin = .{
+        .name = outer_name,
+        .binding_id = 99,
+        .span = .{ .start = 26, .end = 32 },
+        .storage = &pin_storage,
+    } };
+    const literal = hir_mod.MatchPattern{ .literal = .{ .int = 65 } };
+    const fresh = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = codepoint_name,
+        .binding_id = 41,
+        .span = .{ .start = 52, .end = 61 },
+    } };
+    const repeated = hir_mod.MatchPattern{ .repeated_bind = .{
+        .name = codepoint_name,
+        .binding_id = 41,
+        .span = .{ .start = 69, .end = 78 },
+    } };
+    const segments = [_]hir_mod.BinaryMatchSegment{
+        .{
+            .pattern = null,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = null,
+            .string_literal = prefix,
+            .span = .{ .start = 2, .end = 5 },
+        },
+        .{
+            .pattern = &first_pin,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 7, .end = 20 },
+        },
+        .{
+            .pattern = &second_pin,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 22, .end = 34 },
+        },
+        .{
+            .pattern = &literal,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 36, .end = 48 },
+        },
+        .{
+            .pattern = &fresh,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 50, .end = 63 },
+        },
+        .{
+            .pattern = &repeated,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 65, .end = 80 },
+        },
+    };
+    const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{
+        .segments = &segments,
+    } };
+    const params = [_]hir_mod.TypedParam{.{
+        .binding_id = null,
+        .name = null,
+        .type_id = types_mod.TypeStore.STRING,
+        .pattern = &binary_pattern,
+    }};
+    const binary_bindings = [_]hir_mod.BinaryBinding{.{
+        .binding_id = 41,
+        .name = codepoint_name,
+        .param_index = 0,
+        .segment_index = 4,
+        .local_index = 42,
+        .segment = segments[4],
+    }};
+    const body = try testBlock(alloc, &.{});
+    const clause = hir_mod.Clause{
+        .params = &params,
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = try testFailureDecision(alloc),
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .binary_bindings = &binary_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+    try builder.emitClauseBindingsAndBody(&clause);
+
+    const Utf8ReadCollector = struct {
+        reads: [5]BinReadUtf8 = undefined,
+        count: usize = 0,
+        overflow: bool = false,
+
+        fn visit(context: *@This(), instruction: *const Instruction) void {
+            switch (instruction.*) {
+                .bin_read_utf8 => |read| {
+                    if (context.count >= context.reads.len) {
+                        context.overflow = true;
+                        return;
+                    }
+                    context.reads[context.count] = read;
+                    context.count += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var collector = Utf8ReadCollector{};
+    try forEachInstructionInStream(
+        alloc,
+        builder.current_instrs.items,
+        &collector,
+        Utf8ReadCollector.visit,
+    );
+
+    try std.testing.expect(!collector.overflow);
+    try std.testing.expectEqual(@as(usize, 5), collector.count);
+    switch (collector.reads[0].offset) {
+        .static => |offset| try std.testing.expectEqual(@as(u32, 1), offset),
+        .dynamic => return error.ExpectedFixedNonzeroPinOffset,
+    }
+    try std.testing.expect(collector.reads[0].dest_codepoint != collector.reads[1].dest_codepoint);
+    try std.testing.expectEqual(@as(LocalId, 42), collector.reads[3].dest_codepoint);
+    try std.testing.expect(collector.reads[4].dest_codepoint != collector.reads[3].dest_codepoint);
+
+    for (collector.reads[0..collector.count], 0..) |read, read_index| {
+        try std.testing.expect(read.dest_valid != read.dest_codepoint);
+        try std.testing.expect(read.dest_valid != read.dest_len);
+        try std.testing.expect(read.dest_codepoint != read.dest_len);
+        for (collector.reads[0..read_index]) |previous| {
+            try std.testing.expect(read.dest_valid != previous.dest_valid);
+            try std.testing.expect(read.dest_codepoint != previous.dest_codepoint);
+            try std.testing.expect(read.dest_len != previous.dest_len);
+        }
+    }
+}
+
+test "P0-07 R4-F3 nested utf8 reads keep structural order and frame-local offsets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    const outer_prefix = try interner.intern("A");
+    const nested_prefix = try interner.intern("B");
+    const nested_name = try interner.intern("nested_codepoint");
+    const trailing_name = try interner.intern("trailing_codepoint");
+    const nested_fresh = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = nested_name,
+        .binding_id = 51,
+        .span = .{ .start = 18, .end = 34 },
+    } };
+    const trailing_fresh = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = trailing_name,
+        .binding_id = 53,
+        .span = .{ .start = 48, .end = 66 },
+    } };
+    const nested_segments = [_]hir_mod.BinaryMatchSegment{
+        .{
+            .pattern = null,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = null,
+            .string_literal = nested_prefix,
+            .span = .{ .start = 14, .end = 17 },
+        },
+        .{
+            .pattern = &nested_fresh,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 18, .end = 40 },
+        },
+    };
+    const nested_pattern = hir_mod.MatchPattern{ .binary_match = .{
+        .segments = &nested_segments,
+    } };
+    const outer_segments = [_]hir_mod.BinaryMatchSegment{
+        .{
+            .pattern = null,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = null,
+            .string_literal = outer_prefix,
+            .span = .{ .start = 2, .end = 5 },
+        },
+        .{
+            .pattern = &nested_pattern,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = .{ .literal = 4 },
+            .string_literal = null,
+            .span = .{ .start = 7, .end = 42 },
+        },
+        .{
+            .pattern = &trailing_fresh,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 44, .end = 68 },
+        },
+    };
+    const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{
+        .segments = &outer_segments,
+    } };
+    const params = [_]hir_mod.TypedParam{.{
+        .binding_id = null,
+        .name = null,
+        .type_id = types_mod.TypeStore.STRING,
+        .pattern = &binary_pattern,
+    }};
+    const binary_bindings = [_]hir_mod.BinaryBinding{
+        .{
+            .binding_id = 51,
+            .name = nested_name,
+            .param_index = 0,
+            .segment_index = 1,
+            .local_index = 52,
+            .segment = nested_segments[1],
+        },
+        .{
+            .binding_id = 53,
+            .name = trailing_name,
+            .param_index = 0,
+            .segment_index = 2,
+            .local_index = 54,
+            .segment = outer_segments[2],
+        },
+    };
+    const body = try testBlock(alloc, &.{});
+    const clause = hir_mod.Clause{
+        .params = &params,
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = try testFailureDecision(alloc),
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .binary_bindings = &binary_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+    try builder.emitClauseBindingsAndBody(&clause);
+
+    const Utf8ReadCollector = struct {
+        reads: [2]BinReadUtf8 = undefined,
+        count: usize = 0,
+        overflow: bool = false,
+
+        fn visit(context: *@This(), instruction: *const Instruction) void {
+            switch (instruction.*) {
+                .bin_read_utf8 => |read| {
+                    if (context.count >= context.reads.len) {
+                        context.overflow = true;
+                        return;
+                    }
+                    context.reads[context.count] = read;
+                    context.count += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var collector = Utf8ReadCollector{};
+    try forEachInstructionInStream(
+        alloc,
+        builder.current_instrs.items,
+        &collector,
+        Utf8ReadCollector.visit,
+    );
+
+    try std.testing.expect(!collector.overflow);
+    try std.testing.expectEqual(@as(usize, 2), collector.count);
+    try std.testing.expectEqual(@as(LocalId, 52), collector.reads[0].dest_codepoint);
+    try std.testing.expectEqual(@as(LocalId, 54), collector.reads[1].dest_codepoint);
+    try std.testing.expect(collector.reads[0].source != collector.reads[1].source);
+    switch (collector.reads[0].offset) {
+        .static => |offset| try std.testing.expectEqual(@as(u32, 1), offset),
+        .dynamic => return error.ExpectedNestedFrameStaticOffset,
+    }
+    switch (collector.reads[1].offset) {
+        .static => |offset| try std.testing.expectEqual(@as(u32, 5), offset),
+        .dynamic => return error.ExpectedOuterFrameStaticOffset,
+    }
+}
+
+test "P0-07 R4-F3 static binary patterns retain one outer length comparison" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    const segments = [_]hir_mod.BinaryMatchSegment{
+        .{
+            .pattern = null,
+            .type_spec = .default,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 2, .end = 3 },
+        },
+        .{
+            .pattern = null,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = .{ .literal = 2 },
+            .string_literal = null,
+            .span = .{ .start = 5, .end = 20 },
+        },
+    };
+    const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{
+        .segments = &segments,
+    } };
+    const params = [_]hir_mod.TypedParam{.{
+        .binding_id = null,
+        .name = null,
+        .type_id = types_mod.TypeStore.UNKNOWN,
+        .pattern = &binary_pattern,
+    }};
+    const body = try testBlock(alloc, &.{});
+    const clause = hir_mod.Clause{
+        .params = &params,
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = try testFailureDecision(alloc),
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    var binary_plan: IrBuilder.BinaryMatchPlan = .{};
+    defer binary_plan.deinit(alloc);
+    const condition = try builder.emitBinaryMatchConditions(&clause, &binary_plan);
+
+    var range_check_count: usize = 0;
+    for (builder.current_instrs.items) |instruction| switch (instruction) {
+        .bin_len_check => |check| {
+            range_check_count += 1;
+            switch (check.offset) {
+                .static => |offset| try std.testing.expectEqual(@as(u32, 0), offset),
+                .dynamic => return error.ExpectedStaticInitialOffset,
+            }
+            switch (check.length) {
+                .static => |length| try std.testing.expectEqual(@as(u32, 3), length),
+                .dynamic => return error.ExpectedStaticWidth,
+            }
+        },
+        else => {},
+    };
+
+    try std.testing.expect(condition != null);
+    try std.testing.expectEqual(@as(usize, 1), binary_plan.params.items.len);
+    try std.testing.expectEqual(@as(usize, 1), range_check_count);
 }
 
 test "scanExprForTryVariants handles deep expression chains without native recursion" {
@@ -29345,76 +30966,4 @@ test "P1-02-A: the packed prefix+name+arity symbol is injective across struct/fu
     const packed_a = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s_a, mangled_b, 1 });
     const packed_b = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s, mangled_a_b, 1 });
     try std.testing.expect(!std.mem.eql(u8, packed_a, packed_b));
-}
-
-test "P0-07 R4-F3 utf8 condition and extraction share one decode" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-
-    var interner = ast.StringInterner.init(alloc);
-    defer interner.deinit();
-
-    const binding_name = try interner.intern("codepoint");
-    const fresh_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
-        .name = binding_name,
-        .binding_id = 41,
-        .span = .{ .start = 2, .end = 11 },
-    } };
-    const segment = hir_mod.BinaryMatchSegment{
-        .pattern = &fresh_pattern,
-        .type_spec = .utf8,
-        .endianness = .big,
-        .size = null,
-        .string_literal = null,
-        .span = .{ .start = 0, .end = 18 },
-    };
-    const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{
-        .segments = &.{segment},
-    } };
-    const params = [_]hir_mod.TypedParam{.{
-        .binding_id = null,
-        .name = null,
-        .type_id = types_mod.TypeStore.STRING,
-        .pattern = &binary_pattern,
-    }};
-    const binary_bindings = [_]hir_mod.BinaryBinding{.{
-        .binding_id = 41,
-        .name = binding_name,
-        .param_index = 0,
-        .segment_index = 0,
-        .local_index = 42,
-        .segment = segment,
-    }};
-    const body = try testBlock(alloc, &.{});
-    const clause = hir_mod.Clause{
-        .params = &params,
-        .return_type = types_mod.TypeStore.UNKNOWN,
-        .decision = try testFailureDecision(alloc),
-        .body = body,
-        .refinement = null,
-        .tuple_bindings = &.{},
-        .binary_bindings = &binary_bindings,
-    };
-
-    var builder = IrBuilder.init(alloc, &interner);
-    defer builder.deinit();
-    builder.next_local = 100;
-    try builder.emitClauseBindingsAndBody(&clause);
-
-    const Utf8ReadCounter = struct {
-        count: usize = 0,
-
-        fn visit(context: *@This(), instruction: *const Instruction) void {
-            if (instruction.* == .bin_read_utf8) context.count += 1;
-        }
-    };
-    var counter = Utf8ReadCounter{};
-    try forEachInstructionInStream(
-        alloc,
-        builder.current_instrs.items,
-        &counter,
-        Utf8ReadCounter.visit,
-    );
-    try std.testing.expectEqual(@as(usize, 1), counter.count);
 }

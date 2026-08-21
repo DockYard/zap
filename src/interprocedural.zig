@@ -1200,6 +1200,7 @@ pub const InterproceduralAnalyzer = struct {
                 .bin_read_float => |brf| try fresh_locals.put(brf.dest, {}),
                 .bin_slice => |bs| try fresh_locals.put(bs.dest, {}),
                 .bin_read_utf8 => |bru| {
+                    try fresh_locals.put(bru.dest_valid, {});
                     try fresh_locals.put(bru.dest_codepoint, {});
                     try fresh_locals.put(bru.dest_len, {});
                 },

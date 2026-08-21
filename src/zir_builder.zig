@@ -376,6 +376,10 @@ fn mapBinopTag(op: ir.BinaryOp.Op, result_type: ir.ZigType, overflow_traps: bool
     const int_checked = is_float or overflow_traps;
     return switch (op) {
         .add => @intFromEnum(if (int_checked) Zir.Inst.Tag.add else Zir.Inst.Tag.addwrap),
+        // Internal binary-pattern cursor advancement is saturating in every
+        // optimize mode so a rejected extreme size cannot trap or wrap before
+        // its strict range predicate selects the failure continuation.
+        .add_sat => @intFromEnum(Zir.Inst.Tag.add_sat),
         .sub => @intFromEnum(if (int_checked) Zir.Inst.Tag.sub else Zir.Inst.Tag.subwrap),
         .mul => @intFromEnum(if (int_checked) Zir.Inst.Tag.mul else Zir.Inst.Tag.mulwrap),
         .div => @intFromEnum(if (is_float) Zir.Inst.Tag.div else Zir.Inst.Tag.div_trunc),
@@ -11039,14 +11043,51 @@ pub const ZirDriver = struct {
 
             .bin_len_check => |blc| {
                 const data_ref = try self.refForLocal(blc.scrutinee);
-                const len_ref = zir_builder_emit_field_val(self.handle, data_ref, "len", 3);
-                if (len_ref == error_ref) return error.EmitFailed;
-                const min_ref = zir_builder_emit_int(self.handle, @intCast(blc.min_len));
-                if (min_ref == error_ref) return error.EmitFailed;
-                const cmp_tag: u8 = @intFromEnum(Zir.Inst.Tag.cmp_gte);
-                const ref = zir_builder_emit_binop(self.handle, cmp_tag, len_ref, min_ref);
-                if (ref == error_ref) return error.EmitFailed;
-                try self.setLocal(blc.dest, ref);
+                const static_endpoint: ?u32 = switch (blc.offset) {
+                    .static => |offset| switch (blc.length) {
+                        .static => |length| std.math.add(u32, offset, length) catch return error.EmitFailed,
+                        .dynamic => null,
+                    },
+                    .dynamic => null,
+                };
+
+                if (static_endpoint) |endpoint| {
+                    // Preserve the static fast path: one length load and one
+                    // comparison, with no runtime helper call.
+                    const len_ref = zir_builder_emit_field_val(self.handle, data_ref, "len", 3);
+                    if (len_ref == error_ref) return error.EmitFailed;
+                    const endpoint_ref = zir_builder_emit_int(self.handle, @intCast(endpoint));
+                    if (endpoint_ref == error_ref) return error.EmitFailed;
+                    const cmp_tag: u8 = @intFromEnum(Zir.Inst.Tag.cmp_gte);
+                    const ref = zir_builder_emit_binop(self.handle, cmp_tag, len_ref, endpoint_ref);
+                    if (ref == error_ref) return error.EmitFailed;
+                    try self.setLocal(blc.dest, ref);
+                } else {
+                    // A dynamic start or width requires the subtraction-based
+                    // strict predicate. Readers remain independently clamped
+                    // for eager construction, but only this result authorizes
+                    // the source row.
+                    const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
+                    if (rt_import == error_ref) return error.EmitFailed;
+                    const helpers = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.binary_helpers);
+                    if (helpers == error_ref) return error.EmitFailed;
+                    const range_fn = zir_builder_emit_field_val(self.handle, helpers, "rangeInBounds", 13);
+                    if (range_fn == error_ref) return error.EmitFailed;
+                    const offset_ref = switch (blc.offset) {
+                        .static => |offset| zir_builder_emit_int(self.handle, @intCast(offset)),
+                        .dynamic => |local| try self.refForLocal(local),
+                    };
+                    if (offset_ref == error_ref) return error.EmitFailed;
+                    const length_ref = switch (blc.length) {
+                        .static => |length| zir_builder_emit_int(self.handle, @intCast(length)),
+                        .dynamic => |local| try self.refForLocal(local),
+                    };
+                    if (length_ref == error_ref) return error.EmitFailed;
+                    const args = [_]u32{ data_ref, offset_ref, length_ref };
+                    const ref = zir_builder_emit_call_ref(self.handle, range_fn, &args, 3);
+                    if (ref == error_ref) return error.EmitFailed;
+                    try self.setLocal(blc.dest, ref);
+                }
             },
             .bin_read_int => |bri| {
                 // Emit: @import("zap_runtime").BinaryHelpers.<readFunc>(source, offset[, bit_offset])
@@ -11201,7 +11242,6 @@ pub const ZirDriver = struct {
                 }
             },
             .bin_read_utf8 => |bru| {
-                // Two calls: utf8ByteLen for dest_len, utf8Decode for dest_codepoint
                 const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
                 if (rt_import == error_ref) return error.EmitFailed;
                 const helpers = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.binary_helpers);
@@ -11214,21 +11254,23 @@ pub const ZirDriver = struct {
                 };
                 if (offset_ref == error_ref) return error.EmitFailed;
 
-                // 1. dest_len = BinaryHelpers.utf8ByteLen(source, offset)
-                const byte_len_fn = zir_builder_emit_field_val(self.handle, helpers, "utf8ByteLen", 11);
-                if (byte_len_fn == error_ref) return error.EmitFailed;
-                const len_args = [_]u32{ source_ref, offset_ref };
-                const len_ref = zir_builder_emit_call_ref(self.handle, byte_len_fn, &len_args, 2);
+                const decode_fn = zir_builder_emit_field_val(self.handle, helpers, "utf8Decode", 10);
+                if (decode_fn == error_ref) return error.EmitFailed;
+                const decode_args = [_]u32{ source_ref, offset_ref };
+                const result_ref = zir_builder_emit_call_ref(self.handle, decode_fn, &decode_args, 2);
+                if (result_ref == error_ref) return error.EmitFailed;
+
+                const valid_ref = zir_builder_emit_field_val(self.handle, result_ref, "valid", 5);
+                if (valid_ref == error_ref) return error.EmitFailed;
+                try self.setLocal(bru.dest_valid, valid_ref);
+
+                const len_ref = zir_builder_emit_field_val(self.handle, result_ref, "byte_len", 8);
                 if (len_ref == error_ref) return error.EmitFailed;
                 try self.setLocal(bru.dest_len, len_ref);
 
-                // 2. dest_codepoint = BinaryHelpers.utf8Decode(source, offset, len)
-                const decode_fn = zir_builder_emit_field_val(self.handle, helpers, "utf8Decode", 10);
-                if (decode_fn == error_ref) return error.EmitFailed;
-                const decode_args = [_]u32{ source_ref, offset_ref, len_ref };
-                const cp_ref = zir_builder_emit_call_ref(self.handle, decode_fn, &decode_args, 3);
-                if (cp_ref == error_ref) return error.EmitFailed;
-                try self.setLocal(bru.dest_codepoint, cp_ref);
+                const codepoint_ref = zir_builder_emit_field_val(self.handle, result_ref, "codepoint", 9);
+                if (codepoint_ref == error_ref) return error.EmitFailed;
+                try self.setLocal(bru.dest_codepoint, codepoint_ref);
             },
             .bin_match_prefix => |bmp| {
                 // Emit: @import("zap_runtime").BinaryHelpers.matchPrefix(source, offset, expected)
@@ -12501,7 +12543,8 @@ pub const ZirDriver = struct {
 
     fn instructionDefinesLocal(instruction: ir.Instruction, local: ir.LocalId) bool {
         switch (instruction) {
-            .bin_read_utf8 => |value| return value.dest_codepoint == local or value.dest_len == local,
+            .bin_read_utf8 => |value| return value.dest_valid == local or
+                value.dest_codepoint == local or value.dest_len == local,
             else => {},
         }
         return if (instructionDest(instruction)) |dest| dest == local else false;
@@ -13578,6 +13621,17 @@ test "mapBinopTag: per-mode integer overflow policy (checked vs wrapping)" {
     const add_wrap = mapBinopTag(.add, .i64, false).?;
     try std.testing.expectEqual(@intFromEnum(Zir.Inst.Tag.addwrap), add_wrap);
 
+    // Saturating cursor arithmetic is an internal memory-safety primitive,
+    // not source `+`; its behavior is invariant across optimize modes.
+    try std.testing.expectEqual(
+        @intFromEnum(Zir.Inst.Tag.add_sat),
+        mapBinopTag(.add_sat, .i64, true).?,
+    );
+    try std.testing.expectEqual(
+        @intFromEnum(Zir.Inst.Tag.add_sat),
+        mapBinopTag(.add_sat, .i64, false).?,
+    );
+
     const sub_checked = mapBinopTag(.sub, .i64, true).?;
     try std.testing.expectEqual(@intFromEnum(Zir.Inst.Tag.sub), sub_checked);
     const sub_wrap = mapBinopTag(.sub, .i64, false).?;
@@ -13598,6 +13652,72 @@ test "mapBinopTag: per-mode integer overflow policy (checked vs wrapping)" {
         @intFromEnum(Zir.Inst.Tag.add),
         mapBinopTag(.add, .f64, false).?,
     );
+}
+
+test "P0-07 R4-F3 bin_len_check keeps static fast path and dynamic strict helper path" {
+    const source = @embedFile("zir_builder.zig");
+    const branch_start = std.mem.indexOf(
+        u8,
+        source,
+        "            .bin_len_check => |blc| {",
+    ) orelse return error.TestUnexpectedResult;
+    const branch_end = std.mem.indexOfPos(
+        u8,
+        source,
+        branch_start,
+        "            .bin_read_int => |bri| {",
+    ) orelse return error.TestUnexpectedResult;
+    const branch_source = source[branch_start..branch_end];
+    const dynamic_marker =
+        "                } else {\n" ++
+        "                    // A dynamic start or width requires the subtraction-based";
+    const dynamic_start = std.mem.indexOf(u8, branch_source, dynamic_marker) orelse
+        return error.TestUnexpectedResult;
+    const static_source = branch_source[0..dynamic_start];
+    const dynamic_source = branch_source[dynamic_start..];
+
+    try std.testing.expect(std.mem.indexOf(u8, static_source, "std.math.add(") != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        static_source,
+        "catch return error.EmitFailed",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        static_source,
+        "const len_ref = zir_builder_emit_field_val(",
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, static_source, "data_ref, \"len\", 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, static_source, "Zir.Inst.Tag.cmp_gte") != null);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, static_source, "zir_builder_emit_binop"),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        std.mem.count(u8, static_source, "zir_builder_emit_call_ref"),
+    );
+    try std.testing.expect(std.mem.indexOf(u8, static_source, "rangeInBounds") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, dynamic_source, "rangeInBounds") != null);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        dynamic_source,
+        "const args = [_]u32{ data_ref, offset_ref, length_ref };",
+    ) != null);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        std.mem.count(u8, dynamic_source, "zir_builder_emit_call_ref"),
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        std.mem.count(u8, dynamic_source, "zir_builder_emit_binop"),
+    );
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        dynamic_source,
+        ".dynamic => |local| try self.refForLocal(local)",
+    ) != null);
 }
 
 test "mapReturnType routes optional returns through complex ret_ty emission" {
@@ -14765,7 +14885,6 @@ test "ZirDriver P4J2 side-effect emissions propagate backend failures at source 
     try std.testing.expect(std.mem.indexOf(u8, source, "if (guard_ref == error_ref) return error.EmitFailed;") != null);
 }
 
-
 // Runtime function routing is handled by `:zig.Struct.function(args)` calls
 // in Zap library files (lib/*.zap). The compiler's HIR builder lowers those
 // calls to `call_builtin` instructions, which the ZIR builder emits as
@@ -15224,7 +15343,6 @@ test "StructEmissionScope transfers consumed temporary handle and restores drive
     try std.testing.expect(driver.current_emit_struct == null);
     try std.testing.expectEqual(@as(usize, 0), FakeDestroy.call_count);
 }
-
 
 // ---------------------------------------------------------------------------
 // P0-08 typed synthetic declarations (security remediation Wave 1)

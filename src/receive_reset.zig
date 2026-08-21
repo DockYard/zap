@@ -496,6 +496,7 @@ const Walker = struct {
             .bin_read_int => |x| self.recordDef(x.dest, position, false),
             .bin_read_float => |x| self.recordDef(x.dest, position, false),
             .bin_read_utf8 => |x| {
+                self.recordDef(x.dest_valid, position, false);
                 self.recordDef(x.dest_codepoint, position, false);
                 self.recordDef(x.dest_len, position, false);
             },

@@ -682,6 +682,7 @@ pub const GeneralizedEscapeAnalyzer = struct {
             .bin_read_float => |brf| try self.setEscapeAndEnqueue(func_id, brf.dest, .no_escape),
             .bin_slice => |bs| try self.setEscapeAndEnqueue(func_id, bs.dest, .no_escape),
             .bin_read_utf8 => |bru| {
+                try self.setEscapeAndEnqueue(func_id, bru.dest_valid, .no_escape);
                 try self.setEscapeAndEnqueue(func_id, bru.dest_codepoint, .no_escape);
                 try self.setEscapeAndEnqueue(func_id, bru.dest_len, .no_escape);
             },

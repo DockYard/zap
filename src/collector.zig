@@ -54,8 +54,14 @@ const PatternRowBindingMap = std.HashMapUnmanaged(
 const PatternRowContext = struct {
     allocator: std.mem.Allocator,
     first_bindings: PatternRowBindingMap = .empty,
+    fresh_binding_log: std.ArrayListUnmanaged(scope.BindingId) = .empty,
+    binary_authorities: std.AutoHashMapUnmanaged(scope.BindingId, void) = .empty,
+    binary_authority_log: std.ArrayListUnmanaged(scope.BindingId) = .empty,
 
     fn deinit(self: *PatternRowContext) void {
+        self.binary_authority_log.deinit(self.allocator);
+        self.binary_authorities.deinit(self.allocator);
+        self.fresh_binding_log.deinit(self.allocator);
         self.first_bindings.deinit(self.allocator);
     }
 
@@ -69,6 +75,50 @@ const PatternRowContext = struct {
         binding_id: scope.BindingId,
     ) !void {
         try self.first_bindings.put(self.allocator, key, binding_id);
+        errdefer _ = self.first_bindings.remove(key);
+        try self.fresh_binding_log.append(self.allocator, binding_id);
+    }
+
+    fn freshBindingCheckpoint(self: *const PatternRowContext) usize {
+        return self.fresh_binding_log.items.len;
+    }
+
+    fn binaryAuthorityCheckpoint(self: *const PatternRowContext) usize {
+        return self.binary_authority_log.items.len;
+    }
+
+    fn containsBinaryAuthority(
+        self: *const PatternRowContext,
+        binding_id: scope.BindingId,
+    ) bool {
+        return self.binary_authorities.contains(binding_id);
+    }
+
+    fn publishFreshBindingsSince(
+        self: *PatternRowContext,
+        checkpoint: usize,
+    ) !void {
+        std.debug.assert(checkpoint <= self.fresh_binding_log.items.len);
+        for (self.fresh_binding_log.items[checkpoint..]) |binding_id| {
+            const entry = try self.binary_authorities.getOrPut(
+                self.allocator,
+                binding_id,
+            );
+            if (entry.found_existing) continue;
+            errdefer _ = self.binary_authorities.remove(binding_id);
+            try self.binary_authority_log.append(self.allocator, binding_id);
+        }
+    }
+
+    fn rollbackBinaryAuthorities(
+        self: *PatternRowContext,
+        checkpoint: usize,
+    ) void {
+        std.debug.assert(checkpoint <= self.binary_authority_log.items.len);
+        while (self.binary_authority_log.items.len > checkpoint) {
+            const binding_id = self.binary_authority_log.pop().?;
+            std.debug.assert(self.binary_authorities.remove(binding_id));
+        }
     }
 };
 
@@ -1817,7 +1867,49 @@ pub const Collector = struct {
                 );
             },
             .binary => |binary_pattern| {
-                for (binary_pattern.segments) |segment| {
+                const authority_checkpoint =
+                    row_context.binaryAuthorityCheckpoint();
+                defer row_context.rollbackBinaryAuthorities(
+                    authority_checkpoint,
+                );
+
+                for (binary_pattern.segments) |*segment| {
+                    if (self.occurrence_refresh) {
+                        self.graph.removeBinarySizeOccurrence(segment);
+                    }
+
+                    if (segment.size) |segment_size| {
+                        switch (segment_size) {
+                            .literal => {},
+                            .variable => |variable| {
+                                const key = PatternRowKey{
+                                    .name = variable.name,
+                                    .scopes = variable.meta.scopes.slice(),
+                                };
+                                if (row_context.find(key)) |binding_id| {
+                                    if (row_context.containsBinaryAuthority(
+                                        binding_id,
+                                    )) {
+                                        try self.graph.recordBinarySizeOccurrence(
+                                            segment,
+                                            binding_id,
+                                        );
+                                    } else {
+                                        try self.addMissingBinarySizeBindingError(
+                                            variable,
+                                        );
+                                    }
+                                } else {
+                                    try self.addMissingBinarySizeBindingError(
+                                        variable,
+                                    );
+                                }
+                            },
+                        }
+                    }
+
+                    const fresh_binding_checkpoint =
+                        row_context.freshBindingCheckpoint();
                     switch (segment.value) {
                         .pattern => |segment_pattern| try self.collectPatternBindersBudgeted(
                             segment_pattern,
@@ -1827,6 +1919,9 @@ pub const Collector = struct {
                         ),
                         .expr, .string_literal => {},
                     }
+                    try row_context.publishFreshBindingsSince(
+                        fresh_binding_checkpoint,
+                    );
                 }
             },
             .tagged_union_variant => |variant_pattern| {
@@ -1851,6 +1946,18 @@ pub const Collector = struct {
             .{self.interner.get(pin.name)},
         );
         try self.addError(message, pin.meta.span);
+    }
+
+    fn addMissingBinarySizeBindingError(
+        self: *Collector,
+        variable: *const ast.VarRef,
+    ) !void {
+        const message = try std.fmt.allocPrint(
+            self.allocator,
+            "binary segment size variable `{s}` is not bound by an earlier segment of this binary pattern",
+            .{self.interner.get(variable.name)},
+        );
+        try self.addError(message, variable.meta.span);
     }
 
     // ============================================================

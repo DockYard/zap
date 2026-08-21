@@ -889,6 +889,7 @@ pub const UseDefInfo = struct {
                 }
             },
             .bin_read_utf8 => |bru| {
+                try info.recordDef(bru.dest_valid, block);
                 try info.recordDef(bru.dest_codepoint, block);
                 try info.recordDef(bru.dest_len, block);
                 try info.recordUse(bru.source, block);

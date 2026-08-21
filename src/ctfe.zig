@@ -13,6 +13,7 @@ const ast = @import("ast.zig");
 const env = @import("env.zig");
 const glob = @import("glob.zig");
 const build_cache = @import("build_cache.zig");
+const binary_utf8 = @import("zap_binary_utf8");
 
 const VALUE_TRAVERSAL_INLINE_STACK_CAPACITY = 128;
 const MAX_VALUE_TRAVERSAL_DEPTH = 4096;
@@ -1861,6 +1862,15 @@ fn hashZigType(hasher: *std.hash.Wyhash, ty: ir.ZigType) void {
     }
 }
 
+fn hashBinOffset(hasher: *std.hash.Wyhash, offset: ir.BinOffset) void {
+    const tag = std.meta.activeTag(offset);
+    hasher.update(&[_]u8{@intFromEnum(tag)});
+    switch (offset) {
+        .static => |value| hasher.update(std.mem.asBytes(&value)),
+        .dynamic => |local_id| hasher.update(std.mem.asBytes(&local_id)),
+    }
+}
+
 fn hashLiteralValueForIr(hasher: *std.hash.Wyhash, value: ir.LiteralValue) void {
     const tag = std.meta.activeTag(value);
     hasher.update(&[_]u8{@intFromEnum(tag)});
@@ -2275,7 +2285,8 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
         .bin_len_check => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
             hasher.update(std.mem.asBytes(&v.scrutinee));
-            hasher.update(std.mem.asBytes(&v.min_len));
+            hashBinOffset(hasher, v.offset);
+            hashBinOffset(hasher, v.length);
         },
         .bin_read_int => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
@@ -2299,6 +2310,7 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
             };
         },
         .bin_read_utf8 => |v| {
+            hasher.update(std.mem.asBytes(&v.dest_valid));
             hasher.update(std.mem.asBytes(&v.dest_codepoint));
             hasher.update(std.mem.asBytes(&v.dest_len));
             hasher.update(std.mem.asBytes(&v.source));
@@ -3439,9 +3451,15 @@ pub const Interpreter = struct {
 
             // === Binary pattern matching ===
             .bin_len_check => |blc| {
-                const val = try self.readLocal(frame, blc.scrutinee);
-                const bytes = getBinaryBytes(val);
-                frame.setLocal(blc.dest, .{ .bool_val = if (bytes) |b| b.len >= blc.min_len else false });
+                const bytes = getBinaryBytes(try self.readLocal(frame, blc.scrutinee));
+                const in_bounds = if (bytes) |data| bounds: {
+                    const offset = (try self.resolveRangeCoordinate(blc.offset, frame)) orelse break :bounds false;
+                    const length = (try self.resolveRangeCoordinate(blc.length, frame)) orelse break :bounds false;
+                    const frame_length: u128 = @intCast(data.len);
+                    if (offset > frame_length) break :bounds false;
+                    break :bounds length <= frame_length - offset;
+                } else false;
+                frame.setLocal(blc.dest, .{ .bool_val = in_bounds });
                 return .continued;
             },
             .bin_read_int => |bri| {
@@ -3449,11 +3467,11 @@ pub const Interpreter = struct {
                     try self.emitError(.type_error, "bin_read_int on non-binary value");
                     return error.CtfeFailure;
                 };
-                const offset = try self.resolveOffset(bri.offset, frame);
+                const offset = try self.resolveReadOffset(bri.offset, frame, source.len);
                 const byte_count: usize = (@as(usize, bri.bits) + 7) / 8;
-                if (offset + byte_count > source.len) {
-                    try self.emitError(.index_out_of_bounds, "binary read out of bounds");
-                    return error.CtfeFailure;
+                if (byte_count > source.len - offset) {
+                    frame.setLocal(bri.dest, .{ .int = 0 });
+                    return .continued;
                 }
                 const bytes = source[offset..][0..byte_count];
                 var result: i64 = 0;
@@ -3484,20 +3502,20 @@ pub const Interpreter = struct {
                     try self.emitError(.type_error, "bin_read_float on non-binary value");
                     return error.CtfeFailure;
                 };
-                const offset = try self.resolveOffset(brf.offset, frame);
+                const offset = try self.resolveReadOffset(brf.offset, frame, source.len);
                 if (brf.bits == 64) {
-                    if (offset + 8 > source.len) {
-                        try self.emitError(.index_out_of_bounds, "binary read out of bounds");
-                        return error.CtfeFailure;
+                    if (8 > source.len - offset) {
+                        frame.setLocal(brf.dest, .{ .float = 0.0 });
+                        return .continued;
                     }
                     var buf: [8]u8 = undefined;
                     @memcpy(&buf, source[offset..][0..8]);
                     const val: f64 = @bitCast(std.mem.readInt(u64, &buf, if (brf.endianness == .little) .little else .big));
                     frame.setLocal(brf.dest, .{ .float = val });
                 } else {
-                    if (offset + 4 > source.len) {
-                        try self.emitError(.index_out_of_bounds, "binary read out of bounds");
-                        return error.CtfeFailure;
+                    if (4 > source.len - offset) {
+                        frame.setLocal(brf.dest, .{ .float = 0.0 });
+                        return .continued;
                     }
                     var buf: [4]u8 = undefined;
                     @memcpy(&buf, source[offset..][0..4]);
@@ -3511,19 +3529,14 @@ pub const Interpreter = struct {
                     try self.emitError(.type_error, "bin_slice on non-binary value");
                     return error.CtfeFailure;
                 };
-                const offset = try self.resolveOffset(bs.offset, frame);
-                if (offset > source.len) {
-                    try self.emitError(.index_out_of_bounds, "binary slice offset out of bounds");
-                    return error.CtfeFailure;
-                }
-                if (bs.length) |len_offset| {
-                    const length = try self.resolveOffset(len_offset, frame);
-                    const end = offset + length;
-                    if (end > source.len) {
-                        try self.emitError(.index_out_of_bounds, "binary slice length out of bounds");
-                        return error.CtfeFailure;
-                    }
-                    frame.setLocal(bs.dest, .{ .string = source[offset..end] });
+                const offset = try self.resolveReadOffset(bs.offset, frame, source.len);
+                if (bs.length) |length_coordinate| {
+                    const length = try self.resolveReadLength(
+                        length_coordinate,
+                        frame,
+                        source.len - offset,
+                    );
+                    frame.setLocal(bs.dest, .{ .string = source[offset .. offset + length] });
                 } else {
                     frame.setLocal(bs.dest, .{ .string = source[offset..] });
                 }
@@ -3534,25 +3547,12 @@ pub const Interpreter = struct {
                     try self.emitError(.type_error, "bin_read_utf8 on non-binary value");
                     return error.CtfeFailure;
                 };
-                const offset = try self.resolveOffset(bru.offset, frame);
-                if (offset >= source.len) {
-                    try self.emitError(.index_out_of_bounds, "binary read_utf8 out of bounds");
-                    return error.CtfeFailure;
-                }
-                const byte_len = std.unicode.utf8ByteSequenceLength(source[offset]) catch {
-                    try self.emitError(.type_error, "invalid UTF-8 sequence");
-                    return error.CtfeFailure;
-                };
-                if (offset + byte_len > source.len) {
-                    try self.emitError(.index_out_of_bounds, "incomplete UTF-8 sequence");
-                    return error.CtfeFailure;
-                }
-                const codepoint = std.unicode.utf8Decode(source[offset..][0..byte_len]) catch {
-                    try self.emitError(.type_error, "invalid UTF-8 codepoint");
-                    return error.CtfeFailure;
-                };
-                frame.setLocal(bru.dest_codepoint, .{ .int = @intCast(codepoint) });
-                frame.setLocal(bru.dest_len, .{ .int = @intCast(byte_len) });
+                const offset = try self.resolveReadOffset(bru.offset, frame, source.len);
+                const result = binary_utf8.decode(source[offset..]);
+
+                frame.setLocal(bru.dest_valid, .{ .bool_val = result.valid });
+                frame.setLocal(bru.dest_len, .{ .int = result.byte_len });
+                frame.setLocal(bru.dest_codepoint, .{ .int = @intCast(result.codepoint) });
                 return .continued;
             },
             .bin_match_prefix => |bmp| {
@@ -3561,10 +3561,14 @@ pub const Interpreter = struct {
                     return .continued;
                 };
                 // Compare at the segment's byte offset, not always at byte 0,
-                // mirroring the runtime helper (audit ir-1--01).
-                const offset = try self.resolveOffset(bmp.offset, frame);
-                const matches = offset <= source.len and
-                    std.mem.startsWith(u8, source[offset..], bmp.expected);
+                // mirroring the runtime helper (audit ir-1--01). Invalid,
+                // negative, and out-of-frame coordinates cannot make even an
+                // empty prefix succeed.
+                const matches = if (try self.resolveRangeCoordinate(bmp.offset, frame)) |wide_offset| matches: {
+                    if (wide_offset > @as(u128, @intCast(source.len))) break :matches false;
+                    const offset: usize = @intCast(wide_offset);
+                    break :matches std.mem.startsWith(u8, source[offset..], bmp.expected);
+                } else false;
                 frame.setLocal(bmp.dest, .{ .bool_val = matches });
                 return .continued;
             },
@@ -3684,6 +3688,7 @@ pub const Interpreter = struct {
 
         switch (op.op) {
             .add => return self.numericOp(lhs, rhs, .add),
+            .add_sat => return self.numericOp(lhs, rhs, .add_sat),
             .sub => return self.numericOp(lhs, rhs, .sub),
             .mul => return self.numericOp(lhs, rhs, .mul),
             .div => {
@@ -3824,6 +3829,7 @@ pub const Interpreter = struct {
                     }
                     return .{ .int = switch (op) {
                         .add => a +% b,
+                        .add_sat => a +| b,
                         .sub => a -% b,
                         .mul => a *% b,
                         .div => @divTrunc(a, b),
@@ -3834,14 +3840,18 @@ pub const Interpreter = struct {
                 else => {},
             },
             .float => |a| switch (rhs) {
-                .float => |b| return .{ .float = switch (op) {
-                    .add => a + b,
-                    .sub => a - b,
-                    .mul => a * b,
-                    .div => a / b,
-                    .rem_op => @rem(a, b),
-                    else => unreachable,
-                } },
+                .float => |b| {
+                    if (op != .add_sat) {
+                        return .{ .float = switch (op) {
+                            .add => a + b,
+                            .sub => a - b,
+                            .mul => a * b,
+                            .div => a / b,
+                            .rem_op => @rem(a, b),
+                            else => unreachable,
+                        } };
+                    }
+                },
                 else => {},
             },
             else => {},
@@ -5622,17 +5632,74 @@ pub const Interpreter = struct {
         };
     }
 
-    fn resolveOffset(self: *Interpreter, offset: ir.BinOffset, frame: *const Frame) CtfeInterpretError!usize {
-        return switch (offset) {
-            .static => |v| @intCast(v),
-            .dynamic => |local_id| {
-                const val = try self.readLocal(frame, local_id);
-                return switch (val) {
-                    .int => |v| if (v >= 0) @intCast(v) else 0,
-                    else => 0,
-                };
+    fn resolveBinaryCoordinate(
+        self: *Interpreter,
+        coordinate: ir.BinOffset,
+        frame: *const Frame,
+    ) CtfeInterpretError!?i64 {
+        return switch (coordinate) {
+            .static => |value| @intCast(value),
+            .dynamic => |local_id| switch (try self.readLocal(frame, local_id)) {
+                .int => |value| value,
+                else => null,
             },
         };
+    }
+
+    /// Resolve a coordinate for the strict binary-range predicate. Negative and
+    /// non-integer dynamic values are invalid rather than clamped so they can
+    /// never authorize a pattern match.
+    fn resolveRangeCoordinate(
+        self: *Interpreter,
+        coordinate: ir.BinOffset,
+        frame: *const Frame,
+    ) CtfeInterpretError!?u128 {
+        const value = (try self.resolveBinaryCoordinate(coordinate, frame)) orelse return null;
+        if (value < 0) return null;
+        return @intCast(value);
+    }
+
+    fn resolveClampedBinaryCoordinate(
+        self: *Interpreter,
+        coordinate: ir.BinOffset,
+        frame: *const Frame,
+        maximum: usize,
+        invalid_fallback: usize,
+    ) CtfeInterpretError!usize {
+        const value = (try self.resolveBinaryCoordinate(coordinate, frame)) orelse return invalid_fallback;
+        if (value < 0) return invalid_fallback;
+
+        const unsigned: u128 = @intCast(value);
+        const maximum_wide: u128 = @intCast(maximum);
+        if (unsigned > maximum_wide) return maximum;
+        return @intCast(unsigned);
+    }
+
+    /// Resolve a reader offset with the runtime helper's memory-safe semantics:
+    /// invalid or out-of-frame starts clamp to the end of the current frame.
+    fn resolveReadOffset(
+        self: *Interpreter,
+        coordinate: ir.BinOffset,
+        frame: *const Frame,
+        frame_length: usize,
+    ) CtfeInterpretError!usize {
+        return self.resolveClampedBinaryCoordinate(
+            coordinate,
+            frame,
+            frame_length,
+            frame_length,
+        );
+    }
+
+    /// Resolve a reader length with the runtime helper's memory-safe semantics:
+    /// invalid lengths become zero and oversized lengths clamp to the remainder.
+    fn resolveReadLength(
+        self: *Interpreter,
+        coordinate: ir.BinOffset,
+        frame: *const Frame,
+        maximum: usize,
+    ) CtfeInterpretError!usize {
+        return self.resolveClampedBinaryCoordinate(coordinate, frame, maximum, 0);
     }
 
     fn matchLiteralValue(val: CtValue, lit: ir.LiteralValue) bool {
@@ -12107,13 +12174,13 @@ test "interpreter: field_set appends map key" {
     try testing.expectEqual(@as(i64, 99), result.int);
 }
 
-test "interpreter: bin_len_check" {
+test "interpreter: bin_len_check enforces frame-local ranges" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
-    const func = ir.Function{
+    const static_func = ir.Function{
         .id = 0,
-        .name = "bin_fn",
+        .name = "static_range",
         .scope_id = 0,
         .arity = 1,
         .params = &.{.{ .name = "data", .type_expr = .string }},
@@ -12122,7 +12189,12 @@ test "interpreter: bin_len_check" {
             .label = 0,
             .instructions = &.{
                 .{ .param_get = .{ .dest = 0, .index = 0 } },
-                .{ .bin_len_check = .{ .dest = 1, .scrutinee = 0, .min_len = 3 } },
+                .{ .bin_len_check = .{
+                    .dest = 1,
+                    .scrutinee = 0,
+                    .offset = .{ .static = 1 },
+                    .length = .{ .static = 3 },
+                } },
                 .{ .ret = .{ .value = 1 } },
             },
         }},
@@ -12130,17 +12202,72 @@ test "interpreter: bin_len_check" {
         .captures = &.{},
         .local_count = 2,
     };
-    const functions = [_]ir.Function{func};
+    const dynamic_func = ir.Function{
+        .id = 1,
+        .name = "dynamic_range",
+        .scope_id = 0,
+        .arity = 3,
+        .params = &.{
+            .{ .name = "data", .type_expr = .string },
+            .{ .name = "offset", .type_expr = .i64 },
+            .{ .name = "length", .type_expr = .i64 },
+        },
+        .return_type = .bool_type,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .param_get = .{ .dest = 1, .index = 1 } },
+                .{ .param_get = .{ .dest = 2, .index = 2 } },
+                .{ .bin_len_check = .{
+                    .dest = 3,
+                    .scrutinee = 0,
+                    .offset = .{ .dynamic = 1 },
+                    .length = .{ .dynamic = 2 },
+                } },
+                .{ .ret = .{ .value = 3 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 4,
+    };
+    const functions = [_]ir.Function{ static_func, dynamic_func };
     const program = makeTestProgram(&functions);
     var interp = try Interpreter.init(alloc, &program);
     defer interp.deinit();
 
-    const r1 = try interp.evalFunction(0, &.{.{ .string = "hello" }});
-    try testing.expect(r1.bool_val); // 5 >= 3
-
+    const static_exact = try interp.evalFunction(0, &.{.{ .string = "ABCD" }});
+    try testing.expect(static_exact.bool_val);
     interp.steps_remaining = interp.step_budget;
-    const r2 = try interp.evalFunction(0, &.{.{ .string = "ab" }});
-    try testing.expect(!r2.bool_val); // 2 < 3
+    const static_short = try interp.evalFunction(0, &.{.{ .string = "ABC" }});
+    try testing.expect(!static_short.bool_val);
+
+    const RangeCase = struct {
+        offset: CtValue,
+        length: CtValue,
+        expected: bool,
+    };
+    const cases = [_]RangeCase{
+        .{ .offset = .{ .int = 1 }, .length = .{ .int = 3 }, .expected = true },
+        .{ .offset = .{ .int = 4 }, .length = .{ .int = 0 }, .expected = true },
+        .{ .offset = .{ .int = 1 }, .length = .{ .int = 4 }, .expected = false },
+        .{ .offset = .{ .int = 5 }, .length = .{ .int = 0 }, .expected = false },
+        .{ .offset = .{ .int = -1 }, .length = .{ .int = 1 }, .expected = false },
+        .{ .offset = .{ .int = 0 }, .length = .{ .int = -1 }, .expected = false },
+        .{ .offset = .{ .int = std.math.maxInt(i64) }, .length = .{ .int = 0 }, .expected = false },
+        .{ .offset = .{ .int = 0 }, .length = .{ .int = std.math.maxInt(i64) }, .expected = false },
+        .{ .offset = .{ .bool_val = true }, .length = .{ .int = 1 }, .expected = false },
+    };
+    for (cases) |range_case| {
+        interp.steps_remaining = interp.step_budget;
+        const result = try interp.evalFunction(1, &.{
+            .{ .string = "ABCD" },
+            range_case.offset,
+            range_case.length,
+        });
+        try testing.expectEqual(range_case.expected, result.bool_val);
+    }
 }
 
 test "interpreter: bin_match_prefix" {
@@ -12179,13 +12306,13 @@ test "interpreter: bin_match_prefix" {
     try testing.expect(!r2.bool_val);
 }
 
-test "interpreter: bin_slice" {
+test "interpreter: bin_slice preserves rest semantics and clamps eager reads" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
-    const func = ir.Function{
+    const rest_func = ir.Function{
         .id = 0,
-        .name = "slice_fn",
+        .name = "slice_rest",
         .scope_id = 0,
         .arity = 1,
         .params = &.{.{ .name = "data", .type_expr = .string }},
@@ -12202,13 +12329,350 @@ test "interpreter: bin_slice" {
         .captures = &.{},
         .local_count = 2,
     };
+    const dynamic_func = ir.Function{
+        .id = 1,
+        .name = "slice_dynamic",
+        .scope_id = 0,
+        .arity = 3,
+        .params = &.{
+            .{ .name = "data", .type_expr = .string },
+            .{ .name = "offset", .type_expr = .i64 },
+            .{ .name = "length", .type_expr = .i64 },
+        },
+        .return_type = .string,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .param_get = .{ .dest = 1, .index = 1 } },
+                .{ .param_get = .{ .dest = 2, .index = 2 } },
+                .{ .bin_slice = .{
+                    .dest = 3,
+                    .source = 0,
+                    .offset = .{ .dynamic = 1 },
+                    .length = .{ .dynamic = 2 },
+                } },
+                .{ .ret = .{ .value = 3 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 4,
+    };
+    const functions = [_]ir.Function{ rest_func, dynamic_func };
+    const program = makeTestProgram(&functions);
+    var interp = try Interpreter.init(alloc, &program);
+    defer interp.deinit();
+
+    const rest = try interp.evalFunction(0, &.{.{ .string = "hello world" }});
+    try testing.expectEqualStrings("world", rest.string);
+
+    interp.steps_remaining = interp.step_budget;
+    const oversized_length = try interp.evalFunction(1, &.{
+        .{ .string = "ABCD" },
+        .{ .int = 1 },
+        .{ .int = std.math.maxInt(i64) },
+    });
+    try testing.expectEqualStrings("BCD", oversized_length.string);
+
+    interp.steps_remaining = interp.step_budget;
+    const negative_offset = try interp.evalFunction(1, &.{
+        .{ .string = "ABCD" },
+        .{ .int = -1 },
+        .{ .int = 2 },
+    });
+    try testing.expectEqualStrings("", negative_offset.string);
+
+    interp.steps_remaining = interp.step_budget;
+    const negative_length = try interp.evalFunction(1, &.{
+        .{ .string = "ABCD" },
+        .{ .int = 1 },
+        .{ .int = -1 },
+    });
+    try testing.expectEqualStrings("", negative_length.string);
+}
+
+test "interpreter: add_sat preserves cursor arithmetic at i64 boundaries" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const func = ir.Function{
+        .id = 0,
+        .name = "saturating_add",
+        .scope_id = 0,
+        .arity = 2,
+        .params = &.{
+            .{ .name = "lhs", .type_expr = .i64 },
+            .{ .name = "rhs", .type_expr = .i64 },
+        },
+        .return_type = .i64,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .param_get = .{ .dest = 1, .index = 1 } },
+                .{ .binary_op = .{
+                    .dest = 2,
+                    .op = .add_sat,
+                    .lhs = 0,
+                    .rhs = 1,
+                    .result_type = .i64,
+                } },
+                .{ .ret = .{ .value = 2 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 3,
+    };
     const functions = [_]ir.Function{func};
     const program = makeTestProgram(&functions);
     var interp = try Interpreter.init(alloc, &program);
     defer interp.deinit();
 
-    const result = try interp.evalFunction(0, &.{.{ .string = "hello world" }});
-    try testing.expectEqualStrings("world", result.string);
+    const normal = try interp.evalFunction(0, &.{ .{ .int = 20 }, .{ .int = 22 } });
+    try testing.expectEqual(@as(i64, 42), normal.int);
+
+    interp.steps_remaining = interp.step_budget;
+    const positive_saturation = try interp.evalFunction(0, &.{
+        .{ .int = std.math.maxInt(i64) },
+        .{ .int = 1 },
+    });
+    try testing.expectEqual(std.math.maxInt(i64), positive_saturation.int);
+
+    interp.steps_remaining = interp.step_budget;
+    const negative_saturation = try interp.evalFunction(0, &.{
+        .{ .int = std.math.minInt(i64) },
+        .{ .int = -1 },
+    });
+    try testing.expectEqual(std.math.minInt(i64), negative_saturation.int);
+
+    interp.steps_remaining = interp.step_budget;
+    try testing.expectError(
+        error.CtfeFailure,
+        interp.evalFunction(0, &.{ .{ .float = 1.0 }, .{ .float = 2.0 } }),
+    );
+}
+
+test "interpreter: bin_read_utf8 returns strict structured results frame-safely" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const len_func = ir.Function{
+        .id = 0,
+        .name = "utf8_length",
+        .scope_id = 0,
+        .arity = 2,
+        .params = &.{
+            .{ .name = "data", .type_expr = .string },
+            .{ .name = "offset", .type_expr = .i64 },
+        },
+        .return_type = .i64,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .param_get = .{ .dest = 1, .index = 1 } },
+                .{ .bin_read_utf8 = .{
+                    .dest_valid = 4,
+                    .dest_codepoint = 2,
+                    .dest_len = 3,
+                    .source = 0,
+                    .offset = .{ .dynamic = 1 },
+                } },
+                .{ .ret = .{ .value = 3 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 5,
+    };
+    const codepoint_func = ir.Function{
+        .id = 1,
+        .name = "utf8_codepoint",
+        .scope_id = 0,
+        .arity = 2,
+        .params = len_func.params,
+        .return_type = .i64,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .param_get = .{ .dest = 1, .index = 1 } },
+                .{ .bin_read_utf8 = .{
+                    .dest_valid = 4,
+                    .dest_codepoint = 2,
+                    .dest_len = 3,
+                    .source = 0,
+                    .offset = .{ .dynamic = 1 },
+                } },
+                .{ .ret = .{ .value = 2 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 5,
+    };
+    const validity_func = ir.Function{
+        .id = 2,
+        .name = "utf8_validity",
+        .scope_id = 0,
+        .arity = 2,
+        .params = len_func.params,
+        .return_type = .bool_type,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .param_get = .{ .dest = 1, .index = 1 } },
+                .{ .bin_read_utf8 = .{
+                    .dest_valid = 4,
+                    .dest_codepoint = 2,
+                    .dest_len = 3,
+                    .source = 0,
+                    .offset = .{ .dynamic = 1 },
+                } },
+                .{ .ret = .{ .value = 4 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 5,
+    };
+    const functions = [_]ir.Function{ len_func, codepoint_func, validity_func };
+    const program = makeTestProgram(&functions);
+    var interp = try Interpreter.init(alloc, &program);
+    defer interp.deinit();
+
+    const valid_length = try interp.evalFunction(0, &.{
+        .{ .string = "\xE2\x82\xAC" },
+        .{ .int = 0 },
+    });
+    try testing.expectEqual(@as(i64, 3), valid_length.int);
+    interp.steps_remaining = interp.step_budget;
+    const valid_codepoint = try interp.evalFunction(1, &.{
+        .{ .string = "\xE2\x82\xAC" },
+        .{ .int = 0 },
+    });
+    try testing.expectEqual(@as(i64, 0x20AC), valid_codepoint.int);
+    interp.steps_remaining = interp.step_budget;
+    const valid_scalar = try interp.evalFunction(2, &.{
+        .{ .string = "\xE2\x82\xAC" },
+        .{ .int = 0 },
+    });
+    try testing.expect(valid_scalar.bool_val);
+
+    // The decoder retains the leading byte's requested width so the strict
+    // range predicate can reject this truncated frame after eager decoding.
+    interp.steps_remaining = interp.step_budget;
+    const truncated_length = try interp.evalFunction(0, &.{
+        .{ .string = "\xE2\x82" },
+        .{ .int = 0 },
+    });
+    try testing.expectEqual(@as(i64, 3), truncated_length.int);
+    interp.steps_remaining = interp.step_budget;
+    const truncated_codepoint = try interp.evalFunction(1, &.{
+        .{ .string = "\xE2\x82" },
+        .{ .int = 0 },
+    });
+    try testing.expectEqual(@as(i64, 0xFFFD), truncated_codepoint.int);
+    interp.steps_remaining = interp.step_budget;
+    const truncated_validity = try interp.evalFunction(2, &.{
+        .{ .string = "\xE2\x82" },
+        .{ .int = 0 },
+    });
+    try testing.expect(!truncated_validity.bool_val);
+    interp.steps_remaining = interp.step_budget;
+    const malformed_validity = try interp.evalFunction(2, &.{
+        .{ .string = "\xE2\x28\xA1" },
+        .{ .int = 0 },
+    });
+    try testing.expect(!malformed_validity.bool_val);
+
+    interp.steps_remaining = interp.step_budget;
+    const replacement_codepoint = try interp.evalFunction(1, &.{
+        .{ .string = "\xEF\xBF\xBD" },
+        .{ .int = 0 },
+    });
+    try testing.expectEqual(@as(i64, 0xFFFD), replacement_codepoint.int);
+    interp.steps_remaining = interp.step_budget;
+    const replacement_validity = try interp.evalFunction(2, &.{
+        .{ .string = "\xEF\xBF\xBD" },
+        .{ .int = 0 },
+    });
+    try testing.expect(replacement_validity.bool_val);
+
+    interp.steps_remaining = interp.step_budget;
+    const out_of_bounds_length = try interp.evalFunction(0, &.{
+        .{ .string = "A" },
+        .{ .int = std.math.maxInt(i64) },
+    });
+    try testing.expectEqual(@as(i64, 1), out_of_bounds_length.int);
+    interp.steps_remaining = interp.step_budget;
+    const out_of_bounds_codepoint = try interp.evalFunction(1, &.{
+        .{ .string = "A" },
+        .{ .int = std.math.maxInt(i64) },
+    });
+    try testing.expectEqual(@as(i64, 0xFFFD), out_of_bounds_codepoint.int);
+    interp.steps_remaining = interp.step_budget;
+    const out_of_bounds_validity = try interp.evalFunction(2, &.{
+        .{ .string = "A" },
+        .{ .int = std.math.maxInt(i64) },
+    });
+    try testing.expect(!out_of_bounds_validity.bool_val);
+}
+
+test "interpreter: bin_read_int returns a safe fallback before range rejection" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const func = ir.Function{
+        .id = 0,
+        .name = "read_u64",
+        .scope_id = 0,
+        .arity = 2,
+        .params = &.{
+            .{ .name = "data", .type_expr = .string },
+            .{ .name = "offset", .type_expr = .i64 },
+        },
+        .return_type = .i64,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .param_get = .{ .dest = 0, .index = 0 } },
+                .{ .param_get = .{ .dest = 1, .index = 1 } },
+                .{ .bin_read_int = .{
+                    .dest = 2,
+                    .source = 0,
+                    .offset = .{ .dynamic = 1 },
+                    .bits = 64,
+                    .signed = false,
+                    .endianness = .big,
+                } },
+                .{ .ret = .{ .value = 2 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 3,
+    };
+    const functions = [_]ir.Function{func};
+    const program = makeTestProgram(&functions);
+    var interp = try Interpreter.init(alloc, &program);
+    defer interp.deinit();
+
+    const truncated = try interp.evalFunction(0, &.{
+        .{ .string = "A" },
+        .{ .int = 0 },
+    });
+    try testing.expectEqual(@as(i64, 0), truncated.int);
+
+    interp.steps_remaining = interp.step_budget;
+    const invalid_offset = try interp.evalFunction(0, &.{
+        .{ .string = "ABCDEFGH" },
+        .{ .int = -1 },
+    });
+    try testing.expectEqual(@as(i64, 0), invalid_offset.int);
 }
 
 test "memoization: cache hit on second call" {

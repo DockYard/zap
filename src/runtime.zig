@@ -25,6 +25,7 @@ const active_manager = @import("zap_active_manager");
 /// no copy — the barrier lives in `memoryStartupForEntry`, which runs
 /// before the kernel's init entry is ever called.
 const atom_interner = @import("zap_atom_interner");
+const binary_utf8 = @import("zap_binary_utf8");
 
 /// Read an environment variable for a runtime-known name. The runtime
 /// can't `@import("env.zig")` because runtime.zig is injected into Zap
@@ -21332,6 +21333,22 @@ pub const BinaryHelpers = struct {
         return @intCast(unsigned);
     }
 
+    /// Return whether the requested byte range fits completely inside `data`.
+    ///
+    /// Binary readers and slices remain clamped so eager condition construction
+    /// is memory-safe, but a pattern may succeed only when this strict semantic
+    /// predicate is true. Validating the start before subtracting avoids the
+    /// overflow-prone endpoint expression `offset + length`.
+    pub fn rangeInBounds(data: []const u8, offset: i64, length: i64) bool {
+        if (offset < 0 or length < 0) return false;
+
+        const start: u128 = @intCast(offset);
+        const requested: u128 = @intCast(length);
+        const frame_length: u128 = @intCast(data.len);
+        if (start > frame_length) return false;
+        return requested <= frame_length - start;
+    }
+
     // --- Integer reads (byte-aligned) ---
     // Each function reads N bytes from data at the given byte offset
     // using big-endian byte order, returning a u64/i64.
@@ -21486,30 +21503,13 @@ pub const BinaryHelpers = struct {
     }
 
     // --- UTF-8 reads ---
-    // Returns the byte sequence length for the UTF-8 character at data[offset].
-    // Returns `i64` so the decoded length can feed both the offset-advance
-    // `add` chain and `utf8Decode`'s `len` parameter, which are all i64.
-    pub fn utf8ByteLen(data: []const u8, offset: i64) i64 {
-        const o = byteIndex(offset, data.len);
-        if (o >= data.len) return 1;
-        return @intCast(std.unicode.utf8ByteSequenceLength(data[o]) catch 1);
-    }
-
-    // Returns the decoded codepoint for the UTF-8 character at data[offset..offset+len]
-    pub fn utf8Decode(data: []const u8, offset: i64, len: i64) u64 {
-        const o = byteIndex(offset, data.len);
-        const l = byteLen(len, data.len - o);
-        if (o + l > data.len or l == 0 or l > 4) return 0xFFFD;
-        const end = o + l;
-        const byte_slice = data[o..end];
-        // utf8Decode accepts an exact-length slice for each encoded width.
-        return switch (l) {
-            1 => @intCast(byte_slice[0]),
-            2 => @intCast(std.unicode.utf8Decode(byte_slice[0..2]) catch 0xFFFD),
-            3 => @intCast(std.unicode.utf8Decode(byte_slice[0..3]) catch 0xFFFD),
-            4 => @intCast(std.unicode.utf8Decode(byte_slice[0..4]) catch 0xFFFD),
-            else => 0xFFFD,
-        };
+    // Decode from the remaining bytes of the current logical binary frame.
+    // The result keeps validity distinct from nominal width and replacement
+    // output, so canonical U+FFFD remains a successful pattern value while
+    // malformed input rejects the owning row.
+    pub fn utf8Decode(data: []const u8, offset: i64) binary_utf8.Result {
+        const cursor = byteIndex(offset, data.len);
+        return binary_utf8.decode(data[cursor..]);
     }
 
     // --- Prefix matching ---
@@ -21526,6 +21526,19 @@ pub const BinaryHelpers = struct {
         return std.mem.eql(u8, rest[0..expected.len], expected);
     }
 };
+
+test "BinaryHelpers.rangeInBounds accepts only complete frame-local ranges" {
+    const data = "ABCD";
+
+    try std.testing.expect(BinaryHelpers.rangeInBounds(data, 1, 3));
+    try std.testing.expect(BinaryHelpers.rangeInBounds(data, 4, 0));
+    try std.testing.expect(!BinaryHelpers.rangeInBounds(data, 1, 4));
+    try std.testing.expect(!BinaryHelpers.rangeInBounds(data, 5, 0));
+    try std.testing.expect(!BinaryHelpers.rangeInBounds(data, -1, 1));
+    try std.testing.expect(!BinaryHelpers.rangeInBounds(data, 0, -1));
+    try std.testing.expect(!BinaryHelpers.rangeInBounds(data, std.math.maxInt(i64), 0));
+    try std.testing.expect(!BinaryHelpers.rangeInBounds(data, 0, std.math.maxInt(i64)));
+}
 
 // ============================================================
 // Callable dispatch helpers.
@@ -34512,17 +34525,48 @@ test "Float.parse_optional returns null for invalid input" {
     try std.testing.expectEqual(@as(?f64, null), Float.parse_optional("hello"));
 }
 
-test "BinaryHelpers.utf8Decode accepts canonical multibyte slices" {
-    try std.testing.expectEqual(
-        @as(u64, 0x80),
-        BinaryHelpers.utf8Decode("\xC2\x80", 0, 2),
-    );
-    try std.testing.expectEqual(
-        @as(u64, 0x800),
-        BinaryHelpers.utf8Decode("\xE0\xA0\x80", 0, 3),
-    );
-    try std.testing.expectEqual(
-        @as(u64, 0x10FFFF),
-        BinaryHelpers.utf8Decode("\xF4\x8F\xBF\xBF", 0, 4),
-    );
+test "BinaryHelpers.utf8Decode returns strict structured results from frame offsets" {
+    const cases = [_]struct {
+        data: []const u8,
+        offset: i64,
+        expected: binary_utf8.Result,
+    }{
+        .{
+            .data = "x\xC2\x80",
+            .offset = 1,
+            .expected = .{ .valid = true, .byte_len = 2, .codepoint = 0x80 },
+        },
+        .{
+            .data = "\xEF\xBF\xBD",
+            .offset = 0,
+            .expected = .{ .valid = true, .byte_len = 3, .codepoint = 0xFFFD },
+        },
+        .{
+            .data = "\xF4\x90\x80\x80",
+            .offset = 0,
+            .expected = .{ .valid = false, .byte_len = 4, .codepoint = 0xFFFD },
+        },
+        .{
+            .data = "\xE2\x82",
+            .offset = 0,
+            .expected = .{ .valid = false, .byte_len = 3, .codepoint = 0xFFFD },
+        },
+        .{
+            .data = "A",
+            .offset = -1,
+            .expected = .{ .valid = false, .byte_len = 1, .codepoint = 0xFFFD },
+        },
+        .{
+            .data = "A",
+            .offset = std.math.maxInt(i64),
+            .expected = .{ .valid = false, .byte_len = 1, .codepoint = 0xFFFD },
+        },
+    };
+
+    for (cases) |case| {
+        const actual = BinaryHelpers.utf8Decode(case.data, case.offset);
+        try std.testing.expectEqual(case.expected.valid, actual.valid);
+        try std.testing.expectEqual(case.expected.byte_len, actual.byte_len);
+        try std.testing.expectEqual(case.expected.codepoint, actual.codepoint);
+    }
 }

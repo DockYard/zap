@@ -6157,28 +6157,18 @@ pub const HirBuilder = struct {
             }
         }
 
-        // Process binary patterns to create bindings for destructured segments
+        // Process binary patterns to create bindings for destructured segments.
+        // Nested binary patterns remain part of the same parameter's runtime
+        // storage domain, so register their collector-issued identities too.
         self.current_binary_bindings = .empty;
         for (params.items, 0..) |param, param_idx| {
             if (param.pattern) |pat| {
                 if (pat.* == .binary_match) {
-                    for (pat.binary_match.segments, 0..) |seg, seg_idx| {
-                        if (seg.pattern) |sub_pat| {
-                            if (sub_pat.* == .fresh_bind) {
-                                const binding = sub_pat.fresh_bind;
-                                const local_idx = self.next_local;
-                                self.next_local += 1;
-                                try self.current_binary_bindings.append(self.allocator, .{
-                                    .binding_id = binding.binding_id,
-                                    .name = binding.name,
-                                    .param_index = @intCast(param_idx),
-                                    .segment_index = @intCast(seg_idx),
-                                    .local_index = local_idx,
-                                    .segment = seg,
-                                });
-                            }
-                        }
-                    }
+                    try self.collectFunctionBinaryBindings(
+                        pat,
+                        @intCast(param_idx),
+                        clause.meta.span,
+                    );
                 }
             }
         }
@@ -11627,6 +11617,70 @@ pub const HirBuilder = struct {
         return false;
     }
 
+    fn collectFunctionBinaryBindings(
+        self: *HirBuilder,
+        pattern: *const MatchPattern,
+        param_index: u32,
+        diagnostic_span: ast.SourceSpan,
+    ) !void {
+        var budget = HirMatchPatternBindingBudget{};
+        try self.collectFunctionBinaryBindingsBudgeted(
+            pattern,
+            param_index,
+            null,
+            null,
+            diagnostic_span,
+            &budget,
+        );
+    }
+
+    fn collectFunctionBinaryBindingsBudgeted(
+        self: *HirBuilder,
+        pattern: *const MatchPattern,
+        param_index: u32,
+        containing_segment_index: ?u32,
+        containing_segment: ?BinaryMatchSegment,
+        diagnostic_span: ast.SourceSpan,
+        budget: *HirMatchPatternBindingBudget,
+    ) anyerror!void {
+        try self.enterMatchPatternBindingBudget(budget, diagnostic_span);
+        defer budget.leave();
+
+        switch (pattern.*) {
+            .fresh_bind => |binding| {
+                const segment_index = containing_segment_index orelse
+                    return error.MalformedBinaryMatchPattern;
+                const segment = containing_segment orelse
+                    return error.MalformedBinaryMatchPattern;
+                const local_index = self.next_local;
+                self.next_local += 1;
+                try self.current_binary_bindings.append(self.allocator, .{
+                    .binding_id = binding.binding_id,
+                    .name = binding.name,
+                    .param_index = param_index,
+                    .segment_index = segment_index,
+                    .local_index = local_index,
+                    .segment = segment,
+                });
+            },
+            .binary_match => |binary_match| {
+                for (binary_match.segments, 0..) |segment, segment_index| {
+                    if (segment.pattern) |segment_pattern| {
+                        try self.collectFunctionBinaryBindingsBudgeted(
+                            segment_pattern,
+                            param_index,
+                            @intCast(segment_index),
+                            segment,
+                            diagnostic_span,
+                            budget,
+                        );
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
     /// Recursively collect case-arm bindings from a match pattern.
     /// `is_top_level` distinguishes a top-level `name -> body` bind (kind=.scrutinee,
     /// emitted by the success leaf) from binds nested inside a compound pattern
@@ -11689,20 +11743,28 @@ pub const HirBuilder = struct {
                     try self.collectCasePatternBindingsBudgeted(field.pattern, false, diagnostic_span, budget);
                 }
             },
-            .binary_match => |bm| {
-                for (bm.segments, 0..) |seg, seg_idx| {
-                    if (seg.pattern) |sub_pat| {
-                        if (sub_pat.* != .fresh_bind) continue;
-                        const binding = sub_pat.fresh_bind;
-                        const local_idx = self.next_local;
-                        self.next_local += 1;
-                        try self.current_case_bindings.append(self.allocator, .{
-                            .binding_id = binding.binding_id,
-                            .name = binding.name,
-                            .local_index = local_idx,
-                            .kind = .binary_element,
-                            .element_index = @intCast(seg_idx),
-                        });
+            .binary_match => |binary_match| {
+                for (binary_match.segments, 0..) |segment, segment_index| {
+                    const segment_pattern = segment.pattern orelse continue;
+                    switch (segment_pattern.*) {
+                        .fresh_bind => |binding| {
+                            const local_index = self.next_local;
+                            self.next_local += 1;
+                            try self.current_case_bindings.append(self.allocator, .{
+                                .binding_id = binding.binding_id,
+                                .name = binding.name,
+                                .local_index = local_index,
+                                .kind = .binary_element,
+                                .element_index = @intCast(segment_index),
+                            });
+                        },
+                        .binary_match => try self.collectCasePatternBindingsBudgeted(
+                            segment_pattern,
+                            false,
+                            diagnostic_span,
+                            budget,
+                        ),
+                        else => {},
                     }
                 }
             },
