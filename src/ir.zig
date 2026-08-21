@@ -29346,3 +29346,75 @@ test "P1-02-A: the packed prefix+name+arity symbol is injective across struct/fu
     const packed_b = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s, mangled_a_b, 1 });
     try std.testing.expect(!std.mem.eql(u8, packed_a, packed_b));
 }
+
+test "P0-07 R4-F3 utf8 condition and extraction share one decode" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    const binding_name = try interner.intern("codepoint");
+    const fresh_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = binding_name,
+        .binding_id = 41,
+        .span = .{ .start = 2, .end = 11 },
+    } };
+    const segment = hir_mod.BinaryMatchSegment{
+        .pattern = &fresh_pattern,
+        .type_spec = .utf8,
+        .endianness = .big,
+        .size = null,
+        .string_literal = null,
+        .span = .{ .start = 0, .end = 18 },
+    };
+    const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{
+        .segments = &.{segment},
+    } };
+    const params = [_]hir_mod.TypedParam{.{
+        .binding_id = null,
+        .name = null,
+        .type_id = types_mod.TypeStore.STRING,
+        .pattern = &binary_pattern,
+    }};
+    const binary_bindings = [_]hir_mod.BinaryBinding{.{
+        .binding_id = 41,
+        .name = binding_name,
+        .param_index = 0,
+        .segment_index = 0,
+        .local_index = 42,
+        .segment = segment,
+    }};
+    const body = try testBlock(alloc, &.{});
+    const clause = hir_mod.Clause{
+        .params = &params,
+        .return_type = types_mod.TypeStore.UNKNOWN,
+        .decision = try testFailureDecision(alloc),
+        .body = body,
+        .refinement = null,
+        .tuple_bindings = &.{},
+        .binary_bindings = &binary_bindings,
+    };
+
+    var builder = IrBuilder.init(alloc, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+    try builder.emitClauseBindingsAndBody(&clause);
+
+    const Utf8ReadCounter = struct {
+        count: usize = 0,
+
+        fn visit(context: *@This(), instruction: *const Instruction) void {
+            if (instruction.* == .bin_read_utf8) context.count += 1;
+        }
+    };
+    var counter = Utf8ReadCounter{};
+    try forEachInstructionInStream(
+        alloc,
+        builder.current_instrs.items,
+        &counter,
+        Utf8ReadCounter.visit,
+    );
+    try std.testing.expectEqual(@as(usize, 1), counter.count);
+}
