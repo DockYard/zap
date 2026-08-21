@@ -6069,11 +6069,10 @@ pub const IrBuilder = struct {
     /// that publishes it; this is a borrowed view, saved and restored around
     /// the region that needs it.
     active_scrutinee_map: ?*std.AutoHashMap(u32, LocalId) = null,
-    /// Exact BindingId-to-storage authority for the function-clause decision
-    /// tree currently being lowered. The pointed-to table is stack-owned by
-    /// `lowerDecisionTreeForDispatchWithSpan` and valid only for that scoped
-    /// traversal.
-    active_dispatch_binding_storage: ?ActiveDispatchBindingStorage = null,
+    /// Exact BindingId-to-storage authority for the case-arm or function-clause
+    /// decision tree currently being lowered. The pointed-to table is stack-owned
+    /// by the outer lowering entry and restored around nested decision trees.
+    active_decision_binding_storage: ?ActiveDecisionBindingStorage = null,
     /// Contextual type supplied by a call argument slot while lowering the
     /// argument expression. Used for empty container literals whose own HIR
     /// type is intentionally underconstrained.
@@ -11415,32 +11414,37 @@ pub const IrBuilder = struct {
     const BinaryBindingLocalMap = std.AutoHashMap(scope_mod.BindingId, LocalId);
     const BinaryBindingSet = std.AutoHashMap(scope_mod.BindingId, void);
 
-    /// Canonical runtime storage selected for one function-clause pattern
-    /// binding. Direct parameter bindings already live in the function's
-    /// entry-local for that parameter; destructured bindings live in the HIR
-    /// local allocated for their exact collector-issued identity.
-    const DispatchBindingLocation = union(enum) {
+    /// Canonical runtime storage selected for one decision-tree pattern binding.
+    /// Direct function parameters already live in their entry-local; all
+    /// destructured function and case bindings live in the HIR local allocated
+    /// for their exact collector-issued identity.
+    const DecisionBindingLocation = union(enum) {
         parameter: u32,
         local: LocalId,
     };
 
-    const DispatchBindingStorage = struct {
-        clause_index: u32,
-        location: DispatchBindingLocation,
+    const DecisionBindingStorage = struct {
+        owner_index: u32,
+        location: DecisionBindingLocation,
     };
 
-    const DispatchBindingStorageMap = std.AutoHashMap(
+    const DecisionBindingStorageMap = std.AutoHashMap(
         scope_mod.BindingId,
-        DispatchBindingStorage,
+        DecisionBindingStorage,
     );
 
-    /// Borrowed exact-ID storage table active while one function-clause
-    /// decision tree is lowered. Recursive decision nodes reuse the prepared
-    /// table; a nested function with a different clause slice temporarily
-    /// replaces it and restores the enclosing table on return.
-    const ActiveDispatchBindingStorage = struct {
-        clauses: []const hir_mod.Clause,
-        storage: *const DispatchBindingStorageMap,
+    const DecisionBindingStorageSource = union(enum) {
+        function_clauses: []const hir_mod.Clause,
+        case_arms: []const hir_mod.CaseArm,
+    };
+
+    /// Borrowed exact-ID storage table active while one decision tree is
+    /// lowered. Recursive nodes reuse the prepared table; nested case or
+    /// function lowering temporarily replaces it and restores the enclosing
+    /// table on return.
+    const ActiveDecisionBindingStorage = struct {
+        source: DecisionBindingStorageSource,
+        storage: *const DecisionBindingStorageMap,
     };
 
     /// Resolves a binary segment `size(name)` reference to the local that
@@ -11538,101 +11542,121 @@ pub const IrBuilder = struct {
         entry.value_ptr.* = local_id;
     }
 
-    fn prepareDispatchBindingStorage(
+    fn prepareDecisionBindingStorage(
         self: *IrBuilder,
-        clauses: []const hir_mod.Clause,
-    ) !DispatchBindingStorageMap {
-        var storage = DispatchBindingStorageMap.init(self.allocator);
+        source: DecisionBindingStorageSource,
+    ) !DecisionBindingStorageMap {
+        var storage = DecisionBindingStorageMap.init(self.allocator);
         errdefer storage.deinit();
 
-        for (clauses, 0..) |clause, clause_index| {
-            const owner_clause_index: u32 = @intCast(clause_index);
+        switch (source) {
+            .function_clauses => |clauses| {
+                for (clauses, 0..) |clause, clause_index| {
+                    const owner_index: u32 = @intCast(clause_index);
 
-            for (clause.params, 0..) |param, param_index| {
-                const binding_id = param.binding_id orelse continue;
-                try self.recordDispatchBindingStorage(
-                    &storage,
-                    binding_id,
-                    .{
-                        .clause_index = owner_clause_index,
-                        .location = .{ .parameter = @intCast(param_index) },
-                    },
-                );
-            }
-            for (clause.tuple_bindings) |binding| {
-                try self.recordDispatchBindingStorage(
-                    &storage,
-                    binding.binding_id,
-                    .{
-                        .clause_index = owner_clause_index,
-                        .location = .{ .local = binding.local_index },
-                    },
-                );
-            }
-            for (clause.struct_bindings) |binding| {
-                try self.recordDispatchBindingStorage(
-                    &storage,
-                    binding.binding_id,
-                    .{
-                        .clause_index = owner_clause_index,
-                        .location = .{ .local = binding.local_index },
-                    },
-                );
-            }
-            for (clause.list_bindings) |binding| {
-                try self.recordDispatchBindingStorage(
-                    &storage,
-                    binding.binding_id,
-                    .{
-                        .clause_index = owner_clause_index,
-                        .location = .{ .local = binding.local_index },
-                    },
-                );
-            }
-            for (clause.cons_tail_bindings) |binding| {
-                try self.recordDispatchBindingStorage(
-                    &storage,
-                    binding.binding_id,
-                    .{
-                        .clause_index = owner_clause_index,
-                        .location = .{ .local = binding.local_index },
-                    },
-                );
-            }
-            for (clause.binary_bindings) |binding| {
-                try self.recordDispatchBindingStorage(
-                    &storage,
-                    binding.binding_id,
-                    .{
-                        .clause_index = owner_clause_index,
-                        .location = .{ .local = binding.local_index },
-                    },
-                );
-            }
-            for (clause.map_bindings) |binding| {
-                try self.recordDispatchBindingStorage(
-                    &storage,
-                    binding.binding_id,
-                    .{
-                        .clause_index = owner_clause_index,
-                        .location = .{ .local = binding.local_index },
-                    },
-                );
-            }
+                    for (clause.params, 0..) |param, param_index| {
+                        const binding_id = param.binding_id orelse continue;
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .parameter = @intCast(param_index) },
+                            },
+                        );
+                    }
+                    for (clause.tuple_bindings) |binding| {
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding.binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .local = binding.local_index },
+                            },
+                        );
+                    }
+                    for (clause.struct_bindings) |binding| {
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding.binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .local = binding.local_index },
+                            },
+                        );
+                    }
+                    for (clause.list_bindings) |binding| {
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding.binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .local = binding.local_index },
+                            },
+                        );
+                    }
+                    for (clause.cons_tail_bindings) |binding| {
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding.binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .local = binding.local_index },
+                            },
+                        );
+                    }
+                    for (clause.binary_bindings) |binding| {
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding.binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .local = binding.local_index },
+                            },
+                        );
+                    }
+                    for (clause.map_bindings) |binding| {
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding.binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .local = binding.local_index },
+                            },
+                        );
+                    }
+                }
+            },
+            .case_arms => |case_arms| {
+                for (case_arms, 0..) |arm, arm_index| {
+                    const owner_index: u32 = @intCast(arm_index);
+                    for (arm.bindings) |binding| {
+                        if (builtin_module.is_test) self.case_binding_storage_candidate_visit_count += 1;
+                        try self.recordDecisionBindingStorage(
+                            &storage,
+                            binding.binding_id,
+                            .{
+                                .owner_index = owner_index,
+                                .location = .{ .local = binding.local_index },
+                            },
+                        );
+                    }
+                }
+            },
         }
 
         return storage;
     }
 
-    fn recordDispatchBindingStorage(
+    fn recordDecisionBindingStorage(
         _: *IrBuilder,
-        storage: *DispatchBindingStorageMap,
+        storage: *DecisionBindingStorageMap,
         binding_id: scope_mod.BindingId,
-        candidate: DispatchBindingStorage,
+        candidate: DecisionBindingStorage,
     ) !void {
         const entry = try storage.getOrPut(binding_id);
         if (entry.found_existing) {
-            if (!dispatchBindingStorageEqual(entry.value_ptr.*, candidate)) {
+            if (!decisionBindingStorageEqual(entry.value_ptr.*, candidate)) {
                 return error.ConflictingPatternBindingStorage;
             }
             return;
@@ -11640,11 +11664,11 @@ pub const IrBuilder = struct {
         entry.value_ptr.* = candidate;
     }
 
-    fn dispatchBindingStorageEqual(
-        existing: DispatchBindingStorage,
-        candidate: DispatchBindingStorage,
+    fn decisionBindingStorageEqual(
+        existing: DecisionBindingStorage,
+        candidate: DecisionBindingStorage,
     ) bool {
-        if (existing.clause_index != candidate.clause_index) return false;
+        if (existing.owner_index != candidate.owner_index) return false;
         return switch (existing.location) {
             .parameter => |existing_parameter| switch (candidate.location) {
                 .parameter => |candidate_parameter| existing_parameter == candidate_parameter,
@@ -14022,6 +14046,35 @@ pub const IrBuilder = struct {
         dest: LocalId,
         span: ast.SourceSpan,
     ) anyerror!void {
+        const storage_is_active = if (self.active_decision_binding_storage) |active|
+            switch (active.source) {
+                .case_arms => |active_arms| active_arms.ptr == case_arms.ptr and active_arms.len == case_arms.len,
+                .function_clauses => false,
+            }
+        else
+            false;
+        if (!storage_is_active) {
+            var storage = try self.prepareDecisionBindingStorage(.{
+                .case_arms = case_arms,
+            });
+            defer storage.deinit();
+
+            const saved_storage = self.active_decision_binding_storage;
+            self.active_decision_binding_storage = .{
+                .source = .{ .case_arms = case_arms },
+                .storage = &storage,
+            };
+            defer self.active_decision_binding_storage = saved_storage;
+
+            return self.lowerDecisionTreeForCaseWithSpan(
+                decision,
+                case_arms,
+                scrutinee_map,
+                dest,
+                span,
+            );
+        }
+
         var narrowing_context = CaseOptionalNarrowingContext.init(self.allocator);
         defer narrowing_context.deinit();
         try self.lowerDecisionTreeForCaseNode(decision, case_arms, scrutinee_map, dest, span, &narrowing_context);
@@ -14390,20 +14443,24 @@ pub const IrBuilder = struct {
             .bind => |bind_node| {
                 const scrutinee_local = try self.resolveScrutinee(bind_node.source, scrutinee_map);
                 const source_scrutinee_id = decisionScrutineeId(bind_node.source) orelse return error.UnresolvedScrutinee;
-                var binding_local: ?LocalId = null;
-                for (case_arms) |arm| {
-                    for (arm.bindings) |binding| {
-                        if (builtin_module.is_test) self.case_binding_storage_candidate_visit_count += 1;
-                        if (binding.binding_id != bind_node.binding_id) continue;
-                        if (binding_local) |existing_local| {
-                            if (existing_local != binding.local_index) return error.ConflictingPatternBindingStorage;
-                        } else {
-                            binding_local = binding.local_index;
-                        }
-                    }
+                const active_storage = self.active_decision_binding_storage orelse
+                    return error.MissingPatternBindingStorage;
+                switch (active_storage.source) {
+                    .case_arms => |active_arms| {
+                        if (active_arms.ptr != case_arms.ptr or active_arms.len != case_arms.len)
+                            return error.MissingPatternBindingStorage;
+                    },
+                    .function_clauses => return error.MissingPatternBindingStorage,
                 }
+                const storage = active_storage.storage.get(bind_node.binding_id) orelse
+                    return error.MissingPatternBindingStorage;
+                if (storage.owner_index >= case_arms.len) return error.MalformedDecisionTree;
+                const binding_local = switch (storage.location) {
+                    .parameter => return error.MalformedDecisionTree,
+                    .local => |local| local,
+                };
                 try self.emitCaseBindingLocalGet(
-                    binding_local orelse return error.MissingPatternBindingStorage,
+                    binding_local,
                     source_scrutinee_id,
                     scrutinee_local,
                     narrowing_context,
@@ -14573,20 +14630,25 @@ pub const IrBuilder = struct {
         scrutinee_map: *std.AutoHashMap(u32, LocalId),
         span: ast.SourceSpan,
     ) anyerror!void {
-        const storage_is_active = if (self.active_dispatch_binding_storage) |active|
-            active.clauses.ptr == clauses.ptr and active.clauses.len == clauses.len
+        const storage_is_active = if (self.active_decision_binding_storage) |active|
+            switch (active.source) {
+                .function_clauses => |active_clauses| active_clauses.ptr == clauses.ptr and active_clauses.len == clauses.len,
+                .case_arms => false,
+            }
         else
             false;
         if (!storage_is_active) {
-            var storage = try self.prepareDispatchBindingStorage(clauses);
+            var storage = try self.prepareDecisionBindingStorage(.{
+                .function_clauses = clauses,
+            });
             defer storage.deinit();
 
-            const saved_storage = self.active_dispatch_binding_storage;
-            self.active_dispatch_binding_storage = .{
-                .clauses = clauses,
+            const saved_storage = self.active_decision_binding_storage;
+            self.active_decision_binding_storage = .{
+                .source = .{ .function_clauses = clauses },
                 .storage = &storage,
             };
-            defer self.active_dispatch_binding_storage = saved_storage;
+            defer self.active_decision_binding_storage = saved_storage;
 
             return self.lowerDecisionTreeForDispatchWithSpan(
                 decision,
@@ -15012,10 +15074,18 @@ pub const IrBuilder = struct {
             .bind => |bind_node| {
                 const scrutinee_local = try self.resolveScrutinee(bind_node.source, scrutinee_map);
                 const source_scrutinee_id = decisionScrutineeId(bind_node.source) orelse return error.UnresolvedScrutinee;
-                const active_storage = self.active_dispatch_binding_storage orelse
+                const active_storage = self.active_decision_binding_storage orelse
                     return error.MissingPatternBindingStorage;
+                switch (active_storage.source) {
+                    .function_clauses => |active_clauses| {
+                        if (active_clauses.ptr != clauses.ptr or active_clauses.len != clauses.len)
+                            return error.MissingPatternBindingStorage;
+                    },
+                    .case_arms => return error.MissingPatternBindingStorage,
+                }
                 const storage = active_storage.storage.get(bind_node.binding_id) orelse
                     return error.MissingPatternBindingStorage;
+                if (storage.owner_index >= clauses.len) return error.MalformedDecisionTree;
 
                 switch (storage.location) {
                     .parameter => |parameter_index| {
