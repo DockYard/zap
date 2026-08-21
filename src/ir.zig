@@ -10715,10 +10715,14 @@ pub const IrBuilder = struct {
         reads: BinaryReadPlan = .{},
     };
 
+    /// Owns the clause's exact-ID binding table and all per-parameter read plans
+    /// for one condition/extraction pair.
     const BinaryMatchPlan = struct {
+        binding_locals: ?BinaryBindingLocalMap = null,
         params: std.ArrayList(BinaryParamData) = .empty,
 
         fn deinit(self: *BinaryMatchPlan, allocator: std.mem.Allocator) void {
+            if (self.binding_locals) |*binding_locals| binding_locals.deinit();
             for (self.params.items) |*param| param.reads.deinit(allocator);
             self.params.deinit(allocator);
         }
@@ -10771,9 +10775,11 @@ pub const IrBuilder = struct {
         clause: *const hir_mod.Clause,
         plan: *BinaryMatchPlan,
     ) !?LocalId {
-        var binding_locals = try self.prepareBinaryBindingLocals(.{ .clause = clause });
-        defer binding_locals.deinit();
-        const resolver = BinarySizeResolver{ .binding_locals = &binding_locals };
+        if (plan.binding_locals != null) {
+            return error.BinaryBindingLocalsAlreadyPrepared;
+        }
+        plan.binding_locals = try self.prepareBinaryBindingLocals(.{ .clause = clause });
+        const resolver = BinarySizeResolver{ .binding_locals = &plan.binding_locals.? };
 
         var condition: ?LocalId = null;
         for (clause.params, 0..) |param, param_idx_usize| {
@@ -10939,9 +10945,11 @@ pub const IrBuilder = struct {
         clause: *const hir_mod.Clause,
         plan: *const BinaryMatchPlan,
     ) !void {
-        var binding_locals = try self.prepareBinaryBindingLocals(.{ .clause = clause });
-        defer binding_locals.deinit();
-        const resolver = BinarySizeResolver{ .binding_locals = &binding_locals };
+        const binding_locals = if (plan.binding_locals) |*locals|
+            locals
+        else
+            return error.BinaryBindingLocalsMissing;
+        const resolver = BinarySizeResolver{ .binding_locals = binding_locals };
 
         for (clause.params, 0..) |param, param_index_usize| {
             const pattern = param.pattern orelse continue;
