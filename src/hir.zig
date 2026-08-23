@@ -12113,16 +12113,6 @@ fn makeHirTestMeta() ast.NodeMeta {
     return .{ .span = .{ .start = 0, .end = 1 } };
 }
 
-fn binarySizeVariableForHirTest(
-    alloc: std.mem.Allocator,
-    name: ast.StringId,
-    meta: ast.NodeMeta,
-) std.mem.Allocator.Error!ast.BinarySegmentSize {
-    const variable = try alloc.create(ast.VarRef);
-    variable.* = .{ .name = name, .meta = meta };
-    return .{ .variable = variable };
-}
-
 const OneShotAllocFailAllocator = struct {
     backing_allocator: std.mem.Allocator,
     fail_next_alloc: bool = false,
@@ -12846,94 +12836,302 @@ test "P0-07 HIR distinguishes fresh repeats from lexical pins" {
 }
 
 test "P0-07 R4-F3 HIR carries collector-selected binary size identity" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn binary_gate(length, data) -> String {
+        \\    case data {
+        \\      <<length::u8, body::String-size(length)>> -> body
+        \\      <<length::u8, body::String-size(length), _tail::u8>> -> body
+        \\    }
+        \\  }
+        \\}
+    ;
+
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
 
     var interner = ast.StringInterner.init(allocator);
     defer interner.deinit();
-    const length_name = try interner.intern("length");
-    const body_name = try interner.intern("body");
-
-    var graph = try scope_mod.ScopeGraph.init(allocator);
-    defer graph.deinit();
-    const binding_scope = try graph.createScope(graph.prelude_scope, .function);
-    const length_binding = try graph.createBinding(
-        length_name,
-        binding_scope,
-        .pattern_bind,
-        .{ .start = 10, .end = 16 },
+    var parser = Parser.initWithSharedInterner(
+        allocator,
+        source,
+        &interner,
+        9,
     );
-    const body_binding = try graph.createBinding(
-        body_name,
-        binding_scope,
-        .pattern_bind,
-        .{ .start = 26, .end = 30 },
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, &interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+
+    const function = program.structs[0].items[0].function;
+    const outer_pattern = function.clauses[0].params[0].pattern;
+    const case_expr = function.clauses[0].body.?[0].expr.case_expr;
+    const selected_binary = case_expr.clauses[0].pattern.binary;
+    const sibling_binary = case_expr.clauses[1].pattern.binary;
+    const selected_length_pattern = switch (selected_binary.segments[0].value) {
+        .pattern => |pattern| pattern,
+        else => return error.ExpectedBinaryPatternSegment,
+    };
+    const sibling_length_pattern = switch (sibling_binary.segments[0].value) {
+        .pattern => |pattern| pattern,
+        else => return error.ExpectedBinaryPatternSegment,
+    };
+    const outer_binding = switch (collector.graph.patternOccurrence(outer_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshOuterBinding,
+    };
+    const selected_binding = switch (collector.graph.patternOccurrence(selected_length_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshBinaryBinding,
+    };
+    const sibling_binding = switch (collector.graph.patternOccurrence(sibling_length_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshSiblingBinding,
+    };
+    try std.testing.expect(outer_binding != selected_binding);
+    try std.testing.expect(outer_binding != sibling_binding);
+    try std.testing.expect(selected_binding != sibling_binding);
+    try std.testing.expectEqual(
+        @as(?scope_mod.BindingId, selected_binding),
+        collector.graph.binarySizeOccurrence(&selected_binary.segments[1]),
+    );
+    try std.testing.expectEqual(
+        @as(?scope_mod.BindingId, sibling_binding),
+        collector.graph.binarySizeOccurrence(&sibling_binary.segments[1]),
     );
 
     var type_store = try types_mod.TypeStore.init(allocator, &interner);
     defer type_store.deinit();
-    var builder = HirBuilder.init(allocator, &interner, &graph, &type_store);
+    var builder = HirBuilder.init(
+        allocator,
+        &interner,
+        &collector.graph,
+        &type_store,
+    );
     defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
 
-    var length_pattern = ast.Pattern{ .bind = .{
-        .meta = .{ .span = .{ .start = 10, .end = 16 } },
-        .name = length_name,
-    } };
-    var body_pattern = ast.Pattern{ .bind = .{
-        .meta = .{ .span = .{ .start = 26, .end = 30 } },
-        .name = body_name,
-    } };
-    try graph.recordPatternOccurrence(
-        &length_pattern,
-        .{ .fresh_bind = length_binding },
-    );
-    try graph.recordPatternOccurrence(
-        &body_pattern,
-        .{ .fresh_bind = body_binding },
-    );
+    try std.testing.expectEqual(@as(usize, 1), hir_program.structs.len);
+    try std.testing.expectEqual(@as(usize, 1), hir_program.structs[0].functions.len);
+    const hir_function = hir_program.structs[0].functions[0];
+    try std.testing.expectEqual(@as(usize, 1), hir_function.clauses.len);
 
-    const size_meta = ast.NodeMeta{
-        .span = .{
-            .start = 52,
-            .end = 58,
-            .line = 4,
-            .col = 31,
-            .source_id = 9,
-        },
+    var lowered_case: ?CaseData = null;
+    for (hir_function.clauses[0].body.stmts) |stmt| {
+        if (stmt != .expr or stmt.expr.kind != .case) continue;
+        if (lowered_case != null) return error.UnexpectedSecondCaseExpression;
+        lowered_case = stmt.expr.kind.case;
+    }
+    const case_data = lowered_case orelse return error.ExpectedCaseExpression;
+    try std.testing.expectEqual(@as(usize, 2), case_data.arms.len);
+
+    const source_binaries = [_]*const ast.BinaryPattern{
+        &selected_binary,
+        &sibling_binary,
     };
-    var segments = [_]ast.BinarySegment{
-        .{
-            .meta = .{ .span = .{ .start = 10, .end = 20 } },
-            .value = .{ .pattern = &length_pattern },
-            .type_spec = .{ .integer = .{ .signed = false, .bits = 8 } },
-            .endianness = .big,
-            .size = null,
-        },
-        .{
-            .meta = .{ .span = .{ .start = 26, .end = 59 } },
-            .value = .{ .pattern = &body_pattern },
-            .type_spec = .string,
-            .endianness = .big,
-            .size = try binarySizeVariableForHirTest(
-                allocator,
-                length_name,
-                size_meta,
-            ),
-        },
+    const expected_bindings = [_]scope_mod.BindingId{
+        selected_binding,
+        sibling_binding,
     };
-    try graph.recordBinarySizeOccurrence(&segments[1], length_binding);
+    for (case_data.arms, 0..) |arm, arm_index| {
+        const source_binary = source_binaries[arm_index];
+        const expected_binding = expected_bindings[arm_index];
+        const other_binding = if (arm_index == 0)
+            expected_bindings[1]
+        else
+            expected_bindings[0];
+        const lowered_pattern = arm.pattern orelse
+            return error.ExpectedCaseArmPattern;
+        if (lowered_pattern.* != .binary_match)
+            return error.ExpectedCaseArmBinaryPattern;
+        const lowered_segments = lowered_pattern.binary_match.segments;
+        try std.testing.expectEqual(source_binary.segments.len, lowered_segments.len);
 
-    const compiled = try builder.compileBinarySegments(&segments);
-    const compiled_size = compiled[1].size orelse
-        return error.ExpectedBinarySizeVariable;
-    switch (compiled_size) {
-        .literal => return error.ExpectedBinarySizeVariable,
-        .variable => |variable| {
-            try std.testing.expectEqual(length_binding, variable.binding_id);
-            try std.testing.expectEqual(length_name, variable.name);
-            try std.testing.expectEqual(size_meta.span, variable.span);
-        },
+        const lowered_length_pattern = lowered_segments[0].pattern orelse
+            return error.ExpectedLoweredLengthPattern;
+        const lowered_length = switch (lowered_length_pattern.*) {
+            .fresh_bind => |binding| binding,
+            else => return error.ExpectedLoweredLengthBinding,
+        };
+        try std.testing.expectEqual(expected_binding, lowered_length.binding_id);
+
+        var published_length_count: usize = 0;
+        for (arm.bindings) |binding| {
+            try std.testing.expect(binding.binding_id != other_binding);
+            if (binding.binding_id != expected_binding) continue;
+            published_length_count += 1;
+            try std.testing.expectEqual(CaseBindKind.binary_element, binding.kind);
+            try std.testing.expectEqual(@as(u32, 0), binding.element_index);
+        }
+        try std.testing.expectEqual(@as(usize, 1), published_length_count);
+
+        const source_size_variable = switch (source_binary.segments[1].size orelse
+            return error.ExpectedSourceBinarySizeVariable) {
+            .literal => return error.ExpectedSourceBinarySizeVariable,
+            .variable => |variable| variable,
+        };
+        const lowered_size = lowered_segments[1].size orelse
+            return error.ExpectedBinarySizeVariable;
+        switch (lowered_size) {
+            .literal => return error.ExpectedBinarySizeVariable,
+            .variable => |variable| {
+                try std.testing.expectEqual(expected_binding, variable.binding_id);
+                try std.testing.expectEqual(lowered_length.binding_id, variable.binding_id);
+                try std.testing.expect(variable.binding_id != outer_binding);
+                try std.testing.expect(variable.binding_id != other_binding);
+                try std.testing.expectEqual(source_size_variable.name, variable.name);
+                try std.testing.expectEqual(source_size_variable.meta.span, variable.span);
+                try std.testing.expectEqual(@as(?u32, 9), variable.span.source_id);
+            },
+        }
+    }
+}
+
+test "P0-07 R4-F3 HIR keeps function-clause binary size identities row-local" {
+    const source =
+        \\pub struct Identity {
+        \\  pub fn binary_gate(<<length::u8, body::String-size(length)>> :: String) -> String {
+        \\    body
+        \\  }
+        \\  pub fn binary_gate(<<length::u8, body::String-size(length), _tail::u8>> :: String) -> String {
+        \\    body
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var parser = Parser.initWithSharedInterner(
+        allocator,
+        source,
+        &interner,
+        9,
+    );
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, &interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+
+    try std.testing.expectEqual(@as(usize, 2), program.structs[0].items.len);
+    const first_function = program.structs[0].items[0].function;
+    const second_function = program.structs[0].items[1].function;
+    try std.testing.expectEqual(@as(usize, 1), first_function.clauses.len);
+    try std.testing.expectEqual(@as(usize, 1), second_function.clauses.len);
+    const first_binary = first_function.clauses[0].params[0].pattern.binary;
+    const second_binary = second_function.clauses[0].params[0].pattern.binary;
+    const first_length_pattern = switch (first_binary.segments[0].value) {
+        .pattern => |pattern| pattern,
+        else => return error.ExpectedBinaryPatternSegment,
+    };
+    const second_length_pattern = switch (second_binary.segments[0].value) {
+        .pattern => |pattern| pattern,
+        else => return error.ExpectedBinaryPatternSegment,
+    };
+    const first_binding = switch (collector.graph.patternOccurrence(first_length_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshFirstClauseBinding,
+    };
+    const second_binding = switch (collector.graph.patternOccurrence(second_length_pattern).?) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshSecondClauseBinding,
+    };
+    try std.testing.expect(first_binding != second_binding);
+    try std.testing.expectEqual(
+        @as(?scope_mod.BindingId, first_binding),
+        collector.graph.binarySizeOccurrence(&first_binary.segments[1]),
+    );
+    try std.testing.expectEqual(
+        @as(?scope_mod.BindingId, second_binding),
+        collector.graph.binarySizeOccurrence(&second_binary.segments[1]),
+    );
+
+    var type_store = try types_mod.TypeStore.init(allocator, &interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(
+        allocator,
+        &interner,
+        &collector.graph,
+        &type_store,
+    );
+    defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
+
+    try std.testing.expectEqual(@as(usize, 1), hir_program.structs.len);
+    try std.testing.expectEqual(@as(usize, 1), hir_program.structs[0].functions.len);
+    const hir_function = hir_program.structs[0].functions[0];
+    try std.testing.expectEqual(@as(usize, 2), hir_function.clauses.len);
+
+    const source_binaries = [_]*const ast.BinaryPattern{
+        &first_binary,
+        &second_binary,
+    };
+    const expected_bindings = [_]scope_mod.BindingId{
+        first_binding,
+        second_binding,
+    };
+    for (hir_function.clauses, 0..) |clause, clause_index| {
+        const source_binary = source_binaries[clause_index];
+        const expected_binding = expected_bindings[clause_index];
+        const other_binding = if (clause_index == 0)
+            expected_bindings[1]
+        else
+            expected_bindings[0];
+        try std.testing.expectEqual(@as(usize, 1), clause.params.len);
+        const lowered_pattern = clause.params[0].pattern orelse
+            return error.ExpectedFunctionClausePattern;
+        if (lowered_pattern.* != .binary_match)
+            return error.ExpectedFunctionClauseBinaryPattern;
+        const lowered_segments = lowered_pattern.binary_match.segments;
+        try std.testing.expectEqual(source_binary.segments.len, lowered_segments.len);
+
+        const lowered_length_pattern = lowered_segments[0].pattern orelse
+            return error.ExpectedLoweredLengthPattern;
+        const lowered_length = switch (lowered_length_pattern.*) {
+            .fresh_bind => |binding| binding,
+            else => return error.ExpectedLoweredLengthBinding,
+        };
+        try std.testing.expectEqual(expected_binding, lowered_length.binding_id);
+
+        var published_length_count: usize = 0;
+        for (clause.binary_bindings) |binding| {
+            try std.testing.expect(binding.binding_id != other_binding);
+            if (binding.binding_id != expected_binding) continue;
+            published_length_count += 1;
+            try std.testing.expectEqual(@as(u32, 0), binding.param_index);
+            try std.testing.expectEqual(@as(u32, 0), binding.segment_index);
+            try std.testing.expectEqual(expected_binding, binding.segment.pattern.?.fresh_bind.binding_id);
+        }
+        try std.testing.expectEqual(@as(usize, 1), published_length_count);
+
+        const source_size_variable = switch (source_binary.segments[1].size orelse
+            return error.ExpectedSourceBinarySizeVariable) {
+            .literal => return error.ExpectedSourceBinarySizeVariable,
+            .variable => |variable| variable,
+        };
+        const lowered_size = lowered_segments[1].size orelse
+            return error.ExpectedBinarySizeVariable;
+        switch (lowered_size) {
+            .literal => return error.ExpectedBinarySizeVariable,
+            .variable => |variable| {
+                try std.testing.expectEqual(expected_binding, variable.binding_id);
+                try std.testing.expectEqual(lowered_length.binding_id, variable.binding_id);
+                try std.testing.expect(variable.binding_id != other_binding);
+                try std.testing.expectEqual(source_size_variable.name, variable.name);
+                try std.testing.expectEqual(source_size_variable.meta.span, variable.span);
+                try std.testing.expectEqual(@as(?u32, 9), variable.span.source_id);
+            },
+        }
     }
 }
 
