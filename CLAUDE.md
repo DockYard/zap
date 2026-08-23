@@ -1,6 +1,13 @@
 ## No Workarounds, Hacks, or Shortcuts
 
-**STRICTLY FORBIDDEN.** Never duplicate APIs as a first resort. If you are writing code and think that you need to new a new function, struct, or any new work you must first see if existing functionality exists that you can use. Or if existing functionality can and should be extended responsibly without bloating the single responsibility principal for functionality. If conditions cannot be met only then can you write new functions, structs, etc...
+**STRICTLY FORBIDDEN.** Never duplicate APIs or supporting functions as a first resort. Before writing any new function, struct, protocol, or module:
+
+1. Search the codebase for functionality that already does this, or something close — by name, by responsibility, and by the underlying helper functions it would need, not just by public API surface.
+2. If existing functionality already covers the need, use it.
+3. If it's close but not exact, decide whether it should be responsibly extended: same single responsibility, same conceptual shape, no caller-visible mode-switching added. If extending it would bloat its responsibility, add a branch for "which mode am I in," or force it to serve two callers with genuinely diverging needs — that is not responsible extension. Write new code instead.
+4. Only when neither applies, write new functions/structs — and even then, check whether the *internal* pieces it needs already exist elsewhere and should be extracted/shared rather than re-implemented.
+
+This applies equally to public API and to internal/private supporting functions — a duplicated helper is exactly as forbidden as a duplicated public function.
 
 **STRICTLY FORBIDDEN.** Never implement workarounds, hacks, temporary fixes, or shortcuts of any kind. Every solution must be the correct, production-grade, long-term fix — regardless of how difficult, expensive, or time-consuming it is. If a proper fix requires deep architectural changes across multiple files, that is the fix. If it requires changes to the Zig fork, make those changes. If it requires redesigning a data structure, redesign it. Cost and time are not concerns — correctness and quality are. Never choose expediency over correctness. Never paper over a root cause with a band-aid. If you find yourself writing a "temporary" fix, stop — find and implement the real solution.
 
