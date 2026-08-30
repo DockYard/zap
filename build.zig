@@ -113,13 +113,7 @@ pub fn build(b: *std.Build) void {
     // recompiling the whole suite every run. Absent (the default), every
     // test runs.
     const test_filter = b.option([]const u8, "test-filter", "Run only tests whose name contains this substring");
-    const mod_tests = b.addTest(.{
-        .root_module = mod,
-        .filters = if (test_filter) |f| &.{f} else &.{},
-    });
-    const run_mod_tests = b.addRunArtifact(mod_tests);
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_mod_tests.step);
 
     const boundary_guard_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -693,6 +687,23 @@ pub fn build(b: *std.Build) void {
             .{ .cwd_relative = zig_lib_dir }
         else
             null;
+
+    // `mod_tests` compiles `src/root.zig`'s whole module graph, which reaches
+    // `std.Io.Dir` APIs that exist only in the fork. Compiling it against
+    // whatever Zig is building Zap would resolve a different `std` than the
+    // `exe` and `main_tests` targets already use, so the three consumers of
+    // `mod` must name the same lib dir.
+    const mod_tests = b.addTest(.{
+        .root_module = mod,
+        .filters = if (test_filter) |f| &.{f} else &.{},
+        .zig_lib_dir = fork_zig_lib_dir_lazy,
+    });
+    const run_mod_tests = b.addRunArtifact(mod_tests);
+    test_step.dependOn(&run_mod_tests.step);
+
+    // Tests that invoke the compiler as a subprocess need the same lib dir the
+    // build resolved, rather than rediscovering it from the environment.
+    build_options.addOptionPath("zig_lib_dir", .{ .cwd_relative = zig_lib_dir });
 
     const tar_step = b.addSystemCommand(&.{ "tar", "-cf" });
     const tar_output = tar_step.addOutputFileArg("zig_lib.tar");

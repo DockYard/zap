@@ -202,6 +202,7 @@ test {
     _ = @import("incremental_graph.zig");
     _ = @import("builder.zig");
     _ = @import("build_cache.zig");
+    _ = @import("atomic_publication.zig");
     _ = @import("discovery.zig");
     _ = @import("glob.zig");
     _ = @import("lockfile.zig");

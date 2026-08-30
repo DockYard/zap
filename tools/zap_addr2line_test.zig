@@ -303,7 +303,12 @@ test "zap addr2line falls back to mangled names when the sidecar is absent" {
     defer allocator.free(tmp_root);
     const copied = try std.fs.path.join(allocator, &.{ tmp_root, "no_sidecar_bin" });
     defer allocator.free(copied);
-    try std.Io.Dir.cwd().copyFile(published, std.Io.Dir.cwd(), copied, getTestIo(), .{});
+    switch (try std.Io.Dir.cwd().copyFile(published, std.Io.Dir.cwd(), copied, getTestIo(), .{})) {
+        .value => {},
+        // A failed cleanup still owns the temporary; surface it rather than
+        // dropping it and leaving the fixture directory in an unknown state.
+        .abort_failed => return error.AtomicCopyCleanupFailed,
+    }
 
     var result = try run(allocator, &.{ zap_binary, "addr2line", copied, addr }, null);
     defer result.deinit();
