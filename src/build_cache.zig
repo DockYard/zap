@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const atomic_publication = @import("atomic_publication.zig");
 const env = @import("env.zig");
 const glob = @import("glob.zig");
 
@@ -658,17 +659,16 @@ pub fn writeFileAtomic(
         try std.Io.Dir.cwd().createDirPath(std.Options.debug_io, dir);
     }
 
-    var atomic = try std.Io.Dir.cwd().createFileAtomic(std.Options.debug_io, path, .{
-        .replace = true,
-        .make_path = true,
-    });
-    defer atomic.deinit(std.Options.debug_io);
-    atomic.file.writeStreamingAll(std.Options.debug_io, contents) catch |err| {
-        atomic.file.close(std.Options.debug_io);
-        atomic.file_open = false;
-        return err;
-    };
-    try atomic.replace(std.Options.debug_io);
+    try atomic_publication.finishWrite(
+        std.Io.Dir.WriteFileAtomicError,
+        std.Options.debug_io,
+        try std.Io.Dir.cwd().writeFileAtomic(std.Options.debug_io, .{
+            .sub_path = path,
+            .data = contents,
+            .replace = true,
+            .make_path = true,
+        }),
+    );
 }
 
 pub fn readStableSnapshot(allocator: std.mem.Allocator, path: []const u8) !StableSnapshot {
@@ -3229,7 +3229,7 @@ test "P1-02-A: invocation identity is order-invariant for build opts and injecti
         .{ .build_source = "pub struct B { }" },
         .{ .project_root = "/tmp/proj2" },
         .{ .target_name = "app2" },
-        .{ .opts = &.{ .{ .key = "zeta", .value = "1" } } },
+        .{ .opts = &.{.{ .key = "zeta", .value = "1" }} },
         .{ .opts = &.{ .{ .key = "zeta", .value = "2" }, .{ .key = "alpha", .value = "2" } } },
         .{ .opts = &.{ .{ .key = "zeta", .value = "12" }, .{ .key = "alpha", .value = "2" } } },
         .{ .opts = &.{ .{ .key = "alpha", .value = "2" }, .{ .key = "zeta", .value = "1" }, .{ .key = "mid", .value = "3" } } },

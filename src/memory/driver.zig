@@ -27,6 +27,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("abi.zig");
+const atomic_publication = @import("../atomic_publication.zig");
 const section_parser = @import("section_parser.zig");
 const progress_mod = @import("../progress.zig");
 
@@ -1170,17 +1171,16 @@ fn writeFileAtomic(
     if (std.fs.path.dirname(path)) |dir| {
         try std.Io.Dir.cwd().createDirPath(std.Options.debug_io, dir);
     }
-    var atomic = try std.Io.Dir.cwd().createFileAtomic(std.Options.debug_io, path, .{
-        .replace = true,
-        .make_path = true,
-    });
-    defer atomic.deinit(std.Options.debug_io);
-    atomic.file.writeStreamingAll(std.Options.debug_io, contents) catch |err| {
-        atomic.file.close(std.Options.debug_io);
-        atomic.file_open = false;
-        return err;
-    };
-    try atomic.replace(std.Options.debug_io);
+    try atomic_publication.finishWrite(
+        std.Io.Dir.WriteFileAtomicError,
+        std.Options.debug_io,
+        try std.Io.Dir.cwd().writeFileAtomic(std.Options.debug_io, .{
+            .sub_path = path,
+            .data = contents,
+            .replace = true,
+            .make_path = true,
+        }),
+    );
 }
 
 fn sha256Digest(bytes: []const u8) [32]u8 {

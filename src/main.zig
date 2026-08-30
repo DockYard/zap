@@ -5,6 +5,7 @@ const zap = @import("zap");
 const compiler = zap.compiler;
 const ir = zap.ir;
 const build_cache = zap.build_cache;
+const atomic_publication = zap.atomic_publication;
 const zir_backend = zap.zir_backend;
 const zir_builder = zap.zir_builder;
 const zig_lib_archive = @import("zig_lib_archive");
@@ -4077,13 +4078,13 @@ test "artifact symbol table sidecar check requires a regular file" {
 }
 
 fn copyFileCwd(source_path: []const u8, destination_path: []const u8) !void {
-    std.Io.Dir.cwd().copyFile(
+    try atomic_publication.finishWrite(std.Io.Dir.CopyFileError, global_io, try std.Io.Dir.cwd().copyFile(
         source_path,
         std.Io.Dir.cwd(),
         destination_path,
         global_io,
         .{ .make_path = true, .replace = true },
-    ) catch |err| return err;
+    ));
 }
 
 fn copyTreeCwd(
@@ -4111,7 +4112,11 @@ fn copyTreeCwd(
                 if (std.fs.path.dirname(entry.path)) |parent| {
                     try destination_dir.createDirPath(global_io, parent);
                 }
-                try source_dir.copyFile(entry.path, destination_dir, entry.path, global_io, .{ .replace = true });
+                try atomic_publication.finishWrite(
+                    std.Io.Dir.CopyFileError,
+                    global_io,
+                    try source_dir.copyFile(entry.path, destination_dir, entry.path, global_io, .{ .replace = true }),
+                );
             },
             else => {},
         }

@@ -8,6 +8,7 @@
 //! The library must be linked at build time with `-Denable-zir-backend=true`.
 
 const std = @import("std");
+const atomic_publication = @import("atomic_publication.zig");
 const zir_builder = @import("zir_builder.zig");
 const ZirContext = zir_builder.ZirContext;
 const ir = @import("ir.zig");
@@ -829,21 +830,31 @@ fn publishIncrementalOutput(allocator: std.mem.Allocator, ctx: *ZirContext, outp
         );
         defer copy_paths.deinit(allocator);
 
-        std.Io.Dir.copyFileAbsolute(
+        const absolute_copy = std.Io.Dir.copyFileAbsolute(
             copy_paths.source_path,
             copy_paths.output_path,
             std.Options.debug_io,
             .{ .make_path = true, .replace = true },
         ) catch return error.EmitFailed;
+        atomic_publication.finishWrite(
+            std.Io.Dir.CopyFileError,
+            std.Options.debug_io,
+            absolute_copy,
+        ) catch return error.EmitFailed;
         return;
     }
 
-    std.Io.Dir.cwd().copyFile(
+    const relative_copy = std.Io.Dir.cwd().copyFile(
         artifact_path,
         std.Io.Dir.cwd(),
         output_path,
         std.Options.debug_io,
         .{ .make_path = true, .replace = true },
+    ) catch return error.EmitFailed;
+    atomic_publication.finishWrite(
+        std.Io.Dir.CopyFileError,
+        std.Options.debug_io,
+        relative_copy,
     ) catch return error.EmitFailed;
 }
 
@@ -956,12 +967,17 @@ fn writeSymbolTableSidecar(path: []const u8, bytes: []const u8) CompileError!voi
             else => return sidecarWriteError(err),
         };
     }
-    var atomic_file = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch |err| return sidecarWriteError(err);
-    defer atomic_file.deinit(io);
-
-    atomic_file.file.writeStreamingAll(io, bytes) catch |err| return sidecarWriteError(err);
-    atomic_file.file.sync(io) catch |err| return sidecarWriteError(err);
-    atomic_file.replace(io) catch |err| return sidecarWriteError(err);
+    const write_result = std.Io.Dir.cwd().writeFileAtomic(io, .{
+        .sub_path = path,
+        .data = bytes,
+        .replace = true,
+        .sync = true,
+    }) catch |err| return sidecarWriteError(err);
+    atomic_publication.finishWrite(
+        std.Io.Dir.WriteFileAtomicError,
+        io,
+        write_result,
+    ) catch |err| return sidecarWriteError(err);
 }
 
 fn deleteSymbolTableSidecarIfPresent(sidecar_path_value: []const u8) CompileError!void {

@@ -5,6 +5,7 @@
 //!   name\ttype\turl\tresolved_ref\tcommit\tintegrity
 
 const std = @import("std");
+const atomic_publication = @import("atomic_publication.zig");
 const build_cache = @import("build_cache.zig");
 const env = @import("env.zig");
 
@@ -161,6 +162,7 @@ pub fn findEntry(entries: []const LockEntry, name: []const u8) ?LockEntry {
 
 pub const FetchGitDepError = std.mem.Allocator.Error ||
     std.process.RunError ||
+    atomic_publication.CleanupError ||
     std.Io.Dir.AccessError ||
     std.Io.Dir.CopyFileError ||
     std.Io.Dir.CreateDirPathError ||
@@ -518,7 +520,11 @@ fn copyDirectoryTree(
                 if (std.fs.path.dirname(entry.path)) |parent| {
                     try destination_dir.createDirPath(io, parent);
                 }
-                try source_dir.copyFile(entry.path, destination_dir, entry.path, io, .{ .replace = false, .make_path = true });
+                try atomic_publication.finishWrite(
+                    std.Io.Dir.CopyFileError,
+                    io,
+                    try source_dir.copyFile(entry.path, destination_dir, entry.path, io, .{ .replace = false, .make_path = true }),
+                );
             },
             .sym_link => {
                 if (std.fs.path.dirname(entry.path)) |parent| {
