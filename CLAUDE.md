@@ -74,6 +74,22 @@ Zap is a general-purpose programming language. Features, behaviors, library func
 
 **No fallbacks.** When refactoring, fully commit to the new approach. Remove old code entirely. If the new approach fails, that's a bug to surface, not hide.
 
+## Always Clean Up After Yourself
+
+**Delete every scratch artifact you create, as soon as it has served its purpose.** Do not let temporary build output accumulate across a session. This is not tidiness — an exhausted filesystem stops the machine dead, and the failure arrives with no warning and no obvious cause.
+
+The costs here are enormous and easy to underestimate. A single `zap` binary is ~250 MB. One evidence run that builds Debug and ReleaseFast produces two of them plus a full source extraction and its caches. Ten such runs is comfortably 100 GB. A `--cache-dir`/`--global-cache-dir` pair for one focused verification is routinely 1-2 GB.
+
+Rules:
+
+- **Delete the previous run's artifacts before starting the next one.** Never accumulate `snapshot-1`, `snapshot-2`, `snapshot-3`. If you need a fresh cache for correctness — and you often do, because a shared cache can serve a stale artifact and report success for bytes it never compiled — then delete the old one first rather than creating a new one beside it.
+- **Delete a temporary tree the moment its result is recorded.** Once the log is captured and the finding is written down, the build tree is dead weight. Do not keep it "in case".
+- **Check free space before a long run** and after any sequence of builds. `df -h /System/Volumes/Data`. If the machine is near full, clean before you build, not after you fail.
+- **Never leave a background build running when you stop working.** Check `ps aux | grep [z]ig` and stop what you started.
+- **Scratch lives under `tmp/`, never in the repository proper.** Analysis and write-ups you intend to keep go in `tmp/analysis/`; everything else is disposable and should be treated as such.
+
+If a session ends with gigabytes of build trees still on disk, that is a defect in how the session was run, regardless of how good the committed work was.
+
 ## Test Placement
 
 Before adding to `src/zir_integration_tests.zig`, first ask whether the behavior can be expressed as a Zap/Zest test under `test/`. User-visible language semantics, standard-library APIs, macro behavior, and ordinary runtime behavior belong in the Zap test suite. Keep `zir-test` only for compiler-harness concerns: CLI/env/flag behavior, cache/artifact layout, cross-target outputs, compile-fail diagnostics until Zest supports compile-fail tests, backend instrumentation, memory-manager integration, and process/file-system assertions that cannot be expressed from Zap.
