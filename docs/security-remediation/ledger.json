@@ -3437,6 +3437,17 @@
      ],
      "campaign_regression_disposition": "d2e85133 through ffd427ea, 15f63ab1 through 39094a32, and ea010669 receive no separate campaign-discovered entries because P0-07 commit_sets[14] and [15] already document their red/green history and ownership. This oracle found no additional regression.",
      "verdict": "complete: 13 of 13 survivors adjudicated; zero campaign regressions"
+    },
+    {
+     "id": "P0-07-EV-FULL-SUITE-CS30",
+     "kind": "full_sequential_suite",
+     "created_at": "2026-08-30",
+     "commit_set_id": "P0-07-CS-30",
+     "summary": "Full sequential `zig build test` on a clean `git archive HEAD` extraction at 1fc5f604, fresh caches, no overlay. 3995/4160 passed, 76 skipped, 89 failed, 0 compile errors. 87 of the 89 are the intended P0-07 task 474 reds. The other two are both PRE-EXISTING and neither is caused by CS-30:\n  * `stack_pool.test.P0-14: narrowing the decommit to the commit prefix is not worth the prefix discovery` -- this is CD-13, already recorded as an intermittent timing cell that makes a full-suite run non-reproducible commit-to-commit.\n  * `ir.test.error-pipe catch-basin dest gets ARC-managed local_ownership (V11 / uniqueness--03 regression)` -- fails with `error.MissingPatternBindingStorage` from `lowerDecisionTreeForDispatchWithSpan`. This is R4-F3 territory (pattern binding storage) and is NOT covered by any CD entry. It needs triage and probably its own register entry; it is recorded here so it is not lost, not adjudicated.\nNote the ledger commit-set and loop-state gates now PASS, which they did not before CS-29/CS-30: the document was 44 commits behind its own branch tip with none of them recorded anywhere.",
+     "commands": [
+      "git archive HEAD | tar -x -C <clean-dir>",
+      "zig build test -Dzap-compiler-lib=<fork>/zig-out/lib/libzap_compiler.a -Dllvm-lib-path=zap-deps/aarch64-macos-none/llvm-libs -Dzig-lib-dir=<fork>/lib --cache-dir <fresh> --global-cache-dir <fresh> --summary all"
+     ]
     }
    ],
    "matrix": {
