@@ -520,10 +520,13 @@ fn copyDirectoryTree(
                 if (std.fs.path.dirname(entry.path)) |parent| {
                     try destination_dir.createDirPath(io, parent);
                 }
-                try atomic_publication.finishWrite(
-                    std.Io.Dir.CopyFileError,
-                    io,
-                    try source_dir.copyFile(entry.path, destination_dir, entry.path, io, .{ .replace = false, .make_path = true }),
+                try atomic_publication.copyFile(
+                    alloc,
+                    source_dir,
+                    entry.path,
+                    destination_dir,
+                    entry.path,
+                    .{ .replace = false, .make_path = true },
                 );
             },
             .sym_link => {

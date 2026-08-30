@@ -89,6 +89,170 @@ fn discardFailedAbort(
 
 const WriteFileAtomicError = std.Io.Dir.WriteFileAtomicError;
 
+pub const WriteFileOptions = struct {
+    /// Create missing parent directories of the destination.
+    make_path: bool = false,
+    /// Flush contents to stable storage before publication, for files that must
+    /// survive power loss rather than only a partial write.
+    sync: bool = false,
+};
+
+/// Writes a whole file atomically using the caller's allocator.
+///
+/// `std.Options.debug_io` cannot serve this: it is the singleton `std.debug`
+/// uses, deliberately independent of the application's `Io`, and its allocator
+/// is `.failing`. The portable atomic path must allocate transaction state that
+/// outlives the call, so every publication through `debug_io` fails with
+/// `OutOfMemory`. Callers here already supply the allocator the transaction
+/// should own, so the write runs on an `Io` built from it.
+pub fn writeFile(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    contents: []const u8,
+    options: WriteFileOptions,
+) (WriteFileAtomicError || CleanupError)!void {
+    var threaded: std.Io.Threaded = .init(allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    return finishWrite(WriteFileAtomicError, io, try std.Io.Dir.cwd().writeFileAtomic(io, .{
+        .sub_path = path,
+        .data = contents,
+        .replace = true,
+        .make_path = options.make_path,
+        .sync = options.sync,
+    }));
+}
+
+/// Copies a file atomically using the caller's allocator.
+///
+/// `copyFile` publishes through the same atomic transaction as
+/// `writeFileAtomic`, so it is unusable through `std.Options.debug_io` for the
+/// reason described on `writeFile`.
+pub fn copyFile(
+    allocator: std.mem.Allocator,
+    source_dir: std.Io.Dir,
+    source_path: []const u8,
+    destination_dir: std.Io.Dir,
+    destination_path: []const u8,
+    options: std.Io.Dir.CopyFileOptions,
+) (std.Io.Dir.CopyFileError || CleanupError)!void {
+    var threaded: std.Io.Threaded = .init(allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    return finishWrite(std.Io.Dir.CopyFileError, io, try source_dir.copyFile(
+        source_path,
+        destination_dir,
+        destination_path,
+        io,
+        options,
+    ));
+}
+
+/// Same as `copyFile`, except both paths must be absolute.
+pub fn copyFileAbsolute(
+    allocator: std.mem.Allocator,
+    source_path: []const u8,
+    destination_path: []const u8,
+    options: std.Io.Dir.CopyFileOptions,
+) (std.Io.Dir.CopyFileError || CleanupError)!void {
+    var threaded: std.Io.Threaded = .init(allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    return finishWrite(std.Io.Dir.CopyFileError, io, try std.Io.Dir.copyFileAbsolute(
+        source_path,
+        destination_path,
+        io,
+        options,
+    ));
+}
+
+test "copyFile publishes through an allocator-backed Io" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "source.bin", .data = "copied payload" });
+    try copyFile(
+        std.testing.allocator,
+        tmp.dir,
+        "source.bin",
+        tmp.dir,
+        "destination.bin",
+        .{ .replace = true },
+    );
+
+    const contents = try tmp.dir.readFileAlloc(
+        io,
+        "destination.bin",
+        std.testing.allocator,
+        .limited(4096),
+    );
+    defer std.testing.allocator.free(contents);
+    try std.testing.expectEqualStrings("copied payload", contents);
+}
+
+test "writeFile publishes through an allocator-backed Io" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
+        .argv0 = .empty,
+        .environ = .empty,
+    });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(directory);
+    const path = try std.fs.path.join(
+        std.testing.allocator,
+        &.{ directory, "nested", "published.bin" },
+    );
+    defer std.testing.allocator.free(path);
+
+    try writeFile(std.testing.allocator, path, "first", .{ .make_path = true });
+    try writeFile(std.testing.allocator, path, "second and longer", .{ .make_path = true });
+
+    const contents = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        std.testing.allocator,
+        .limited(4096),
+    );
+    defer std.testing.allocator.free(contents);
+    try std.testing.expectEqualStrings("second and longer", contents);
+}
+
+test "debug_io cannot publish, which is why writeFile owns its Io" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Pins the reason `writeFile` exists. If `debug_io` ever gains a working
+    // allocator this fails, and the indirection can be reconsidered.
+    try std.testing.expectError(error.OutOfMemory, tmp.dir.writeFileAtomic(
+        std.Options.debug_io,
+        .{ .sub_path = "probe.bin", .data = "payload", .replace = true },
+    ));
+}
+
 test "finishWrite returns normally for a published transaction" {
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{
         .argv0 = .empty,

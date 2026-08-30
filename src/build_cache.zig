@@ -654,21 +654,7 @@ pub fn writeFileAtomic(
     path: []const u8,
     contents: []const u8,
 ) !void {
-    _ = allocator;
-    if (std.fs.path.dirname(path)) |dir| {
-        try std.Io.Dir.cwd().createDirPath(std.Options.debug_io, dir);
-    }
-
-    try atomic_publication.finishWrite(
-        std.Io.Dir.WriteFileAtomicError,
-        std.Options.debug_io,
-        try std.Io.Dir.cwd().writeFileAtomic(std.Options.debug_io, .{
-            .sub_path = path,
-            .data = contents,
-            .replace = true,
-            .make_path = true,
-        }),
-    );
+    try atomic_publication.writeFile(allocator, path, contents, .{ .make_path = true });
 }
 
 pub fn readStableSnapshot(allocator: std.mem.Allocator, path: []const u8) !StableSnapshot {

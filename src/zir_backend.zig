@@ -830,31 +830,22 @@ fn publishIncrementalOutput(allocator: std.mem.Allocator, ctx: *ZirContext, outp
         );
         defer copy_paths.deinit(allocator);
 
-        const absolute_copy = std.Io.Dir.copyFileAbsolute(
+        atomic_publication.copyFileAbsolute(
+            allocator,
             copy_paths.source_path,
             copy_paths.output_path,
-            std.Options.debug_io,
             .{ .make_path = true, .replace = true },
-        ) catch return error.EmitFailed;
-        atomic_publication.finishWrite(
-            std.Io.Dir.CopyFileError,
-            std.Options.debug_io,
-            absolute_copy,
         ) catch return error.EmitFailed;
         return;
     }
 
-    const relative_copy = std.Io.Dir.cwd().copyFile(
+    atomic_publication.copyFile(
+        allocator,
+        std.Io.Dir.cwd(),
         artifact_path,
         std.Io.Dir.cwd(),
         output_path,
-        std.Options.debug_io,
         .{ .make_path = true, .replace = true },
-    ) catch return error.EmitFailed;
-    atomic_publication.finishWrite(
-        std.Io.Dir.CopyFileError,
-        std.Options.debug_io,
-        relative_copy,
     ) catch return error.EmitFailed;
 }
 
@@ -959,25 +950,15 @@ fn sidecarPath(allocator: std.mem.Allocator, output_path: []const u8) CompileErr
 /// partial write (out of disk space, signal during write) never leaves a
 /// half-decoded sidecar in place. Phase 2's crash printer reads this file
 /// directly; a corrupt blob would point the printer at a bogus Zap symbol.
-fn writeSymbolTableSidecar(path: []const u8, bytes: []const u8) CompileError!void {
-    const io = std.Options.debug_io;
-    if (std.fs.path.dirname(path)) |dir| {
-        std.Io.Dir.cwd().createDirPath(io, dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return sidecarWriteError(err),
-        };
-    }
-    const write_result = std.Io.Dir.cwd().writeFileAtomic(io, .{
-        .sub_path = path,
-        .data = bytes,
-        .replace = true,
+fn writeSymbolTableSidecar(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    bytes: []const u8,
+) CompileError!void {
+    atomic_publication.writeFile(allocator, path, bytes, .{
+        .make_path = true,
         .sync = true,
     }) catch |err| return sidecarWriteError(err);
-    atomic_publication.finishWrite(
-        std.Io.Dir.WriteFileAtomicError,
-        io,
-        write_result,
-    ) catch |err| return sidecarWriteError(err);
 }
 
 fn deleteSymbolTableSidecarIfPresent(sidecar_path_value: []const u8) CompileError!void {
@@ -996,7 +977,7 @@ fn publishSymbolTableSidecar(
     defer allocator.free(sidecar_path_value);
 
     if (symbol_table_bytes) |bytes| {
-        try writeSymbolTableSidecar(sidecar_path_value, bytes);
+        try writeSymbolTableSidecar(allocator, sidecar_path_value, bytes);
     } else {
         // The ZIR builder only returns null after a successful build that
         // recorded no Zap symbol mappings. Keep the artifact/sidecar pair
@@ -1319,7 +1300,7 @@ fn mergeAndWriteSelectedSidecar(
     const merged_blob = try encodeMergedSymbolTableSidecar(&merged_builder);
     defer allocator.free(merged_blob);
 
-    try writeSymbolTableSidecar(sidecar_path_value, merged_blob);
+    try writeSymbolTableSidecar(allocator, sidecar_path_value, merged_blob);
 }
 
 /// Force every source hash in a prepared named struct's injected ZIR file stale.
