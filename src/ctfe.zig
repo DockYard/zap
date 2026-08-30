@@ -8,12 +8,17 @@
 //!   - ConstValue: stable compiler-facing results exported from CTFE
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ir = @import("ir.zig");
 const ast = @import("ast.zig");
 const env = @import("env.zig");
 const glob = @import("glob.zig");
 const build_cache = @import("build_cache.zig");
+const test_allocation_probe = @import("test_allocation_probe.zig");
+const test_child_process = @import("test_child_process.zig");
 const binary_utf8 = @import("zap_binary_utf8");
+
+const AllocationProbe = test_allocation_probe.AllocationProbe;
 
 const VALUE_TRAVERSAL_INLINE_STACK_CAPACITY = 128;
 const MAX_VALUE_TRAVERSAL_DEPTH = 4096;
@@ -7480,8 +7485,8 @@ fn isBuiltinTypeReferenceName(name: []const u8) bool {
         "usize",
         "isize",
     };
-    for (&builtins) |builtin| {
-        if (std.mem.eql(u8, name, builtin)) return true;
+    for (&builtins) |builtin_name| {
+        if (std.mem.eql(u8, name, builtin_name)) return true;
     }
     return false;
 }
@@ -15221,6 +15226,3827 @@ test "GAP-P1-05: comptime union_switch falls into else_instrs on no match" {
     try testing.expectEqual(@as(i64, 999), result.int);
 }
 
+fn makeBinaryIntegerReadFunctionForTest(
+    allocator: std.mem.Allocator,
+    function_id: ir.FunctionId,
+    name: []const u8,
+    data: []const u8,
+    byte_offset: u32,
+    bit_offset: u8,
+    bits: u16,
+    signed: bool,
+    endianness: ast.Endianness,
+) !ir.Function {
+    const instructions = try allocator.alloc(ir.Instruction, 3);
+    instructions[0] = .{ .const_string = .{ .dest = 0, .value = data } };
+    instructions[1] = .{ .bin_read_int = .{
+        .dest = 1,
+        .source = 0,
+        .offset = .{ .static = byte_offset },
+        .bits = bits,
+        .signed = signed,
+        .endianness = endianness,
+        .bit_offset = bit_offset,
+    } };
+    instructions[2] = .{ .ret = .{ .value = 1 } };
+
+    const blocks = try allocator.alloc(ir.Block, 1);
+    blocks[0] = .{
+        .label = 0,
+        .instructions = instructions,
+    };
+    return .{
+        .id = function_id,
+        .name = name,
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .any,
+        .body = blocks,
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 2,
+    };
+}
+
+fn evaluateBinaryIntegerReadForTest(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    byte_offset: u32,
+    bit_offset: u8,
+    bits: u16,
+    signed: bool,
+    endianness: ast.Endianness,
+) !CtValue {
+    const function = try makeBinaryIntegerReadFunctionForTest(
+        allocator,
+        0,
+        "binary_integer_read",
+        data,
+        byte_offset,
+        bit_offset,
+        bits,
+        signed,
+        endianness,
+    );
+    const functions = [_]ir.Function{function};
+    const program = makeTestProgram(&functions);
+
+    var interpreter = try Interpreter.init(allocator, &program);
+    defer interpreter.deinit();
+
+    const value = try interpreter.evalFunction(0, &.{});
+    return cloneCtValueForMemo(allocator, value);
+}
+
+fn evaluateConstantIntegerForTest(
+    allocator: std.mem.Allocator,
+    value: i64,
+) !CtValue {
+    const instructions = [_]ir.Instruction{
+        .{ .const_int = .{ .dest = 0, .value = value } },
+        .{ .ret = .{ .value = 0 } },
+    };
+    const blocks = [_]ir.Block{.{
+        .label = 0,
+        .instructions = &instructions,
+    }};
+    const function = ir.Function{
+        .id = 0,
+        .name = "constant_integer",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .i64,
+        .body = &blocks,
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 1,
+    };
+    const functions = [_]ir.Function{function};
+    const program = makeTestProgram(&functions);
+
+    var interpreter = try Interpreter.init(allocator, &program);
+    defer interpreter.deinit();
+
+    const evaluated = try interpreter.evalFunction(0, &.{});
+    return cloneCtValueForMemo(allocator, evaluated);
+}
+
+fn recordCtIntegerTestAssertion(
+    result: anyerror!void,
+    all_assertions_passed: *bool,
+) void {
+    result catch {
+        all_assertions_passed.* = false;
+    };
+}
+
+fn expectCtIntegerSemanticsMatch(
+    allocator: std.mem.Allocator,
+    expected: CtValue,
+    actual: CtValue,
+) !void {
+    var all_assertions_passed = true;
+
+    const expected_equals_actual = expected.eqlWithAllocator(
+        allocator,
+        actual,
+    ) catch false;
+    recordCtIntegerTestAssertion(
+        testing.expect(expected_equals_actual),
+        &all_assertions_passed,
+    );
+    const actual_equals_expected = actual.eqlWithAllocator(
+        allocator,
+        expected,
+    ) catch false;
+    recordCtIntegerTestAssertion(
+        testing.expect(actual_equals_expected),
+        &all_assertions_passed,
+    );
+
+    if (expected.compare(actual)) |order| {
+        recordCtIntegerTestAssertion(
+            testing.expectEqual(std.math.Order.eq, order),
+            &all_assertions_passed,
+        );
+    } else {
+        all_assertions_passed = false;
+    }
+    if (actual.compare(expected)) |order| {
+        recordCtIntegerTestAssertion(
+            testing.expectEqual(std.math.Order.eq, order),
+            &all_assertions_passed,
+        );
+    } else {
+        all_assertions_passed = false;
+    }
+
+    const expected_hash: ?u64 = expected.hash(allocator) catch null;
+    const actual_hash: ?u64 = actual.hash(allocator) catch null;
+    if (expected_hash != null and actual_hash != null) {
+        recordCtIntegerTestAssertion(
+            testing.expectEqual(expected_hash.?, actual_hash.?),
+            &all_assertions_passed,
+        );
+    } else {
+        all_assertions_passed = false;
+    }
+
+    try testing.expect(all_assertions_passed);
+}
+
+fn expectCtIntegerLessThan(
+    smaller: CtValue,
+    larger: CtValue,
+) !void {
+    var all_assertions_passed = true;
+    if (smaller.compare(larger)) |order| {
+        recordCtIntegerTestAssertion(
+            testing.expectEqual(std.math.Order.lt, order),
+            &all_assertions_passed,
+        );
+    } else {
+        all_assertions_passed = false;
+    }
+    if (larger.compare(smaller)) |order| {
+        recordCtIntegerTestAssertion(
+            testing.expectEqual(std.math.Order.gt, order),
+            &all_assertions_passed,
+        );
+    } else {
+        all_assertions_passed = false;
+    }
+    try testing.expect(all_assertions_passed);
+}
+
+fn embedMsbOriginBitWindowForTest(
+    allocator: std.mem.Allocator,
+    source_window: []const u8,
+    source_bit_offset: u8,
+    bits: u16,
+    destination_bit_offset: u8,
+) ![]u8 {
+    try testing.expect(source_bit_offset < 8);
+    try testing.expect(destination_bit_offset < 8);
+    const bit_count: usize = bits;
+    const source_byte_count =
+        (@as(usize, source_bit_offset) + bit_count + 7) / 8;
+    try testing.expect(source_window.len >= source_byte_count);
+
+    const output_byte_count =
+        (@as(usize, destination_bit_offset) + bit_count + 7) / 8;
+    const output = try allocator.alloc(u8, output_byte_count);
+    @memset(output, 0);
+
+    for (0..bit_count) |relative_bit_index| {
+        const source_bit_index = @as(usize, source_bit_offset) + relative_bit_index;
+        const source_byte = source_window[source_bit_index / 8];
+        const source_mask = @as(u8, 0x80) >> @intCast(source_bit_index % 8);
+        if (source_byte & source_mask == 0) continue;
+
+        const destination_bit_index =
+            @as(usize, destination_bit_offset) + relative_bit_index;
+        const destination_mask =
+            @as(u8, 0x80) >> @intCast(destination_bit_index % 8);
+        output[destination_bit_index / 8] |= destination_mask;
+    }
+    return output;
+}
+
+const CtfeChildDebugAllocator = std.heap.DebugAllocator(.{});
+
+fn deinitCtfeChildDebugAllocator(
+    debug_allocator: *CtfeChildDebugAllocator,
+) void {
+    if (debug_allocator.deinit() != .ok) {
+        @panic("CTFE exact child leaked through its local allocator");
+    }
+}
+
+/// Runs one scenario family inside a single contained child.
+///
+/// This used to spawn one child per scenario string -- 116 processes across the
+/// eight families. Measured overhead of a healthy re-exec of the test image is
+/// about 0.02 s (the parent *is* that image, so its pages are resident), so the
+/// collapse is worth a few seconds per suite run, not the minutes an earlier
+/// version of this comment claimed. It is still worth doing: 116 processes to
+/// run 116 decodes that each take microseconds is the wrong shape.
+///
+/// What the process boundary genuinely provides is containment of hard failure
+/// -- a trap or panic in one row would otherwise take the whole test runner
+/// down. That is a *family*-level need, which is why one child per family is
+/// the right granularity.
+///
+/// Per-row isolation of ordinary failures is preserved here directly: every row
+/// runs even after an earlier one fails, and each is named before it runs so a
+/// hard failure still identifies its row. Note that per-row *leak* attribution
+/// is largely theoretical -- every row body opens its own arena over this
+/// allocator, so the probe sees arena chunk pairs rather than the row's own
+/// allocations. It is kept because it costs nothing and would catch a row that
+/// allocated outside its arena.
+///
+/// The guard-page decodes keep one process each, on different grounds: they
+/// fail by SIGSEGV on a `PROT_NONE` page, which is hard process death, so
+/// one-per-row is the only structure that both attributes the fault and
+/// continues.
+fn expectExactCtfeChildScenariosPass(full_test_name: []const u8) !void {
+    if (comptime !test_child_process.supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(testing.allocator, full_test_name, .{});
+}
+
+/// Exercises every scenario row in one process, each under its own
+/// leak-checked allocator.
+///
+/// A failing row is reported and the sweep continues, so one defect cannot mask
+/// the rows after it -- the property the per-row processes were there to
+/// provide.
+fn runCtfeScenarioRowsForTest(
+    scenario_names: []const []const u8,
+    context: anytype,
+    comptime exerciseScenario: anytype,
+) !void {
+    var failed_row_count: usize = 0;
+    for (scenario_names) |scenario_name| {
+        // Name the row before running it. A row that hard-fails takes the
+        // process down, and this line is then the only record of which row was
+        // executing.
+        std.debug.print("CTFE scenario row '{s}'\n", .{scenario_name});
+
+        var debug_allocator: CtfeChildDebugAllocator = .init;
+        const outcome = if (@TypeOf(context) == void)
+            exerciseScenario(debug_allocator.allocator(), scenario_name)
+        else
+            exerciseScenario(debug_allocator.allocator(), context, scenario_name);
+
+        outcome catch |scenario_error| {
+            std.debug.print(
+                "  row '{s}' failed: {t}\n",
+                .{ scenario_name, scenario_error },
+            );
+            failed_row_count += 1;
+        };
+
+        // Deliberately not `deinitCtfeChildDebugAllocator`, which panics on a
+        // leak. Panicking here would abort the loop inside a row's teardown and
+        // silently drop every row after it -- destroying the per-row isolation
+        // that justified collapsing these rows into one process at all. A leak
+        // is a failed row, reported by name like any other. `DebugAllocator`
+        // still tears its arena down fully when it reports `.leak`.
+        if (debug_allocator.deinit() != .ok) {
+            std.debug.print(
+                "  row '{s}' leaked through its local allocator\n",
+                .{scenario_name},
+            );
+            failed_row_count += 1;
+        }
+    }
+    if (failed_row_count != 0) return error.CtfeScenarioRowFailed;
+}
+
+const guarded_ctfe_tests_supported = blk: {
+    if (!test_child_process.supported) break :blk false;
+    if (!@hasDecl(std.c, "mprotect") or
+        !@hasDecl(std.posix, "mmap") or
+        !@hasDecl(std.posix, "munmap"))
+    {
+        break :blk false;
+    }
+    switch (@typeInfo(@TypeOf(std.c.mprotect))) {
+        .@"fn" => {},
+        else => break :blk false,
+    }
+    switch (@typeInfo(@TypeOf(std.posix.mmap))) {
+        .@"fn" => {},
+        else => break :blk false,
+    }
+    switch (@typeInfo(@TypeOf(std.posix.munmap))) {
+        .@"fn" => {},
+        else => break :blk false,
+    }
+    break :blk true;
+};
+
+const BinaryIntegerDecodeAllocationObservation = struct {
+    balance_before_decode: AllocationProbe.Balance,
+    decode: AllocationProbe.Snapshot,
+    semantics: AllocationProbe.Snapshot,
+    cleanup: AllocationProbe.Snapshot,
+    final_balance: AllocationProbe.Balance,
+};
+
+fn expectBinaryIntegerDecodeAllocationContractForTest(
+    observation: BinaryIntegerDecodeAllocationObservation,
+    expected_owned_allocation_count: usize,
+    bits: u16,
+) !void {
+    const decode = observation.decode;
+    try testing.expectEqual(
+        expected_owned_allocation_count,
+        decode.entry_attempt_count,
+    );
+    try testing.expectEqual(
+        expected_owned_allocation_count,
+        decode.failable_operation_attempt_count,
+    );
+    try testing.expectEqual(
+        expected_owned_allocation_count,
+        decode.allocation_attempt_count,
+    );
+    try testing.expectEqual(
+        expected_owned_allocation_count,
+        decode.allocation_count,
+    );
+    try testing.expectEqual(@as(usize, 0), decode.resize_attempt_count);
+    try testing.expectEqual(@as(usize, 0), decode.resize_count);
+    try testing.expectEqual(@as(usize, 0), decode.remap_attempt_count);
+    try testing.expectEqual(@as(usize, 0), decode.remap_count);
+    try testing.expectEqual(@as(usize, 0), decode.free_count);
+    try testing.expectEqual(@as(usize, 0), decode.forced_growth_rejection_count);
+    try testing.expectEqual(@as(usize, 0), decode.decision_prefix_consumed_count);
+    try testing.expectEqual(@as(usize, 0), decode.unused_decision_count);
+    try testing.expectEqual(@as(usize, 0), decode.trace_recorded_entry_count);
+    try testing.expectEqual(@as(usize, 0), decode.trace_dropped_entry_count);
+    try testing.expect(!decode.trace_truncated);
+    try testing.expect(!decode.injected_failure);
+    try testing.expectEqual(
+        observation.balance_before_decode.allocation_count +
+            expected_owned_allocation_count,
+        decode.balance.allocation_count,
+    );
+    try testing.expectEqual(
+        observation.balance_before_decode.byte_count +
+            decode.allocation_request_byte_count,
+        decode.balance.byte_count,
+    );
+
+    try testing.expectEqual(
+        AllocationProbe.Snapshot{ .balance = decode.balance },
+        observation.semantics,
+    );
+    try testing.expectEqual(
+        AllocationProbe.Snapshot{
+            .entry_attempt_count = expected_owned_allocation_count,
+            .free_count = expected_owned_allocation_count,
+            .balance = observation.balance_before_decode,
+        },
+        observation.cleanup,
+    );
+    try testing.expectEqual(
+        AllocationProbe.Balance{},
+        observation.final_balance,
+    );
+
+    if (expected_owned_allocation_count == 0) {
+        try testing.expectEqual(
+            @as(usize, 0),
+            decode.allocation_request_byte_count,
+        );
+        try testing.expectEqual(
+            @as(usize, 0),
+            decode.largest_allocation_request_bytes,
+        );
+        return;
+    }
+
+    try testing.expectEqual(
+        decode.largest_allocation_request_bytes,
+        decode.allocation_request_byte_count,
+    );
+    const maximum_request_bytes = (@as(usize, bits) + 7) / 8 + 64;
+    try testing.expect(
+        decode.largest_allocation_request_bytes <= maximum_request_bytes,
+    );
+}
+
+const BinaryIntegerSourceLifetimeAction = union(enum) {
+    preserve,
+    unmap: struct {
+        region: []align(std.heap.page_size_min) u8,
+        mapped: *bool,
+    },
+
+    fn apply(self: BinaryIntegerSourceLifetimeAction) void {
+        switch (self) {
+            .preserve => {},
+            .unmap => |mapped_source| {
+                std.posix.munmap(mapped_source.region);
+                mapped_source.mapped.* = false;
+            },
+        }
+    }
+};
+
+fn expectCtIntegerSemanticsAreAllocationFreeForTest(
+    allocator: std.mem.Allocator,
+    allocation_probe: *AllocationProbe,
+    expected: CtValue,
+    actual: CtValue,
+) !AllocationProbe.Snapshot {
+    const balance = allocation_probe.balance();
+    allocation_probe.beginObservation(.{ .reject_memory_changes = true });
+    defer allocation_probe.beginObservation(.{});
+
+    var closed_allocator = std.testing.FailingAllocator.init(
+        allocator,
+        .{ .fail_index = 0, .resize_fail_index = 0 },
+    );
+    try expectCtIntegerSemanticsMatch(
+        closed_allocator.allocator(),
+        expected,
+        actual,
+    );
+    const observation = allocation_probe.snapshot();
+    try testing.expectEqual(
+        AllocationProbe.Snapshot{ .balance = balance },
+        observation,
+    );
+    try testing.expectEqual(@as(usize, 0), closed_allocator.alloc_index);
+    try testing.expectEqual(@as(usize, 0), closed_allocator.allocations);
+    try testing.expectEqual(@as(usize, 0), closed_allocator.resize_index);
+    try testing.expect(!closed_allocator.has_induced_failure);
+    return observation;
+}
+
+fn executeBinaryIntegerReadWithAllocationProbeForTest(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    byte_offset: u32,
+    bit_offset: u8,
+    bits: u16,
+    signed: bool,
+    endianness: ast.Endianness,
+    expected: CtValue,
+    source_lifetime_action: BinaryIntegerSourceLifetimeAction,
+) !BinaryIntegerDecodeAllocationObservation {
+    const function = try makeBinaryIntegerReadFunctionForTest(
+        allocator,
+        0,
+        "probed_binary_integer_read",
+        data,
+        byte_offset,
+        bit_offset,
+        bits,
+        signed,
+        endianness,
+    );
+    const functions = [_]ir.Function{function};
+    const program = makeTestProgram(&functions);
+
+    var allocation_probe = AllocationProbe.init(allocator);
+    const allocation_probe_allocator = allocation_probe.allocator();
+
+    var interpreter = try Interpreter.init(allocation_probe_allocator, &program);
+    var interpreter_is_live = true;
+    defer if (interpreter_is_live) interpreter.deinit();
+
+    var frame = try Frame.init(allocation_probe_allocator, &function, &.{});
+    var frame_is_live = true;
+    defer if (frame_is_live) frame.deinit(allocation_probe_allocator);
+    frame.setLocal(0, .{ .string = data });
+
+    const balance_before_decode = allocation_probe.balance();
+    allocation_probe.beginObservation(.{});
+
+    const execution = try interpreter.execOneInstruction(
+        function.body[0].instructions[1],
+        &frame,
+    );
+    switch (execution) {
+        .continued => {},
+        else => return error.ExpectedContinuedBinaryIntegerRead,
+    }
+    const decode_observation = allocation_probe.snapshot();
+
+    const actual = frame.getLocal(1);
+    var actual_requires_cleanup = true;
+    defer if (actual_requires_cleanup) {
+        deinitOwnedCtValue(allocation_probe_allocator, actual);
+    };
+
+    source_lifetime_action.apply();
+    const semantic_observation =
+        try expectCtIntegerSemanticsAreAllocationFreeForTest(
+            allocator,
+            &allocation_probe,
+            expected,
+            actual,
+        );
+
+    allocation_probe.beginObservation(.{});
+    deinitOwnedCtValue(allocation_probe_allocator, actual);
+    actual_requires_cleanup = false;
+    frame.setLocal(1, .void);
+    const cleanup_observation = allocation_probe.snapshot();
+
+    var observation = BinaryIntegerDecodeAllocationObservation{
+        .balance_before_decode = balance_before_decode,
+        .decode = decode_observation,
+        .semantics = semantic_observation,
+        .cleanup = cleanup_observation,
+        .final_balance = undefined,
+    };
+
+    frame.deinit(allocation_probe_allocator);
+    frame_is_live = false;
+    interpreter.deinit();
+    interpreter_is_live = false;
+    observation.final_balance = allocation_probe.balance();
+    return observation;
+}
+
+const GuardedBinaryIntegerSourceBoundary = enum {
+    lower,
+    upper,
+};
+
+fn decodeGuardedBinaryIntegerForTest(
+    allocator: std.mem.Allocator,
+    source_window: []const u8,
+    boundary: GuardedBinaryIntegerSourceBoundary,
+    bit_offset: u8,
+    bits: u16,
+    signed: bool,
+    endianness: ast.Endianness,
+    expected: CtValue,
+) !BinaryIntegerDecodeAllocationObservation {
+    const page_size = std.heap.pageSize();
+    const minimum_data_page_count = @max(
+        @as(usize, 1),
+        (source_window.len + page_size - 1) / page_size,
+    );
+    // The spare readable page makes the upper-boundary byte offset nonzero
+    // even when the exact source window fills an integral number of pages.
+    const data_page_count = minimum_data_page_count + 1;
+    const lower_guard_offset: usize = 0;
+    const readable_offset = page_size;
+    const upper_guard_offset = readable_offset + data_page_count * page_size;
+    const region = try std.posix.mmap(
+        null,
+        upper_guard_offset + page_size,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    var region_is_mapped = true;
+    defer if (region_is_mapped) std.posix.munmap(region);
+
+    const lower_guard_page: *align(std.heap.page_size_min) anyopaque =
+        @ptrCast(@alignCast(&region[lower_guard_offset]));
+    if (std.c.mprotect(lower_guard_page, page_size, .{}) != 0) {
+        return error.MProtectFailed;
+    }
+    const upper_guard_page: *align(std.heap.page_size_min) anyopaque =
+        @ptrCast(@alignCast(&region[upper_guard_offset]));
+    if (std.c.mprotect(upper_guard_page, page_size, .{}) != 0) {
+        return error.MProtectFailed;
+    }
+
+    const source_start = switch (boundary) {
+        .lower => readable_offset,
+        .upper => upper_guard_offset - source_window.len,
+    };
+    const source_end = source_start + source_window.len;
+    @memcpy(region[source_start..source_end], source_window);
+
+    const data, const byte_offset = switch (boundary) {
+        // The declared binary begins in the inaccessible lower guard. Ignoring
+        // or under-reading the nonzero offset traps before touching source data.
+        .lower => .{
+            region[lower_guard_offset..source_end],
+            source_start - lower_guard_offset,
+        },
+        // The declared binary ends after the inaccessible upper guard. Reading
+        // one byte beyond the exact source window traps instead of observing
+        // readable alignment padding.
+        .upper => .{
+            region[readable_offset .. upper_guard_offset + page_size],
+            source_start - readable_offset,
+        },
+    };
+    const checked_byte_offset = std.math.cast(u32, byte_offset) orelse
+        return error.TestSourceOffsetTooLarge;
+
+    return executeBinaryIntegerReadWithAllocationProbeForTest(
+        allocator,
+        data,
+        checked_byte_offset,
+        bit_offset,
+        bits,
+        signed,
+        endianness,
+        expected,
+        .{ .unmap = .{
+            .region = region,
+            .mapped = &region_is_mapped,
+        } },
+    );
+}
+
+const wide_integer_identity_function = ir.Function{
+    .id = 0,
+    .name = "memoized_wide_integer_identity",
+    .scope_id = 0,
+    .arity = 1,
+    .params = &.{.{ .name = "value", .type_expr = .any }},
+    .return_type = .any,
+    .body = &.{ir.Block{
+        .label = 0,
+        .instructions = &.{
+            .{ .param_get = .{ .dest = 0, .index = 0 } },
+            .{ .ret = .{ .value = 0 } },
+        },
+    }},
+    .is_closure = false,
+    .captures = &.{},
+    .local_count = 1,
+};
+
+fn evaluateBinaryIntegerFunctionsForTest(
+    allocator: std.mem.Allocator,
+    functions: []const ir.Function,
+    function_ids: []const ir.FunctionId,
+) ![]CtValue {
+    const program = makeTestProgram(functions);
+    var interpreter = try Interpreter.init(allocator, &program);
+    defer interpreter.deinit();
+
+    const values = try allocator.alloc(CtValue, function_ids.len);
+    var initialized_count: usize = 0;
+    errdefer {
+        for (values[0..initialized_count]) |value| {
+            deinitMemoizedCtValue(allocator, value);
+        }
+        allocator.free(values);
+    }
+    for (function_ids, values) |function_id, *value| {
+        const evaluated = try interpreter.evalFunction(function_id, &.{});
+        value.* = try cloneCtValueForMemo(allocator, evaluated);
+        initialized_count += 1;
+    }
+    return values;
+}
+
+fn makeUnsignedIntegerSourcesForTest(
+    allocator: std.mem.Allocator,
+    bits: u16,
+) !struct {
+    zero: []u8,
+    big_one: []u8,
+    big_high: []u8,
+    little_one: []u8,
+    little_high: []u8,
+} {
+    const byte_count = (@as(usize, bits) + 7) / 8;
+    const zero = try allocator.alloc(u8, byte_count);
+    @memset(zero, 0);
+
+    const big_one = try allocator.dupe(u8, zero);
+    const unused_bit_count = byte_count * 8 - @as(usize, bits);
+    big_one[byte_count - 1] = @as(u8, 1) << @intCast(unused_bit_count);
+
+    const big_high = try allocator.dupe(u8, zero);
+    big_high[0] = 0x80;
+
+    const little_one = try allocator.dupe(u8, zero);
+    little_one[0] = 0x01;
+
+    const little_high = try allocator.dupe(u8, zero);
+    little_high[byte_count - 1] = 0x80;
+
+    return .{
+        .zero = zero,
+        .big_one = big_one,
+        .big_high = big_high,
+        .little_one = little_one,
+        .little_high = little_high,
+    };
+}
+
+fn makeSignedIntegerSourcesForTest(
+    allocator: std.mem.Allocator,
+    bits: u16,
+) !struct {
+    zero: []u8,
+    big_one: []u8,
+    big_minimum: []u8,
+    big_maximum: []u8,
+    big_negative_two: []u8,
+    big_negative_one: []u8,
+    little_one: []u8,
+    little_minimum: []u8,
+    little_maximum: []u8,
+    little_negative_two: []u8,
+    little_negative_one: []u8,
+} {
+    const byte_count = (@as(usize, bits) + 7) / 8;
+    const unused_bit_count = byte_count * 8 - @as(usize, bits);
+    const least_significant_consumed_mask =
+        @as(u8, 1) << @intCast(unused_bit_count);
+    const final_byte_consumed_mask =
+        @as(u8, std.math.maxInt(u8)) << @intCast(unused_bit_count);
+
+    const zero = try allocator.alloc(u8, byte_count);
+    @memset(zero, 0);
+
+    const big_one = try allocator.dupe(u8, zero);
+    big_one[byte_count - 1] = least_significant_consumed_mask;
+    const big_minimum = try allocator.dupe(u8, zero);
+    big_minimum[0] = 0x80;
+    const big_negative_one = try allocator.alloc(u8, byte_count);
+    @memset(big_negative_one, 0xFF);
+    big_negative_one[byte_count - 1] &= final_byte_consumed_mask;
+    const big_maximum = try allocator.dupe(u8, big_negative_one);
+    big_maximum[0] &= 0x7F;
+    const big_negative_two = try allocator.dupe(u8, big_negative_one);
+    big_negative_two[byte_count - 1] &= ~least_significant_consumed_mask;
+
+    const little_one = try allocator.dupe(u8, zero);
+    little_one[0] = 0x01;
+    const little_minimum = try allocator.dupe(u8, zero);
+    little_minimum[byte_count - 1] = 0x80;
+    const little_negative_one = try allocator.dupe(u8, big_negative_one);
+    const little_maximum = try allocator.dupe(u8, little_negative_one);
+    little_maximum[byte_count - 1] &= 0x7F;
+    const little_negative_two = try allocator.dupe(u8, little_negative_one);
+    little_negative_two[0] &= 0xFE;
+
+    return .{
+        .zero = zero,
+        .big_one = big_one,
+        .big_minimum = big_minimum,
+        .big_maximum = big_maximum,
+        .big_negative_two = big_negative_two,
+        .big_negative_one = big_negative_one,
+        .little_one = little_one,
+        .little_minimum = little_minimum,
+        .little_maximum = little_maximum,
+        .little_negative_two = little_negative_two,
+        .little_negative_one = little_negative_one,
+    };
+}
+
+const ZeroWidthIntegerCase = struct {
+    data: []const u8,
+    byte_offset: u32,
+    bit_offset: u8,
+    signed: bool,
+    endianness: ast.Endianness,
+};
+
+fn exerciseZeroWidthIntegerCaseForTest(
+    backing_allocator: std.mem.Allocator,
+    case: ZeroWidthIntegerCase,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const expected_zero = try evaluateConstantIntegerForTest(allocator, 0);
+    const actual = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        case.data,
+        case.byte_offset,
+        case.bit_offset,
+        0,
+        case.signed,
+        case.endianness,
+    );
+    try expectCtIntegerSemanticsMatch(allocator, expected_zero, actual);
+}
+
+const unsigned_zero_width_ctfe_child_label =
+    "P0-07 task 474 CTFE u0 nonzero bit offset exact child";
+const unsigned_zero_width_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    unsigned_zero_width_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE u0 nonzero bit offset exact child" {
+    try test_child_process.requireExactChild(unsigned_zero_width_ctfe_child_name);
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseZeroWidthIntegerCaseForTest(debug_allocator.allocator(), .{
+        .data = "\xFF",
+        .byte_offset = 0,
+        .bit_offset = 7,
+        .signed = false,
+        .endianness = .little,
+    });
+}
+
+test "P0-07 task 474 CTFE u0 nonzero bit offset is zero in a fresh image" {
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        unsigned_zero_width_ctfe_child_name,
+        .{},
+    );
+}
+
+const signed_zero_width_exact_end_ctfe_child_label =
+    "P0-07 task 474 CTFE i0 exact-end offset exact child";
+const signed_zero_width_exact_end_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        signed_zero_width_exact_end_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE i0 exact-end offset exact child" {
+    try test_child_process.requireExactChild(
+        signed_zero_width_exact_end_ctfe_child_name,
+    );
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseZeroWidthIntegerCaseForTest(debug_allocator.allocator(), .{
+        .data = "\xFF",
+        .byte_offset = 1,
+        .bit_offset = 3,
+        .signed = true,
+        .endianness = .big,
+    });
+}
+
+test "P0-07 task 474 CTFE i0 exact-end offset is zero in a fresh image" {
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        signed_zero_width_exact_end_ctfe_child_name,
+        .{},
+    );
+}
+
+const signed_zero_width_clamped_ctfe_child_label =
+    "P0-07 task 474 CTFE i0 maximum clamped offset exact child";
+const signed_zero_width_clamped_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        signed_zero_width_clamped_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE i0 maximum clamped offset exact child" {
+    try test_child_process.requireExactChild(signed_zero_width_clamped_ctfe_child_name);
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseZeroWidthIntegerCaseForTest(debug_allocator.allocator(), .{
+        .data = "",
+        .byte_offset = std.math.maxInt(u32),
+        .bit_offset = 7,
+        .signed = true,
+        // Explicit, not `.native`: CTFE refuses a residual `.native` on every
+        // width, so a zero-width row must not smuggle one in.
+        .endianness = .big,
+    });
+}
+
+test "P0-07 task 474 CTFE i0 maximum clamped offset is zero in a fresh image" {
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        signed_zero_width_clamped_ctfe_child_name,
+        .{},
+    );
+}
+
+const PackedIntegerAnchorCase = struct {
+    source_window: []const u8,
+    bit_offset: u8,
+    bits: u16,
+    signed: bool,
+    endianness: ast.Endianness,
+    expected: i64,
+};
+
+fn expectPackedIntegerAnchorForTest(
+    case: PackedIntegerAnchorCase,
+    relocated_bit_offset: ?u8,
+) !void {
+    var arena = testArena();
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const expected = try evaluateConstantIntegerForTest(
+        allocator,
+        case.expected,
+    );
+    var source_window = case.source_window;
+    var bit_offset = case.bit_offset;
+    if (relocated_bit_offset) |offset| {
+        source_window = try embedMsbOriginBitWindowForTest(
+            allocator,
+            case.source_window,
+            case.bit_offset,
+            case.bits,
+            offset,
+        );
+        bit_offset = offset;
+    }
+    const actual = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        source_window,
+        0,
+        bit_offset,
+        case.bits,
+        case.signed,
+        case.endianness,
+    );
+    try expectCtIntegerSemanticsMatch(allocator, expected, actual);
+}
+
+test "P0-07 task 474 CTFE aligned u1 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\x80",
+        .bit_offset = 0,
+        .bits = 1,
+        .signed = false,
+        .endianness = .big,
+        .expected = 1,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned u1 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\x80",
+        .bit_offset = 0,
+        .bits = 1,
+        .signed = false,
+        .endianness = .big,
+        .expected = 1,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned i1 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\x80",
+        .bit_offset = 0,
+        .bits = 1,
+        .signed = true,
+        .endianness = .little,
+        .expected = -1,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned i1 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\x80",
+        .bit_offset = 0,
+        .bits = 1,
+        .signed = true,
+        .endianness = .little,
+        .expected = -1,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned u4 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xA0",
+        .bit_offset = 0,
+        .bits = 4,
+        .signed = false,
+        .endianness = .big,
+        .expected = 10,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned u4 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xA0",
+        .bit_offset = 0,
+        .bits = 4,
+        .signed = false,
+        .endianness = .big,
+        .expected = 10,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned u4 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB",
+        .bit_offset = 4,
+        .bits = 4,
+        .signed = false,
+        .endianness = .little,
+        .expected = 11,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned u4 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB",
+        .bit_offset = 4,
+        .bits = 4,
+        .signed = false,
+        .endianness = .little,
+        .expected = 11,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned u10 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAA\xAC",
+        .bit_offset = 3,
+        .bits = 10,
+        .signed = false,
+        .endianness = .big,
+        .expected = 341,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned u10 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAA\xAC",
+        .bit_offset = 3,
+        .bits = 10,
+        .signed = false,
+        .endianness = .big,
+        .expected = 341,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned u12 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .big,
+        .expected = 0xABC,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned u12 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .big,
+        .expected = 0xABC,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned u12 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .little,
+        .expected = 0xCAB,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned u12 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .little,
+        .expected = 0xCAB,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE refuses a residual native endianness" {
+    // HIR owns `.native` normalization and resolves it from the *selected
+    // target* (src/hir.zig:13167), failing closed when no target is set
+    // (:13245). The ZIR builder refuses any `.native` that survives to it
+    // (src/zir_builder.zig:14647). CTFE is the third consumer and must refuse
+    // it on the same grounds.
+    //
+    // Resolving it here from `builtin.cpu.arch.endian()` would be a silent
+    // cross-compilation defect: folding `<<x::u12-native>>` while building
+    // x86_64 -> s390x would bake in the host's little-endian result where the
+    // target requires the big-endian one. An expectation written as
+    // `if (host == .little) 0xCAB else 0xABC` cannot catch that, because it
+    // computes the answer with the same rule the defect uses.
+    var arena = testArena();
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    for ([_]bool{ false, true }) |signed| {
+        for ([_]?u8{ null, 7 }) |relocated_bit_offset| {
+            var source_window: []const u8 = "\xAB\xC0";
+            var bit_offset: u8 = 0;
+            if (relocated_bit_offset) |offset| {
+                source_window = try embedMsbOriginBitWindowForTest(
+                    allocator,
+                    source_window,
+                    bit_offset,
+                    12,
+                    offset,
+                );
+                bit_offset = offset;
+            }
+            try testing.expectError(
+                error.CtfeNativeEndiannessUnresolved,
+                evaluateBinaryIntegerReadForTest(
+                    allocator,
+                    source_window,
+                    0,
+                    bit_offset,
+                    12,
+                    signed,
+                    .native,
+                ),
+            );
+        }
+    }
+}
+
+test "P0-07 task 474 CTFE resolves u12 endianness from the segment, not the host" {
+    // The same 12 bits decode to different values under each explicit
+    // endianness, and both expectations are literals. A host-authority
+    // implementation cannot satisfy both from one host.
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .big,
+        .expected = 0xABC,
+    }, null);
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .little,
+        .expected = 0xCAB,
+    }, null);
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .big,
+        .expected = 0xABC,
+    }, 7);
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = false,
+        .endianness = .little,
+        .expected = 0xCAB,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned i12 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = true,
+        .endianness = .little,
+        .expected = -853,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned i12 little anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xAB\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = true,
+        .endianness = .little,
+        .expected = -853,
+    }, 7);
+}
+
+test "P0-07 task 474 CTFE aligned i12 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xFE\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = true,
+        .endianness = .big,
+        .expected = -20,
+    }, null);
+}
+
+test "P0-07 task 474 CTFE unaligned i12 big anchor" {
+    try expectPackedIntegerAnchorForTest(.{
+        .source_window = "\xFE\xC0",
+        .bit_offset = 0,
+        .bits = 12,
+        .signed = true,
+        .endianness = .big,
+        .expected = -20,
+    }, 7);
+}
+
+const PoisonedPackedIntegerCase = struct {
+    source: []const u8,
+    byte_offset: u32,
+    bit_offset: u8,
+    signed: bool,
+    endianness: ast.Endianness,
+    expected: i64,
+};
+
+fn expectPoisonedPackedIntegerWindowForTest(
+    case: PoisonedPackedIntegerCase,
+) !void {
+    var arena = testArena();
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const expected = try evaluateConstantIntegerForTest(
+        allocator,
+        case.expected,
+    );
+    const actual = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        case.source,
+        case.byte_offset,
+        case.bit_offset,
+        12,
+        case.signed,
+        case.endianness,
+    );
+    try expectCtIntegerSemanticsMatch(allocator, expected, actual);
+}
+
+test "P0-07 task 474 CTFE byte offset selects poisoned u12 big window" {
+    try expectPoisonedPackedIntegerWindowForTest(.{
+        .source = "\xDE\xAD\xAB\xC0",
+        .byte_offset = 2,
+        .bit_offset = 0,
+        .signed = false,
+        .endianness = .big,
+        .expected = 0xABC,
+    });
+}
+
+test "P0-07 task 474 CTFE byte offset selects poisoned u12 little window" {
+    try expectPoisonedPackedIntegerWindowForTest(.{
+        .source = "\xDE\xAD\xAB\xC0",
+        .byte_offset = 2,
+        .bit_offset = 0,
+        .signed = false,
+        .endianness = .little,
+        .expected = 0xCAB,
+    });
+}
+
+test "P0-07 task 474 CTFE byte and bit offsets select poisoned i12 big window" {
+    try expectPoisonedPackedIntegerWindowForTest(.{
+        .source = "\x7E\x81\xD5\xE0",
+        .byte_offset = 2,
+        .bit_offset = 1,
+        .signed = true,
+        .endianness = .big,
+        .expected = -1348,
+    });
+}
+
+test "P0-07 task 474 CTFE byte and bit offsets select poisoned i12 little window" {
+    try expectPoisonedPackedIntegerWindowForTest(.{
+        .source = "\x7E\x81\xD5\xE0",
+        .byte_offset = 2,
+        .bit_offset = 1,
+        .signed = true,
+        .endianness = .little,
+        .expected = -853,
+    });
+}
+
+const ExactBinaryIntegerValueCase = struct {
+    source: []const u8,
+    bit_offset: u8 = 0,
+    bits: u16,
+    signed: bool,
+    endianness: ast.Endianness,
+    expected: i64,
+    lower_bound: ?i64 = null,
+    upper_bound: ?i64 = null,
+};
+
+fn expectExactBinaryIntegerValueForTest(
+    allocator: std.mem.Allocator,
+    case: ExactBinaryIntegerValueCase,
+) !void {
+    const actual = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        case.source,
+        0,
+        case.bit_offset,
+        case.bits,
+        case.signed,
+        case.endianness,
+    );
+    const expected = try evaluateConstantIntegerForTest(
+        allocator,
+        case.expected,
+    );
+
+    var all_assertions_passed = true;
+    expectCtIntegerSemanticsMatch(
+        allocator,
+        expected,
+        actual,
+    ) catch {
+        all_assertions_passed = false;
+    };
+    recordCtIntegerTestAssertion(
+        testing.expectEqual(case.expected != 0, actual.isTruthy()),
+        &all_assertions_passed,
+    );
+    if (case.lower_bound) |lower_bound| {
+        const lower = try evaluateConstantIntegerForTest(
+            allocator,
+            lower_bound,
+        );
+        expectCtIntegerLessThan(
+            lower,
+            actual,
+        ) catch {
+            all_assertions_passed = false;
+        };
+    }
+    if (case.upper_bound) |upper_bound| {
+        const upper = try evaluateConstantIntegerForTest(
+            allocator,
+            upper_bound,
+        );
+        expectCtIntegerLessThan(
+            actual,
+            upper,
+        ) catch {
+            all_assertions_passed = false;
+        };
+    }
+    try testing.expect(all_assertions_passed);
+}
+
+fn exerciseSigned63BitBinaryIntegerScenarioForTest(
+    backing_allocator: std.mem.Allocator,
+    scenario: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const signed_sources = try makeSignedIntegerSourcesForTest(allocator, 63);
+    const unsigned_sources = try makeUnsignedIntegerSourcesForTest(allocator, 63);
+
+    if (std.mem.eql(u8, scenario, "big_minimum")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.big_minimum,
+            .bits = 63,
+            .signed = true,
+            .endianness = .big,
+            .expected = -4611686018427387904,
+            .upper_bound = -2,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_negative_two")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.big_negative_two,
+            .bits = 63,
+            .signed = true,
+            .endianness = .big,
+            .expected = -2,
+            .lower_bound = -4611686018427387904,
+            .upper_bound = -1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_negative_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.big_negative_one,
+            .bits = 63,
+            .signed = true,
+            .endianness = .big,
+            .expected = -1,
+            .lower_bound = -2,
+            .upper_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_zero")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.zero,
+            .bits = 63,
+            .signed = true,
+            .endianness = .big,
+            .expected = 0,
+            .lower_bound = -1,
+            .upper_bound = 1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.big_one,
+            .bits = 63,
+            .signed = true,
+            .endianness = .big,
+            .expected = 1,
+            .lower_bound = 0,
+            .upper_bound = 4611686018427387903,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_maximum")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.big_maximum,
+            .bits = 63,
+            .signed = true,
+            .endianness = .big,
+            .expected = 4611686018427387903,
+            .lower_bound = 1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_minimum")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.little_minimum,
+            .bits = 63,
+            .signed = true,
+            .endianness = .little,
+            .expected = -4611686018427387904,
+            .upper_bound = -2,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_negative_two")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.little_negative_two,
+            .bits = 63,
+            .signed = true,
+            .endianness = .little,
+            .expected = -2,
+            .lower_bound = -4611686018427387904,
+            .upper_bound = -1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_negative_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.little_negative_one,
+            .bits = 63,
+            .signed = true,
+            .endianness = .little,
+            .expected = -1,
+            .lower_bound = -2,
+            .upper_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_zero")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.zero,
+            .bits = 63,
+            .signed = true,
+            .endianness = .little,
+            .expected = 0,
+            .lower_bound = -1,
+            .upper_bound = 1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.little_one,
+            .bits = 63,
+            .signed = true,
+            .endianness = .little,
+            .expected = 1,
+            .lower_bound = 0,
+            .upper_bound = 4611686018427387903,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_maximum")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = signed_sources.little_maximum,
+            .bits = 63,
+            .signed = true,
+            .endianness = .little,
+            .expected = 4611686018427387903,
+            .lower_bound = 1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "unsigned_big_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = unsigned_sources.big_one,
+            .bits = 63,
+            .signed = false,
+            .endianness = .big,
+            .expected = 1,
+            .lower_bound = 0,
+            .upper_bound = 2,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "unsigned_big_high")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = unsigned_sources.big_high,
+            .bits = 63,
+            .signed = false,
+            .endianness = .big,
+            .expected = 4611686018427387904,
+            .lower_bound = 1,
+            .upper_bound = std.math.maxInt(i64),
+        });
+    }
+    if (std.mem.eql(u8, scenario, "unsigned_little_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = unsigned_sources.little_one,
+            .bits = 63,
+            .signed = false,
+            .endianness = .little,
+            .expected = 1,
+            .lower_bound = 0,
+            .upper_bound = 2,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "unsigned_little_high")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = unsigned_sources.little_high,
+            .bits = 63,
+            .signed = false,
+            .endianness = .little,
+            .expected = 4611686018427387904,
+            .lower_bound = 1,
+            .upper_bound = std.math.maxInt(i64),
+        });
+    }
+    if (std.mem.eql(u8, scenario, "unaligned_big_negative_one")) {
+        const source = try embedMsbOriginBitWindowForTest(
+            allocator,
+            signed_sources.big_negative_one,
+            0,
+            63,
+            7,
+        );
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = source,
+            .bit_offset = 7,
+            .bits = 63,
+            .signed = true,
+            .endianness = .big,
+            .expected = -1,
+            .lower_bound = -2,
+            .upper_bound = 0,
+        });
+    }
+    return error.UnknownSigned63BitCtfeScenario;
+}
+
+const signed_63_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE signed 63-bit scenario exact child";
+const signed_63_bit_ctfe_scenarios = [_][]const u8{
+    "big_minimum",
+    "big_negative_two",
+    "big_negative_one",
+    "big_zero",
+    "big_one",
+    "big_maximum",
+    "little_minimum",
+    "little_negative_two",
+    "little_negative_one",
+    "little_zero",
+    "little_one",
+    "little_maximum",
+    "unsigned_big_one",
+    "unsigned_big_high",
+    "unsigned_little_one",
+    "unsigned_little_high",
+    "unaligned_big_negative_one",
+};
+
+const signed_63_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    signed_63_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE signed 63-bit scenario exact child" {
+    try test_child_process.requireExactChild(signed_63_bit_ctfe_child_name);
+    try runCtfeScenarioRowsForTest(
+        &signed_63_bit_ctfe_scenarios,
+        {},
+        exerciseSigned63BitBinaryIntegerScenarioForTest,
+    );
+}
+
+test "P0-07 task 474 CTFE signed 63-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(signed_63_bit_ctfe_child_name);
+}
+
+fn expectBinaryIntegerAboveI64MaximumForTest(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    signed: bool,
+    endianness: ast.Endianness,
+) !void {
+    const actual = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        source,
+        0,
+        0,
+        65,
+        signed,
+        endianness,
+    );
+    const i64_maximum = try evaluateConstantIntegerForTest(
+        allocator,
+        std.math.maxInt(i64),
+    );
+
+    var all_assertions_passed = true;
+    expectCtIntegerLessThan(
+        i64_maximum,
+        actual,
+    ) catch {
+        all_assertions_passed = false;
+    };
+    recordCtIntegerTestAssertion(
+        testing.expect(actual.isTruthy()),
+        &all_assertions_passed,
+    );
+    try testing.expect(all_assertions_passed);
+}
+
+fn exerciseSignedPositive65BitIntegerScenarioForTest(
+    backing_allocator: std.mem.Allocator,
+    scenario: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const big_predecessor_source = [_]u8{
+        0x3F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80,
+    };
+    const big_positive_source = [_]u8{
+        0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    const little_predecessor_source = [_]u8{
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x00,
+    };
+    const little_positive_source = [_]u8{
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00,
+    };
+
+    if (std.mem.eql(u8, scenario, "big_predecessor")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = &big_predecessor_source,
+            .bits = 65,
+            .signed = true,
+            .endianness = .big,
+            .expected = std.math.maxInt(i64),
+            .lower_bound = 1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_predecessor")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = &little_predecessor_source,
+            .bits = 65,
+            .signed = true,
+            .endianness = .little,
+            .expected = std.math.maxInt(i64),
+            .lower_bound = 1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_signed_above_i64")) {
+        return expectBinaryIntegerAboveI64MaximumForTest(
+            allocator,
+            &big_positive_source,
+            true,
+            .big,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "little_signed_above_i64")) {
+        return expectBinaryIntegerAboveI64MaximumForTest(
+            allocator,
+            &little_positive_source,
+            true,
+            .little,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_unsigned_above_i64")) {
+        return expectBinaryIntegerAboveI64MaximumForTest(
+            allocator,
+            &big_positive_source,
+            false,
+            .big,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "little_unsigned_above_i64")) {
+        return expectBinaryIntegerAboveI64MaximumForTest(
+            allocator,
+            &little_positive_source,
+            false,
+            .little,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_signed_unsigned_equal")) {
+        const signed_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            &big_positive_source,
+            0,
+            0,
+            65,
+            true,
+            .big,
+        );
+        const unsigned_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            &big_positive_source,
+            0,
+            0,
+            65,
+            false,
+            .big,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            signed_value,
+            unsigned_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_little_signed_equal")) {
+        const big_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            &big_positive_source,
+            0,
+            0,
+            65,
+            true,
+            .big,
+        );
+        const little_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            &little_positive_source,
+            0,
+            0,
+            65,
+            true,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            big_value,
+            little_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "little_signed_unsigned_equal")) {
+        const signed_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            &little_positive_source,
+            0,
+            0,
+            65,
+            true,
+            .little,
+        );
+        const unsigned_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            &little_positive_source,
+            0,
+            0,
+            65,
+            false,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            signed_value,
+            unsigned_value,
+        );
+    }
+    return error.UnknownSignedPositive65BitCtfeScenario;
+}
+
+const signed_positive_65_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE signed-positive 65-bit scenario exact child";
+const signed_positive_65_bit_ctfe_scenarios = [_][]const u8{
+    "big_predecessor",
+    "little_predecessor",
+    "big_signed_above_i64",
+    "little_signed_above_i64",
+    "big_unsigned_above_i64",
+    "little_unsigned_above_i64",
+    "big_signed_unsigned_equal",
+    "big_little_signed_equal",
+    "little_signed_unsigned_equal",
+};
+
+const signed_positive_65_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    signed_positive_65_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE signed-positive 65-bit scenario exact child" {
+    try test_child_process.requireExactChild(signed_positive_65_bit_ctfe_child_name);
+    try runCtfeScenarioRowsForTest(
+        &signed_positive_65_bit_ctfe_scenarios,
+        {},
+        exerciseSignedPositive65BitIntegerScenarioForTest,
+    );
+}
+
+test "P0-07 task 474 CTFE signed-positive 65-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(signed_positive_65_bit_ctfe_child_name);
+}
+
+fn expectWideBinaryIntegerAboveOneForTest(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    bit_offset: u8,
+    bits: u16,
+    signed: bool,
+    endianness: ast.Endianness,
+) !void {
+    const actual = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        source,
+        0,
+        bit_offset,
+        bits,
+        signed,
+        endianness,
+    );
+    const one = try evaluateConstantIntegerForTest(allocator, 1);
+
+    var all_assertions_passed = true;
+    expectCtIntegerLessThan(one, actual) catch {
+        all_assertions_passed = false;
+    };
+    recordCtIntegerTestAssertion(
+        testing.expect(actual.isTruthy()),
+        &all_assertions_passed,
+    );
+    try testing.expect(all_assertions_passed);
+}
+
+const unsigned_wide_ctfe_scenarios = [_][]const u8{
+    "big_zero",
+    "big_one",
+    "big_high",
+    "little_zero",
+    "little_one",
+    "little_high",
+    "big_little_high_equal",
+    "unaligned_big_one",
+    "unaligned_little_high",
+};
+
+fn exerciseUnsignedWideBinaryIntegerScenarioForTest(
+    backing_allocator: std.mem.Allocator,
+    bits: u16,
+    scenario: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const sources = try makeUnsignedIntegerSourcesForTest(allocator, bits);
+
+    if (std.mem.eql(u8, scenario, "big_zero")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.zero,
+            .bits = bits,
+            .signed = false,
+            .endianness = .big,
+            .expected = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.big_one,
+            .bits = bits,
+            .signed = false,
+            .endianness = .big,
+            .expected = 1,
+            .lower_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_high")) {
+        return expectWideBinaryIntegerAboveOneForTest(
+            allocator,
+            sources.big_high,
+            0,
+            bits,
+            false,
+            .big,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "little_zero")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.zero,
+            .bits = bits,
+            .signed = false,
+            .endianness = .little,
+            .expected = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.little_one,
+            .bits = bits,
+            .signed = false,
+            .endianness = .little,
+            .expected = 1,
+            .lower_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_high")) {
+        return expectWideBinaryIntegerAboveOneForTest(
+            allocator,
+            sources.little_high,
+            0,
+            bits,
+            false,
+            .little,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_little_high_equal")) {
+        const big_high = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_high,
+            0,
+            0,
+            bits,
+            false,
+            .big,
+        );
+        const little_high = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_high,
+            0,
+            0,
+            bits,
+            false,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            big_high,
+            little_high,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "unaligned_big_one")) {
+        const source = try embedMsbOriginBitWindowForTest(
+            allocator,
+            sources.big_one,
+            0,
+            bits,
+            7,
+        );
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = source,
+            .bit_offset = 7,
+            .bits = bits,
+            .signed = false,
+            .endianness = .big,
+            .expected = 1,
+            .lower_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "unaligned_little_high")) {
+        const source = try embedMsbOriginBitWindowForTest(
+            allocator,
+            sources.little_high,
+            0,
+            bits,
+            3,
+        );
+        const unaligned = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            source,
+            0,
+            3,
+            bits,
+            false,
+            .little,
+        );
+        const aligned = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_high,
+            0,
+            0,
+            bits,
+            false,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            aligned,
+            unaligned,
+        );
+    }
+    return error.UnknownUnsignedWideCtfeScenario;
+}
+
+fn runUnsignedWideBinaryIntegerExactChildForTest(bits: u16) !void {
+    return runCtfeScenarioRowsForTest(
+        &unsigned_wide_ctfe_scenarios,
+        bits,
+        exerciseUnsignedWideBinaryIntegerScenarioForTest,
+    );
+}
+
+const unsigned_65_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE unsigned 65-bit scenario exact child";
+const unsigned_65_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    unsigned_65_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE unsigned 65-bit scenario exact child" {
+    try test_child_process.requireExactChild(unsigned_65_bit_ctfe_child_name);
+    try runUnsignedWideBinaryIntegerExactChildForTest(65);
+}
+
+test "P0-07 task 474 CTFE unsigned 65-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(unsigned_65_bit_ctfe_child_name);
+}
+
+const unsigned_129_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE unsigned 129-bit scenario exact child";
+const unsigned_129_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    unsigned_129_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE unsigned 129-bit scenario exact child" {
+    try test_child_process.requireExactChild(unsigned_129_bit_ctfe_child_name);
+    try runUnsignedWideBinaryIntegerExactChildForTest(129);
+}
+
+test "P0-07 task 474 CTFE unsigned 129-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(unsigned_129_bit_ctfe_child_name);
+}
+
+const unsigned_65535_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE unsigned 65535-bit scenario exact child";
+const unsigned_65535_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    unsigned_65535_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE unsigned 65535-bit scenario exact child" {
+    try test_child_process.requireExactChild(unsigned_65535_bit_ctfe_child_name);
+    try runUnsignedWideBinaryIntegerExactChildForTest(65535);
+}
+
+test "P0-07 task 474 CTFE unsigned 65535-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(unsigned_65535_bit_ctfe_child_name);
+}
+
+fn expectSignedWideBinaryIntegerBelowNegativeTwoForTest(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    bit_offset: u8,
+    bits: u16,
+    endianness: ast.Endianness,
+) !void {
+    const actual = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        source,
+        0,
+        bit_offset,
+        bits,
+        true,
+        endianness,
+    );
+    const negative_two = try evaluateConstantIntegerForTest(
+        allocator,
+        -2,
+    );
+
+    var all_assertions_passed = true;
+    expectCtIntegerLessThan(actual, negative_two) catch {
+        all_assertions_passed = false;
+    };
+    recordCtIntegerTestAssertion(
+        testing.expect(actual.isTruthy()),
+        &all_assertions_passed,
+    );
+    try testing.expect(all_assertions_passed);
+}
+
+const signed_wide_ctfe_scenarios = [_][]const u8{
+    "big_minimum",
+    "big_negative_two",
+    "big_negative_one",
+    "big_zero",
+    "big_one",
+    "big_maximum",
+    "little_minimum",
+    "little_negative_two",
+    "little_negative_one",
+    "little_zero",
+    "little_one",
+    "little_maximum",
+    "big_little_minimum_equal",
+    "big_little_negative_two_equal",
+    "big_little_negative_one_equal",
+    "big_little_maximum_equal",
+    "big_signed_unsigned_maximum_equal",
+    "little_signed_unsigned_maximum_equal",
+    "unaligned_big_negative_one",
+    "unaligned_little_minimum",
+    "export_import_minimum",
+};
+
+fn exerciseSignedWideBinaryIntegerScenarioForTest(
+    backing_allocator: std.mem.Allocator,
+    bits: u16,
+    scenario: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const sources = try makeSignedIntegerSourcesForTest(allocator, bits);
+
+    if (std.mem.eql(u8, scenario, "big_minimum")) {
+        return expectSignedWideBinaryIntegerBelowNegativeTwoForTest(
+            allocator,
+            sources.big_minimum,
+            0,
+            bits,
+            .big,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_negative_two")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.big_negative_two,
+            .bits = bits,
+            .signed = true,
+            .endianness = .big,
+            .expected = -2,
+            .lower_bound = -3,
+            .upper_bound = -1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_negative_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.big_negative_one,
+            .bits = bits,
+            .signed = true,
+            .endianness = .big,
+            .expected = -1,
+            .lower_bound = -2,
+            .upper_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_zero")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.zero,
+            .bits = bits,
+            .signed = true,
+            .endianness = .big,
+            .expected = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.big_one,
+            .bits = bits,
+            .signed = true,
+            .endianness = .big,
+            .expected = 1,
+            .lower_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "big_maximum")) {
+        return expectWideBinaryIntegerAboveOneForTest(
+            allocator,
+            sources.big_maximum,
+            0,
+            bits,
+            true,
+            .big,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "little_minimum")) {
+        return expectSignedWideBinaryIntegerBelowNegativeTwoForTest(
+            allocator,
+            sources.little_minimum,
+            0,
+            bits,
+            .little,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "little_negative_two")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.little_negative_two,
+            .bits = bits,
+            .signed = true,
+            .endianness = .little,
+            .expected = -2,
+            .lower_bound = -3,
+            .upper_bound = -1,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_negative_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.little_negative_one,
+            .bits = bits,
+            .signed = true,
+            .endianness = .little,
+            .expected = -1,
+            .lower_bound = -2,
+            .upper_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_zero")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.zero,
+            .bits = bits,
+            .signed = true,
+            .endianness = .little,
+            .expected = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_one")) {
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = sources.little_one,
+            .bits = bits,
+            .signed = true,
+            .endianness = .little,
+            .expected = 1,
+            .lower_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "little_maximum")) {
+        return expectWideBinaryIntegerAboveOneForTest(
+            allocator,
+            sources.little_maximum,
+            0,
+            bits,
+            true,
+            .little,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_little_minimum_equal")) {
+        const big_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_minimum,
+            0,
+            0,
+            bits,
+            true,
+            .big,
+        );
+        const little_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_minimum,
+            0,
+            0,
+            bits,
+            true,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            big_value,
+            little_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_little_negative_two_equal")) {
+        const big_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_negative_two,
+            0,
+            0,
+            bits,
+            true,
+            .big,
+        );
+        const little_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_negative_two,
+            0,
+            0,
+            bits,
+            true,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            big_value,
+            little_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_little_negative_one_equal")) {
+        const big_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_negative_one,
+            0,
+            0,
+            bits,
+            true,
+            .big,
+        );
+        const little_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_negative_one,
+            0,
+            0,
+            bits,
+            true,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            big_value,
+            little_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_little_maximum_equal")) {
+        const big_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_maximum,
+            0,
+            0,
+            bits,
+            true,
+            .big,
+        );
+        const little_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_maximum,
+            0,
+            0,
+            bits,
+            true,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            big_value,
+            little_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "big_signed_unsigned_maximum_equal")) {
+        const signed_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_maximum,
+            0,
+            0,
+            bits,
+            true,
+            .big,
+        );
+        const unsigned_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_maximum,
+            0,
+            0,
+            bits,
+            false,
+            .big,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            signed_value,
+            unsigned_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "little_signed_unsigned_maximum_equal")) {
+        const signed_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_maximum,
+            0,
+            0,
+            bits,
+            true,
+            .little,
+        );
+        const unsigned_value = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_maximum,
+            0,
+            0,
+            bits,
+            false,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            signed_value,
+            unsigned_value,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "unaligned_big_negative_one")) {
+        const source = try embedMsbOriginBitWindowForTest(
+            allocator,
+            sources.big_negative_one,
+            0,
+            bits,
+            7,
+        );
+        return expectExactBinaryIntegerValueForTest(allocator, .{
+            .source = source,
+            .bit_offset = 7,
+            .bits = bits,
+            .signed = true,
+            .endianness = .big,
+            .expected = -1,
+            .lower_bound = -2,
+            .upper_bound = 0,
+        });
+    }
+    if (std.mem.eql(u8, scenario, "unaligned_little_minimum")) {
+        const source = try embedMsbOriginBitWindowForTest(
+            allocator,
+            sources.little_minimum,
+            0,
+            bits,
+            3,
+        );
+        const unaligned = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            source,
+            0,
+            3,
+            bits,
+            true,
+            .little,
+        );
+        const aligned = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.little_minimum,
+            0,
+            0,
+            bits,
+            true,
+            .little,
+        );
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            aligned,
+            unaligned,
+        );
+    }
+    if (std.mem.eql(u8, scenario, "export_import_minimum")) {
+        const decoded = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_minimum,
+            0,
+            0,
+            bits,
+            true,
+            .big,
+        );
+        const exported = try exportValue(allocator, decoded);
+        const imported = try Interpreter.importConstValue(
+            allocator,
+            exported,
+        );
+        deinitConstValue(allocator, exported);
+        deinitOwnedCtValue(allocator, decoded);
+        defer deinitOwnedCtValue(allocator, imported);
+
+        const reference = try evaluateBinaryIntegerReadForTest(
+            allocator,
+            sources.big_minimum,
+            0,
+            0,
+            bits,
+            true,
+            .big,
+        );
+        defer deinitOwnedCtValue(allocator, reference);
+        return expectCtIntegerSemanticsMatch(
+            allocator,
+            reference,
+            imported,
+        );
+    }
+    return error.UnknownSignedWideCtfeScenario;
+}
+
+fn runSignedWideBinaryIntegerExactChildForTest(bits: u16) !void {
+    return runCtfeScenarioRowsForTest(
+        &signed_wide_ctfe_scenarios,
+        bits,
+        exerciseSignedWideBinaryIntegerScenarioForTest,
+    );
+}
+
+const signed_65_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE signed 65-bit scenario exact child";
+const signed_65_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    signed_65_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE signed 65-bit scenario exact child" {
+    try test_child_process.requireExactChild(signed_65_bit_ctfe_child_name);
+    try runSignedWideBinaryIntegerExactChildForTest(65);
+}
+
+test "P0-07 task 474 CTFE signed 65-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(signed_65_bit_ctfe_child_name);
+}
+
+const signed_129_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE signed 129-bit scenario exact child";
+const signed_129_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    signed_129_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE signed 129-bit scenario exact child" {
+    try test_child_process.requireExactChild(signed_129_bit_ctfe_child_name);
+    try runSignedWideBinaryIntegerExactChildForTest(129);
+}
+
+test "P0-07 task 474 CTFE signed 129-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(signed_129_bit_ctfe_child_name);
+}
+
+const signed_65535_bit_ctfe_child_label =
+    "P0-07 task 474 CTFE signed 65535-bit scenario exact child";
+const signed_65535_bit_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    signed_65535_bit_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE signed 65535-bit scenario exact child" {
+    try test_child_process.requireExactChild(signed_65535_bit_ctfe_child_name);
+    try runSignedWideBinaryIntegerExactChildForTest(65535);
+}
+
+test "P0-07 task 474 CTFE signed 65535-bit rows are independently contained" {
+    try expectExactCtfeChildScenariosPass(signed_65535_bit_ctfe_child_name);
+}
+
+fn exerciseZeroWidthGuardedDecodeForTest(
+    backing_allocator: std.mem.Allocator,
+    bit_offset: u8,
+    signed: bool,
+    endianness: ast.Endianness,
+) !void {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const page_size = std.heap.pageSize();
+    const region = try std.posix.mmap(
+        null,
+        page_size,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(region);
+
+    const protected_page: *align(std.heap.page_size_min) anyopaque =
+        @ptrCast(@alignCast(&region[0]));
+    if (std.c.mprotect(protected_page, page_size, .{}) != 0) {
+        return error.MProtectFailed;
+    }
+
+    const expected_zero = try evaluateConstantIntegerForTest(allocator, 0);
+    const observation = try executeBinaryIntegerReadWithAllocationProbeForTest(
+        allocator,
+        region,
+        std.math.maxInt(u32),
+        bit_offset,
+        0,
+        signed,
+        endianness,
+        expected_zero,
+        .preserve,
+    );
+    try expectBinaryIntegerDecodeAllocationContractForTest(
+        observation,
+        0,
+        0,
+    );
+}
+
+const unsigned_zero_width_guarded_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u0 exact child";
+const unsigned_zero_width_guarded_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        unsigned_zero_width_guarded_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u0 exact child" {
+    try test_child_process.requireExactChild(
+        unsigned_zero_width_guarded_ctfe_child_name,
+    );
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseZeroWidthGuardedDecodeForTest(
+        debug_allocator.allocator(),
+        0,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u0 reads and allocates nothing" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        unsigned_zero_width_guarded_ctfe_child_name,
+        .{},
+    );
+}
+
+const signed_zero_width_guarded_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i0 exact child";
+const signed_zero_width_guarded_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        signed_zero_width_guarded_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i0 exact child" {
+    try test_child_process.requireExactChild(
+        signed_zero_width_guarded_ctfe_child_name,
+    );
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseZeroWidthGuardedDecodeForTest(
+        debug_allocator.allocator(),
+        7,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i0 reads and allocates nothing" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        signed_zero_width_guarded_ctfe_child_name,
+        .{},
+    );
+}
+
+fn exerciseGuardedWideIntegerDecodeForTest(
+    backing_allocator: std.mem.Allocator,
+    bits: u16,
+    boundary: GuardedBinaryIntegerSourceBoundary,
+    bit_offset: u8,
+    signed: bool,
+    endianness: ast.Endianness,
+) !void {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const base_source = if (signed) blk: {
+        const sources = try makeSignedIntegerSourcesForTest(allocator, bits);
+        break :blk sources.little_negative_one;
+    } else blk: {
+        const sources = try makeUnsignedIntegerSourcesForTest(allocator, bits);
+        break :blk sources.big_one;
+    };
+    const expected = try evaluateConstantIntegerForTest(
+        allocator,
+        if (signed) -1 else 1,
+    );
+    const guarded_source = if (bit_offset == 0)
+        base_source
+    else
+        try embedMsbOriginBitWindowForTest(
+            allocator,
+            base_source,
+            0,
+            bits,
+            bit_offset,
+        );
+    const observation = try decodeGuardedBinaryIntegerForTest(
+        allocator,
+        guarded_source,
+        boundary,
+        bit_offset,
+        bits,
+        signed,
+        endianness,
+        expected,
+    );
+    try expectBinaryIntegerDecodeAllocationContractForTest(
+        observation,
+        1,
+        bits,
+    );
+}
+
+fn runGuardedWideIntegerDecodeExactChildForTest(
+    bits: u16,
+    boundary: GuardedBinaryIntegerSourceBoundary,
+    bit_offset: u8,
+    signed: bool,
+    endianness: ast.Endianness,
+) !void {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseGuardedWideIntegerDecodeForTest(
+        debug_allocator.allocator(),
+        bits,
+        boundary,
+        bit_offset,
+        signed,
+        endianness,
+    );
+}
+
+const guarded_u65_big_aligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65 big aligned lower exact child";
+const guarded_u65_big_aligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65_big_aligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65 big aligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65_big_aligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .lower,
+        0,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65 big aligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65_big_aligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u65_big_aligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65 big aligned upper exact child";
+const guarded_u65_big_aligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65_big_aligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65 big aligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65_big_aligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .upper,
+        0,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65 big aligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65_big_aligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u65_big_unaligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65 big unaligned lower exact child";
+const guarded_u65_big_unaligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65_big_unaligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65 big unaligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65_big_unaligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .lower,
+        7,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65 big unaligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65_big_unaligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u65_big_unaligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65 big unaligned upper exact child";
+const guarded_u65_big_unaligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65_big_unaligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65 big unaligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65_big_unaligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .upper,
+        7,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65 big unaligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65_big_unaligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65_little_aligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65 little aligned lower exact child";
+const guarded_i65_little_aligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65_little_aligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65 little aligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65_little_aligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .lower,
+        0,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65 little aligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65_little_aligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65_little_aligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65 little aligned upper exact child";
+const guarded_i65_little_aligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65_little_aligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65 little aligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65_little_aligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .upper,
+        0,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65 little aligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65_little_aligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65_little_unaligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65 little unaligned lower exact child";
+const guarded_i65_little_unaligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65_little_unaligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65 little unaligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65_little_unaligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .lower,
+        3,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65 little unaligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65_little_unaligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65_little_unaligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65 little unaligned upper exact child";
+const guarded_i65_little_unaligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65_little_unaligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65 little unaligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65_little_unaligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65,
+        .upper,
+        3,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65 little unaligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65_little_unaligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u129_big_aligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u129 big aligned lower exact child";
+const guarded_u129_big_aligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u129_big_aligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u129 big aligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u129_big_aligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .lower,
+        0,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u129 big aligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u129_big_aligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u129_big_aligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u129 big aligned upper exact child";
+const guarded_u129_big_aligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u129_big_aligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u129 big aligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u129_big_aligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .upper,
+        0,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u129 big aligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u129_big_aligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u129_big_unaligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u129 big unaligned lower exact child";
+const guarded_u129_big_unaligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u129_big_unaligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u129 big unaligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u129_big_unaligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .lower,
+        7,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u129 big unaligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u129_big_unaligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u129_big_unaligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u129 big unaligned upper exact child";
+const guarded_u129_big_unaligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u129_big_unaligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u129 big unaligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u129_big_unaligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .upper,
+        7,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u129 big unaligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u129_big_unaligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i129_little_aligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i129 little aligned lower exact child";
+const guarded_i129_little_aligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i129_little_aligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i129 little aligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i129_little_aligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .lower,
+        0,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i129 little aligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i129_little_aligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i129_little_aligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i129 little aligned upper exact child";
+const guarded_i129_little_aligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i129_little_aligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i129 little aligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i129_little_aligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .upper,
+        0,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i129 little aligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i129_little_aligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i129_little_unaligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i129 little unaligned lower exact child";
+const guarded_i129_little_unaligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i129_little_unaligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i129 little unaligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i129_little_unaligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .lower,
+        3,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i129 little unaligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i129_little_unaligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i129_little_unaligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i129 little unaligned upper exact child";
+const guarded_i129_little_unaligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i129_little_unaligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i129 little unaligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i129_little_unaligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        129,
+        .upper,
+        3,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i129 little unaligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i129_little_unaligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u65535_big_aligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65535 big aligned lower exact child";
+const guarded_u65535_big_aligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65535_big_aligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65535 big aligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65535_big_aligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .lower,
+        0,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65535 big aligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65535_big_aligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u65535_big_aligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65535 big aligned upper exact child";
+const guarded_u65535_big_aligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65535_big_aligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65535 big aligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65535_big_aligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .upper,
+        0,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65535 big aligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65535_big_aligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u65535_big_unaligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65535 big unaligned lower exact child";
+const guarded_u65535_big_unaligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65535_big_unaligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65535 big unaligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65535_big_unaligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .lower,
+        7,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65535 big unaligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65535_big_unaligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_u65535_big_unaligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded u65535 big unaligned upper exact child";
+const guarded_u65535_big_unaligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_u65535_big_unaligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded u65535 big unaligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_u65535_big_unaligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .upper,
+        7,
+        false,
+        .big,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded u65535 big unaligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_u65535_big_unaligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65535_little_aligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65535 little aligned lower exact child";
+const guarded_i65535_little_aligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65535_little_aligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65535 little aligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65535_little_aligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .lower,
+        0,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65535 little aligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65535_little_aligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65535_little_aligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65535 little aligned upper exact child";
+const guarded_i65535_little_aligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65535_little_aligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65535 little aligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65535_little_aligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .upper,
+        0,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65535 little aligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65535_little_aligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65535_little_unaligned_lower_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65535 little unaligned lower exact child";
+const guarded_i65535_little_unaligned_lower_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65535_little_unaligned_lower_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65535 little unaligned lower exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65535_little_unaligned_lower_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .lower,
+        3,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65535 little unaligned lower boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65535_little_unaligned_lower_ctfe_child_name,
+        .{},
+    );
+}
+
+const guarded_i65535_little_unaligned_upper_ctfe_child_label =
+    "P0-07 task 474 CTFE guarded i65535 little unaligned upper exact child";
+const guarded_i65535_little_unaligned_upper_ctfe_child_name =
+    test_child_process.exactTestName(
+        @This(),
+        guarded_i65535_little_unaligned_upper_ctfe_child_label,
+    );
+
+test "P0-07 task 474 CTFE guarded i65535 little unaligned upper exact child" {
+    try test_child_process.requireExactChild(
+        guarded_i65535_little_unaligned_upper_ctfe_child_name,
+    );
+    try runGuardedWideIntegerDecodeExactChildForTest(
+        65535,
+        .upper,
+        3,
+        true,
+        .little,
+    );
+}
+
+test "P0-07 task 474 CTFE guarded i65535 little unaligned upper boundary" {
+    if (comptime !guarded_ctfe_tests_supported) return error.SkipZigTest;
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        guarded_i65535_little_unaligned_upper_ctfe_child_name,
+        .{},
+    );
+}
+
+const MaximumWidthIntegerSources = struct {
+    dense_a: []u8,
+    dense_b: []u8,
+    high_difference: []u8,
+    interior_difference: []u8,
+    low_difference: []u8,
+};
+
+fn makeMaximumWidthIntegerSourcesForTest(
+    allocator: std.mem.Allocator,
+) !MaximumWidthIntegerSources {
+    const byte_count = (@as(usize, 65535) + 7) / 8;
+    const dense_a = try allocator.alloc(u8, byte_count);
+    @memset(dense_a, 0xFF);
+    dense_a[byte_count - 1] = 0xFE;
+    const dense_b = try allocator.dupe(u8, dense_a);
+    const high_difference = try allocator.dupe(u8, dense_a);
+    high_difference[0] = 0x7F;
+    const interior_difference = try allocator.dupe(u8, dense_a);
+    interior_difference[byte_count / 2] = 0xBF;
+    const low_difference = try allocator.dupe(u8, dense_a);
+    low_difference[byte_count - 1] = 0xFC;
+    return .{
+        .dense_a = dense_a,
+        .dense_b = dense_b,
+        .high_difference = high_difference,
+        .interior_difference = interior_difference,
+        .low_difference = low_difference,
+    };
+}
+
+fn exerciseMaximumWidthIntegerSemanticsForTest(
+    backing_allocator: std.mem.Allocator,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(backing_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const sources = try makeMaximumWidthIntegerSourcesForTest(allocator);
+
+    const functions = [_]ir.Function{
+        try makeBinaryIntegerReadFunctionForTest(allocator, 0, "dense_u65535_a", sources.dense_a, 0, 0, 65535, false, .big),
+        try makeBinaryIntegerReadFunctionForTest(allocator, 1, "dense_u65535_b", sources.dense_b, 0, 0, 65535, false, .big),
+        try makeBinaryIntegerReadFunctionForTest(allocator, 2, "high_difference_u65535", sources.high_difference, 0, 0, 65535, false, .big),
+        try makeBinaryIntegerReadFunctionForTest(allocator, 3, "interior_difference_u65535", sources.interior_difference, 0, 0, 65535, false, .big),
+        try makeBinaryIntegerReadFunctionForTest(allocator, 4, "low_difference_u65535", sources.low_difference, 0, 0, 65535, false, .big),
+    };
+    const function_ids = [_]ir.FunctionId{ 0, 1, 2, 3, 4 };
+    const values = try evaluateBinaryIntegerFunctionsForTest(
+        allocator,
+        &functions,
+        &function_ids,
+    );
+
+    var closed_allocator = std.testing.FailingAllocator.init(
+        allocator,
+        .{ .fail_index = 0, .resize_fail_index = 0 },
+    );
+    const allocation_free = closed_allocator.allocator();
+    try testing.expect(try values[0].eqlWithAllocator(allocation_free, values[1]));
+    try testing.expect(!(try values[0].eqlWithAllocator(allocation_free, values[2])));
+    try testing.expect(!(try values[0].eqlWithAllocator(allocation_free, values[3])));
+    try testing.expect(!(try values[0].eqlWithAllocator(allocation_free, values[4])));
+    try expectCtIntegerLessThan(values[2], values[0]);
+    try expectCtIntegerLessThan(values[3], values[0]);
+    try expectCtIntegerLessThan(values[4], values[0]);
+
+    const value_hashes = [_]u64{
+        try values[0].hash(allocation_free),
+        try values[1].hash(allocation_free),
+        try values[2].hash(allocation_free),
+        try values[3].hash(allocation_free),
+        try values[4].hash(allocation_free),
+    };
+    try testing.expectEqual(value_hashes[0], value_hashes[1]);
+    try testing.expectEqual(@as(usize, 0), closed_allocator.alloc_index);
+    try testing.expectEqual(@as(usize, 0), closed_allocator.allocations);
+    try testing.expectEqual(@as(usize, 0), closed_allocator.resize_index);
+    try testing.expect(!closed_allocator.has_induced_failure);
+
+    const identity_functions = [_]ir.Function{wide_integer_identity_function};
+    const identity_program = makeTestProgram(&identity_functions);
+    var memo_interpreter = try Interpreter.init(allocator, &identity_program);
+    defer memo_interpreter.deinit();
+
+    const cold_dense = try memo_interpreter.evalFunction(0, &.{values[0]});
+    const cold_interior = try memo_interpreter.evalFunction(0, &.{values[3]});
+    try expectCtIntegerSemanticsMatch(allocator, values[0], cold_dense);
+    try expectCtIntegerSemanticsMatch(allocator, values[3], cold_interior);
+    try testing.expectEqual(@as(usize, 2), memo_interpreter.memo_cache.count());
+
+    memo_interpreter.steps_remaining = 0;
+    const warm_dense = try memo_interpreter.evalFunction(0, &.{values[0]});
+    const warm_interior = try memo_interpreter.evalFunction(0, &.{values[3]});
+    try expectCtIntegerSemanticsMatch(allocator, values[0], warm_dense);
+    try expectCtIntegerSemanticsMatch(allocator, values[3], warm_interior);
+    try expectCtIntegerLessThan(warm_interior, warm_dense);
+
+    const exported_dense = try exportValue(allocator, values[0]);
+    defer deinitConstValue(allocator, exported_dense);
+    const imported_dense = try Interpreter.importConstValue(allocator, exported_dense);
+    defer deinitOwnedCtValue(allocator, imported_dense);
+    try expectCtIntegerSemanticsMatch(allocator, values[0], imported_dense);
+}
+
+const maximum_width_semantics_ctfe_child_label =
+    "P0-07 task 474 CTFE u65535 semantic operations exact child";
+const maximum_width_semantics_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    maximum_width_semantics_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE u65535 semantic operations exact child" {
+    try test_child_process.requireExactChild(maximum_width_semantics_ctfe_child_name);
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseMaximumWidthIntegerSemanticsForTest(debug_allocator.allocator());
+}
+
+test "P0-07 task 474 CTFE u65535 semantics are allocation free and memo stable" {
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        maximum_width_semantics_ctfe_child_name,
+        .{},
+    );
+}
+
+const WideIntegerPersistentCacheKeys = struct {
+    dense: u64,
+    interior_difference: u64,
+};
+
+fn produceWideBinaryIntegerCacheEntriesForTest(
+    cache_dir: []const u8,
+    dense_source: []const u8,
+    interior_difference_source: []const u8,
+) !WideIntegerPersistentCacheKeys {
+    var producer_arena = testArena();
+    defer producer_arena.deinit();
+    const allocator = producer_arena.allocator();
+
+    const dense_value = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        dense_source,
+        0,
+        0,
+        65535,
+        false,
+        .big,
+    );
+    const interior_difference_value = try evaluateBinaryIntegerReadForTest(
+        allocator,
+        interior_difference_source,
+        0,
+        0,
+        65535,
+        false,
+        .big,
+    );
+    try expectCtIntegerLessThan(interior_difference_value, dense_value);
+
+    const dense_argument = try exportValue(allocator, dense_value);
+    defer deinitConstValue(allocator, dense_argument);
+    const interior_difference_argument = try exportValue(
+        allocator,
+        interior_difference_value,
+    );
+    defer deinitConstValue(allocator, interior_difference_argument);
+
+    const functions = [_]ir.Function{wide_integer_identity_function};
+    const program = makeTestProgram(&functions);
+    var interpreter = try Interpreter.init(allocator, &program);
+    defer interpreter.deinit();
+    interpreter.persistent_cache = PersistentCache.init(cache_dir);
+
+    const cache_keys = WideIntegerPersistentCacheKeys{
+        .dense = try persistentCacheKeyForEvalTest(
+            &interpreter,
+            &functions[0],
+            &.{dense_value},
+        ),
+        .interior_difference = try persistentCacheKeyForEvalTest(
+            &interpreter,
+            &functions[0],
+            &.{interior_difference_value},
+        ),
+    };
+
+    const cold_dense = try interpreter.evalAndExport(
+        0,
+        &.{dense_argument},
+        CapabilitySet.pure_only,
+    );
+    defer cold_dense.deinit(allocator);
+    const cold_interior = try interpreter.evalAndExport(
+        0,
+        &.{interior_difference_argument},
+        CapabilitySet.pure_only,
+    );
+    defer cold_interior.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2), interpreter.memo_cache.count());
+    try testing.expectEqual(
+        try Interpreter.hashConstValue(allocator, cold_dense.value),
+        cold_dense.result_hash,
+    );
+    try testing.expectEqual(
+        try Interpreter.hashConstValue(allocator, cold_interior.value),
+        cold_interior.result_hash,
+    );
+
+    interpreter.step_budget = 0;
+    const memoized_dense = try interpreter.evalAndExport(
+        0,
+        &.{dense_argument},
+        CapabilitySet.pure_only,
+    );
+    defer memoized_dense.deinit(allocator);
+    const memoized_interior = try interpreter.evalAndExport(
+        0,
+        &.{interior_difference_argument},
+        CapabilitySet.pure_only,
+    );
+    defer memoized_interior.deinit(allocator);
+    try testing.expectEqual(cold_dense.result_hash, memoized_dense.result_hash);
+    try testing.expectEqual(cold_interior.result_hash, memoized_interior.result_hash);
+
+    return cache_keys;
+}
+
+fn exerciseWideIntegerPersistentCacheForTest(
+    allocator: std.mem.Allocator,
+) !void {
+    var temporary_directory = testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+    const cache_dir = try temporary_directory.dir.realPathFileAlloc(
+        std.Options.debug_io,
+        ".",
+        allocator,
+    );
+    defer allocator.free(cache_dir);
+
+    const byte_count = (@as(usize, 65535) + 7) / 8;
+    const dense_source = try allocator.alloc(u8, byte_count);
+    defer allocator.free(dense_source);
+    @memset(dense_source, 0xFF);
+    dense_source[byte_count - 1] = 0xFE;
+    const interior_difference_source = try allocator.dupe(u8, dense_source);
+    defer allocator.free(interior_difference_source);
+    interior_difference_source[byte_count / 2] = 0xBF;
+
+    const cache_keys = try produceWideBinaryIntegerCacheEntriesForTest(
+        cache_dir,
+        dense_source,
+        interior_difference_source,
+    );
+
+    const cache = PersistentCache.init(cache_dir);
+    const loaded_dense = (try cache.load(allocator, cache_keys.dense)) orelse
+        return error.ExpectedCachedWideInteger;
+    defer loaded_dense.deinit(allocator);
+    const loaded_interior = (try cache.load(
+        allocator,
+        cache_keys.interior_difference,
+    )) orelse return error.ExpectedCachedWideInteger;
+    defer loaded_interior.deinit(allocator);
+    try testing.expectEqual(
+        try Interpreter.hashConstValue(allocator, loaded_dense.value),
+        loaded_dense.result_hash,
+    );
+    try testing.expectEqual(
+        try Interpreter.hashConstValue(allocator, loaded_interior.value),
+        loaded_interior.result_hash,
+    );
+
+    const imported_dense = try Interpreter.importConstValue(
+        allocator,
+        loaded_dense.value,
+    );
+    defer deinitOwnedCtValue(allocator, imported_dense);
+    const imported_interior = try Interpreter.importConstValue(
+        allocator,
+        loaded_interior.value,
+    );
+    defer deinitOwnedCtValue(allocator, imported_interior);
+    try expectCtIntegerLessThan(imported_interior, imported_dense);
+
+    const functions = [_]ir.Function{wide_integer_identity_function};
+    const program = makeTestProgram(&functions);
+    var warm_interpreter = try Interpreter.init(allocator, &program);
+    defer warm_interpreter.deinit();
+    warm_interpreter.persistent_cache = PersistentCache.init(cache_dir);
+    warm_interpreter.step_budget = 0;
+
+    const warm_dense = try warm_interpreter.evalAndExport(
+        0,
+        &.{loaded_dense.value},
+        CapabilitySet.pure_only,
+    );
+    defer warm_dense.deinit(allocator);
+    const warm_interior = try warm_interpreter.evalAndExport(
+        0,
+        &.{loaded_interior.value},
+        CapabilitySet.pure_only,
+    );
+    defer warm_interior.deinit(allocator);
+    try testing.expectEqual(@as(usize, 2), warm_interpreter.memo_cache.count());
+    try testing.expectEqual(loaded_dense.result_hash, warm_dense.result_hash);
+    try testing.expectEqual(loaded_interior.result_hash, warm_interior.result_hash);
+}
+
+const persistent_cache_ctfe_child_label =
+    "P0-07 task 474 CTFE wide persistent cache ownership exact child";
+const persistent_cache_ctfe_child_name = test_child_process.exactTestName(
+    @This(),
+    persistent_cache_ctfe_child_label,
+);
+
+test "P0-07 task 474 CTFE wide persistent cache ownership exact child" {
+    try test_child_process.requireExactChild(persistent_cache_ctfe_child_name);
+
+    var debug_allocator: CtfeChildDebugAllocator = .init;
+    defer deinitCtfeChildDebugAllocator(&debug_allocator);
+    try exerciseWideIntegerPersistentCacheForTest(debug_allocator.allocator());
+}
+
+test "P0-07 task 474 CTFE wide integers survive persistent cache ownership" {
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        persistent_cache_ctfe_child_name,
+        .{},
+    );
+}
+
 fn hashOneInstruction(instr: ir.Instruction) u64 {
     var hasher = std.hash.Wyhash.init(0);
     hashInstruction(&hasher, instr);
@@ -15246,6 +19072,50 @@ test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes offsets" {
     } };
 
     try testing.expect(hashOneInstruction(at_zero) != hashOneInstruction(at_eight));
+}
+
+test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes identity fields and offset tags" {
+    const baseline = ir.Instruction{ .bin_read_int = .{
+        .dest = 10,
+        .source = 20,
+        .offset = .{ .static = 7 },
+        .bits = 129,
+        .signed = false,
+        .endianness = .big,
+        .bit_offset = 3,
+    } };
+    const different_dest = ir.Instruction{ .bin_read_int = .{
+        .dest = 11,
+        .source = 20,
+        .offset = .{ .static = 7 },
+        .bits = 129,
+        .signed = false,
+        .endianness = .big,
+        .bit_offset = 3,
+    } };
+    const different_source = ir.Instruction{ .bin_read_int = .{
+        .dest = 10,
+        .source = 21,
+        .offset = .{ .static = 7 },
+        .bits = 129,
+        .signed = false,
+        .endianness = .big,
+        .bit_offset = 3,
+    } };
+    const dynamic_offset = ir.Instruction{ .bin_read_int = .{
+        .dest = 10,
+        .source = 20,
+        .offset = .{ .dynamic = 7 },
+        .bits = 129,
+        .signed = false,
+        .endianness = .big,
+        .bit_offset = 3,
+    } };
+
+    const baseline_hash = hashOneInstruction(baseline);
+    try testing.expect(baseline_hash != hashOneInstruction(different_dest));
+    try testing.expect(baseline_hash != hashOneInstruction(different_source));
+    try testing.expect(baseline_hash != hashOneInstruction(dynamic_offset));
 }
 
 test "P0-07 R4-F3 CTFE bin_read_int hash distinguishes bit offsets" {

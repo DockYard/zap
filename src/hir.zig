@@ -13135,6 +13135,322 @@ test "P0-07 R4-F3 HIR keeps function-clause binary size identities row-local" {
     }
 }
 
+/// Whether a source segment carries an integer literal rather than a binder.
+///
+/// A fixture that needs binders -- to make partial binder mutation observable
+/// across a failed compile -- necessarily has segments this literal check does
+/// not apply to. Selecting on the source shape keeps the check meaningful for
+/// literal segments instead of turning a binder into a harness error.
+fn task474BinarySegmentIsIntegerLiteral(source_segment: ast.BinarySegment) bool {
+    const source_pattern = switch (source_segment.value) {
+        .pattern => |pattern| pattern,
+        else => return false,
+    };
+    return switch (source_pattern.*) {
+        .literal => |literal| literal == .int,
+        else => false,
+    };
+}
+
+fn expectTask474BinaryLiteralPatternPreserved(
+    source_segment: ast.BinarySegment,
+    lowered_segment: BinaryMatchSegment,
+) !void {
+    const source_pattern = switch (source_segment.value) {
+        .pattern => |pattern| pattern,
+        else => return error.ExpectedSourceBinarySegmentPattern,
+    };
+    const source_value = switch (source_pattern.*) {
+        .literal => |literal| switch (literal) {
+            .int => |integer| integer.value,
+            else => return error.ExpectedSourceBinaryIntegerLiteralPattern,
+        },
+        else => return error.ExpectedSourceBinaryIntegerLiteralPattern,
+    };
+
+    const lowered_pattern = lowered_segment.pattern orelse
+        return error.ExpectedLoweredBinarySegmentPattern;
+    const lowered_value = switch (lowered_pattern.*) {
+        .literal => |literal| switch (literal) {
+            .int => |integer| integer,
+            else => return error.ExpectedLoweredBinaryIntegerLiteralPattern,
+        },
+        else => return error.ExpectedLoweredBinaryIntegerLiteralPattern,
+    };
+
+    try std.testing.expectEqual(source_value, lowered_value);
+}
+
+test "P0-07 task 474 HIR normalizes native integer endianness from the selected target" {
+    const source =
+        \\pub struct NativePattern {
+        \\  pub fn classify(data :: String) -> Nil {
+        \\    case data {
+        \\      <<0::i65535-native, 0::u16-native, 0::u13-native, 0::i24-big, 0::u65-little>> -> nil
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var parser = Parser.initWithSharedInterner(allocator, source, &interner, 41);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var collector = try Collector.init(allocator, &interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+
+    const function = program.structs[0].items[0].function;
+    const case_expr = function.clauses[0].body.?[0].expr.case_expr;
+    const source_pattern = case_expr.clauses[0].pattern;
+    if (source_pattern.* != .binary) return error.ExpectedBinaryPattern;
+    const source_segments = source_pattern.binary.segments;
+
+    var type_store = try types_mod.TypeStore.init(allocator, &interner);
+    defer type_store.deinit();
+
+    const target_cases = [_]struct {
+        triple: []const u8,
+        endianness: ast.Endianness,
+    }{
+        .{ .triple = "s390x-linux-gnu", .endianness = .big }, // 64-bit, big-endian
+        .{ .triple = "powerpc-linux-gnu", .endianness = .big }, // 32-bit, big-endian
+        .{ .triple = "mipsel-linux-gnu", .endianness = .little }, // 32-bit, little-endian
+        .{ .triple = "x86_64-linux-gnu", .endianness = .little }, // 64-bit, little-endian
+    };
+
+    for (target_cases) |target_case| {
+        var builder = HirBuilder.init(
+            allocator,
+            &interner,
+            &collector.graph,
+            &type_store,
+        );
+        defer builder.deinit();
+        const resolved_target = target_triple.resolve(target_case.triple) orelse
+            return error.ExpectedResolvedTarget;
+        builder.target = resolved_target;
+
+        const compiled_pattern = (try builder.compileArmPattern(source_pattern)) orelse
+            return error.ExpectedCompiledBinaryPattern;
+        if (compiled_pattern.* != .binary_match)
+            return error.ExpectedCompiledBinaryPattern;
+        const compiled_segments = compiled_pattern.binary_match.segments;
+        try std.testing.expectEqual(@as(usize, 0), builder.errors.items.len);
+        try std.testing.expectEqual(source_segments.len, compiled_segments.len);
+        try std.testing.expectEqual(target_case.endianness, compiled_segments[0].endianness);
+        try std.testing.expectEqual(target_case.endianness, compiled_segments[1].endianness);
+        try std.testing.expectEqual(target_case.endianness, compiled_segments[2].endianness);
+        try std.testing.expectEqual(ast.Endianness.big, compiled_segments[3].endianness);
+        try std.testing.expectEqual(ast.Endianness.little, compiled_segments[4].endianness);
+        for (source_segments, compiled_segments) |source_segment, lowered_segment| {
+            try expectTask474BinaryLiteralPatternPreserved(source_segment, lowered_segment);
+            try std.testing.expect(std.meta.eql(source_segment.type_spec, lowered_segment.type_spec));
+            try std.testing.expectEqual(source_segment.meta.span, lowered_segment.span);
+        }
+    }
+}
+
+test "P0-07 task 474 HIR rejects unresolved native endianness transactionally" {
+    const source =
+        \\pub struct NativePattern {
+        \\  pub fn classify(<<leading::i24-big, 0::i65535-native, trailing::u65-little>> :: String) -> Nil {
+        \\    nil
+        \\  }
+        \\  pub fn explicit(<<0::i24-big, 0::u65-little>> :: String) -> Nil {
+        \\    nil
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var parser = Parser.initWithSharedInterner(allocator, source, &interner, 73);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+
+    var collector = try Collector.init(allocator, &interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+
+    const function = program.structs[0].items[0].function;
+    const source_param = function.clauses[0].params[0];
+    const source_pattern = source_param.pattern;
+    if (source_pattern.* != .binary) return error.ExpectedBinaryPattern;
+    const source_segments = source_pattern.binary.segments;
+    const native_segment_text = "0::i65535-native";
+    const native_start = std.mem.indexOf(u8, source, native_segment_text) orelse
+        return error.ExpectedNativeSegmentInSource;
+    const native_line_start = if (std.mem.lastIndexOfScalar(
+        u8,
+        source[0..native_start],
+        '\n',
+    )) |index| index + 1 else 0;
+    const native_span = ast.SourceSpan{
+        .start = @intCast(native_start),
+        .end = @intCast(native_start + native_segment_text.len),
+        .line = 2,
+        .col = @intCast(native_start - native_line_start + 1),
+        .source_id = 73,
+    };
+    try std.testing.expectEqual(native_span, source_segments[1].meta.span);
+
+    var type_store = try types_mod.TypeStore.init(allocator, &interner);
+    defer type_store.deinit();
+    var builder = HirBuilder.init(
+        allocator,
+        &interner,
+        &collector.graph,
+        &type_store,
+    );
+    defer builder.deinit();
+
+    const explicit_function = program.structs[0].items[1].function;
+    const explicit_param = explicit_function.clauses[0].params[0];
+    const explicit_pattern = (try builder.compileParamPattern(explicit_param)) orelse
+        return error.ExpectedCompiledBinaryPattern;
+    if (explicit_pattern.* != .binary_match)
+        return error.ExpectedCompiledBinaryPattern;
+    const explicit_segments = explicit_pattern.binary_match.segments;
+    try std.testing.expectEqual(@as(usize, 2), explicit_segments.len);
+    try std.testing.expectEqual(ast.Endianness.big, explicit_segments[0].endianness);
+    try std.testing.expectEqual(ast.Endianness.little, explicit_segments[1].endianness);
+    try std.testing.expectEqual(@as(usize, 0), builder.errors.items.len);
+
+    const expected_message =
+        "`native` binary segment endianness cannot be resolved: the compilation target is unknown in this build context";
+
+    try std.testing.expectError(
+        error.HirNativeEndiannessTargetUnavailable,
+        builder.compileParamPattern(source_param),
+    );
+    try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
+    try std.testing.expectEqualStrings(expected_message, builder.errors.items[0].message);
+    try std.testing.expectEqual(native_span, builder.errors.items[0].span);
+
+    const diagnostic_count_after_failure = builder.errors.items.len;
+    builder.target = target_triple.resolve("s390x-linux-gnu") orelse
+        return error.ExpectedResolvedTarget;
+    const compiled_pattern = (try builder.compileParamPattern(source_param)) orelse
+        return error.ExpectedCompiledBinaryPattern;
+    if (compiled_pattern.* != .binary_match)
+        return error.ExpectedCompiledBinaryPattern;
+    const compiled_segments = compiled_pattern.binary_match.segments;
+    try std.testing.expectEqual(source_segments.len, compiled_segments.len);
+    try std.testing.expectEqual(ast.Endianness.big, compiled_segments[0].endianness);
+    try std.testing.expectEqual(ast.Endianness.big, compiled_segments[1].endianness);
+    try std.testing.expectEqual(ast.Endianness.little, compiled_segments[2].endianness);
+    var literal_segment_count: usize = 0;
+    for (source_segments, compiled_segments) |source_segment, lowered_segment| {
+        // Only the middle segment is a literal here; `leading` and `trailing`
+        // are binders, and demanding an integer literal of them would fail this
+        // test on its fixture rather than on production behaviour.
+        if (task474BinarySegmentIsIntegerLiteral(source_segment)) {
+            try expectTask474BinaryLiteralPatternPreserved(source_segment, lowered_segment);
+            literal_segment_count += 1;
+        }
+        try std.testing.expect(std.meta.eql(source_segment.type_spec, lowered_segment.type_spec));
+        try std.testing.expectEqual(source_segment.meta.span, lowered_segment.span);
+    }
+    // Guard the selection itself: if the fixture ever loses its literal segment
+    // the check above would silently apply to nothing.
+    try std.testing.expectEqual(@as(usize, 1), literal_segment_count);
+    try std.testing.expectEqual(diagnostic_count_after_failure, builder.errors.items.len);
+    try std.testing.expectEqualStrings(expected_message, builder.errors.items[0].message);
+    try std.testing.expectEqual(native_span, builder.errors.items[0].span);
+
+    // Compare the retry against a builder that never saw the failure.
+    //
+    // Scope of this check, stated precisely because an earlier version of this
+    // comment overclaimed it: every field compared below -- endianness, span,
+    // type_spec, and each `fresh_bind`'s name, canonical `BindingId` and span --
+    // is a pure function of the AST node and the *immutable* collector graph.
+    // `binding_id` in particular comes from `graph.patternOccurrence`, a
+    // read-only lookup. So this proves the retry reproduces the same lowering,
+    // and it would catch a builder that cached or mutated per-compile state
+    // feeding these fields.
+    //
+    // It does **not** prove binder-registry rollback. Nothing reached by
+    // `compileParamPattern` holds a binder registry, so the "registers binders
+    // left to right and returns without unwinding" defect the fixture was
+    // shaped for is not observable *here*. It is expressible one level up --
+    // `collectFunctionBinaryBindingsBudgeted` appends to
+    // `current_binary_bindings` left to right while bumping `next_local`, and
+    // can fail mid-loop without unwinding -- so covering that defect means
+    // testing that pass, not extending this comparison.
+    //
+    // The transactional property that *is* proven here is the diagnostic one
+    // asserted just above: a failed compile adds exactly one diagnostic, and the
+    // retry adds none.
+    var pristine_builder = HirBuilder.init(
+        allocator,
+        &interner,
+        &collector.graph,
+        &type_store,
+    );
+    defer pristine_builder.deinit();
+    pristine_builder.target = builder.target;
+
+    const pristine_pattern = (try pristine_builder.compileParamPattern(source_param)) orelse
+        return error.ExpectedCompiledBinaryPattern;
+    if (pristine_pattern.* != .binary_match)
+        return error.ExpectedCompiledBinaryPattern;
+    try std.testing.expectEqual(@as(usize, 0), pristine_builder.errors.items.len);
+
+    const pristine_segments = pristine_pattern.binary_match.segments;
+    try std.testing.expectEqual(compiled_segments.len, pristine_segments.len);
+    for (compiled_segments, pristine_segments) |retried_segment, pristine_segment| {
+        try std.testing.expectEqual(retried_segment.endianness, pristine_segment.endianness);
+        try std.testing.expectEqual(retried_segment.span, pristine_segment.span);
+        try std.testing.expect(std.meta.eql(
+            retried_segment.type_spec,
+            pristine_segment.type_spec,
+        ));
+        try std.testing.expectEqual(
+            retried_segment.pattern == null,
+            pristine_segment.pattern == null,
+        );
+        if (retried_segment.pattern) |retried_binder| {
+            const pristine_binder = pristine_segment.pattern orelse
+                return error.ExpectedCompiledBinarySegmentPattern;
+            try std.testing.expectEqual(
+                std.meta.activeTag(retried_binder.*),
+                std.meta.activeTag(pristine_binder.*),
+            );
+            // The canonical BindingId is the thing a partial rollback would
+            // corrupt, so compare it directly rather than just the shape.
+            if (retried_binder.* == .fresh_bind) {
+                try std.testing.expectEqual(
+                    retried_binder.fresh_bind.name,
+                    pristine_binder.fresh_bind.name,
+                );
+                try std.testing.expectEqual(
+                    retried_binder.fresh_bind.binding_id,
+                    pristine_binder.fresh_bind.binding_id,
+                );
+                try std.testing.expectEqual(
+                    retried_binder.fresh_bind.span,
+                    pristine_binder.fresh_bind.span,
+                );
+            }
+        }
+    }
+}
+
 test "P0-07 HIR pattern compilation consumes collector-selected identity" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

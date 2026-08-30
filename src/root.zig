@@ -188,6 +188,8 @@ test {
     // ANY order; this placement keeps the failure-injection phase live.
     _ = @import("runtime/atom_interner_test.zig");
     _ = @import("runtime/binary_utf8_test.zig");
+    _ = @import("test_allocation_probe.zig");
+    _ = @import("test_child_process.zig");
     _ = @import("runtime.zig");
     _ = @import("diagnostics.zig");
     _ = @import("error_ir.zig");

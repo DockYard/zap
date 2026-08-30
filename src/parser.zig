@@ -10377,8 +10377,11 @@ test "P0-07 R4-F3 binary size variables retain identifier metadata" {
     }
 }
 
-test "P0-07 R4-F3 parser rejects unknown binary segment types" {
-    const source = "<<value :: mystery>>";
+fn expectTask474FirstBinaryTypeDiagnostic(
+    source: []const u8,
+    expected_message: []const u8,
+    expected_span: ast.SourceSpan,
+) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var parser = try Parser.init(arena.allocator(), source);
@@ -10386,17 +10389,162 @@ test "P0-07 R4-F3 parser rejects unknown binary segment types" {
 
     try std.testing.expectError(error.ParseError, parser.parsePattern());
     try std.testing.expect(parser.errors.items.len >= 1);
-    var saw_unknown_type = false;
-    for (parser.errors.items) |parse_error| {
-        if (std.mem.indexOf(
-            u8,
-            parse_error.message,
-            "unknown binary segment type",
-        ) != null) {
-            saw_unknown_type = true;
-        }
+
+    const diagnostic = parser.errors.items[0];
+    try std.testing.expectEqualStrings(expected_message, diagnostic.message);
+    try std.testing.expectEqual(expected_span.start, diagnostic.span.start);
+    try std.testing.expectEqual(expected_span.end, diagnostic.span.end);
+    try std.testing.expectEqual(expected_span.line, diagnostic.span.line);
+    try std.testing.expectEqual(expected_span.col, diagnostic.span.col);
+    try std.testing.expectEqual(expected_span.source_id, diagnostic.span.source_id);
+}
+
+const Task474BinaryWidthRejection = struct {
+    spelling: []const u8,
+    message: []const u8,
+};
+
+/// Integer spellings `parseBinaryTypeSpec` must refuse.
+///
+/// This is a separate resolution path from `TypeStore.resolveTypeName`, so it
+/// needs its own coverage of the same domain rather than inheriting the type
+/// store's. The dangerous shapes are the ones that would otherwise resolve to a
+/// perfectly legal type: `u00`/`i00` collapse onto the zero-width type, whose
+/// whole contract is to emit no read, no bounds check, and no cursor movement,
+/// and `u00065535`/`u6_5535` collapse onto the 8 KB maximum width. Rejecting
+/// only "has a leading zero AND parses to something nonzero" -- the natural way
+/// to keep `u0` legal -- lets every one of those through.
+///
+/// The wrap rows catch an accumulator narrower than the digits being consumed,
+/// which `u65536` alone cannot: it is precisely the value a `parseInt(u16, ...)`
+/// overflow check rejects for free.
+const task474_binary_width_rejections = [_]Task474BinaryWidthRejection{
+    .{ .spelling = "u65536", .message = "integer width out of range" },
+    .{ .spelling = "i65536", .message = "integer width out of range" },
+    // Wraps to 0 in a u32 accumulator, so it would become `u0`.
+    .{ .spelling = "u4294967296", .message = "integer width out of range" },
+    // Wraps to 16 in a u16 accumulator, so it would become `u16`.
+    .{ .spelling = "u65552", .message = "integer width out of range" },
+    .{ .spelling = "u01", .message = "noncanonical integer width" },
+    .{ .spelling = "i01", .message = "noncanonical integer width" },
+    .{ .spelling = "u00", .message = "noncanonical integer width" },
+    .{ .spelling = "i00", .message = "noncanonical integer width" },
+    .{ .spelling = "u00065535", .message = "noncanonical integer width" },
+    .{ .spelling = "u1_2", .message = "noncanonical integer width" },
+    .{ .spelling = "i1_2", .message = "noncanonical integer width" },
+    .{ .spelling = "u6_5535", .message = "noncanonical integer width" },
+};
+
+test "P0-07 task 474 parser rejects noncanonical and out-of-domain integer widths" {
+    for (task474_binary_width_rejections) |rejection| {
+        const source = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "<<value::{s}>>",
+            .{rejection.spelling},
+        );
+        defer std.testing.allocator.free(source);
+
+        try expectTask474FirstBinaryTypeDiagnostic(source, rejection.message, .{
+            .start = 9,
+            .end = @intCast(9 + rejection.spelling.len),
+            .line = 1,
+            .col = 10,
+        });
     }
-    try std.testing.expect(saw_unknown_type);
+}
+
+test "P0-07 task 474 parser accepts every canonical integer width" {
+    // Rejection rows alone cannot catch an over-eager guard. An off-by-one such
+    // as `if (bits >= 65535) reject` satisfies every row above while refusing a
+    // legal width, so acceptance has to be asserted directly -- including both
+    // domain endpoints and both signedness spellings at each.
+    const accepted_spellings = [_][]const u8{
+        "u0",     "i0",     "u1",     "i1",
+        "u7",     "i7",     "u13",    "i24",
+        "u63",    "i63",    "u64",    "i64",
+        "u65",    "i65",    "u129",   "i129",
+        "u65534", "i65534", "u65535", "i65535",
+    };
+
+    for (accepted_spellings) |spelling| {
+        const source = try std.fmt.allocPrint(
+            std.testing.allocator,
+            "<<value::{s}>>",
+            .{spelling},
+        );
+        defer std.testing.allocator.free(source);
+
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), source);
+        defer parser.deinit();
+
+        const pattern = parser.parsePattern() catch |err| {
+            std.debug.print(
+                "canonical width {s} was refused: {t}\n",
+                .{ spelling, err },
+            );
+            return error.Task474CanonicalIntegerWidthRefused;
+        };
+        if (parser.errors.items.len != 0) {
+            std.debug.print(
+                "canonical width {s} produced a diagnostic: {s}\n",
+                .{ spelling, parser.errors.items[0].message },
+            );
+            return error.Task474CanonicalIntegerWidthDiagnosed;
+        }
+
+        if (pattern.* != .binary) return error.Task474ExpectedBinaryPattern;
+        const segments = pattern.binary.segments;
+        try std.testing.expectEqual(@as(usize, 1), segments.len);
+
+        try expectTask474CanonicalIntegerTypeSpec(spelling, segments[0].type_spec);
+    }
+}
+
+/// Asserts a parsed segment type carries exactly the signedness and width its
+/// canonical spelling names.
+fn expectTask474CanonicalIntegerTypeSpec(
+    spelling: []const u8,
+    type_spec: ast.BinarySegmentType,
+) !void {
+    const expected_signed = spelling[0] == 'i';
+    const expected_bits = try std.fmt.parseInt(u16, spelling[1..], 10);
+
+    switch (type_spec) {
+        .integer => |integer| {
+            try std.testing.expectEqual(expected_signed, integer.signed);
+            try std.testing.expectEqual(expected_bits, integer.bits);
+        },
+        else => return error.Task474ExpectedIntegerBinaryTypeSpec,
+    }
+}
+
+test "P0-07 task 474 parser requires a type after an explicit separator" {
+    try expectTask474FirstBinaryTypeDiagnostic(
+        "<<value::>>",
+        "expected binary segment type after '::'",
+        .{ .start = 9, .end = 11, .line = 1, .col = 10 },
+    );
+}
+
+test "P0-07 task 474 parser preserves unrelated unknown-type diagnostics" {
+    const cases = [_]struct {
+        source: []const u8,
+        end: u32,
+    }{
+        .{ .source = "<<value::unit>>", .end = 13 },
+        .{ .source = "<<value::integer>>", .end = 16 },
+        .{ .source = "<<value::mystery>>", .end = 16 },
+    };
+
+    for (cases) |case| {
+        try expectTask474FirstBinaryTypeDiagnostic(
+            case.source,
+            "unknown binary segment type",
+            .{ .start = 9, .end = case.end, .line = 1, .col = 10 },
+        );
+    }
 }
 
 test "P0-07 R4-F3 parser rejects unknown binary segment modifiers" {

@@ -7,6 +7,10 @@ const similarity = @import("similarity.zig");
 const diagnostics_mod = @import("diagnostics.zig");
 const target_triple = @import("target_triple.zig");
 const target_fold = @import("target_fold.zig");
+const test_allocation_probe = @import("test_allocation_probe.zig");
+const test_child_process = @import("test_child_process.zig");
+
+const AllocationProbe = test_allocation_probe.AllocationProbe;
 
 // ============================================================
 // Type representation
@@ -12109,6 +12113,2450 @@ fn createBindingInferenceTestScope(
     return .{ .scope_id = scope_id, .binding_id = binding_id };
 }
 
+fn expectExactIntegerTypeForTest(
+    store: *const TypeStore,
+    type_id: TypeId,
+    expected: Type.IntType,
+) !void {
+    switch (store.getType(type_id)) {
+        .int => |actual| try std.testing.expectEqual(expected, actual),
+        else => return error.ExpectedExactIntegerType,
+    }
+}
+
+fn resolveTypeNameDirectForTest(
+    store: *TypeStore,
+    name: []const u8,
+) anyerror!?TypeId {
+    const result = store.resolveTypeName(name);
+    return switch (@typeInfo(@TypeOf(result))) {
+        .error_union => try result,
+        else => result,
+    };
+}
+
+const INTEGER_TYPE_DOMAIN_COUNT = (@as(usize, std.math.maxInt(u16)) + 1) * 2;
+const IntegerTypeDomainBitSetForTest = std.StaticBitSet(INTEGER_TYPE_DOMAIN_COUNT);
+const PREFERRED_INTEGER_PUBLICATION_ORDINAL_FOR_TEST: usize = 13 * 2;
+const reject_first_allocation_probe_decision_for_test =
+    [_]AllocationProbe.Decision{.reject};
+
+fn canonicalIntegerTypeForTest(ordinal: usize) Type.IntType {
+    return .{
+        .signedness = if (ordinal % 2 == 0) .unsigned else .signed,
+        .bits = @intCast(ordinal / 2),
+    };
+}
+
+fn integerTypeOrdinalForTest(int_type: Type.IntType) usize {
+    return @as(usize, int_type.bits) * 2 +
+        (if (int_type.signedness == .signed) @as(usize, 1) else 0);
+}
+
+fn canonicalIntegerNameForTest(
+    buffer: *[6]u8,
+    int_type: Type.IntType,
+) ![]const u8 {
+    return try std.fmt.bufPrint(
+        buffer,
+        "{c}{d}",
+        .{
+            if (int_type.signedness == .signed) @as(u8, 'i') else @as(u8, 'u'),
+            int_type.bits,
+        },
+    );
+}
+
+const InitialIntegerDescriptorMultiplicityForTest = struct {
+    int_type: Type.IntType,
+    count: usize,
+};
+
+const InitialIntegerDescriptorSetForTest = struct {
+    present: IntegerTypeDomainBitSetForTest,
+    multiplicities: []InitialIntegerDescriptorMultiplicityForTest,
+    total_count: usize,
+
+    fn capture(
+        allocator: std.mem.Allocator,
+        store: *const TypeStore,
+    ) !InitialIntegerDescriptorSetForTest {
+        var present = IntegerTypeDomainBitSetForTest.empty;
+        var unique_count: usize = 0;
+        var total_count: usize = 0;
+        for (store.types.items) |existing_type| {
+            if (existing_type != .int) continue;
+            total_count += 1;
+            const ordinal = integerTypeOrdinalForTest(existing_type.int);
+            if (present.isSet(ordinal)) continue;
+            present.set(ordinal);
+            unique_count += 1;
+        }
+
+        const multiplicities = try allocator.alloc(
+            InitialIntegerDescriptorMultiplicityForTest,
+            unique_count,
+        );
+        errdefer allocator.free(multiplicities);
+
+        var counted = IntegerTypeDomainBitSetForTest.empty;
+        var multiplicity_count: usize = 0;
+        for (store.types.items) |existing_type| {
+            if (existing_type != .int) continue;
+            const int_type = existing_type.int;
+            const ordinal = integerTypeOrdinalForTest(int_type);
+            if (!counted.isSet(ordinal)) {
+                counted.set(ordinal);
+                multiplicities[multiplicity_count] = .{
+                    .int_type = int_type,
+                    .count = 1,
+                };
+                multiplicity_count += 1;
+                continue;
+            }
+
+            for (multiplicities[0..multiplicity_count]) |*multiplicity| {
+                if (integerTypeOrdinalForTest(multiplicity.int_type) != ordinal) {
+                    continue;
+                }
+                multiplicity.count += 1;
+                break;
+            } else return error.ExpectedInitialIntegerDescriptorMultiplicity;
+        }
+
+        try std.testing.expectEqual(unique_count, multiplicity_count);
+        var derived_total_count: usize = 0;
+        for (multiplicities) |multiplicity| {
+            try std.testing.expect(multiplicity.count > 0);
+            derived_total_count += multiplicity.count;
+        }
+        try std.testing.expectEqual(total_count, derived_total_count);
+
+        return .{
+            .present = present,
+            .multiplicities = multiplicities,
+            .total_count = total_count,
+        };
+    }
+
+    fn deinit(
+        self: *InitialIntegerDescriptorSetForTest,
+        allocator: std.mem.Allocator,
+    ) void {
+        allocator.free(self.multiplicities);
+    }
+
+    fn uniqueCount(self: *const InitialIntegerDescriptorSetForTest) usize {
+        return self.multiplicities.len;
+    }
+
+    fn firstAbsentFrom(
+        self: *const InitialIntegerDescriptorSetForTest,
+        starting_ordinal: usize,
+    ) ?Type.IntType {
+        for (0..INTEGER_TYPE_DOMAIN_COUNT) |offset| {
+            const ordinal = (starting_ordinal + offset) % INTEGER_TYPE_DOMAIN_COUNT;
+            if (!self.present.isSet(ordinal)) {
+                return canonicalIntegerTypeForTest(ordinal);
+            }
+        }
+        return null;
+    }
+};
+
+fn absentIntegerTypeForTest(
+    store: *const TypeStore,
+    starting_ordinal: usize,
+) !Type.IntType {
+    var descriptors = try InitialIntegerDescriptorSetForTest.capture(
+        std.testing.allocator,
+        store,
+    );
+    defer descriptors.deinit(std.testing.allocator);
+    return descriptors.firstAbsentFrom(starting_ordinal) orelse
+        error.ExpectedAbsentCanonicalIntegerDescriptor;
+}
+
+fn absentIntegerTypeInFreshStoreForTest(
+    starting_ordinal: usize,
+) !Type.IntType {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    return try absentIntegerTypeForTest(&store, starting_ordinal);
+}
+
+fn publishAbsentIntegerTypeForTest(
+    store: *TypeStore,
+    starting_ordinal: usize,
+) !CanonicalIntegerIdentityEntryForTest {
+    const int_type = try absentIntegerTypeForTest(store, starting_ordinal);
+    var name_buffer: [6]u8 = undefined;
+    const name = try canonicalIntegerNameForTest(&name_buffer, int_type);
+    const type_id = (try resolveTypeNameDirectForTest(store, name)) orelse
+        return error.ExpectedCanonicalIntegerType;
+    try expectExactIntegerTypeForTest(store, type_id, int_type);
+    return .{
+        .int_type = int_type,
+        .type_id = type_id,
+    };
+}
+
+const TypeStoreNameEntryForTest = struct {
+    name: ast.StringId,
+    type_id: TypeId,
+};
+
+const TypeStoreTransactionSnapshotForTest = struct {
+    types: []Type,
+    names: []TypeStoreNameEntryForTest,
+    next_var: TypeVarId,
+    interner_string_count: usize,
+    interner_map_count: usize,
+
+    fn capture(
+        allocator: std.mem.Allocator,
+        store: *const TypeStore,
+    ) !TypeStoreTransactionSnapshotForTest {
+        const types = try allocator.dupe(Type, store.types.items);
+        errdefer allocator.free(types);
+        const names = try allocator.alloc(
+            TypeStoreNameEntryForTest,
+            store.name_to_type.count(),
+        );
+        errdefer allocator.free(names);
+
+        var name_iterator = store.name_to_type.iterator();
+        var name_index: usize = 0;
+        while (name_iterator.next()) |entry| : (name_index += 1) {
+            names[name_index] = .{
+                .name = entry.key_ptr.*,
+                .type_id = entry.value_ptr.*,
+            };
+        }
+        try std.testing.expectEqual(names.len, name_index);
+
+        return .{
+            .types = types,
+            .names = names,
+            .next_var = store.next_var,
+            .interner_string_count = store.interner.strings.items.len,
+            .interner_map_count = store.interner.map.count(),
+        };
+    }
+
+    fn deinit(
+        self: *TypeStoreTransactionSnapshotForTest,
+        allocator: std.mem.Allocator,
+    ) void {
+        allocator.free(self.names);
+        allocator.free(self.types);
+    }
+
+    fn expectPrefixPreserved(
+        self: *const TypeStoreTransactionSnapshotForTest,
+        store: *const TypeStore,
+    ) !void {
+        try std.testing.expect(store.types.items.len >= self.types.len);
+        for (self.types, store.types.items[0..self.types.len]) |expected_type, actual_type| {
+            try std.testing.expectEqualDeep(expected_type, actual_type);
+        }
+        try std.testing.expect(store.name_to_type.count() >= self.names.len);
+        for (self.names) |entry| {
+            try std.testing.expectEqual(
+                entry.type_id,
+                store.name_to_type.get(entry.name) orelse
+                    return error.ExpectedTypeStoreNameEntry,
+            );
+        }
+        try std.testing.expectEqual(self.next_var, store.next_var);
+        try std.testing.expect(
+            store.interner.strings.items.len >= self.interner_string_count,
+        );
+        try std.testing.expect(
+            store.interner.map.count() >= self.interner_map_count,
+        );
+    }
+
+    fn expectUnchanged(
+        self: *const TypeStoreTransactionSnapshotForTest,
+        store: *const TypeStore,
+    ) !void {
+        try self.expectPrefixPreserved(store);
+        try std.testing.expectEqual(self.types.len, store.types.items.len);
+        try std.testing.expectEqual(self.names.len, store.name_to_type.count());
+        try std.testing.expectEqual(
+            self.interner_string_count,
+            store.interner.strings.items.len,
+        );
+        try std.testing.expectEqual(
+            self.interner_map_count,
+            store.interner.map.count(),
+        );
+    }
+};
+
+const CanonicalIntegerIdentityEntryForTest = struct {
+    int_type: Type.IntType,
+    type_id: TypeId,
+};
+
+const rejected_canonical_integer_names_for_test = [_][]const u8{
+    "u65536",
+    "i65536",
+    "u01",
+    "i00",
+    "u00065535",
+    "i1_2",
+    "u6_5535",
+};
+
+fn expectRejectedCanonicalIntegerDiagnosticForTest(
+    diagnostic: *const TypeChecker.Error,
+    type_expr: *const ast.TypeExpr,
+    rejected_name: []const u8,
+) !void {
+    var expected_message_buffer: [96]u8 = undefined;
+    const expected_message = try std.fmt.bufPrint(
+        &expected_message_buffer,
+        "I cannot find a type named `{s}`",
+        .{rejected_name},
+    );
+    try std.testing.expectEqual(
+        diagnostics_mod.Severity.@"error",
+        diagnostic.severity orelse .@"error",
+    );
+    try std.testing.expectEqualStrings(expected_message, diagnostic.message);
+    try std.testing.expectEqualDeep(type_expr.getMeta().span, diagnostic.span);
+    try std.testing.expectEqualStrings(
+        "treated as a type variable, but this looks like a typo",
+        diagnostic.label orelse return error.ExpectedRejectedIntegerDiagnosticLabel,
+    );
+}
+
+const CanonicalIntegerIdentitySnapshotForTest = struct {
+    entries: []CanonicalIntegerIdentityEntryForTest,
+
+    fn capture(
+        allocator: std.mem.Allocator,
+        store: *TypeStore,
+    ) !CanonicalIntegerIdentitySnapshotForTest {
+        var descriptors = try InitialIntegerDescriptorSetForTest.capture(
+            allocator,
+            store,
+        );
+        defer descriptors.deinit(allocator);
+        const entries = try allocator.alloc(
+            CanonicalIntegerIdentityEntryForTest,
+            descriptors.uniqueCount(),
+        );
+        errdefer allocator.free(entries);
+
+        var seen = IntegerTypeDomainBitSetForTest.empty;
+        var entry_index: usize = 0;
+        for (store.types.items) |existing_type| {
+            if (existing_type != .int) continue;
+            const ordinal = integerTypeOrdinalForTest(existing_type.int);
+            if (seen.isSet(ordinal)) continue;
+            seen.set(ordinal);
+
+            var name_buffer: [6]u8 = undefined;
+            const name = try canonicalIntegerNameForTest(
+                &name_buffer,
+                existing_type.int,
+            );
+            const type_id = (try resolveTypeNameDirectForTest(store, name)) orelse
+                return error.ExpectedCanonicalIntegerType;
+            try expectExactIntegerTypeForTest(store, type_id, existing_type.int);
+            entries[entry_index] = .{
+                .int_type = existing_type.int,
+                .type_id = type_id,
+            };
+            entry_index += 1;
+        }
+        try std.testing.expectEqual(entries.len, entry_index);
+        return .{ .entries = entries };
+    }
+
+    fn deinit(
+        self: *CanonicalIntegerIdentitySnapshotForTest,
+        allocator: std.mem.Allocator,
+    ) void {
+        allocator.free(self.entries);
+    }
+
+    fn expectResolves(
+        self: *const CanonicalIntegerIdentitySnapshotForTest,
+        store: *TypeStore,
+    ) !void {
+        for (self.entries) |entry| {
+            var name_buffer: [6]u8 = undefined;
+            const name = try canonicalIntegerNameForTest(
+                &name_buffer,
+                entry.int_type,
+            );
+            const type_id = (try resolveTypeNameDirectForTest(store, name)) orelse
+                return error.ExpectedCanonicalIntegerType;
+            try std.testing.expectEqual(entry.type_id, type_id);
+            try expectExactIntegerTypeForTest(store, type_id, entry.int_type);
+        }
+    }
+};
+
+fn expectAllocationFreeIntegerReplayForTest(
+    allocation_probe: *AllocationProbe,
+    store: *TypeStore,
+    prior_identities: *const CanonicalIntegerIdentitySnapshotForTest,
+    additional_int_type: ?Type.IntType,
+    additional_type_id: ?TypeId,
+) !void {
+    try std.testing.expectEqual(
+        additional_int_type != null,
+        additional_type_id != null,
+    );
+    allocation_probe.beginObservation(.{
+        .decision_prefix = &reject_first_allocation_probe_decision_for_test,
+    });
+    try prior_identities.expectResolves(store);
+    if (additional_int_type) |int_type| {
+        var name_buffer: [6]u8 = undefined;
+        const name = try canonicalIntegerNameForTest(&name_buffer, int_type);
+        const type_id = (try resolveTypeNameDirectForTest(store, name)) orelse
+            return error.ExpectedCanonicalIntegerType;
+        try std.testing.expectEqual(additional_type_id.?, type_id);
+        try expectExactIntegerTypeForTest(store, type_id, int_type);
+    }
+    const replay_snapshot = allocation_probe.snapshot();
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        replay_snapshot.entry_attempt_count,
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        replay_snapshot.decision_prefix_consumed_count,
+    );
+    try std.testing.expectEqual(
+        reject_first_allocation_probe_decision_for_test.len,
+        replay_snapshot.unused_decision_count,
+    );
+    try std.testing.expect(!replay_snapshot.injected_failure);
+}
+
+const INTEGER_PUBLICATION_MAX_OPERATION_COUNT_FOR_TEST = 128;
+const INTEGER_PUBLICATION_MAX_GROWTH_EVENT_COUNT_FOR_TEST = 64;
+/// Decision scripts a single publication path is expected to explore.
+///
+/// Sits well below `INTEGER_PUBLICATION_MAX_SCRIPT_COUNT_FOR_TEST` so that a
+/// change in publication's failure surface is reported against this number
+/// rather than surfacing as the hard cap being hit.
+const INTEGER_PUBLICATION_EXPECTED_SCRIPTS_PER_PATH_FOR_TEST: usize = 64;
+
+const INTEGER_PUBLICATION_MAX_SCRIPT_COUNT_FOR_TEST = 1024;
+
+const IntegerPublicationDecisionScriptForTest = struct {
+    decisions: [INTEGER_PUBLICATION_MAX_OPERATION_COUNT_FOR_TEST]AllocationProbe.Decision =
+        [_]AllocationProbe.Decision{.pass} **
+        INTEGER_PUBLICATION_MAX_OPERATION_COUNT_FOR_TEST,
+    len: usize = 0,
+
+    fn slice(
+        self: *const IntegerPublicationDecisionScriptForTest,
+    ) []const AllocationProbe.Decision {
+        return self.decisions[0..self.len];
+    }
+};
+
+const IntegerPublicationDecisionScriptSetForTest = struct {
+    items: [INTEGER_PUBLICATION_MAX_SCRIPT_COUNT_FOR_TEST]IntegerPublicationDecisionScriptForTest =
+        undefined,
+    count: usize = 0,
+
+    fn appendUnique(
+        self: *IntegerPublicationDecisionScriptSetForTest,
+        candidate: IntegerPublicationDecisionScriptForTest,
+    ) !void {
+        for (self.items[0..self.count]) |*existing| {
+            if (std.mem.eql(
+                AllocationProbe.Decision,
+                existing.slice(),
+                candidate.slice(),
+            )) return;
+        }
+        if (self.count == self.items.len) {
+            return error.ExpectedBoundedIntegerPublicationScriptCount;
+        }
+        self.items[self.count] = candidate;
+        self.count += 1;
+    }
+};
+
+const IntegerPublicationBoundaryForTest = enum {
+    first_publication,
+    type_storage_growth,
+    interner_string_storage_growth,
+    interner_key_index_growth,
+    type_name_index_growth,
+};
+
+const IntegerPublicationPathForTest = enum {
+    direct_first_publication,
+    direct_type_storage_growth,
+    direct_interner_string_storage_growth,
+    direct_interner_key_index_growth,
+    direct_type_name_index_growth,
+    parser_variable_first_publication,
+    parser_variable_type_storage_growth,
+    parser_variable_type_name_index_growth,
+
+    fn isParserVariable(
+        self: IntegerPublicationPathForTest,
+    ) bool {
+        return switch (self) {
+            .direct_first_publication,
+            .direct_type_storage_growth,
+            .direct_interner_string_storage_growth,
+            .direct_interner_key_index_growth,
+            .direct_type_name_index_growth,
+            => false,
+            .parser_variable_first_publication,
+            .parser_variable_type_storage_growth,
+            .parser_variable_type_name_index_growth,
+            => true,
+        };
+    }
+
+    fn boundary(
+        self: IntegerPublicationPathForTest,
+    ) IntegerPublicationBoundaryForTest {
+        return switch (self) {
+            .direct_first_publication,
+            .parser_variable_first_publication,
+            => .first_publication,
+            .direct_type_storage_growth,
+            .parser_variable_type_storage_growth,
+            => .type_storage_growth,
+            .direct_interner_string_storage_growth => .interner_string_storage_growth,
+            .direct_interner_key_index_growth => .interner_key_index_growth,
+            .direct_type_name_index_growth,
+            .parser_variable_type_name_index_growth,
+            => .type_name_index_growth,
+        };
+    }
+};
+
+const IntegerPublicationOperationCoverageForTest = struct {
+    observed_allocation: bool = false,
+    observed_resize: bool = false,
+    observed_remap: bool = false,
+    rejected_allocation: bool = false,
+    rejected_resize: bool = false,
+    rejected_remap: bool = false,
+
+    fn merge(
+        self: *IntegerPublicationOperationCoverageForTest,
+        additional: IntegerPublicationOperationCoverageForTest,
+    ) void {
+        self.observed_allocation =
+            self.observed_allocation or additional.observed_allocation;
+        self.observed_resize =
+            self.observed_resize or additional.observed_resize;
+        self.observed_remap =
+            self.observed_remap or additional.observed_remap;
+        self.rejected_allocation =
+            self.rejected_allocation or additional.rejected_allocation;
+        self.rejected_resize =
+            self.rejected_resize or additional.rejected_resize;
+        self.rejected_remap =
+            self.rejected_remap or additional.rejected_remap;
+    }
+
+    fn expectEveryObservedOperationRejected(
+        self: IntegerPublicationOperationCoverageForTest,
+    ) !void {
+        try std.testing.expect(
+            !self.observed_allocation or self.rejected_allocation,
+        );
+        try std.testing.expect(
+            !self.observed_resize or self.rejected_resize,
+        );
+        try std.testing.expect(
+            !self.observed_remap or self.rejected_remap,
+        );
+    }
+};
+
+const IntegerPublicationObservationForTest = struct {
+    snapshot: AllocationProbe.Snapshot,
+    injected_rejection_count: usize,
+    growth_event_count: usize,
+    operation_coverage: IntegerPublicationOperationCoverageForTest,
+};
+
+const IntegerPublicationDecisionResultForTest = struct {
+    failable_operation_count: usize,
+    injected_rejection_count: usize,
+    growth_event_count: usize,
+    publication_succeeded: bool,
+    forced_growth_relocation: bool,
+    operation_coverage: IntegerPublicationOperationCoverageForTest,
+};
+
+const IntegerPublicationExplorationSummaryForTest = struct {
+    script_count: usize = 0,
+    saw_baseline_success: bool = false,
+    saw_absorbed_rejection: bool = false,
+    saw_rolled_back_rejection: bool = false,
+    saw_multiple_rejection_script: bool = false,
+    saw_growth_event: bool = false,
+    saw_forced_growth_relocation: bool = false,
+    operation_coverage: IntegerPublicationOperationCoverageForTest = .{},
+};
+
+fn inspectIntegerPublicationObservationForTest(
+    allocation_probe: *const AllocationProbe,
+    decision_prefix: []const AllocationProbe.Decision,
+) !IntegerPublicationObservationForTest {
+    const snapshot = allocation_probe.snapshot();
+    if (snapshot.entry_attempt_count >
+        INTEGER_PUBLICATION_MAX_OPERATION_COUNT_FOR_TEST or
+        snapshot.failable_operation_attempt_count >
+            INTEGER_PUBLICATION_MAX_OPERATION_COUNT_FOR_TEST)
+    {
+        return error.ExpectedBoundedIntegerPublicationOperationCount;
+    }
+    if (snapshot.trace_truncated) {
+        return error.IntegerPublicationOperationTraceTruncated;
+    }
+    try std.testing.expectEqual(
+        snapshot.entry_attempt_count,
+        snapshot.trace_recorded_entry_count,
+    );
+    try std.testing.expectEqual(
+        decision_prefix.len,
+        snapshot.decision_prefix_consumed_count,
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        snapshot.unused_decision_count,
+    );
+
+    var expected_rejection_count: usize = 0;
+    for (decision_prefix) |decision| {
+        if (decision == .reject) expected_rejection_count += 1;
+    }
+
+    var injected_rejection_count: usize = 0;
+    var failable_operation_count: usize = 0;
+    var growth_event_count: usize = 0;
+    var operation_coverage: IntegerPublicationOperationCoverageForTest = .{};
+    for (allocation_probe.operationTrace()) |entry| {
+        const failable_operation_index = failable_operation_count;
+        switch (entry.kind) {
+            .allocation => {
+                operation_coverage.observed_allocation = true;
+                failable_operation_count += 1;
+            },
+            .resize => {
+                operation_coverage.observed_resize = true;
+                failable_operation_count += 1;
+                growth_event_count += 1;
+            },
+            .remap => {
+                operation_coverage.observed_remap = true;
+                failable_operation_count += 1;
+                growth_event_count += 1;
+            },
+            .free => continue,
+        }
+
+        if (failable_operation_index < decision_prefix.len) {
+            const decision = decision_prefix[failable_operation_index];
+            try std.testing.expectEqual(
+                decision == .reject,
+                entry.outcome == .injected_rejection,
+            );
+        } else {
+            try std.testing.expect(
+                entry.outcome != .injected_rejection,
+            );
+        }
+        if (entry.outcome != .injected_rejection) continue;
+
+        injected_rejection_count += 1;
+        switch (entry.kind) {
+            .allocation => operation_coverage.rejected_allocation = true,
+            .resize => operation_coverage.rejected_resize = true,
+            .remap => operation_coverage.rejected_remap = true,
+            .free => unreachable,
+        }
+    }
+    try std.testing.expectEqual(
+        snapshot.failable_operation_attempt_count,
+        failable_operation_count,
+    );
+    try std.testing.expectEqual(
+        expected_rejection_count,
+        injected_rejection_count,
+    );
+    try std.testing.expectEqual(
+        expected_rejection_count != 0,
+        snapshot.injected_failure,
+    );
+    if (growth_event_count >
+        INTEGER_PUBLICATION_MAX_GROWTH_EVENT_COUNT_FOR_TEST)
+    {
+        return error.ExpectedBoundedIntegerPublicationGrowthEventCount;
+    }
+
+    return .{
+        .snapshot = snapshot,
+        .injected_rejection_count = injected_rejection_count,
+        .growth_event_count = growth_event_count,
+        .operation_coverage = operation_coverage,
+    };
+}
+
+fn internIntegerPublicationFillerForTest(
+    interner: *ast.StringInterner,
+    filler_index: usize,
+) !ast.StringId {
+    var filler_name_buffer: [64]u8 = undefined;
+    const filler_name = try std.fmt.bufPrint(
+        &filler_name_buffer,
+        "__task474_integer_publication_filler_{d}",
+        .{filler_index},
+    );
+    if (interner.lookupExisting(filler_name) != null) {
+        return error.ExpectedUniqueIntegerPublicationFiller;
+    }
+    return try interner.intern(filler_name);
+}
+
+fn prepareIntegerPublicationBoundaryForTest(
+    store: *TypeStore,
+    interner: *ast.StringInterner,
+    boundary: IntegerPublicationBoundaryForTest,
+) !void {
+    const allocator = store.allocator;
+    switch (boundary) {
+        .first_publication => {},
+        .type_storage_growth => {
+            try interner.strings.ensureUnusedCapacity(allocator, 1);
+            try interner.map.ensureUnusedCapacity(1);
+            try store.name_to_type.ensureUnusedCapacity(1);
+            try fillTypeStoreCapacityForTest(store);
+            try std.testing.expectEqual(
+                store.types.capacity,
+                store.types.items.len,
+            );
+        },
+        .interner_string_storage_growth => {
+            try store.types.ensureUnusedCapacity(allocator, 1);
+            try store.name_to_type.ensureUnusedCapacity(1);
+            try interner.strings.ensureUnusedCapacity(allocator, 8);
+            const filler_count = interner.strings.capacity -
+                interner.strings.items.len;
+            try interner.map.ensureUnusedCapacity(
+                @intCast(filler_count + 1),
+            );
+            for (0..filler_count) |filler_index| {
+                _ = try internIntegerPublicationFillerForTest(
+                    interner,
+                    filler_index,
+                );
+            }
+            try std.testing.expectEqual(
+                interner.strings.capacity,
+                interner.strings.items.len,
+            );
+            try std.testing.expect(
+                interner.map.count() < interner.map.capacity(),
+            );
+        },
+        .interner_key_index_growth => {
+            try store.types.ensureUnusedCapacity(allocator, 1);
+            try store.name_to_type.ensureUnusedCapacity(1);
+            try interner.map.ensureUnusedCapacity(8);
+            const filler_count = @as(usize, interner.map.capacity()) -
+                @as(usize, interner.map.count());
+            try interner.strings.ensureUnusedCapacity(
+                allocator,
+                filler_count + 1,
+            );
+            for (0..filler_count) |filler_index| {
+                _ = try internIntegerPublicationFillerForTest(
+                    interner,
+                    filler_index,
+                );
+            }
+            try std.testing.expectEqual(
+                interner.map.capacity(),
+                interner.map.count(),
+            );
+            try std.testing.expect(
+                interner.strings.items.len < interner.strings.capacity,
+            );
+        },
+        .type_name_index_growth => {
+            try store.types.ensureUnusedCapacity(allocator, 1);
+            try store.name_to_type.ensureUnusedCapacity(8);
+            const filler_count = @as(usize, store.name_to_type.capacity()) -
+                @as(usize, store.name_to_type.count());
+            try interner.strings.ensureUnusedCapacity(
+                allocator,
+                filler_count + 1,
+            );
+            try interner.map.ensureUnusedCapacity(
+                @intCast(filler_count + 1),
+            );
+            for (0..filler_count) |filler_index| {
+                const filler_name_id =
+                    try internIntegerPublicationFillerForTest(
+                        interner,
+                        filler_index,
+                    );
+                try store.name_to_type.putNoClobber(
+                    filler_name_id,
+                    TypeStore.UNKNOWN,
+                );
+            }
+            try std.testing.expectEqual(
+                store.name_to_type.capacity(),
+                store.name_to_type.count(),
+            );
+            try std.testing.expect(
+                interner.strings.items.len < interner.strings.capacity,
+            );
+            try std.testing.expect(
+                interner.map.count() < interner.map.capacity(),
+            );
+        },
+    }
+}
+
+fn expectCanonicalIntegerKeyIndexForTest(
+    store: *const TypeStore,
+    canonical_name: []const u8,
+    expected_type_id: TypeId,
+) !ast.StringId {
+    const canonical_name_id = store.interner.lookupExisting(
+        canonical_name,
+    ) orelse return error.ExpectedOwnedCanonicalIntegerName;
+    try std.testing.expectEqualStrings(
+        canonical_name,
+        store.interner.get(canonical_name_id),
+    );
+    try std.testing.expectEqual(
+        expected_type_id,
+        store.name_to_type.get(canonical_name_id) orelse
+            return error.ExpectedCanonicalIntegerNameIndexEntry,
+    );
+    return canonical_name_id;
+}
+
+fn expectPublishedCanonicalIntegerForTest(
+    store: *const TypeStore,
+    initial_snapshot: *const TypeStoreTransactionSnapshotForTest,
+    canonical_name: []const u8,
+    expected_int_type: Type.IntType,
+    expected_type_id: TypeId,
+    name_was_preinterned: bool,
+) !void {
+    try expectExactIntegerTypeForTest(
+        store,
+        expected_type_id,
+        expected_int_type,
+    );
+    _ = try expectCanonicalIntegerKeyIndexForTest(
+        store,
+        canonical_name,
+        expected_type_id,
+    );
+    try initial_snapshot.expectPrefixPreserved(store);
+    try std.testing.expectEqual(
+        initial_snapshot.types.len + 1,
+        store.types.items.len,
+    );
+    try std.testing.expectEqual(
+        initial_snapshot.names.len + 1,
+        store.name_to_type.count(),
+    );
+    const expected_interner_growth: usize =
+        if (name_was_preinterned) 0 else 1;
+    try std.testing.expectEqual(
+        initial_snapshot.interner_string_count + expected_interner_growth,
+        store.interner.strings.items.len,
+    );
+    try std.testing.expectEqual(
+        initial_snapshot.interner_map_count + expected_interner_growth,
+        store.interner.map.count(),
+    );
+}
+
+fn expectAllocationFreeParserIntegerReplayForTest(
+    allocation_probe: *AllocationProbe,
+    checker: *TypeChecker,
+    type_expr: *const ast.TypeExpr,
+    expected_type_id: TypeId,
+    prior_identities: *const CanonicalIntegerIdentitySnapshotForTest,
+) !void {
+    allocation_probe.beginObservation(.{
+        .decision_prefix = &reject_first_allocation_probe_decision_for_test,
+    });
+    try std.testing.expectEqual(
+        expected_type_id,
+        try checker.resolveTypeExpr(type_expr),
+    );
+    try prior_identities.expectResolves(checker.store);
+    const replay_snapshot = allocation_probe.snapshot();
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        replay_snapshot.entry_attempt_count,
+    );
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        replay_snapshot.decision_prefix_consumed_count,
+    );
+    try std.testing.expectEqual(
+        reject_first_allocation_probe_decision_for_test.len,
+        replay_snapshot.unused_decision_count,
+    );
+    try std.testing.expect(!replay_snapshot.injected_failure);
+}
+
+fn integerPublicationDecisionResultForTest(
+    observation: IntegerPublicationObservationForTest,
+    publication_succeeded: bool,
+    forced_growth_relocation: bool,
+) IntegerPublicationDecisionResultForTest {
+    return .{
+        .failable_operation_count = observation.snapshot.failable_operation_attempt_count,
+        .injected_rejection_count = observation.injected_rejection_count,
+        .growth_event_count = observation.growth_event_count,
+        .publication_succeeded = publication_succeeded,
+        .forced_growth_relocation = forced_growth_relocation,
+        .operation_coverage = observation.operation_coverage,
+    };
+}
+
+fn exerciseDirectIntegerPublicationDecisionScriptForTest(
+    path: IntegerPublicationPathForTest,
+    decision_prefix: []const AllocationProbe.Decision,
+    trace_storage: []AllocationProbe.TraceEntry,
+) !IntegerPublicationDecisionResultForTest {
+    try std.testing.expect(!path.isParserVariable());
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    var decision_result: IntegerPublicationDecisionResultForTest = undefined;
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+
+        const boundary = path.boundary();
+        var target_starting_ordinal =
+            PREFERRED_INTEGER_PUBLICATION_ORDINAL_FOR_TEST;
+        if (boundary != .first_publication) {
+            const prior_identity = try publishAbsentIntegerTypeForTest(
+                &store,
+                target_starting_ordinal,
+            );
+            target_starting_ordinal =
+                integerTypeOrdinalForTest(prior_identity.int_type) + 1;
+        }
+        try prepareIntegerPublicationBoundaryForTest(
+            &store,
+            &interner,
+            boundary,
+        );
+
+        var prior_identities =
+            try CanonicalIntegerIdentitySnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+        defer prior_identities.deinit(std.testing.allocator);
+        const int_type = try absentIntegerTypeForTest(
+            &store,
+            target_starting_ordinal,
+        );
+        var name_buffer: [6]u8 = undefined;
+        const name = try canonicalIntegerNameForTest(
+            &name_buffer,
+            int_type,
+        );
+        var initial_snapshot =
+            try TypeStoreTransactionSnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+        defer initial_snapshot.deinit(std.testing.allocator);
+        const initial_balance = allocation_probe.balance();
+
+        allocation_probe.beginObservation(.{
+            .decision_prefix = decision_prefix,
+            .trace_storage = trace_storage,
+        });
+        const publication_result = resolveTypeNameDirectForTest(
+            &store,
+            name,
+        );
+        const observation =
+            try inspectIntegerPublicationObservationForTest(
+                &allocation_probe,
+                decision_prefix,
+            );
+        if (publication_result) |optional_type_id| {
+            const type_id = optional_type_id orelse
+                return error.ExpectedCanonicalIntegerType;
+            try expectPublishedCanonicalIntegerForTest(
+                &store,
+                &initial_snapshot,
+                name,
+                int_type,
+                type_id,
+                false,
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                int_type,
+                type_id,
+            );
+            decision_result = integerPublicationDecisionResultForTest(
+                observation,
+                true,
+                false,
+            );
+        } else |failure| {
+            if (failure != error.OutOfMemory) return failure;
+            try std.testing.expect(
+                observation.injected_rejection_count != 0,
+            );
+            try initial_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(
+                initial_balance,
+                allocation_probe.balance(),
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                null,
+                null,
+            );
+            try initial_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(
+                initial_balance,
+                allocation_probe.balance(),
+            );
+
+            allocation_probe.beginObservation(.{
+                .force_growth_relocation = true,
+            });
+            const type_id = (try resolveTypeNameDirectForTest(
+                &store,
+                name,
+            )) orelse return error.ExpectedCanonicalIntegerType;
+            const retry_snapshot = allocation_probe.snapshot();
+            try expectPublishedCanonicalIntegerForTest(
+                &store,
+                &initial_snapshot,
+                name,
+                int_type,
+                type_id,
+                false,
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                int_type,
+                type_id,
+            );
+            decision_result = integerPublicationDecisionResultForTest(
+                observation,
+                false,
+                retry_snapshot.forced_growth_rejection_count != 0,
+            );
+        }
+    }
+    try std.testing.expectEqual(
+        AllocationProbe.Balance{},
+        allocation_probe.balance(),
+    );
+    return decision_result;
+}
+
+fn exerciseParserIntegerPublicationDecisionScriptForTest(
+    path: IntegerPublicationPathForTest,
+    decision_prefix: []const AllocationProbe.Decision,
+    trace_storage: []AllocationProbe.TraceEntry,
+) !IntegerPublicationDecisionResultForTest {
+    try std.testing.expect(path.isParserVariable());
+    const target_int_type = try absentIntegerTypeInFreshStoreForTest(
+        PREFERRED_INTEGER_PUBLICATION_ORDINAL_FOR_TEST,
+    );
+    var target_name_buffer: [6]u8 = undefined;
+    const target_name = try canonicalIntegerNameForTest(
+        &target_name_buffer,
+        target_int_type,
+    );
+
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    var decision_result: IntegerPublicationDecisionResultForTest = undefined;
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var parser_arena = std.heap.ArenaAllocator.init(
+            std.testing.allocator,
+        );
+        defer parser_arena.deinit();
+        var parser = Parser.initWithSharedInterner(
+            parser_arena.allocator(),
+            target_name,
+            &interner,
+            0,
+        );
+        defer parser.deinit();
+        const type_expr = try parser.parseTypeExpr();
+        switch (type_expr.*) {
+            .variable => {},
+            else => return error.ExpectedParserClassifiedTypeVariable,
+        }
+
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+        const boundary = path.boundary();
+        if (boundary != .first_publication) {
+            _ = try publishAbsentIntegerTypeForTest(
+                &store,
+                integerTypeOrdinalForTest(target_int_type) + 1,
+            );
+        }
+        try prepareIntegerPublicationBoundaryForTest(
+            &store,
+            &interner,
+            boundary,
+        );
+
+        var graph = try scope_mod.ScopeGraph.init(
+            std.testing.allocator,
+        );
+        defer graph.deinit();
+        var checker = TypeChecker.initWithSharedStore(
+            allocator,
+            &store,
+            &interner,
+            &graph,
+        );
+        defer checker.deinit();
+        var prior_identities =
+            try CanonicalIntegerIdentitySnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+        defer prior_identities.deinit(std.testing.allocator);
+        var initial_snapshot =
+            try TypeStoreTransactionSnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+        defer initial_snapshot.deinit(std.testing.allocator);
+        const initial_type_variable_count =
+            checker.type_var_scope.count();
+        const initial_diagnostic_count = checker.errors.items.len;
+        const initial_balance = allocation_probe.balance();
+
+        allocation_probe.beginObservation(.{
+            .decision_prefix = decision_prefix,
+            .trace_storage = trace_storage,
+        });
+        const publication_result = checker.resolveTypeExpr(type_expr);
+        const observation =
+            try inspectIntegerPublicationObservationForTest(
+                &allocation_probe,
+                decision_prefix,
+            );
+        if (publication_result) |type_id| {
+            try expectPublishedCanonicalIntegerForTest(
+                &store,
+                &initial_snapshot,
+                target_name,
+                target_int_type,
+                type_id,
+                true,
+            );
+            try std.testing.expectEqual(
+                initial_type_variable_count,
+                checker.type_var_scope.count(),
+            );
+            try std.testing.expectEqual(
+                initial_diagnostic_count,
+                checker.errors.items.len,
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                target_int_type,
+                type_id,
+            );
+            try expectAllocationFreeParserIntegerReplayForTest(
+                &allocation_probe,
+                &checker,
+                type_expr,
+                type_id,
+                &prior_identities,
+            );
+            decision_result = integerPublicationDecisionResultForTest(
+                observation,
+                true,
+                false,
+            );
+        } else |failure| {
+            if (failure != error.OutOfMemory) return failure;
+            try std.testing.expect(
+                observation.injected_rejection_count != 0,
+            );
+            try initial_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(
+                initial_balance,
+                allocation_probe.balance(),
+            );
+            try std.testing.expectEqual(
+                initial_type_variable_count,
+                checker.type_var_scope.count(),
+            );
+            try std.testing.expectEqual(
+                initial_diagnostic_count,
+                checker.errors.items.len,
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                null,
+                null,
+            );
+            try initial_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(
+                initial_balance,
+                allocation_probe.balance(),
+            );
+
+            allocation_probe.beginObservation(.{
+                .force_growth_relocation = true,
+            });
+            const type_id = try checker.resolveTypeExpr(type_expr);
+            const retry_snapshot = allocation_probe.snapshot();
+            try expectPublishedCanonicalIntegerForTest(
+                &store,
+                &initial_snapshot,
+                target_name,
+                target_int_type,
+                type_id,
+                true,
+            );
+            try std.testing.expectEqual(
+                initial_type_variable_count,
+                checker.type_var_scope.count(),
+            );
+            try std.testing.expectEqual(
+                initial_diagnostic_count,
+                checker.errors.items.len,
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                target_int_type,
+                type_id,
+            );
+            try expectAllocationFreeParserIntegerReplayForTest(
+                &allocation_probe,
+                &checker,
+                type_expr,
+                type_id,
+                &prior_identities,
+            );
+            decision_result = integerPublicationDecisionResultForTest(
+                observation,
+                false,
+                retry_snapshot.forced_growth_rejection_count != 0,
+            );
+        }
+    }
+    try std.testing.expectEqual(
+        AllocationProbe.Balance{},
+        allocation_probe.balance(),
+    );
+    return decision_result;
+}
+
+fn exerciseIntegerPublicationDecisionScriptForTest(
+    path: IntegerPublicationPathForTest,
+    decision_prefix: []const AllocationProbe.Decision,
+    trace_storage: []AllocationProbe.TraceEntry,
+) !IntegerPublicationDecisionResultForTest {
+    return if (path.isParserVariable())
+        exerciseParserIntegerPublicationDecisionScriptForTest(
+            path,
+            decision_prefix,
+            trace_storage,
+        )
+    else
+        exerciseDirectIntegerPublicationDecisionScriptForTest(
+            path,
+            decision_prefix,
+            trace_storage,
+        );
+}
+
+fn exploreIntegerPublicationDecisionScriptsForTest(
+    path: IntegerPublicationPathForTest,
+) !IntegerPublicationExplorationSummaryForTest {
+    var scripts: IntegerPublicationDecisionScriptSetForTest = .{};
+    try scripts.appendUnique(.{});
+    var next_script_index: usize = 0;
+    var summary: IntegerPublicationExplorationSummaryForTest = .{};
+
+    while (next_script_index < scripts.count) : (next_script_index += 1) {
+        const script = scripts.items[next_script_index];
+        var trace_storage: [INTEGER_PUBLICATION_MAX_OPERATION_COUNT_FOR_TEST]AllocationProbe.TraceEntry =
+            undefined;
+        const result =
+            try exerciseIntegerPublicationDecisionScriptForTest(
+                path,
+                script.slice(),
+                &trace_storage,
+            );
+        summary.operation_coverage.merge(result.operation_coverage);
+        summary.saw_growth_event =
+            summary.saw_growth_event or result.growth_event_count != 0;
+        summary.saw_forced_growth_relocation =
+            summary.saw_forced_growth_relocation or
+            result.forced_growth_relocation;
+        summary.saw_multiple_rejection_script =
+            summary.saw_multiple_rejection_script or
+            result.injected_rejection_count > 1;
+
+        if (result.injected_rejection_count == 0) {
+            try std.testing.expectEqual(@as(usize, 0), script.len);
+            try std.testing.expect(result.publication_succeeded);
+            summary.saw_baseline_success = true;
+        } else if (result.publication_succeeded) {
+            summary.saw_absorbed_rejection = true;
+        } else {
+            summary.saw_rolled_back_rejection = true;
+        }
+
+        if (!result.publication_succeeded) continue;
+        for (
+            script.len..result.failable_operation_count,
+        ) |rejection_index| {
+            var candidate: IntegerPublicationDecisionScriptForTest = .{};
+            candidate.len = rejection_index + 1;
+            if (script.len != 0) {
+                @memcpy(
+                    candidate.decisions[0..script.len],
+                    script.decisions[0..script.len],
+                );
+            }
+            @memset(
+                candidate.decisions[script.len..rejection_index],
+                .pass,
+            );
+            candidate.decisions[rejection_index] = .reject;
+            try scripts.appendUnique(candidate);
+        }
+    }
+
+    summary.script_count = scripts.count;
+    return summary;
+}
+
+test "P0-07 task 474 builtin integer spellings and aliases retain their declared IDs" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+
+    const expectations = [_]struct {
+        name: []const u8,
+        int_type: Type.IntType,
+        type_id: TypeId,
+    }{
+        .{ .name = "i8", .int_type = .{ .signedness = .signed, .bits = 8 }, .type_id = TypeStore.I8 },
+        .{ .name = "i16", .int_type = .{ .signedness = .signed, .bits = 16 }, .type_id = TypeStore.I16 },
+        .{ .name = "i32", .int_type = .{ .signedness = .signed, .bits = 32 }, .type_id = TypeStore.I32 },
+        .{ .name = "i64", .int_type = .{ .signedness = .signed, .bits = 64 }, .type_id = TypeStore.I64 },
+        .{ .name = "i128", .int_type = .{ .signedness = .signed, .bits = 128 }, .type_id = TypeStore.I128 },
+        .{ .name = "u8", .int_type = .{ .signedness = .unsigned, .bits = 8 }, .type_id = TypeStore.U8 },
+        .{ .name = "u16", .int_type = .{ .signedness = .unsigned, .bits = 16 }, .type_id = TypeStore.U16 },
+        .{ .name = "u32", .int_type = .{ .signedness = .unsigned, .bits = 32 }, .type_id = TypeStore.U32 },
+        .{ .name = "u64", .int_type = .{ .signedness = .unsigned, .bits = 64 }, .type_id = TypeStore.U64 },
+        .{ .name = "u128", .int_type = .{ .signedness = .unsigned, .bits = 128 }, .type_id = TypeStore.U128 },
+        .{ .name = "usize", .int_type = .{ .signedness = .unsigned, .bits = 64 }, .type_id = TypeStore.USIZE },
+        .{ .name = "isize", .int_type = .{ .signedness = .signed, .bits = 64 }, .type_id = TypeStore.ISIZE },
+    };
+
+    for (expectations) |expectation| {
+        const resolved_type_id = (try resolveTypeNameDirectForTest(
+            &store,
+            expectation.name,
+        )) orelse return error.ExpectedBuiltinIntegerType;
+        try std.testing.expectEqual(expectation.type_id, resolved_type_id);
+        try expectExactIntegerTypeForTest(&store, resolved_type_id, expectation.int_type);
+    }
+}
+
+test "P0-07 task 474 bounded addType samples reuse canonical integer identities" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+
+    const samples = [_]Type.IntType{
+        .{ .signedness = .unsigned, .bits = 0 },
+        .{ .signedness = .signed, .bits = 0 },
+        .{ .signedness = .unsigned, .bits = 1 },
+        .{ .signedness = .signed, .bits = 1 },
+        .{ .signedness = .unsigned, .bits = 64 },
+        .{ .signedness = .signed, .bits = 64 },
+        .{ .signedness = .unsigned, .bits = 65_535 },
+        .{ .signedness = .signed, .bits = 65_535 },
+    };
+
+    for (samples) |int_type| {
+        var name_buffer: [6]u8 = undefined;
+        const name = try canonicalIntegerNameForTest(&name_buffer, int_type);
+        const resolved_type_id = (try resolveTypeNameDirectForTest(&store, name)) orelse
+            return error.ExpectedCanonicalIntegerType;
+        try expectExactIntegerTypeForTest(&store, resolved_type_id, int_type);
+        try std.testing.expectEqual(
+            resolved_type_id,
+            try store.addType(.{ .int = int_type }),
+        );
+    }
+}
+
+const INTEGER_PUBLICATION_OPERATION_COEFFICIENT_FOR_TEST = 8;
+const INTEGER_PUBLICATION_REQUEST_BYTE_COEFFICIENT_FOR_TEST = 2048;
+const INTEGER_PUBLICATION_LARGEST_REQUEST_COEFFICIENT_FOR_TEST = 256;
+const INTEGER_PUBLICATION_RETAINED_ALLOCATION_COEFFICIENT_FOR_TEST = 2;
+const INTEGER_PUBLICATION_RETAINED_BYTE_COEFFICIENT_FOR_TEST = 1024;
+const INTEGER_PUBLICATION_FIXED_OPERATION_ALLOWANCE_FOR_TEST =
+    @bitSizeOf(usize) * 64;
+const INTEGER_PUBLICATION_FIXED_BYTE_ALLOWANCE_FOR_TEST = 1024 * 1024;
+
+fn integerPublicationAffineCeilingForTest(
+    descriptor_count: usize,
+    coefficient: usize,
+    fixed_allowance: usize,
+) !usize {
+    return std.math.add(
+        usize,
+        std.math.mul(
+            usize,
+            descriptor_count,
+            coefficient,
+        ) catch return error.IntegerPublicationAffineBoundOverflow,
+        fixed_allowance,
+    ) catch return error.IntegerPublicationAffineBoundOverflow;
+}
+
+/// Wall-clock ceiling for the full 131,072-name canonical sweep.
+///
+/// The affine ceilings below bound *allocator* work, and a dedup hit allocates
+/// nothing -- so publishing every descriptor through a linear-scan dedup stays
+/// comfortably inside them while costing Sigma-k comparisons over a growing
+/// array, on the order of 10^9 for this domain. The probe is blind to that by
+/// construction, and without this budget the only symptom is the containment
+/// harness's generic timeout, which is indistinguishable from a hang.
+///
+/// This is a shape check, not a benchmark. A linear publication path finishes
+/// this sweep in well under a second; a quadratic one takes minutes. The budget
+/// sits ~2 orders of magnitude above the former and ~1 below the latter, so it
+/// separates the two without being sensitive to machine speed or load.
+const INTEGER_DOMAIN_SWEEP_NANOSECOND_BUDGET_FOR_TEST: u64 = 30 * std.time.ns_per_s;
+
+fn exerciseCanonicalIntegerDomainForTest() !void {
+    // `.awake` is the monotonic clock, so a suspended machine cannot inflate
+    // the measurement into a false budget failure.
+    const sweep_clock = std.Options.debug_io;
+    const sweep_started_at = std.Io.Clock.Timestamp.now(sweep_clock, .awake);
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+
+        const initial_type_count = store.types.items.len;
+        const initial_next_var = store.next_var;
+        var initial_descriptors = try InitialIntegerDescriptorSetForTest.capture(
+            std.testing.allocator,
+            &store,
+        );
+        defer initial_descriptors.deinit(std.testing.allocator);
+
+        const resolved_type_ids = try std.testing.allocator.alloc(
+            TypeId,
+            INTEGER_TYPE_DOMAIN_COUNT,
+        );
+        defer std.testing.allocator.free(resolved_type_ids);
+        var descriptor_by_type_id = std.AutoHashMap(
+            TypeId,
+            Type.IntType,
+        ).init(std.testing.allocator);
+        defer descriptor_by_type_id.deinit();
+        try descriptor_by_type_id.ensureTotalCapacity(
+            @intCast(INTEGER_TYPE_DOMAIN_COUNT),
+        );
+
+        const newly_published_descriptor_count =
+            INTEGER_TYPE_DOMAIN_COUNT - initial_descriptors.uniqueCount();
+        const expected_final_type_count =
+            initial_type_count + newly_published_descriptor_count;
+        const prepublication_balance = allocation_probe.balance();
+        allocation_probe.beginObservation(.{});
+
+        for (resolved_type_ids, 0..) |*resolved_type_id, ordinal| {
+            const int_type = canonicalIntegerTypeForTest(ordinal);
+            var name_buffer: [6]u8 = undefined;
+            const name = try canonicalIntegerNameForTest(&name_buffer, int_type);
+            resolved_type_id.* = (try resolveTypeNameDirectForTest(&store, name)) orelse
+                return error.ExpectedCanonicalIntegerType;
+            try expectExactIntegerTypeForTest(&store, resolved_type_id.*, int_type);
+
+            const identity = try descriptor_by_type_id.getOrPut(resolved_type_id.*);
+            if (identity.found_existing) {
+                try std.testing.expectEqual(int_type, identity.value_ptr.*);
+                return error.DifferentIntegerDescriptorsShareTypeId;
+            }
+            identity.value_ptr.* = int_type;
+        }
+
+        try std.testing.expectEqual(
+            INTEGER_TYPE_DOMAIN_COUNT,
+            descriptor_by_type_id.count(),
+        );
+        try std.testing.expectEqual(
+            expected_final_type_count,
+            store.types.items.len,
+        );
+        try std.testing.expectEqual(initial_next_var, store.next_var);
+
+        const publication_snapshot = allocation_probe.snapshot();
+        const canonical_balance = allocation_probe.balance();
+        if (canonical_balance.allocation_count <
+            prepublication_balance.allocation_count or
+            canonical_balance.byte_count < prepublication_balance.byte_count)
+        {
+            return error.ExpectedCanonicalIntegerPublicationGrowth;
+        }
+        const retained_allocation_growth =
+            canonical_balance.allocation_count -
+            prepublication_balance.allocation_count;
+        const retained_byte_growth = canonical_balance.byte_count -
+            prepublication_balance.byte_count;
+        // Every ceiling is derived only from the number of descriptors that the
+        // resolver must publish and a fixed allowance. Observed work and retained
+        // growth are outputs checked against these affine limits; neither can
+        // inflate its own limit. The coefficients intentionally leave room for
+        // representation changes and geometric index growth while still rejecting
+        // quadratic publication *allocation* or storage. They cannot see
+        // quadratic *comparison* work: a dedup hit allocates nothing, so a
+        // linear-scan publication path stays inside every ceiling here. That
+        // shape is caught by the wall-clock budget asserted at the end of this
+        // sweep instead.
+        const publication_operation_ceiling =
+            try integerPublicationAffineCeilingForTest(
+                newly_published_descriptor_count,
+                INTEGER_PUBLICATION_OPERATION_COEFFICIENT_FOR_TEST,
+                INTEGER_PUBLICATION_FIXED_OPERATION_ALLOWANCE_FOR_TEST,
+            );
+        const publication_request_byte_ceiling =
+            try integerPublicationAffineCeilingForTest(
+                newly_published_descriptor_count,
+                INTEGER_PUBLICATION_REQUEST_BYTE_COEFFICIENT_FOR_TEST,
+                INTEGER_PUBLICATION_FIXED_BYTE_ALLOWANCE_FOR_TEST,
+            );
+        const publication_largest_request_ceiling =
+            try integerPublicationAffineCeilingForTest(
+                newly_published_descriptor_count,
+                INTEGER_PUBLICATION_LARGEST_REQUEST_COEFFICIENT_FOR_TEST,
+                INTEGER_PUBLICATION_FIXED_BYTE_ALLOWANCE_FOR_TEST,
+            );
+        const retained_allocation_ceiling =
+            try integerPublicationAffineCeilingForTest(
+                newly_published_descriptor_count,
+                INTEGER_PUBLICATION_RETAINED_ALLOCATION_COEFFICIENT_FOR_TEST,
+                INTEGER_PUBLICATION_FIXED_OPERATION_ALLOWANCE_FOR_TEST,
+            );
+        const retained_byte_ceiling =
+            try integerPublicationAffineCeilingForTest(
+                newly_published_descriptor_count,
+                INTEGER_PUBLICATION_RETAINED_BYTE_COEFFICIENT_FOR_TEST,
+                INTEGER_PUBLICATION_FIXED_BYTE_ALLOWANCE_FOR_TEST,
+            );
+
+        try std.testing.expect(
+            publication_snapshot.entry_attempt_count <=
+                publication_operation_ceiling,
+        );
+        try std.testing.expect(
+            publication_snapshot.allocation_request_byte_count <=
+                publication_request_byte_ceiling,
+        );
+        try std.testing.expect(
+            publication_snapshot.largest_allocation_request_bytes <=
+                publication_largest_request_ceiling,
+        );
+        try std.testing.expect(
+            retained_allocation_growth <= retained_allocation_ceiling,
+        );
+        try std.testing.expect(
+            retained_byte_growth <= retained_byte_ceiling,
+        );
+
+        const final_type_count = store.types.items.len;
+        const final_name_count = store.name_to_type.count();
+        const final_interner_string_count = store.interner.strings.items.len;
+        const final_interner_map_count = store.interner.map.count();
+        allocation_probe.beginObservation(.{
+            .decision_prefix = &reject_first_allocation_probe_decision_for_test,
+        });
+
+        for (resolved_type_ids, 0..) |resolved_type_id, ordinal| {
+            const int_type = canonicalIntegerTypeForTest(ordinal);
+            var name_buffer: [6]u8 = undefined;
+            const name = try canonicalIntegerNameForTest(&name_buffer, int_type);
+            const repeated_type_id = (try resolveTypeNameDirectForTest(&store, name)) orelse
+                return error.ExpectedCanonicalIntegerType;
+            try std.testing.expectEqual(resolved_type_id, repeated_type_id);
+            try expectExactIntegerTypeForTest(&store, repeated_type_id, int_type);
+        }
+
+        const replay_snapshot = allocation_probe.snapshot();
+        try std.testing.expectEqual(
+            @as(usize, 0),
+            replay_snapshot.entry_attempt_count,
+        );
+        try std.testing.expectEqual(
+            @as(usize, 0),
+            replay_snapshot.decision_prefix_consumed_count,
+        );
+        try std.testing.expectEqual(
+            reject_first_allocation_probe_decision_for_test.len,
+            replay_snapshot.unused_decision_count,
+        );
+        try std.testing.expect(!replay_snapshot.injected_failure);
+        try std.testing.expectEqual(final_type_count, store.types.items.len);
+        try std.testing.expectEqual(final_name_count, store.name_to_type.count());
+        try std.testing.expectEqual(
+            final_interner_string_count,
+            store.interner.strings.items.len,
+        );
+        try std.testing.expectEqual(
+            final_interner_map_count,
+            store.interner.map.count(),
+        );
+        try std.testing.expectEqual(initial_next_var, store.next_var);
+        try std.testing.expectEqual(canonical_balance, allocation_probe.balance());
+    }
+    try std.testing.expectEqual(AllocationProbe.Balance{}, allocation_probe.balance());
+
+    const sweep_duration = sweep_started_at.durationTo(
+        std.Io.Clock.Timestamp.now(sweep_clock, .awake),
+    );
+    const sweep_nanoseconds: u64 = @intCast(@max(sweep_duration.raw.nanoseconds, 0));
+    if (sweep_nanoseconds > INTEGER_DOMAIN_SWEEP_NANOSECOND_BUDGET_FOR_TEST) {
+        std.debug.print(
+            "canonical integer domain sweep took {d} ms, budget {d} ms; " ++
+                "publication is not linear in the number of descriptors\n",
+            .{
+                sweep_nanoseconds / std.time.ns_per_ms,
+                INTEGER_DOMAIN_SWEEP_NANOSECOND_BUDGET_FOR_TEST / std.time.ns_per_ms,
+            },
+        );
+        return error.CanonicalIntegerDomainSweepExceededTimeBudget;
+    }
+}
+
+const canonical_integer_domain_child_label =
+    "P0-07 task 474 child canonical integer domain resolves uniquely";
+
+test "P0-07 task 474 child canonical integer domain resolves uniquely" {
+    const child_name = test_child_process.exactTestName(
+        @This(),
+        canonical_integer_domain_child_label,
+    );
+    try test_child_process.requireExactChild(child_name);
+    try exerciseCanonicalIntegerDomainForTest();
+}
+
+test "P0-07 task 474 canonical integer domain is linear and stable in a fresh image" {
+    try test_child_process.expectCompletedPass(
+        std.testing.allocator,
+        test_child_process.exactTestName(
+            @This(),
+            canonical_integer_domain_child_label,
+        ),
+        .{ .timeout = .fromSeconds(120) },
+    );
+}
+
+const ZeroWidthIntegerLiteralScenarioForTest = struct {
+    int_type: Type.IntType,
+    value: i64,
+    should_adopt: bool,
+};
+
+fn exerciseZeroWidthIntegerLiteralAdoptionForTest(
+    scenario: ZeroWidthIntegerLiteralScenarioForTest,
+) !void {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var store = try TypeStore.init(std.testing.allocator, &interner);
+    defer store.deinit();
+    const expected_type_id = try store.addType(.{
+        .int = scenario.int_type,
+    });
+    var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+    var checker = TypeChecker.initWithSharedStore(
+        std.testing.allocator,
+        &store,
+        &interner,
+        &graph,
+    );
+    defer checker.deinit();
+
+    const magnitude = ast.Expr{ .int_literal = .{
+        .meta = testNodeMeta(),
+        .value = if (scenario.value < 0) -scenario.value else scenario.value,
+    } };
+    const expression = if (scenario.value < 0)
+        ast.Expr{ .unary_op = .{
+            .meta = testNodeMeta(),
+            .op = .negate,
+            .operand = &magnitude,
+        } }
+    else
+        magnitude;
+
+    switch (try checker.classifyArgLiteralAdoption(
+        &expression,
+        expected_type_id,
+    )) {
+        .adopts => {
+            if (!scenario.should_adopt) {
+                return error.ExpectedZeroWidthIntegerLiteralOverflow;
+            }
+        },
+        .overflow => |overflow| {
+            if (scenario.should_adopt) {
+                return error.ExpectedZeroWidthIntegerLiteralAdoption;
+            }
+            try std.testing.expectEqual(scenario.value, overflow.value);
+            try std.testing.expectEqual(expected_type_id, overflow.expected);
+        },
+        .not_a_literal => return error.ExpectedZeroWidthIntegerLiteralClassification,
+    }
+}
+
+const unsigned_zero_width_zero_literal_child_label =
+    "P0-07 task 474 child u0 zero literal adopts";
+const unsigned_zero_width_one_literal_child_label =
+    "P0-07 task 474 child u0 one literal overflows";
+const unsigned_zero_width_negative_one_literal_child_label =
+    "P0-07 task 474 child u0 negative one literal overflows";
+const signed_zero_width_zero_literal_child_label =
+    "P0-07 task 474 child i0 zero literal adopts";
+const signed_zero_width_one_literal_child_label =
+    "P0-07 task 474 child i0 one literal overflows";
+const signed_zero_width_negative_one_literal_child_label =
+    "P0-07 task 474 child i0 negative one literal overflows";
+
+test "P0-07 task 474 child u0 zero literal adopts" {
+    const child_name = test_child_process.exactTestName(
+        @This(),
+        unsigned_zero_width_zero_literal_child_label,
+    );
+    try test_child_process.requireExactChild(child_name);
+    try exerciseZeroWidthIntegerLiteralAdoptionForTest(.{
+        .int_type = .{ .signedness = .unsigned, .bits = 0 },
+        .value = 0,
+        .should_adopt = true,
+    });
+}
+
+test "P0-07 task 474 u0 zero literal adopts in isolation" {
+    try test_child_process.expectCompletedPass(
+        std.testing.allocator,
+        test_child_process.exactTestName(@This(), unsigned_zero_width_zero_literal_child_label),
+        .{},
+    );
+}
+
+test "P0-07 task 474 child u0 one literal overflows" {
+    const child_name = test_child_process.exactTestName(
+        @This(),
+        unsigned_zero_width_one_literal_child_label,
+    );
+    try test_child_process.requireExactChild(child_name);
+    try exerciseZeroWidthIntegerLiteralAdoptionForTest(.{
+        .int_type = .{ .signedness = .unsigned, .bits = 0 },
+        .value = 1,
+        .should_adopt = false,
+    });
+}
+
+test "P0-07 task 474 u0 one literal overflows in isolation" {
+    try test_child_process.expectCompletedPass(
+        std.testing.allocator,
+        test_child_process.exactTestName(@This(), unsigned_zero_width_one_literal_child_label),
+        .{},
+    );
+}
+
+test "P0-07 task 474 child u0 negative one literal overflows" {
+    const child_name = test_child_process.exactTestName(
+        @This(),
+        unsigned_zero_width_negative_one_literal_child_label,
+    );
+    try test_child_process.requireExactChild(child_name);
+    try exerciseZeroWidthIntegerLiteralAdoptionForTest(.{
+        .int_type = .{ .signedness = .unsigned, .bits = 0 },
+        .value = -1,
+        .should_adopt = false,
+    });
+}
+
+test "P0-07 task 474 u0 negative one literal overflows in isolation" {
+    try test_child_process.expectCompletedPass(
+        std.testing.allocator,
+        test_child_process.exactTestName(
+            @This(),
+            unsigned_zero_width_negative_one_literal_child_label,
+        ),
+        .{},
+    );
+}
+
+test "P0-07 task 474 child i0 zero literal adopts" {
+    const child_name = test_child_process.exactTestName(
+        @This(),
+        signed_zero_width_zero_literal_child_label,
+    );
+    try test_child_process.requireExactChild(child_name);
+    try exerciseZeroWidthIntegerLiteralAdoptionForTest(.{
+        .int_type = .{ .signedness = .signed, .bits = 0 },
+        .value = 0,
+        .should_adopt = true,
+    });
+}
+
+test "P0-07 task 474 i0 zero literal adopts in isolation" {
+    try test_child_process.expectCompletedPass(
+        std.testing.allocator,
+        test_child_process.exactTestName(@This(), signed_zero_width_zero_literal_child_label),
+        .{},
+    );
+}
+
+test "P0-07 task 474 child i0 one literal overflows" {
+    const child_name = test_child_process.exactTestName(
+        @This(),
+        signed_zero_width_one_literal_child_label,
+    );
+    try test_child_process.requireExactChild(child_name);
+    try exerciseZeroWidthIntegerLiteralAdoptionForTest(.{
+        .int_type = .{ .signedness = .signed, .bits = 0 },
+        .value = 1,
+        .should_adopt = false,
+    });
+}
+
+test "P0-07 task 474 i0 one literal overflows in isolation" {
+    try test_child_process.expectCompletedPass(
+        std.testing.allocator,
+        test_child_process.exactTestName(@This(), signed_zero_width_one_literal_child_label),
+        .{},
+    );
+}
+
+test "P0-07 task 474 child i0 negative one literal overflows" {
+    const child_name = test_child_process.exactTestName(
+        @This(),
+        signed_zero_width_negative_one_literal_child_label,
+    );
+    try test_child_process.requireExactChild(child_name);
+    try exerciseZeroWidthIntegerLiteralAdoptionForTest(.{
+        .int_type = .{ .signedness = .signed, .bits = 0 },
+        .value = -1,
+        .should_adopt = false,
+    });
+}
+
+test "P0-07 task 474 i0 negative one literal overflows in isolation" {
+    try test_child_process.expectCompletedPass(
+        std.testing.allocator,
+        test_child_process.exactTestName(
+            @This(),
+            signed_zero_width_negative_one_literal_child_label,
+        ),
+        .{},
+    );
+}
+
+test "P0-07 task 474 resolver owns canonical spelling independently of caller storage" {
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+
+        const expected_int_type = try absentIntegerTypeForTest(
+            &store,
+            PREFERRED_INTEGER_PUBLICATION_ORDINAL_FOR_TEST,
+        );
+        var mutable_name_buffer: [6]u8 = undefined;
+        const mutable_name = try canonicalIntegerNameForTest(
+            &mutable_name_buffer,
+            expected_int_type,
+        );
+        const mutable_name_length = mutable_name.len;
+        const resolved_type_id = (try resolveTypeNameDirectForTest(
+            &store,
+            mutable_name,
+        )) orelse return error.ExpectedCanonicalIntegerType;
+        try expectExactIntegerTypeForTest(
+            &store,
+            resolved_type_id,
+            expected_int_type,
+        );
+        var canonical_name_buffer: [6]u8 = undefined;
+        const canonical_name = try canonicalIntegerNameForTest(
+            &canonical_name_buffer,
+            expected_int_type,
+        );
+        const canonical_name_id = try expectCanonicalIntegerKeyIndexForTest(
+            &store,
+            canonical_name,
+            resolved_type_id,
+        );
+
+        var canonical_snapshot = try TypeStoreTransactionSnapshotForTest.capture(
+            std.testing.allocator,
+            &store,
+        );
+        defer canonical_snapshot.deinit(std.testing.allocator);
+        const canonical_balance = allocation_probe.balance();
+        @memset(mutable_name_buffer[0..mutable_name_length], 'x');
+
+        allocation_probe.beginObservation(.{});
+        try std.testing.expect(
+            (try resolveTypeNameDirectForTest(
+                &store,
+                mutable_name_buffer[0..mutable_name_length],
+            )) == null,
+        );
+        try std.testing.expectEqual(
+            @as(usize, 0),
+            allocation_probe.snapshot().entry_attempt_count,
+        );
+        try canonical_snapshot.expectUnchanged(&store);
+        try std.testing.expectEqual(canonical_balance, allocation_probe.balance());
+
+        try std.testing.expectEqual(
+            canonical_name_id,
+            try expectCanonicalIntegerKeyIndexForTest(
+                &store,
+                canonical_name,
+                resolved_type_id,
+            ),
+        );
+        try std.testing.expectEqualStrings(
+            canonical_name,
+            store.interner.get(canonical_name_id),
+        );
+
+        allocation_probe.beginObservation(.{
+            .decision_prefix = &reject_first_allocation_probe_decision_for_test,
+        });
+        try std.testing.expectEqual(
+            canonical_name_id,
+            try expectCanonicalIntegerKeyIndexForTest(
+                &store,
+                canonical_name,
+                resolved_type_id,
+            ),
+        );
+        try std.testing.expectEqual(
+            resolved_type_id,
+            (try resolveTypeNameDirectForTest(&store, canonical_name)) orelse
+                return error.ExpectedCanonicalIntegerType,
+        );
+        try expectExactIntegerTypeForTest(
+            &store,
+            resolved_type_id,
+            expected_int_type,
+        );
+        const replay_snapshot = allocation_probe.snapshot();
+        try std.testing.expectEqual(
+            @as(usize, 0),
+            replay_snapshot.entry_attempt_count,
+        );
+        try std.testing.expectEqual(
+            @as(usize, 0),
+            replay_snapshot.decision_prefix_consumed_count,
+        );
+        try std.testing.expectEqual(
+            reject_first_allocation_probe_decision_for_test.len,
+            replay_snapshot.unused_decision_count,
+        );
+        try std.testing.expect(!replay_snapshot.injected_failure);
+        try canonical_snapshot.expectUnchanged(&store);
+        try std.testing.expectEqual(canonical_balance, allocation_probe.balance());
+        allocation_probe.beginObservation(.{});
+    }
+    try std.testing.expectEqual(AllocationProbe.Balance{}, allocation_probe.balance());
+}
+
+test "P0-07 task 474 growth relocation fallback preserves prior canonical identities" {
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+
+        const prior_int_type = try absentIntegerTypeForTest(
+            &store,
+            PREFERRED_INTEGER_PUBLICATION_ORDINAL_FOR_TEST,
+        );
+        var prior_name_buffer: [6]u8 = undefined;
+        const prior_name = try canonicalIntegerNameForTest(
+            &prior_name_buffer,
+            prior_int_type,
+        );
+        const prior_type_id = (try resolveTypeNameDirectForTest(
+            &store,
+            prior_name,
+        )) orelse return error.ExpectedCanonicalIntegerType;
+        try expectExactIntegerTypeForTest(&store, prior_type_id, prior_int_type);
+        try fillTypeStoreCapacityForTest(&store);
+
+        var prior_identities = try CanonicalIntegerIdentitySnapshotForTest.capture(
+            std.testing.allocator,
+            &store,
+        );
+        defer prior_identities.deinit(std.testing.allocator);
+        const new_int_type = try absentIntegerTypeForTest(
+            &store,
+            integerTypeOrdinalForTest(prior_int_type) + 1,
+        );
+        var new_name_buffer: [6]u8 = undefined;
+        const new_name = try canonicalIntegerNameForTest(
+            &new_name_buffer,
+            new_int_type,
+        );
+        var initial_snapshot = try TypeStoreTransactionSnapshotForTest.capture(
+            std.testing.allocator,
+            &store,
+        );
+        defer initial_snapshot.deinit(std.testing.allocator);
+
+        allocation_probe.beginObservation(.{
+            .force_growth_relocation = true,
+        });
+        const new_type_id = (try resolveTypeNameDirectForTest(
+            &store,
+            new_name,
+        )) orelse return error.ExpectedCanonicalIntegerType;
+        try expectExactIntegerTypeForTest(&store, new_type_id, new_int_type);
+        try std.testing.expect(allocation_probe.snapshot().forced_growth_rejection_count > 0);
+        try std.testing.expect(allocation_probe.snapshot().allocation_attempt_count > 0);
+        try initial_snapshot.expectPrefixPreserved(&store);
+        try std.testing.expectEqual(
+            initial_snapshot.types.len + 1,
+            store.types.items.len,
+        );
+        try expectAllocationFreeIntegerReplayForTest(
+            &allocation_probe,
+            &store,
+            &prior_identities,
+            new_int_type,
+            new_type_id,
+        );
+    }
+    try std.testing.expectEqual(AllocationProbe.Balance{}, allocation_probe.balance());
+}
+
+test "P0-07 task 474 every reachable publication rejection rolls back or completes transactionally" {
+    const paths = [_]IntegerPublicationPathForTest{
+        .direct_first_publication,
+        .direct_type_storage_growth,
+        .direct_interner_string_storage_growth,
+        .direct_interner_key_index_growth,
+        .direct_type_name_index_growth,
+        .parser_variable_first_publication,
+        .parser_variable_type_storage_growth,
+        .parser_variable_type_name_index_growth,
+    };
+
+    var combined_summary: IntegerPublicationExplorationSummaryForTest = .{};
+    for (paths) |path| {
+        const path_summary =
+            try exploreIntegerPublicationDecisionScriptsForTest(path);
+        // `> 1` alone leaves the exploration's actual cost unpinned. The BFS
+        // fans out one child script per remaining failable operation for every
+        // script that still succeeds, so the reachable set is the power set of
+        // rejection positions -- and the *more* fault-tolerant publication
+        // becomes, the closer it creeps to the 1024 cap, where the run dies on
+        // `ExpectedBoundedIntegerPublicationScriptCount` instead of reporting
+        // anything useful. Pinning a per-path ceiling well under the cap keeps
+        // the growth observable: crossing it is a signal that publication's
+        // failure surface changed shape, not a harness limit.
+        try std.testing.expect(path_summary.script_count > 1);
+        if (path_summary.script_count > INTEGER_PUBLICATION_EXPECTED_SCRIPTS_PER_PATH_FOR_TEST) {
+            std.debug.print(
+                "publication path explored {d} decision scripts, expected at most {d}\n",
+                .{
+                    path_summary.script_count,
+                    INTEGER_PUBLICATION_EXPECTED_SCRIPTS_PER_PATH_FOR_TEST,
+                },
+            );
+            return error.IntegerPublicationExplorationGrewUnexpectedly;
+        }
+        try std.testing.expect(path_summary.saw_baseline_success);
+        try std.testing.expect(path_summary.saw_rolled_back_rejection);
+        try std.testing.expect(
+            path_summary.operation_coverage.observed_allocation,
+        );
+        try path_summary.operation_coverage
+            .expectEveryObservedOperationRejected();
+
+        if (path.boundary() != .first_publication) {
+            try std.testing.expect(path_summary.saw_growth_event);
+            try std.testing.expect(
+                path_summary.saw_forced_growth_relocation,
+            );
+        }
+
+        combined_summary.script_count += path_summary.script_count;
+        combined_summary.saw_baseline_success =
+            combined_summary.saw_baseline_success or
+            path_summary.saw_baseline_success;
+        combined_summary.saw_absorbed_rejection =
+            combined_summary.saw_absorbed_rejection or
+            path_summary.saw_absorbed_rejection;
+        combined_summary.saw_rolled_back_rejection =
+            combined_summary.saw_rolled_back_rejection or
+            path_summary.saw_rolled_back_rejection;
+        combined_summary.saw_multiple_rejection_script =
+            combined_summary.saw_multiple_rejection_script or
+            path_summary.saw_multiple_rejection_script;
+        combined_summary.saw_growth_event =
+            combined_summary.saw_growth_event or
+            path_summary.saw_growth_event;
+        combined_summary.saw_forced_growth_relocation =
+            combined_summary.saw_forced_growth_relocation or
+            path_summary.saw_forced_growth_relocation;
+        combined_summary.operation_coverage.merge(
+            path_summary.operation_coverage,
+        );
+    }
+
+    try std.testing.expect(combined_summary.script_count > paths.len);
+    try std.testing.expect(combined_summary.saw_absorbed_rejection);
+    try std.testing.expect(combined_summary.saw_rolled_back_rejection);
+    try std.testing.expect(combined_summary.saw_multiple_rejection_script);
+    try std.testing.expect(combined_summary.saw_growth_event);
+    try std.testing.expect(combined_summary.saw_forced_growth_relocation);
+    try combined_summary.operation_coverage
+        .expectEveryObservedOperationRejected();
+}
+
+test "P0-07 task 474 preinserted integer identity resolves with publication disabled" {
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+
+        const expected_int_type = try absentIntegerTypeForTest(
+            &store,
+            PREFERRED_INTEGER_PUBLICATION_ORDINAL_FOR_TEST,
+        );
+        const expected_type_id = try store.addType(.{
+            .int = expected_int_type,
+        });
+        var initial_snapshot = try TypeStoreTransactionSnapshotForTest.capture(
+            std.testing.allocator,
+            &store,
+        );
+        defer initial_snapshot.deinit(std.testing.allocator);
+        const initial_balance = allocation_probe.balance();
+        var name_buffer: [6]u8 = undefined;
+        const name = try canonicalIntegerNameForTest(
+            &name_buffer,
+            expected_int_type,
+        );
+
+        allocation_probe.beginObservation(.{
+            .decision_prefix = &reject_first_allocation_probe_decision_for_test,
+        });
+        const resolved_type_id = (try resolveTypeNameDirectForTest(
+            &store,
+            name,
+        )) orelse return error.ExpectedCanonicalIntegerType;
+        try std.testing.expectEqual(expected_type_id, resolved_type_id);
+        try expectExactIntegerTypeForTest(
+            &store,
+            resolved_type_id,
+            expected_int_type,
+        );
+        try std.testing.expectEqual(@as(usize, 0), allocation_probe.snapshot().entry_attempt_count);
+        try std.testing.expect(!allocation_probe.snapshot().injected_failure);
+        try initial_snapshot.expectUnchanged(&store);
+        try std.testing.expectEqual(initial_balance, allocation_probe.balance());
+    }
+    try std.testing.expectEqual(AllocationProbe.Balance{}, allocation_probe.balance());
+}
+
+test "P0-07 task 474 direct resolver rejects noncanonical integer spellings without mutation" {
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+        var initial_snapshot = try TypeStoreTransactionSnapshotForTest.capture(
+            std.testing.allocator,
+            &store,
+        );
+        defer initial_snapshot.deinit(std.testing.allocator);
+        var prior_identities =
+            try CanonicalIntegerIdentitySnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+        defer prior_identities.deinit(std.testing.allocator);
+        const initial_balance = allocation_probe.balance();
+
+        for (rejected_canonical_integer_names_for_test) |rejected_name| {
+            allocation_probe.beginObservation(.{
+                .decision_prefix = &reject_first_allocation_probe_decision_for_test,
+            });
+            try std.testing.expect(
+                (try resolveTypeNameDirectForTest(
+                    &store,
+                    rejected_name,
+                )) == null,
+            );
+            const rejection_snapshot = allocation_probe.snapshot();
+            try std.testing.expectEqual(
+                @as(usize, 0),
+                rejection_snapshot.entry_attempt_count,
+            );
+            try std.testing.expectEqual(
+                @as(usize, 0),
+                rejection_snapshot.decision_prefix_consumed_count,
+            );
+            try std.testing.expectEqual(
+                reject_first_allocation_probe_decision_for_test.len,
+                rejection_snapshot.unused_decision_count,
+            );
+            try std.testing.expect(!rejection_snapshot.injected_failure);
+            try initial_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(
+                initial_balance,
+                allocation_probe.balance(),
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                null,
+                null,
+            );
+        }
+    }
+    try std.testing.expectEqual(
+        AllocationProbe.Balance{},
+        allocation_probe.balance(),
+    );
+}
+
+test "P0-07 task 474 rejected parser-shaped integer names preserve one shared store" {
+    var allocation_probe = AllocationProbe.init(std.testing.allocator);
+    {
+        const allocator = allocation_probe.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        var store = try TypeStore.init(allocator, &interner);
+        defer store.deinit();
+        var graph = try scope_mod.ScopeGraph.init(std.testing.allocator);
+        defer graph.deinit();
+        var checker = TypeChecker.initWithSharedStore(
+            std.testing.allocator,
+            &store,
+            &interner,
+            &graph,
+        );
+        defer checker.deinit();
+
+        var next_valid_ordinal = PREFERRED_INTEGER_PUBLICATION_ORDINAL_FOR_TEST;
+        for (rejected_canonical_integer_names_for_test) |rejected_name| {
+            var parser_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer parser_arena.deinit();
+            var parser = Parser.initWithSharedInterner(
+                parser_arena.allocator(),
+                rejected_name,
+                &interner,
+                0,
+            );
+            defer parser.deinit();
+            const type_expr = try parser.parseTypeExpr();
+            switch (type_expr.*) {
+                .variable => {},
+                else => return error.ExpectedParserClassifiedTypeVariable,
+            }
+
+            var prior_identities = try CanonicalIntegerIdentitySnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+            defer prior_identities.deinit(std.testing.allocator);
+            var initial_snapshot = try TypeStoreTransactionSnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+            defer initial_snapshot.deinit(std.testing.allocator);
+            const initial_balance = allocation_probe.balance();
+            const initial_type_variable_count = checker.type_var_scope.count();
+            const initial_diagnostic_count = checker.errors.items.len;
+            allocation_probe.beginObservation(.{});
+
+            try std.testing.expectEqual(
+                TypeStore.ERROR,
+                try checker.resolveTypeExpr(type_expr),
+            );
+            try initial_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(initial_balance, allocation_probe.balance());
+            try std.testing.expectEqual(
+                initial_type_variable_count,
+                checker.type_var_scope.count(),
+            );
+            try std.testing.expectEqual(
+                initial_diagnostic_count + 1,
+                checker.errors.items.len,
+            );
+            try expectRejectedCanonicalIntegerDiagnosticForTest(
+                &checker.errors.items[initial_diagnostic_count],
+                type_expr,
+                rejected_name,
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &prior_identities,
+                null,
+                null,
+            );
+            try initial_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(initial_balance, allocation_probe.balance());
+
+            allocation_probe.beginObservation(.{});
+            const valid_before_retry = try publishAbsentIntegerTypeForTest(
+                &store,
+                next_valid_ordinal,
+            );
+            next_valid_ordinal =
+                integerTypeOrdinalForTest(valid_before_retry.int_type) + 1;
+
+            var retry_identities = try CanonicalIntegerIdentitySnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+            defer retry_identities.deinit(std.testing.allocator);
+            var retry_snapshot = try TypeStoreTransactionSnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+            defer retry_snapshot.deinit(std.testing.allocator);
+            const retry_balance = allocation_probe.balance();
+            const retry_diagnostic_count = checker.errors.items.len;
+            allocation_probe.beginObservation(.{});
+
+            try std.testing.expectEqual(
+                TypeStore.ERROR,
+                try checker.resolveTypeExpr(type_expr),
+            );
+            try retry_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(retry_balance, allocation_probe.balance());
+            try std.testing.expectEqual(
+                initial_type_variable_count,
+                checker.type_var_scope.count(),
+            );
+            try std.testing.expectEqual(
+                retry_diagnostic_count + 1,
+                checker.errors.items.len,
+            );
+            try expectRejectedCanonicalIntegerDiagnosticForTest(
+                &checker.errors.items[retry_diagnostic_count],
+                type_expr,
+                rejected_name,
+            );
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &retry_identities,
+                null,
+                null,
+            );
+            try retry_snapshot.expectUnchanged(&store);
+            try std.testing.expectEqual(retry_balance, allocation_probe.balance());
+
+            allocation_probe.beginObservation(.{});
+            const valid_after_retry = try publishAbsentIntegerTypeForTest(
+                &store,
+                next_valid_ordinal,
+            );
+            next_valid_ordinal =
+                integerTypeOrdinalForTest(valid_after_retry.int_type) + 1;
+            var post_retry_identities = try CanonicalIntegerIdentitySnapshotForTest.capture(
+                std.testing.allocator,
+                &store,
+            );
+            defer post_retry_identities.deinit(std.testing.allocator);
+            try expectAllocationFreeIntegerReplayForTest(
+                &allocation_probe,
+                &store,
+                &post_retry_identities,
+                null,
+                null,
+            );
+        }
+    }
+    try std.testing.expectEqual(AllocationProbe.Balance{}, allocation_probe.balance());
+}
+
 test "literal pattern parameter types use builtin ids under store allocator failure" {
     var interner = ast.StringInterner.init(std.testing.allocator);
     defer interner.deinit();
@@ -12402,6 +14850,100 @@ test "P0-07 inferBodyBindings records the collector-selected assignment identity
     try std.testing.expect(graph.bindings.items[decoy_binding].type_id == null);
 }
 
+test "P0-07 task 474 function-parameter binary bindings publish exact integer type on collector identity" {
+    const source =
+        \\pub struct PatternIdentityHead {
+        \\  pub fn before(value :: i64) -> i64 {
+        \\    0
+        \\  }
+        \\  pub fn take(<<value :: i24>> :: String) -> i64 {
+        \\    0
+        \\  }
+        \\  pub fn after(value :: u8) -> i64 {
+        \\    0
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const before_pattern = program.structs[0].items[0].function.clauses[0].params[0].pattern;
+    const binary_pattern = program.structs[0].items[1].function.clauses[0].params[0].pattern;
+    const after_pattern = program.structs[0].items[2].function.clauses[0].params[0].pattern;
+    const inner_bind = switch (binary_pattern.*) {
+        .binary => |binary| switch (binary.segments[0].value) {
+            .pattern => |pattern| pattern,
+            else => return error.ExpectedBinaryPatternSegment,
+        },
+        else => return error.ExpectedBinaryPattern,
+    };
+    const before_binding = switch (collector.graph.patternOccurrence(before_pattern) orelse
+        return error.MissingCollectorBeforePatternOccurrence) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshBeforeBinding,
+    };
+    const canonical_binding = switch (collector.graph.patternOccurrence(inner_bind) orelse
+        return error.MissingCollectorPatternOccurrence) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshBinaryBinding,
+    };
+    const after_binding = switch (collector.graph.patternOccurrence(after_pattern) orelse
+        return error.MissingCollectorAfterPatternOccurrence) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshAfterBinding,
+    };
+    try std.testing.expect(before_binding != canonical_binding);
+    try std.testing.expect(canonical_binding != after_binding);
+    try std.testing.expect(before_binding != after_binding);
+
+    var checker = try TypeChecker.init(allocator, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
+
+    const before_provenance = collector.graph.bindings.items[before_binding].type_id orelse
+        return error.MissingBeforeBindingTypeProvenance;
+    try expectExactIntegerTypeForTest(
+        checker.store,
+        before_provenance.type_id,
+        .{ .signedness = .signed, .bits = 64 },
+    );
+    const after_provenance = collector.graph.bindings.items[after_binding].type_id orelse
+        return error.MissingAfterBindingTypeProvenance;
+    try expectExactIntegerTypeForTest(
+        checker.store,
+        after_provenance.type_id,
+        .{ .signedness = .unsigned, .bits = 8 },
+    );
+
+    const canonical_provenance = collector.graph.bindings.items[canonical_binding].type_id orelse
+        return error.MissingBinaryBindingTypeProvenance;
+    try expectExactIntegerTypeForTest(
+        checker.store,
+        canonical_provenance.type_id,
+        .{ .signedness = .signed, .bits = 24 },
+    );
+    try std.testing.expectEqual(ast.Ownership.shared, canonical_provenance.ownership);
+
+    const canonical_ownership = checker.bindingOwnershipInfo(canonical_binding) orelse
+        return error.MissingBinaryBindingOwnership;
+    try std.testing.expectEqual(
+        canonical_provenance.type_id,
+        canonical_ownership.qualified_type.type_id,
+    );
+    try std.testing.expectEqual(Ownership.shared, canonical_ownership.qualified_type.ownership);
+}
+
 test "P0-07 case binding types use the collector-selected identity" {
     var interner = ast.StringInterner.init(std.testing.allocator);
     defer interner.deinit();
@@ -12456,6 +14998,122 @@ test "P0-07 case binding types use the collector-selected identity" {
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(TypeStore.STRING, canonical_provenance.type_id);
     try std.testing.expect(graph.bindings.items[decoy_binding].type_id == null);
+}
+
+test "P0-07 task 474 case binary bindings publish exact integer type on collector identity" {
+    const source =
+        \\pub struct PatternIdentityCase {
+        \\  pub fn take(value :: i64, data :: String) -> i64 {
+        \\    case data {
+        \\      <<value :: u13>> -> 0
+        \\      <<value :: i24>> -> 1
+        \\      _ -> 2
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var parser = try Parser.init(allocator, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(allocator, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    const function = program.structs[0].items[0].function;
+    const outer_pattern = function.clauses[0].params[0].pattern;
+    const function_body = function.clauses[0].body orelse
+        return error.ExpectedFunctionBody;
+    const case_expression = switch (function_body[0]) {
+        .expr => |expression| switch (expression.*) {
+            .case_expr => |case_expr| case_expr,
+            else => return error.ExpectedCaseExpression,
+        },
+        else => return error.ExpectedExpressionStatement,
+    };
+    const binary_pattern = case_expression.clauses[0].pattern;
+    const inner_bind = switch (binary_pattern.*) {
+        .binary => |binary| switch (binary.segments[0].value) {
+            .pattern => |pattern| pattern,
+            else => return error.ExpectedBinaryPatternSegment,
+        },
+        else => return error.ExpectedBinaryPattern,
+    };
+    const sibling_binary_pattern = case_expression.clauses[1].pattern;
+    const sibling_inner_bind = switch (sibling_binary_pattern.*) {
+        .binary => |binary| switch (binary.segments[0].value) {
+            .pattern => |pattern| pattern,
+            else => return error.ExpectedSiblingBinaryPatternSegment,
+        },
+        else => return error.ExpectedSiblingBinaryPattern,
+    };
+    const wildcard = case_expression.clauses[2].pattern;
+
+    const outer_binding = switch (collector.graph.patternOccurrence(outer_pattern) orelse
+        return error.MissingCollectorOuterPatternOccurrence) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshOuterBinding,
+    };
+    const canonical_binding = switch (collector.graph.patternOccurrence(inner_bind) orelse
+        return error.MissingCollectorPatternOccurrence) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshBinaryBinding,
+    };
+    const sibling_binding = switch (collector.graph.patternOccurrence(sibling_inner_bind) orelse
+        return error.MissingCollectorSiblingPatternOccurrence) {
+        .fresh_bind => |binding_id| binding_id,
+        else => return error.ExpectedFreshSiblingBinaryBinding,
+    };
+    try std.testing.expect(outer_binding != canonical_binding);
+    try std.testing.expect(canonical_binding != sibling_binding);
+    try std.testing.expect(outer_binding != sibling_binding);
+    switch (collector.graph.patternOccurrence(wildcard) orelse
+        return error.MissingCollectorWildcardOccurrence) {
+        .discard => {},
+        else => return error.ExpectedCollectorDiscardOccurrence,
+    }
+
+    var checker = try TypeChecker.init(allocator, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
+
+    const outer_provenance = collector.graph.bindings.items[outer_binding].type_id orelse
+        return error.MissingOuterBindingTypeProvenance;
+    try expectExactIntegerTypeForTest(
+        checker.store,
+        outer_provenance.type_id,
+        .{ .signedness = .signed, .bits = 64 },
+    );
+    const sibling_provenance = collector.graph.bindings.items[sibling_binding].type_id orelse
+        return error.MissingSiblingBinaryBindingTypeProvenance;
+    try expectExactIntegerTypeForTest(
+        checker.store,
+        sibling_provenance.type_id,
+        .{ .signedness = .signed, .bits = 24 },
+    );
+
+    const canonical_provenance = collector.graph.bindings.items[canonical_binding].type_id orelse
+        return error.MissingBinaryBindingTypeProvenance;
+    try expectExactIntegerTypeForTest(
+        checker.store,
+        canonical_provenance.type_id,
+        .{ .signedness = .unsigned, .bits = 13 },
+    );
+    try std.testing.expectEqual(ast.Ownership.shared, canonical_provenance.ownership);
+
+    const canonical_ownership = checker.bindingOwnershipInfo(canonical_binding) orelse
+        return error.MissingBinaryBindingOwnership;
+    try std.testing.expectEqual(
+        canonical_provenance.type_id,
+        canonical_ownership.qualified_type.type_id,
+    );
+    try std.testing.expectEqual(Ownership.shared, canonical_ownership.qualified_type.ownership);
 }
 
 test "P0-07 wildcard patterns require collector-recorded discard provenance" {
@@ -13567,14 +16225,14 @@ test "type store resolve builtin names" {
     var store = try TypeStore.init(std.testing.allocator, &interner);
     defer store.deinit();
 
-    try std.testing.expectEqual(TypeStore.I64, store.resolveTypeName("i64").?);
-    try std.testing.expectEqual(TypeStore.I128, store.resolveTypeName("i128").?);
-    try std.testing.expectEqual(TypeStore.U128, store.resolveTypeName("u128").?);
-    try std.testing.expectEqual(TypeStore.F80, store.resolveTypeName("f80").?);
-    try std.testing.expectEqual(TypeStore.F128, store.resolveTypeName("f128").?);
-    try std.testing.expectEqual(TypeStore.BOOL, store.resolveTypeName("Bool").?);
-    try std.testing.expectEqual(TypeStore.STRING, store.resolveTypeName("String").?);
-    try std.testing.expect(store.resolveTypeName("Nonexistent") == null);
+    try std.testing.expectEqual(TypeStore.I64, (try resolveTypeNameDirectForTest(&store, "i64")).?);
+    try std.testing.expectEqual(TypeStore.I128, (try resolveTypeNameDirectForTest(&store, "i128")).?);
+    try std.testing.expectEqual(TypeStore.U128, (try resolveTypeNameDirectForTest(&store, "u128")).?);
+    try std.testing.expectEqual(TypeStore.F80, (try resolveTypeNameDirectForTest(&store, "f80")).?);
+    try std.testing.expectEqual(TypeStore.F128, (try resolveTypeNameDirectForTest(&store, "f128")).?);
+    try std.testing.expectEqual(TypeStore.BOOL, (try resolveTypeNameDirectForTest(&store, "Bool")).?);
+    try std.testing.expectEqual(TypeStore.STRING, (try resolveTypeNameDirectForTest(&store, "String")).?);
+    try std.testing.expect((try resolveTypeNameDirectForTest(&store, "Nonexistent")) == null);
 }
 
 test "TypeStore.init preserves OutOfMemory from builtin registration" {
@@ -14101,6 +16759,38 @@ test "typeIdMangledName composes applied parametric struct names" {
     try std.testing.expectEqualStrings("String", string_name);
     const box_decl_name = try typeIdMangledName(alloc, &store, box_decl);
     try std.testing.expectEqualStrings("Box", box_decl_name);
+}
+
+test "P0-07 task 474 typeIdMangledName preserves arbitrary integer signedness and width" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+
+    var store = try TypeStore.init(allocator, &interner);
+    defer store.deinit();
+
+    const expectations = [_]struct {
+        int_type: Type.IntType,
+        mangled_name: []const u8,
+    }{
+        .{ .int_type = .{ .signedness = .unsigned, .bits = 0 }, .mangled_name = "u0" },
+        .{ .int_type = .{ .signedness = .signed, .bits = 0 }, .mangled_name = "i0" },
+        .{ .int_type = .{ .signedness = .unsigned, .bits = 13 }, .mangled_name = "u13" },
+        .{ .int_type = .{ .signedness = .signed, .bits = 13 }, .mangled_name = "i13" },
+        .{ .int_type = .{ .signedness = .unsigned, .bits = 24 }, .mangled_name = "u24" },
+        .{ .int_type = .{ .signedness = .signed, .bits = 24 }, .mangled_name = "i24" },
+        .{ .int_type = .{ .signedness = .unsigned, .bits = 65_535 }, .mangled_name = "u65535" },
+        .{ .int_type = .{ .signedness = .signed, .bits = 65_535 }, .mangled_name = "i65535" },
+    };
+
+    for (expectations) |expectation| {
+        const type_id = try store.addType(.{ .int = expectation.int_type });
+        const mangled_name = try typeIdMangledName(allocator, &store, type_id);
+        try std.testing.expectEqualStrings(expectation.mangled_name, mangled_name);
+    }
 }
 
 fn addMangledNameStressLayer(

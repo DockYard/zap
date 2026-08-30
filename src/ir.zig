@@ -30634,6 +30634,3113 @@ test "P0-07 R4-F3 static binary patterns retain one outer length comparison" {
     try std.testing.expectEqual(@as(usize, 1), range_check_count);
 }
 
+const task474_artifact_capacity = 64;
+
+fn task474RecordArtifact(
+    comptime Artifact: type,
+    storage: []Artifact,
+    count: *usize,
+    value: Artifact,
+    overflow: *bool,
+) void {
+    if (count.* >= storage.len) {
+        overflow.* = true;
+        return;
+    }
+    storage[count.*] = value;
+    count.* += 1;
+}
+
+const Task474BinaryArtifacts = struct {
+    integer_reads: [task474_artifact_capacity]BinReadInt = undefined,
+    integer_read_count: usize = 0,
+    slices: [task474_artifact_capacity]BinSlice = undefined,
+    slice_count: usize = 0,
+    utf8_reads: [task474_artifact_capacity]BinReadUtf8 = undefined,
+    utf8_read_count: usize = 0,
+    range_checks: [task474_artifact_capacity]BinLenCheck = undefined,
+    range_check_count: usize = 0,
+    binary_operations: [task474_artifact_capacity]BinaryOp = undefined,
+    binary_operation_count: usize = 0,
+    unary_operations: [task474_artifact_capacity]UnaryOp = undefined,
+    unary_operation_count: usize = 0,
+    local_gets: [task474_artifact_capacity]LocalGet = undefined,
+    local_get_count: usize = 0,
+    local_sets: [task474_artifact_capacity]LocalSet = undefined,
+    local_set_count: usize = 0,
+    copy_values: [task474_artifact_capacity]CopyValue = undefined,
+    copy_value_count: usize = 0,
+    move_values: [task474_artifact_capacity]MoveValue = undefined,
+    move_value_count: usize = 0,
+    borrow_values: [task474_artifact_capacity]BorrowValue = undefined,
+    borrow_value_count: usize = 0,
+    share_values: [task474_artifact_capacity]ShareValue = undefined,
+    share_value_count: usize = 0,
+    integer_constants: [task474_artifact_capacity]ConstInt = undefined,
+    integer_constant_count: usize = 0,
+    boolean_constants: [task474_artifact_capacity]ConstBool = undefined,
+    boolean_constant_count: usize = 0,
+    definition_destinations: [task474_artifact_capacity]LocalId = undefined,
+    definition_destination_count: usize = 0,
+    guards: [task474_artifact_capacity]GuardBlock = undefined,
+    guard_count: usize = 0,
+    allocation_count: usize = 0,
+    match_fail_count: usize = 0,
+    case_break_count: usize = 0,
+    overflow: bool = false,
+
+    fn visit(context: *@This(), instruction: *const Instruction) void {
+        switch (instruction.*) {
+            .bin_read_int => |read| task474RecordArtifact(
+                BinReadInt,
+                &context.integer_reads,
+                &context.integer_read_count,
+                read,
+                &context.overflow,
+            ),
+            .bin_slice => |slice| task474RecordArtifact(
+                BinSlice,
+                &context.slices,
+                &context.slice_count,
+                slice,
+                &context.overflow,
+            ),
+            .bin_read_utf8 => |read| task474RecordArtifact(
+                BinReadUtf8,
+                &context.utf8_reads,
+                &context.utf8_read_count,
+                read,
+                &context.overflow,
+            ),
+            .bin_len_check => |check| task474RecordArtifact(
+                BinLenCheck,
+                &context.range_checks,
+                &context.range_check_count,
+                check,
+                &context.overflow,
+            ),
+            .binary_op => |operation| task474RecordArtifact(
+                BinaryOp,
+                &context.binary_operations,
+                &context.binary_operation_count,
+                operation,
+                &context.overflow,
+            ),
+            .unary_op => |operation| task474RecordArtifact(
+                UnaryOp,
+                &context.unary_operations,
+                &context.unary_operation_count,
+                operation,
+                &context.overflow,
+            ),
+            .local_get => |local_get| task474RecordArtifact(
+                LocalGet,
+                &context.local_gets,
+                &context.local_get_count,
+                local_get,
+                &context.overflow,
+            ),
+            .local_set => |local_set| task474RecordArtifact(
+                LocalSet,
+                &context.local_sets,
+                &context.local_set_count,
+                local_set,
+                &context.overflow,
+            ),
+            .copy_value => |copy| task474RecordArtifact(
+                CopyValue,
+                &context.copy_values,
+                &context.copy_value_count,
+                copy,
+                &context.overflow,
+            ),
+            .move_value => |move| task474RecordArtifact(
+                MoveValue,
+                &context.move_values,
+                &context.move_value_count,
+                move,
+                &context.overflow,
+            ),
+            .borrow_value => |borrow| task474RecordArtifact(
+                BorrowValue,
+                &context.borrow_values,
+                &context.borrow_value_count,
+                borrow,
+                &context.overflow,
+            ),
+            .share_value => |share| task474RecordArtifact(
+                ShareValue,
+                &context.share_values,
+                &context.share_value_count,
+                share,
+                &context.overflow,
+            ),
+            .const_int => |constant| task474RecordArtifact(
+                ConstInt,
+                &context.integer_constants,
+                &context.integer_constant_count,
+                constant,
+                &context.overflow,
+            ),
+            .const_bool => |constant| task474RecordArtifact(
+                ConstBool,
+                &context.boolean_constants,
+                &context.boolean_constant_count,
+                constant,
+                &context.overflow,
+            ),
+            .guard_block => |guard| task474RecordArtifact(
+                GuardBlock,
+                &context.guards,
+                &context.guard_count,
+                guard,
+                &context.overflow,
+            ),
+            .tuple_init,
+            .list_init,
+            .list_cons,
+            .map_init,
+            .struct_init,
+            .union_init,
+            .box_as_protocol,
+            .make_closure,
+            .reuse_alloc,
+            => {
+                if (context.allocation_count >= task474_artifact_capacity) {
+                    context.overflow = true;
+                } else {
+                    context.allocation_count += 1;
+                }
+            },
+            .match_fail => context.match_fail_count += 1,
+            .case_break => context.case_break_count += 1,
+            else => {},
+        }
+
+        switch (instruction.*) {
+            .bin_read_utf8 => |read| {
+                task474RecordArtifact(
+                    LocalId,
+                    &context.definition_destinations,
+                    &context.definition_destination_count,
+                    read.dest_valid,
+                    &context.overflow,
+                );
+                task474RecordArtifact(
+                    LocalId,
+                    &context.definition_destinations,
+                    &context.definition_destination_count,
+                    read.dest_codepoint,
+                    &context.overflow,
+                );
+                task474RecordArtifact(
+                    LocalId,
+                    &context.definition_destinations,
+                    &context.definition_destination_count,
+                    read.dest_len,
+                    &context.overflow,
+                );
+            },
+            .const_nil => |destination| task474RecordArtifact(
+                LocalId,
+                &context.definition_destinations,
+                &context.definition_destination_count,
+                destination,
+                &context.overflow,
+            ),
+            inline else => |payload| {
+                const Payload = @TypeOf(payload);
+                if (comptime @typeInfo(Payload) == .@"struct") {
+                    if (comptime @hasField(Payload, "dest")) {
+                        if (comptime @FieldType(Payload, "dest") == LocalId) {
+                            task474RecordArtifact(
+                                LocalId,
+                                &context.definition_destinations,
+                                &context.definition_destination_count,
+                                payload.dest,
+                                &context.overflow,
+                            );
+                        }
+                    }
+                }
+            },
+        }
+    }
+};
+
+fn task474CollectBinaryArtifacts(
+    allocator: std.mem.Allocator,
+    stream: []const Instruction,
+) !Task474BinaryArtifacts {
+    var artifacts = Task474BinaryArtifacts{};
+    try forEachInstructionInStream(
+        allocator,
+        stream,
+        &artifacts,
+        Task474BinaryArtifacts.visit,
+    );
+    if (artifacts.overflow) return error.Task474ArtifactCollectorCapacityExceeded;
+    return artifacts;
+}
+
+fn task474ArtifactMultisetContains(
+    comptime Artifact: type,
+    superset: []const Artifact,
+    subset: []const Artifact,
+) bool {
+    if (subset.len > superset.len or superset.len > task474_artifact_capacity) return false;
+    var matched = [_]bool{false} ** task474_artifact_capacity;
+    for (subset) |expected_artifact| {
+        var found = false;
+        for (superset, 0..) |actual_artifact, actual_index| {
+            if (matched[actual_index] or !std.meta.eql(expected_artifact, actual_artifact)) continue;
+            matched[actual_index] = true;
+            found = true;
+            break;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+fn task474SameArtifactSet(
+    comptime Artifact: type,
+    expected: []const Artifact,
+    actual: []const Artifact,
+) bool {
+    return expected.len == actual.len and
+        task474ArtifactMultisetContains(Artifact, actual, expected);
+}
+
+fn task474SameSensitiveBinaryArtifacts(
+    before: *const Task474BinaryArtifacts,
+    after: *const Task474BinaryArtifacts,
+) bool {
+    return task474SameArtifactSet(
+        BinReadInt,
+        before.integer_reads[0..before.integer_read_count],
+        after.integer_reads[0..after.integer_read_count],
+    ) and task474SameArtifactSet(
+        BinSlice,
+        before.slices[0..before.slice_count],
+        after.slices[0..after.slice_count],
+    ) and task474SameArtifactSet(
+        BinReadUtf8,
+        before.utf8_reads[0..before.utf8_read_count],
+        after.utf8_reads[0..after.utf8_read_count],
+    ) and task474SameArtifactSet(
+        BinLenCheck,
+        before.range_checks[0..before.range_check_count],
+        after.range_checks[0..after.range_check_count],
+    ) and before.allocation_count == after.allocation_count;
+}
+
+fn task474SameCompleteArtifacts(
+    expected: *const Task474BinaryArtifacts,
+    actual: *const Task474BinaryArtifacts,
+) bool {
+    return task474SameSensitiveBinaryArtifacts(expected, actual) and
+        task474SameArtifactSet(
+            BinaryOp,
+            expected.binary_operations[0..expected.binary_operation_count],
+            actual.binary_operations[0..actual.binary_operation_count],
+        ) and task474SameArtifactSet(
+        UnaryOp,
+        expected.unary_operations[0..expected.unary_operation_count],
+        actual.unary_operations[0..actual.unary_operation_count],
+    ) and task474SameArtifactSet(
+        LocalGet,
+        expected.local_gets[0..expected.local_get_count],
+        actual.local_gets[0..actual.local_get_count],
+    ) and task474SameArtifactSet(
+        LocalSet,
+        expected.local_sets[0..expected.local_set_count],
+        actual.local_sets[0..actual.local_set_count],
+    ) and task474SameArtifactSet(
+        CopyValue,
+        expected.copy_values[0..expected.copy_value_count],
+        actual.copy_values[0..actual.copy_value_count],
+    ) and task474SameArtifactSet(
+        MoveValue,
+        expected.move_values[0..expected.move_value_count],
+        actual.move_values[0..actual.move_value_count],
+    ) and task474SameArtifactSet(
+        BorrowValue,
+        expected.borrow_values[0..expected.borrow_value_count],
+        actual.borrow_values[0..actual.borrow_value_count],
+    ) and task474SameArtifactSet(
+        ShareValue,
+        expected.share_values[0..expected.share_value_count],
+        actual.share_values[0..actual.share_value_count],
+    ) and task474SameArtifactSet(
+        ConstInt,
+        expected.integer_constants[0..expected.integer_constant_count],
+        actual.integer_constants[0..actual.integer_constant_count],
+    ) and task474SameArtifactSet(
+        ConstBool,
+        expected.boolean_constants[0..expected.boolean_constant_count],
+        actual.boolean_constants[0..actual.boolean_constant_count],
+    ) and task474SameArtifactSet(
+        LocalId,
+        expected.definition_destinations[0..expected.definition_destination_count],
+        actual.definition_destinations[0..actual.definition_destination_count],
+    ) and task474SameArtifactSet(
+        GuardBlock,
+        expected.guards[0..expected.guard_count],
+        actual.guards[0..actual.guard_count],
+    ) and expected.match_fail_count == actual.match_fail_count and
+        expected.case_break_count == actual.case_break_count;
+}
+
+fn task474SameZeroWidthControlArtifacts(
+    before: *const Task474BinaryArtifacts,
+    after: *const Task474BinaryArtifacts,
+) bool {
+    return task474SameSensitiveBinaryArtifacts(before, after) and
+        task474SameArtifactSet(
+            BinaryOp,
+            before.binary_operations[0..before.binary_operation_count],
+            after.binary_operations[0..after.binary_operation_count],
+        ) and task474SameArtifactSet(
+        UnaryOp,
+        before.unary_operations[0..before.unary_operation_count],
+        after.unary_operations[0..after.unary_operation_count],
+    ) and task474SameArtifactSet(
+        ConstBool,
+        before.boolean_constants[0..before.boolean_constant_count],
+        after.boolean_constants[0..after.boolean_constant_count],
+    ) and task474SameArtifactSet(
+        GuardBlock,
+        before.guards[0..before.guard_count],
+        after.guards[0..after.guard_count],
+    ) and before.match_fail_count == after.match_fail_count and
+        before.case_break_count == after.case_break_count;
+}
+
+fn task474AliasArtifactCount(artifacts: *const Task474BinaryArtifacts) usize {
+    return artifacts.local_get_count + artifacts.local_set_count +
+        artifacts.copy_value_count + artifacts.move_value_count +
+        artifacts.borrow_value_count + artifacts.share_value_count;
+}
+
+fn task474AliasArtifactsExtend(
+    before: *const Task474BinaryArtifacts,
+    after: *const Task474BinaryArtifacts,
+) bool {
+    return task474ArtifactMultisetContains(
+        LocalGet,
+        after.local_gets[0..after.local_get_count],
+        before.local_gets[0..before.local_get_count],
+    ) and task474ArtifactMultisetContains(
+        LocalSet,
+        after.local_sets[0..after.local_set_count],
+        before.local_sets[0..before.local_set_count],
+    ) and task474ArtifactMultisetContains(
+        CopyValue,
+        after.copy_values[0..after.copy_value_count],
+        before.copy_values[0..before.copy_value_count],
+    ) and task474ArtifactMultisetContains(
+        MoveValue,
+        after.move_values[0..after.move_value_count],
+        before.move_values[0..before.move_value_count],
+    ) and task474ArtifactMultisetContains(
+        BorrowValue,
+        after.borrow_values[0..after.borrow_value_count],
+        before.borrow_values[0..before.borrow_value_count],
+    ) and task474ArtifactMultisetContains(
+        ShareValue,
+        after.share_values[0..after.share_value_count],
+        before.share_values[0..before.share_value_count],
+    );
+}
+
+fn task474SingleAddedIntegerConstant(
+    before: *const Task474BinaryArtifacts,
+    after: *const Task474BinaryArtifacts,
+) !ConstInt {
+    if (after.integer_constant_count != before.integer_constant_count + 1) {
+        return error.Task474ZeroWidthIntegerEmittedUnexpectedConstant;
+    }
+    var matched = [_]bool{false} ** task474_artifact_capacity;
+    for (before.integer_constants[0..before.integer_constant_count]) |constant| {
+        var found = false;
+        for (after.integer_constants[0..after.integer_constant_count], 0..) |candidate, index| {
+            if (matched[index] or !std.meta.eql(constant, candidate)) continue;
+            matched[index] = true;
+            found = true;
+            break;
+        }
+        if (!found) return error.Task474ZeroWidthIntegerReplacedExistingConstant;
+    }
+    for (after.integer_constants[0..after.integer_constant_count], 0..) |constant, index| {
+        if (!matched[index]) return constant;
+    }
+    return error.Task474ZeroWidthIntegerMissingAddedConstant;
+}
+
+fn task474ExpectOnlyZeroWidthMaterialization(
+    before: *const Task474BinaryArtifacts,
+    after: *const Task474BinaryArtifacts,
+    destination: LocalId,
+    signed: bool,
+) !void {
+    if (!task474SameZeroWidthControlArtifacts(before, after)) {
+        return error.Task474ZeroWidthIntegerEmittedBinaryArtifact;
+    }
+    if (!task474AliasArtifactsExtend(before, after) or
+        !task474ArtifactMultisetContains(
+            LocalId,
+            after.definition_destinations[0..after.definition_destination_count],
+            before.definition_destinations[0..before.definition_destination_count],
+        ))
+    {
+        return error.Task474ZeroWidthIntegerReplacedExistingMaterialization;
+    }
+
+    const constant = try task474SingleAddedIntegerConstant(before, after);
+    if (constant.value != 0) return error.Task474ZeroWidthIntegerDidNotMaterializeZero;
+    try task474ExpectExactIntegerZigType(
+        constant.type_hint orelse return error.Task474ZeroWidthIntegerLostExactType,
+        signed,
+        0,
+    );
+    const published = try task474ResolveIntegerConstant(
+        after,
+        destination,
+        task474_artifact_capacity,
+    );
+    if (!std.meta.eql(constant, published)) {
+        return error.Task474ZeroWidthIntegerPublishedWrongConstant;
+    }
+
+    const before_alias_count = task474AliasArtifactCount(before);
+    const after_alias_count = task474AliasArtifactCount(after);
+    if (after_alias_count < before_alias_count) {
+        return error.Task474ZeroWidthIntegerRemovedAlias;
+    }
+    const added_alias_count = after_alias_count - before_alias_count;
+    var chain_length: usize = 0;
+    var current = destination;
+    while (current != constant.dest) : (chain_length += 1) {
+        if (chain_length == task474_artifact_capacity) {
+            return error.Task474ZeroWidthAliasDepthExceeded;
+        }
+        const source = try task474AliasSource(after, current) orelse
+            return error.Task474ZeroWidthIntegerDidNotPublishConstant;
+        if (try task474AliasSource(before, current) != null) {
+            return error.Task474ZeroWidthIntegerUsedUnexpectedAlias;
+        }
+        current = source;
+    }
+    if (chain_length != added_alias_count or
+        after.definition_destination_count !=
+            before.definition_destination_count + added_alias_count + 1)
+    {
+        return error.Task474ZeroWidthIntegerEmittedUnrelatedMaterialization;
+    }
+}
+
+fn task474FindIntegerRead(
+    artifacts: *const Task474BinaryArtifacts,
+    destination: LocalId,
+) ?BinReadInt {
+    var result: ?BinReadInt = null;
+    for (artifacts.integer_reads[0..artifacts.integer_read_count]) |read| {
+        if (read.dest != destination) continue;
+        if (result != null) return null;
+        result = read;
+    }
+    return result;
+}
+
+fn task474AliasSource(
+    artifacts: *const Task474BinaryArtifacts,
+    destination: LocalId,
+) !?LocalId {
+    var source: ?LocalId = null;
+    for (artifacts.local_gets[0..artifacts.local_get_count]) |alias| {
+        if (alias.dest != destination) continue;
+        if (source != null) return error.Task474AmbiguousZeroWidthAlias;
+        source = alias.source;
+    }
+    for (artifacts.local_sets[0..artifacts.local_set_count]) |alias| {
+        if (alias.dest != destination) continue;
+        if (source != null) return error.Task474AmbiguousZeroWidthAlias;
+        source = alias.value;
+    }
+    for (artifacts.copy_values[0..artifacts.copy_value_count]) |alias| {
+        if (alias.dest != destination) continue;
+        if (source != null) return error.Task474AmbiguousZeroWidthAlias;
+        source = alias.source;
+    }
+    for (artifacts.move_values[0..artifacts.move_value_count]) |alias| {
+        if (alias.dest != destination) continue;
+        if (source != null) return error.Task474AmbiguousZeroWidthAlias;
+        source = alias.source;
+    }
+    for (artifacts.borrow_values[0..artifacts.borrow_value_count]) |alias| {
+        if (alias.dest != destination) continue;
+        if (source != null) return error.Task474AmbiguousZeroWidthAlias;
+        source = alias.source;
+    }
+    for (artifacts.share_values[0..artifacts.share_value_count]) |alias| {
+        if (alias.dest != destination) continue;
+        if (source != null) return error.Task474AmbiguousZeroWidthAlias;
+        source = alias.source;
+    }
+    return source;
+}
+
+fn task474ResolveAliasOrigin(
+    artifacts: *const Task474BinaryArtifacts,
+    local: LocalId,
+    remaining_depth: usize,
+) !LocalId {
+    if (remaining_depth == 0) return error.Task474AliasDepthExceeded;
+    const source = try task474AliasSource(artifacts, local) orelse return local;
+    return task474ResolveAliasOrigin(artifacts, source, remaining_depth - 1);
+}
+
+fn task474ResolveIntegerConstant(
+    artifacts: *const Task474BinaryArtifacts,
+    destination: LocalId,
+    remaining_depth: usize,
+) !ConstInt {
+    if (remaining_depth == 0) return error.Task474ZeroWidthAliasDepthExceeded;
+
+    var result: ?ConstInt = null;
+    for (artifacts.integer_constants[0..artifacts.integer_constant_count]) |constant| {
+        if (constant.dest != destination) continue;
+        if (result != null) return error.Task474AmbiguousZeroWidthConstant;
+        result = constant;
+    }
+    const alias_source = try task474AliasSource(artifacts, destination);
+    if (result != null and alias_source != null) {
+        return error.Task474AmbiguousZeroWidthMaterialization;
+    }
+    if (result) |constant| return constant;
+
+    const source = alias_source orelse return error.Task474MissingZeroWidthConstant;
+    return task474ResolveIntegerConstant(artifacts, source, remaining_depth - 1);
+}
+
+fn task474ContainsIntegerConstantValue(
+    artifacts: *const Task474BinaryArtifacts,
+    value: i64,
+) bool {
+    for (artifacts.integer_constants[0..artifacts.integer_constant_count]) |constant| {
+        if (constant.value == value) return true;
+    }
+    return false;
+}
+
+fn task474ContainsArtifact(
+    comptime Artifact: type,
+    artifacts: []const Artifact,
+    expected: Artifact,
+) bool {
+    for (artifacts) |artifact| {
+        if (std.meta.eql(artifact, expected)) return true;
+    }
+    return false;
+}
+
+fn task474LocalDependsOnDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    local: LocalId,
+) bool {
+    for (artifacts.integer_reads[0..artifacts.integer_read_count]) |read| {
+        if (task474LocalDependsOn(artifacts, local, read.dest, task474_artifact_capacity)) {
+            return true;
+        }
+    }
+    for (artifacts.slices[0..artifacts.slice_count]) |slice| {
+        if (task474LocalDependsOn(artifacts, local, slice.dest, task474_artifact_capacity)) {
+            return true;
+        }
+    }
+    for (artifacts.utf8_reads[0..artifacts.utf8_read_count]) |read| {
+        if (task474LocalDependsOn(
+            artifacts,
+            local,
+            read.dest_codepoint,
+            task474_artifact_capacity,
+        )) return true;
+    }
+    return false;
+}
+
+fn task474LocalFeedsDecodedOperation(
+    artifacts: *const Task474BinaryArtifacts,
+    local: LocalId,
+) bool {
+    for (artifacts.binary_operations[0..artifacts.binary_operation_count]) |operation| {
+        if (!task474LocalDependsOnDecodedValue(artifacts, operation.lhs) and
+            !task474LocalDependsOnDecodedValue(artifacts, operation.rhs)) continue;
+        if (task474LocalDependsOn(
+            artifacts,
+            operation.lhs,
+            local,
+            task474_artifact_capacity,
+        ) or task474LocalDependsOn(
+            artifacts,
+            operation.rhs,
+            local,
+            task474_artifact_capacity,
+        )) return true;
+    }
+    for (artifacts.unary_operations[0..artifacts.unary_operation_count]) |operation| {
+        if (!task474LocalDependsOnDecodedValue(artifacts, operation.operand)) continue;
+        if (task474LocalDependsOn(
+            artifacts,
+            operation.operand,
+            local,
+            task474_artifact_capacity,
+        )) return true;
+    }
+    return false;
+}
+
+fn task474AliasParticipatesInMatchedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    destination: LocalId,
+    source: LocalId,
+) bool {
+    return task474LocalDependsOnDecodedValue(artifacts, source) or
+        task474LocalFeedsDecodedOperation(artifacts, destination);
+}
+
+fn task474BinaryOperationMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    operation: BinaryOp,
+) bool {
+    return task474LocalDependsOnDecodedValue(artifacts, operation.lhs) or
+        task474LocalDependsOnDecodedValue(artifacts, operation.rhs);
+}
+
+fn task474UnaryOperationMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    operation: UnaryOp,
+) bool {
+    return task474LocalDependsOnDecodedValue(artifacts, operation.operand);
+}
+
+fn task474LocalGetMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    alias: LocalGet,
+) bool {
+    return task474AliasParticipatesInMatchedValue(artifacts, alias.dest, alias.source);
+}
+
+fn task474LocalSetMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    alias: LocalSet,
+) bool {
+    return task474AliasParticipatesInMatchedValue(artifacts, alias.dest, alias.value);
+}
+
+fn task474CopyMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    alias: CopyValue,
+) bool {
+    return task474AliasParticipatesInMatchedValue(artifacts, alias.dest, alias.source);
+}
+
+fn task474MoveMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    alias: MoveValue,
+) bool {
+    return task474AliasParticipatesInMatchedValue(artifacts, alias.dest, alias.source);
+}
+
+fn task474BorrowMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    alias: BorrowValue,
+) bool {
+    return task474AliasParticipatesInMatchedValue(artifacts, alias.dest, alias.source);
+}
+
+fn task474ShareMaterializesDecodedValue(
+    artifacts: *const Task474BinaryArtifacts,
+    alias: ShareValue,
+) bool {
+    return task474AliasParticipatesInMatchedValue(artifacts, alias.dest, alias.source);
+}
+
+fn task474SameFilteredArtifactSet(
+    comptime Artifact: type,
+    artifacts: *const Task474BinaryArtifacts,
+    expected: []const Artifact,
+    actual: []const Artifact,
+    comptime includeFn: fn (*const Task474BinaryArtifacts, Artifact) bool,
+) bool {
+    var expected_filtered: [task474_artifact_capacity]Artifact = undefined;
+    var expected_count: usize = 0;
+    var actual_filtered: [task474_artifact_capacity]Artifact = undefined;
+    var actual_count: usize = 0;
+    var overflow = false;
+
+    for (expected) |artifact| {
+        if (!includeFn(artifacts, artifact)) continue;
+        task474RecordArtifact(
+            Artifact,
+            &expected_filtered,
+            &expected_count,
+            artifact,
+            &overflow,
+        );
+    }
+    for (actual) |artifact| {
+        if (!includeFn(artifacts, artifact)) continue;
+        task474RecordArtifact(
+            Artifact,
+            &actual_filtered,
+            &actual_count,
+            artifact,
+            &overflow,
+        );
+    }
+    return !overflow and task474SameArtifactSet(
+        Artifact,
+        expected_filtered[0..expected_count],
+        actual_filtered[0..actual_count],
+    );
+}
+
+fn task474GuardContainsMatchedValueArtifacts(
+    artifacts: *const Task474BinaryArtifacts,
+    guarded_artifacts: *const Task474BinaryArtifacts,
+) bool {
+    return task474SameFilteredArtifactSet(
+        BinaryOp,
+        artifacts,
+        artifacts.binary_operations[0..artifacts.binary_operation_count],
+        guarded_artifacts.binary_operations[0..guarded_artifacts.binary_operation_count],
+        task474BinaryOperationMaterializesDecodedValue,
+    ) and task474SameFilteredArtifactSet(
+        UnaryOp,
+        artifacts,
+        artifacts.unary_operations[0..artifacts.unary_operation_count],
+        guarded_artifacts.unary_operations[0..guarded_artifacts.unary_operation_count],
+        task474UnaryOperationMaterializesDecodedValue,
+    ) and task474SameFilteredArtifactSet(
+        LocalGet,
+        artifacts,
+        artifacts.local_gets[0..artifacts.local_get_count],
+        guarded_artifacts.local_gets[0..guarded_artifacts.local_get_count],
+        task474LocalGetMaterializesDecodedValue,
+    ) and task474SameFilteredArtifactSet(
+        LocalSet,
+        artifacts,
+        artifacts.local_sets[0..artifacts.local_set_count],
+        guarded_artifacts.local_sets[0..guarded_artifacts.local_set_count],
+        task474LocalSetMaterializesDecodedValue,
+    ) and task474SameFilteredArtifactSet(
+        CopyValue,
+        artifacts,
+        artifacts.copy_values[0..artifacts.copy_value_count],
+        guarded_artifacts.copy_values[0..guarded_artifacts.copy_value_count],
+        task474CopyMaterializesDecodedValue,
+    ) and task474SameFilteredArtifactSet(
+        MoveValue,
+        artifacts,
+        artifacts.move_values[0..artifacts.move_value_count],
+        guarded_artifacts.move_values[0..guarded_artifacts.move_value_count],
+        task474MoveMaterializesDecodedValue,
+    ) and task474SameFilteredArtifactSet(
+        BorrowValue,
+        artifacts,
+        artifacts.borrow_values[0..artifacts.borrow_value_count],
+        guarded_artifacts.borrow_values[0..guarded_artifacts.borrow_value_count],
+        task474BorrowMaterializesDecodedValue,
+    ) and task474SameFilteredArtifactSet(
+        ShareValue,
+        artifacts,
+        artifacts.share_values[0..artifacts.share_value_count],
+        guarded_artifacts.share_values[0..guarded_artifacts.share_value_count],
+        task474ShareMaterializesDecodedValue,
+    );
+}
+
+fn task474FindCompleteBinaryArtifactGuard(
+    allocator: std.mem.Allocator,
+    artifacts: *const Task474BinaryArtifacts,
+    matched_marker: i64,
+) !GuardBlock {
+    var saw_matched_guard = false;
+    var saw_integer_guard = false;
+    var saw_slice_guard = false;
+    var saw_utf8_guard = false;
+    var saw_range_check_guard = false;
+    var saw_allocation_guard = false;
+    var saw_value_materialization_guard = false;
+
+    for (artifacts.guards[0..artifacts.guard_count]) |guard| {
+        const guarded_artifacts = try task474CollectBinaryArtifacts(allocator, guard.body);
+        if (!task474ContainsIntegerConstantValue(&guarded_artifacts, matched_marker)) continue;
+        saw_matched_guard = true;
+
+        if (!task474SameArtifactSet(
+            BinReadInt,
+            artifacts.integer_reads[0..artifacts.integer_read_count],
+            guarded_artifacts.integer_reads[0..guarded_artifacts.integer_read_count],
+        )) continue;
+        saw_integer_guard = true;
+
+        if (!task474SameArtifactSet(
+            BinSlice,
+            artifacts.slices[0..artifacts.slice_count],
+            guarded_artifacts.slices[0..guarded_artifacts.slice_count],
+        )) continue;
+        saw_slice_guard = true;
+
+        if (!task474SameArtifactSet(
+            BinReadUtf8,
+            artifacts.utf8_reads[0..artifacts.utf8_read_count],
+            guarded_artifacts.utf8_reads[0..guarded_artifacts.utf8_read_count],
+        )) continue;
+        saw_utf8_guard = true;
+
+        // Range checks belong inside the guard for the same reason the reads
+        // do. A bounds check hoisted above the complete-frame guard runs on
+        // input the guard has not yet accepted, and one left outside it
+        // entirely is a check the guarded path never performs.
+        if (!task474SameArtifactSet(
+            BinLenCheck,
+            artifacts.range_checks[0..artifacts.range_check_count],
+            guarded_artifacts.range_checks[0..guarded_artifacts.range_check_count],
+        )) continue;
+        saw_range_check_guard = true;
+
+        if (artifacts.allocation_count != guarded_artifacts.allocation_count) continue;
+        saw_allocation_guard = true;
+
+        if (!task474GuardContainsMatchedValueArtifacts(artifacts, &guarded_artifacts)) continue;
+        saw_value_materialization_guard = true;
+        return guard;
+    }
+
+    if (!saw_matched_guard) return error.Task474MissingMatchedFrameGuard;
+    if (!saw_integer_guard) return error.Task474FrameGuardDoesNotDominateIntegerReads;
+    if (!saw_slice_guard) return error.Task474FrameGuardDoesNotDominateSlices;
+    if (!saw_utf8_guard) return error.Task474FrameGuardDoesNotDominateUtf8Decodes;
+    if (!saw_range_check_guard) return error.Task474FrameGuardDoesNotDominateRangeChecks;
+    if (!saw_allocation_guard) return error.Task474FrameGuardDoesNotDominateAllocations;
+    if (!saw_value_materialization_guard) {
+        return error.Task474FrameGuardDoesNotDominateValueMaterialization;
+    }
+    return error.Task474MissingCompleteBinaryArtifactGuard;
+}
+
+fn task474LocalDependsOn(
+    artifacts: *const Task474BinaryArtifacts,
+    local: LocalId,
+    required_local: LocalId,
+    remaining_depth: usize,
+) bool {
+    if (local == required_local) return true;
+    if (remaining_depth == 0) return false;
+
+    for (artifacts.binary_operations[0..artifacts.binary_operation_count]) |operation| {
+        if (operation.dest != local) continue;
+        return task474LocalDependsOn(
+            artifacts,
+            operation.lhs,
+            required_local,
+            remaining_depth - 1,
+        ) or task474LocalDependsOn(
+            artifacts,
+            operation.rhs,
+            required_local,
+            remaining_depth - 1,
+        );
+    }
+    for (artifacts.unary_operations[0..artifacts.unary_operation_count]) |operation| {
+        if (operation.dest != local) continue;
+        return task474LocalDependsOn(
+            artifacts,
+            operation.operand,
+            required_local,
+            remaining_depth - 1,
+        );
+    }
+    const alias_source = task474AliasSource(artifacts, local) catch return false;
+    if (alias_source) |source| {
+        return task474LocalDependsOn(
+            artifacts,
+            source,
+            required_local,
+            remaining_depth - 1,
+        );
+    }
+    return false;
+}
+
+const Task474PredicateValue = union(enum) {
+    integer: i128,
+    boolean: bool,
+};
+
+fn task474PredicateInteger(value: Task474PredicateValue) !i128 {
+    return switch (value) {
+        .integer => |integer| integer,
+        .boolean => error.Task474ExpectedIntegerPredicateValue,
+    };
+}
+
+fn task474PredicateBoolean(value: Task474PredicateValue) !bool {
+    return switch (value) {
+        .boolean => |boolean| boolean,
+        .integer => error.Task474ExpectedBooleanPredicateValue,
+    };
+}
+
+fn task474EvaluateFramePredicate(
+    artifacts: *const Task474BinaryArtifacts,
+    local: LocalId,
+    input_length: u64,
+    remaining_depth: usize,
+) !Task474PredicateValue {
+    if (remaining_depth == 0) return error.Task474FramePredicateDepthExceeded;
+
+    for (artifacts.integer_constants[0..artifacts.integer_constant_count]) |constant| {
+        if (constant.dest == local) return .{ .integer = constant.value };
+    }
+    for (artifacts.boolean_constants[0..artifacts.boolean_constant_count]) |constant| {
+        if (constant.dest == local) return .{ .boolean = constant.value };
+    }
+    for (artifacts.range_checks[0..artifacts.range_check_count]) |check| {
+        if (check.dest != local) continue;
+        const offset: u64 = switch (check.offset) {
+            .static => |value| value,
+            .dynamic => return error.Task474DynamicCoordinateInFixedFramePredicate,
+        };
+        const length: u64 = switch (check.length) {
+            .static => |value| value,
+            .dynamic => return error.Task474DynamicCoordinateInFixedFramePredicate,
+        };
+        return .{ .boolean = offset <= input_length and length <= input_length - offset };
+    }
+    for (artifacts.binary_operations[0..artifacts.binary_operation_count]) |operation| {
+        if (operation.dest != local) continue;
+        const lhs = try task474EvaluateFramePredicate(
+            artifacts,
+            operation.lhs,
+            input_length,
+            remaining_depth - 1,
+        );
+        const rhs = try task474EvaluateFramePredicate(
+            artifacts,
+            operation.rhs,
+            input_length,
+            remaining_depth - 1,
+        );
+        return switch (operation.op) {
+            .add => .{ .integer = try std.math.add(
+                i128,
+                try task474PredicateInteger(lhs),
+                try task474PredicateInteger(rhs),
+            ) },
+            .sub => .{ .integer = try std.math.sub(
+                i128,
+                try task474PredicateInteger(lhs),
+                try task474PredicateInteger(rhs),
+            ) },
+            .mul => .{ .integer = try std.math.mul(
+                i128,
+                try task474PredicateInteger(lhs),
+                try task474PredicateInteger(rhs),
+            ) },
+            .div => .{ .integer = @divTrunc(
+                try task474PredicateInteger(lhs),
+                try task474PredicateInteger(rhs),
+            ) },
+            .rem_op => .{ .integer = @rem(
+                try task474PredicateInteger(lhs),
+                try task474PredicateInteger(rhs),
+            ) },
+            .eq => .{ .boolean = std.meta.eql(lhs, rhs) },
+            .neq => .{ .boolean = !std.meta.eql(lhs, rhs) },
+            .lt => .{ .boolean = try task474PredicateInteger(lhs) < try task474PredicateInteger(rhs) },
+            .gt => .{ .boolean = try task474PredicateInteger(lhs) > try task474PredicateInteger(rhs) },
+            .lte => .{ .boolean = try task474PredicateInteger(lhs) <= try task474PredicateInteger(rhs) },
+            .gte => .{ .boolean = try task474PredicateInteger(lhs) >= try task474PredicateInteger(rhs) },
+            .bool_and => .{ .boolean = try task474PredicateBoolean(lhs) and try task474PredicateBoolean(rhs) },
+            .bool_or => .{ .boolean = try task474PredicateBoolean(lhs) or try task474PredicateBoolean(rhs) },
+            else => error.Task474UnsupportedFixedFramePredicate,
+        };
+    }
+    for (artifacts.unary_operations[0..artifacts.unary_operation_count]) |operation| {
+        if (operation.dest != local) continue;
+        const operand = try task474EvaluateFramePredicate(
+            artifacts,
+            operation.operand,
+            input_length,
+            remaining_depth - 1,
+        );
+        return switch (operation.op) {
+            .negate => .{ .integer = -(try task474PredicateInteger(operand)) },
+            .bool_not => .{ .boolean = !(try task474PredicateBoolean(operand)) },
+        };
+    }
+    const alias_source = try task474AliasSource(artifacts, local);
+    if (alias_source) |source| {
+        return task474EvaluateFramePredicate(
+            artifacts,
+            source,
+            input_length,
+            remaining_depth - 1,
+        );
+    }
+    return error.Task474UnknownFixedFramePredicateLocal;
+}
+
+const Task474MarkerReachability = enum {
+    absent,
+    blocked,
+    reachable,
+};
+
+fn task474MergeMarkerReachability(
+    result: *Task474MarkerReachability,
+    candidate: Task474MarkerReachability,
+) void {
+    result.* = switch (result.*) {
+        .reachable => .reachable,
+        .blocked => switch (candidate) {
+            .reachable => .reachable,
+            .blocked, .absent => .blocked,
+        },
+        .absent => candidate,
+    };
+}
+
+fn task474EvaluateMarkerReachability(
+    stream: []const Instruction,
+    matched_marker: i64,
+    input_length: u64,
+    ancestors_allow_match: bool,
+    initial_visible: Task474BinaryArtifacts,
+    remaining_depth: usize,
+) !Task474MarkerReachability {
+    if (remaining_depth == 0) return error.Task474MarkerPathDepthExceeded;
+
+    var visible = initial_visible;
+    var result: Task474MarkerReachability = .absent;
+    for (stream) |*instruction| {
+        switch (instruction.*) {
+            .const_int => |constant| {
+                if (constant.value == matched_marker) {
+                    task474MergeMarkerReachability(
+                        &result,
+                        if (ancestors_allow_match) .reachable else .blocked,
+                    );
+                }
+            },
+            .guard_block => |guard| {
+                const GuardChildVisitor = struct {
+                    matched_marker: i64,
+                    input_length: u64,
+                    ancestors_allow_match: bool,
+                    visible: Task474BinaryArtifacts,
+                    remaining_depth: usize,
+                    result: Task474MarkerReachability = .absent,
+                    failure: ?anyerror = null,
+
+                    fn visit(self: *@This(), child: ChildStream) void {
+                        if (self.failure != null) return;
+                        if (child.kind != .guard_body) {
+                            self.failure = error.Task474GuardUsedUnexpectedChildStream;
+                            return;
+                        }
+                        const candidate = task474EvaluateMarkerReachability(
+                            child.stream,
+                            self.matched_marker,
+                            self.input_length,
+                            self.ancestors_allow_match,
+                            self.visible,
+                            self.remaining_depth - 1,
+                        ) catch |failure| {
+                            self.failure = failure;
+                            return;
+                        };
+                        task474MergeMarkerReachability(&self.result, candidate);
+                    }
+                };
+                var visitor = GuardChildVisitor{
+                    .matched_marker = matched_marker,
+                    .input_length = input_length,
+                    .ancestors_allow_match = ancestors_allow_match,
+                    .visible = visible,
+                    .remaining_depth = remaining_depth,
+                };
+                forEachChildStream(instruction, &visitor, GuardChildVisitor.visit);
+                if (visitor.failure) |failure| return failure;
+
+                var candidate = visitor.result;
+                if (candidate == .reachable) {
+                    const condition = try task474EvaluateFramePredicate(
+                        &visible,
+                        guard.condition,
+                        input_length,
+                        task474_artifact_capacity,
+                    );
+                    if (!try task474PredicateBoolean(condition)) candidate = .blocked;
+                }
+                task474MergeMarkerReachability(&result, candidate);
+                continue;
+            },
+            else => {},
+        }
+
+        Task474BinaryArtifacts.visit(&visible, instruction);
+        if (visible.overflow) return error.Task474MarkerPathCapacityExceeded;
+
+        const ChildVisitor = struct {
+            matched_marker: i64,
+            input_length: u64,
+            ancestors_allow_match: bool,
+            visible: Task474BinaryArtifacts,
+            remaining_depth: usize,
+            result: Task474MarkerReachability = .absent,
+            failure: ?anyerror = null,
+
+            fn visit(self: *@This(), child: ChildStream) void {
+                if (self.failure != null) return;
+                const candidate = task474EvaluateMarkerReachability(
+                    child.stream,
+                    self.matched_marker,
+                    self.input_length,
+                    self.ancestors_allow_match,
+                    self.visible,
+                    self.remaining_depth - 1,
+                ) catch |failure| {
+                    self.failure = failure;
+                    return;
+                };
+                task474MergeMarkerReachability(&self.result, candidate);
+            }
+        };
+        var visitor = ChildVisitor{
+            .matched_marker = matched_marker,
+            .input_length = input_length,
+            .ancestors_allow_match = ancestors_allow_match,
+            .visible = visible,
+            .remaining_depth = remaining_depth,
+        };
+        forEachChildStream(instruction, &visitor, ChildVisitor.visit);
+        if (visitor.failure) |failure| return failure;
+        task474MergeMarkerReachability(&result, visitor.result);
+    }
+    return result;
+}
+
+fn task474EvaluateMatchedGuardPath(
+    stream: []const Instruction,
+    matched_marker: i64,
+    input_length: u64,
+) !bool {
+    return switch (try task474EvaluateMarkerReachability(
+        stream,
+        matched_marker,
+        input_length,
+        true,
+        .{},
+        task474_artifact_capacity,
+    )) {
+        .absent => error.Task474MissingMatchedGuardPath,
+        .blocked => false,
+        .reachable => true,
+    };
+}
+
+fn task474BinOffsetsHaveSameOrigin(
+    artifacts: *const Task474BinaryArtifacts,
+    lhs: BinOffset,
+    rhs: BinOffset,
+) !bool {
+    return switch (lhs) {
+        .static => |lhs_offset| switch (rhs) {
+            .static => |rhs_offset| lhs_offset == rhs_offset,
+            .dynamic => false,
+        },
+        .dynamic => |lhs_offset| switch (rhs) {
+            .static => false,
+            .dynamic => |rhs_offset| try task474ResolveAliasOrigin(
+                artifacts,
+                lhs_offset,
+                task474_artifact_capacity,
+            ) == try task474ResolveAliasOrigin(
+                artifacts,
+                rhs_offset,
+                task474_artifact_capacity,
+            ),
+        },
+    };
+}
+
+fn task474RangeCheckMatchesUtf8Width(
+    artifacts: *const Task474BinaryArtifacts,
+    range_check: BinLenCheck,
+    read: BinReadUtf8,
+) !bool {
+    if (try task474ResolveAliasOrigin(
+        artifacts,
+        range_check.scrutinee,
+        task474_artifact_capacity,
+    ) != try task474ResolveAliasOrigin(
+        artifacts,
+        read.source,
+        task474_artifact_capacity,
+    )) return false;
+    if (!try task474BinOffsetsHaveSameOrigin(
+        artifacts,
+        range_check.offset,
+        read.offset,
+    )) return false;
+    const width_local = switch (range_check.length) {
+        .static => return false,
+        .dynamic => |local| local,
+    };
+    return try task474ResolveAliasOrigin(
+        artifacts,
+        width_local,
+        task474_artifact_capacity,
+    ) == try task474ResolveAliasOrigin(
+        artifacts,
+        read.dest_len,
+        task474_artifact_capacity,
+    );
+}
+
+fn task474RangeCheckUtf8Source(
+    artifacts: *const Task474BinaryArtifacts,
+    range_check: BinLenCheck,
+) !?BinReadUtf8 {
+    var source: ?BinReadUtf8 = null;
+    for (artifacts.utf8_reads[0..artifacts.utf8_read_count]) |read| {
+        if (!try task474RangeCheckMatchesUtf8Width(artifacts, range_check, read)) continue;
+        if (source != null and !std.meta.eql(source.?, read)) {
+            return error.Task474RangePredicateMatchesMultipleUtf8Decodes;
+        }
+        source = read;
+    }
+    return source;
+}
+
+fn task474AppendUniqueArtifact(
+    comptime Artifact: type,
+    storage: []Artifact,
+    count: *usize,
+    artifact: Artifact,
+) !void {
+    if (task474ContainsArtifact(Artifact, storage[0..count.*], artifact)) return;
+    if (count.* >= storage.len) return error.Task474GuardPathCapacityExceeded;
+    storage[count.*] = artifact;
+    count.* += 1;
+}
+
+fn task474LocalDefinitionIsVisible(
+    artifacts: *const Task474BinaryArtifacts,
+    visible: *const Task474BinaryArtifacts,
+    local: LocalId,
+    remaining_depth: usize,
+) bool {
+    if (remaining_depth == 0) return false;
+
+    for (artifacts.binary_operations[0..artifacts.binary_operation_count]) |operation| {
+        if (operation.dest != local) continue;
+        if (!task474ContainsArtifact(
+            BinaryOp,
+            visible.binary_operations[0..visible.binary_operation_count],
+            operation,
+        )) return false;
+        return task474LocalDefinitionIsVisible(
+            artifacts,
+            visible,
+            operation.lhs,
+            remaining_depth - 1,
+        ) and task474LocalDefinitionIsVisible(
+            artifacts,
+            visible,
+            operation.rhs,
+            remaining_depth - 1,
+        );
+    }
+    for (artifacts.unary_operations[0..artifacts.unary_operation_count]) |operation| {
+        if (operation.dest != local) continue;
+        if (!task474ContainsArtifact(
+            UnaryOp,
+            visible.unary_operations[0..visible.unary_operation_count],
+            operation,
+        )) return false;
+        return task474LocalDefinitionIsVisible(
+            artifacts,
+            visible,
+            operation.operand,
+            remaining_depth - 1,
+        );
+    }
+    for (artifacts.range_checks[0..artifacts.range_check_count]) |range_check| {
+        if (range_check.dest != local) continue;
+        return task474ContainsArtifact(
+            BinLenCheck,
+            visible.range_checks[0..visible.range_check_count],
+            range_check,
+        );
+    }
+    for (artifacts.integer_reads[0..artifacts.integer_read_count]) |read| {
+        if (read.dest != local) continue;
+        return task474ContainsArtifact(
+            BinReadInt,
+            visible.integer_reads[0..visible.integer_read_count],
+            read,
+        );
+    }
+    for (artifacts.slices[0..artifacts.slice_count]) |slice| {
+        if (slice.dest != local) continue;
+        return task474ContainsArtifact(
+            BinSlice,
+            visible.slices[0..visible.slice_count],
+            slice,
+        );
+    }
+    for (artifacts.utf8_reads[0..artifacts.utf8_read_count]) |read| {
+        if (read.dest_valid != local and read.dest_codepoint != local and read.dest_len != local) continue;
+        return task474ContainsArtifact(
+            BinReadUtf8,
+            visible.utf8_reads[0..visible.utf8_read_count],
+            read,
+        );
+    }
+    for (artifacts.integer_constants[0..artifacts.integer_constant_count]) |constant| {
+        if (constant.dest != local) continue;
+        return task474ContainsArtifact(
+            ConstInt,
+            visible.integer_constants[0..visible.integer_constant_count],
+            constant,
+        );
+    }
+    for (artifacts.boolean_constants[0..artifacts.boolean_constant_count]) |constant| {
+        if (constant.dest != local) continue;
+        return task474ContainsArtifact(
+            ConstBool,
+            visible.boolean_constants[0..visible.boolean_constant_count],
+            constant,
+        );
+    }
+
+    const alias_source = task474AliasSource(artifacts, local) catch return false;
+    if (alias_source) |source| {
+        const visible_source = task474AliasSource(visible, local) catch return false;
+        if (visible_source == null or visible_source.? != source) return false;
+        return task474LocalDefinitionIsVisible(
+            artifacts,
+            visible,
+            source,
+            remaining_depth - 1,
+        );
+    }
+    return true;
+}
+
+fn task474VisibleConditionRequiresLocal(
+    visible: *const Task474BinaryArtifacts,
+    condition: LocalId,
+    required_local: LocalId,
+    remaining_depth: usize,
+) bool {
+    if (condition == required_local) return true;
+    if (remaining_depth == 0) return false;
+
+    for (visible.binary_operations[0..visible.binary_operation_count]) |operation| {
+        if (operation.dest != condition) continue;
+        if (operation.op != .bool_and) return false;
+        return task474VisibleConditionRequiresLocal(
+            visible,
+            operation.lhs,
+            required_local,
+            remaining_depth - 1,
+        ) or task474VisibleConditionRequiresLocal(
+            visible,
+            operation.rhs,
+            required_local,
+            remaining_depth - 1,
+        );
+    }
+    const alias_source = task474AliasSource(visible, condition) catch return false;
+    if (alias_source) |source| {
+        return task474VisibleConditionRequiresLocal(
+            visible,
+            source,
+            required_local,
+            remaining_depth - 1,
+        );
+    }
+    return false;
+}
+
+const Task474GuardPathState = struct {
+    visible: Task474BinaryArtifacts = .{},
+    authorized_ranges: [task474_artifact_capacity]BinLenCheck = undefined,
+    authorized_range_count: usize = 0,
+    authorized_utf8_validity: [task474_artifact_capacity]LocalId = undefined,
+    authorized_utf8_validity_count: usize = 0,
+    binary_source_origin: ?LocalId = null,
+};
+
+const Task474GuardTreeObservations = struct {
+    matched_marker_count: usize = 0,
+    selected_frame_guard_count: usize = 0,
+};
+
+fn task474RecordVisibleInstruction(
+    state: *Task474GuardPathState,
+    instruction: *const Instruction,
+) !void {
+    Task474BinaryArtifacts.visit(&state.visible, instruction);
+    if (state.visible.overflow) return error.Task474GuardPathCapacityExceeded;
+}
+
+fn task474ObserveBinarySource(
+    state: *Task474GuardPathState,
+    source: LocalId,
+) !void {
+    const source_origin = try task474ResolveAliasOrigin(
+        &state.visible,
+        source,
+        task474_artifact_capacity,
+    );
+    if (state.binary_source_origin) |expected| {
+        if (source_origin != expected) return error.Task474BinaryArtifactsChangedSource;
+    } else {
+        state.binary_source_origin = source_origin;
+    }
+}
+
+fn task474RangeCheckCoversWindow(
+    range_check: BinLenCheck,
+    required_offset: BinOffset,
+    required_length: BinOffset,
+) bool {
+    switch (range_check.offset) {
+        .static => |range_start| switch (range_check.length) {
+            .static => |range_length| switch (required_offset) {
+                .static => |required_start| switch (required_length) {
+                    .static => |length| {
+                        const range_end = @as(u64, range_start) + range_length;
+                        const required_end = @as(u64, required_start) + length;
+                        return range_start <= required_start and range_end >= required_end;
+                    },
+                    .dynamic => {},
+                },
+                .dynamic => {},
+            },
+            .dynamic => {},
+        },
+        .dynamic => {},
+    }
+    if (!std.meta.eql(range_check.offset, required_offset)) return false;
+    return switch (range_check.length) {
+        .static => |range_length| switch (required_length) {
+            .static => |length| range_length >= length,
+            .dynamic => false,
+        },
+        .dynamic => |range_length| switch (required_length) {
+            .static => false,
+            .dynamic => |length| range_length == length,
+        },
+    };
+}
+
+fn task474ExpectAuthorizedWindow(
+    state: *Task474GuardPathState,
+    source: LocalId,
+    required_offset: BinOffset,
+    required_length: BinOffset,
+) !void {
+    try task474ObserveBinarySource(state, source);
+    for (state.authorized_ranges[0..state.authorized_range_count]) |range_check| {
+        if (task474RangeCheckCoversWindow(
+            range_check,
+            required_offset,
+            required_length,
+        )) return;
+    }
+    return error.Task474SensitiveBinaryArtifactWasNotRangeGuarded;
+}
+
+fn task474ExpectVisibleDecodedValueAuthorization(
+    state: *const Task474GuardPathState,
+) !void {
+    for (state.visible.utf8_reads[0..state.visible.utf8_read_count]) |read| {
+        if (!task474ContainsArtifact(
+            LocalId,
+            state.authorized_utf8_validity[0..state.authorized_utf8_validity_count],
+            read.dest_valid,
+        )) return error.Task474MatchedValueMissingUtf8ValidityGuard;
+
+        var saw_authorized_full_width = false;
+        for (state.visible.range_checks[0..state.visible.range_check_count]) |range_check| {
+            const source = try task474RangeCheckUtf8Source(
+                &state.visible,
+                range_check,
+            ) orelse continue;
+            if (source.dest_len != read.dest_len) continue;
+            if (task474ContainsArtifact(
+                BinLenCheck,
+                state.authorized_ranges[0..state.authorized_range_count],
+                range_check,
+            )) {
+                saw_authorized_full_width = true;
+                break;
+            }
+        }
+        if (!saw_authorized_full_width) {
+            return error.Task474MatchedValueMissingUtf8FullWidthGuard;
+        }
+    }
+    for (state.visible.range_checks[0..state.visible.range_check_count]) |range_check| {
+        if (try task474RangeCheckUtf8Source(&state.visible, range_check) == null) continue;
+        if (!task474ContainsArtifact(
+            BinLenCheck,
+            state.authorized_ranges[0..state.authorized_range_count],
+            range_check,
+        )) return error.Task474Utf8FullWidthGuardDidNotDominateSuccess;
+    }
+}
+
+fn task474ExpectFinalMatchAuthorization(
+    artifacts: *const Task474BinaryArtifacts,
+    state: *const Task474GuardPathState,
+) !void {
+    if (!task474SameArtifactSet(
+        BinReadInt,
+        artifacts.integer_reads[0..artifacts.integer_read_count],
+        state.visible.integer_reads[0..state.visible.integer_read_count],
+    )) return error.Task474MatchedValuePrecededIntegerRead;
+    if (!task474SameArtifactSet(
+        BinSlice,
+        artifacts.slices[0..artifacts.slice_count],
+        state.visible.slices[0..state.visible.slice_count],
+    )) return error.Task474MatchedValuePrecededSlice;
+    if (!task474SameArtifactSet(
+        BinReadUtf8,
+        artifacts.utf8_reads[0..artifacts.utf8_read_count],
+        state.visible.utf8_reads[0..state.visible.utf8_read_count],
+    )) return error.Task474MatchedValuePrecededUtf8Decode;
+    try task474ExpectVisibleDecodedValueAuthorization(state);
+}
+
+fn task474ExpectVisibleDecodedAlias(
+    artifacts: *const Task474BinaryArtifacts,
+    state: *const Task474GuardPathState,
+    source: LocalId,
+) !void {
+    if (!task474LocalDefinitionIsVisible(
+        artifacts,
+        &state.visible,
+        source,
+        task474_artifact_capacity,
+    )) return error.Task474DecodedAliasUsedDescendantValue;
+    try task474ExpectVisibleDecodedValueAuthorization(state);
+}
+
+fn task474GuardMatchesSelectedFrame(
+    guard: GuardBlock,
+    selected_frame_guard: GuardBlock,
+) bool {
+    return guard.condition == selected_frame_guard.condition;
+}
+
+fn task474ValidateOrderedBinaryGuardStream(
+    stream: []const Instruction,
+    artifacts: *const Task474BinaryArtifacts,
+    selected_frame_guard: GuardBlock,
+    matched_marker: i64,
+    initial_state: Task474GuardPathState,
+    observations: *Task474GuardTreeObservations,
+    remaining_depth: usize,
+) !void {
+    if (remaining_depth == 0) return error.Task474GuardPathDepthExceeded;
+
+    var state = initial_state;
+    for (stream) |*instruction| {
+        switch (instruction.*) {
+            .bin_len_check => |range_check| {
+                switch (range_check.offset) {
+                    .static => {},
+                    .dynamic => |coordinate| if (!task474LocalDefinitionIsVisible(
+                        artifacts,
+                        &state.visible,
+                        coordinate,
+                        task474_artifact_capacity,
+                    )) return error.Task474RangeCoordinateWasDefinedInDescendant,
+                }
+                switch (range_check.length) {
+                    .static => {},
+                    .dynamic => |coordinate| if (!task474LocalDefinitionIsVisible(
+                        artifacts,
+                        &state.visible,
+                        coordinate,
+                        task474_artifact_capacity,
+                    )) return error.Task474RangeCoordinateWasDefinedInDescendant,
+                }
+                try task474ObserveBinarySource(&state, range_check.scrutinee);
+                const global_utf8_source = try task474RangeCheckUtf8Source(
+                    artifacts,
+                    range_check,
+                );
+                const visible_utf8_source = try task474RangeCheckUtf8Source(
+                    &state.visible,
+                    range_check,
+                );
+                if (global_utf8_source != null and visible_utf8_source == null) {
+                    return error.Task474Utf8RangeCheckDidNotFollowItsDecode;
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .bin_read_int => |read| {
+                const intersected_bits = @as(u32, read.bit_offset) + @as(u32, read.bits);
+                try task474ExpectAuthorizedWindow(
+                    &state,
+                    read.source,
+                    read.offset,
+                    .{ .static = @intCast((intersected_bits + 7) / 8) },
+                );
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .bin_slice => |slice| {
+                const length = slice.length orelse
+                    return error.Task474FixedFixtureSliceMissingLength;
+                try task474ExpectAuthorizedWindow(
+                    &state,
+                    slice.source,
+                    slice.offset,
+                    length,
+                );
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .bin_read_utf8 => |read| {
+                try task474ExpectAuthorizedWindow(
+                    &state,
+                    read.source,
+                    read.offset,
+                    .{ .static = 1 },
+                );
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .binary_op => |operation| {
+                if (task474BinaryOperationMaterializesDecodedValue(artifacts, operation)) {
+                    if (!task474LocalDefinitionIsVisible(
+                        artifacts,
+                        &state.visible,
+                        operation.lhs,
+                        task474_artifact_capacity,
+                    ) or !task474LocalDefinitionIsVisible(
+                        artifacts,
+                        &state.visible,
+                        operation.rhs,
+                        task474_artifact_capacity,
+                    )) return error.Task474DecodedOperationUsedDescendantValue;
+                    try task474ExpectVisibleDecodedValueAuthorization(&state);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .unary_op => |operation| {
+                if (task474UnaryOperationMaterializesDecodedValue(artifacts, operation)) {
+                    if (!task474LocalDefinitionIsVisible(
+                        artifacts,
+                        &state.visible,
+                        operation.operand,
+                        task474_artifact_capacity,
+                    )) return error.Task474DecodedOperationUsedDescendantValue;
+                    try task474ExpectVisibleDecodedValueAuthorization(&state);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .local_get => |alias| {
+                if (task474LocalGetMaterializesDecodedValue(artifacts, alias)) {
+                    try task474ExpectVisibleDecodedAlias(artifacts, &state, alias.source);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .local_set => |alias| {
+                if (task474LocalSetMaterializesDecodedValue(artifacts, alias)) {
+                    try task474ExpectVisibleDecodedAlias(artifacts, &state, alias.value);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .copy_value => |alias| {
+                if (task474CopyMaterializesDecodedValue(artifacts, alias)) {
+                    try task474ExpectVisibleDecodedAlias(artifacts, &state, alias.source);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .move_value => |alias| {
+                if (task474MoveMaterializesDecodedValue(artifacts, alias)) {
+                    try task474ExpectVisibleDecodedAlias(artifacts, &state, alias.source);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .borrow_value => |alias| {
+                if (task474BorrowMaterializesDecodedValue(artifacts, alias)) {
+                    try task474ExpectVisibleDecodedAlias(artifacts, &state, alias.source);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .share_value => |alias| {
+                if (task474ShareMaterializesDecodedValue(artifacts, alias)) {
+                    try task474ExpectVisibleDecodedAlias(artifacts, &state, alias.source);
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .tuple_init,
+            .list_init,
+            .list_cons,
+            .map_init,
+            .struct_init,
+            .union_init,
+            .box_as_protocol,
+            .make_closure,
+            .reuse_alloc,
+            => {
+                try task474ExpectFinalMatchAuthorization(artifacts, &state);
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .const_int => |constant| {
+                if (constant.value == matched_marker) {
+                    try task474ExpectFinalMatchAuthorization(artifacts, &state);
+                    observations.matched_marker_count += 1;
+                }
+                try task474RecordVisibleInstruction(&state, instruction);
+            },
+            .guard_block => |guard| {
+                if (!task474LocalDefinitionIsVisible(
+                    artifacts,
+                    &state.visible,
+                    guard.condition,
+                    task474_artifact_capacity,
+                )) return error.Task474GuardConditionWasDefinedInDescendant;
+
+                var child_state = state;
+                for (state.visible.range_checks[0..state.visible.range_check_count]) |range_check| {
+                    if (!task474VisibleConditionRequiresLocal(
+                        &state.visible,
+                        guard.condition,
+                        range_check.dest,
+                        task474_artifact_capacity,
+                    )) continue;
+                    try task474AppendUniqueArtifact(
+                        BinLenCheck,
+                        &child_state.authorized_ranges,
+                        &child_state.authorized_range_count,
+                        range_check,
+                    );
+                }
+                for (state.visible.utf8_reads[0..state.visible.utf8_read_count]) |read| {
+                    if (!task474VisibleConditionRequiresLocal(
+                        &state.visible,
+                        guard.condition,
+                        read.dest_valid,
+                        task474_artifact_capacity,
+                    )) continue;
+                    try task474AppendUniqueArtifact(
+                        LocalId,
+                        &child_state.authorized_utf8_validity,
+                        &child_state.authorized_utf8_validity_count,
+                        read.dest_valid,
+                    );
+                }
+
+                if (task474GuardMatchesSelectedFrame(guard, selected_frame_guard)) {
+                    observations.selected_frame_guard_count += 1;
+                    if (state.visible.utf8_read_count != 0) {
+                        return error.Task474SelectedFrameGuardFollowedUtf8Decode;
+                    }
+                    var requires_static_range = false;
+                    for (state.visible.range_checks[0..state.visible.range_check_count]) |range_check| {
+                        if (!task474VisibleConditionRequiresLocal(
+                            &state.visible,
+                            guard.condition,
+                            range_check.dest,
+                            task474_artifact_capacity,
+                        )) continue;
+                        switch (range_check.offset) {
+                            .static => switch (range_check.length) {
+                                .static => requires_static_range = true,
+                                .dynamic => {},
+                            },
+                            .dynamic => {},
+                        }
+                    }
+                    if (!requires_static_range or state.binary_source_origin == null) {
+                        return error.Task474MissingStaticPreDecodeFramePredicate;
+                    }
+                    const rejects_seven = !try task474PredicateBoolean(
+                        try task474EvaluateFramePredicate(
+                            &state.visible,
+                            guard.condition,
+                            7,
+                            task474_artifact_capacity,
+                        ),
+                    );
+                    const accepts_eight = try task474PredicateBoolean(
+                        try task474EvaluateFramePredicate(
+                            &state.visible,
+                            guard.condition,
+                            8,
+                            task474_artifact_capacity,
+                        ),
+                    );
+                    if (!rejects_seven or !accepts_eight) {
+                        return error.Task474OuterFramePredicateDidNotBoundEightByteFixture;
+                    }
+                }
+
+                const ChildVisitor = struct {
+                    artifacts: *const Task474BinaryArtifacts,
+                    selected_frame_guard: GuardBlock,
+                    matched_marker: i64,
+                    state: Task474GuardPathState,
+                    observations: *Task474GuardTreeObservations,
+                    remaining_depth: usize,
+                    failure: ?anyerror = null,
+
+                    fn visit(self: *@This(), child: ChildStream) void {
+                        if (self.failure != null) return;
+                        task474ValidateOrderedBinaryGuardStream(
+                            child.stream,
+                            self.artifacts,
+                            self.selected_frame_guard,
+                            self.matched_marker,
+                            self.state,
+                            self.observations,
+                            self.remaining_depth - 1,
+                        ) catch |failure| {
+                            self.failure = failure;
+                        };
+                    }
+                };
+                var visitor = ChildVisitor{
+                    .artifacts = artifacts,
+                    .selected_frame_guard = selected_frame_guard,
+                    .matched_marker = matched_marker,
+                    .state = child_state,
+                    .observations = observations,
+                    .remaining_depth = remaining_depth,
+                };
+                forEachChildStream(instruction, &visitor, ChildVisitor.visit);
+                if (visitor.failure) |failure| return failure;
+                continue;
+            },
+            else => try task474RecordVisibleInstruction(&state, instruction),
+        }
+
+        const ChildVisitor = struct {
+            artifacts: *const Task474BinaryArtifacts,
+            selected_frame_guard: GuardBlock,
+            matched_marker: i64,
+            state: Task474GuardPathState,
+            observations: *Task474GuardTreeObservations,
+            remaining_depth: usize,
+            failure: ?anyerror = null,
+
+            fn visit(self: *@This(), child: ChildStream) void {
+                if (self.failure != null) return;
+                task474ValidateOrderedBinaryGuardStream(
+                    child.stream,
+                    self.artifacts,
+                    self.selected_frame_guard,
+                    self.matched_marker,
+                    self.state,
+                    self.observations,
+                    self.remaining_depth - 1,
+                ) catch |failure| {
+                    self.failure = failure;
+                };
+            }
+        };
+        var visitor = ChildVisitor{
+            .artifacts = artifacts,
+            .selected_frame_guard = selected_frame_guard,
+            .matched_marker = matched_marker,
+            .state = state,
+            .observations = observations,
+            .remaining_depth = remaining_depth,
+        };
+        forEachChildStream(instruction, &visitor, ChildVisitor.visit);
+        if (visitor.failure) |failure| return failure;
+    }
+}
+
+fn task474ExpectOrderedBinaryGuardTree(
+    stream: []const Instruction,
+    artifacts: *const Task474BinaryArtifacts,
+    selected_frame_guard: GuardBlock,
+    matched_marker: i64,
+) !void {
+    if (artifacts.range_check_count == 0) return error.Task474MissingFrameRangePredicate;
+    var observations = Task474GuardTreeObservations{};
+    try task474ValidateOrderedBinaryGuardStream(
+        stream,
+        artifacts,
+        selected_frame_guard,
+        matched_marker,
+        .{},
+        &observations,
+        task474_artifact_capacity,
+    );
+    if (observations.selected_frame_guard_count != 1) {
+        return error.Task474SelectedFrameGuardWasNotStructurallyUnique;
+    }
+    if (observations.matched_marker_count == 0) {
+        return error.Task474MissingMatchedGuardPath;
+    }
+}
+
+fn task474ExpectExactIntegerZigType(
+    zig_type: ZigType,
+    expected_signed: bool,
+    expected_bits: u16,
+) !void {
+    if (comptime @hasField(ZigType, "int")) {
+        const IntegerPayload = @FieldType(ZigType, "int");
+        if (comptime @typeInfo(IntegerPayload) == .@"struct") {
+            if (comptime @hasField(IntegerPayload, "signedness") and
+                @hasField(IntegerPayload, "bits"))
+            {
+                const Signedness = @FieldType(IntegerPayload, "signedness");
+                const Bits = @FieldType(IntegerPayload, "bits");
+                if (comptime @typeInfo(Signedness) == .@"enum" and
+                    @typeInfo(Bits) == .int)
+                {
+                    if (!std.mem.eql(u8, @tagName(zig_type), "int")) {
+                        return error.Task474TypeStoreIntegerLoweredToWrongZigType;
+                    }
+                    const integer = @field(zig_type, "int");
+                    const expected_signedness = if (expected_signed) "signed" else "unsigned";
+                    if (!std.mem.eql(u8, @tagName(integer.signedness), expected_signedness)) {
+                        return error.Task474IntegerSignednessWasNotPreserved;
+                    }
+                    const actual_bits = std.math.cast(u16, integer.bits) orelse
+                        return error.Task474IntegerWidthWasNotPreserved;
+                    if (actual_bits != expected_bits) {
+                        return error.Task474IntegerWidthWasNotPreserved;
+                    }
+                    return;
+                }
+            }
+        }
+        return error.Task474MalformedArbitraryWidthIntegerZigType;
+    }
+    return error.Task474MissingArbitraryWidthIntegerZigType;
+}
+
+const Task474PackedGeometryRow = struct {
+    start_byte: u32,
+    start_bit: u8,
+    width: u16,
+    intersected_bytes: u32,
+    next_byte: u32,
+    next_bit: u8,
+};
+
+fn task474ExpectPackedGeometrySequence(rows: []const Task474PackedGeometryRow) !void {
+    if (rows.len == 0) return error.Task474EmptyPackedGeometryTable;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var builder = IrBuilder.init(allocator, &interner);
+    defer builder.deinit();
+
+    var tracker = BinOffsetTracker{};
+    var read_plan: IrBuilder.BinaryReadPlan = .{};
+    defer read_plan.deinit(allocator);
+    var read_cursor: IrBuilder.BinarySegmentCursor = .{};
+
+    for (rows, 0..) |row, row_index| {
+        const total_bits: u32 = @as(u32, row.start_bit) + row.width;
+        const expected_intersection: u32 = if (row.width == 0) 0 else (total_bits + 7) / 8;
+        if (row.intersected_bytes != expected_intersection or
+            row.next_byte != row.start_byte + total_bits / 8 or
+            row.next_bit != total_bits % 8)
+        {
+            return error.Task474MalformedPackedGeometryTable;
+        }
+        if (row_index == 0) {
+            if (row.start_byte != 0 or row.start_bit != 0) {
+                return error.Task474PackedGeometryMustStartAtFrameOrigin;
+            }
+        } else {
+            const previous = rows[row_index - 1];
+            if (row.start_byte != previous.next_byte or row.start_bit != previous.next_bit) {
+                return error.Task474PackedGeometryRowsAreNotConsecutive;
+            }
+        }
+
+        try builder.lowerBinarySegment(
+            &tracker,
+            .{ .case_arms = &.{} },
+            .{
+                .pattern = null,
+                .type_spec = .{ .integer = .{ .signed = false, .bits = row.width } },
+                .endianness = .big,
+                .size = null,
+                .string_literal = null,
+                .span = .{ .start = @intCast(row_index * 10), .end = @intCast(row_index * 10 + 8) },
+            },
+            try read_cursor.takeSite(),
+            7,
+            @intCast(40 + row_index),
+            null,
+            .{ .prepare = &read_plan },
+            &read_cursor,
+        );
+    }
+
+    const artifacts = try task474CollectBinaryArtifacts(allocator, builder.current_instrs.items);
+    if (artifacts.integer_read_count != rows.len) {
+        return error.Task474PackedGeometryDidNotEmitOneReadPerField;
+    }
+    for (rows, 0..) |row, row_index| {
+        const read = task474FindIntegerRead(&artifacts, @intCast(40 + row_index)) orelse
+            return error.Task474MissingPackedIntegerRead;
+        const actual_start_byte = switch (read.offset) {
+            .static => |value| value,
+            .dynamic => return error.Task474StaticPackedFieldUsedDynamicOffset,
+        };
+        if (actual_start_byte != row.start_byte or read.bit_offset != row.start_bit) {
+            return error.Task474PackedReadDidNotUseMsbOriginCursor;
+        }
+        if (read.bits != row.width or read.signed or read.endianness != .big) {
+            return error.Task474PackedReadDescriptorChanged;
+        }
+        const actual_intersection: u32 = if (read.bits == 0)
+            0
+        else
+            (@as(u32, read.bit_offset) + read.bits + 7) / 8;
+        if (actual_intersection != row.intersected_bytes) {
+            return error.Task474PackedReadIntersectsWrongByteCount;
+        }
+    }
+
+    const final_row = rows[rows.len - 1];
+    if (tracker.is_dynamic or
+        tracker.static_bytes != final_row.next_byte or
+        tracker.bit_offset != final_row.next_bit)
+    {
+        return error.Task474PackedCursorAdvancedToWrongPosition;
+    }
+}
+
+test "P0-07 task 474 packed integer cursor geometry is MSB-origin and byte-intersection exact" {
+    const three_ten_five = [_]Task474PackedGeometryRow{
+        .{ .start_byte = 0, .start_bit = 0, .width = 3, .intersected_bytes = 1, .next_byte = 0, .next_bit = 3 },
+        .{ .start_byte = 0, .start_bit = 3, .width = 10, .intersected_bytes = 2, .next_byte = 1, .next_bit = 5 },
+        .{ .start_byte = 1, .start_bit = 5, .width = 5, .intersected_bytes = 2, .next_byte = 2, .next_bit = 2 },
+    };
+    const one_eight_seven = [_]Task474PackedGeometryRow{
+        .{ .start_byte = 0, .start_bit = 0, .width = 1, .intersected_bytes = 1, .next_byte = 0, .next_bit = 1 },
+        .{ .start_byte = 0, .start_bit = 1, .width = 8, .intersected_bytes = 2, .next_byte = 1, .next_bit = 1 },
+        .{ .start_byte = 1, .start_bit = 1, .width = 7, .intersected_bytes = 1, .next_byte = 2, .next_bit = 0 },
+    };
+
+    try task474ExpectPackedGeometrySequence(&three_ten_five);
+    try task474ExpectPackedGeometrySequence(&one_eight_seven);
+}
+
+test "P0-07 task 474 consecutive maximum-width integers keep exact packed cursor geometry" {
+    const rows = [_]Task474PackedGeometryRow{
+        .{ .start_byte = 0, .start_bit = 0, .width = 65_535, .intersected_bytes = 8_192, .next_byte = 8_191, .next_bit = 7 },
+        .{ .start_byte = 8_191, .start_bit = 7, .width = 65_535, .intersected_bytes = 8_193, .next_byte = 16_383, .next_bit = 6 },
+        .{ .start_byte = 16_383, .start_bit = 6, .width = 65_535, .intersected_bytes = 8_193, .next_byte = 24_575, .next_bit = 5 },
+        .{ .start_byte = 24_575, .start_bit = 5, .width = 65_535, .intersected_bytes = 8_193, .next_byte = 32_767, .next_bit = 4 },
+    };
+    try task474ExpectPackedGeometrySequence(&rows);
+}
+
+test "P0-07 task 474 zero-width integers lower identically across endianness without reads or cursor movement" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+
+    const start_bits = [_]u8{ 0, 3 };
+    const endiannesses = [_]ast.Endianness{ .native, .big, .little };
+    const signednesses = [_]bool{ false, true };
+    var emitted_read = false;
+    var emitted_range_check = false;
+    var emitted_other_binary_artifact = false;
+    var changed_cursor = false;
+    var discarded_value_materialized = false;
+    var materialization_failure: ?anyerror = null;
+    var endianness_changed_materialization = false;
+
+    for (start_bits) |start_bit| {
+        for (signednesses) |signed| {
+            var endianness_materialization_baseline: ?Task474BinaryArtifacts = null;
+            for (endiannesses) |endianness| {
+                var builder = IrBuilder.init(allocator, &interner);
+                defer builder.deinit();
+                var tracker = BinOffsetTracker{};
+                var read_plan: IrBuilder.BinaryReadPlan = .{};
+                defer read_plan.deinit(allocator);
+                var read_cursor: IrBuilder.BinarySegmentCursor = .{};
+
+                if (start_bit != 0) {
+                    try builder.lowerBinarySegment(
+                        &tracker,
+                        .{ .case_arms = &.{} },
+                        .{
+                            .pattern = null,
+                            .type_spec = .{ .integer = .{ .signed = false, .bits = start_bit } },
+                            .endianness = .big,
+                            .size = null,
+                            .string_literal = null,
+                            .span = .{ .start = 0, .end = 8 },
+                        },
+                        try read_cursor.takeSite(),
+                        7,
+                        null,
+                        null,
+                        .{ .prepare = &read_plan },
+                        &read_cursor,
+                    );
+                }
+
+                const artifacts_before = try task474CollectBinaryArtifacts(
+                    allocator,
+                    builder.current_instrs.items,
+                );
+                const tracker_before = tracker;
+                try builder.lowerBinarySegment(
+                    &tracker,
+                    .{ .case_arms = &.{} },
+                    .{
+                        .pattern = null,
+                        .type_spec = .{ .integer = .{ .signed = signed, .bits = 0 } },
+                        .endianness = endianness,
+                        .size = null,
+                        .string_literal = null,
+                        .span = .{ .start = 10, .end = 18 },
+                    },
+                    try read_cursor.takeSite(),
+                    7,
+                    90,
+                    null,
+                    .{ .prepare = &read_plan },
+                    &read_cursor,
+                );
+
+                const artifacts_after = try task474CollectBinaryArtifacts(
+                    allocator,
+                    builder.current_instrs.items,
+                );
+                emitted_read = emitted_read or !task474SameArtifactSet(
+                    BinReadInt,
+                    artifacts_before.integer_reads[0..artifacts_before.integer_read_count],
+                    artifacts_after.integer_reads[0..artifacts_after.integer_read_count],
+                );
+                emitted_range_check = emitted_range_check or !task474SameArtifactSet(
+                    BinLenCheck,
+                    artifacts_before.range_checks[0..artifacts_before.range_check_count],
+                    artifacts_after.range_checks[0..artifacts_after.range_check_count],
+                );
+                emitted_other_binary_artifact = emitted_other_binary_artifact or
+                    !task474SameZeroWidthControlArtifacts(&artifacts_before, &artifacts_after);
+                changed_cursor = changed_cursor or !std.meta.eql(tracker_before, tracker);
+
+                task474ExpectOnlyZeroWidthMaterialization(
+                    &artifacts_before,
+                    &artifacts_after,
+                    90,
+                    signed,
+                ) catch |failure| {
+                    if (materialization_failure == null) materialization_failure = failure;
+                };
+                if (endianness_materialization_baseline) |*baseline| {
+                    endianness_changed_materialization = endianness_changed_materialization or
+                        !task474SameCompleteArtifacts(baseline, &artifacts_after);
+                } else {
+                    endianness_materialization_baseline = artifacts_after;
+                }
+
+                const discarded_before = artifacts_after;
+                const discarded_tracker_before = tracker;
+                try builder.lowerBinarySegment(
+                    &tracker,
+                    .{ .case_arms = &.{} },
+                    .{
+                        .pattern = null,
+                        .type_spec = .{ .integer = .{ .signed = signed, .bits = 0 } },
+                        .endianness = endianness,
+                        .size = null,
+                        .string_literal = null,
+                        .span = .{ .start = 20, .end = 28 },
+                    },
+                    try read_cursor.takeSite(),
+                    7,
+                    null,
+                    null,
+                    .{ .prepare = &read_plan },
+                    &read_cursor,
+                );
+                const discarded_after = try task474CollectBinaryArtifacts(
+                    allocator,
+                    builder.current_instrs.items,
+                );
+                discarded_value_materialized = discarded_value_materialized or
+                    !task474SameCompleteArtifacts(&discarded_before, &discarded_after);
+                changed_cursor = changed_cursor or !std.meta.eql(discarded_tracker_before, tracker);
+            }
+        }
+    }
+
+    if (emitted_read) return error.Task474ZeroWidthIntegerEmittedRead;
+    if (emitted_range_check) return error.Task474ZeroWidthIntegerEmittedBoundsCheck;
+    if (emitted_other_binary_artifact) return error.Task474ZeroWidthIntegerEmittedBinaryArtifact;
+    if (changed_cursor) return error.Task474ZeroWidthIntegerMovedPackedCursor;
+    if (discarded_value_materialized) return error.Task474DiscardedZeroWidthIntegerMaterializedValue;
+    if (materialization_failure) |failure| return @as(anyerror!void, failure);
+    if (endianness_changed_materialization) {
+        return error.Task474ZeroWidthEndiannessChangedMaterialization;
+    }
+}
+
+fn task474EnterDynamicBinaryBoundary(
+    builder: *IrBuilder,
+    tracker: *BinOffsetTracker,
+    binding_locals: *const IrBuilder.BinaryBindingLocalMap,
+    range_condition: *?LocalId,
+    read_plan: *IrBuilder.BinaryReadPlan,
+    read_cursor: *IrBuilder.BinarySegmentCursor,
+    length_name: ast.StringId,
+) !void {
+    try builder.lowerBinarySegment(
+        tracker,
+        .{ .binding_locals = binding_locals },
+        .{
+            .pattern = null,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = binarySizeVariableForIrTest(
+                17,
+                length_name,
+                .{ .start = 12, .end = 18 },
+            ),
+            .string_literal = null,
+            .span = .{ .start = 2, .end = 19 },
+        },
+        try read_cursor.takeSite(),
+        7,
+        null,
+        range_condition,
+        .{ .prepare = read_plan },
+        read_cursor,
+    );
+}
+
+test "P0-07 task 474 zero-width integers materialize typed zeros before dynamic sub-byte refusal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    const length_name = try interner.intern("length");
+    const signednesses = [_]bool{ false, true };
+    const endiannesses = [_]ast.Endianness{ .native, .big, .little };
+
+    var refusal_count: usize = 0;
+    var discarded_refusal_count: usize = 0;
+    var emitted_read = false;
+    var emitted_range_check = false;
+    var emitted_other_binary_artifact = false;
+    var moved_cursor = false;
+    var emitted_diagnostic = false;
+    var discarded_artifacts_changed = false;
+    var discarded_cursor_changed = false;
+    var materialization_failure: ?anyerror = null;
+    var endianness_changed_materialization = false;
+
+    for (signednesses) |signed| {
+        var endianness_baseline: ?Task474BinaryArtifacts = null;
+        for (endiannesses) |endianness| {
+            var builder = IrBuilder.init(allocator, &interner);
+            defer builder.deinit();
+            builder.next_local = 200;
+            var binding_locals = IrBuilder.BinaryBindingLocalMap.init(allocator);
+            defer binding_locals.deinit();
+            try binding_locals.put(17, 42);
+            var tracker = BinOffsetTracker{};
+            var range_condition: ?LocalId = null;
+            var read_plan: IrBuilder.BinaryReadPlan = .{};
+            defer read_plan.deinit(allocator);
+            var read_cursor: IrBuilder.BinarySegmentCursor = .{};
+            try task474EnterDynamicBinaryBoundary(
+                &builder,
+                &tracker,
+                &binding_locals,
+                &range_condition,
+                &read_plan,
+                &read_cursor,
+                length_name,
+            );
+            if (!tracker.is_dynamic) return error.Task474FixtureDidNotReachDynamicBoundary;
+
+            const artifacts_before = try task474CollectBinaryArtifacts(
+                allocator,
+                builder.current_instrs.items,
+            );
+            const tracker_before = tracker;
+            const range_condition_before = range_condition;
+            const diagnostic_count_before = builder.errors.items.len;
+            var refused = false;
+            builder.lowerBinarySegment(
+                &tracker,
+                .{ .binding_locals = &binding_locals },
+                .{
+                    .pattern = null,
+                    .type_spec = .{ .integer = .{ .signed = signed, .bits = 0 } },
+                    .endianness = endianness,
+                    .size = null,
+                    .string_literal = null,
+                    .span = .{ .start = 30, .end = 38 },
+                },
+                try read_cursor.takeSite(),
+                7,
+                90,
+                &range_condition,
+                .{ .prepare = &read_plan },
+                &read_cursor,
+            ) catch |failure| {
+                if (failure != error.BinaryPatternSubByteAfterDynamic) {
+                    return @as(anyerror!void, failure);
+                }
+                refusal_count += 1;
+                refused = true;
+            };
+            const artifacts_after = try task474CollectBinaryArtifacts(
+                allocator,
+                builder.current_instrs.items,
+            );
+            emitted_read = emitted_read or !task474SameArtifactSet(
+                BinReadInt,
+                artifacts_before.integer_reads[0..artifacts_before.integer_read_count],
+                artifacts_after.integer_reads[0..artifacts_after.integer_read_count],
+            );
+            emitted_range_check = emitted_range_check or !task474SameArtifactSet(
+                BinLenCheck,
+                artifacts_before.range_checks[0..artifacts_before.range_check_count],
+                artifacts_after.range_checks[0..artifacts_after.range_check_count],
+            );
+            emitted_other_binary_artifact = emitted_other_binary_artifact or
+                !task474SameZeroWidthControlArtifacts(&artifacts_before, &artifacts_after);
+            moved_cursor = moved_cursor or !std.meta.eql(tracker_before, tracker) or
+                range_condition_before != range_condition;
+            emitted_diagnostic = emitted_diagnostic or
+                builder.errors.items.len != diagnostic_count_before;
+            if (!refused) {
+                task474ExpectOnlyZeroWidthMaterialization(
+                    &artifacts_before,
+                    &artifacts_after,
+                    90,
+                    signed,
+                ) catch |failure| {
+                    if (materialization_failure == null) materialization_failure = failure;
+                };
+                if (endianness_baseline) |*baseline| {
+                    endianness_changed_materialization = endianness_changed_materialization or
+                        !task474SameCompleteArtifacts(baseline, &artifacts_after);
+                } else {
+                    endianness_baseline = artifacts_after;
+                }
+            }
+
+            const discarded_before = artifacts_after;
+            const discarded_tracker_before = tracker;
+            const discarded_range_condition_before = range_condition;
+            builder.lowerBinarySegment(
+                &tracker,
+                .{ .binding_locals = &binding_locals },
+                .{
+                    .pattern = null,
+                    .type_spec = .{ .integer = .{ .signed = signed, .bits = 0 } },
+                    .endianness = endianness,
+                    .size = null,
+                    .string_literal = null,
+                    .span = .{ .start = 40, .end = 48 },
+                },
+                try read_cursor.takeSite(),
+                7,
+                null,
+                &range_condition,
+                .{ .prepare = &read_plan },
+                &read_cursor,
+            ) catch |failure| {
+                if (failure != error.BinaryPatternSubByteAfterDynamic) {
+                    return @as(anyerror!void, failure);
+                }
+                discarded_refusal_count += 1;
+            };
+            const discarded_after = try task474CollectBinaryArtifacts(
+                allocator,
+                builder.current_instrs.items,
+            );
+            discarded_artifacts_changed = discarded_artifacts_changed or
+                !task474SameCompleteArtifacts(&discarded_before, &discarded_after);
+            discarded_cursor_changed = discarded_cursor_changed or
+                !std.meta.eql(discarded_tracker_before, tracker) or
+                discarded_range_condition_before != range_condition;
+        }
+    }
+
+    if (refusal_count != 0) return error.Task474ZeroWidthIntegerReachedDynamicRefusal;
+    if (discarded_refusal_count != 0) {
+        return error.Task474DiscardedZeroWidthIntegerReachedDynamicRefusal;
+    }
+    if (emitted_read) return error.Task474DynamicZeroWidthIntegerEmittedRead;
+    if (emitted_range_check) return error.Task474DynamicZeroWidthIntegerEmittedBoundsCheck;
+    if (emitted_other_binary_artifact) {
+        return error.Task474DynamicZeroWidthIntegerEmittedBinaryArtifact;
+    }
+    if (moved_cursor) return error.Task474DynamicZeroWidthIntegerMovedCursor;
+    if (emitted_diagnostic) return error.Task474ZeroWidthIntegerEmittedDiagnostic;
+    if (discarded_artifacts_changed) {
+        return error.Task474DiscardedDynamicZeroWidthIntegerEmittedArtifact;
+    }
+    if (discarded_cursor_changed) {
+        return error.Task474DiscardedDynamicZeroWidthIntegerMovedCursor;
+    }
+    if (materialization_failure) |failure| return @as(anyerror!void, failure);
+    if (endianness_changed_materialization) {
+        return error.Task474DynamicZeroWidthEndiannessChangedMaterialization;
+    }
+}
+
+test "P0-07 task 474 nonzero sub-byte after dynamic preserves its diagnostic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    const length_name = try interner.intern("length");
+
+    var builder = IrBuilder.init(allocator, &interner);
+    defer builder.deinit();
+    builder.next_local = 200;
+    var binding_locals = IrBuilder.BinaryBindingLocalMap.init(allocator);
+    defer binding_locals.deinit();
+    try binding_locals.put(17, 42);
+    var tracker = BinOffsetTracker{};
+    var range_condition: ?LocalId = null;
+    var read_plan: IrBuilder.BinaryReadPlan = .{};
+    defer read_plan.deinit(allocator);
+    var read_cursor: IrBuilder.BinarySegmentCursor = .{};
+    try task474EnterDynamicBinaryBoundary(
+        &builder,
+        &tracker,
+        &binding_locals,
+        &range_condition,
+        &read_plan,
+        &read_cursor,
+        length_name,
+    );
+
+    const refusal_span = ast.SourceSpan{ .start = 31, .end = 39 };
+    const artifacts_before = try task474CollectBinaryArtifacts(
+        allocator,
+        builder.current_instrs.items,
+    );
+    const tracker_before = tracker;
+    const range_condition_before = range_condition;
+    const diagnostic_count_before = builder.errors.items.len;
+    try std.testing.expectError(
+        error.BinaryPatternSubByteAfterDynamic,
+        builder.lowerBinarySegment(
+            &tracker,
+            .{ .binding_locals = &binding_locals },
+            .{
+                .pattern = null,
+                .type_spec = .{ .integer = .{ .signed = false, .bits = 1 } },
+                .endianness = .big,
+                .size = null,
+                .string_literal = null,
+                .span = refusal_span,
+            },
+            try read_cursor.takeSite(),
+            7,
+            90,
+            &range_condition,
+            .{ .prepare = &read_plan },
+            &read_cursor,
+        ),
+    );
+
+    const artifacts_after = try task474CollectBinaryArtifacts(
+        allocator,
+        builder.current_instrs.items,
+    );
+    if (!task474SameCompleteArtifacts(&artifacts_before, &artifacts_after)) {
+        return error.Task474SubByteRefusalChangedIrArtifacts;
+    }
+    try std.testing.expect(std.meta.eql(tracker_before, tracker));
+    try std.testing.expectEqual(range_condition_before, range_condition);
+    try std.testing.expectEqual(diagnostic_count_before + 1, builder.errors.items.len);
+    const diagnostic = builder.errors.items[diagnostic_count_before];
+    try std.testing.expectEqual(refusal_span.start, diagnostic.span.start);
+    try std.testing.expectEqual(refusal_span.end, diagnostic.span.end);
+    try std.testing.expectEqualStrings(
+        "a binary pattern segment narrower than one byte cannot follow a variable-size segment",
+        diagnostic.message,
+    );
+    try std.testing.expectEqualStrings(
+        "the bit position after a variable-size segment is only known at runtime; give the earlier segments a fixed size, or widen this one to a whole number of bytes",
+        diagnostic.help orelse return error.Task474MissingSubByteAfterDynamicHelp,
+    );
+}
+
+test "P0-07 task 474 fixed 18-bit frames accept final-byte padding and reject extra bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+
+    const segments = [_]hir_mod.BinaryMatchSegment{
+        .{
+            .pattern = null,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 3 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 2, .end = 10 },
+        },
+        .{
+            .pattern = null,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 10 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 12, .end = 21 },
+        },
+        .{
+            .pattern = null,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 5 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 23, .end = 31 },
+        },
+    };
+    const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{ .segments = &segments } };
+    const params = [_]hir_mod.TypedParam{.{
+        .binding_id = null,
+        .name = null,
+        .type_id = types_mod.TypeStore.STRING,
+        .pattern = &binary_pattern,
+    }};
+    const matched_result = try testExpr(allocator, .{ .int_lit = 111 });
+    matched_result.type_id = types_mod.TypeStore.I64;
+    const statements = [_]hir_mod.Stmt{.{ .expr = matched_result }};
+    const clause = hir_mod.Clause{
+        .params = &params,
+        .return_type = types_mod.TypeStore.I64,
+        .decision = try testFailureDecision(allocator),
+        .body = try testBlock(allocator, &statements),
+        .refinement = null,
+        .tuple_bindings = &.{},
+    };
+
+    var builder = IrBuilder.init(allocator, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+    try builder.emitClauseBindingsAndBody(&clause);
+
+    if (try task474EvaluateMatchedGuardPath(builder.current_instrs.items, 111, 2)) {
+        return error.Task474FixedFrameAcceptedTooFewBytes;
+    }
+    if (!try task474EvaluateMatchedGuardPath(builder.current_instrs.items, 111, 3)) {
+        return error.Task474FixedFrameRejectedFinalBytePadding;
+    }
+    if (try task474EvaluateMatchedGuardPath(builder.current_instrs.items, 111, 4)) {
+        return error.Task474FixedFrameAcceptedFourthByte;
+    }
+}
+
+const Task474BinaryEntryPoint = enum {
+    function_head,
+    case_expression,
+};
+
+const Task474BinaryEntryContract = enum {
+    frame_dominance,
+    occurrence_identity,
+};
+
+fn task474LocalDefinitionCount(
+    artifacts: *const Task474BinaryArtifacts,
+    local: LocalId,
+) usize {
+    var count: usize = 0;
+    for (artifacts.definition_destinations[0..artifacts.definition_destination_count]) |destination| {
+        if (destination == local) count += 1;
+    }
+    return count;
+}
+
+fn task474ExpectBinaryEntryArtifacts(
+    entry_point: Task474BinaryEntryPoint,
+    contract: Task474BinaryEntryContract,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+
+    const integer_name = try interner.intern("integer_value");
+    const string_name = try interner.intern("string_value");
+    const utf8_name = try interner.intern("codepoint");
+    const pinned_name = try interner.intern("pinned_value");
+    const integer_binding_id: scope_mod.BindingId = 41;
+    const string_binding_id: scope_mod.BindingId = 51;
+    const utf8_binding_id: scope_mod.BindingId = 53;
+    const canonical_integer_local: LocalId = 42;
+    const canonical_string_local: LocalId = 52;
+    const canonical_utf8_local: LocalId = 54;
+    const pinned_storage_local: LocalId = 70;
+
+    const pinned_storage = hir_mod.Expr{
+        .kind = .{ .local_get = pinned_storage_local },
+        .type_id = types_mod.TypeStore.UNKNOWN,
+        .span = .{ .start = 30, .end = 36 },
+    };
+    const fresh_integer_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = integer_name,
+        .binding_id = integer_binding_id,
+        .span = .{ .start = 2, .end = 15 },
+    } };
+    const repeated_integer_pattern = hir_mod.MatchPattern{ .repeated_bind = .{
+        .name = integer_name,
+        .binding_id = integer_binding_id,
+        .span = .{ .start = 17, .end = 30 },
+    } };
+    const pinned_integer_pattern = hir_mod.MatchPattern{ .lexical_pin = .{
+        .name = pinned_name,
+        .binding_id = 71,
+        .span = .{ .start = 32, .end = 45 },
+        .storage = &pinned_storage,
+    } };
+    const fresh_string_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = string_name,
+        .binding_id = string_binding_id,
+        .span = .{ .start = 57, .end = 69 },
+    } };
+    const fresh_utf8_pattern = hir_mod.MatchPattern{ .fresh_bind = .{
+        .name = utf8_name,
+        .binding_id = utf8_binding_id,
+        .span = .{ .start = 71, .end = 80 },
+    } };
+    const segments = [_]hir_mod.BinaryMatchSegment{
+        .{
+            .pattern = &fresh_integer_pattern,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 13 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 2, .end = 15 },
+        },
+        .{
+            .pattern = &repeated_integer_pattern,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 13 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 17, .end = 30 },
+        },
+        .{
+            .pattern = &pinned_integer_pattern,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 13 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 32, .end = 45 },
+        },
+        .{
+            .pattern = null,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 1 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 47, .end = 55 },
+        },
+        .{
+            .pattern = &fresh_string_pattern,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = .{ .literal = 2 },
+            .string_literal = null,
+            .span = .{ .start = 57, .end = 69 },
+        },
+        .{
+            .pattern = &fresh_utf8_pattern,
+            .type_spec = .utf8,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 71, .end = 80 },
+        },
+    };
+
+    const matched_marker = try testExpr(allocator, .{ .int_lit = 111 });
+    matched_marker.type_id = types_mod.TypeStore.I64;
+    const matched_elements = [_]*const hir_mod.Expr{matched_marker};
+    const matched_list = try testExpr(allocator, .{ .list_init = &matched_elements });
+    const matched_statements = [_]hir_mod.Stmt{.{ .expr = matched_list }};
+    const matched_body = try testBlock(allocator, &matched_statements);
+    const fallback_marker = try testExpr(allocator, .{ .int_lit = 222 });
+    fallback_marker.type_id = types_mod.TypeStore.I64;
+    const fallback_statements = [_]hir_mod.Stmt{.{ .expr = fallback_marker }};
+    const fallback_body = try testBlock(allocator, &fallback_statements);
+
+    var builder = IrBuilder.init(allocator, &interner);
+    defer builder.deinit();
+    builder.next_local = 100;
+
+    switch (entry_point) {
+        .function_head => {
+            const binary_pattern = hir_mod.MatchPattern{ .binary_match = .{ .segments = &segments } };
+            const params = [_]hir_mod.TypedParam{.{
+                .binding_id = null,
+                .name = null,
+                .type_id = types_mod.TypeStore.STRING,
+                .pattern = &binary_pattern,
+            }};
+            const binary_bindings = [_]hir_mod.BinaryBinding{
+                .{
+                    .binding_id = integer_binding_id,
+                    .name = integer_name,
+                    .param_index = 0,
+                    .segment_index = 0,
+                    .local_index = canonical_integer_local,
+                    .segment = segments[0],
+                },
+                .{
+                    .binding_id = string_binding_id,
+                    .name = string_name,
+                    .param_index = 0,
+                    .segment_index = 4,
+                    .local_index = canonical_string_local,
+                    .segment = segments[4],
+                },
+                .{
+                    .binding_id = utf8_binding_id,
+                    .name = utf8_name,
+                    .param_index = 0,
+                    .segment_index = 5,
+                    .local_index = canonical_utf8_local,
+                    .segment = segments[5],
+                },
+            };
+            const clause = hir_mod.Clause{
+                .params = &params,
+                .return_type = types_mod.TypeStore.UNKNOWN,
+                .decision = try testFailureDecision(allocator),
+                .body = matched_body,
+                .refinement = null,
+                .tuple_bindings = &.{},
+                .binary_bindings = &binary_bindings,
+            };
+            try builder.emitClauseBindingsAndBody(&clause);
+        },
+        .case_expression => {
+            const owner_bindings = [_]hir_mod.CaseBinding{
+                .{
+                    .binding_id = integer_binding_id,
+                    .name = integer_name,
+                    .local_index = canonical_integer_local,
+                    .kind = .binary_element,
+                    .element_index = 0,
+                },
+                .{
+                    .binding_id = string_binding_id,
+                    .name = string_name,
+                    .local_index = canonical_string_local,
+                    .kind = .binary_element,
+                    .element_index = 4,
+                },
+                .{
+                    .binding_id = utf8_binding_id,
+                    .name = utf8_name,
+                    .local_index = canonical_utf8_local,
+                    .kind = .binary_element,
+                    .element_index = 5,
+                },
+            };
+            const arms = [_]hir_mod.CaseArm{
+                .{ .pattern = null, .guard = null, .body = matched_body, .bindings = &owner_bindings },
+                .{ .pattern = null, .guard = null, .body = fallback_body, .bindings = &.{} },
+            };
+            const scrutinee = try testExpr(allocator, .{ .scrutinee_get = 0 });
+            const decision = hir_mod.Decision{ .check_binary = .{
+                .scrutinee = scrutinee,
+                .owner_body_index = 0,
+                .min_byte_size = 8,
+                .segments = &segments,
+                .success = try testSuccessDecision(allocator, 0),
+                .failure = try testSuccessDecision(allocator, 1),
+            } };
+            var scrutinee_map = std.AutoHashMap(u32, LocalId).init(allocator);
+            defer scrutinee_map.deinit();
+            try scrutinee_map.put(0, 7);
+            try builder.lowerDecisionTreeForCase(&decision, &arms, &scrutinee_map, 99);
+        },
+    }
+
+    const full_artifacts = try task474CollectBinaryArtifacts(allocator, builder.current_instrs.items);
+    if (contract == .frame_dominance) {
+        if (full_artifacts.integer_read_count == 0 or
+            full_artifacts.slice_count == 0 or
+            full_artifacts.utf8_read_count == 0 or
+            full_artifacts.range_check_count == 0 or
+            full_artifacts.allocation_count == 0)
+        {
+            return error.Task474BinaryArtifactFixtureWasVacuous;
+        }
+
+        const frame_guard = try task474FindCompleteBinaryArtifactGuard(
+            allocator,
+            &full_artifacts,
+            111,
+        );
+        const guarded_artifacts = try task474CollectBinaryArtifacts(allocator, frame_guard.body);
+        try task474ExpectOrderedBinaryGuardTree(
+            builder.current_instrs.items,
+            &full_artifacts,
+            frame_guard,
+            111,
+        );
+
+        switch (entry_point) {
+            .function_head => {
+                if (full_artifacts.match_fail_count != 1 or guarded_artifacts.match_fail_count != 0) {
+                    return error.Task474FunctionRejectionPathWasNotSeparated;
+                }
+            },
+            .case_expression => {
+                if (!task474ContainsIntegerConstantValue(&full_artifacts, 222) or
+                    task474ContainsIntegerConstantValue(&guarded_artifacts, 222))
+                {
+                    return error.Task474CaseFallbackPathWasNotSeparated;
+                }
+            },
+        }
+        return;
+    }
+
+    if (full_artifacts.integer_read_count != 3) {
+        return error.Task474BinaryOccurrenceWasReExtracted;
+    }
+
+    const expected_positions = [_]struct {
+        start_byte: u32,
+        start_bit: u8,
+    }{
+        .{ .start_byte = 0, .start_bit = 0 },
+        .{ .start_byte = 1, .start_bit = 5 },
+        .{ .start_byte = 3, .start_bit = 2 },
+    };
+    var occurrence_reads: [expected_positions.len]?BinReadInt = .{null} ** expected_positions.len;
+    for (full_artifacts.integer_reads[0..full_artifacts.integer_read_count]) |read| {
+        if (read.bits != 13 or read.signed or read.endianness != .big) {
+            return error.Task474OccurrenceReadDescriptorChanged;
+        }
+        const start_byte = switch (read.offset) {
+            .static => |offset| offset,
+            .dynamic => return error.Task474OccurrenceReadUsedDynamicPackedPosition,
+        };
+        var matched_position: ?usize = null;
+        for (expected_positions, 0..) |expected, position_index| {
+            if (start_byte == expected.start_byte and read.bit_offset == expected.start_bit) {
+                matched_position = position_index;
+                break;
+            }
+        }
+        const position_index = matched_position orelse
+            return error.Task474OccurrenceReadDidNotMatchPackedSegmentGeometry;
+        if (occurrence_reads[position_index] != null) {
+            return error.Task474BinaryOccurrenceWasReExtracted;
+        }
+        occurrence_reads[position_index] = read;
+    }
+
+    const fresh_read = occurrence_reads[0] orelse return error.Task474MissingFreshOccurrenceDecode;
+    const repeated_read = occurrence_reads[1] orelse return error.Task474MissingRepeatedOccurrenceDecode;
+    const pinned_read = occurrence_reads[2] orelse return error.Task474MissingPinnedOccurrenceDecode;
+
+    var expected_source_origin: ?LocalId = null;
+    for (full_artifacts.range_checks[0..full_artifacts.range_check_count]) |range_check| {
+        const source_origin = try task474ResolveAliasOrigin(
+            &full_artifacts,
+            range_check.scrutinee,
+            task474_artifact_capacity,
+        );
+        if (expected_source_origin) |expected| {
+            if (source_origin != expected) {
+                return error.Task474OccurrenceRangePredicatesChangedBinarySource;
+            }
+        } else {
+            expected_source_origin = source_origin;
+        }
+    }
+    const binary_source_origin = expected_source_origin orelse
+        return error.Task474MissingOccurrenceRangePredicate;
+    for ([_]BinReadInt{ fresh_read, repeated_read, pinned_read }) |read| {
+        if (try task474ResolveAliasOrigin(
+            &full_artifacts,
+            read.source,
+            task474_artifact_capacity,
+        ) != binary_source_origin) {
+            return error.Task474OccurrenceReadsChangedBinarySource;
+        }
+    }
+
+    if (fresh_read.dest != canonical_integer_local or
+        task474LocalDefinitionCount(&full_artifacts, canonical_integer_local) != 1)
+    {
+        return error.Task474FreshOccurrenceDidNotWriteCanonicalLocalOnce;
+    }
+    if (repeated_read.dest == canonical_integer_local or
+        repeated_read.dest == pinned_storage_local or
+        pinned_read.dest == canonical_integer_local or
+        pinned_read.dest == pinned_storage_local or
+        repeated_read.dest == pinned_read.dest or
+        task474LocalDefinitionCount(&full_artifacts, repeated_read.dest) != 1 or
+        task474LocalDefinitionCount(&full_artifacts, pinned_read.dest) != 1 or
+        task474LocalDefinitionCount(&full_artifacts, pinned_storage_local) != 0)
+    {
+        return error.Task474RepeatedAndPinnedOccurrencesDidNotUseDistinctTemporaries;
+    }
+    const temporary_origins = [_]LocalId{ repeated_read.dest, pinned_read.dest };
+    const storage_origins = [_]LocalId{ canonical_integer_local, pinned_storage_local };
+    var equality_counts = [_]usize{ 0, 0 };
+    var relevant_equality_count: usize = 0;
+    for (full_artifacts.binary_operations[0..full_artifacts.binary_operation_count]) |operation| {
+        if (operation.op != .eq) continue;
+        const lhs_origin = try task474ResolveAliasOrigin(
+            &full_artifacts,
+            operation.lhs,
+            task474_artifact_capacity,
+        );
+        const rhs_origin = try task474ResolveAliasOrigin(
+            &full_artifacts,
+            operation.rhs,
+            task474_artifact_capacity,
+        );
+
+        var touches_occurrence_storage = false;
+        for (temporary_origins) |origin| {
+            touches_occurrence_storage = touches_occurrence_storage or
+                lhs_origin == origin or rhs_origin == origin;
+        }
+        for (storage_origins) |origin| {
+            touches_occurrence_storage = touches_occurrence_storage or
+                lhs_origin == origin or rhs_origin == origin;
+        }
+        if (!touches_occurrence_storage) continue;
+        relevant_equality_count += 1;
+
+        var matched_occurrence: ?usize = null;
+        for (temporary_origins, storage_origins, 0..) |temporary, storage, index| {
+            const matched_pair = (lhs_origin == temporary and rhs_origin == storage) or
+                (lhs_origin == storage and rhs_origin == temporary);
+            if (!matched_pair) continue;
+            if (matched_occurrence != null) {
+                return error.Task474OccurrenceEqualityMatchedMultipleStorages;
+            }
+            matched_occurrence = index;
+        }
+        const index = matched_occurrence orelse
+            return error.Task474OccurrenceEqualityUsedWrongCanonicalStorage;
+        equality_counts[index] += 1;
+        if (operation.result_type != .bool_type) {
+            return error.Task474OccurrenceEqualityLostBooleanType;
+        }
+    }
+    if (relevant_equality_count != temporary_origins.len) {
+        return error.Task474OccurrenceStorageParticipatedInExtraEquality;
+    }
+    for (equality_counts) |equality_count| {
+        if (equality_count != 1) {
+            return error.Task474RepeatedOrPinnedOccurrenceComparedWrongNumberOfTimes;
+        }
+    }
+}
+
+test "P0-07 task 474 function-head frame guard dominates all binary artifacts" {
+    try task474ExpectBinaryEntryArtifacts(.function_head, .frame_dominance);
+}
+
+test "P0-07 task 474 case frame guard dominates all binary artifacts" {
+    try task474ExpectBinaryEntryArtifacts(.case_expression, .frame_dominance);
+}
+
+test "P0-07 task 474 function-head fresh repeated and pinned occurrences decode once" {
+    try task474ExpectBinaryEntryArtifacts(.function_head, .occurrence_identity);
+}
+
+test "P0-07 task 474 case fresh repeated and pinned occurrences decode once" {
+    try task474ExpectBinaryEntryArtifacts(.case_expression, .occurrence_identity);
+}
+
+test "P0-07 task 474 TypeStore integer descriptors lower to exact arbitrary-width ZigTypes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var store = try types_mod.TypeStore.init(allocator, &interner);
+    defer store.deinit();
+
+    const expectations = [_]types_mod.Type.IntType{
+        .{ .signedness = .unsigned, .bits = 0 },
+        .{ .signedness = .signed, .bits = 0 },
+        .{ .signedness = .unsigned, .bits = 13 },
+        .{ .signedness = .signed, .bits = 24 },
+        .{ .signedness = .unsigned, .bits = 65 },
+        .{ .signedness = .unsigned, .bits = 129 },
+        .{ .signedness = .signed, .bits = 129 },
+        .{ .signedness = .unsigned, .bits = 65_535 },
+        .{ .signedness = .signed, .bits = 65_535 },
+    };
+
+    var type_ids: [expectations.len]types_mod.TypeId = undefined;
+    for (expectations, 0..) |expectation, index| {
+        type_ids[index] = try store.addType(.{ .int = expectation });
+        const stored_type = store.getType(type_ids[index]);
+        if (stored_type != .int or !std.meta.eql(stored_type.int, expectation)) {
+            return error.Task474TypeStoreIntegerDescriptorChangedBeforeIr;
+        }
+    }
+
+    if (comptime !@hasField(ZigType, "int")) {
+        return error.Task474MissingArbitraryWidthIntegerZigType;
+    }
+    for (expectations, type_ids) |expectation, type_id| {
+        const lowered = try typeIdToZigTypeWithStore(type_id, &store);
+        try task474ExpectExactIntegerZigType(
+            lowered,
+            expectation.signedness == .signed,
+            expectation.bits,
+        );
+    }
+}
+
 test "scanExprForTryVariants handles deep expression chains without native recursion" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

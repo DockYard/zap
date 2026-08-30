@@ -13780,6 +13780,2101 @@ test "P0-07 R4-F3 bin_len_check emits static and dynamic routes through ZirDrive
     try std.testing.expect(driver.local_refs.get(overflow_destination) == null);
 }
 
+const P007IntegerRouteKind = enum {
+    static_unaligned,
+    dynamic_unaligned,
+    static_aligned,
+    dynamic_aligned,
+};
+
+const P007ZirInspection = struct {
+    extern "c" fn zir_builder_get_inst_tag(
+        handle: ?*ZirBuilderHandle,
+        instruction_index: u32,
+    ) u32;
+    extern "c" fn zir_builder_get_inst_int(
+        handle: ?*ZirBuilderHandle,
+        instruction_index: u32,
+        out_value: *u64,
+    ) i32;
+};
+
+/// Declared ceiling on the ZIR a single `bin_read_int` may lower to.
+///
+/// This is a real budget, not a scratch-buffer size. One arbitrary-width
+/// integer read is a bounded operation -- a length check, an offset
+/// computation, the read itself, and the typed result -- and a lowering that
+/// needs more than this many instructions has stopped being a fixed route. It
+/// doubles as the observation array length, which is why exceeding it must
+/// report as a budget failure rather than a harness error.
+const p007_max_route_instructions: usize = 32;
+
+/// Declared ceiling on the captured (destination-producing) subset of a route.
+const p007_max_route_capture_instructions: usize = 16;
+
+/// How an immediate is derived from the segment width, if it is.
+///
+/// Classifying each immediate on its own does not work. The derived quantities
+/// collide with ordinary small constants at some widths and not others: at
+/// bits=65535 the trailing-mask width is 1 and the limb count 1024, while at
+/// bits=65 they are 7 and 2 -- so a route emitting a literal `1` or `2` at both
+/// widths gets normalized at one width and not the other, and two identical
+/// routes compare unequal. Worse, for any byte-multiple width the mask width is
+/// `byte_count * 8 - width == 0`, which makes *every* zero immediate look
+/// width-derived and reduces the liveness gate to nothing in the aligned cells.
+///
+/// So derivation is resolved pairwise instead: two immediates at the same
+/// position reconcile only when they are equal outright, or when the same rule
+/// derives each from its own width.
+const P007WidthDerivation = enum {
+    width,
+    byte_count,
+    limb_count,
+    end_position,
+    trailing_mask_width,
+};
+
+fn p007WidthDerivationOf(
+    immediate: u64,
+    width_immediate: u64,
+) ?P007WidthDerivation {
+    if (width_immediate == 0) return null;
+    if (immediate == width_immediate) return .width;
+
+    const byte_count = (width_immediate + 7) / 8;
+    if (immediate == byte_count) return .byte_count;
+    if (immediate == (width_immediate + 63) / 64) return .limb_count;
+    if (immediate > width_immediate and immediate - width_immediate < 8) {
+        return .end_position;
+    }
+
+    // Only meaningful when the width is not a byte multiple; otherwise this is
+    // plain zero and says nothing about the width.
+    const trailing_mask_width = byte_count * 8 - width_immediate;
+    if (trailing_mask_width != 0 and immediate == trailing_mask_width) {
+        return .trailing_mask_width;
+    }
+
+    return null;
+}
+
+const P007RouteObservation = struct {
+    total_emitted_count: u32,
+    captured_top_level_count: u32,
+    support_instruction_count: u32,
+    relative_capture_indices: [p007_max_route_capture_instructions]u32,
+    instruction_tags: [p007_max_route_instructions]u32,
+    /// Raw immediates, reconciled against the paired observation rather than
+    /// normalized in place -- see `p007WidthDerivationOf`.
+    integer_immediates: [p007_max_route_instructions]u64,
+    has_integer_immediate: [p007_max_route_instructions]bool,
+    width_immediate: u64,
+    destination_occurrence_count: u32,
+    destination_capture_ordinal: u32,
+    destination_is_terminal: bool,
+};
+
+/// Converts an absolute instruction index into one relative to the window.
+///
+/// Both observers bounds-check captured indices against the same window before
+/// converting; the route observer additionally tracks its destination inside
+/// that loop, which is why only the check and conversion are shared rather than
+/// the whole walk.
+fn p007RelativeInstructionIndex(
+    instruction_index: u32,
+    global_count_before: u32,
+    global_count_after: u32,
+) !u32 {
+    if (instruction_index < global_count_before or
+        instruction_index >= global_count_after)
+    {
+        return error.TestUnexpectedResult;
+    }
+    return instruction_index - global_count_before;
+}
+
+/// One emitted instruction's tag and optional integer immediate.
+const P007EmittedInstruction = struct {
+    tag: u32,
+    integer_immediate: u64,
+    has_integer_immediate: bool,
+};
+
+/// Reads one instruction out of the emission window.
+///
+/// The route observer and the affine observer walk the same window and differ
+/// only in how many slots they keep and what they do with each immediate.
+/// Keeping the read itself in one place means a correction to the inspection
+/// call or its error handling cannot land on only one of them.
+fn p007ReadEmittedInstruction(
+    driver: *ZirDriver,
+    instruction_index: u32,
+) !P007EmittedInstruction {
+    const tag = P007ZirInspection.zir_builder_get_inst_tag(
+        driver.handle,
+        instruction_index,
+    );
+    if (tag == error_ref) return error.TestUnexpectedResult;
+
+    var integer_immediate: u64 = 0;
+    return switch (P007ZirInspection.zir_builder_get_inst_int(
+        driver.handle,
+        instruction_index,
+        &integer_immediate,
+    )) {
+        0 => .{
+            .tag = tag,
+            .integer_immediate = integer_immediate,
+            .has_integer_immediate = true,
+        },
+        1 => .{ .tag = tag, .integer_immediate = 0, .has_integer_immediate = false },
+        else => error.TestUnexpectedResult,
+    };
+}
+
+fn p007CollectRouteObservation(
+    driver: *ZirDriver,
+    global_count_before: u32,
+    captured_instruction_indices: []const u32,
+    destination: ir.LocalId,
+    bits: u16,
+) !P007RouteObservation {
+    const global_count_after = zir_builder_get_inst_count(driver.handle);
+    if (global_count_after < global_count_before) return error.TestUnexpectedResult;
+
+    const total_emitted_count = global_count_after - global_count_before;
+    // Distinguish "the lowering exceeded its declared budget" from "the harness
+    // is confused". The first is a finding about the route; the second is a bug
+    // here. Reporting both as `TestUnexpectedResult` made a real budget overrun
+    // read like a broken test.
+    if (total_emitted_count > p007_max_route_instructions) {
+        std.debug.print(
+            "integer read route emitted {d} instructions, budget {d}\n",
+            .{ total_emitted_count, p007_max_route_instructions },
+        );
+        return error.Task474IntegerRouteExceededInstructionBudget;
+    }
+    if (captured_instruction_indices.len > p007_max_route_capture_instructions) {
+        std.debug.print(
+            "integer read route captured {d} instructions, budget {d}\n",
+            .{ captured_instruction_indices.len, p007_max_route_capture_instructions },
+        );
+        return error.Task474IntegerRouteExceededCaptureBudget;
+    }
+    if (captured_instruction_indices.len > total_emitted_count) {
+        return error.TestUnexpectedResult;
+    }
+
+    const stored_destination = driver.local_refs.get(destination) orelse
+        return error.TestUnexpectedResult;
+    const destination_ref = switch (stored_destination) {
+        .inst => |ref| ref,
+        .decl => return error.TestUnexpectedResult,
+    };
+    const destination_instruction_index =
+        zir_builder_ref_to_inst_index(driver.handle, destination_ref);
+    if (destination_instruction_index == error_ref or
+        destination_instruction_index < global_count_before or
+        destination_instruction_index >= global_count_after)
+    {
+        return error.TestUnexpectedResult;
+    }
+
+    var relative_capture_indices =
+        [_]u32{error_ref} ** p007_max_route_capture_instructions;
+    var destination_occurrence_count: u32 = 0;
+    var destination_capture_ordinal: u32 = error_ref;
+    for (captured_instruction_indices, 0..) |instruction_index, capture_ordinal| {
+        relative_capture_indices[capture_ordinal] = try p007RelativeInstructionIndex(
+            instruction_index,
+            global_count_before,
+            global_count_after,
+        );
+        if (instruction_index == destination_instruction_index) {
+            destination_occurrence_count += 1;
+            destination_capture_ordinal = @intCast(capture_ordinal);
+        }
+    }
+
+    var instruction_tags = [_]u32{error_ref} ** p007_max_route_instructions;
+    var has_integer_immediate = [_]bool{false} ** p007_max_route_instructions;
+    var integer_immediates =
+        [_]u64{0} ** p007_max_route_instructions;
+    const width_immediate: u64 = bits;
+    var relative_instruction_index: u32 = 0;
+    while (relative_instruction_index < total_emitted_count) : (relative_instruction_index += 1) {
+        const instruction_index = global_count_before + relative_instruction_index;
+        const emitted = try p007ReadEmittedInstruction(driver, instruction_index);
+        instruction_tags[relative_instruction_index] = emitted.tag;
+        if (emitted.has_integer_immediate) {
+            integer_immediates[relative_instruction_index] = emitted.integer_immediate;
+            has_integer_immediate[relative_instruction_index] = true;
+        }
+    }
+
+    const captured_top_level_count: u32 = @intCast(captured_instruction_indices.len);
+    return .{
+        .total_emitted_count = total_emitted_count,
+        .captured_top_level_count = captured_top_level_count,
+        .support_instruction_count = total_emitted_count - captured_top_level_count,
+        .relative_capture_indices = relative_capture_indices,
+        .instruction_tags = instruction_tags,
+        .integer_immediates = integer_immediates,
+        .has_integer_immediate = has_integer_immediate,
+        .width_immediate = width_immediate,
+        .destination_occurrence_count = destination_occurrence_count,
+        .destination_capture_ordinal = destination_capture_ordinal,
+        .destination_is_terminal = destination_occurrence_count == 1 and
+            destination_capture_ordinal + 1 == captured_top_level_count,
+    };
+}
+
+fn p007ObserveIntegerRoute(
+    bits: u16,
+    signed: bool,
+    endianness: @FieldType(ir.BinReadInt, "endianness"),
+    route_kind: P007IntegerRouteKind,
+) !P007RouteObservation {
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+
+    const function_name = "p007_integer_route";
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(
+            driver.handle,
+            function_name.ptr,
+            @intCast(function_name.len),
+            @intFromEnum(Zir.Inst.Ref.bool_type),
+        ),
+    );
+    defer _ = zir_builder_end_func(driver.handle);
+
+    const source_local: ir.LocalId = 0;
+    const source_ref = zir_builder_emit_param(
+        driver.handle,
+        "data".ptr,
+        "data".len,
+        @intFromEnum(Zir.Inst.Ref.slice_const_u8_type),
+    );
+    try std.testing.expect(source_ref != error_ref);
+    try driver.setLocal(source_local, source_ref);
+
+    const dynamic_offset_local: ir.LocalId = 1;
+    switch (route_kind) {
+        .dynamic_unaligned, .dynamic_aligned => {
+            const dynamic_offset_ref = zir_builder_emit_param(
+                driver.handle,
+                "offset".ptr,
+                "offset".len,
+                @intFromEnum(Zir.Inst.Ref.i64_type),
+            );
+            try std.testing.expect(dynamic_offset_ref != error_ref);
+            try driver.setLocal(dynamic_offset_local, dynamic_offset_ref);
+        },
+        .static_unaligned, .static_aligned => {},
+    }
+
+    const offset: ir.BinOffset = switch (route_kind) {
+        .static_unaligned, .static_aligned => .{ .static = 0 },
+        .dynamic_unaligned, .dynamic_aligned => .{ .dynamic = dynamic_offset_local },
+    };
+    const bit_offset: u8 = switch (route_kind) {
+        .static_unaligned, .dynamic_unaligned => 3,
+        .static_aligned, .dynamic_aligned => 0,
+    };
+    const destination: ir.LocalId = 2;
+    const global_count_before = zir_builder_get_inst_count(driver.handle);
+
+    driver.beginCapture();
+    var capture_open = true;
+    errdefer if (capture_open) driver.discardCapture();
+    try driver.emitInstruction(.{ .bin_read_int = .{
+        .dest = destination,
+        .source = source_local,
+        .offset = offset,
+        .bits = bits,
+        .signed = signed,
+        .endianness = endianness,
+        .bit_offset = bit_offset,
+    } });
+    var captured_len: u32 = 0;
+    const captured_ptr = driver.endCapture(&captured_len);
+    capture_open = false;
+
+    const captured_count: usize = @intCast(captured_len);
+    if (captured_count > p007_max_route_capture_instructions) {
+        return error.TestUnexpectedResult;
+    }
+    var captured_instruction_indices =
+        [_]u32{error_ref} ** p007_max_route_capture_instructions;
+    @memcpy(
+        captured_instruction_indices[0..captured_count],
+        captured_ptr[0..captured_count],
+    );
+
+    return p007CollectRouteObservation(
+        &driver,
+        global_count_before,
+        captured_instruction_indices[0..captured_count],
+        destination,
+        bits,
+    );
+}
+
+fn p007ExpectEquivalentRouteObservations(
+    first_width: P007RouteObservation,
+    second_width: P007RouteObservation,
+) !void {
+    try std.testing.expect(first_width.total_emitted_count > 0);
+    try std.testing.expect(first_width.captured_top_level_count > 0);
+    try std.testing.expect(first_width.support_instruction_count > 0);
+    try std.testing.expectEqual(@as(u32, 1), first_width.destination_occurrence_count);
+    try std.testing.expect(first_width.destination_is_terminal);
+
+    try std.testing.expect(second_width.total_emitted_count > 0);
+    try std.testing.expect(second_width.captured_top_level_count > 0);
+    try std.testing.expect(second_width.support_instruction_count > 0);
+    try std.testing.expectEqual(@as(u32, 1), second_width.destination_occurrence_count);
+    try std.testing.expect(second_width.destination_is_terminal);
+
+    // Shape must match exactly; only immediates get reconciled.
+    try std.testing.expectEqual(first_width.total_emitted_count, second_width.total_emitted_count);
+    try std.testing.expectEqual(first_width.captured_top_level_count, second_width.captured_top_level_count);
+    try std.testing.expectEqual(first_width.support_instruction_count, second_width.support_instruction_count);
+    try std.testing.expectEqual(first_width.relative_capture_indices, second_width.relative_capture_indices);
+    try std.testing.expectEqual(first_width.instruction_tags, second_width.instruction_tags);
+    try std.testing.expectEqual(first_width.has_integer_immediate, second_width.has_integer_immediate);
+    try std.testing.expectEqual(first_width.destination_capture_ordinal, second_width.destination_capture_ordinal);
+
+    // An immediate that differs between the two widths is only acceptable when
+    // the same derivation rule produces each from its own width. At least one
+    // must differ that way: a route that never mentions the width is not a
+    // route for a width-parameterised read.
+    var width_varying_immediate_count: u32 = 0;
+    for (0..p007_max_route_instructions) |index| {
+        if (!first_width.has_integer_immediate[index]) continue;
+        const first_immediate = first_width.integer_immediates[index];
+        const second_immediate = second_width.integer_immediates[index];
+        if (first_immediate == second_immediate) continue;
+
+        const first_derivation =
+            p007WidthDerivationOf(first_immediate, first_width.width_immediate) orelse {
+                std.debug.print(
+                    "immediate {d} at index {d} is not derived from width {d}\n",
+                    .{ first_immediate, index, first_width.width_immediate },
+                );
+                return error.Task474IntegerRouteVariesWithWidth;
+            };
+        const second_derivation =
+            p007WidthDerivationOf(second_immediate, second_width.width_immediate) orelse {
+                std.debug.print(
+                    "immediate {d} at index {d} is not derived from width {d}\n",
+                    .{ second_immediate, index, second_width.width_immediate },
+                );
+                return error.Task474IntegerRouteVariesWithWidth;
+            };
+        if (first_derivation != second_derivation) {
+            std.debug.print(
+                "immediate at index {d} derives as {t} at one width and {t} at the other\n",
+                .{ index, first_derivation, second_derivation },
+            );
+            return error.Task474IntegerRouteVariesWithWidth;
+        }
+        width_varying_immediate_count += 1;
+    }
+    if (width_varying_immediate_count == 0) {
+        return error.Task474IntegerRouteNeverMentionsWidth;
+    }
+}
+
+test "P0-07 task 474 arbitrary-width integer reads use fixed width-independent ZIR routes" {
+    const route_widths = [_]struct {
+        kind: P007IntegerRouteKind,
+        first_bits: u16,
+        second_bits: u16,
+    }{
+        .{ .kind = .static_unaligned, .first_bits = 65, .second_bits = 65_535 },
+        .{ .kind = .dynamic_unaligned, .first_bits = 65, .second_bits = 65_535 },
+        .{ .kind = .static_aligned, .first_bits = 72, .second_bits = 65_528 },
+        .{ .kind = .dynamic_aligned, .first_bits = 72, .second_bits = 65_528 },
+    };
+    const signednesses = [_]bool{ false, true };
+    const endiannesses = [_]@FieldType(ir.BinReadInt, "endianness"){
+        .big,
+        .little,
+    };
+
+    for (signednesses) |signed| {
+        for (endiannesses) |endianness| {
+            for (route_widths) |route_width| {
+                // Separate builders are load bearing: a width-dependent route
+                // cannot hide behind a shared instruction baseline or a route
+                // learned from the first width seen. Aligned cells use byte-
+                // multiple widths so they exercise the aligned route rather than
+                // merely setting a zero cursor offset on an unaligned width.
+                const first_width = try p007ObserveIntegerRoute(
+                    route_width.first_bits,
+                    signed,
+                    endianness,
+                    route_width.kind,
+                );
+                const second_width = try p007ObserveIntegerRoute(
+                    route_width.second_bits,
+                    signed,
+                    endianness,
+                    route_width.kind,
+                );
+
+                try p007ExpectEquivalentRouteObservations(first_width, second_width);
+            }
+        }
+    }
+}
+
+/// Whether two observations describe the same emitted route.
+///
+/// Compares only what was *emitted*. `width_immediate` is a recorded input
+/// rather than an observation, so including it would make any two routes taken
+/// at different widths trivially unequal -- which is how the offset-kind
+/// comparison below came to assert nothing for four of its six pairs.
+fn p007RouteShapesMatch(
+    left: P007RouteObservation,
+    right: P007RouteObservation,
+) bool {
+    return left.total_emitted_count == right.total_emitted_count and
+        left.captured_top_level_count == right.captured_top_level_count and
+        left.support_instruction_count == right.support_instruction_count and
+        std.meta.eql(left.relative_capture_indices, right.relative_capture_indices) and
+        std.meta.eql(left.instruction_tags, right.instruction_tags) and
+        std.meta.eql(left.integer_immediates, right.integer_immediates) and
+        std.meta.eql(left.has_integer_immediate, right.has_integer_immediate) and
+        left.destination_occurrence_count == right.destination_occurrence_count and
+        left.destination_capture_ordinal == right.destination_capture_ordinal and
+        left.destination_is_terminal == right.destination_is_terminal;
+}
+
+test "P0-07 task 474 integer read routes distinguish offset kind and endianness" {
+    // Width-independence alone is satisfied by a lowering that emits one fixed
+    // route for everything, ignoring offset kind, alignment, and endianness --
+    // every cell above only ever compares a route against *itself at another
+    // width*, so no cell is ever compared to another. These pairs assert the
+    // routes actually differ where the semantics require it.
+    //
+    // Signedness is deliberately not asserted here. It can legitimately ride on
+    // the reified result type, which is an operand reference rather than a tag
+    // or immediate, and `P007RouteObservation` captures neither. The executable
+    // Sema cells already prove signedness end to end: every
+    // `p007AssertExactIntegerResult` compares `typeof(destination)` against the
+    // reified `iN`/`uN` before comparing values.
+    const bits: u16 = 65;
+    const distinct_kinds = [_]P007IntegerRouteKind{
+        .static_unaligned,
+        .dynamic_unaligned,
+        .static_aligned,
+        .dynamic_aligned,
+    };
+
+    // Within one iteration every kind is observed at the SAME width. Varying
+    // the width per kind would make aligned and unaligned observations differ
+    // on their recorded `width_immediate` alone, so those pairs would compare
+    // unequal before a single emitted instruction was examined -- four of the
+    // six pairs would assert nothing.
+    //
+    // Both regimes are still covered, because the static-vs-dynamic pairs here
+    // are the only assertion in this checkpoint that a dynamic offset is
+    // threaded at all. Asserting that solely at a byte-multiple width would let
+    // a lowering with a correct byte-multiple fast path and a bit-granular path
+    // that ignores the offset entirely pass everything: the width-independence
+    // test only ever compares a kind against itself, and both executable
+    // dynamic-offset cells use offset value 0.
+    const shared_widths = [_]u16{ 65, 72 };
+
+    for (shared_widths) |shared_bits| {
+        var observations: [distinct_kinds.len]P007RouteObservation = undefined;
+        for (distinct_kinds, 0..) |kind, index| {
+            observations[index] = try p007ObserveIntegerRoute(
+                shared_bits,
+                false,
+                .big,
+                kind,
+            );
+        }
+
+        for (distinct_kinds, 0..) |left_kind, left_index| {
+            for (distinct_kinds[left_index + 1 ..], left_index + 1..) |right_kind, right_index| {
+                if (p007RouteShapesMatch(observations[left_index], observations[right_index])) {
+                    std.debug.print(
+                        "at {d} bits, route for {t} is indistinguishable from {t}\n",
+                        .{ shared_bits, left_kind, right_kind },
+                    );
+                    return error.Task474IntegerRouteIgnoresOffsetKind;
+                }
+            }
+        }
+    }
+
+    const big_endian_route = try p007ObserveIntegerRoute(bits, false, .big, .static_unaligned);
+    const little_endian_route = try p007ObserveIntegerRoute(bits, false, .little, .static_unaligned);
+    if (p007RouteShapesMatch(big_endian_route, little_endian_route)) {
+        return error.Task474IntegerRouteIgnoresEndianness;
+    }
+}
+
+/// Fixed instructions emitted inside the measured window before any segment.
+///
+/// The zero-segment cell asserts this intercept is nonzero, so both derived
+/// budgets have to carry it or they under-count by exactly this much.
+const p007_affine_scaffold_instructions: usize = 1;
+
+/// Largest segment count the affine-growth check exercises.
+const p007_affine_segment_limit: usize = 6;
+
+/// Declared ceiling on the ZIR emitted for `p007_affine_segment_limit`
+/// maximum-width segments.
+///
+/// Derived from the per-route budget rather than chosen independently. A
+/// standalone number can contradict its sibling: at 96 for 6 segments, a
+/// lowering emitting 20 instructions per segment passes
+/// `p007_max_route_instructions` and then trips this one, reporting "not
+/// affine" for something perfectly affine.
+///
+/// The `+ p007_affine_scaffold_instructions` term is what actually makes the
+/// derivation hold. The measured window includes the fixed scaffold emitted
+/// before the segments, so the worst case for a lowering that fits the
+/// per-route budget is `intercept + segments * per_route`, not
+/// `segments * per_route`. Omitting it leaves the same off-by-the-intercept
+/// contradiction this derivation exists to remove.
+///
+/// Affinity itself is proven by the equal-increment assertions on the growth
+/// series; this bound exists so the observation arrays stay finite.
+const p007_max_affine_instructions: usize =
+    p007_affine_scaffold_instructions +
+    p007_affine_segment_limit * p007_max_route_instructions;
+const p007_max_affine_capture_instructions: usize =
+    p007_affine_scaffold_instructions +
+    p007_affine_segment_limit * p007_max_route_capture_instructions;
+const p007_affine_bits: u16 = 65_535;
+
+const P007AffineRouteObservation = struct {
+    total_emitted_count: u32,
+    captured_top_level_count: u32,
+    support_instruction_count: u32,
+    relative_capture_indices: [p007_max_affine_capture_instructions]u32,
+    instruction_tags: [p007_max_affine_instructions]u32,
+    normalized_integer_immediates: [p007_max_affine_instructions]u64,
+    normalized_width_immediate_count: u32,
+    destination_relative_indices: [p007_affine_segment_limit]u32,
+    destination_capture_ordinals: [p007_affine_segment_limit]u32,
+    destination_occurrence_counts: [p007_affine_segment_limit]u32,
+};
+
+fn p007ObserveAffineIntegerRoutes(
+    segment_count: usize,
+) !P007AffineRouteObservation {
+    if (segment_count > p007_affine_segment_limit) {
+        return error.TestUnexpectedResult;
+    }
+
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+
+    const function_name = "p007_affine_integer_routes";
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(
+            driver.handle,
+            function_name.ptr,
+            @intCast(function_name.len),
+            @intFromEnum(Zir.Inst.Ref.bool_type),
+        ),
+    );
+    defer _ = zir_builder_end_func(driver.handle);
+
+    const source_local: ir.LocalId = 0;
+    const source_ref = zir_builder_emit_param(
+        driver.handle,
+        "data".ptr,
+        "data".len,
+        @intFromEnum(Zir.Inst.Ref.slice_const_u8_type),
+    );
+    try std.testing.expect(source_ref != error_ref);
+    try driver.setLocal(source_local, source_ref);
+
+    const global_count_before = zir_builder_get_inst_count(driver.handle);
+    driver.beginCapture();
+    var capture_open = true;
+    errdefer if (capture_open) driver.discardCapture();
+
+    // This fixed captured instruction makes the affine intercept observable.
+    // The zero-segment cell must retain this exact prefix, so a proportional-
+    // growth check through the origin cannot masquerade as affine growth.
+    const scaffold_ref = zir_builder_emit_int(driver.handle, 0xA5);
+    try std.testing.expect(scaffold_ref != error_ref);
+
+    var segment_index: usize = 0;
+    while (segment_index < segment_count) : (segment_index += 1) {
+        const destination: ir.LocalId = @intCast(segment_index + 1);
+        try driver.emitInstruction(.{ .bin_read_int = .{
+            .dest = destination,
+            .source = source_local,
+            .offset = .{ .static = 0 },
+            .bits = p007_affine_bits,
+            .signed = true,
+            .endianness = .little,
+            .bit_offset = 3,
+        } });
+    }
+
+    var captured_len: u32 = 0;
+    const captured_ptr = driver.endCapture(&captured_len);
+    capture_open = false;
+    const captured_count: usize = @intCast(captured_len);
+    if (captured_count > p007_max_affine_capture_instructions) {
+        std.debug.print(
+            "affine segment lowering captured {d} instructions, budget {d}\n",
+            .{ captured_count, p007_max_affine_capture_instructions },
+        );
+        return error.Task474SegmentLoweringExceededCaptureBudget;
+    }
+    var captured_instruction_indices =
+        [_]u32{error_ref} ** p007_max_affine_capture_instructions;
+    @memcpy(
+        captured_instruction_indices[0..captured_count],
+        captured_ptr[0..captured_count],
+    );
+
+    const global_count_after = zir_builder_get_inst_count(driver.handle);
+    if (global_count_after < global_count_before) return error.TestUnexpectedResult;
+    const total_emitted_count = global_count_after - global_count_before;
+    if (total_emitted_count > p007_max_affine_instructions) {
+        std.debug.print(
+            "affine segment lowering emitted {d} instructions, budget {d}\n",
+            .{ total_emitted_count, p007_max_affine_instructions },
+        );
+        return error.Task474SegmentLoweringExceededInstructionBudget;
+    }
+    if (captured_count > total_emitted_count) {
+        return error.TestUnexpectedResult;
+    }
+
+    var relative_capture_indices =
+        [_]u32{error_ref} ** p007_max_affine_capture_instructions;
+    for (captured_instruction_indices[0..captured_count], 0..) |instruction_index, capture_ordinal| {
+        relative_capture_indices[capture_ordinal] = try p007RelativeInstructionIndex(
+            instruction_index,
+            global_count_before,
+            global_count_after,
+        );
+    }
+
+    var instruction_tags = [_]u32{error_ref} ** p007_max_affine_instructions;
+    var normalized_integer_immediates =
+        [_]u64{0} ** p007_max_affine_instructions;
+    var normalized_width_immediate_count: u32 = 0;
+    var relative_instruction_index: u32 = 0;
+    while (relative_instruction_index < total_emitted_count) : (relative_instruction_index += 1) {
+        const instruction_index = global_count_before + relative_instruction_index;
+        const emitted = try p007ReadEmittedInstruction(&driver, instruction_index);
+        instruction_tags[relative_instruction_index] = emitted.tag;
+        if (emitted.has_integer_immediate) {
+            // Every cell here shares one width, so there is nothing to
+            // reconcile: the affine check compares growth across *segment
+            // counts*, not across widths. Recording the raw immediate keeps a
+            // width-dependent constant visible instead of erasing it.
+            normalized_integer_immediates[relative_instruction_index] =
+                emitted.integer_immediate;
+            if (emitted.integer_immediate == p007_affine_bits) {
+                normalized_width_immediate_count += 1;
+            }
+        }
+    }
+
+    var destination_relative_indices =
+        [_]u32{error_ref} ** p007_affine_segment_limit;
+    var destination_capture_ordinals =
+        [_]u32{error_ref} ** p007_affine_segment_limit;
+    var destination_occurrence_counts =
+        [_]u32{0} ** p007_affine_segment_limit;
+    segment_index = 0;
+    while (segment_index < segment_count) : (segment_index += 1) {
+        const destination: ir.LocalId = @intCast(segment_index + 1);
+        const stored_destination = driver.local_refs.get(destination) orelse
+            return error.TestUnexpectedResult;
+        const destination_ref = switch (stored_destination) {
+            .inst => |ref| ref,
+            .decl => return error.TestUnexpectedResult,
+        };
+        const destination_instruction_index =
+            zir_builder_ref_to_inst_index(driver.handle, destination_ref);
+        if (destination_instruction_index == error_ref or
+            destination_instruction_index < global_count_before or
+            destination_instruction_index >= global_count_after)
+        {
+            return error.TestUnexpectedResult;
+        }
+        destination_relative_indices[segment_index] =
+            destination_instruction_index - global_count_before;
+
+        for (captured_instruction_indices[0..captured_count], 0..) |instruction_index, capture_ordinal| {
+            if (instruction_index == destination_instruction_index) {
+                destination_occurrence_counts[segment_index] += 1;
+                destination_capture_ordinals[segment_index] = @intCast(capture_ordinal);
+            }
+        }
+    }
+
+    const captured_top_level_count: u32 = @intCast(captured_count);
+    return .{
+        .total_emitted_count = total_emitted_count,
+        .captured_top_level_count = captured_top_level_count,
+        .support_instruction_count = total_emitted_count - captured_top_level_count,
+        .relative_capture_indices = relative_capture_indices,
+        .instruction_tags = instruction_tags,
+        .normalized_integer_immediates = normalized_integer_immediates,
+        .normalized_width_immediate_count = normalized_width_immediate_count,
+        .destination_relative_indices = destination_relative_indices,
+        .destination_capture_ordinals = destination_capture_ordinals,
+        .destination_occurrence_counts = destination_occurrence_counts,
+    };
+}
+
+fn p007ExpectAffineRouteShape(
+    zero_segments: P007AffineRouteObservation,
+    three_segments: P007AffineRouteObservation,
+    six_segments: P007AffineRouteObservation,
+) !void {
+    if (three_segments.total_emitted_count < zero_segments.total_emitted_count or
+        six_segments.total_emitted_count < three_segments.total_emitted_count or
+        three_segments.captured_top_level_count < zero_segments.captured_top_level_count or
+        six_segments.captured_top_level_count < three_segments.captured_top_level_count or
+        three_segments.support_instruction_count < zero_segments.support_instruction_count or
+        six_segments.support_instruction_count < three_segments.support_instruction_count or
+        three_segments.normalized_width_immediate_count < zero_segments.normalized_width_immediate_count or
+        six_segments.normalized_width_immediate_count < three_segments.normalized_width_immediate_count)
+    {
+        return error.TestUnexpectedResult;
+    }
+
+    try std.testing.expect(zero_segments.total_emitted_count > 0);
+    try std.testing.expect(zero_segments.captured_top_level_count > 0);
+    try std.testing.expectEqual(
+        @as(u32, 0),
+        zero_segments.normalized_width_immediate_count,
+    );
+
+    const first_emitted_increment =
+        three_segments.total_emitted_count - zero_segments.total_emitted_count;
+    const second_emitted_increment =
+        six_segments.total_emitted_count - three_segments.total_emitted_count;
+    const first_capture_increment =
+        three_segments.captured_top_level_count - zero_segments.captured_top_level_count;
+    const second_capture_increment =
+        six_segments.captured_top_level_count - three_segments.captured_top_level_count;
+    const first_support_increment =
+        three_segments.support_instruction_count - zero_segments.support_instruction_count;
+    const second_support_increment =
+        six_segments.support_instruction_count - three_segments.support_instruction_count;
+    const first_width_increment =
+        three_segments.normalized_width_immediate_count -
+        zero_segments.normalized_width_immediate_count;
+    const second_width_increment =
+        six_segments.normalized_width_immediate_count -
+        three_segments.normalized_width_immediate_count;
+
+    try std.testing.expect(first_emitted_increment > 0);
+    try std.testing.expect(first_capture_increment > 0);
+    try std.testing.expect(first_support_increment > 0);
+    try std.testing.expect(first_width_increment > 0);
+    try std.testing.expectEqual(first_emitted_increment, second_emitted_increment);
+    try std.testing.expectEqual(first_capture_increment, second_capture_increment);
+    try std.testing.expectEqual(first_support_increment, second_support_increment);
+    try std.testing.expectEqual(first_width_increment, second_width_increment);
+
+    const zero_emitted_count: usize = @intCast(zero_segments.total_emitted_count);
+    const three_emitted_count: usize = @intCast(three_segments.total_emitted_count);
+    const six_emitted_count: usize = @intCast(six_segments.total_emitted_count);
+    const zero_capture_count: usize = @intCast(zero_segments.captured_top_level_count);
+    const three_capture_count: usize = @intCast(three_segments.captured_top_level_count);
+    const six_capture_count: usize = @intCast(six_segments.captured_top_level_count);
+
+    // The zero-segment scaffold is a load-bearing, identical prefix in every
+    // observation. The two three-segment blocks must then have identical tags,
+    // normalized integer payloads, and capture-relative topology.
+    try std.testing.expectEqualSlices(
+        u32,
+        zero_segments.instruction_tags[0..zero_emitted_count],
+        three_segments.instruction_tags[0..zero_emitted_count],
+    );
+    try std.testing.expectEqualSlices(
+        u32,
+        zero_segments.instruction_tags[0..zero_emitted_count],
+        six_segments.instruction_tags[0..zero_emitted_count],
+    );
+    try std.testing.expectEqualSlices(
+        u64,
+        zero_segments.normalized_integer_immediates[0..zero_emitted_count],
+        three_segments.normalized_integer_immediates[0..zero_emitted_count],
+    );
+    try std.testing.expectEqualSlices(
+        u64,
+        zero_segments.normalized_integer_immediates[0..zero_emitted_count],
+        six_segments.normalized_integer_immediates[0..zero_emitted_count],
+    );
+    try std.testing.expectEqualSlices(
+        u32,
+        zero_segments.relative_capture_indices[0..zero_capture_count],
+        three_segments.relative_capture_indices[0..zero_capture_count],
+    );
+    try std.testing.expectEqualSlices(
+        u32,
+        zero_segments.relative_capture_indices[0..zero_capture_count],
+        six_segments.relative_capture_indices[0..zero_capture_count],
+    );
+
+    try std.testing.expectEqualSlices(
+        u32,
+        three_segments.instruction_tags[zero_emitted_count..three_emitted_count],
+        six_segments.instruction_tags[zero_emitted_count..three_emitted_count],
+    );
+    try std.testing.expectEqualSlices(
+        u32,
+        three_segments.instruction_tags[zero_emitted_count..three_emitted_count],
+        six_segments.instruction_tags[three_emitted_count..six_emitted_count],
+    );
+    try std.testing.expectEqualSlices(
+        u64,
+        three_segments.normalized_integer_immediates[zero_emitted_count..three_emitted_count],
+        six_segments.normalized_integer_immediates[zero_emitted_count..three_emitted_count],
+    );
+    try std.testing.expectEqualSlices(
+        u64,
+        three_segments.normalized_integer_immediates[zero_emitted_count..three_emitted_count],
+        six_segments.normalized_integer_immediates[three_emitted_count..six_emitted_count],
+    );
+
+    const capture_increment: usize = @intCast(first_capture_increment);
+    var capture_index: usize = 0;
+    while (capture_index < capture_increment) : (capture_index += 1) {
+        const three_segment_index =
+            three_segments.relative_capture_indices[zero_capture_count + capture_index];
+        const six_first_index =
+            six_segments.relative_capture_indices[zero_capture_count + capture_index];
+        const six_second_index =
+            six_segments.relative_capture_indices[three_capture_count + capture_index];
+        if (three_segment_index < zero_segments.total_emitted_count or
+            six_first_index < zero_segments.total_emitted_count or
+            six_second_index < three_segments.total_emitted_count)
+        {
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(
+            three_segment_index - zero_segments.total_emitted_count,
+            six_first_index - zero_segments.total_emitted_count,
+        );
+        try std.testing.expectEqual(
+            three_segment_index - zero_segments.total_emitted_count,
+            six_second_index - three_segments.total_emitted_count,
+        );
+    }
+    try std.testing.expectEqual(
+        zero_capture_count + capture_increment,
+        three_capture_count,
+    );
+    try std.testing.expectEqual(
+        three_capture_count + capture_increment,
+        six_capture_count,
+    );
+
+    for (0..3) |segment_index| {
+        try std.testing.expectEqual(
+            @as(u32, 1),
+            three_segments.destination_occurrence_counts[segment_index],
+        );
+        try std.testing.expectEqual(
+            @as(u32, 1),
+            six_segments.destination_occurrence_counts[segment_index],
+        );
+        try std.testing.expectEqual(
+            @as(u32, 1),
+            six_segments.destination_occurrence_counts[segment_index + 3],
+        );
+        try std.testing.expectEqual(
+            three_segments.destination_relative_indices[segment_index],
+            six_segments.destination_relative_indices[segment_index],
+        );
+        try std.testing.expectEqual(
+            three_segments.destination_capture_ordinals[segment_index],
+            six_segments.destination_capture_ordinals[segment_index],
+        );
+
+        const first_destination_index =
+            three_segments.destination_relative_indices[segment_index];
+        const second_destination_index =
+            six_segments.destination_relative_indices[segment_index + 3];
+        const first_destination_ordinal =
+            three_segments.destination_capture_ordinals[segment_index];
+        const second_destination_ordinal =
+            six_segments.destination_capture_ordinals[segment_index + 3];
+        if (first_destination_index < zero_segments.total_emitted_count or
+            second_destination_index < three_segments.total_emitted_count or
+            first_destination_ordinal < zero_segments.captured_top_level_count or
+            second_destination_ordinal < three_segments.captured_top_level_count)
+        {
+            return error.TestUnexpectedResult;
+        }
+        try std.testing.expectEqual(
+            first_destination_index - zero_segments.total_emitted_count,
+            second_destination_index - three_segments.total_emitted_count,
+        );
+        try std.testing.expectEqual(
+            first_destination_ordinal - zero_segments.captured_top_level_count,
+            second_destination_ordinal - three_segments.captured_top_level_count,
+        );
+    }
+
+    try std.testing.expectEqual(
+        three_segments.captured_top_level_count,
+        three_segments.destination_capture_ordinals[2] + 1,
+    );
+    try std.testing.expectEqual(
+        six_segments.captured_top_level_count,
+        six_segments.destination_capture_ordinals[5] + 1,
+    );
+}
+
+test "P0-07 task 474 arbitrary-width integer lowering grows affinely with segment topology" {
+    const zero_segments = try p007ObserveAffineIntegerRoutes(0);
+    const three_segments = try p007ObserveAffineIntegerRoutes(3);
+    const six_segments = try p007ObserveAffineIntegerRoutes(6);
+
+    try p007ExpectAffineRouteShape(zero_segments, three_segments, six_segments);
+}
+
+fn p007ExpectTransactionalNativeIntegerRejection(
+    bits: u16,
+    signed: bool,
+    bit_offset: u8,
+    retry_endianness: @FieldType(ir.BinReadInt, "endianness"),
+) !void {
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+
+    const function_name = "p007_reject_native_integer";
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(
+            driver.handle,
+            function_name.ptr,
+            @intCast(function_name.len),
+            @intFromEnum(Zir.Inst.Ref.bool_type),
+        ),
+    );
+    var function_open = true;
+    defer {
+        if (function_open) _ = zir_builder_end_func(driver.handle);
+    }
+
+    const source_local: ir.LocalId = 100;
+    const offset_local: ir.LocalId = 101;
+    const destination: ir.LocalId = 102;
+    const source_ref = zir_builder_emit_param(
+        driver.handle,
+        "data".ptr,
+        "data".len,
+        @intFromEnum(Zir.Inst.Ref.slice_const_u8_type),
+    );
+    try std.testing.expect(source_ref != error_ref);
+    try driver.setLocal(source_local, source_ref);
+    const offset_ref = zir_builder_emit_param(
+        driver.handle,
+        "offset".ptr,
+        "offset".len,
+        @intFromEnum(Zir.Inst.Ref.i64_type),
+    );
+    try std.testing.expect(offset_ref != error_ref);
+    try driver.setLocal(offset_local, offset_ref);
+
+    const global_count_before = zir_builder_get_inst_count(driver.handle);
+    const body_count_before = zir_builder_get_body_inst_count(driver.handle);
+    const emission_result = driver.emitInstruction(.{ .bin_read_int = .{
+        .dest = destination,
+        .source = source_local,
+        .offset = .{ .dynamic = offset_local },
+        .bits = bits,
+        .signed = signed,
+        .endianness = .native,
+        .bit_offset = bit_offset,
+    } });
+
+    // Both authorities are valid before the attempt, so only residual native
+    // endianness can explain the rejection. The failure must precede every
+    // C-ABI emission and leave the established local authorities reusable.
+    try std.testing.expectEqual(
+        global_count_before,
+        zir_builder_get_inst_count(driver.handle),
+    );
+    try std.testing.expectEqual(
+        body_count_before,
+        zir_builder_get_body_inst_count(driver.handle),
+    );
+    try std.testing.expect(driver.local_refs.get(source_local) != null);
+    try std.testing.expect(driver.local_refs.get(offset_local) != null);
+    try std.testing.expect(driver.local_refs.get(destination) == null);
+    try std.testing.expectError(error.EmitFailed, emission_result);
+
+    // Reuse the exact same builder and authorities with an explicit endian,
+    // then close a complete function. This makes rollback load bearing rather
+    // than accepting a builder that merely survived long enough to be dropped.
+    try driver.emitInstruction(.{ .bin_read_int = .{
+        .dest = destination,
+        .source = source_local,
+        .offset = .{ .dynamic = offset_local },
+        .bits = bits,
+        .signed = signed,
+        .endianness = retry_endianness,
+        .bit_offset = bit_offset,
+    } });
+    try std.testing.expect(driver.local_refs.get(destination) != null);
+    const return_ref = zir_builder_emit_bool(driver.handle, true);
+    try std.testing.expect(return_ref != error_ref);
+    try std.testing.expect(zir_builder_emit_ret(driver.handle, return_ref) != error_ref);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_func(driver.handle));
+    function_open = false;
+}
+
+fn p007ExpectTransactionalNativeFloatRejection() !void {
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+
+    const function_name = "p007_reject_native_float";
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(
+            driver.handle,
+            function_name.ptr,
+            @intCast(function_name.len),
+            @intFromEnum(Zir.Inst.Ref.bool_type),
+        ),
+    );
+    var function_open = true;
+    defer {
+        if (function_open) _ = zir_builder_end_func(driver.handle);
+    }
+
+    const source_local: ir.LocalId = 100;
+    const offset_local: ir.LocalId = 101;
+    const destination: ir.LocalId = 102;
+    const source_ref = zir_builder_emit_param(
+        driver.handle,
+        "data".ptr,
+        "data".len,
+        @intFromEnum(Zir.Inst.Ref.slice_const_u8_type),
+    );
+    try std.testing.expect(source_ref != error_ref);
+    try driver.setLocal(source_local, source_ref);
+    const offset_ref = zir_builder_emit_param(
+        driver.handle,
+        "offset".ptr,
+        "offset".len,
+        @intFromEnum(Zir.Inst.Ref.i64_type),
+    );
+    try std.testing.expect(offset_ref != error_ref);
+    try driver.setLocal(offset_local, offset_ref);
+
+    const global_count_before = zir_builder_get_inst_count(driver.handle);
+    const body_count_before = zir_builder_get_body_inst_count(driver.handle);
+    const emission_result = driver.emitInstruction(.{ .bin_read_float = .{
+        .dest = destination,
+        .source = source_local,
+        .offset = .{ .dynamic = offset_local },
+        .bits = 64,
+        .endianness = .native,
+    } });
+
+    try std.testing.expectEqual(
+        global_count_before,
+        zir_builder_get_inst_count(driver.handle),
+    );
+    try std.testing.expectEqual(
+        body_count_before,
+        zir_builder_get_body_inst_count(driver.handle),
+    );
+    try std.testing.expect(driver.local_refs.get(source_local) != null);
+    try std.testing.expect(driver.local_refs.get(offset_local) != null);
+    try std.testing.expect(driver.local_refs.get(destination) == null);
+    try std.testing.expectError(error.EmitFailed, emission_result);
+
+    try driver.emitInstruction(.{ .bin_read_float = .{
+        .dest = destination,
+        .source = source_local,
+        .offset = .{ .dynamic = offset_local },
+        .bits = 64,
+        .endianness = .little,
+    } });
+    try std.testing.expect(driver.local_refs.get(destination) != null);
+    const return_ref = zir_builder_emit_bool(driver.handle, true);
+    try std.testing.expect(return_ref != error_ref);
+    try std.testing.expect(zir_builder_emit_ret(driver.handle, return_ref) != error_ref);
+    try std.testing.expectEqual(@as(i32, 0), zir_builder_end_func(driver.handle));
+    function_open = false;
+}
+
+test "P0-07 task 474 residual native numeric endianness is rejected transactionally" {
+    const integer_cases = [_]struct {
+        bits: u16,
+        signed: bool,
+        bit_offset: u8,
+        retry_endianness: @FieldType(ir.BinReadInt, "endianness"),
+    }{
+        .{ .bits = 65, .signed = false, .bit_offset = 3, .retry_endianness = .big },
+        .{ .bits = 72, .signed = true, .bit_offset = 0, .retry_endianness = .little },
+        .{ .bits = 65_535, .signed = false, .bit_offset = 3, .retry_endianness = .big },
+        .{ .bits = 65_535, .signed = true, .bit_offset = 3, .retry_endianness = .little },
+    };
+
+    for (integer_cases) |integer_case| {
+        try p007ExpectTransactionalNativeIntegerRejection(
+            integer_case.bits,
+            integer_case.signed,
+            integer_case.bit_offset,
+            integer_case.retry_endianness,
+        );
+    }
+    try p007ExpectTransactionalNativeFloatRejection();
+}
+
+const p007_sema_child_timeout_seconds = 120;
+
+const P007SemaEnvironment = struct {
+    // Existing fork primitives used only after the production backend creates
+    // the context and the test's custom builder has been injected into it.
+    extern "c" fn zir_builder_emit_reify_int(
+        handle: ?*ZirBuilderHandle,
+        signedness_ref: u32,
+        bit_count_ref: u32,
+    ) u32;
+    extern "c" fn zir_compilation_update(ctx: *ZirContext) i32;
+    extern "c" fn zir_compilation_print_errors(ctx: *ZirContext) void;
+
+    allocator: Allocator,
+    context: *ZirContext,
+    output_path: []u8,
+
+    fn deinit(self: *P007SemaEnvironment) void {
+        @import("zir_backend.zig").destroyContext(self.context);
+        self.allocator.free(self.output_path);
+    }
+};
+
+fn p007ResolveSourcePath(
+    allocator: Allocator,
+    io: std.Io,
+    relative_path: []const u8,
+) ![:0]u8 {
+    const source_directory = std.fs.path.dirname(@src().file) orelse
+        return error.TestUnexpectedResult;
+    const candidate_path = try std.fs.path.join(
+        allocator,
+        &.{ source_directory, relative_path },
+    );
+    defer allocator.free(candidate_path);
+    return std.Io.Dir.cwd().realPathFileAlloc(io, candidate_path, allocator);
+}
+
+fn p007SetupSemaEnvironment(
+    allocator: Allocator,
+    io: std.Io,
+    temporary_directory: *std.testing.TmpDir,
+) !P007SemaEnvironment {
+    const zir_backend = @import("zir_backend.zig");
+    try temporary_directory.dir.createDirPath(io, "local-cache");
+    try temporary_directory.dir.createDirPath(io, "global-cache");
+
+    const zig_lib_directory = @import("build_options").zig_lib_dir;
+    const active_manager_path = try p007ResolveSourcePath(
+        allocator,
+        io,
+        "memory/no_op/manager.zig",
+    );
+    defer allocator.free(active_manager_path);
+    const local_cache_directory =
+        try temporary_directory.dir.realPathFileAlloc(io, "local-cache", allocator);
+    defer allocator.free(local_cache_directory);
+    const global_cache_directory =
+        try temporary_directory.dir.realPathFileAlloc(io, "global-cache", allocator);
+    defer allocator.free(global_cache_directory);
+    const temporary_root =
+        try temporary_directory.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(temporary_root);
+
+    const executable_extension = builtin.target.os.tag.exeFileExt(builtin.target.cpu.arch);
+    const output_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}{c}p007-exact-integer-types{s}",
+        .{ temporary_root, std.fs.path.sep, executable_extension },
+    );
+    errdefer allocator.free(output_path);
+
+    const context = try zir_backend.createContext(allocator, .{
+        .zig_lib_dir = zig_lib_directory,
+        .cache_dir = local_cache_directory,
+        .global_cache_dir = global_cache_directory,
+        .output_path = output_path,
+        .name = "p007_exact_integer_types",
+        .optimize_mode = switch (builtin.mode) {
+            .Debug => 0,
+            .ReleaseSafe => 1,
+            .ReleaseFast => 2,
+            .ReleaseSmall => 3,
+        },
+        .runtime_source = @embedFile("runtime.zig"),
+        .active_manager_source_path = active_manager_path,
+        .emit_symbol_table_sidecar = false,
+    });
+    errdefer zir_backend.destroyContext(context);
+
+    return .{
+        .allocator = allocator,
+        .context = context,
+        .output_path = output_path,
+    };
+}
+
+fn p007RunExpectExitZero(
+    allocator: Allocator,
+    io: std.Io,
+    executable_path: []const u8,
+) !void {
+    const result = std.process.run(allocator, io, .{
+        .argv = &.{executable_path},
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+        .timeout = .{ .duration = .{
+            .raw = .fromSeconds(p007_sema_child_timeout_seconds),
+            .clock = .awake,
+        } },
+    }) catch return error.TestUnexpectedResult;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+
+    switch (result.term) {
+        .exited => |exit_code| {
+            if (exit_code != 0) {
+                std.debug.print(
+                    "P0-07 exact-integer-type binary exited {d}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+                    .{ exit_code, result.stdout, result.stderr },
+                );
+                return error.TestUnexpectedResult;
+            }
+        },
+        else => {
+            std.debug.print(
+                "P0-07 exact-integer-type binary did not exit cleanly\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+                .{ result.stdout, result.stderr },
+            );
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+const P007ExpectedInteger = union(enum) {
+    literal: i64,
+    set_bits: []const u16,
+    signed_minimum,
+    signed_maximum,
+};
+
+fn p007ExactIntegerTypeHint(signed: bool, bits: u16) !ir.ZigType {
+    // Task 474 must remain compilable before task 475 adds the production
+    // arbitrary-width ZigType carrier. The absent branch is the intentional
+    // red; once present, construct only the canonical payload discovered by
+    // reflection instead of duplicating its representation in this test.
+    if (comptime @hasField(ir.ZigType, "int")) {
+        const IntegerPayload = @FieldType(ir.ZigType, "int");
+        const Signedness = @FieldType(IntegerPayload, "signedness");
+        const signedness: Signedness = if (signed)
+            @field(Signedness, "signed")
+        else
+            @field(Signedness, "unsigned");
+        return @unionInit(ir.ZigType, "int", IntegerPayload{
+            .signedness = signedness,
+            .bits = bits,
+        });
+    }
+    return error.ExpectedArbitraryWidthIntegerZigType;
+}
+
+fn p007EmitReifiedIntegerType(
+    driver: *ZirDriver,
+    signed: bool,
+    bits: u16,
+) !u32 {
+    const signedness_name: []const u8 = if (signed) "signed" else "unsigned";
+    const signedness_ref = zir_builder_emit_enum_literal(
+        driver.handle,
+        signedness_name.ptr,
+        @intCast(signedness_name.len),
+    );
+    if (signedness_ref == error_ref) return error.EmitFailed;
+    const width_ref = zir_builder_emit_int_typed(
+        driver.handle,
+        @intCast(bits),
+        @intFromEnum(Zir.Inst.Ref.u16_type),
+    );
+    if (width_ref == error_ref) return error.EmitFailed;
+    const integer_type = P007SemaEnvironment.zir_builder_emit_reify_int(
+        driver.handle,
+        signedness_ref,
+        width_ref,
+    );
+    if (integer_type == error_ref) return error.EmitFailed;
+    return integer_type;
+}
+
+fn p007EmitRuntimeAssert(
+    driver: *ZirDriver,
+    failure_function: u32,
+    condition: u32,
+) !void {
+    const failed_condition = zir_builder_emit_bool_not(driver.handle, condition);
+    if (failed_condition == error_ref) return error.EmitFailed;
+
+    driver.beginCapture();
+    var capture_open = true;
+    errdefer if (capture_open) driver.discardCapture();
+
+    const failure_status = zir_builder_emit_int_typed(
+        driver.handle,
+        1,
+        @intFromEnum(Zir.Inst.Ref.u8_type),
+    );
+    if (failure_status == error_ref) return error.EmitFailed;
+    const arguments = [_]u32{failure_status};
+    if (zir_builder_emit_call_ref(
+        driver.handle,
+        failure_function,
+        &arguments,
+        arguments.len,
+    ) == error_ref) return error.EmitFailed;
+
+    var captured_len: u32 = 0;
+    const captured_ptr = driver.endCapture(&captured_len);
+    capture_open = false;
+    const captured_instructions = try driver.allocator.dupe(
+        u32,
+        captured_ptr[0..captured_len],
+    );
+    defer driver.allocator.free(captured_instructions);
+
+    const empty_body = [_]u32{};
+    if (zir_builder_emit_cond_branch_with_bodies(
+        driver.handle,
+        failed_condition,
+        captured_instructions.ptr,
+        @intCast(captured_instructions.len),
+        &empty_body,
+        0,
+    ) != 0) return error.EmitFailed;
+}
+
+/// Proves that emitted `cond_branch` then-bodies actually execute.
+///
+/// Every assertion in this proof is shaped "if the check failed, exit(1)", so
+/// a passing run takes the *else* arm of every branch and the then-bodies are
+/// never observed. If `zir_builder_emit_cond_branch_with_bodies` silently drops
+/// its then-body, no assert anywhere can fire, the binary exits 0, and the whole
+/// proof passes while decoding nothing correctly. Refuting an equality does not
+/// help: the refutation reaches the runtime through the same branch.
+///
+/// So the success signal itself is moved into a then-body. A trivially true
+/// condition guards `exit(0)`, and `exit(1)` follows the branch. A run that
+/// executes then-bodies exits 0; one that drops them falls through to exit 1 and
+/// fails. The condition is deliberately trivial -- what is under test is branch
+/// emission, not comparison.
+fn p007EmitThenBodyExecutionProof(driver: *ZirDriver, exit_function: u32) !void {
+    const left = zir_builder_emit_int_typed(
+        driver.handle,
+        1,
+        @intFromEnum(Zir.Inst.Ref.u8_type),
+    );
+    if (left == error_ref) return error.EmitFailed;
+    const right = zir_builder_emit_int_typed(
+        driver.handle,
+        1,
+        @intFromEnum(Zir.Inst.Ref.u8_type),
+    );
+    if (right == error_ref) return error.EmitFailed;
+    const reached = zir_builder_emit_binop(
+        driver.handle,
+        @intFromEnum(Zir.Inst.Tag.cmp_eq),
+        left,
+        right,
+    );
+    if (reached == error_ref) return error.EmitFailed;
+
+    driver.beginCapture();
+    var capture_open = true;
+    errdefer if (capture_open) driver.discardCapture();
+
+    const success_status = zir_builder_emit_int_typed(
+        driver.handle,
+        0,
+        @intFromEnum(Zir.Inst.Ref.u8_type),
+    );
+    if (success_status == error_ref) return error.EmitFailed;
+    const success_arguments = [_]u32{success_status};
+    if (zir_builder_emit_call_ref(
+        driver.handle,
+        exit_function,
+        &success_arguments,
+        success_arguments.len,
+    ) == error_ref) return error.EmitFailed;
+
+    var captured_len: u32 = 0;
+    const captured_ptr = driver.endCapture(&captured_len);
+    capture_open = false;
+    const captured_instructions = try driver.allocator.dupe(
+        u32,
+        captured_ptr[0..captured_len],
+    );
+    defer driver.allocator.free(captured_instructions);
+
+    const empty_body = [_]u32{};
+    if (zir_builder_emit_cond_branch_with_bodies(
+        driver.handle,
+        reached,
+        captured_instructions.ptr,
+        @intCast(captured_instructions.len),
+        &empty_body,
+        0,
+    ) != 0) return error.EmitFailed;
+
+    // Reached only when the then-body above did not run.
+    const dropped_status = zir_builder_emit_int_typed(
+        driver.handle,
+        1,
+        @intFromEnum(Zir.Inst.Ref.u8_type),
+    );
+    if (dropped_status == error_ref) return error.EmitFailed;
+    const dropped_arguments = [_]u32{dropped_status};
+    if (zir_builder_emit_call_ref(
+        driver.handle,
+        exit_function,
+        &dropped_arguments,
+        dropped_arguments.len,
+    ) == error_ref) return error.EmitFailed;
+}
+
+fn p007EmitSignedMinimum(
+    driver: *ZirDriver,
+    integer_type: u32,
+    bits: u16,
+) !u32 {
+    if (bits == 0) return error.TestUnexpectedResult;
+    const negative_one = zir_builder_emit_int_typed(
+        driver.handle,
+        -1,
+        integer_type,
+    );
+    if (negative_one == error_ref) return error.EmitFailed;
+    const shift_ref = zir_builder_emit_int(
+        driver.handle,
+        @intCast(bits - 1),
+    );
+    if (shift_ref == error_ref) return error.EmitFailed;
+    const minimum = zir_builder_emit_binop(
+        driver.handle,
+        @intFromEnum(Zir.Inst.Tag.shl),
+        negative_one,
+        shift_ref,
+    );
+    if (minimum == error_ref) return error.EmitFailed;
+    return minimum;
+}
+
+fn p007EmitExpectedInteger(
+    driver: *ZirDriver,
+    integer_type: u32,
+    bits: u16,
+    expected: P007ExpectedInteger,
+) !u32 {
+    return switch (expected) {
+        .literal => |value| blk: {
+            const value_ref = zir_builder_emit_int_typed(
+                driver.handle,
+                value,
+                integer_type,
+            );
+            if (value_ref == error_ref) return error.EmitFailed;
+            break :blk value_ref;
+        },
+        .set_bits => |set_bits| blk: {
+            var value_ref = zir_builder_emit_int_typed(
+                driver.handle,
+                0,
+                integer_type,
+            );
+            if (value_ref == error_ref) return error.EmitFailed;
+            const one_ref = zir_builder_emit_int_typed(
+                driver.handle,
+                1,
+                integer_type,
+            );
+            if (one_ref == error_ref) return error.EmitFailed;
+            for (set_bits) |bit_index| {
+                if (bit_index >= bits) return error.TestUnexpectedResult;
+                const shift_ref = zir_builder_emit_int(
+                    driver.handle,
+                    @intCast(bit_index),
+                );
+                if (shift_ref == error_ref) return error.EmitFailed;
+                const shifted_bit = zir_builder_emit_binop(
+                    driver.handle,
+                    @intFromEnum(Zir.Inst.Tag.shl),
+                    one_ref,
+                    shift_ref,
+                );
+                if (shifted_bit == error_ref) return error.EmitFailed;
+                value_ref = zir_builder_emit_binop(
+                    driver.handle,
+                    @intFromEnum(Zir.Inst.Tag.bit_or),
+                    value_ref,
+                    shifted_bit,
+                );
+                if (value_ref == error_ref) return error.EmitFailed;
+            }
+            break :blk value_ref;
+        },
+        .signed_minimum => p007EmitSignedMinimum(
+            driver,
+            integer_type,
+            bits,
+        ),
+        .signed_maximum => blk: {
+            const minimum = try p007EmitSignedMinimum(
+                driver,
+                integer_type,
+                bits,
+            );
+            const one_ref = zir_builder_emit_int_typed(
+                driver.handle,
+                1,
+                integer_type,
+            );
+            if (one_ref == error_ref) return error.EmitFailed;
+            const minimum_plus_one = zir_builder_emit_binop(
+                driver.handle,
+                @intFromEnum(Zir.Inst.Tag.add),
+                minimum,
+                one_ref,
+            );
+            if (minimum_plus_one == error_ref) return error.EmitFailed;
+            const maximum = zir_builder_emit_negate(
+                driver.handle,
+                minimum_plus_one,
+            );
+            if (maximum == error_ref) return error.EmitFailed;
+            break :blk maximum;
+        },
+    };
+}
+
+fn p007AssertExactIntegerResult(
+    driver: *ZirDriver,
+    failure_function: u32,
+    destination: ir.LocalId,
+    signed: bool,
+    bits: u16,
+    expected: P007ExpectedInteger,
+) !void {
+    const stored_destination = driver.local_refs.get(destination) orelse
+        return error.TestUnexpectedResult;
+    const destination_ref = switch (stored_destination) {
+        .inst => |ref| ref,
+        .decl => return error.TestUnexpectedResult,
+    };
+    const actual_type = zir_builder_emit_typeof(driver.handle, destination_ref);
+    if (actual_type == error_ref) return error.EmitFailed;
+    const expected_type = try p007EmitReifiedIntegerType(driver, signed, bits);
+    const type_matches = zir_builder_emit_binop(
+        driver.handle,
+        @intFromEnum(Zir.Inst.Tag.cmp_eq),
+        actual_type,
+        expected_type,
+    );
+    if (type_matches == error_ref) return error.EmitFailed;
+    try p007EmitRuntimeAssert(driver, failure_function, type_matches);
+
+    const expected_value = try p007EmitExpectedInteger(
+        driver,
+        expected_type,
+        bits,
+        expected,
+    );
+    const value_matches = zir_builder_emit_binop(
+        driver.handle,
+        @intFromEnum(Zir.Inst.Tag.cmp_eq),
+        destination_ref,
+        expected_value,
+    );
+    if (value_matches == error_ref) return error.EmitFailed;
+    try p007EmitRuntimeAssert(driver, failure_function, value_matches);
+}
+
+/// Asserts a decoded value is NOT equal to a neighbouring value.
+///
+/// Every other runtime assertion in this proof is `cmp_eq(...) == true`, which
+/// two plausible defects satisfy without decoding anything correctly: a wide
+/// `cmp_eq` that folds to `true` (comparing one limb, or interning two distinct
+/// 65535-bit constants to the same entry), and a `cond_branch` emission that
+/// silently drops its then-body so no assert can ever fire. Both make the
+/// binary exit 0. Requiring one comparison to come out FALSE separates
+/// "compared correctly" from "answered true".
+fn p007RefuteIntegerResult(
+    driver: *ZirDriver,
+    failure_function: u32,
+    destination: ir.LocalId,
+    signed: bool,
+    bits: u16,
+    unequal: P007ExpectedInteger,
+) !void {
+    const stored_destination = driver.local_refs.get(destination) orelse
+        return error.TestUnexpectedResult;
+    const destination_ref = switch (stored_destination) {
+        .inst => |ref| ref,
+        .decl => return error.TestUnexpectedResult,
+    };
+    const comparison_type = try p007EmitReifiedIntegerType(driver, signed, bits);
+    const unequal_value = try p007EmitExpectedInteger(
+        driver,
+        comparison_type,
+        bits,
+        unequal,
+    );
+    const value_matches = zir_builder_emit_binop(
+        driver.handle,
+        @intFromEnum(Zir.Inst.Tag.cmp_eq),
+        destination_ref,
+        unequal_value,
+    );
+    if (value_matches == error_ref) return error.EmitFailed;
+
+    const values_differ = zir_builder_emit_bool_not(driver.handle, value_matches);
+    if (values_differ == error_ref) return error.EmitFailed;
+    try p007EmitRuntimeAssert(driver, failure_function, values_differ);
+}
+
+fn p007EmitIntegerReadCell(
+    driver: *ZirDriver,
+    failure_function: u32,
+    source_local: ir.LocalId,
+    destination: ir.LocalId,
+    source_bytes: []const u8,
+    offset: ir.BinOffset,
+    bits: u16,
+    signed: bool,
+    endianness: @FieldType(ir.BinReadInt, "endianness"),
+    bit_offset: u8,
+    expected: P007ExpectedInteger,
+) !void {
+    const source_ref = zir_builder_emit_str(
+        driver.handle,
+        source_bytes.ptr,
+        @intCast(source_bytes.len),
+    );
+    if (source_ref == error_ref) return error.EmitFailed;
+    try driver.setLocal(source_local, source_ref);
+    try driver.emitInstruction(.{ .bin_read_int = .{
+        .dest = destination,
+        .source = source_local,
+        .offset = offset,
+        .bits = bits,
+        .signed = signed,
+        .endianness = endianness,
+        .bit_offset = bit_offset,
+    } });
+    try p007AssertExactIntegerResult(
+        driver,
+        failure_function,
+        destination,
+        signed,
+        bits,
+        expected,
+    );
+}
+
+test "P0-07 task 474 exact integer constants and reads survive Sema" {
+    if (comptime !std.process.can_spawn) return error.SkipZigTest;
+
+    // These two hints intentionally fail before task 475 adds the canonical
+    // arbitrary-width ZigType carrier. Resolving them before creating a cold
+    // compilation context keeps the task-474 red cheap.
+    const unsigned_zero_type_hint = try p007ExactIntegerTypeHint(false, 0);
+    const signed_zero_type_hint = try p007ExactIntegerTypeHint(true, 0);
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary_directory = std.testing.tmpDir(.{});
+    defer temporary_directory.cleanup();
+
+    var environment = try p007SetupSemaEnvironment(
+        allocator,
+        io,
+        &temporary_directory,
+    );
+    defer environment.deinit();
+
+    var driver = try ZirDriver.init(allocator);
+    var handle_consumed = false;
+    defer if (handle_consumed)
+        driver.deinitAfterHandleConsumed()
+    else
+        driver.deinit();
+
+    const function_name = "main";
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_begin_func(
+            driver.handle,
+            function_name.ptr,
+            @intCast(function_name.len),
+            @intFromEnum(Zir.Inst.Ref.void_type),
+        ),
+    );
+
+    const std_import = zir_builder_emit_import(driver.handle, "std".ptr, "std".len);
+    try std.testing.expect(std_import != error_ref);
+    const process_namespace = zir_builder_emit_field_val(
+        driver.handle,
+        std_import,
+        "process".ptr,
+        "process".len,
+    );
+    try std.testing.expect(process_namespace != error_ref);
+    const failure_function = zir_builder_emit_field_val(
+        driver.handle,
+        process_namespace,
+        "exit".ptr,
+        "exit".len,
+    );
+    try std.testing.expect(failure_function != error_ref);
+
+    // All ten path-distinct cells share one compilation/link/run. The first two
+    // exercise the real zero-width no-read route emitted by IR: an exact typed
+    // const_int, never a synthetic bin_read_int with missing source authority.
+    const unsigned_zero_destination: ir.LocalId = 0;
+    try driver.emitInstruction(.{ .const_int = .{
+        .dest = unsigned_zero_destination,
+        .value = 0,
+        .type_hint = unsigned_zero_type_hint,
+    } });
+    try p007AssertExactIntegerResult(
+        &driver,
+        failure_function,
+        unsigned_zero_destination,
+        false,
+        0,
+        .{ .literal = 0 },
+    );
+
+    const signed_zero_destination: ir.LocalId = 1;
+    try driver.emitInstruction(.{ .const_int = .{
+        .dest = signed_zero_destination,
+        .value = 0,
+        .type_hint = signed_zero_type_hint,
+    } });
+    try p007AssertExactIntegerResult(
+        &driver,
+        failure_function,
+        signed_zero_destination,
+        true,
+        0,
+        .{ .literal = 0 },
+    );
+
+    const dynamic_offset_local: ir.LocalId = 2;
+    const dynamic_offset_ref = zir_builder_emit_int_typed(
+        driver.handle,
+        0,
+        @intFromEnum(Zir.Inst.Ref.i64_type),
+    );
+    try std.testing.expect(dynamic_offset_ref != error_ref);
+    try driver.setLocal(dynamic_offset_local, dynamic_offset_ref);
+
+    // Wire bits ABC read as a segment-relative little-endian u12 become CAB.
+    const packed_little_source_local: ir.LocalId = 3;
+    const packed_little_destination: ir.LocalId = 4;
+    const packed_little_source = [_]u8{ 0x0A, 0xBC };
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        packed_little_source_local,
+        packed_little_destination,
+        &packed_little_source,
+        .{ .dynamic = dynamic_offset_local },
+        12,
+        false,
+        .little,
+        4,
+        .{ .literal = 3243 },
+    );
+
+    const unsigned_65_source_local: ir.LocalId = 5;
+    const unsigned_65_destination: ir.LocalId = 6;
+    const unsigned_65_source = [_]u8{ 0x80, 0, 0, 0, 0, 0, 0, 0, 0x80 };
+    const unsigned_65_set_bits = [_]u16{ 64, 0 };
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        unsigned_65_source_local,
+        unsigned_65_destination,
+        &unsigned_65_source,
+        .{ .static = 0 },
+        65,
+        false,
+        .big,
+        0,
+        .{ .set_bits = &unsigned_65_set_bits },
+    );
+
+    // The source is the MSB-origin embedding, at bit offset three, of the
+    // little-endian 129-bit window whose value bits are {127, 65, 0}.
+    const signed_129_source_local: ir.LocalId = 7;
+    const signed_129_destination: ir.LocalId = 8;
+    const signed_129_source = [_]u8{
+        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    };
+    const signed_129_set_bits = [_]u16{ 127, 65, 0 };
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        signed_129_source_local,
+        signed_129_destination,
+        &signed_129_source,
+        .{ .dynamic = dynamic_offset_local },
+        129,
+        true,
+        .little,
+        3,
+        .{ .set_bits = &signed_129_set_bits },
+    );
+
+    const repeated_129_source_local: ir.LocalId = 9;
+    const first_repeated_129_destination: ir.LocalId = 10;
+    const second_repeated_129_destination: ir.LocalId = 11;
+    var repeated_129_source = [_]u8{0} ** 34;
+    repeated_129_source[0] = 0x80;
+    repeated_129_source[7] = 0x01;
+    repeated_129_source[16] = 0x80;
+    repeated_129_source[17] = 0x80;
+    repeated_129_source[24] = 0x01;
+    repeated_129_source[33] = 0x80;
+    const repeated_129_set_bits = [_]u16{ 128, 65, 0 };
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        repeated_129_source_local,
+        first_repeated_129_destination,
+        &repeated_129_source,
+        .{ .static = 0 },
+        129,
+        false,
+        .big,
+        0,
+        .{ .set_bits = &repeated_129_set_bits },
+    );
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        repeated_129_source_local,
+        second_repeated_129_destination,
+        &repeated_129_source,
+        .{ .static = 17 },
+        129,
+        false,
+        .big,
+        0,
+        .{ .set_bits = &repeated_129_set_bits },
+    );
+    const first_repeated_129_ref = switch (driver.local_refs.get(
+        first_repeated_129_destination,
+    ) orelse return error.TestUnexpectedResult) {
+        .inst => |ref| ref,
+        .decl => return error.TestUnexpectedResult,
+    };
+    const second_repeated_129_ref = switch (driver.local_refs.get(
+        second_repeated_129_destination,
+    ) orelse return error.TestUnexpectedResult) {
+        .inst => |ref| ref,
+        .decl => return error.TestUnexpectedResult,
+    };
+    const repeated_129_values_match = zir_builder_emit_binop(
+        driver.handle,
+        @intFromEnum(Zir.Inst.Tag.cmp_eq),
+        first_repeated_129_ref,
+        second_repeated_129_ref,
+    );
+    try std.testing.expect(repeated_129_values_match != error_ref);
+    try p007EmitRuntimeAssert(
+        &driver,
+        failure_function,
+        repeated_129_values_match,
+    );
+
+    // The two reads above are deliberately built to be equal, so their equality
+    // assertion is also satisfied by a route -- or a Sema-level CSE -- that
+    // ignores `.offset` entirely and hands back read 1's value twice. A third
+    // read at an offset that lands on different bits separates "both positions
+    // decoded independently" from "position was never consulted".
+    //
+    // Starting at byte 1 the source's set bytes fall at read-relative bit
+    // positions 55 (byte 7, LSB), 120 (byte 16, MSB) and 128 (byte 17, MSB),
+    // which are value bits 73, 8 and 0 under MSB-origin numbering.
+    const offset_shifted_129_destination: ir.LocalId = 20;
+    const offset_shifted_129_set_bits = [_]u16{ 73, 8, 0 };
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        repeated_129_source_local,
+        offset_shifted_129_destination,
+        &repeated_129_source,
+        .{ .static = 1 },
+        129,
+        false,
+        .big,
+        0,
+        .{ .set_bits = &offset_shifted_129_set_bits },
+    );
+    try p007RefuteIntegerResult(
+        &driver,
+        failure_function,
+        offset_shifted_129_destination,
+        false,
+        129,
+        .{ .set_bits = &repeated_129_set_bits },
+    );
+
+    const signed_minimum_source_local: ir.LocalId = 12;
+    const signed_minimum_destination: ir.LocalId = 13;
+    var signed_minimum_source = [_]u8{0} ** 8_192;
+    signed_minimum_source[0] = 0x80;
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        signed_minimum_source_local,
+        signed_minimum_destination,
+        &signed_minimum_source,
+        .{ .static = 0 },
+        65_535,
+        true,
+        .big,
+        0,
+        .signed_minimum,
+    );
+
+    const signed_maximum_source_local: ir.LocalId = 14;
+    const signed_maximum_destination: ir.LocalId = 15;
+    var signed_maximum_source = [_]u8{0xFF} ** 8_192;
+    signed_maximum_source[0] = 0x7F;
+    signed_maximum_source[8_191] = 0xFE;
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        signed_maximum_source_local,
+        signed_maximum_destination,
+        &signed_maximum_source,
+        .{ .static = 0 },
+        65_535,
+        true,
+        .big,
+        0,
+        .signed_maximum,
+    );
+
+    const signed_negative_one_source_local: ir.LocalId = 16;
+    const signed_negative_one_destination: ir.LocalId = 17;
+    var signed_negative_one_source = [_]u8{0xFF} ** 8_192;
+    signed_negative_one_source[8_191] = 0xFE;
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        signed_negative_one_source_local,
+        signed_negative_one_destination,
+        &signed_negative_one_source,
+        .{ .static = 0 },
+        65_535,
+        true,
+        .big,
+        0,
+        .{ .literal = -1 },
+    );
+
+    // A maximum-width sparse value proves that bits above 64 and an interior
+    // limb survive decoding, equality, Sema, codegen, and execution.
+    const maximum_width_source_local: ir.LocalId = 18;
+    const maximum_width_destination: ir.LocalId = 19;
+    var maximum_width_source = [_]u8{0} ** 8_192;
+    maximum_width_source[0] = 0x80;
+    maximum_width_source[4_095] = 0x01;
+    maximum_width_source[8_191] = 0x02;
+    const maximum_width_set_bits = [_]u16{ 65_534, 32_767, 0 };
+    try p007EmitIntegerReadCell(
+        &driver,
+        failure_function,
+        maximum_width_source_local,
+        maximum_width_destination,
+        &maximum_width_source,
+        .{ .static = 0 },
+        65_535,
+        false,
+        .big,
+        0,
+        .{ .set_bits = &maximum_width_set_bits },
+    );
+
+    // The one assertion in this proof that must come out FALSE. Its comparand
+    // differs from the decoded value in exactly the interior bit 32767, so a
+    // wide `cmp_eq` that folds to `true` -- or a `cond_branch` that drops its
+    // then-body so nothing can fire -- turns this from a pass into a failure,
+    // where every `cmp_eq(...) == true` assertion above stays satisfied.
+    const maximum_width_neighbour_set_bits = [_]u16{ 65_534, 0 };
+    try p007RefuteIntegerResult(
+        &driver,
+        failure_function,
+        maximum_width_destination,
+        false,
+        65_535,
+        .{ .set_bits = &maximum_width_neighbour_set_bits },
+    );
+
+    try p007EmitThenBodyExecutionProof(&driver, failure_function);
+
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_emit_ret_void(driver.handle),
+    );
+    try std.testing.expectEqual(
+        @as(i32, 0),
+        zir_builder_end_func(driver.handle),
+    );
+
+    const injection_result = zir_builder_inject(driver.handle, environment.context);
+    if (injection_result != 0) return error.TestUnexpectedResult;
+    handle_consumed = true;
+
+    const update_result = P007SemaEnvironment.zir_compilation_update(environment.context);
+    if (update_result != 0) {
+        P007SemaEnvironment.zir_compilation_print_errors(environment.context);
+    }
+    try std.testing.expectEqual(@as(i32, 0), update_result);
+
+    // Every typeof and value mismatch reaches a non-elidable conditional
+    // process exit; successful compilation alone cannot satisfy this proof.
+    try p007RunExpectExitZero(allocator, io, environment.output_path);
+}
+
 test "mapReturnType routes optional returns through complex ret_ty emission" {
     const optional_i64_inner = try std.testing.allocator.create(ir.ZigType);
     defer std.testing.allocator.destroy(optional_i64_inner);
