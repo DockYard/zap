@@ -505,7 +505,7 @@ fn deinitClonedZigType(allocator: std.mem.Allocator, value: ZigType) void {
 /// literals in the tail expression.
 fn isConcreteIntegerZigType(zig_type: ZigType) bool {
     return switch (zig_type) {
-        .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .usize, .isize => true,
+        .int, .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .usize, .isize => true,
         else => false,
     };
 }
@@ -625,6 +625,10 @@ fn mangledNameForArgZigTypeBudgeted(
         .f128 => "f128",
         .usize => "usize",
         .isize => "isize",
+        .int => |int_type| try std.fmt.allocPrint(allocator, "{c}{d}", .{
+            @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
+            int_type.bits,
+        }),
         // Nominal names may be DOTTED (`Socket.Error`, `Stream.Transform` —
         // the lib namespacing convention); mangled names are Zig-identifier
         // components, so sanitize dots at the leaf — the same rule as
@@ -3694,6 +3698,11 @@ pub const ZigType = union(enum) {
     u32,
     u64,
     u128,
+    /// An arbitrary-width integer `u<bits>`/`i<bits>` for bits in 0..=65535,
+    /// the carrier for binary-pattern integer segments of non-builtin width.
+    /// The fixed variants above stay distinct so the common widths keep their
+    /// well-known `Zir.Inst.Ref` mapping; only genuinely new widths use this.
+    int: types_mod.Type.IntType,
     f16,
     f32,
     f64,
@@ -7035,7 +7044,7 @@ pub const IrBuilder = struct {
         if (try self.usableContextType(context) == null) return null;
         const context_zig_type = try typeIdToZigTypeWithStore(context, self.type_store);
         return switch (context_zig_type) {
-            .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .usize, .isize => context_zig_type,
+            .int, .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .usize, .isize => context_zig_type,
             else => null,
         };
     }
@@ -9244,6 +9253,7 @@ pub const IrBuilder = struct {
     /// every parameter and the return type are scalar-by-value.
     fn isTcoSafeType(t: ZigType) bool {
         return switch (t) {
+            .int,
             .void,
             .bool_type,
             .nil,
@@ -10425,7 +10435,7 @@ pub const IrBuilder = struct {
                 // Check that the param type is a known integer type
                 const param_type = try typeIdToZigType(clause.params[found_literal_param.?].type_id);
                 switch (param_type) {
-                    .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .isize, .usize => {},
+                    .int, .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .isize, .usize => {},
                     else => return null,
                 }
                 switch_param_idx = found_literal_param;
@@ -10762,6 +10772,111 @@ pub const IrBuilder = struct {
         return @intCast(min_bytes);
     }
 
+    /// Whether every segment has a compile-time-fixed size, so the pattern
+    /// matches inputs of exactly one length. A variable-size string, an
+    /// unsized "rest" string, or a utf codepoint makes it variable.
+    fn binaryPatternIsFixed(segments: []const hir_mod.BinaryMatchSegment) bool {
+        for (segments) |seg| {
+            switch (seg.type_spec) {
+                .integer, .float, .default => {},
+                .string => {
+                    if (seg.string_literal != null) continue;
+                    const size = seg.size orelse return false;
+                    switch (size) {
+                        .literal => {},
+                        .variable => return false,
+                    }
+                },
+                .utf8, .utf16, .utf32 => return false,
+            }
+        }
+        return true;
+    }
+
+    /// The exact total bit width of a fixed pattern (see
+    /// `binaryPatternIsFixed`). Caller must have checked the pattern is fixed.
+    fn binaryPatternTotalBits(self: *IrBuilder, segments: []const hir_mod.BinaryMatchSegment) u64 {
+        var total: u64 = 0;
+        for (segments) |seg| {
+            switch (seg.type_spec) {
+                .integer => |int_spec| total += int_spec.bits,
+                .float => |float_spec| total += float_spec.bits,
+                .default => total += 8,
+                .string => {
+                    if (seg.string_literal) |sl| {
+                        total += @as(u64, self.interner.get(sl).len) * 8;
+                    } else if (seg.size) |size| switch (size) {
+                        .literal => |n| total += @as(u64, n) * 8,
+                        .variable => {},
+                    };
+                },
+                .utf8, .utf16, .utf32 => {},
+            }
+        }
+        return total;
+    }
+
+    /// Emit the frame-length condition for a binary pattern, plus -- for a
+    /// fixed pattern whose total width is not a whole number of bytes -- a
+    /// check that the trailing padding bits of the final byte are zero.
+    ///
+    /// A fixed pattern matches EXACTLY `ceil(total_bits/8)` bytes: `len >=
+    /// min AND NOT (len >= min+1)`. A variable pattern keeps the `len >= min`
+    /// lower bound. The zero-padding check reads the `8 - total_bits%8`
+    /// unspecified low bits of the final byte and requires them zero, so a
+    /// non-byte-multiple pattern accepts only the canonical encoding rather
+    /// than every byte string whose data bits agree.
+    fn emitBinaryFrameCondition(
+        self: *IrBuilder,
+        data_local: LocalId,
+        segments: []const hir_mod.BinaryMatchSegment,
+    ) !?LocalId {
+        const min_bytes = try self.binaryPatternMinBytes(segments);
+        const fixed = binaryPatternIsFixed(segments);
+
+        var condition: ?LocalId = null;
+        if (min_bytes > 0) {
+            condition = try self.emitBinaryRangeCheck(data_local, .{ .static = 0 }, .{ .static = min_bytes });
+        }
+        if (fixed) {
+            // Reject a longer input: NOT (len >= min_bytes + 1).
+            const over = try self.emitBinaryRangeCheck(data_local, .{ .static = 0 }, .{ .static = min_bytes + 1 });
+            const not_over = try self.emitNot(over);
+            condition = if (condition) |c| try self.emitAnd(c, not_over) else not_over;
+
+            const total_bits = self.binaryPatternTotalBits(segments);
+            const remainder: u8 = @intCast(total_bits % 8);
+            if (remainder != 0) {
+                const padding_bits: u16 = 8 - remainder;
+                const padding_local = self.next_local;
+                self.next_local += 1;
+                try self.current_instrs.append(self.allocator, .{
+                    .bin_read_int = .{
+                        .dest = padding_local,
+                        .source = data_local,
+                        .offset = .{ .static = @intCast(total_bits / 8) },
+                        .bits = padding_bits,
+                        .signed = false,
+                        .endianness = .big,
+                        .bit_offset = remainder,
+                    },
+                });
+                const zero_local = self.next_local;
+                self.next_local += 1;
+                try self.current_instrs.append(self.allocator, .{
+                    .const_int = .{ .dest = zero_local, .value = 0 },
+                });
+                const padding_is_zero = self.next_local;
+                self.next_local += 1;
+                try self.current_instrs.append(self.allocator, .{
+                    .binary_op = .{ .dest = padding_is_zero, .op = .eq, .lhs = padding_local, .rhs = zero_local, .result_type = .bool_type },
+                });
+                condition = if (condition) |c| try self.emitAnd(c, padding_is_zero) else padding_is_zero;
+            }
+        }
+        return condition;
+    }
+
     /// Emit the MATCH CONDITIONS for every binary-pattern parameter of a
     /// clause: a `param_get` plus a `bin_len_check` and one offset-aware
     /// `bin_match_prefix` per string-literal segment. Returns the
@@ -10799,14 +10914,8 @@ pub const IrBuilder = struct {
             });
             const param_data = &plan.params.items[plan.params.items.len - 1];
 
-            const min_bytes = try self.binaryPatternMinBytes(pat.binary_match.segments);
-            if (min_bytes > 0) {
-                const len_check = try self.emitBinaryRangeCheck(
-                    data_local,
-                    .{ .static = 0 },
-                    .{ .static = min_bytes },
-                );
-                condition = if (condition) |c| try self.emitAnd(c, len_check) else len_check;
+            if (try self.emitBinaryFrameCondition(data_local, pat.binary_match.segments)) |frame_condition| {
+                condition = if (condition) |c| try self.emitAnd(c, frame_condition) else frame_condition;
             }
 
             // Offset-aware prefix checks. A string-literal segment is
@@ -10889,17 +10998,14 @@ pub const IrBuilder = struct {
                     static_byte += 1;
                 },
                 .integer => |int_spec| {
-                    if (int_spec.bits < 8) {
-                        const total: u32 = static_bit + int_spec.bits;
-                        static_byte += total / 8;
-                        static_bit = @intCast(total % 8);
-                    } else {
-                        if (static_bit != 0) {
-                            static_byte += 1;
-                            static_bit = 0;
-                        }
-                        static_byte += (@as(u64, int_spec.bits) + 7) / 8;
-                    }
+                    // MSB-origin bit packing, uniform across widths: an integer
+                    // segment advances the cursor by exactly its bits, never
+                    // byte-aligning. A following byte-oriented segment (a string
+                    // literal, a `.default`, a float/utf) flushes to the next
+                    // byte itself, so the string-prefix offsets stay byte-exact.
+                    const total: u32 = static_bit + int_spec.bits;
+                    static_byte += total / 8;
+                    static_bit = @intCast(total % 8);
                 },
                 .float => |float_spec| {
                     if (static_bit != 0) {
@@ -11115,13 +11221,35 @@ pub const IrBuilder = struct {
                 try tracker.advanceBytes(self, 1);
             },
             .integer => |int_spec| {
-                if (int_spec.bits < 8) {
-                    // Sub-byte fields are read MSB-first from a SINGLE byte;
-                    // the runtime reader (`readBitsU`) only touches one byte,
-                    // so a field that straddles a byte boundary cannot be
-                    // lowered by this scheme. Reject it with a diagnostic
-                    // instead of underflowing the `u8` shift (audit ir-1--07).
-                    if (tracker.is_dynamic) {
+                const int_type: types_mod.Type.IntType = .{
+                    .signedness = if (int_spec.signed) .signed else .unsigned,
+                    .bits = int_spec.bits,
+                };
+
+                if (int_spec.bits == 0) {
+                    // A zero-width integer carries only the value 0. It reads
+                    // nothing, moves the cursor by no bits, and is therefore
+                    // endianness-invariant; it materializes a typed zero before
+                    // (and independent of) the sub-byte-after-dynamic refusal
+                    // below. A discarded zero-width segment emits nothing.
+                    if (binding_local) |dest| {
+                        try self.current_instrs.append(self.allocator, .{
+                            .const_int = .{
+                                .dest = dest,
+                                .value = 0,
+                                .type_hint = .{ .int = int_type },
+                            },
+                        });
+                    }
+                    return;
+                }
+
+                if (tracker.is_dynamic) {
+                    // After a variable-size segment the bit position is only
+                    // known at runtime. A sub-byte field there cannot be placed;
+                    // preserve the exact refusal. A whole-byte-or-wider field
+                    // reads byte-aligned from the dynamic offset.
+                    if (int_spec.bits < 8) {
                         try self.reportBinarySegmentRefusal(
                             seg.span,
                             "a binary pattern segment narrower than one byte cannot follow a variable-size segment",
@@ -11129,43 +11257,15 @@ pub const IrBuilder = struct {
                         );
                         return error.BinaryPatternSubByteAfterDynamic;
                     }
-                    const bit_in_byte = tracker.bitOffsetInByte();
-                    if (bit_in_byte + int_spec.bits > 8) {
-                        try self.reportBinarySegmentRefusal(
-                            seg.span,
-                            "a binary pattern segment narrower than one byte cannot cross a byte boundary",
-                            "reorder or resize the preceding sub-byte segments so their widths add up to whole bytes before this one",
-                        );
-                        return error.BinaryPatternBitStraddle;
-                    }
-                    const shift: u8 = 8 - bit_in_byte - @as(u8, @intCast(int_spec.bits));
-                    const offset = try tracker.current();
-                    if (binding_local) |dest| {
-                        try self.current_instrs.append(self.allocator, .{
-                            .bin_read_int = .{
-                                .dest = dest,
-                                .source = data_local,
-                                .offset = offset,
-                                .bits = int_spec.bits,
-                                .signed = int_spec.signed,
-                                .endianness = seg.endianness,
-                                .bit_offset = shift,
-                            },
-                        });
-                    }
-                    try tracker.advanceBits(self, int_spec.bits);
-                } else {
                     try tracker.flushBits(self);
                     const offset = try tracker.current();
                     const byte_count = (@as(u64, int_spec.bits) + 7) / 8;
-                    if (tracker.is_dynamic) {
-                        try self.emitBinaryRangeCondition(
-                            range_condition,
-                            data_local,
-                            offset,
-                            .{ .static = @intCast(byte_count) },
-                        );
-                    }
+                    try self.emitBinaryRangeCondition(
+                        range_condition,
+                        data_local,
+                        offset,
+                        .{ .static = @intCast(byte_count) },
+                    );
                     if (binding_local) |dest| {
                         try self.current_instrs.append(self.allocator, .{
                             .bin_read_int = .{
@@ -11179,7 +11279,32 @@ pub const IrBuilder = struct {
                         });
                     }
                     try tracker.advanceBytes(self, byte_count);
+                    return;
                 }
+
+                // Static path: MSB-origin bit-packed. The read starts at the
+                // current bit within the current byte -- `bit_offset` is that
+                // start bit (0..7), NOT a right-shift amount -- and consumes
+                // exactly `bits` bits, so consecutive fields of any width pack
+                // contiguously with no byte re-alignment. The wide reader spans
+                // `ceil((bit_offset + bits) / 8)` bytes, so a field may straddle
+                // byte boundaries. The frame guard bounds the read.
+                const start_bit = tracker.bitOffsetInByte();
+                const offset = try tracker.current();
+                if (binding_local) |dest| {
+                    try self.current_instrs.append(self.allocator, .{
+                        .bin_read_int = .{
+                            .dest = dest,
+                            .source = data_local,
+                            .offset = offset,
+                            .bits = int_spec.bits,
+                            .signed = int_spec.signed,
+                            .endianness = seg.endianness,
+                            .bit_offset = start_bit,
+                        },
+                    });
+                }
+                try tracker.advanceBits(self, int_spec.bits);
             },
             .float => |float_spec| {
                 try tracker.flushBits(self);
@@ -12461,6 +12586,15 @@ pub const IrBuilder = struct {
         self.next_local += 1;
         try self.current_instrs.append(self.allocator, .{
             .binary_op = .{ .dest = result, .op = .bool_and, .lhs = lhs, .rhs = rhs },
+        });
+        return result;
+    }
+
+    fn emitNot(self: *IrBuilder, operand: LocalId) !LocalId {
+        const result = self.next_local;
+        self.next_local += 1;
+        try self.current_instrs.append(self.allocator, .{
+            .unary_op = .{ .dest = result, .op = .bool_not, .operand = operand },
         });
         return result;
     }
@@ -15230,7 +15364,7 @@ pub const IrBuilder = struct {
         const known_type = self.known_local_types.get(scrutinee) orelse return false;
         return switch (lit) {
             .int => switch (known_type) {
-                .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .isize, .usize => true,
+                .int, .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128, .isize, .usize => true,
                 else => false,
             },
             .float => switch (known_type) {
@@ -21478,6 +21612,9 @@ fn callNameIsRecoverableRaiseSink(name: []const u8) bool {
 /// Used in call_builtin name encoding: "List:i64.method", "Map:u32:str.method".
 fn zigTypeToEncodedName(zig_type: ZigType) ?[]const u8 {
     return switch (std.meta.activeTag(zig_type)) {
+        // Arbitrary-width integers are not encoded as a fixed container-arg
+        // name; they do not appear as generic-container element types.
+        .int => null,
         .i64 => "i64",
         .i128 => "i128",
         .i32 => "i32",
@@ -22098,6 +22235,11 @@ fn typeIdToZigTypeWithStoreBudgeted(
                 if (type_id < ts.types.items.len) {
                     const typ = ts.types.items[type_id];
                     switch (typ) {
+                        // A non-builtin integer width lowers to the exact
+                        // arbitrary-width carrier. Builtin widths never reach
+                        // here -- their well-known TypeIds are handled by the
+                        // fixed arms above.
+                        .int => |int_type| return .{ .int = int_type },
                         .struct_type => |st| {
                             return .{ .struct_ref = ts.interner.get(st.name) };
                         },
@@ -22323,6 +22465,7 @@ fn zigTypeReachesStructBudgeted(
         .f128,
         .usize,
         .isize,
+        .int,
         .tagged_union,
         .protocol_box,
         => false,
@@ -22440,6 +22583,7 @@ fn reachesStructInCycleImpl(
         .f128,
         .usize,
         .isize,
+        .int,
         .tagged_union,
         .protocol_box,
         => false,

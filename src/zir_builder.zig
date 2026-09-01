@@ -93,6 +93,7 @@ extern "c" fn zir_builder_end_capture(handle: ?*ZirBuilderHandle, out_len: *u32)
 extern "c" fn zir_builder_emit_if_else_bodies(handle: ?*ZirBuilderHandle, condition: u32, then_insts_ptr: [*]const u32, then_insts_len: u32, then_result: u32, else_insts_ptr: [*]const u32, else_insts_len: u32, else_result: u32, then_is_noreturn: u32, else_is_noreturn: u32) u32;
 extern "c" fn zir_builder_emit_cond_branch_with_bodies(handle: ?*ZirBuilderHandle, condition: u32, then_insts_ptr: [*]const u32, then_insts_len: u32, else_insts_ptr: [*]const u32, else_insts_len: u32) i32;
 extern "c" fn zir_builder_emit_int_typed(handle: ?*ZirBuilderHandle, value: i64, dest_type: u32) u32;
+extern "c" fn zir_builder_emit_reify_int(handle: ?*ZirBuilderHandle, signedness_ref: u32, bit_count_ref: u32) u32;
 
 // Field mutation and optional handling
 extern "c" fn zir_builder_emit_field_ptr(handle: ?*ZirBuilderHandle, object: u32, field_ptr_arg: [*]const u8, field_len: u32) u32;
@@ -1972,6 +1973,29 @@ pub const ZirDriver = struct {
         return try self.emitCrossStructCall("Kernel", "abort_recoverable_raise__0", &[_]u32{});
     }
 
+    /// Reify an arbitrary-width integer type `@Type(.{ .int = ... })` in the
+    /// current body context and return its ZIR ref. The builtin widths have a
+    /// well-known `Zir.Inst.Ref` and never reach here; this is the carrier for
+    /// `u<bits>`/`i<bits>` of non-builtin width.
+    fn emitReifiedIntType(self: *ZirDriver, int_type: @import("types.zig").Type.IntType) BuildError!u32 {
+        const signedness_name: []const u8 = if (int_type.signedness == .signed) "signed" else "unsigned";
+        const signedness_ref = zir_builder_emit_enum_literal(
+            self.handle,
+            signedness_name.ptr,
+            @intCast(signedness_name.len),
+        );
+        if (signedness_ref == error_ref) return error.EmitFailed;
+        const width_ref = zir_builder_emit_int_typed(
+            self.handle,
+            @intCast(int_type.bits),
+            @intFromEnum(Zir.Inst.Ref.u16_type),
+        );
+        if (width_ref == error_ref) return error.EmitFailed;
+        const integer_type = zir_builder_emit_reify_int(self.handle, signedness_ref, width_ref);
+        if (integer_type == error_ref) return error.EmitFailed;
+        return integer_type;
+    }
+
     fn emitImportedTypeRef(self: *ZirDriver, zig_type: ir.ZigType) BuildError!u32 {
         // Try primitive mapping first
         const simple = mapReturnType(zig_type);
@@ -1979,6 +2003,7 @@ pub const ZirDriver = struct {
 
         // Complex types: emit runtime import instructions
         return switch (zig_type) {
+            .int => |int_type| return try self.emitReifiedIntType(int_type),
             .list => {
                 // Generic container type ref: List(T).empty() -> @TypeOf
                 const list_cell = try self.emitListCellRef(getListElementType(zig_type));
