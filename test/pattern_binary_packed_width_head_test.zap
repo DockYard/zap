@@ -11,14 +11,43 @@ pub struct PatternBinaryPackedWidthHeadTest {
       assert(classify_u1_u8_u7("\xD2\xB5\x00") == :fallback)
     }
 
-    test("u3 u10 and u5 preserve packed cursor geometry and ignore final-byte padding") {
+    test("u3 u10 and u5 preserve packed cursor geometry and require zero padding") {
+      # 18 bits in 3 bytes leaves 6 unspecified trailing bits. They must be
+      # zero: otherwise every non-byte-multiple pattern accepts 2^k distinct
+      # byte strings as one message, an attacker-controlled tail. Erlang
+      # refuses such matches outright; Zap's Strings are byte-oriented, so the
+      # canonical-encoding rule is the strictest one available.
       assert(classify_u3_u10_u5("\xAA\xAC\xC0") == :exact)
-      assert(classify_u3_u10_u5("\xAA\xAC\xFF") == :exact)
+      assert(classify_u3_u10_u5("\xAA\xAC\xFF") == :fallback)
+      assert(classify_u3_u10_u5("\xAA\xAC\xC1") == :fallback)
       assert(classify_u3_u10_u5("\x2A\xAC\xC0") == :wrong_value)
       assert(classify_u3_u10_u5("\xBA\xAC\xC0") == :wrong_value)
       assert(classify_u3_u10_u5("\xAA\xAC\x80") == :wrong_value)
       assert(classify_u3_u10_u5("\xAA\xAC") == :fallback)
       assert(classify_u3_u10_u5("\xAA\xAC\xC0\x00") == :fallback)
+    }
+
+    test("a fifteen-bit frame checks its single padding bit") {
+      # Remainder 7: one trailing bit. The 0x4A/0x4B pair differs only in that
+      # bit, so a lowering that rounds the check to whole bytes cannot pass.
+      assert(classify_u7_u8("\xBB\x4A") == :exact)
+      assert(classify_u7_u8("\xBB\x4B") == :fallback)
+      assert(classify_u7_u8("\xBB\x48") == :wrong_value)
+      assert(classify_u7_u8("\xBB") == :fallback)
+      assert(classify_u7_u8("\xBB\x4A\x00") == :fallback)
+    }
+
+    test("a nine-bit frame checks all seven padding bits") {
+      # Remainder 1: seven trailing bits. 0x81 sets only the LOWEST padding
+      # bit, so a check that stops at the first padding position cannot pass.
+      # 0x00 flips the one DATA bit in the final byte while keeping the
+      # padding clean, so data and padding stay distinguished at the boundary.
+      assert(classify_u1_u8_padded("\xD2\x80") == :exact)
+      assert(classify_u1_u8_padded("\xD2\xFF") == :fallback)
+      assert(classify_u1_u8_padded("\xD2\x81") == :fallback)
+      assert(classify_u1_u8_padded("\xD2\x00") == :wrong_value)
+      assert(classify_u1_u8_padded("\xD2") == :fallback)
+      assert(classify_u1_u8_padded("\xD2\x80\x00") == :fallback)
     }
 
     test("twelve-bit endianness is relative to an unaligned segment") {
@@ -161,6 +190,30 @@ pub struct PatternBinaryPackedWidthHeadTest {
   }
 
   fn classify_native_u16(_data :: String) -> Atom {
+    :fallback
+  }
+
+  fn classify_u7_u8(<<93::u7, 165::u8>> :: String) -> Atom {
+    :exact
+  }
+
+  fn classify_u7_u8(<<_head::u7, _tail::u8>> :: String) -> Atom {
+    :wrong_value
+  }
+
+  fn classify_u7_u8(_data :: String) -> Atom {
+    :fallback
+  }
+
+  fn classify_u1_u8_padded(<<1::u1, 165::u8>> :: String) -> Atom {
+    :exact
+  }
+
+  fn classify_u1_u8_padded(<<_flag::u1, _value::u8>> :: String) -> Atom {
+    :wrong_value
+  }
+
+  fn classify_u1_u8_padded(_data :: String) -> Atom {
     :fallback
   }
 }

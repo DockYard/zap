@@ -31579,12 +31579,38 @@ fn task474LocalDependsOn(
 const Task474PredicateValue = union(enum) {
     integer: i128,
     boolean: bool,
+    /// The value varies with input DATA at the fixed length under evaluation:
+    /// the local is (or derives from) a binary read's destination. Length atoms
+    /// stay definite; data atoms are choosable, so a condition mixing the two
+    /// is SATISFIABLE at a length exactly when its length projection is. This
+    /// is what lets a padding check -- a value comparison over the final byte --
+    /// live inside a frame guard's condition, or gate its own guard_block,
+    /// without the length assertions reporting an undesignated error and
+    /// silently pinning the lowering to a fail-early topology.
+    data_dependent,
 };
+
+/// Whether some input of the evaluated length can make the condition true.
+///
+/// `data_dependent` reduces to true: data bits are free, so a data atom can
+/// take either value. A definite false stays false -- a failed length atom
+/// blocks every input regardless of data.
+fn task474PredicateSatisfiable(value: Task474PredicateValue) !bool {
+    return switch (value) {
+        .boolean => |boolean| boolean,
+        .data_dependent => true,
+        .integer => error.Task474ExpectedBooleanPredicateValue,
+    };
+}
 
 fn task474PredicateInteger(value: Task474PredicateValue) !i128 {
     return switch (value) {
         .integer => |integer| integer,
         .boolean => error.Task474ExpectedIntegerPredicateValue,
+        // A definite value was demanded of a data atom. The propagation in
+        // task474EvaluateFramePredicate short-circuits before these reducers,
+        // so reaching this is a harness defect, not a lowering finding.
+        .data_dependent => error.Task474DataDependentPredicateValue,
     };
 }
 
@@ -31592,6 +31618,7 @@ fn task474PredicateBoolean(value: Task474PredicateValue) !bool {
     return switch (value) {
         .boolean => |boolean| boolean,
         .integer => error.Task474ExpectedBooleanPredicateValue,
+        .data_dependent => error.Task474DataDependentPredicateValue,
     };
 }
 
@@ -31608,6 +31635,20 @@ fn task474EvaluateFramePredicate(
     }
     for (artifacts.boolean_constants[0..artifacts.boolean_constant_count]) |constant| {
         if (constant.dest == local) return .{ .boolean = constant.value };
+    }
+    for (artifacts.integer_reads[0..artifacts.integer_read_count]) |read| {
+        if (read.dest == local) return .data_dependent;
+    }
+    for (artifacts.slices[0..artifacts.slice_count]) |slice| {
+        if (slice.dest == local) return .data_dependent;
+    }
+    for (artifacts.utf8_reads[0..artifacts.utf8_read_count]) |read| {
+        if (read.dest_valid == local or
+            read.dest_codepoint == local or
+            read.dest_len == local)
+        {
+            return .data_dependent;
+        }
     }
     for (artifacts.range_checks[0..artifacts.range_check_count]) |check| {
         if (check.dest != local) continue;
@@ -31635,6 +31676,28 @@ fn task474EvaluateFramePredicate(
             input_length,
             remaining_depth - 1,
         );
+        // Three-valued propagation. Arithmetic over a data atom is a data
+        // atom; a comparison touching one is a choosable boolean. Conjunction
+        // and disjunction keep their absorbing elements -- a definite false
+        // still kills an `and` whatever the data does, which is exactly what
+        // keeps the too-short/too-long length assertions decisive.
+        if (lhs == .data_dependent or rhs == .data_dependent) {
+            return switch (operation.op) {
+                .add, .sub, .mul, .div, .rem_op => .data_dependent,
+                .eq, .neq, .lt, .gt, .lte, .gte => .data_dependent,
+                .bool_and => if ((lhs == .boolean and !lhs.boolean) or
+                    (rhs == .boolean and !rhs.boolean))
+                    .{ .boolean = false }
+                else
+                    .data_dependent,
+                .bool_or => if ((lhs == .boolean and lhs.boolean) or
+                    (rhs == .boolean and rhs.boolean))
+                    .{ .boolean = true }
+                else
+                    .data_dependent,
+                else => error.Task474UnsupportedFixedFramePredicate,
+            };
+        }
         return switch (operation.op) {
             .add => .{ .integer = try std.math.add(
                 i128,
@@ -31678,6 +31741,7 @@ fn task474EvaluateFramePredicate(
             input_length,
             remaining_depth - 1,
         );
+        if (operand == .data_dependent) return .data_dependent;
         return switch (operation.op) {
             .negate => .{ .integer = -(try task474PredicateInteger(operand)) },
             .bool_not => .{ .boolean = !(try task474PredicateBoolean(operand)) },
@@ -31785,7 +31849,7 @@ fn task474EvaluateMarkerReachability(
                         input_length,
                         task474_artifact_capacity,
                     );
-                    if (!try task474PredicateBoolean(condition)) candidate = .blocked;
+                    if (!try task474PredicateSatisfiable(condition)) candidate = .blocked;
                 }
                 task474MergeMarkerReachability(&result, candidate);
                 continue;
@@ -32477,7 +32541,7 @@ fn task474ValidateOrderedBinaryGuardStream(
                     if (!requires_static_range or state.binary_source_origin == null) {
                         return error.Task474MissingStaticPreDecodeFramePredicate;
                     }
-                    const rejects_seven = !try task474PredicateBoolean(
+                    const rejects_seven = !try task474PredicateSatisfiable(
                         try task474EvaluateFramePredicate(
                             &state.visible,
                             guard.condition,
@@ -32485,7 +32549,7 @@ fn task474ValidateOrderedBinaryGuardStream(
                             task474_artifact_capacity,
                         ),
                     );
-                    const accepts_eight = try task474PredicateBoolean(
+                    const accepts_eight = try task474PredicateSatisfiable(
                         try task474EvaluateFramePredicate(
                             &state.visible,
                             guard.condition,
@@ -33204,7 +33268,25 @@ test "P0-07 task 474 nonzero sub-byte after dynamic preserves its diagnostic" {
     );
 }
 
-test "P0-07 task 474 fixed 18-bit frames accept final-byte padding and reject extra bytes" {
+test "P0-07 task 474 fixed 18-bit frames are byte-granular in length" {
+    // This cell evaluates the frame LENGTH guard symbolically over input
+    // lengths, so it proves byte-granular exactness: an 18-bit pattern needs
+    // exactly ceil(18/8) = 3 bytes -- 2 is too few and a 4th is rejected.
+    //
+    // It deliberately does NOT prove the padding rule. The 6 unspecified
+    // trailing bits must be zero for the pattern to match, but that is a
+    // check on the final byte's VALUE; the behavioral pin lives in the
+    // packed-width Zap suites (remainders 1, 2 and 7 mod 8, at both entry
+    // points), and the check itself must be emitted inside the frame-guarded
+    // region so the guard-dominance contract covers it like every other
+    // read-dependent comparison.
+    //
+    // The evaluator treats a data-dependent atom as SATISFIABLE, so the
+    // padding check may be folded into the frame guard's own condition or
+    // gate a nested guard_block without disturbing these length assertions:
+    // "reachable at 3" means some clean-padding input reaches the marker, and
+    // the too-short/too-long refusals stay decisive because a definite-false
+    // length atom absorbs whatever the data atoms do.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -33265,7 +33347,7 @@ test "P0-07 task 474 fixed 18-bit frames accept final-byte padding and reject ex
         return error.Task474FixedFrameAcceptedTooFewBytes;
     }
     if (!try task474EvaluateMatchedGuardPath(builder.current_instrs.items, 111, 3)) {
-        return error.Task474FixedFrameRejectedFinalBytePadding;
+        return error.Task474FixedFrameRejectedExactByteLength;
     }
     if (try task474EvaluateMatchedGuardPath(builder.current_instrs.items, 111, 4)) {
         return error.Task474FixedFrameAcceptedFourthByte;

@@ -13797,6 +13797,12 @@ const P007ZirInspection = struct {
         instruction_index: u32,
         out_value: *u64,
     ) i32;
+    extern "c" fn zir_builder_get_inst_int_type(
+        handle: ?*ZirBuilderHandle,
+        instruction_index: u32,
+        out_is_signed: *u8,
+        out_bits: *u16,
+    ) i32;
 };
 
 /// Declared ceiling on the ZIR a single `bin_read_int` may lower to.
@@ -13868,6 +13874,10 @@ const P007RouteObservation = struct {
     /// normalized in place -- see `p007WidthDerivationOf`.
     integer_immediates: [p007_max_route_instructions]u64,
     has_integer_immediate: [p007_max_route_instructions]bool,
+    /// Bit counts of `int_type` instructions -- the second legitimate width
+    /// carrier, alongside a plain integer immediate.
+    int_type_bits: [p007_max_route_instructions]u16,
+    has_int_type: [p007_max_route_instructions]bool,
     width_immediate: u64,
     destination_occurrence_count: u32,
     destination_capture_ordinal: u32,
@@ -13898,6 +13908,12 @@ const P007EmittedInstruction = struct {
     tag: u32,
     integer_immediate: u64,
     has_integer_immediate: bool,
+    /// Bit count of an `int_type` instruction -- the direct carrier for an
+    /// arbitrary-width integer type. Signedness is deliberately not recorded:
+    /// it may legitimately ride on the reified result type, and the executable
+    /// Sema cells already prove it end to end through `typeof`.
+    int_type_bits: u16,
+    has_int_type: bool,
 };
 
 /// Reads one instruction out of the emission window.
@@ -13916,6 +13932,20 @@ fn p007ReadEmittedInstruction(
     );
     if (tag == error_ref) return error.TestUnexpectedResult;
 
+    var int_type_is_signed: u8 = 0;
+    var int_type_bits: u16 = 0;
+    const has_int_type = switch (P007ZirInspection.zir_builder_get_inst_int_type(
+        driver.handle,
+        instruction_index,
+        &int_type_is_signed,
+        &int_type_bits,
+    )) {
+        0 => true,
+        1 => false,
+        else => return error.TestUnexpectedResult,
+    };
+    if (!has_int_type) int_type_bits = 0;
+
     var integer_immediate: u64 = 0;
     return switch (P007ZirInspection.zir_builder_get_inst_int(
         driver.handle,
@@ -13926,8 +13956,16 @@ fn p007ReadEmittedInstruction(
             .tag = tag,
             .integer_immediate = integer_immediate,
             .has_integer_immediate = true,
+            .int_type_bits = int_type_bits,
+            .has_int_type = has_int_type,
         },
-        1 => .{ .tag = tag, .integer_immediate = 0, .has_integer_immediate = false },
+        1 => .{
+            .tag = tag,
+            .integer_immediate = 0,
+            .has_integer_immediate = false,
+            .int_type_bits = int_type_bits,
+            .has_int_type = has_int_type,
+        },
         else => error.TestUnexpectedResult,
     };
 }
@@ -14000,6 +14038,8 @@ fn p007CollectRouteObservation(
     var has_integer_immediate = [_]bool{false} ** p007_max_route_instructions;
     var integer_immediates =
         [_]u64{0} ** p007_max_route_instructions;
+    var has_int_type = [_]bool{false} ** p007_max_route_instructions;
+    var int_type_bits = [_]u16{0} ** p007_max_route_instructions;
     const width_immediate: u64 = bits;
     var relative_instruction_index: u32 = 0;
     while (relative_instruction_index < total_emitted_count) : (relative_instruction_index += 1) {
@@ -14009,6 +14049,10 @@ fn p007CollectRouteObservation(
         if (emitted.has_integer_immediate) {
             integer_immediates[relative_instruction_index] = emitted.integer_immediate;
             has_integer_immediate[relative_instruction_index] = true;
+        }
+        if (emitted.has_int_type) {
+            int_type_bits[relative_instruction_index] = emitted.int_type_bits;
+            has_int_type[relative_instruction_index] = true;
         }
     }
 
@@ -14021,6 +14065,8 @@ fn p007CollectRouteObservation(
         .instruction_tags = instruction_tags,
         .integer_immediates = integer_immediates,
         .has_integer_immediate = has_integer_immediate,
+        .int_type_bits = int_type_bits,
+        .has_int_type = has_int_type,
         .width_immediate = width_immediate,
         .destination_occurrence_count = destination_occurrence_count,
         .destination_capture_ordinal = destination_capture_ordinal,
@@ -14145,6 +14191,7 @@ fn p007ExpectEquivalentRouteObservations(
     try std.testing.expectEqual(first_width.relative_capture_indices, second_width.relative_capture_indices);
     try std.testing.expectEqual(first_width.instruction_tags, second_width.instruction_tags);
     try std.testing.expectEqual(first_width.has_integer_immediate, second_width.has_integer_immediate);
+    try std.testing.expectEqual(first_width.has_int_type, second_width.has_int_type);
     try std.testing.expectEqual(first_width.destination_capture_ordinal, second_width.destination_capture_ordinal);
 
     // An immediate that differs between the two widths is only acceptable when
@@ -14183,7 +14230,41 @@ fn p007ExpectEquivalentRouteObservations(
         }
         width_varying_immediate_count += 1;
     }
-    if (width_varying_immediate_count == 0) {
+
+    // The second legitimate width carrier: a direct `int_type` instruction,
+    // the representation Zig's own AstGen uses for arbitrary-width spellings.
+    // By decision the gate accepts either carrier -- forcing the plain
+    // immediate would reject a correct lowering for its choice of
+    // representation, the same over-specification the sibling test already
+    // avoids for signedness.
+    var width_varying_type_count: u32 = 0;
+    for (0..p007_max_route_instructions) |index| {
+        if (!first_width.has_int_type[index]) continue;
+        const first_bits = first_width.int_type_bits[index];
+        const second_bits = second_width.int_type_bits[index];
+        if (first_bits == second_bits) continue;
+
+        // A type whose width differs across the pair must be exactly each
+        // route's own width. Any other varying type is a real route change.
+        if (first_bits != first_width.width_immediate or
+            second_bits != second_width.width_immediate)
+        {
+            std.debug.print(
+                "int_type at index {d} is {d}/{d} bits where the widths are {d}/{d}\n",
+                .{
+                    index,
+                    first_bits,
+                    second_bits,
+                    first_width.width_immediate,
+                    second_width.width_immediate,
+                },
+            );
+            return error.Task474IntegerRouteVariesWithWidth;
+        }
+        width_varying_type_count += 1;
+    }
+
+    if (width_varying_immediate_count == 0 and width_varying_type_count == 0) {
         return error.Task474IntegerRouteNeverMentionsWidth;
     }
 }
@@ -14249,6 +14330,8 @@ fn p007RouteShapesMatch(
         std.meta.eql(left.instruction_tags, right.instruction_tags) and
         std.meta.eql(left.integer_immediates, right.integer_immediates) and
         std.meta.eql(left.has_integer_immediate, right.has_integer_immediate) and
+        std.meta.eql(left.int_type_bits, right.int_type_bits) and
+        std.meta.eql(left.has_int_type, right.has_int_type) and
         left.destination_occurrence_count == right.destination_occurrence_count and
         left.destination_capture_ordinal == right.destination_capture_ordinal and
         left.destination_is_terminal == right.destination_is_terminal;
@@ -14484,9 +14567,16 @@ fn p007ObserveAffineIntegerRoutes(
             // width-dependent constant visible instead of erasing it.
             normalized_integer_immediates[relative_instruction_index] =
                 emitted.integer_immediate;
-            if (emitted.integer_immediate == p007_affine_bits) {
-                normalized_width_immediate_count += 1;
-            }
+        }
+        // Either width carrier counts: a plain immediate, or a direct
+        // `int_type` of the segment width. The zero-segment intercept must
+        // still count zero, and the per-segment growth must still be strictly
+        // increasing, whichever representation the lowering chooses.
+        if ((emitted.has_integer_immediate and
+            emitted.integer_immediate == p007_affine_bits) or
+            (emitted.has_int_type and emitted.int_type_bits == p007_affine_bits))
+        {
+            normalized_width_immediate_count += 1;
         }
     }
 
