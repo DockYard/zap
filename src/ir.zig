@@ -10650,9 +10650,27 @@ pub const IrBuilder = struct {
     /// UTF-8 decode without a hash lookup or identity reconstructed from names.
     const BinaryReadPlan = struct {
         utf8_decodes: std.ArrayList(BinaryUtf8Decode) = .empty,
+        /// Visit indices of the integer segments the CONDITION pass decoded to
+        /// their canonical body-visible local. The extraction pass reuses those
+        /// values instead of re-reading, so a fresh binding whose value a later
+        /// condition already read (a repeated occurrence's canonical) is decoded
+        /// exactly once. Recorded in structural order.
+        int_read_sites: std.ArrayList(usize) = .empty,
 
         fn deinit(self: *BinaryReadPlan, allocator: std.mem.Allocator) void {
             self.utf8_decodes.deinit(allocator);
+            self.int_read_sites.deinit(allocator);
+        }
+
+        fn recordIntSite(self: *BinaryReadPlan, allocator: std.mem.Allocator, visit_index: usize) !void {
+            try self.int_read_sites.append(allocator, visit_index);
+        }
+
+        fn containsIntSite(self: *const BinaryReadPlan, visit_index: usize) bool {
+            for (self.int_read_sites.items) |recorded| {
+                if (recorded == visit_index) return true;
+            }
+            return false;
         }
 
         fn recordUtf8(
@@ -11226,16 +11244,31 @@ pub const IrBuilder = struct {
                     .bits = int_spec.bits,
                 };
 
+                // Decode-once discipline. The condition pass records the site of
+                // every integer segment it decodes to a binding local; the
+                // extraction pass reuses that value rather than re-reading, so a
+                // fresh binding a repeated occurrence already forced into its
+                // canonical local is decoded exactly once. A segment with no
+                // binding local (a discard, or a fresh binding no condition
+                // read) materializes nothing here.
+                const emit_materialization = if (binding_local == null) false else switch (read_pass) {
+                    .prepare => |plan| blk: {
+                        try plan.recordIntSite(self.allocator, site.visit_index);
+                        break :blk true;
+                    },
+                    .reuse => |plan| !plan.containsIntSite(site.visit_index),
+                };
+
                 if (int_spec.bits == 0) {
                     // A zero-width integer carries only the value 0. It reads
                     // nothing, moves the cursor by no bits, and is therefore
                     // endianness-invariant; it materializes a typed zero before
                     // (and independent of) the sub-byte-after-dynamic refusal
                     // below. A discarded zero-width segment emits nothing.
-                    if (binding_local) |dest| {
+                    if (emit_materialization) {
                         try self.current_instrs.append(self.allocator, .{
                             .const_int = .{
-                                .dest = dest,
+                                .dest = binding_local.?,
                                 .value = 0,
                                 .type_hint = .{ .int = int_type },
                             },
@@ -11266,10 +11299,10 @@ pub const IrBuilder = struct {
                         offset,
                         .{ .static = @intCast(byte_count) },
                     );
-                    if (binding_local) |dest| {
+                    if (emit_materialization) {
                         try self.current_instrs.append(self.allocator, .{
                             .bin_read_int = .{
-                                .dest = dest,
+                                .dest = binding_local.?,
                                 .source = data_local,
                                 .offset = offset,
                                 .bits = int_spec.bits,
@@ -11291,10 +11324,10 @@ pub const IrBuilder = struct {
                 // byte boundaries. The frame guard bounds the read.
                 const start_bit = tracker.bitOffsetInByte();
                 const offset = try tracker.current();
-                if (binding_local) |dest| {
+                if (emit_materialization) {
                     try self.current_instrs.append(self.allocator, .{
                         .bin_read_int = .{
-                            .dest = dest,
+                            .dest = binding_local.?,
                             .source = data_local,
                             .offset = offset,
                             .bits = int_spec.bits,
