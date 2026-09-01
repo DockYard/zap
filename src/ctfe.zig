@@ -19,8 +19,13 @@ const test_child_process = @import("test_child_process.zig");
 const binary_utf8 = @import("zap_binary_utf8");
 
 const AllocationProbe = test_allocation_probe.AllocationProbe;
+const big_int = std.math.big.int;
+const Limb = std.math.big.Limb;
 
 const VALUE_TRAVERSAL_INLINE_STACK_CAPACITY = 128;
+/// Hash tag for a wide integer whose magnitude exceeds i64. Distinct from
+/// every CtValue enum tag (which are small ordinals) so it cannot collide.
+const wide_hash_tag: u8 = 0xFF;
 const MAX_VALUE_TRAVERSAL_DEPTH = 4096;
 const MAX_VALUE_TRAVERSAL_NODES = 1_000_000;
 
@@ -171,6 +176,12 @@ pub const AllocationStore = struct {
 
 pub const CtValue = union(enum) {
     int: i64,
+    /// An arbitrary-width integer that does not fit `i64`, or whose declared
+    /// width exceeds 64 bits. Owns exactly one width-sized limb buffer. Equal
+    /// to an `.int` of the same numeric value (cross-tag), so equality,
+    /// ordering, and hashing are by NUMERIC VALUE, independent of the declared
+    /// width. See `CtWideInt`.
+    wide_int: CtWideInt,
     float: f64,
     string: []const u8,
     bool_val: bool,
@@ -191,6 +202,31 @@ pub const CtValue = union(enum) {
     pub const CtMapEntry = struct {
         key: CtValue,
         value: CtValue,
+    };
+
+    /// Owned sign-magnitude big integer with a declared two's-complement width.
+    /// `limbs[0..len]` is the normalized magnitude (a `std.math.big.int.Const`
+    /// with `positive`); `limbs` is the full owned buffer, sized by the declared
+    /// width, freed as one allocation. `bits`/`signedness` are retained for
+    /// re-export and serialization; equality/order/hash use only the numeric
+    /// value, so a wide value that fits `i64` compares and hashes exactly like
+    /// the corresponding `.int`.
+    pub const CtWideInt = struct {
+        limbs: []Limb,
+        len: usize,
+        positive: bool,
+        signedness: std.builtin.Signedness,
+        bits: u16,
+
+        pub fn toConst(self: CtWideInt) big_int.Const {
+            return .{ .limbs = self.limbs[0..self.len], .positive = self.positive };
+        }
+
+        /// The numeric value as `i64` if it fits, else null. Lets a wide value
+        /// canonicalize to `.int` for cross-tag equality and hashing.
+        pub fn toI64(self: CtWideInt) ?i64 {
+            return self.toConst().toInt(i64) catch null;
+        }
     };
 
     pub const CtTupleValue = struct {
@@ -255,6 +291,7 @@ pub const CtValue = union(enum) {
             .consumed => false,
             .reuse_token => false,
             .int => |i| i != 0,
+            .wide_int => |wide| !wide.toConst().eqlZero(),
             .optional => |o| o.value != null,
             else => true,
         };
@@ -313,6 +350,13 @@ pub const CtValue = union(enum) {
             switch (frame) {
                 .compare => |pair| {
                     try budget.visit(pair.depth);
+                    // Integers compare by numeric value across the `.int`/
+                    // `.wide_int` carriers, so an equal-valued pair matches even
+                    // with different tags.
+                    if (pair.left.integerOrder(pair.right)) |order| {
+                        last_result = order == .eq;
+                        continue;
+                    }
                     const left_tag = std.meta.activeTag(pair.left);
                     const right_tag = std.meta.activeTag(pair.right);
                     if (left_tag != right_tag) {
@@ -321,7 +365,9 @@ pub const CtValue = union(enum) {
                     }
 
                     switch (pair.left) {
-                        .int => |left_value| last_result = left_value == pair.right.int,
+                        // Integers are fully handled by integerOrder above; these
+                        // arms are unreachable but keep the switch exhaustive.
+                        .int, .wide_int => last_result = true,
                         .float => |left_value| last_result = left_value == pair.right.float,
                         .string => |left_value| last_result = std.mem.eql(u8, left_value, pair.right.string),
                         .bool_val => |left_value| last_result = left_value == pair.right.bool_val,
@@ -537,13 +583,54 @@ pub const CtValue = union(enum) {
     }
 
     /// Compare for ordering (lt/gt/lte/gte). Returns null if incomparable.
+    /// The numeric value as `i64` if this is an integer (`.int` or `.wide_int`)
+    /// that fits, else null.
+    fn integerToI64(self: CtValue) ?i64 {
+        return switch (self) {
+            .int => |value| value,
+            .wide_int => |wide| wide.toI64(),
+            else => null,
+        };
+    }
+
+    /// Numeric ordering of two integers (`.int`/`.wide_int` in any combination),
+    /// or null if either operand is not an integer. Equal-valued `.int` and
+    /// `.wide_int` order `.eq`, so the two carriers are interchangeable.
+    fn integerOrder(self: CtValue, other: CtValue) ?std.math.Order {
+        const self_wide: ?CtWideInt = switch (self) {
+            .wide_int => |wide| wide,
+            else => null,
+        };
+        const other_wide: ?CtWideInt = switch (other) {
+            .wide_int => |wide| wide,
+            else => null,
+        };
+        const self_small: ?i64 = switch (self) {
+            .int => |value| value,
+            else => null,
+        };
+        const other_small: ?i64 = switch (other) {
+            .int => |value| value,
+            else => null,
+        };
+        if (self_wide == null and self_small == null) return null;
+        if (other_wide == null and other_small == null) return null;
+        if (self_wide) |left| {
+            if (other_wide) |right| return left.toConst().order(right.toConst());
+            return left.toConst().orderAgainstScalar(other_small.?);
+        }
+        if (other_wide) |right| return right.toConst().orderAgainstScalar(self_small.?).invert();
+        return std.math.order(self_small.?, other_small.?);
+    }
+
     pub fn compare(self: CtValue, other: CtValue) ?std.math.Order {
+        if (self.integerOrder(other)) |order| return order;
+
         const self_tag = std.meta.activeTag(self);
         const other_tag = std.meta.activeTag(other);
         if (self_tag != other_tag) return null;
 
         return switch (self) {
-            .int => |a| std.math.order(a, other.int),
             .float => |a| std.math.order(a, other.float),
             .string => |a| std.mem.order(u8, a, other.string),
             .atom => |a| std.mem.order(u8, a, other.atom),
@@ -579,10 +666,30 @@ pub const CtValue = union(enum) {
                 .bytes => |bytes| hasher.update(bytes),
                 .value => |value_frame| {
                     try budget.visit(value_frame.depth);
+                    // Integers hash by NUMERIC VALUE so an `.int` and a
+                    // `.wide_int` of equal value produce the same memo key: a
+                    // value that fits i64 hashes under the `.int` tag byte
+                    // (unchanged from before), a larger one under a distinct
+                    // wide tag byte plus its normalized limbs and sign.
+                    switch (value_frame.value) {
+                        .int, .wide_int => {
+                            if (value_frame.value.integerToI64()) |small| {
+                                hasher.update(&[_]u8{@intFromEnum(@as(std.meta.Tag(CtValue), .int))});
+                                hasher.update(std.mem.asBytes(&small));
+                            } else {
+                                const wide_const = value_frame.value.wide_int.toConst();
+                                hasher.update(&[_]u8{wide_hash_tag});
+                                hasher.update(&[_]u8{@intFromBool(wide_const.positive)});
+                                hasher.update(std.mem.sliceAsBytes(wide_const.limbs));
+                            }
+                            continue;
+                        },
+                        else => {},
+                    }
                     const tag_byte = [_]u8{@intFromEnum(std.meta.activeTag(value_frame.value))};
                     hasher.update(&tag_byte);
                     switch (value_frame.value) {
-                        .int => |value| hasher.update(std.mem.asBytes(&value)),
+                        .int, .wide_int => unreachable,
                         .float => |value| hasher.update(std.mem.asBytes(&value)),
                         .string => |value| hasher.update(value),
                         .bool_val => |value| hasher.update(&[_]u8{@intFromBool(value)}),
@@ -800,6 +907,7 @@ fn deinitOwnedCtValue(alloc: std.mem.Allocator, value: CtValue) void {
             deinitOwnedCtFieldValues(alloc, struct_value.fields);
             if (struct_value.fields.len > 0) alloc.free(struct_value.fields);
         },
+        .wide_int => |wide| alloc.free(wide.limbs),
         .int,
         .float,
         .string,
@@ -840,6 +948,7 @@ fn deinitMemoizedCtFieldValues(alloc: std.mem.Allocator, fields: []const CtValue
 fn deinitMemoizedCtValue(alloc: std.mem.Allocator, value: CtValue) void {
     switch (value) {
         .string, .atom => |bytes| alloc.free(bytes),
+        .wide_int => |wide| alloc.free(wide.limbs),
         .tuple => |tuple_value| {
             deinitMemoizedCtValueSlice(alloc, tuple_value.elems);
             alloc.free(tuple_value.elems);
@@ -907,6 +1016,13 @@ fn cloneCtValueForMemo(alloc: std.mem.Allocator, value: CtValue) ValueTraversalE
         try budget.visit(frame.depth);
         switch (frame.source) {
             .int => |int_value| frame.dest.* = .{ .int = int_value },
+            .wide_int => |wide| frame.dest.* = .{ .wide_int = .{
+                .limbs = try alloc.dupe(Limb, wide.limbs),
+                .len = wide.len,
+                .positive = wide.positive,
+                .signedness = wide.signedness,
+                .bits = wide.bits,
+            } },
             .float => |float_value| frame.dest.* = .{ .float = float_value },
             .string => |string_value| frame.dest.* = .{ .string = try alloc.dupe(u8, string_value) },
             .bool_val => |bool_value| frame.dest.* = .{ .bool_val = bool_value },
@@ -1176,6 +1292,21 @@ pub const ConstValue = union(enum) {
     list: []const ConstValue,
     map: []const ConstMapEntry,
     struct_val: ConstStructValue,
+    wide_int: ConstWideInt,
+
+    /// Serialized wide integer: the normalized sign-magnitude limbs plus the
+    /// declared two's-complement width, owned by the `ConstValue` and freed by
+    /// `deinitConstValue`.
+    pub const ConstWideInt = struct {
+        limbs: []const Limb,
+        positive: bool,
+        signedness: std.builtin.Signedness,
+        bits: u16,
+
+        pub fn toConst(self: ConstWideInt) big_int.Const {
+            return .{ .limbs = self.limbs, .positive = self.positive };
+        }
+    };
 
     pub const ConstMapEntry = struct {
         key: ConstValue,
@@ -1214,6 +1345,12 @@ pub fn exportValue(alloc: std.mem.Allocator, val: CtValue) ExportError!ConstValu
         try budget.visit(frame.depth);
         switch (frame.source) {
             .int => |value| frame.dest.* = .{ .int = value },
+            .wide_int => |wide| frame.dest.* = .{ .wide_int = .{
+                .limbs = try alloc.dupe(Limb, wide.limbs[0..wide.len]),
+                .positive = wide.positive,
+                .signedness = wide.signedness,
+                .bits = wide.bits,
+            } },
             .float => |value| frame.dest.* = .{ .float = value },
             .string => |value| frame.dest.* = .{ .string = try alloc.dupe(u8, value) },
             .bool_val => |value| frame.dest.* = .{ .bool_val = value },
@@ -1440,6 +1577,7 @@ pub const CtEvalResult = struct {
 pub fn deinitConstValue(alloc: std.mem.Allocator, value: ConstValue) void {
     switch (value) {
         .string, .atom => |bytes| alloc.free(bytes),
+        .wide_int => |wide| alloc.free(wide.limbs),
         .tuple, .list => |items| {
             for (items) |item| deinitConstValue(alloc, item);
             alloc.free(items);
@@ -2688,6 +2826,20 @@ pub const Interpreter = struct {
                     try budget.visit(value_frame.depth);
                     switch (value_frame.value) {
                         .int => |value| hasher.update(std.mem.asBytes(&value)),
+                        // Hash a wide integer by numeric value: a value that
+                        // fits i64 hashes identically to the `.int` of that
+                        // value; a larger one hashes by a distinct tag plus its
+                        // normalized sign and limbs, so interior-bit changes
+                        // land on distinct persistent-cache keys.
+                        .wide_int => |wide| {
+                            if (wide.toConst().toInt(i64)) |small| {
+                                hasher.update(std.mem.asBytes(&small));
+                            } else |_| {
+                                hasher.update(&[_]u8{wide_hash_tag});
+                                hasher.update(&[_]u8{@intFromBool(wide.positive)});
+                                hasher.update(std.mem.sliceAsBytes(wide.limbs));
+                            }
+                        },
                         .float => |value| hasher.update(std.mem.asBytes(&value)),
                         .string => |value| hasher.update(value),
                         .bool_val => |value| hasher.update(&[_]u8{@intFromBool(value)}),
@@ -3475,38 +3627,83 @@ pub const Interpreter = struct {
                 return .continued;
             },
             .bin_read_int => |bri| {
+                // `.native` must have been normalized to a concrete endianness by
+                // HIR against the compilation target. A residual `.native` here
+                // means the target was unknown; refuse rather than silently
+                // resolving from the compiler host.
+                if (bri.endianness == .native) {
+                    try self.emitError(
+                        .type_error,
+                        "binary integer segment reached CTFE with unresolved `native` endianness",
+                    );
+                    return error.CtfeNativeEndiannessUnresolved;
+                }
+
                 const source = getBinaryBytes(try self.readLocal(frame, bri.source)) orelse {
                     try self.emitError(.type_error, "bin_read_int on non-binary value");
                     return error.CtfeFailure;
                 };
-                const offset = try self.resolveReadOffset(bri.offset, frame, source.len);
-                const byte_count: usize = (@as(usize, bri.bits) + 7) / 8;
-                if (byte_count > source.len - offset) {
+
+                // A zero-width segment reads no source and yields a typed zero.
+                if (bri.bits == 0) {
                     frame.setLocal(bri.dest, .{ .int = 0 });
                     return .continued;
                 }
-                const bytes = source[offset..][0..byte_count];
-                var result: i64 = 0;
-                for (bytes) |b| {
-                    if (bri.endianness == .little) {
-                        // Will handle below
-                    }
-                    result = (result << 8) | @as(i64, b);
+
+                const offset = try self.resolveReadOffset(bri.offset, frame, source.len);
+                const total_bits = @as(usize, bri.bit_offset) + bri.bits;
+                const window_bytes = (total_bits + 7) / 8;
+                // A frame too short for the exact packed window is a match
+                // failure at this position, surfaced as a safe typed-zero
+                // fallback exactly as the byte-aligned path did before.
+                if (offset > source.len or window_bytes > source.len - offset) {
+                    frame.setLocal(bri.dest, .{ .int = 0 });
+                    return .continued;
                 }
-                if (bri.endianness == .little) {
-                    result = 0;
-                    for (0..byte_count) |i| {
-                        result |= @as(i64, bytes[i]) << @intCast(i * 8);
+                // Reads never touch a byte past `window_bytes`, so a window that
+                // ends flush against a guard page is read exactly, never over-read.
+                const window = source[offset..][0..window_bytes];
+
+                if (bri.bits <= 64) {
+                    const raw = readSmallBinaryInteger(window, bri.bit_offset, bri.bits, bri.endianness);
+                    if (bri.signed) {
+                        frame.setLocal(bri.dest, .{ .int = signExtendToI64(raw, bri.bits) });
+                        return .continued;
                     }
-                }
-                if (bri.signed and byte_count > 0) {
-                    const sign_bit = @as(u6, @intCast(bri.bits - 1));
-                    const mask = @as(i64, 1) << sign_bit;
-                    if (result & mask != 0) {
-                        result = result - (@as(i64, 1) << @as(u6, @intCast(bri.bits)));
+                    if (raw <= @as(u64, std.math.maxInt(i64))) {
+                        frame.setLocal(bri.dest, .{ .int = @intCast(raw) });
+                        return .continued;
                     }
+                    // Unsigned magnitude above i64's range needs the wide carrier.
+                    const overflow_limbs = try self.allocator.alloc(Limb, 1);
+                    overflow_limbs[0] = raw;
+                    frame.setLocal(bri.dest, .{ .wide_int = .{
+                        .limbs = overflow_limbs,
+                        .len = 1,
+                        .positive = true,
+                        .signedness = .unsigned,
+                        .bits = bri.bits,
+                    } });
+                    return .continued;
                 }
-                frame.setLocal(bri.dest, .{ .int = result });
+
+                // Wide segment: one owned magnitude allocation, filled in place.
+                const limb_count = wideLimbCount(bri.bits);
+                const limbs = try self.allocator.alloc(Limb, limb_count);
+                @memset(limbs, 0);
+                fillRawMagnitudeLimbs(limbs, window, bri.bit_offset, bri.bits, bri.endianness);
+                var positive = true;
+                if (bri.signed and rawMagnitudeSignBitSet(limbs, bri.bits)) {
+                    negateTwosComplementInPlace(limbs, bri.bits);
+                    positive = false;
+                }
+                frame.setLocal(bri.dest, .{ .wide_int = .{
+                    .limbs = limbs,
+                    .len = normalizedLimbLen(limbs),
+                    .positive = positive,
+                    .signedness = if (bri.signed) .signed else .unsigned,
+                    .bits = bri.bits,
+                } });
                 return .continued;
             },
             .bin_read_float => |brf| {
@@ -5283,6 +5480,16 @@ pub const Interpreter = struct {
             try budget.visit(frame.depth);
             switch (frame.source) {
                 .int => |value| frame.dest.* = .{ .int = value },
+                .wide_int => |wide| {
+                    const imported_limbs = try allocator.dupe(Limb, wide.limbs);
+                    frame.dest.* = .{ .wide_int = .{
+                        .limbs = imported_limbs,
+                        .len = imported_limbs.len,
+                        .positive = wide.positive,
+                        .signedness = wide.signedness,
+                        .bits = wide.bits,
+                    } };
+                },
                 .float => |value| frame.dest.* = .{ .float = value },
                 .string => |value| frame.dest.* = .{ .string = value },
                 .bool_val => |value| frame.dest.* = .{ .bool_val = value },
@@ -5984,6 +6191,12 @@ fn formatCtValue(alloc: std.mem.Allocator, val: CtValue) ValueTraversalError![]c
                 try budget.visit(value_frame.depth);
                 switch (value_frame.value) {
                     .int => |value| try appendFormatCtValue(alloc, &buf, "{d}", .{value}),
+                    .wide_int => |wide| {
+                        const decimal = wide.toConst().toStringAlloc(alloc, 10, .lower) catch
+                            return error.OutOfMemory;
+                        defer alloc.free(decimal);
+                        try buf.appendSlice(alloc, decimal);
+                    },
                     .float => |value| try appendFormatCtValue(alloc, &buf, "{d}", .{value}),
                     .string => |value| {
                         try buf.append(alloc, '"');
@@ -6195,9 +6408,150 @@ const ExecResult = union(enum) {
     jumped: ir.LabelId,
 };
 
+/// Read `count` bits (0..=64) MSB-origin big-endian starting at bit position
+/// `start_bit` in `window`, where bit 0 is the MSB of `window[0]`. Reads only
+/// the bytes it needs, so it is safe against guard pages placed flush against
+/// the window. Bit-at-a-time, bounded by `count`.
+fn readBitsMsbBig(window: []const u8, start_bit: usize, count: usize) u64 {
+    var value: u64 = 0;
+    var index: usize = 0;
+    while (index < count) : (index += 1) {
+        const bit_position = start_bit + index;
+        const byte = window[bit_position / 8];
+        const bit: u64 = (byte >> @intCast(7 - (bit_position % 8))) & 1;
+        value = (value << 1) | bit;
+    }
+    return value;
+}
+
+/// The unsigned magnitude of a fixed-width binary integer segment as a `u64`,
+/// for widths that fit. `bit_offset` is the MSB-origin start bit within
+/// `window[0]`. Big-endian reads the whole field MSB-first; little-endian reads
+/// value-bytes least-significant first, each byte MSB-origin.
+fn readSmallBinaryInteger(window: []const u8, bit_offset: usize, bits: usize, endianness: ast.Endianness) u64 {
+    switch (endianness) {
+        .big => return readBitsMsbBig(window, bit_offset, bits),
+        .little => {
+            var value: u64 = 0;
+            var byte_index: usize = 0;
+            while (byte_index * 8 < bits) : (byte_index += 1) {
+                const chunk_bits = @min(@as(usize, 8), bits - byte_index * 8);
+                const chunk = readBitsMsbBig(window, bit_offset + byte_index * 8, chunk_bits);
+                value |= chunk << @intCast(byte_index * 8);
+            }
+            return value;
+        },
+        .native => unreachable, // rejected before decode
+    }
+}
+
+/// Sign-extend a `bits`-wide magnitude (0..=64 bits) held in the low bits of a
+/// `u64` to a full `i64`, honoring the segment's two's-complement sign bit.
+fn signExtendToI64(raw: u64, bits: u16) i64 {
+    if (bits >= 64) return @bitCast(raw);
+    const sign_bit = @as(u64, 1) << @intCast(bits - 1);
+    if (raw & sign_bit != 0) {
+        const extend = ~((@as(u64, 1) << @intCast(bits)) - 1);
+        return @bitCast(raw | extend);
+    }
+    return @intCast(raw);
+}
+
+/// Number of `Limb`s needed to hold a `bits`-wide unsigned magnitude.
+fn wideLimbCount(bits: u16) usize {
+    return std.math.divCeil(usize, bits, @bitSizeOf(Limb)) catch unreachable;
+}
+
+/// Fill `limbs` (little-endian limb order, pre-zeroed) with the raw unsigned
+/// `bits`-wide magnitude read MSB-origin from `window` at `bit_offset`. Reads
+/// only window bytes, so it is guard-page safe. Big-endian assembles 64-bit
+/// limb chunks most-significant-window-bits first; little-endian ORs each
+/// MSB-origin value-byte into its little-endian limb slot.
+fn fillRawMagnitudeLimbs(
+    limbs: []Limb,
+    window: []const u8,
+    bit_offset: u8,
+    bits: u16,
+    endianness: ast.Endianness,
+) void {
+    const limb_bits = @bitSizeOf(Limb);
+    switch (endianness) {
+        .big => {
+            var limb_index: usize = 0;
+            while (limb_index * limb_bits < bits) : (limb_index += 1) {
+                const chunk_bits = @min(limb_bits, @as(usize, bits) - limb_index * limb_bits);
+                const start = @as(usize, bit_offset) + bits - limb_index * limb_bits - chunk_bits;
+                limbs[limb_index] = readBitsMsbBig(window, start, chunk_bits);
+            }
+        },
+        .little => {
+            var byte_index: usize = 0;
+            while (byte_index * 8 < bits) : (byte_index += 1) {
+                const chunk_bits = @min(@as(usize, 8), @as(usize, bits) - byte_index * 8);
+                const byte_value = readBitsMsbBig(window, @as(usize, bit_offset) + byte_index * 8, chunk_bits);
+                const limb_index = byte_index / (limb_bits / 8);
+                const shift = (byte_index % (limb_bits / 8)) * 8;
+                limbs[limb_index] |= @as(Limb, @intCast(byte_value)) << @intCast(shift);
+            }
+        },
+        .native => unreachable, // rejected before decode
+    }
+}
+
+/// Zero every bit at position `>= bits` across `limbs`.
+fn maskLimbsToBits(limbs: []Limb, bits: u16) void {
+    const limb_bits = @bitSizeOf(Limb);
+    const full = @as(usize, bits) / limb_bits;
+    const rem = @as(usize, bits) % limb_bits;
+    var index = full;
+    if (rem != 0 and full < limbs.len) {
+        const mask = (@as(Limb, 1) << @intCast(rem)) - 1;
+        limbs[full] &= mask;
+        index = full + 1;
+    }
+    while (index < limbs.len) : (index += 1) limbs[index] = 0;
+}
+
+/// Two's-complement negate the `bits`-wide magnitude in `limbs` in place
+/// (`~x + 1`, masked to `bits`). Used to recover the sign-magnitude form of a
+/// negative signed segment. Allocates nothing.
+fn negateTwosComplementInPlace(limbs: []Limb, bits: u16) void {
+    for (limbs) |*limb| limb.* = ~limb.*;
+    maskLimbsToBits(limbs, bits);
+    var carry: Limb = 1;
+    var index: usize = 0;
+    while (index < limbs.len and carry != 0) : (index += 1) {
+        const result = @addWithOverflow(limbs[index], carry);
+        limbs[index] = result[0];
+        carry = result[1];
+    }
+    maskLimbsToBits(limbs, bits);
+}
+
+/// Normalized limb length of a magnitude buffer: trailing zero limbs dropped,
+/// never below one (a zero magnitude normalizes to a single zero limb).
+fn normalizedLimbLen(limbs: []const Limb) usize {
+    var len = limbs.len;
+    while (len > 1 and limbs[len - 1] == 0) len -= 1;
+    return len;
+}
+
+/// True when the value's two's-complement sign bit (bit `bits - 1`) is set in a
+/// pre-filled raw magnitude buffer.
+fn rawMagnitudeSignBitSet(limbs: []const Limb, bits: u16) bool {
+    const limb_bits = @bitSizeOf(Limb);
+    const bit_index = @as(usize, bits) - 1;
+    return (limbs[bit_index / limb_bits] >> @intCast(bit_index % limb_bits)) & 1 == 1;
+}
+
 pub const CtfeInterpretError = error{
     CtfeFailure,
     OutOfMemory,
+    /// A binary integer segment reached CTFE with unresolved `.native`
+    /// endianness. HIR normalizes `.native` from the compilation target; a
+    /// residual `.native` here means the target was unknown, which must fail
+    /// rather than silently resolve from the compiler host.
+    CtfeNativeEndiannessUnresolved,
 };
 
 // ============================================================
@@ -8039,6 +8393,7 @@ const CONST_TAG_TUPLE: u8 = 8;
 const CONST_TAG_LIST: u8 = 9;
 const CONST_TAG_MAP: u8 = 10;
 const CONST_TAG_STRUCT: u8 = 11;
+const CONST_TAG_WIDE_INT: u8 = 12;
 
 // Dependency serialization tags
 const DEP_TAG_FILE: u8 = 1;
@@ -8244,6 +8599,17 @@ fn serializeConstValueInto(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanage
                         try buf.append(alloc, CONST_TAG_INT);
                         try buf.appendSlice(alloc, std.mem.asBytes(&value));
                     },
+                    .wide_int => |wide| {
+                        try buf.append(alloc, CONST_TAG_WIDE_INT);
+                        try buf.append(alloc, @intFromEnum(wide.signedness));
+                        try buf.append(alloc, @intFromBool(wide.positive));
+                        try buf.appendSlice(alloc, std.mem.asBytes(&wide.bits));
+                        try appendSerializedLength(alloc, buf, wide.limbs.len);
+                        for (wide.limbs) |limb| {
+                            const limb_word: u64 = limb;
+                            try buf.appendSlice(alloc, std.mem.asBytes(&limb_word));
+                        }
+                    },
                     .float => |value| {
                         try buf.append(alloc, CONST_TAG_FLOAT);
                         try buf.appendSlice(alloc, std.mem.asBytes(&value));
@@ -8359,6 +8725,32 @@ fn deserializeConstValue(alloc: std.mem.Allocator, data: []const u8, pos: *usize
                         const value = std.mem.readInt(i64, data[pos.*..][0..8], .little);
                         pos.* += 8;
                         value_frame.dest.* = .{ .int = value };
+                        if (value_frame.is_root) result_initialized = true;
+                    },
+                    CONST_TAG_WIDE_INT => {
+                        try ensureDeserializeAvailable(data, pos.*, 1);
+                        const signedness: std.builtin.Signedness = @enumFromInt(data[pos.*]);
+                        pos.* += 1;
+                        try ensureDeserializeAvailable(data, pos.*, 1);
+                        const positive = data[pos.*] != 0;
+                        pos.* += 1;
+                        try ensureDeserializeAvailable(data, pos.*, 2);
+                        const bits = std.mem.readInt(u16, data[pos.*..][0..2], .little);
+                        pos.* += 2;
+                        const limb_count: usize = try readSerializedU32(data, pos);
+                        const limbs = try alloc.alloc(Limb, limb_count);
+                        errdefer alloc.free(limbs);
+                        for (limbs) |*limb| {
+                            try ensureDeserializeAvailable(data, pos.*, 8);
+                            limb.* = @intCast(std.mem.readInt(u64, data[pos.*..][0..8], .little));
+                            pos.* += 8;
+                        }
+                        value_frame.dest.* = .{ .wide_int = .{
+                            .limbs = limbs,
+                            .positive = positive,
+                            .signedness = signedness,
+                            .bits = bits,
+                        } };
                         if (value_frame.is_root) result_initialized = true;
                     },
                     CONST_TAG_FLOAT => {
