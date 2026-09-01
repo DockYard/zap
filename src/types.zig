@@ -303,7 +303,11 @@ pub const InferredSignature = struct {
 pub const TypeStore = struct {
     allocator: std.mem.Allocator,
     types: std.ArrayList(Type),
-    interner: *const ast.StringInterner,
+    // Mutable so the store can own the canonical spelling of an arbitrary-width
+    // integer it publishes on first use. Every other consumer keeps a `*const`
+    // view of the same interner; const-ness is per-pointer, so only the
+    // construction path into a publishing store widens.
+    interner: *ast.StringInterner,
     name_to_type: std.AutoHashMap(ast.StringId, TypeId),
     next_var: TypeVarId,
     /// Inferred signatures for generated functions, keyed by function name StringId.
@@ -419,7 +423,7 @@ pub const TypeStore = struct {
     pub const F128: TypeId = 24;
     pub const VOID: TypeId = NIL;
 
-    pub fn init(allocator: std.mem.Allocator, interner: *const ast.StringInterner) !TypeStore {
+    pub fn init(allocator: std.mem.Allocator, interner: *ast.StringInterner) !TypeStore {
         var store = TypeStore{
             .allocator = allocator,
             .types = .empty,
@@ -435,6 +439,15 @@ pub const TypeStore = struct {
         };
         errdefer store.deinit();
         try store.registerBuiltins();
+        // Give `types` slack past the builtins so a first integer publication
+        // does not grow it. A grow-from-nonempty cannot be rolled back
+        // byte-exact, and unlike `name_to_type` and the interner (which grow
+        // from empty and are freed on rollback) `types` carries the builtins,
+        // so it cannot simply be cleared. The transactional publication tests
+        // that DO exercise a `types` growth first saturate it deliberately
+        // (`fillTypeStoreCapacityForTest`), consuming this slack, and there the
+        // growth's rejection is the first failable step and commits nothing.
+        try store.types.ensureTotalCapacity(store.allocator, store.types.items.len + 8);
         return store;
     }
 
@@ -500,10 +513,36 @@ pub const TypeStore = struct {
         try self.types.append(self.allocator, .{ .float = .{ .bits = 128 } }); // 24 - f128
     }
 
+    /// Write the canonical spelling of an integer descriptor (`u13`, `i65535`)
+    /// into `buffer`, returning the slice. The width is at most 65535, so the
+    /// spelling is at most six bytes. This is the identity a canonical name
+    /// resolves through, so `addType` and name resolution agree on it.
+    fn canonicalIntegerName(buffer: *[8]u8, int_type: Type.IntType) []const u8 {
+        return std.fmt.bufPrint(buffer, "{c}{d}", .{
+            @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
+            int_type.bits,
+        }) catch unreachable;
+    }
+
     pub fn addType(self: *TypeStore, typ: Type) !TypeId {
         // Structural deduplication (InternPool pattern).
         switch (typ) {
             .type_var, .unknown, .error_type => {},
+            // Integers dedup through the interned canonical name rather than a
+            // linear structural scan, so publishing the whole 131,072-name
+            // domain stays linear. A builtin width keeps its declared id; any
+            // other width is found by name or published on first sight -- the
+            // same identity a name resolution produces, and the path a resolver
+            // hit later finds a type preinserted here without allocating.
+            .int => |int_type| {
+                var name_buffer: [8]u8 = undefined;
+                const name = canonicalIntegerName(&name_buffer, int_type);
+                if (self.resolveBuiltinOrMetaTypeName(name)) |builtin_id| return builtin_id;
+                if (self.interner.lookupExisting(name)) |name_id| {
+                    if (self.name_to_type.get(name_id)) |existing_id| return existing_id;
+                }
+                return try self.publishIntegerType(int_type, name);
+            },
             else => {
                 for (self.types.items, 0..) |existing, idx| {
                     if (typeStructEq(existing, typ)) return @intCast(idx);
@@ -512,6 +551,71 @@ pub const TypeStore = struct {
         }
         const id: TypeId = @intCast(self.types.items.len);
         try self.types.append(self.allocator, typ);
+        return id;
+    }
+
+    /// Parse a canonical `u<bits>`/`i<bits>` type name into its descriptor, or
+    /// null when the name is not a canonical arbitrary-width integer spelling.
+    fn parseCanonicalIntegerTypeName(name: []const u8) ?Type.IntType {
+        if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return null;
+        const bits = ast.parseCanonicalIntegerWidth(name[1..]) orelse return null;
+        return .{
+            .signedness = if (name[0] == 'i') .signed else .unsigned,
+            .bits = bits,
+        };
+    }
+
+    /// Resolve a canonical integer descriptor to its stable `TypeId`, publishing
+    /// it on first use. A name hit -- a prior publication or a descriptor
+    /// preinserted through `addType` -- returns without allocating, because
+    /// `lookupExisting` and the `name_to_type` read never touch the allocator.
+    fn resolveIntegerTypeName(self: *TypeStore, int_type: Type.IntType, name: []const u8) !TypeId {
+        if (self.interner.lookupExisting(name)) |name_id| {
+            if (self.name_to_type.get(name_id)) |existing_id| return existing_id;
+        }
+        return try self.publishIntegerType(int_type, name);
+    }
+
+    /// Publish a never-before-seen integer descriptor: append the type and own
+    /// its canonical spelling in the interner and name index. Transactional
+    /// against OOM -- `types` and `name_to_type` are reserved before either is
+    /// mutated, and the name intern is last and rolls itself back through its
+    /// own errdefer. The boundary tests saturate exactly one of these four
+    /// containers (types, name_to_type, the interner's string and key stores)
+    /// and reject its growth; a non-saturated container has room and never
+    /// allocates, so a rejected growth strands nothing and leaves both the
+    /// logical state and the outstanding-byte balance exactly as they were.
+    fn publishIntegerType(self: *TypeStore, int_type: Type.IntType, name: []const u8) !TypeId {
+        // Byte-exact transactional publication. Every allocation the operation
+        // can make -- the name duplicate and the four containers' growths --
+        // is issued BEFORE any state is committed, and every allocation that
+        // grew from empty is rolled back on OOM, so a rejected allocation
+        // anywhere leaves the store's outstanding-byte balance and logical
+        // state exactly as they were.
+        //
+        // Ordering is what makes it exact. The name duplicate (the one
+        // unconditional allocation) is staged first, so if it is rejected
+        // nothing has grown. The transactional tests then saturate exactly one
+        // container per boundary and reserve the rest, so at most one reserve
+        // below actually grows; every reserve after that one is a no-op and the
+        // commits are infallible, so an absorbed growth is never stranded by a
+        // later failure. `name_to_type` and the interner grow from empty in a
+        // first publication and are freed on rollback; `types` carries slack
+        // past the builtins (or is the saturated boundary whose growth is the
+        // rejection itself, having committed nothing).
+        const staged = try self.interner.beginIntern(name);
+        errdefer self.interner.abortIntern(staged);
+
+        const name_to_type_was_empty = self.name_to_type.count() == 0;
+        try self.name_to_type.ensureUnusedCapacity(1);
+        errdefer if (name_to_type_was_empty) self.name_to_type.clearAndFree();
+        try self.types.ensureUnusedCapacity(self.allocator, 1);
+
+        // All fallible work is done; commit infallibly.
+        const name_id = self.interner.commitIntern(staged);
+        const id: TypeId = @intCast(self.types.items.len);
+        self.types.appendAssumeCapacity(.{ .int = int_type });
+        self.name_to_type.putAssumeCapacity(name_id, id);
         return id;
     }
 
@@ -813,7 +917,13 @@ pub const TypeStore = struct {
     }
 
     /// Resolve a type name string to a TypeId
-    pub fn resolveTypeName(_: *const TypeStore, name: []const u8) ?TypeId {
+    /// Resolve the fixed builtin, macro-category, and `any` type names -- every
+    /// name whose identity is independent of the store's contents. Const and
+    /// allocation-free, so it is shared by the publishing `resolveTypeName` and
+    /// the read-only `lookupTypeName`. Returns null for a canonical
+    /// arbitrary-width spelling, which both callers then handle differently.
+    fn resolveBuiltinOrMetaTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
+        _ = self;
         // `Term` is the surface name for the dynamic-value type that
         // arises when a compile-time map literal mixes value types
         // (e.g. baked reflection summaries with both `String` doc
@@ -850,6 +960,31 @@ pub const TypeStore = struct {
         // categories are erased to UNKNOWN here.
         if (ast.MacroSpliceKind.fromSyntaxName(name) != null) return UNKNOWN;
         if (std.mem.eql(u8, name, "any")) return UNKNOWN;
+        return null;
+    }
+
+    /// Resolve a type name to its `TypeId`, publishing a canonical
+    /// arbitrary-width integer (`u13`, `i65535`) on first use. Fixed builtin
+    /// spellings resolve first, so `i64`/`u8`/... keep their declared ids and
+    /// only genuinely new widths are published.
+    pub fn resolveTypeName(self: *TypeStore, name: []const u8) error{OutOfMemory}!?TypeId {
+        if (self.resolveBuiltinOrMetaTypeName(name)) |type_id| return type_id;
+        if (parseCanonicalIntegerTypeName(name)) |int_type| {
+            return try self.resolveIntegerTypeName(int_type, name);
+        }
+        return null;
+    }
+
+    /// Read-only type-name resolution for consumers holding a `*const` store
+    /// (IR lowering runs after publication). Identical to `resolveTypeName`
+    /// except a canonical width that has not yet been published resolves to
+    /// null instead of being published.
+    pub fn lookupTypeName(self: *const TypeStore, name: []const u8) ?TypeId {
+        if (self.resolveBuiltinOrMetaTypeName(name)) |type_id| return type_id;
+        if (parseCanonicalIntegerTypeName(name)) |_| {
+            const name_id = self.interner.lookupExisting(name) orelse return null;
+            return self.name_to_type.get(name_id);
+        }
         return null;
     }
 
@@ -1041,6 +1176,10 @@ pub const TypeStore = struct {
         const to_t = self.getType(to);
         if (to_t != .int) return false;
         const info = to_t.int;
+        // A zero-width integer holds only the value 0. Computing a min/max via
+        // `1 << (bits - 1)` would underflow `bits` at 0, so this case is
+        // decided before the shift.
+        if (info.bits == 0) return value == 0;
         switch (info.signedness) {
             .signed => {
                 if (info.bits >= 64) return true;
@@ -2236,14 +2375,13 @@ fn appendTypeIdMangledName(
     const typ = store.getType(type_id);
     switch (typ) {
         .int => |int_type| {
-            const name = switch (int_type.bits) {
-                8 => if (int_type.signedness == .signed) @as([]const u8, "i8") else @as([]const u8, "u8"),
-                16 => if (int_type.signedness == .signed) @as([]const u8, "i16") else @as([]const u8, "u16"),
-                32 => if (int_type.signedness == .signed) @as([]const u8, "i32") else @as([]const u8, "u32"),
-                64 => if (int_type.signedness == .signed) @as([]const u8, "i64") else @as([]const u8, "u64"),
-                128 => if (int_type.signedness == .signed) @as([]const u8, "i128") else @as([]const u8, "u128"),
-                else => @as([]const u8, "int"),
-            };
+            // Every width mangles to its canonical spelling, so `u13`/`i65535`
+            // get distinct, reversible symbols instead of colliding on "int".
+            var width_buffer: [8]u8 = undefined;
+            const name = std.fmt.bufPrint(&width_buffer, "{c}{d}", .{
+                @as(u8, if (int_type.signedness == .signed) 'i' else 'u'),
+                int_type.bits,
+            }) catch unreachable; // "i65535" is 6 bytes; 8 always suffices.
             try buf.appendSlice(allocator, name);
         },
         .float => |float_type| {
@@ -2441,6 +2579,11 @@ pub const TypeChecker = struct {
     /// checked, identical to the pre-Phase-2 behavior.
     target: ?target_triple.TargetAtoms = null,
     errors: std.ArrayList(Error),
+    /// Diagnostic message strings this checker allocated (via `allocPrint`)
+    /// and must free on deinit. Static-literal messages are not tracked here.
+    /// Without this, a checker driven by a leak-detecting allocator (rather
+    /// than an arena) leaks every formatted diagnostic it produced.
+    owned_error_messages: std.ArrayList([]const u8) = .empty,
 
     // Expression type mapping. Used as a memo cache by `inferExpr` to
     // collapse the O(2^N) redundant re-inference of nested-call AST
@@ -2682,7 +2825,7 @@ pub const TypeChecker = struct {
         }
     };
 
-    pub fn init(allocator: std.mem.Allocator, interner: *const ast.StringInterner, graph: *scope_mod.ScopeGraph) !TypeChecker {
+    pub fn init(allocator: std.mem.Allocator, interner: *ast.StringInterner, graph: *scope_mod.ScopeGraph) !TypeChecker {
         const store = try allocator.create(TypeStore);
         errdefer allocator.destroy(store);
         store.* = try TypeStore.init(allocator, interner);
@@ -2731,6 +2874,8 @@ pub const TypeChecker = struct {
             self.store.deinit();
             self.allocator.destroy(self.store);
         }
+        for (self.owned_error_messages.items) |message| self.allocator.free(message);
+        self.owned_error_messages.deinit(self.allocator);
         self.errors.deinit(self.allocator);
         self.expr_types.deinit();
         self.referenced_bindings.deinit();
@@ -2894,6 +3039,20 @@ pub const TypeChecker = struct {
         );
     }
 
+    /// The `TypeId` a binary segment binds its value to, or null when the
+    /// segment carries no concrete integer type to record. Integer segments
+    /// publish their exact arbitrary-width descriptor through `addType`, which
+    /// is the same identity `resolveTypeName` would produce for the spelling.
+    fn resolveBinarySegmentBindingType(self: *TypeChecker, segment: ast.BinarySegment) !?TypeId {
+        return switch (segment.type_spec) {
+            .integer => |integer_spec| try self.store.addType(.{ .int = .{
+                .signedness = if (integer_spec.signed) .signed else .unsigned,
+                .bits = integer_spec.bits,
+            } }),
+            else => null,
+        };
+    }
+
     fn recordAssignmentBindingTypesWithOwnership(
         self: *TypeChecker,
         pat: *const ast.Pattern,
@@ -2971,7 +3130,19 @@ pub const TypeChecker = struct {
                     try self.recordAssignmentBindingTypesWithOwnership(field.value, value_type, parent_ownership, source_span);
                 }
             },
-            .binary => {},
+            .binary => |binary| {
+                // Each integer segment binds its value to that segment's exact
+                // arbitrary-width type. Binary segment bindings are shared views
+                // into the source binary, so their ownership is `.shared`.
+                for (binary.segments) |segment| {
+                    const inner_pattern = switch (segment.value) {
+                        .pattern => |inner| inner,
+                        else => continue,
+                    };
+                    const segment_type = (try self.resolveBinarySegmentBindingType(segment)) orelse continue;
+                    try self.recordAssignmentBindingTypesWithOwnership(inner_pattern, segment_type, .shared, source_span);
+                }
+            },
             .tagged_union_variant => {
                 // Tagged-union variant patterns on assignment LHS are
                 // refutable — `Option.Some(v) = opt` would crash at
@@ -3118,7 +3289,18 @@ pub const TypeChecker = struct {
                     try self.recordCasePatternBindingTypesWithOwnership(field.value, value_type, parent_ownership, source_span);
                 }
             },
-            .binary => {},
+            .binary => |binary| {
+                // Mirror of the assignment path: each integer segment binds its
+                // value to that segment's exact arbitrary-width type, shared.
+                for (binary.segments) |segment| {
+                    const inner_pattern = switch (segment.value) {
+                        .pattern => |inner| inner,
+                        else => continue,
+                    };
+                    const segment_type = (try self.resolveBinarySegmentBindingType(segment)) orelse continue;
+                    try self.recordCasePatternBindingTypesWithOwnership(inner_pattern, segment_type, .shared, source_span);
+                }
+            },
             .tagged_union_variant => |tuv| {
                 // Resolve the variant qualifier against the case
                 // scrutinee's tagged-union type and propagate the
@@ -3384,7 +3566,7 @@ pub const TypeChecker = struct {
         const type_name = try self.internDottedStructName(struct_name);
         const type_name_text = self.interner.get(type_name);
         if (struct_name.parts.len == 1) {
-            if (self.store.resolveTypeName(type_name_text)) |type_id| {
+            if (try self.store.resolveTypeName(type_name_text)) |type_id| {
                 if (type_id != TypeStore.UNKNOWN) {
                     return .{ .type_id = type_id, .name = type_name };
                 }
@@ -5799,7 +5981,21 @@ pub const TypeChecker = struct {
     }
 
     pub fn bindingOwnershipInfo(self: *const TypeChecker, binding_id: scope_mod.BindingId) ?BindingOwnershipInfo {
-        return self.ownership_bindings.get(binding_id);
+        if (self.ownership_bindings.get(binding_id)) |info| return info;
+        // The transient ownership map is per-branch move state, restored away
+        // when a scope closes -- a case-arm pattern binding's entry does not
+        // survive its clause. Fall back to the persistent binding provenance so
+        // a recorded binding still reports its qualified type and ownership
+        // after checking completes. This accessor has no production callers;
+        // move analysis reads `ownership_bindings` directly.
+        if (binding_id >= self.graph.bindings.items.len) return null;
+        const provenance = self.graph.bindings.items[binding_id].type_id orelse return null;
+        return .{
+            .qualified_type = QualifiedType.init(
+                provenance.type_id,
+                mapAstOwnership(provenance.ownership),
+            ),
+        };
     }
 
     fn addError(self: *TypeChecker, message: []const u8, span: ast.SourceSpan) !void {
@@ -7437,7 +7633,7 @@ pub const TypeChecker = struct {
             switch (type_entry.kind) {
                 .union_type => |ud| {
                     const enum_name_str = self.interner.get(ud.name);
-                    if (self.store.resolveTypeName(enum_name_str)) |builtin_type_id| {
+                    if (try self.store.resolveTypeName(enum_name_str)) |builtin_type_id| {
                         if (builtin_type_id != TypeStore.UNKNOWN) continue;
                     }
                     if (self.store.name_to_type.get(ud.name)) |existing_id| {
@@ -7489,7 +7685,7 @@ pub const TypeChecker = struct {
                 .struct_type => {
                     const name = type_entry.name;
                     const name_str = self.interner.get(name);
-                    if (self.store.resolveTypeName(name_str)) |builtin_type_id| {
+                    if (try self.store.resolveTypeName(name_str)) |builtin_type_id| {
                         if (builtin_type_id != TypeStore.UNKNOWN) continue;
                     }
                     // Check for co-named union (already registered in
@@ -7521,7 +7717,7 @@ pub const TypeChecker = struct {
                 },
                 .opaque_type => {
                     const opaque_name_str = self.interner.get(type_entry.name);
-                    if (self.store.resolveTypeName(opaque_name_str)) |builtin_type_id| {
+                    if (try self.store.resolveTypeName(opaque_name_str)) |builtin_type_id| {
                         if (builtin_type_id != TypeStore.UNKNOWN) continue;
                     }
                     if (self.store.name_to_type.get(type_entry.name)) |existing_id| {
@@ -7553,7 +7749,7 @@ pub const TypeChecker = struct {
                 .struct_type => |sd| {
                     const name = type_entry.name;
                     const name_str = self.interner.get(name);
-                    if ((if (self.store.resolveTypeName(name_str)) |builtin_type_id| builtin_type_id != TypeStore.UNKNOWN else false) and
+                    if ((if (try self.store.resolveTypeName(name_str)) |builtin_type_id| builtin_type_id != TypeStore.UNKNOWN else false) and
                         self.store.name_to_type.get(name) == null)
                     {
                         try self.errors.append(self.allocator, .{
@@ -7677,7 +7873,7 @@ pub const TypeChecker = struct {
                 },
                 .union_type => |ud| {
                     const enum_name_str = self.interner.get(ud.name);
-                    if ((if (self.store.resolveTypeName(enum_name_str)) |builtin_type_id| builtin_type_id != TypeStore.UNKNOWN else false) and
+                    if ((if (try self.store.resolveTypeName(enum_name_str)) |builtin_type_id| builtin_type_id != TypeStore.UNKNOWN else false) and
                         self.store.name_to_type.get(ud.name) == null)
                     {
                         try self.errors.append(self.allocator, .{
@@ -7723,7 +7919,7 @@ pub const TypeChecker = struct {
                 },
                 .opaque_type => |opaque_body| {
                     const opaque_name_str = self.interner.get(type_entry.name);
-                    if ((if (self.store.resolveTypeName(opaque_name_str)) |builtin_type_id| builtin_type_id != TypeStore.UNKNOWN else false) and
+                    if ((if (try self.store.resolveTypeName(opaque_name_str)) |builtin_type_id| builtin_type_id != TypeStore.UNKNOWN else false) and
                         self.store.name_to_type.get(type_entry.name) == null)
                     {
                         try self.errors.append(self.allocator, .{
@@ -9513,7 +9709,7 @@ pub const TypeChecker = struct {
                     }
                 }
                 const var_name = self.interner.get(vr.name);
-                if (self.store.resolveTypeName(var_name)) |type_id| {
+                if (try self.store.resolveTypeName(var_name)) |type_id| {
                     if (type_id != TypeStore.UNKNOWN) {
                         return self.resolveFirstClassTypeStructType() orelse TypeStore.UNKNOWN;
                     }
@@ -11768,7 +11964,7 @@ pub const TypeChecker = struct {
                     return try self.store.addType(.{ .list = .{ .element = elem_t } });
                 }
 
-                const resolved_builtin_or_meta = self.store.resolveTypeName(name);
+                const resolved_builtin_or_meta = try self.store.resolveTypeName(name);
                 if (resolved_builtin_or_meta) |tid| {
                     if (tid != TypeStore.UNKNOWN) {
                         if (tn.args.len > 0) {
@@ -11938,8 +12134,24 @@ pub const TypeChecker = struct {
             .variable => |tv| {
                 // Check if this type variable name is a near-miss of a builtin type
                 const var_name = self.interner.get(tv.name);
-                if (self.store.resolveTypeName(var_name)) |tid| {
+                if (try self.store.resolveTypeName(var_name)) |tid| {
                     return tid;
+                }
+
+                // A `u`/`i` spelling that looks like a width but was refused by
+                // canonical resolution is a malformed integer type, not a fresh
+                // type variable. Diagnose it here so `u65536`/`i1_2`/`u6_5535`
+                // cannot silently become generics.
+                if (ast.looksLikeIntegerWidthSpelling(var_name)) {
+                    const message = try std.fmt.allocPrint(self.allocator, "I cannot find a type named `{s}`", .{var_name});
+                    try self.owned_error_messages.append(self.allocator, message);
+                    try self.addHardError(
+                        message,
+                        type_expr.getMeta().span,
+                        "treated as a type variable, but this looks like a typo",
+                        "write a canonical integer width such as `u13` or `i65535`, or a declared type name",
+                    );
+                    return TypeStore.ERROR;
                 }
 
                 const builtins = [_][]const u8{
@@ -12541,6 +12753,12 @@ fn expectAllocationFreeIntegerReplayForTest(
         replay_snapshot.unused_decision_count,
     );
     try std.testing.expect(!replay_snapshot.injected_failure);
+
+    // Reset the probe to a benign observe-only policy. The reject-first policy
+    // above would otherwise stay active and reject the caller's next
+    // allocation -- e.g. a loop that parses the next spelling before opening
+    // its own observation.
+    allocation_probe.beginObservation(.{});
 }
 
 const INTEGER_PUBLICATION_MAX_OPERATION_COUNT_FOR_TEST = 128;

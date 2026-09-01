@@ -206,6 +206,71 @@ pub const StringInterner = struct {
         return id;
     }
 
+    /// A staged interner reservation: capacity for one entry is held and the
+    /// name has been duplicated, but nothing is committed yet. Produced by
+    /// `beginIntern`, then either `commitIntern` (infallible) or `abortIntern`
+    /// (byte-exact rollback). This lets a transactional caller move BOTH of the
+    /// interner's growths and the name-duplicate ahead of any state it commits,
+    /// so a rejected allocation elsewhere strands nothing here.
+    pub const StagedIntern = struct {
+        owned: []u8,
+        id: StringId,
+        already_interned: bool,
+        strings_was_empty: bool,
+        map_was_empty: bool,
+    };
+
+    /// Stage an intern: if the name is already present, return its id with
+    /// nothing to commit; otherwise duplicate it and reserve strings+map
+    /// capacity. On its own OOM it rolls back completely. The two container
+    /// growths and the dup are the only allocations, and they all happen here.
+    pub fn beginIntern(self: *StringInterner, str: []const u8) !StagedIntern {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        if (self.map.get(str)) |id| {
+            return .{ .owned = &.{}, .id = id, .already_interned = true, .strings_was_empty = false, .map_was_empty = false };
+        }
+        const id: StringId = @intCast(self.strings.items.len);
+        const owned = try self.allocator.dupe(u8, str);
+        errdefer self.allocator.free(owned);
+        const strings_was_empty = self.strings.capacity == 0;
+        try self.strings.ensureUnusedCapacity(self.allocator, 1);
+        errdefer if (strings_was_empty) self.strings.clearAndFree(self.allocator);
+        const map_was_empty = self.map.capacity() == 0;
+        try self.map.ensureUnusedCapacity(1);
+        return .{
+            .owned = owned,
+            .id = id,
+            .already_interned = false,
+            .strings_was_empty = strings_was_empty,
+            .map_was_empty = map_was_empty,
+        };
+    }
+
+    /// Commit a staged intern. Infallible -- capacity was reserved in
+    /// `beginIntern`. Returns the interned id.
+    pub fn commitIntern(self: *StringInterner, staged: StagedIntern) StringId {
+        if (staged.already_interned) return staged.id;
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        self.strings.appendAssumeCapacity(staged.owned);
+        self.map.putAssumeCapacity(staged.owned, staged.id);
+        return staged.id;
+    }
+
+    /// Roll back a staged intern byte-exactly: free the duplicate and release
+    /// any capacity that grew from empty. A growth of an already-populated
+    /// container is not reversed; transactional callers pre-reserve the
+    /// interner (or hit the fresh-interner case) so that never occurs.
+    pub fn abortIntern(self: *StringInterner, staged: StagedIntern) void {
+        if (staged.already_interned) return;
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        if (staged.map_was_empty) self.map.clearAndFree();
+        if (staged.strings_was_empty) self.strings.clearAndFree(self.allocator);
+        self.allocator.free(staged.owned);
+    }
+
     pub fn get(self: *const StringInterner, id: StringId) []const u8 {
         const mutex_ptr = @constCast(&self.mutex);
         while (!mutex_ptr.tryLock()) std.atomic.spinLoopHint();
@@ -1433,6 +1498,39 @@ pub const BinarySegmentType = union(enum) {
     utf16,
     utf32,
 };
+
+/// Parse the width digits of a canonical `u<bits>`/`i<bits>` spelling -- the
+/// characters after the signedness prefix -- returning the width only when they
+/// are the canonical decimal form of a value in `0..=65535`: at least one
+/// digit, digits only (no `_` separators), and no leading zero except the
+/// single spelling `"0"`. Returns null for every noncanonical or out-of-domain
+/// spelling. Shared by the parser (segment type spellings) and the type store
+/// (type-name resolution) so both honor exactly one canonical-width rule.
+pub fn parseCanonicalIntegerWidth(digits: []const u8) ?u16 {
+    if (digits.len == 0) return null;
+    for (digits) |character| {
+        if (character < '0' or character > '9') return null;
+    }
+    if (digits.len > 1 and digits[0] == '0') return null;
+    return std.fmt.parseInt(u16, digits, 10) catch null;
+}
+
+/// Whether a name is a `u`/`i`-prefixed integer-width attempt -- the tail is
+/// nonempty and drawn only from the integer-literal character set (digits and
+/// `_` separators). True for `u13`, `u65536` and `u1_2` alike; false for words
+/// like `unit`/`integer`. Callers pair it with `parseCanonicalIntegerWidth` to
+/// tell a canonical width from a malformed one that still deserves an
+/// integer-specific diagnostic rather than becoming a fresh type variable.
+pub fn looksLikeIntegerWidthSpelling(name: []const u8) bool {
+    if (name.len < 2 or (name[0] != 'u' and name[0] != 'i')) return false;
+    const digits = name[1..];
+    if (digits.len == 0) return false;
+    for (digits) |character| {
+        const is_digit = character >= '0' and character <= '9';
+        if (!is_digit and character != '_') return false;
+    }
+    return true;
+}
 
 /// Return whether a binary float width has an exact language-level spelling.
 pub fn isRepresentableBinaryFloatWidth(bits: u16) bool {

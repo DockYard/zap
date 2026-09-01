@@ -15960,7 +15960,7 @@ pub const IrBuilder = struct {
             .name => |name_expr| {
                 const text = self.interner.get(name_expr.name);
                 const base_id = blk: {
-                    if (store_const.resolveTypeName(text)) |builtin| {
+                    if (store_const.lookupTypeName(text)) |builtin| {
                         if (builtin != types_mod.TypeStore.UNKNOWN) break :blk builtin;
                     }
                     if (store_const.name_to_type.get(name_expr.name)) |tid| break :blk tid;

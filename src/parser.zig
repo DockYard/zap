@@ -5944,12 +5944,7 @@ pub const Parser = struct {
     /// digits only (no `_`), and no leading zero except the single spelling
     /// `"0"`. Returns null for every noncanonical or out-of-range spelling.
     fn parseCanonicalBinaryIntegerWidth(digits: []const u8) ?u16 {
-        if (digits.len == 0) return null;
-        for (digits) |character| {
-            if (character < '0' or character > '9') return null;
-        }
-        if (digits.len > 1 and digits[0] == '0') return null;
-        return std.fmt.parseInt(u16, digits, 10) catch null;
+        return ast.parseCanonicalIntegerWidth(digits);
     }
 
     /// Classify why a `u`/`i`-prefixed spelling is not a canonical integer

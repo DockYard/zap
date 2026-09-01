@@ -3950,8 +3950,8 @@ pub const HirBuilder = struct {
         if (impl_d.type_params.len > 0) {
             const base = self.type_store.name_to_type.get(full_target_name) orelse
                 self.type_store.name_to_type.get(target_name) orelse
-                self.type_store.resolveTypeName(full_target_text) orelse
-                self.type_store.resolveTypeName(target_text) orelse
+                try self.type_store.resolveTypeName(full_target_text) orelse
+                try self.type_store.resolveTypeName(target_text) orelse
                 types_mod.TypeStore.UNKNOWN;
             const args = try self.allocator.alloc(TypeId, impl_d.type_params.len);
             for (impl_d.type_params, 0..) |type_param, index| {
@@ -3962,8 +3962,8 @@ pub const HirBuilder = struct {
         }
 
         if (self.type_store.name_to_type.get(full_target_name)) |type_id| return type_id;
-        if (self.type_store.resolveTypeName(full_target_text)) |type_id| return type_id;
-        if (self.type_store.resolveTypeName(target_text)) |type_id| return type_id;
+        if (try self.type_store.resolveTypeName(full_target_text)) |type_id| return type_id;
+        if (try self.type_store.resolveTypeName(target_text)) |type_id| return type_id;
         if (self.type_store.name_to_type.get(target_name)) |type_id| return type_id;
         return types_mod.TypeStore.UNKNOWN;
     }
@@ -4938,7 +4938,7 @@ pub const HirBuilder = struct {
         const dotted_name = try self.internDottedStructName(struct_name);
         if (struct_name.parts.len == 1) {
             const text = self.interner.get(dotted_name);
-            if (self.type_store.resolveTypeName(text)) |type_id| {
+            if (try self.type_store.resolveTypeName(text)) |type_id| {
                 if (type_id != types_mod.TypeStore.UNKNOWN) return dotted_name;
             }
         }
@@ -6608,6 +6608,46 @@ pub const HirBuilder = struct {
         return try self.compileBinarySegmentsBudgeted(segments, &budget);
     }
 
+    /// Resolve a binary segment's declared endianness, normalizing `.native`
+    /// to the concrete byte order of the selected compilation target. HIR is
+    /// the single authority for this: `.native` must never reach IR or the ZIR
+    /// backend, where it would otherwise be resolved from the compiler HOST and
+    /// silently bake host-endian results into a cross-compiled program.
+    ///
+    /// The refusal is per segment -- a pattern with no `.native` segment never
+    /// consults the target -- and transactional: on an unknown target it
+    /// appends exactly one diagnostic anchored on the offending segment and
+    /// returns the error, mutating nothing else, so a retry with the target set
+    /// recompiles cleanly.
+    fn resolveBinarySegmentEndianness(
+        self: *HirBuilder,
+        segment: *const ast.BinarySegment,
+    ) !ast.Endianness {
+        if (segment.endianness != .native) return segment.endianness;
+        const atoms = self.target orelse {
+            try self.errors.append(self.allocator, .{
+                .message = "`native` binary segment endianness cannot be resolved: the compilation target is unknown in this build context",
+                .span = segment.meta.span,
+            });
+            return error.HirNativeEndiannessTargetUnavailable;
+        };
+        // `atoms.arch` is a `std.Target.Cpu.Arch` @tagName vetted by
+        // `target_triple.resolve`, so this lookup cannot fail; a defensive miss
+        // reports the same unresolved-target error rather than guessing a byte
+        // order.
+        const arch = std.meta.stringToEnum(std.Target.Cpu.Arch, atoms.arch) orelse {
+            try self.errors.append(self.allocator, .{
+                .message = "`native` binary segment endianness cannot be resolved: the compilation target is unknown in this build context",
+                .span = segment.meta.span,
+            });
+            return error.HirNativeEndiannessTargetUnavailable;
+        };
+        return switch (arch.endian()) {
+            .little => .little,
+            .big => .big,
+        };
+    }
+
     fn compileBinarySegmentsBudgeted(
         self: *HirBuilder,
         segments: []const ast.BinarySegment,
@@ -6640,7 +6680,7 @@ pub const HirBuilder = struct {
             try result.append(self.allocator, .{
                 .pattern = pattern,
                 .type_spec = segment.type_spec,
-                .endianness = segment.endianness,
+                .endianness = try self.resolveBinarySegmentEndianness(segment),
                 .size = size,
                 .string_literal = string_literal,
                 .span = segment.meta.span,
@@ -7178,7 +7218,7 @@ pub const HirBuilder = struct {
                     return try self.buildFunctionValueExpr(group_id, try self.resolveFunctionValueType(v.name), v.meta.span);
                 }
                 const name_text = self.interner.get(v.name);
-                if (self.type_store.resolveTypeName(name_text)) |type_id| {
+                if (try self.type_store.resolveTypeName(name_text)) |type_id| {
                     if (type_id != types_mod.TypeStore.UNKNOWN) {
                         return try self.buildTypeValueExpr(v.name, v.meta.span);
                     }
@@ -9712,7 +9752,7 @@ pub const HirBuilder = struct {
                 }
 
                 // First check builtins
-                if (self.type_store.resolveTypeName(name_str)) |id| return id;
+                if (try self.type_store.resolveTypeName(name_str)) |id| return id;
                 // Then check user-defined types (struct/enum) from scope graph
                 if (self.graph.resolveTypeByName(n.name)) |scope_type_id| {
                     // Resolve scope TypeId to TypeStore TypeId via name_to_type map
@@ -9895,7 +9935,7 @@ pub const HirBuilder = struct {
                 // Type variable — ensure the same name within a function clause maps
                 // to the same TypeId so that `fn foo(x :: a) -> a` has consistent types.
                 const var_name = self.interner.get(tv.name);
-                if (self.type_store.resolveTypeName(var_name)) |id| return id;
+                if (try self.type_store.resolveTypeName(var_name)) |id| return id;
                 if (self.hir_type_var_scope.get(var_name)) |existing| {
                     return existing;
                 }
