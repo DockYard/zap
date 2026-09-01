@@ -5779,9 +5779,27 @@ pub const Parser = struct {
                 const type_tok = self.advance();
                 const type_text = type_tok.slice(self.source);
                 type_spec = parseBinaryTypeSpec(type_text) orelse {
+                    const type_span = ast.SourceSpan.from(type_tok.loc);
+                    if (classifyBinaryIntegerWidthRejection(type_text)) |rejection| {
+                        switch (rejection) {
+                            .out_of_range => try self.addRichError(
+                                "integer width out of range",
+                                type_span,
+                                "binary integer widths are `u0`..`u65535` and `i0`..`i65535`",
+                                "choose a width from 0 to 65535 bits",
+                            ),
+                            .noncanonical => try self.addRichError(
+                                "noncanonical integer width",
+                                type_span,
+                                "write the width in canonical decimal with no leading zeros or `_` separators",
+                                "for example `u13` rather than `u013` or `u1_3`",
+                            ),
+                        }
+                        return error.ParseError;
+                    }
                     try self.addRichError(
                         "unknown binary segment type",
-                        ast.SourceSpan.from(type_tok.loc),
+                        type_span,
                         "this type specifier is not recognized",
                         "use String, utf8, utf16, utf32, u<bits>, i<bits>, or f16/f32/f64/f80/f128",
                     );
@@ -5849,6 +5867,19 @@ pub const Parser = struct {
                         return error.ParseError;
                     }
                 }
+            } else {
+                // `::` was consumed but no type identifier follows. Leaving the
+                // segment `.default` here would silently treat `<<v::>>` as a
+                // bare `u8` segment; the separator commits the author to naming
+                // a type, so its absence is an error anchored on the token that
+                // should have been the type.
+                try self.addRichError(
+                    "expected binary segment type after '::'",
+                    self.currentSpan(),
+                    "a type must follow `::` in a binary segment",
+                    "name a type such as String, utf8, u<bits>, i<bits>, or f16/f32/f64",
+                );
+                return error.ParseError;
             }
         }
 
@@ -5897,13 +5928,65 @@ pub const Parser = struct {
         return error.ParseError;
     }
 
+    /// Why an integer segment spelling is not a legal type. `std.fmt.parseInt`
+    /// tolerates leading zeros and `_` separators and silently wraps on
+    /// overflow, so a bare parse would accept `u00`/`u1_2`/`u4294967296` as
+    /// `u0`/`u12`/`u0`. Canonical acceptance and precise rejection therefore
+    /// cannot both ride on one parse; the classifier below is the single
+    /// authority on the boundary and the diagnostic that names it.
+    const BinaryIntegerWidthRejection = enum {
+        out_of_range,
+        noncanonical,
+    };
+
+    /// Parse the width digits after a `u`/`i` prefix if and only if they are the
+    /// canonical decimal spelling of a value in `0..=65535`: at least one digit,
+    /// digits only (no `_`), and no leading zero except the single spelling
+    /// `"0"`. Returns null for every noncanonical or out-of-range spelling.
+    fn parseCanonicalBinaryIntegerWidth(digits: []const u8) ?u16 {
+        if (digits.len == 0) return null;
+        for (digits) |character| {
+            if (character < '0' or character > '9') return null;
+        }
+        if (digits.len > 1 and digits[0] == '0') return null;
+        return std.fmt.parseInt(u16, digits, 10) catch null;
+    }
+
+    /// Classify why a `u`/`i`-prefixed spelling is not a canonical integer
+    /// width, or null when it is canonical or not integer-shaped at all. The
+    /// caller uses this only on the rejection path, after
+    /// `parseBinaryTypeSpec` has already declined the spelling.
+    fn classifyBinaryIntegerWidthRejection(text: []const u8) ?BinaryIntegerWidthRejection {
+        if (text.len < 2 or (text[0] != 'u' and text[0] != 'i')) return null;
+        const digits = text[1..];
+        if (parseCanonicalBinaryIntegerWidth(digits) != null) return null;
+
+        // Only a spelling whose tail is written from the integer-literal
+        // character set -- digits and `_` separators -- is an attempt at a
+        // width. `unit`/`integer` are `u`/`i`-prefixed words, not widths, and
+        // must keep the generic "unknown binary segment type" diagnostic.
+        var all_digits = digits.len > 0;
+        for (digits) |character| {
+            const is_digit = character >= '0' and character <= '9';
+            if (!is_digit and character != '_') return null;
+            if (!is_digit) all_digits = false;
+        }
+
+        // A digits-only, no-leading-zero tail that still is not canonical means
+        // the value overshoots the 0..=65535 domain. A leading zero or an `_`
+        // separator is a noncanonical spelling of an in-principle-valid width.
+        const has_leading_zero = digits.len > 1 and digits[0] == '0';
+        if (all_digits and !has_leading_zero) return .out_of_range;
+        return .noncanonical;
+    }
+
     fn parseBinaryTypeSpec(text: []const u8) ?ast.BinarySegmentType {
-        // Integer types: u8, u16, u32, u64, i8, i16, i32, i64, and arbitrary widths
+        // Integer types: canonical u<bits>/i<bits> for bits in 0..=65535.
         if (text.len >= 2 and (text[0] == 'u' or text[0] == 'i')) {
             const signed = text[0] == 'i';
-            if (std.fmt.parseInt(u16, text[1..], 10)) |bits| {
+            if (parseCanonicalBinaryIntegerWidth(text[1..])) |bits| {
                 return .{ .integer = .{ .signed = signed, .bits = bits } };
-            } else |_| {}
+            }
         }
         // Float types: f16, f32, f64, f80, f128
         if (text.len >= 2 and text[0] == 'f') {
