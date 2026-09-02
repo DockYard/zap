@@ -12815,6 +12815,24 @@ const IntegerPublicationBoundaryForTest = enum {
     interner_string_storage_growth,
     interner_key_index_growth,
     type_name_index_growth,
+
+    /// Whether this boundary saturates a RESIZABLE backing store (a
+    /// `std.ArrayList`), whose growth the allocator observes as a resize/remap
+    /// attempt and, under the forced-relocation policy, as a forced growth
+    /// relocation. A hash-map index (`interner.map`, `store.name_to_type`)
+    /// grows by allocate-copy-free instead: a hash map never asks the allocator
+    /// to resize or remap, so its growth surfaces only as an allocation, proved
+    /// here by the primed load-factor boundary plus the observed-and-rejected
+    /// grow allocation -- never as a resize/remap growth event.
+    fn growsResizableContainer(self: IntegerPublicationBoundaryForTest) bool {
+        return switch (self) {
+            .type_storage_growth, .interner_string_storage_growth => true,
+            .first_publication,
+            .interner_key_index_growth,
+            .type_name_index_growth,
+            => false,
+        };
+    }
 };
 
 const IntegerPublicationPathForTest = enum {
@@ -13096,8 +13114,14 @@ fn prepareIntegerPublicationBoundaryForTest(
             try store.types.ensureUnusedCapacity(allocator, 1);
             try store.name_to_type.ensureUnusedCapacity(1);
             try interner.map.ensureUnusedCapacity(8);
-            const filler_count = @as(usize, interner.map.capacity()) -
-                @as(usize, interner.map.count());
+            // A hash map grows once its load reaches
+            // `default_max_load_percentage` of the raw slot count, NOT when
+            // `count()` reaches `capacity()`. Fill to that load threshold so the
+            // map sits primed exactly at the boundary; the next publication
+            // insert forces the resize whose rollback this boundary exercises.
+            const load_capacity = (@as(usize, interner.map.capacity()) *
+                std.hash_map.default_max_load_percentage) / 100;
+            const filler_count = load_capacity - @as(usize, interner.map.count());
             try interner.strings.ensureUnusedCapacity(
                 allocator,
                 filler_count + 1,
@@ -13109,8 +13133,11 @@ fn prepareIntegerPublicationBoundaryForTest(
                 );
             }
             try std.testing.expectEqual(
-                interner.map.capacity(),
-                interner.map.count(),
+                load_capacity,
+                @as(usize, interner.map.count()),
+            );
+            try std.testing.expect(
+                interner.map.count() < interner.map.capacity(),
             );
             try std.testing.expect(
                 interner.strings.items.len < interner.strings.capacity,
@@ -13119,7 +13146,13 @@ fn prepareIntegerPublicationBoundaryForTest(
         .type_name_index_growth => {
             try store.types.ensureUnusedCapacity(allocator, 1);
             try store.name_to_type.ensureUnusedCapacity(8);
-            const filler_count = @as(usize, store.name_to_type.capacity()) -
+            // Fill to the load-factor grow threshold (see
+            // `.interner_key_index_growth`); `count() == capacity()` is
+            // unreachable because the map grows at
+            // `default_max_load_percentage` of its raw slots.
+            const load_capacity = (@as(usize, store.name_to_type.capacity()) *
+                std.hash_map.default_max_load_percentage) / 100;
+            const filler_count = load_capacity -
                 @as(usize, store.name_to_type.count());
             try interner.strings.ensureUnusedCapacity(
                 allocator,
@@ -13140,8 +13173,8 @@ fn prepareIntegerPublicationBoundaryForTest(
                 );
             }
             try std.testing.expectEqual(
-                store.name_to_type.capacity(),
-                store.name_to_type.count(),
+                load_capacity,
+                @as(usize, store.name_to_type.count()),
             );
             try std.testing.expect(
                 interner.strings.items.len < interner.strings.capacity,
@@ -14466,7 +14499,13 @@ test "P0-07 task 474 every reachable publication rejection rolls back or complet
         try path_summary.operation_coverage
             .expectEveryObservedOperationRejected();
 
-        if (path.boundary() != .first_publication) {
+        if (path.boundary().growsResizableContainer()) {
+            // Only a resizable backing store grows through a resize/remap the
+            // allocator can observe as a growth event and, under the forced
+            // relocation policy, as a forced growth relocation. A hash-map index
+            // grows by allocate-copy-free, so its growth is established by the
+            // primed load-factor boundary and the observed, rejected, rolled-back
+            // grow allocation asserted above -- there is no resize to observe.
             try std.testing.expect(path_summary.saw_growth_event);
             try std.testing.expect(
                 path_summary.saw_forced_growth_relocation,
