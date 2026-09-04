@@ -7769,7 +7769,14 @@ pub const ZirDriver = struct {
                 //     runtime control flow as a bare `comptime_int`.
                 //  3. Else a bare integer (Zig infers `comptime_int`),
                 //     unchanged for every straight-line use.
-                const type_hint_ref: u32 = if (ci.type_hint) |type_hint| mapReturnType(type_hint) else 0;
+                // Arbitrary-width integer hints (`u0`..`u65535`/`i0`..`i65535`)
+                // are not builtin `Zir.Inst.Ref`s, so `mapReturnType` returns 0
+                // for them. Reify the exact type instead; every other hint keeps
+                // its builtin mapping.
+                const type_hint_ref: u32 = if (ci.type_hint) |type_hint| switch (type_hint) {
+                    .int => |int_type| try self.emitReifiedIntType(int_type),
+                    else => mapReturnType(type_hint),
+                } else 0;
                 const ref = if (type_hint_ref != 0)
                     zir_builder_emit_int_typed(self.handle, ci.value, type_hint_ref)
                 else if (self.current_case_dest != null)
@@ -11115,81 +11122,63 @@ pub const ZirDriver = struct {
                 }
             },
             .bin_read_int => |bri| {
-                // Emit: @import("zap_runtime").BinaryHelpers.<readFunc>(source, offset[, bit_offset])
+                // A residual `.native` endianness must not reach the backend:
+                // HIR normalizes `.native` against the compilation target, so a
+                // `.native` here means the target was unknown. Reject it
+                // transactionally -- before any C-ABI emission -- so the builder
+                // and its established local authorities remain reusable.
+                if (bri.endianness == .native) return error.EmitFailed;
+
+                // One width-INDEPENDENT route for every arbitrary-width integer
+                // read: reify the exact result type and call a single generic
+                // reader with it. The width rides entirely on the reified
+                // `int_type` (and its width immediate); the operands that must
+                // distinguish routes -- offset kind, bit offset, endianness --
+                // are the call's other arguments.
+                //
+                //   @import("zap_runtime").BinaryHelpers.readInteger(
+                //       ResultType, source, offset, bit_offset, endianness)
                 const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
                 if (rt_import == error_ref) return error.EmitFailed;
                 const helpers = emitRuntimeNamespaceField(self.handle, rt_import, runtime_ns.binary_helpers);
                 if (helpers == error_ref) return error.EmitFailed;
+                const reader_fn = zir_builder_emit_field_val(self.handle, helpers, "readInteger", 11);
+                if (reader_fn == error_ref) return error.EmitFailed;
 
-                // Choose the concrete helper based on bits, signed, endianness
-                const func_name: []const u8 = if (bri.bits < 8 or bri.bits % 8 != 0)
-                    "readBitsU"
-                else if (bri.signed) switch (bri.bits) {
-                    8 => "readIntI8",
-                    16 => switch (bri.endianness) {
-                        .big => @as([]const u8, "readIntI16Big"),
-                        .native => if (native_endian == .little) @as([]const u8, "readIntI16Little") else "readIntI16Big",
-                        .little => "readIntI16Little",
-                    },
-                    32 => switch (bri.endianness) {
-                        .big => @as([]const u8, "readIntI32Big"),
-                        .native => if (native_endian == .little) @as([]const u8, "readIntI32Little") else "readIntI32Big",
-                        .little => "readIntI32Little",
-                    },
-                    64 => switch (bri.endianness) {
-                        .big => @as([]const u8, "readIntI64Big"),
-                        .native => if (native_endian == .little) @as([]const u8, "readIntI64Little") else "readIntI64Big",
-                        .little => "readIntI64Little",
-                    },
-                    else => if (native_endian == .little) @as([]const u8, "readIntI64Little") else "readIntI64Big",
-                } else switch (bri.bits) {
-                    8 => @as([]const u8, "readIntU8"),
-                    16 => switch (bri.endianness) {
-                        .big => @as([]const u8, "readIntU16Big"),
-                        .native => if (native_endian == .little) @as([]const u8, "readIntU16Little") else "readIntU16Big",
-                        .little => "readIntU16Little",
-                    },
-                    32 => switch (bri.endianness) {
-                        .big => @as([]const u8, "readIntU32Big"),
-                        .native => if (native_endian == .little) @as([]const u8, "readIntU32Little") else "readIntU32Big",
-                        .little => "readIntU32Little",
-                    },
-                    64 => switch (bri.endianness) {
-                        .big => @as([]const u8, "readIntU64Big"),
-                        .native => if (native_endian == .little) @as([]const u8, "readIntU64Little") else "readIntU64Big",
-                        .little => "readIntU64Little",
-                    },
-                    else => if (native_endian == .little) @as([]const u8, "readIntU64Little") else "readIntU64Big",
-                };
-
-                const fn_ref = zir_builder_emit_field_val(self.handle, helpers, func_name.ptr, @intCast(func_name.len));
-                if (fn_ref == error_ref) return error.EmitFailed;
+                // Signedness rides on the reified result type, not on a route
+                // tag or immediate; the executable Sema cells check it through
+                // `typeof(destination)`.
+                const result_type = try self.emitReifiedIntType(.{
+                    .signedness = if (bri.signed) .signed else .unsigned,
+                    .bits = bri.bits,
+                });
 
                 const source_ref = try self.refForLocal(bri.source);
                 const offset_ref = switch (bri.offset) {
-                    .static => |s| zir_builder_emit_int(self.handle, @intCast(s)),
-                    .dynamic => |d| try self.refForLocal(d),
+                    .static => |offset| zir_builder_emit_int(self.handle, @intCast(offset)),
+                    .dynamic => |local| try self.refForLocal(local),
                 };
                 if (offset_ref == error_ref) return error.EmitFailed;
+                const bit_offset_ref = zir_builder_emit_int(self.handle, @intCast(bri.bit_offset));
+                if (bit_offset_ref == error_ref) return error.EmitFailed;
+                const endianness_ref = zir_builder_emit_int(
+                    self.handle,
+                    @as(i64, if (bri.endianness == .little) 1 else 0),
+                );
+                if (endianness_ref == error_ref) return error.EmitFailed;
 
-                if (bri.bits < 8 or bri.bits % 8 != 0) {
-                    // Sub-byte: readBitsU(data, offset, bit_offset, bits)
-                    const bit_off_ref = zir_builder_emit_int(self.handle, @intCast(bri.bit_offset));
-                    if (bit_off_ref == error_ref) return error.EmitFailed;
-                    const bits_ref = zir_builder_emit_int(self.handle, @intCast(bri.bits));
-                    if (bits_ref == error_ref) return error.EmitFailed;
-                    const args = [_]u32{ source_ref, offset_ref, bit_off_ref, bits_ref };
-                    const ref = zir_builder_emit_call_ref(self.handle, fn_ref, &args, 4);
-                    if (ref == error_ref) return error.EmitFailed;
-                    try self.setLocal(bri.dest, ref);
-                } else {
-                    const args = [_]u32{ source_ref, offset_ref };
-                    const ref = zir_builder_emit_call_ref(self.handle, fn_ref, &args, 2);
-                    if (ref == error_ref) return error.EmitFailed;
-                    try self.setLocal(bri.dest, ref);
-                }
+                const args = [_]u32{ result_type, source_ref, offset_ref, bit_offset_ref, endianness_ref };
+                const ref = zir_builder_emit_call_ref(self.handle, reader_fn, &args, args.len);
+                if (ref == error_ref) return error.EmitFailed;
+                try self.setLocal(bri.dest, ref);
             },
             .bin_read_float => |brf| {
+                // Reject a residual `.native` endianness transactionally, before
+                // any emission, exactly as the integer read does: HIR owns
+                // `.native` normalization, so a `.native` here is an unresolved
+                // target, not a host-endian default.
+                if (brf.endianness == .native) return error.EmitFailed;
+
                 // Emit: @import("zap_runtime").BinaryHelpers.<readFloatFunc>(source, offset)
                 const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
                 if (rt_import == error_ref) return error.EmitFailed;
@@ -11200,12 +11189,12 @@ pub const ZirDriver = struct {
                     32 => switch (brf.endianness) {
                         .big => @as([]const u8, "readF32Big"),
                         .little => "readF32Little",
-                        .native => if (native_endian == .little) @as([]const u8, "readF32Little") else "readF32Big",
+                        .native => unreachable, // rejected above
                     },
                     64 => switch (brf.endianness) {
                         .big => @as([]const u8, "readF64Big"),
                         .little => "readF64Little",
-                        .native => if (native_endian == .little) @as([]const u8, "readF64Little") else "readF64Big",
+                        .native => unreachable, // rejected above
                     },
                     else => if (native_endian == .little) @as([]const u8, "readF64Little") else "readF64Big",
                 };
@@ -15087,14 +15076,29 @@ fn p007ResolveSourcePath(
     io: std.Io,
     relative_path: []const u8,
 ) ![:0]u8 {
-    const source_directory = std.fs.path.dirname(@src().file) orelse
-        return error.TestUnexpectedResult;
-    const candidate_path = try std.fs.path.join(
+    // `@src().file` is MODULE-ROOT-relative. The `zap` module is rooted at
+    // `src/root.zig` (build.zig), so a source file directly in `src/` -- like
+    // this one -- has no directory component and `std.fs.path.dirname` returns
+    // null. Resolve `relative_path` against the build-root working directory
+    // (where `zig build test` runs the test binary): first under the directory
+    // that carries `@src().file` when it has one, then under the module root
+    // `src/`, beneath which both this test and `memory/no_op/manager.zig` live.
+    if (std.fs.path.dirname(@src().file)) |source_directory| {
+        const candidate_path = try std.fs.path.join(
+            allocator,
+            &.{ source_directory, relative_path },
+        );
+        defer allocator.free(candidate_path);
+        if (std.Io.Dir.cwd().realPathFileAlloc(io, candidate_path, allocator)) |resolved| {
+            return resolved;
+        } else |_| {}
+    }
+    const module_root_path = try std.fs.path.join(
         allocator,
-        &.{ source_directory, relative_path },
+        &.{ "src", relative_path },
     );
-    defer allocator.free(candidate_path);
-    return std.Io.Dir.cwd().realPathFileAlloc(io, candidate_path, allocator);
+    defer allocator.free(module_root_path);
+    return std.Io.Dir.cwd().realPathFileAlloc(io, module_root_path, allocator);
 }
 
 fn p007SetupSemaEnvironment(

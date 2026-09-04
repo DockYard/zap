@@ -21448,6 +21448,76 @@ pub const BinaryHelpers = struct {
         return @intCast(shifted & mask);
     }
 
+    /// Read an arbitrary-width binary integer segment as its exact reified
+    /// type.
+    ///
+    /// This is the single width-independent reader the ZIR builder routes every
+    /// `bin_read_int` through (`ResultType` is the reified `iN`/`uN`; the width
+    /// and signedness ride on it). Semantics mirror the compile-time decoder in
+    /// `ctfe.zig`: the field is MSB-origin bit-packed starting at `bit_offset`
+    /// within `data[byteIndex(offset)]`; big-endian reads the whole field
+    /// most-significant-bit first, little-endian reads value-bytes
+    /// least-significant first with each byte MSB-origin; a signed field is
+    /// two's-complement. A frame too short for the exact packed window yields a
+    /// typed zero, matching the clamped fallback of the byte-aligned readers.
+    /// Only the bytes the field occupies are ever touched.
+    ///
+    /// `endianness_little` is 0 for big-endian and nonzero for little-endian --
+    /// an immediate the ZIR route carries so big and little stay distinguishable
+    /// without a comptime endianness parameter. `.native` never reaches here;
+    /// HIR resolves it and the ZIR builder rejects any residual `.native`.
+    pub fn readInteger(
+        comptime ResultType: type,
+        data: []const u8,
+        offset: i64,
+        bit_offset: i64,
+        endianness_little: i64,
+    ) ResultType {
+        const info = @typeInfo(ResultType).int;
+        const bits: usize = info.bits;
+        if (bits == 0) return 0;
+
+        const UnsignedType = std.meta.Int(.unsigned, info.bits);
+
+        const o = byteIndex(offset, data.len);
+        const start_bit: usize = if (bit_offset < 0) 0 else @intCast(bit_offset);
+        const total_bits = start_bit + bits;
+        const window_bytes = (total_bits + 7) / 8;
+        if (o >= data.len or window_bytes > data.len - o) return 0;
+
+        var raw: UnsignedType = 0;
+        if (endianness_little == 0) {
+            // Big-endian: the whole field, most-significant bit first.
+            var index: usize = 0;
+            while (index < bits) : (index += 1) {
+                const bit_position = start_bit + index;
+                const byte = data[o + bit_position / 8];
+                const bit: u1 = @intCast((byte >> @intCast(7 - bit_position % 8)) & 1);
+                raw = (raw << 1) | @as(UnsignedType, bit);
+            }
+        } else {
+            // Little-endian: value-bytes least-significant first, each byte
+            // itself MSB-origin.
+            var byte_index: usize = 0;
+            while (byte_index * 8 < bits) : (byte_index += 1) {
+                const chunk_bits = @min(@as(usize, 8), bits - byte_index * 8);
+                var chunk: UnsignedType = 0;
+                var index: usize = 0;
+                while (index < chunk_bits) : (index += 1) {
+                    const bit_position = start_bit + byte_index * 8 + index;
+                    const byte = data[o + bit_position / 8];
+                    const bit: u1 = @intCast((byte >> @intCast(7 - bit_position % 8)) & 1);
+                    chunk = (chunk << 1) | @as(UnsignedType, bit);
+                }
+                raw |= chunk << @intCast(byte_index * 8);
+            }
+        }
+
+        // For a signed result, reinterpret the exact-width magnitude as
+        // two's-complement; for an unsigned result this is the identity.
+        return @bitCast(raw);
+    }
+
     // --- Float reads ---
     pub fn readF32Big(data: []const u8, offset: i64) f64 {
         const o = byteIndex(offset, data.len);
@@ -21525,6 +21595,37 @@ pub const BinaryHelpers = struct {
         return std.mem.eql(u8, rest[0..expected.len], expected);
     }
 };
+
+test "BinaryHelpers.readInteger decodes MSB-origin arbitrary widths" {
+    // u12 big and little, matching the CTFE anchors (0xABC / 0xCAB).
+    const twelve = [_]u8{ 0xAB, 0xC0 };
+    try std.testing.expectEqual(@as(u12, 0xABC), BinaryHelpers.readInteger(u12, &twelve, 0, 0, 0));
+    try std.testing.expectEqual(@as(u12, 0xCAB), BinaryHelpers.readInteger(u12, &twelve, 0, 0, 1));
+
+    // u65 big-endian value 1: only the field's least-significant bit (field
+    // bit 64, the MSB of byte 8) is set.
+    var u65_one = [_]u8{0} ** 9;
+    u65_one[8] = 0x80;
+    try std.testing.expectEqual(@as(u65, 1), BinaryHelpers.readInteger(u65, &u65_one, 0, 0, 0));
+
+    // i65 value -1: every one of the 65 field bits set; big and little agree.
+    var all_ones_65 = [_]u8{0xFF} ** 9;
+    all_ones_65[8] = 0x80;
+    try std.testing.expectEqual(@as(i65, -1), BinaryHelpers.readInteger(i65, &all_ones_65, 0, 0, 0));
+    try std.testing.expectEqual(@as(i65, -1), BinaryHelpers.readInteger(i65, &all_ones_65, 0, 0, 1));
+
+    // An unaligned big u12: the value 0xABC embedded MSB-origin at bit_offset 3.
+    // 0xABC = 1010_1011_1100; placed at bits [3,15) of a 3-byte window.
+    const unaligned = [_]u8{ 0b0001_0101, 0b0111_1000, 0b0000_0000 };
+    try std.testing.expectEqual(@as(u12, 0xABC), BinaryHelpers.readInteger(u12, &unaligned, 0, 3, 0));
+
+    // A frame too short for the exact packed window yields a typed zero.
+    const two_bytes = [_]u8{ 0xFF, 0xFF };
+    try std.testing.expectEqual(@as(u65, 0), BinaryHelpers.readInteger(u65, &two_bytes, 0, 0, 0));
+
+    // A zero-width read touches nothing and is the typed zero.
+    try std.testing.expectEqual(@as(u0, 0), BinaryHelpers.readInteger(u0, &twelve, 0, 0, 0));
+}
 
 test "BinaryHelpers.rangeInBounds accepts only complete frame-local ranges" {
     const data = "ABCD";
