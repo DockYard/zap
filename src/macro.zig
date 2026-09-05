@@ -2464,6 +2464,8 @@ pub const MacroEngine = struct {
                 deinitTemporaryCtValueSlice(allocator, store, closure_value.captures);
                 if (closure_value.captures.len > 0) allocator.free(closure_value.captures);
             },
+            // A wide integer owns its limb buffer (no store-tracked alloc_id).
+            .wide_int => |wide| allocator.free(wide.limbs),
             .int,
             .float,
             .string,

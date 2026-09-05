@@ -6708,6 +6708,13 @@ pub fn constValueToExpr(
         try budget.visit(frame.depth);
         frame.dest.* = switch (frame.source) {
             .int => |value| .{ .int_literal = .{ .meta = meta, .value = value } },
+            // The AST integer literal is i64-wide. A wide constant that fits is
+            // spliced exactly; one that does not cannot be represented as a
+            // literal and must not be silently narrowed.
+            .wide_int => |wide| .{ .int_literal = .{
+                .meta = meta,
+                .value = wide.toConst().toInt(i64) catch return error.CannotExport,
+            } },
             .float => |value| .{ .float_literal = .{ .meta = meta, .value = value } },
             .string => |value| .{ .string_literal = .{ .meta = meta, .value = try interner.intern(value) } },
             .bool_val => |value| .{ .bool_literal = .{ .meta = meta, .value = value } },
@@ -7456,7 +7463,7 @@ fn evaluateConstExpr(
             interp.steps_remaining = interp.step_budget;
             const result = interp.evalFunction(func_id, ct_args.items) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.CtfeFailure => return error.CtfeFailed,
+                error.CtfeFailure, error.CtfeNativeEndiannessUnresolved => return error.CtfeFailed,
             };
             break :blk result;
         },

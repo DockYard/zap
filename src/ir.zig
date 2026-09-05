@@ -8735,15 +8735,24 @@ pub const IrBuilder = struct {
                 // (`result = null`).
                 var binary_plan: BinaryMatchPlan = .{};
                 defer binary_plan.deinit(self.allocator);
-                const bin_condition: ?LocalId = if (is_nil_clause)
+                const frame_condition: ?LocalId = if (is_nil_clause)
                     null
                 else
                     try self.emitBinaryMatchConditions(&clause, &binary_plan);
 
                 var body_result: ?LocalId = null;
-                if (bin_condition) |condition| {
-                    const inner_saved = self.current_instrs;
+                if (frame_condition) |frame_gate| {
+                    // Authorization model (see emitClauseBindingsAndBody): the
+                    // frame predicate gates an outer guard whose body holds every
+                    // read; a nested value guard wraps the clause body; match_fail
+                    // stays outside.
+                    const clause_top = self.current_instrs;
                     self.current_instrs = .empty;
+                    const value_conditions = try self.emitBinaryValueConditions(&clause, &binary_plan);
+                    const dominated_prefix = self.current_instrs;
+                    self.current_instrs = .empty;
+                    // Extractions materialize decoded values: inside the nested
+                    // value guard (which carries the UTF-8 validity proof).
                     try self.emitTupleBindings(&clause);
                     try self.emitStructBindings(&clause);
                     try self.emitBinaryExtractions(&clause, &binary_plan);
@@ -8752,22 +8761,51 @@ pub const IrBuilder = struct {
                     if (!self.currentInstrsEndInTerminator()) {
                         try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = inner_result } });
                     }
-                    const guarded_body = try self.current_instrs.toOwnedSlice(self.allocator);
-                    self.current_instrs = inner_saved;
-                    try self.current_instrs.append(self.allocator, .{
-                        .guard_block = .{ .condition = condition, .body = guarded_body },
-                    });
+                    const matched_body = try self.current_instrs.toOwnedSlice(self.allocator);
+                    self.current_instrs = dominated_prefix;
+                    const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, value_conditions, matched_body);
+                    self.current_instrs = clause_top;
+                    try self.current_instrs.append(self.allocator, outer_guard);
                     try self.current_instrs.append(self.allocator, .{
                         .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
                     });
                 } else {
-                    if (!is_nil_clause) {
+                    // No frame predicate: the value constraints (if any) are the
+                    // sole gate, in the original shape.
+                    const value_condition: ?LocalId = if (is_nil_clause)
+                        null
+                    else
+                        try self.conjoinBinaryValueConditions(
+                            try self.emitBinaryValueConditions(&clause, &binary_plan),
+                        );
+                    if (value_condition) |value_gate| {
+                        const clause_top = self.current_instrs;
+                        self.current_instrs = .empty;
                         try self.emitTupleBindings(&clause);
                         try self.emitStructBindings(&clause);
                         try self.emitBinaryExtractions(&clause, &binary_plan);
                         try self.emitMapBindings(&clause);
+                        const inner_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
+                        if (!self.currentInstrsEndInTerminator()) {
+                            try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = inner_result } });
+                        }
+                        const guarded_body = try self.current_instrs.toOwnedSlice(self.allocator);
+                        self.current_instrs = clause_top;
+                        try self.current_instrs.append(self.allocator, .{
+                            .guard_block = .{ .condition = value_gate, .body = guarded_body },
+                        });
+                        try self.current_instrs.append(self.allocator, .{
+                            .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
+                        });
+                    } else {
+                        if (!is_nil_clause) {
+                            try self.emitTupleBindings(&clause);
+                            try self.emitStructBindings(&clause);
+                            try self.emitBinaryExtractions(&clause, &binary_plan);
+                            try self.emitMapBindings(&clause);
+                        }
+                        body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
                     }
-                    body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
                 }
                 const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
                 self.current_instrs = saved;
@@ -10913,7 +10951,6 @@ pub const IrBuilder = struct {
             return error.BinaryBindingLocalsAlreadyPrepared;
         }
         plan.binding_locals = try self.prepareBinaryBindingLocals(.{ .clause = clause });
-        const resolver = BinarySizeResolver{ .binding_locals = &plan.binding_locals.? };
 
         var condition: ?LocalId = null;
         for (clause.params, 0..) |param, param_idx_usize| {
@@ -10930,7 +10967,6 @@ pub const IrBuilder = struct {
                 .param_index = param_idx,
                 .data_local = data_local,
             });
-            const param_data = &plan.params.items[plan.params.items.len - 1];
 
             if (try self.emitBinaryFrameCondition(data_local, pat.binary_match.segments)) |frame_condition| {
                 condition = if (condition) |c| try self.emitAnd(c, frame_condition) else frame_condition;
@@ -10948,21 +10984,55 @@ pub const IrBuilder = struct {
             if (prefix_cond) |pc| {
                 condition = if (condition) |c| try self.emitAnd(c, pc) else pc;
             }
+            // Value constraints (literal, pinned, repeated segments) READ the
+            // frame, so they are deliberately NOT emitted here: they belong
+            // inside the guard this frame/prefix gate authorizes. See
+            // `emitBinaryValueConditions`.
+        }
+        return condition;
+    }
 
-            // Literal, pinned, and repeated segments are value constraints
-            // and belong to the clause's condition: a failed comparison falls
-            // through to the next clause.
-            const value_condition = try self.emitBinaryValueChecks(
+    /// Emit the value constraints of every binary-pattern parameter recorded
+    /// in `plan` -- the literal, pinned, and repeated segment comparisons --
+    /// returning their conjunction, or null when the pattern has none.
+    ///
+    /// These comparisons READ segments, so they must run INSIDE the guard whose
+    /// condition is the frame/prefix gate from `emitBinaryMatchConditions`: the
+    /// complete-frame predicate structurally dominates every read. A failed
+    /// comparison still falls through to the next clause -- the caller nests a
+    /// guard on the returned condition around the matched body.
+    fn emitBinaryValueConditions(
+        self: *IrBuilder,
+        clause: *const hir_mod.Clause,
+        plan: *BinaryMatchPlan,
+    ) !BinaryValueConditions {
+        const binding_locals = &(plan.binding_locals orelse return error.BinaryBindingLocalsNotPrepared);
+        const resolver = BinarySizeResolver{ .binding_locals = binding_locals };
+        var conditions: BinaryValueConditions = .{};
+        for (plan.params.items) |*param_data| {
+            const param = clause.params[param_data.param_index];
+            const pat = param.pattern orelse return error.MalformedDecisionTree;
+            if (pat.* != .binary_match) return error.MalformedDecisionTree;
+            const param_conditions = try self.emitBinaryValueChecksSplit(
                 pat.binary_match.segments,
-                data_local,
+                param_data.data_local,
                 resolver,
                 &param_data.reads,
             );
-            if (value_condition) |segment_condition| {
-                condition = if (condition) |current| try self.emitAnd(current, segment_condition) else segment_condition;
+            if (param_conditions.value) |segment_condition| {
+                conditions.value = if (conditions.value) |current|
+                    try self.emitAnd(current, segment_condition)
+                else
+                    segment_condition;
+            }
+            if (param_conditions.utf8_validity) |segment_validity| {
+                conditions.utf8_validity = if (conditions.utf8_validity) |current|
+                    try self.emitAnd(current, segment_validity)
+                else
+                    segment_validity;
             }
         }
-        return condition;
+        return conditions;
     }
 
     /// Emit one offset-aware `bin_match_prefix` per string-literal segment,
@@ -11099,24 +11169,106 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Emit all of a single-clause function's parameter bindings
-    /// (tuple/struct/binary/map), its body, and the trailing `ret`, with the
-    /// binary pattern's length/prefix checks gating the whole thing.
+    /// Emit the guard tree in which the complete-frame predicate structurally
+    /// DOMINATES every binary artifact (the authorization model).
     ///
-    /// When the clause has binary-pattern parameters, the extractions, the
-    /// other-parameter bindings, the body, and the `ret` are wrapped in a
-    /// `guard_block` conditioned on the conjunction of every `bin_len_check`
-    /// and `bin_match_prefix`; a `match_fail{.match_clause}` follows so a
-    /// non-matching argument (too short / wrong prefix) raises the
-    /// no-matching-clause error instead of binding zeroed garbage (audit
-    /// ir-1--02). Without binary params it is the plain inline sequence.
+    /// `frame_condition` -- the frame/prefix gate from
+    /// `emitBinaryMatchConditions`, already emitted and therefore visible --
+    /// becomes the OUTER guard's condition. On entry `self.current_instrs` holds
+    /// the dominated prefix: the value-check reads and the extraction reads,
+    /// slices, UTF-8 decodes, and allocations, all of which the frame predicate
+    /// authorizes. This nests a guard on `value_condition` (the literal /
+    /// pinned / repeated comparisons, when any) around `matched_body`, appends
+    /// it to that prefix, and wraps the whole thing under the outer guard. Only
+    /// the caller's rejection -- appended after this returns -- stays outside.
+    /// Consumes `self.current_instrs` (left empty) and RETURNS the outer
+    /// guard; the caller restores its own buffer and appends it.
+    fn buildFrameAuthorizedBinaryMatch(
+        self: *IrBuilder,
+        frame_condition: LocalId,
+        conditions: BinaryValueConditions,
+        matched_body: []const Instruction,
+    ) !Instruction {
+        // Innermost: the UTF-8 validity guard, immediately enclosing the body
+        // and the extractions that materialize decoded values, so nothing that
+        // consumes a decoded value runs before the decoder's proof is checked.
+        var body = matched_body;
+        if (conditions.utf8_validity) |validity_gate| {
+            const validity_guarded = try self.allocator.alloc(Instruction, 1);
+            validity_guarded[0] = .{ .guard_block = .{ .condition = validity_gate, .body = body } };
+            body = validity_guarded;
+        }
+        if (conditions.value) |value_gate| {
+            try self.current_instrs.append(self.allocator, .{
+                .guard_block = .{ .condition = value_gate, .body = body },
+            });
+        } else {
+            try self.current_instrs.appendSlice(self.allocator, body);
+            self.allocator.free(body);
+        }
+        const dominated_body = try self.current_instrs.toOwnedSlice(self.allocator);
+        return .{ .guard_block = .{ .condition = frame_condition, .body = dominated_body } };
+    }
+
+    /// Emit all of a single-clause function's parameter bindings
+    /// (tuple/struct/binary/map), its body, and the trailing `ret`.
+    ///
+    /// With a binary-pattern parameter that has a fixed frame, the lowering is
+    /// the authorization model: the frame/prefix predicate gates an outer
+    /// `guard_block` whose body holds every read, and a nested guard on the
+    /// value constraints wraps the body; a `match_fail{.match_clause}` follows
+    /// so a non-matching argument raises the no-matching-clause error instead
+    /// of binding zeroed garbage (audit ir-1--02). Without a frame predicate
+    /// the value constraints (if any) are the sole guard; without binary
+    /// params it is the plain inline sequence.
     fn emitClauseBindingsAndBody(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         var binary_plan: BinaryMatchPlan = .{};
         defer binary_plan.deinit(self.allocator);
-        const bin_condition = try self.emitBinaryMatchConditions(clause, &binary_plan);
+        // The frame/prefix gate is emitted here, VISIBLE, so it can be the
+        // dominating guard's condition; the value constraints wait for the body.
+        const frame_condition = try self.emitBinaryMatchConditions(clause, &binary_plan);
 
-        if (bin_condition == null) {
-            // No binary checks: emit bindings + body inline.
+        if (frame_condition) |frame_gate| {
+            // Authorization model: the complete-frame predicate is the outer
+            // guard's condition, and every read -- the value comparisons and the
+            // extractions -- runs inside its body, authorized by it. A nested
+            // guard on the value constraints wraps the clause body. The trailing
+            // match_fail stays outside so a non-matching argument raises rather
+            // than binding zeroed garbage (audit ir-1--02).
+            const saved = self.current_instrs;
+            self.current_instrs = .empty;
+            const value_conditions = try self.emitBinaryValueConditions(clause, &binary_plan);
+            const dominated_prefix = self.current_instrs;
+            self.current_instrs = .empty;
+            // The extractions materialize decoded values, so they run only once
+            // the value constraints (which carry the UTF-8 validity proof) hold:
+            // inside the nested value guard, with the body.
+            try self.emitTupleBindings(clause);
+            try self.emitStructBindings(clause);
+            try self.emitBinaryExtractions(clause, &binary_plan);
+            try self.emitMapBindings(clause);
+            const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
+            if (!self.currentInstrsEndInTerminator()) {
+                try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
+            }
+            const matched_body = try self.current_instrs.toOwnedSlice(self.allocator);
+            self.current_instrs = dominated_prefix;
+            const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, value_conditions, matched_body);
+            self.current_instrs = saved;
+            try self.current_instrs.append(self.allocator, outer_guard);
+            try self.current_instrs.append(self.allocator, .{
+                .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
+            });
+            return;
+        }
+
+        // No frame predicate to authorize the reads: the value constraints (if
+        // any) are the sole gate, in the original shape.
+        const value_condition = try self.conjoinBinaryValueConditions(
+            try self.emitBinaryValueConditions(clause, &binary_plan),
+        );
+        if (value_condition == null) {
+            // No binary checks at all: emit bindings + body inline.
             try self.emitTupleBindings(clause);
             try self.emitStructBindings(clause);
             try self.emitBinaryExtractions(clause, &binary_plan);
@@ -11130,8 +11282,6 @@ pub const IrBuilder = struct {
             return;
         }
 
-        // Wrap the extractions + remaining bindings + body + ret in a guard
-        // so a failed binary match cannot fall through with zeroed bindings.
         const saved = self.current_instrs;
         self.current_instrs = .empty;
         try self.emitTupleBindings(clause);
@@ -11145,7 +11295,7 @@ pub const IrBuilder = struct {
         const guarded_body = try self.current_instrs.toOwnedSlice(self.allocator);
         self.current_instrs = saved;
         try self.current_instrs.append(self.allocator, .{
-            .guard_block = .{ .condition = bin_condition.?, .body = guarded_body },
+            .guard_block = .{ .condition = value_condition.?, .body = guarded_body },
         });
         try self.current_instrs.append(self.allocator, .{
             .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
@@ -12114,6 +12264,30 @@ pub const IrBuilder = struct {
     /// length/prefix/value constraints and publishes only those fresh locals
     /// needed by a later size or repeated-bind condition. Runs before the
     /// guarded body so every failed nested comparison falls through.
+    /// The value constraints of a binary pattern, split so the UTF-8 validity
+    /// proof can gate its own guard (see `emitBinaryValueChecksBudgeted`).
+    const BinaryValueConditions = struct {
+        /// Conjunction of the literal / pinned / repeated comparisons.
+        value: ?LocalId = null,
+        /// Conjunction of every UTF-8 segment's decoder validity and bounds.
+        utf8_validity: ?LocalId = null,
+    };
+
+    /// Conjoin both halves of `conditions` into the single gate the
+    /// non-dominance lowerings expect, or null when the pattern has neither.
+    fn conjoinBinaryValueConditions(
+        self: *IrBuilder,
+        conditions: BinaryValueConditions,
+    ) !?LocalId {
+        if (conditions.value) |value| {
+            return if (conditions.utf8_validity) |validity|
+                try self.emitAnd(value, validity)
+            else
+                value;
+        }
+        return conditions.utf8_validity;
+    }
+
     fn emitBinaryValueChecks(
         self: *IrBuilder,
         segments: []const hir_mod.BinaryMatchSegment,
@@ -12121,6 +12295,18 @@ pub const IrBuilder = struct {
         resolver: BinarySizeResolver,
         read_plan: *BinaryReadPlan,
     ) !?LocalId {
+        return self.conjoinBinaryValueConditions(
+            try self.emitBinaryValueChecksSplit(segments, data_local, resolver, read_plan),
+        );
+    }
+
+    fn emitBinaryValueChecksSplit(
+        self: *IrBuilder,
+        segments: []const hir_mod.BinaryMatchSegment,
+        data_local: LocalId,
+        resolver: BinarySizeResolver,
+        read_plan: *BinaryReadPlan,
+    ) !BinaryValueConditions {
         const diagnostic_span: ast.SourceSpan = if (segments.len == 0)
             .{ .start = 0, .end = 0 }
         else
@@ -12141,7 +12327,7 @@ pub const IrBuilder = struct {
             &relevant,
             &scan_budget,
         );
-        if (!relevant) return null;
+        if (!relevant) return .{};
 
         var assigned_bindings = BinaryBindingSet.init(self.allocator);
         defer assigned_bindings.deinit();
@@ -12174,8 +12360,8 @@ pub const IrBuilder = struct {
         read_plan: *BinaryReadPlan,
         read_cursor: *BinarySegmentCursor,
         budget: *RecursiveStructuralBudget,
-    ) anyerror!?LocalId {
-        var condition: ?LocalId = null;
+    ) anyerror!BinaryValueConditions {
+        var conditions: BinaryValueConditions = .{};
         var tracker: BinOffsetTracker = .{};
         for (segments) |segment| {
             const site = try read_cursor.takeSite();
@@ -12191,13 +12377,23 @@ pub const IrBuilder = struct {
                 read_cursor,
                 budget,
             )) |segment_condition| {
-                condition = if (condition) |current|
+                // A UTF-8 segment's condition carries the decoder's validity
+                // proof. It is kept apart from the other value constraints so
+                // the caller can guard on it by itself: folding it into the
+                // comparison conjunction would be an operation over decoded
+                // values that runs after the decode but before any guard can
+                // authorize it.
+                const slot: *?LocalId = if (segment.type_spec == .utf8)
+                    &conditions.utf8_validity
+                else
+                    &conditions.value;
+                slot.* = if (slot.*) |current|
                     try self.emitAnd(current, segment_condition)
                 else
                     segment_condition;
             }
         }
-        return condition;
+        return conditions;
     }
 
     fn emitBinaryValueSegmentCheckBudgeted(
@@ -12360,7 +12556,7 @@ pub const IrBuilder = struct {
             )) |prefix_condition| {
                 condition = try self.emitAnd(condition.?, prefix_condition);
             }
-            if (try self.emitBinaryValueChecksBudgeted(
+            const nested = try self.emitBinaryValueChecksBudgeted(
                 binary_match.segments,
                 extract_dest.?,
                 resolver,
@@ -12369,8 +12565,12 @@ pub const IrBuilder = struct {
                 read_plan,
                 read_cursor,
                 budget,
-            )) |nested_condition| {
+            );
+            if (nested.value) |nested_condition| {
                 condition = try self.emitAnd(condition.?, nested_condition);
+            }
+            if (nested.utf8_validity) |nested_validity| {
+                condition = try self.emitAnd(condition.?, nested_validity);
             }
         }
 
@@ -14566,45 +14766,47 @@ pub const IrBuilder = struct {
                     .{ .static = cb.min_byte_size },
                 );
 
-                // Emit one offset-aware bin_match_prefix per string-literal
-                // segment and AND the results with the length check. Computed
-                // at this outer level so the guard condition is evaluated
-                // before the guarded body (audit ir-1--01: prefixes are
+                // The frame predicate and the offset-aware prefix checks form the
+                // outer guard's condition. They are emitted at this level so they
+                // are VISIBLE to the guard they gate (audit ir-1--01: prefixes are
                 // checked at their true byte position, not always at byte 0).
-                var condition_local = len_check_local;
+                var frame_gate = len_check_local;
                 if (try self.emitBinaryPrefixChecks(cb.segments, scrutinee_local)) |prefix_cond| {
-                    condition_local = try self.emitAnd(condition_local, prefix_cond);
-                }
-                // Literal, pinned, and repeated segments are value
-                // constraints: their comparisons belong to the CONDITION, so
-                // a failed comparison falls through to the next arm.
-                if (try self.emitBinaryValueChecks(
-                    cb.segments,
-                    scrutinee_local,
-                    resolver,
-                    &read_plan,
-                )) |value_condition| {
-                    condition_local = try self.emitAnd(condition_local, value_condition);
+                    frame_gate = try self.emitAnd(frame_gate, prefix_cond);
                 }
 
-                var frame = self.pushInstructionBuffer();
-                errdefer frame.discardAndRestore();
-
-                // Emit binary segment extraction instructions for case arm bindings.
-                // Each segment with a bind pattern needs a bin_read_int/bin_read_float/bin_slice
-                // instruction to extract the value into the binding's local.
-                try self.emitBinarySegmentExtractions(
+                // Everything that READS the frame -- the literal/pinned/repeated
+                // value comparisons and the segment extractions -- runs inside
+                // the guard that frame predicate authorizes. A failed value
+                // comparison still falls through to the next arm, via the nested
+                // guard `buildFrameAuthorizedBinaryMatch` places on it.
+                var dominated_frame = self.pushInstructionBuffer();
+                errdefer dominated_frame.discardAndRestore();
+                const value_conditions = try self.emitBinaryValueChecksSplit(
                     cb.segments,
                     scrutinee_local,
                     resolver,
                     &read_plan,
                 );
 
+                var success_frame = self.pushInstructionBuffer();
+                errdefer success_frame.discardAndRestore();
+                // Emit binary segment extraction instructions for case arm bindings.
+                // Each segment with a bind pattern needs a bin_read_int/bin_read_float/bin_slice
+                // instruction to extract the value into the binding's local. They
+                // materialize decoded values, so they run inside the nested value
+                // guard (which carries the UTF-8 validity proof), with the arm body.
+                try self.emitBinarySegmentExtractions(
+                    cb.segments,
+                    scrutinee_local,
+                    resolver,
+                    &read_plan,
+                );
                 try self.lowerDecisionTreeForCaseNode(cb.success, case_arms, scrutinee_map, dest, span, narrowing_context);
-                const success_body = try frame.takeOwnedSliceAndRestore();
-                try self.current_instrs.append(self.allocator, .{
-                    .guard_block = .{ .condition = condition_local, .body = success_body },
-                });
+                const success_body = try success_frame.takeOwnedSliceAndRestore();
+                const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, value_conditions, success_body);
+                dominated_frame.discardAndRestore();
+                try self.current_instrs.append(self.allocator, outer_guard);
                 try self.lowerDecisionTreeForCaseNode(cb.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
             },
             .bind => |bind_node| {
@@ -30790,7 +30992,14 @@ test "P0-07 R4-F3 static binary patterns retain one outer length comparison" {
     defer binary_plan.deinit(alloc);
     const condition = try builder.emitBinaryMatchConditions(&clause, &binary_plan);
 
+    // A static pattern's frame is decided ONCE, at the outer level, by the
+    // byte-granular exact-frame pair from task 474 (CS-33): a lower bound of
+    // exactly `min_bytes` and a `min_bytes + 1` probe whose negation excludes a
+    // longer frame. Both are frame-local (static offset 0); no segment emits
+    // its own length comparison.
     var range_check_count: usize = 0;
+    var saw_lower_bound = false;
+    var saw_excess_probe = false;
     for (builder.current_instrs.items) |instruction| switch (instruction) {
         .bin_len_check => |check| {
             range_check_count += 1;
@@ -30799,7 +31008,11 @@ test "P0-07 R4-F3 static binary patterns retain one outer length comparison" {
                 .dynamic => return error.ExpectedStaticInitialOffset,
             }
             switch (check.length) {
-                .static => |length| try std.testing.expectEqual(@as(u32, 3), length),
+                .static => |length| switch (length) {
+                    3 => saw_lower_bound = true,
+                    4 => saw_excess_probe = true,
+                    else => return error.UnexpectedFrameCheckLength,
+                },
                 .dynamic => return error.ExpectedStaticWidth,
             }
         },
@@ -30808,7 +31021,9 @@ test "P0-07 R4-F3 static binary patterns retain one outer length comparison" {
 
     try std.testing.expect(condition != null);
     try std.testing.expectEqual(@as(usize, 1), binary_plan.params.items.len);
-    try std.testing.expectEqual(@as(usize, 1), range_check_count);
+    try std.testing.expectEqual(@as(usize, 2), range_check_count);
+    try std.testing.expect(saw_lower_bound);
+    try std.testing.expect(saw_excess_probe);
 }
 
 const task474_artifact_capacity = 64;
@@ -31639,6 +31854,35 @@ fn task474GuardContainsMatchedValueArtifacts(
     );
 }
 
+/// Whether `root` transitively depends on `target` through the recorded
+/// binary operations (any op), unary operations, and aliases -- i.e. `target`
+/// took part in computing `root`. Used to recognise the range checks that ARE
+/// a guard's condition (its authorizing frame predicate) as distinct from the
+/// segment-bounds checks the guard must dominate.
+fn task474LocalDependsOnLocal(
+    artifacts: *const Task474BinaryArtifacts,
+    root: LocalId,
+    target: LocalId,
+    remaining_depth: usize,
+) bool {
+    if (root == target) return true;
+    if (remaining_depth == 0) return false;
+    for (artifacts.binary_operations[0..artifacts.binary_operation_count]) |operation| {
+        if (operation.dest != root) continue;
+        return task474LocalDependsOnLocal(artifacts, operation.lhs, target, remaining_depth - 1) or
+            task474LocalDependsOnLocal(artifacts, operation.rhs, target, remaining_depth - 1);
+    }
+    for (artifacts.unary_operations[0..artifacts.unary_operation_count]) |operation| {
+        if (operation.dest != root) continue;
+        return task474LocalDependsOnLocal(artifacts, operation.operand, target, remaining_depth - 1);
+    }
+    const alias_source = task474AliasSource(artifacts, root) catch return false;
+    if (alias_source) |source| {
+        return task474LocalDependsOnLocal(artifacts, source, target, remaining_depth - 1);
+    }
+    return false;
+}
+
 fn task474FindCompleteBinaryArtifactGuard(
     allocator: std.mem.Allocator,
     artifacts: *const Task474BinaryArtifacts,
@@ -31678,13 +31922,30 @@ fn task474FindCompleteBinaryArtifactGuard(
         )) continue;
         saw_utf8_guard = true;
 
-        // Range checks belong inside the guard for the same reason the reads
-        // do. A bounds check hoisted above the complete-frame guard runs on
-        // input the guard has not yet accepted, and one left outside it
-        // entirely is a check the guarded path never performs.
+        // The guard's condition IS the complete-frame predicate, so the range
+        // checks that condition depends on are the AUTHORIZING checks: by
+        // construction they sit visible before the guard, and the ordered-tree
+        // walk separately proves one of them is a static predicate bounding the
+        // frame. Every OTHER range check -- a segment's own bounds -- belongs
+        // inside the guard for the same reason the reads do: a bounds check
+        // hoisted above the complete-frame guard runs on input the guard has
+        // not yet accepted, and one left outside it entirely is a check the
+        // guarded path never performs.
+        var dominated_range_checks: [task474_artifact_capacity]BinLenCheck = undefined;
+        var dominated_range_check_count: usize = 0;
+        for (artifacts.range_checks[0..artifacts.range_check_count]) |range_check| {
+            if (task474LocalDependsOnLocal(
+                artifacts,
+                guard.condition,
+                range_check.dest,
+                task474_artifact_capacity,
+            )) continue;
+            dominated_range_checks[dominated_range_check_count] = range_check;
+            dominated_range_check_count += 1;
+        }
         if (!task474SameArtifactSet(
             BinLenCheck,
-            artifacts.range_checks[0..artifacts.range_check_count],
+            dominated_range_checks[0..dominated_range_check_count],
             guarded_artifacts.range_checks[0..guarded_artifacts.range_check_count],
         )) continue;
         saw_range_check_guard = true;
@@ -32419,7 +32680,9 @@ fn task474ExpectVisibleDecodedValueAuthorization(
             LocalId,
             state.authorized_utf8_validity[0..state.authorized_utf8_validity_count],
             read.dest_valid,
-        )) return error.Task474MatchedValueMissingUtf8ValidityGuard;
+        )) {
+            return error.Task474MatchedValueMissingUtf8ValidityGuard;
+        }
 
         var saw_authorized_full_width = false;
         for (state.visible.range_checks[0..state.visible.range_check_count]) |range_check| {

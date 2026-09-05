@@ -1454,6 +1454,10 @@ fn deinitTemporaryCtValue(alloc: Allocator, store: *AllocationStore, value: CtVa
             deinitTemporaryCtValueSlice(alloc, store, closure_value.captures);
             if (closure_value.captures.len > 0) alloc.free(closure_value.captures);
         },
+        // A wide integer owns its limb buffer outright (no store-tracked
+        // alloc_id): it is duplicated with this same allocator on import, so it
+        // is freed here, exactly as `ctfe.deinitOwnedCtValue` does.
+        .wide_int => |wide| alloc.free(wide.limbs),
         .int,
         .float,
         .string,

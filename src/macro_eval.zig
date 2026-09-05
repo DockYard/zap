@@ -1556,6 +1556,8 @@ fn deinitTemporaryCtValue(
             deinitTemporaryCtValueSlice(allocator, store, closure_value.captures, first_owned_record_index);
             if (closure_value.captures.len > 0) allocator.free(closure_value.captures);
         },
+        // A wide integer owns its limb buffer (no store-tracked alloc_id).
+        .wide_int => |wide| allocator.free(wide.limbs),
         .int,
         .float,
         .string,
@@ -4330,6 +4332,7 @@ pub fn debugPrintCtValue(val: CtValue, max_depth: u32) void {
         .consumed => std.debug.print("<consumed>", .{}),
         .reuse_token => std.debug.print("<reuse>", .{}),
         .int => |v| std.debug.print("{d}", .{v}),
+        .wide_int => |wide| std.debug.print("{f}", .{wide.toConst()}),
         .float => |v| std.debug.print("{d}", .{v}),
         .string => |v| std.debug.print("\"{s}\"", .{v}),
         .atom => |v| std.debug.print(":{s}", .{v}),
@@ -5010,6 +5013,8 @@ fn deinitReflectionResultValue(alloc: Allocator, value: CtValue) void {
             deinitReflectionMapEntries(alloc, map_value.entries);
             if (map_value.entries.len > 0) alloc.free(map_value.entries);
         },
+        // A wide integer owns its limb buffer, duplicated on import.
+        .wide_int => |wide| alloc.free(wide.limbs),
         .int,
         .float,
         .string,
@@ -5762,6 +5767,16 @@ const ConstValueImportError = error{
 fn constValueToCtValue(env: *Env, cv: ctfe.ConstValue) ConstValueImportError!CtValue {
     return switch (cv) {
         .int => |v| CtValue{ .int = v },
+        .wide_int => |wide| blk: {
+            const limbs = try env.alloc.dupe(std.math.big.Limb, wide.limbs);
+            break :blk CtValue{ .wide_int = .{
+                .limbs = limbs,
+                .len = limbs.len,
+                .positive = wide.positive,
+                .signedness = wide.signedness,
+                .bits = wide.bits,
+            } };
+        },
         .float => |v| CtValue{ .float = v },
         .string => |v| CtValue{ .string = v },
         .bool_val => |v| CtValue{ .bool_val = v },
