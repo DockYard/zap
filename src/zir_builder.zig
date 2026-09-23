@@ -6337,12 +6337,12 @@ pub const ZirDriver = struct {
                     self.current_ret_type = 1;
                 }
             },
-            .optional => {
-                // Source optional returns (`T | nil`) must name the child
-                // type before wrapping it as `?T`. `set_optional_return_type`
-                // wraps the current function return type, so using it here
-                // before a child type exists collapses primitive optionals to
-                // `?void`. Build the optional type in the ret_ty body instead.
+            .int, .optional => {
+                // Reified integer types and source optionals have support
+                // instructions that belong inside the ret_ty body. The
+                // shared type emitter preserves exact integer width and
+                // signedness, or constructs the optional's child before
+                // wrapping it; neither return type can be inferred as void.
                 var support: std.ArrayListUnmanaged(u32) = .empty;
                 defer support.deinit(self.allocator);
                 const before = zir_builder_get_body_inst_count(self.handle);
@@ -15992,6 +15992,33 @@ test "P0-07 task 474 exact integer constants and reads survive Sema" {
     // Every typeof and value mismatch reaches a non-elidable conditional
     // process exit; successful compilation alone cannot satisfy this proof.
     try p007RunExpectExitZero(allocator, io, environment.output_path);
+}
+
+test "P0-07 exact integer return types keep reification inside the return type body" {
+    const return_types = [_]ir.ZigType{
+        .{ .int = .{ .signedness = .unsigned, .bits = 0 } },
+        .{ .int = .{ .signedness = .unsigned, .bits = 129 } },
+        .{ .int = .{ .signedness = .signed, .bits = 129 } },
+        .{ .int = .{ .signedness = .signed, .bits = 65535 } },
+    };
+    for (return_types) |return_type| {
+        var driver = try ZirDriver.init(std.testing.allocator);
+        defer driver.deinit();
+        const function_name = "exact_integer_return";
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_func(
+            driver.handle,
+            function_name.ptr,
+            @intCast(function_name.len),
+            @intFromEnum(Zir.Inst.Ref.void_type),
+        ));
+        defer _ = zir_builder_end_func(driver.handle);
+
+        const body_count_before = zir_builder_get_body_inst_count(driver.handle);
+        try std.testing.expectEqual(@as(u32, 0), mapReturnType(return_type));
+        try driver.emitComplexReturnType(return_type);
+        try std.testing.expectEqual(@as(u32, 1), driver.current_ret_type);
+        try std.testing.expectEqual(body_count_before, zir_builder_get_body_inst_count(driver.handle));
+    }
 }
 
 test "mapReturnType routes optional returns through complex ret_ty emission" {

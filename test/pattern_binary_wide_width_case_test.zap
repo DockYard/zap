@@ -2,6 +2,22 @@ pub struct PatternBinaryWideWidthCaseTest {
   use Zest.Case
 
   describe("wide integer binary case arms") {
+    test("explicit function returns preserve wide unsigned and signed values") {
+      unsigned_data = "\x80" <> String.repeat("\x00", 16)
+      signed_data = String.repeat("\xFF", 15) <> "\xEB\x35"
+
+      unsigned_return_matches = case unsigned_data {
+        <<unsigned_value::u129, _tail::u7>> -> return_u129(unsigned_value) == unsigned_value
+        _ -> false
+      }
+      assert(unsigned_return_matches)
+      signed_return_matches = case signed_data {
+        <<signed_value::i129, _tail::u7>> -> return_i129(signed_value) == signed_value
+        _ -> false
+      }
+      assert(signed_return_matches)
+    }
+
     test("u65 preserves its exact value packed tail and frame boundary") {
       exact = String.repeat("\x00", 7) <> "\x15\x55"
       wrong_value = String.repeat("\x00", 7) <> "\x15\xD5"
@@ -98,6 +114,14 @@ pub struct PatternBinaryWideWidthCaseTest {
 
       assert(orders_i65535_boundaries(minimum, minimum_neighbor, zero, maximum))
     }
+  }
+
+  fn return_u129(value :: u129) -> u129 {
+    value
+  }
+
+  fn return_i129(value :: i129) -> i129 {
+    value
   }
 
   fn classify_u65_frame(data :: String) -> Atom {
