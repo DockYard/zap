@@ -358,8 +358,9 @@ fn reportCollectorErrorsSince(
     collector: *const zap.Collector,
     start_index: usize,
 ) std.mem.Allocator.Error!void {
+    diag_engine.setInterner(collector.interner);
     for (collector.errors.items[start_index..]) |collect_err| {
-        try diag_engine.err(collect_err.message, collect_err.span);
+        try diag_engine.reportDiagnostic(collect_err);
     }
 }
 
@@ -632,7 +633,7 @@ fn failCollectionWithDiagnostics(
 ) CompileError {
     reportCollectorErrorsSince(diag_engine, collector, 0) catch return error.OutOfMemory;
     progressClear(options);
-    emitDiagnosticsFromUnits(allocator, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color) catch return error.OutOfMemory;
+    emitDiagnosticsFromUnits(allocator, diag_engine, all_source_units) catch return error.OutOfMemory;
     return error.CollectFailed;
 }
 
@@ -645,7 +646,7 @@ fn failCollectionPhase(
 ) CompileError {
     progressClear(options);
     if (err != error.OutOfMemory) {
-        emitDiagnosticsFromUnits(allocator, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color) catch return error.OutOfMemory;
+        emitDiagnosticsFromUnits(allocator, diag_engine, all_source_units) catch return error.OutOfMemory;
     }
     return err;
 }
@@ -1337,7 +1338,7 @@ pub const FrontendIncrementalState = struct {
                     progressClear(options);
                     const routed = handleLintFailure(alloc, &diag_engine, "phase 1.4 advisory lint", source_index, err);
                     if (routed != error.OutOfMemory) {
-                        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, source_units, diag_engine.use_color);
+                        try emitDiagnosticsFromUnits(alloc, &diag_engine, source_units);
                     }
                     return routed;
                 };
@@ -1361,7 +1362,7 @@ pub const FrontendIncrementalState = struct {
 
         if (diag_engine.hasErrors()) {
             progressClear(options);
-            try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, source_units, diag_engine.use_color);
+            try emitDiagnosticsFromUnits(alloc, &diag_engine, source_units);
             return error.ParseFailed;
         }
 
@@ -1372,7 +1373,7 @@ pub const FrontendIncrementalState = struct {
         // be silently dropped (the parse loop only emits on the error path).
         if (diag_engine.warningCount() > 0) {
             progressClear(options);
-            try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, source_units, diag_engine.use_color);
+            try emitDiagnosticsFromUnits(alloc, &diag_engine, source_units);
         }
 
         var new_dependency_graph = try buildFrontendIncrementalGraph(self.allocator, source_units, graph);
@@ -1570,7 +1571,7 @@ pub const FrontendIncrementalState = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 reportParserErrors(diag_engine, parser.errors.items) catch return error.OutOfMemory;
-                try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, source_units, diag_engine.use_color);
+                try emitDiagnosticsFromUnits(alloc, diag_engine, source_units);
                 return error.ParseFailed;
             },
         };
@@ -4231,7 +4232,7 @@ pub fn collectAllFromUnits(
         if (any_failed) {
             progressClear(options);
             if (diag_engine.errorCount() > 0) {
-                try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+                try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
             }
             return error.ParseFailed;
         }
@@ -4248,7 +4249,7 @@ pub fn collectAllFromUnits(
                     error.OutOfMemory => return error.OutOfMemory,
                     else => {
                         reportParserErrors(&diag_engine, parser.errors.items) catch return error.OutOfMemory;
-                        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+                        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
                         return error.ParseFailed;
                     },
                 }
@@ -4422,7 +4423,7 @@ pub fn collectAllFromUnits(
     reportCollectorErrorsSince(&diag_engine, &collector, 0) catch return error.OutOfMemory;
     if (diag_engine.hasErrors()) {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return error.CollectFailed;
     }
 
@@ -4433,7 +4434,7 @@ pub fn collectAllFromUnits(
     // longer write capability sets by hand.
     runCapabilityInference(alloc, &collector.graph, interner, &diag_engine) catch |err| {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
 
@@ -4456,7 +4457,7 @@ pub fn collectAllFromUnits(
             options,
         ) catch |err| {
             progressClear(options);
-            try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+            try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
             return err;
         }
     else
@@ -4468,7 +4469,7 @@ pub fn collectAllFromUnits(
             &diag_engine,
         ) catch |err| {
             progressClear(options);
-            try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+            try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
             return err;
         };
 
@@ -4553,7 +4554,7 @@ pub fn collectAllFromUnits(
     // capability sets the macro engine used.
     runCapabilityInference(alloc, &final_collector.graph, interner, &diag_engine) catch |err| {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
 
@@ -4561,12 +4562,12 @@ pub fn collectAllFromUnits(
     // build's target cannot satisfy, BEFORE type-checking resolves references.
     applyTargetCapabilityGate(alloc, &final_collector.graph, interner, options, &diag_engine) catch |err| {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
     if (diag_engine.hasErrors()) {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return error.CollectFailed;
     }
 
@@ -4691,13 +4692,13 @@ fn collectAllFromParsedPrograms(
     reportCollectorErrorsSince(&diag_engine, &collector, 0) catch return error.OutOfMemory;
     if (diag_engine.hasErrors()) {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return error.CollectFailed;
     }
 
     runCapabilityInference(alloc, &collector.graph, interner, &diag_engine) catch |err| {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
 
@@ -4717,7 +4718,7 @@ fn collectAllFromParsedPrograms(
                 cache,
             ) catch |err| {
                 progressClear(options);
-                try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+                try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
                 return err;
             };
         }
@@ -4731,7 +4732,7 @@ fn collectAllFromParsedPrograms(
             options,
         ) catch |err| {
             progressClear(options);
-            try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+            try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
             return err;
         };
     } else legacyMacroExpandAndDesugar(
@@ -4742,7 +4743,7 @@ fn collectAllFromParsedPrograms(
         &diag_engine,
     ) catch |err| {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
 
@@ -4812,7 +4813,7 @@ fn collectAllFromParsedPrograms(
 
     runCapabilityInference(alloc, &final_collector.graph, interner, &diag_engine) catch |err| {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
 
@@ -4820,12 +4821,12 @@ fn collectAllFromParsedPrograms(
     // build's target cannot satisfy, BEFORE type-checking resolves references.
     applyTargetCapabilityGate(alloc, &final_collector.graph, interner, options, &diag_engine) catch |err| {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return err;
     };
     if (diag_engine.hasErrors()) {
         progressClear(options);
-        try emitDiagnosticsFromUnits(alloc, diag_engine.diagnostics.items, all_source_units, diag_engine.use_color);
+        try emitDiagnosticsFromUnits(alloc, &diag_engine, all_source_units);
         return error.CollectFailed;
     }
 
@@ -5095,41 +5096,12 @@ const Pipeline = struct {
         };
     }
 
-    /// Walk `program` and register every function declaration that
-    /// the scope graph hasn't already recorded under its parent
-    /// struct. Used after macro expansion or desugaring introduces
-    /// helpers (e.g., `__for_N` from for-comprehensions) that need a
-    /// scope before HIR lowering can resolve their callsites — the
-    /// HIR builder compares AST node pointers to determine which
-    /// functions belong to the current struct, so the scope graph
-    /// entries must reference these new AST nodes.
+    /// Refresh functions introduced or replaced by expansion and desugaring.
+    /// Use the same source-order binding refresh and diagnostic boundary as
+    /// project compilation, including rejection before type checking. The
+    /// collector leaves unchanged declarations untouched.
     fn runReCollectFunctions(self: *Pipeline, program: *const ast.Program) CompileError!void {
-        for (program.structs) |*mod| {
-            const mod_scope = self.ctx.collector.graph.findStructScope(mod.name) orelse continue;
-            for (mod.items) |item| {
-                switch (item) {
-                    .function, .priv_function => |func| {
-                        const arity: u8 = if (func.clauses.len > 0) @intCast(func.clauses[0].params.len) else 0;
-                        const key = zap.scope.FamilyKey{ .name = func.name, .arity = arity };
-                        const scope_data = self.ctx.collector.graph.getScope(mod_scope);
-                        if (scope_data.function_families.get(key) == null) {
-                            const error_start_index = self.ctx.collector.errors.items.len;
-                            self.ctx.collector.collectFunction(func, mod_scope) catch |err| {
-                                return handleCollectorPhaseError(
-                                    self.alloc,
-                                    &self.ctx.diag_engine,
-                                    &self.ctx.collector,
-                                    error_start_index,
-                                    "function recollection",
-                                    err,
-                                );
-                            };
-                        }
-                    },
-                    else => {},
-                }
-            }
-        }
+        try reCollectFunctionsInProgram(&self.ctx.diag_engine, &self.ctx.collector, program);
     }
 
     /// Run the type checker against a desugared program. The TypeStore
@@ -11748,28 +11720,11 @@ fn setDiagnosticSources(engine: *zap.DiagnosticEngine, source_units: []const Sou
 
 fn emitDiagnosticsFromUnits(
     alloc: std.mem.Allocator,
-    diagnostics: []const zap.diagnostics.Diagnostic,
+    engine: *zap.DiagnosticEngine,
     source_units: []const SourceUnit,
-    use_color: bool,
 ) std.mem.Allocator.Error!void {
-    var engine = zap.DiagnosticEngine.init(alloc);
-    defer engine.deinit();
-    engine.use_color = use_color;
-    try setDiagnosticSources(&engine, source_units);
-    for (diagnostics) |diag| {
-        try engine.reportDiagnostic(.{
-            .severity = diag.severity,
-            .message = diag.message,
-            .span = diag.span,
-            .notes = diag.notes,
-            .label = diag.label,
-            .secondary_spans = diag.secondary_spans,
-            .help = diag.help,
-            .suggestion = diag.suggestion,
-            .code = diag.code,
-        });
-    }
-    try emitDiagnostics(&engine, alloc);
+    try setDiagnosticSources(engine, source_units);
+    try emitDiagnostics(engine, alloc);
 }
 
 fn emitContextDiagnostics(ctx: *const CompilationContext, alloc: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -15144,7 +15099,7 @@ test "P4J2: parser diagnostic report allocation OOM propagates" {
     );
 }
 
-test "P4J2: diagnostic report allocation OOM propagates" {
+test "P4J2: diagnostic emission preserves errors when source allocation fails" {
     var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const failing_alloc = failing_allocator.allocator();
     const diagnostics = [_]zap.diagnostics.Diagnostic{.{
@@ -15153,12 +15108,18 @@ test "P4J2: diagnostic report allocation OOM propagates" {
         .span = .{ .start = 0, .end = 1 },
         .label = "diagnostic",
     }};
+    var engine = zap.DiagnosticEngine.init(failing_alloc);
+    defer engine.deinit();
+    try engine.reportDiagnostic(diagnostics[0]);
+    const source_units = [_]SourceUnit{.{ .file_path = "lib/broken.zap", .source = "?" }};
 
     failing_allocator.fail_index = failing_allocator.alloc_index;
     try std.testing.expectError(
         error.OutOfMemory,
-        emitDiagnosticsFromUnits(failing_alloc, &diagnostics, &.{}, false),
+        emitDiagnosticsFromUnits(failing_alloc, &engine, &source_units),
     );
+    try std.testing.expectEqual(@as(usize, 1), engine.errorCount());
+    try std.testing.expect(engine.hasUnrenderedDiagnostics());
 }
 
 test "P4J2: diagnostic render allocation OOM propagates" {
@@ -15217,7 +15178,11 @@ test "P4J2: diagnostic reporting from source units still emits text" {
         .label = "expression required here",
     }};
 
-    try emitDiagnosticsFromUnits(alloc, &diagnostics, &source_units, false);
+    var engine = zap.DiagnosticEngine.init(alloc);
+    defer engine.deinit();
+    engine.use_color = false;
+    try engine.reportDiagnostic(diagnostics[0]);
+    try emitDiagnosticsFromUnits(alloc, &engine, &source_units);
 
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "expected expression") != null);
     try std.testing.expect(std.mem.indexOf(u8, captured.items, "lib/source_report_ok.zap") != null);
@@ -15702,6 +15667,117 @@ test "P4J2: function recollection collector OOM propagates" {
         pipeline.runReCollectFunctions(&ctx.merged_program),
     );
     try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
+}
+
+test "P1-03-05 manifest recollection rejects ambiguity in new and replaced functions" {
+    const previous_policy = zap.diagnostics.outputPolicy();
+    defer zap.diagnostics.setOutputPolicy(previous_policy);
+    zap.diagnostics.setOutputPolicy(.{ .format = .text, .tier = .dev_local });
+
+    for ([_]bool{ false, true }) |replaces_function| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        const binding_name = try interner.intern("authority");
+        const outer_expansion = ast.ExpansionInfo{
+            .call_site = .{ .start = 0, .end = 13, .line = 1, .col = 1, .source_id = 1 },
+            .macro_name = try interner.intern("outer_macro"),
+        };
+        const inner_expansion = ast.ExpansionInfo{
+            .call_site = .{ .start = 14, .end = 27, .line = 2, .col = 1, .source_id = 1 },
+            .macro_name = try interner.intern("inner_macro"),
+            .parent = &outer_expansion,
+        };
+        var reference_meta = makeP4J2CompilerTestMeta();
+        reference_meta.span = .{ .start = 43, .end = 52, .line = 3, .col = 11, .source_id = 0 };
+        reference_meta.expansion = &inner_expansion;
+        for ([_]zap.scope.ScopeId{ 1, 2, 3 }) |scope_id| {
+            try reference_meta.scopes.add(allocator, scope_id);
+        }
+        const reference = try allocator.create(ast.Expr);
+        reference.* = .{ .var_ref = .{ .meta = reference_meta, .name = binding_name } };
+        const recollect_program = try makeP4J2FunctionProgram(
+            allocator,
+            &interner,
+            "ManifestAmbiguity",
+            "entry",
+            reference,
+        );
+        const surface_program = if (replaces_function)
+            try makeP4J2FunctionProgram(
+                allocator,
+                &interner,
+                "ManifestAmbiguity",
+                "entry",
+                try makeP4J2IntLiteralExpr(allocator, 0),
+            )
+        else
+            try makeP4J2EmptyStructProgram(allocator, &interner, "ManifestAmbiguity");
+        var context = try makeP4J2CollectedContext(
+            allocator,
+            &interner,
+            &surface_program,
+            &recollect_program,
+            "ManifestAmbiguity",
+        );
+        const struct_scope = context.collector.graph.findStructScope(recollect_program.structs[0].name).?;
+        const definition_spans = [_]ast.SourceSpan{
+            .{ .start = 6, .end = 15, .line = 1, .col = 7, .source_id = 0 },
+            .{ .start = 23, .end = 32, .line = 2, .col = 8, .source_id = 0 },
+        };
+        for ([_][]const zap.scope.ScopeId{ &.{ 1, 2 }, &.{3} }, definition_spans) |scope_ids, definition_span| {
+            var binding_scopes = zap.scope.ScopeSet.empty;
+            for (scope_ids) |scope_id| try binding_scopes.add(allocator, scope_id);
+            _ = try context.collector.graph.createBindingWithScopes(
+                binding_name,
+                struct_scope,
+                .variable,
+                definition_span,
+                binding_scopes,
+            );
+        }
+
+        var pipeline = Pipeline.init(allocator, &context, .{ .show_progress = false }, 0, 0);
+        try std.testing.expectError(
+            error.CollectFailed,
+            pipeline.runReCollectFunctions(&context.merged_program),
+        );
+        try std.testing.expectEqual(@as(usize, 1), context.diag_engine.errorCount());
+        try std.testing.expectEqualStrings(
+            "ambiguous reference to `authority`: eligible bindings have incomparable scope sets",
+            context.diag_engine.diagnostics.items[0].message,
+        );
+        try std.testing.expectEqual(reference_meta.span, context.diag_engine.diagnostics.items[0].span);
+
+        const diagnostic = context.diag_engine.diagnostics.items[0];
+        try std.testing.expectEqual(@as(usize, 2), diagnostic.related_spans.len);
+        try std.testing.expectEqual(definition_spans[0], diagnostic.related_spans[0].span);
+        try std.testing.expectEqual(definition_spans[1], diagnostic.related_spans[1].span);
+        try std.testing.expectEqualDeep(inner_expansion, diagnostic.expansion.?.*);
+        try std.testing.expectEqual(.name, diagnostic.domain);
+
+        var captured: std.ArrayListUnmanaged(u8) = .empty;
+        const previous_capture = zap.diagnostics.installStderrCapture(.{
+            .list = &captured,
+            .allocator = allocator,
+        });
+        defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+        const source_units = [_]SourceUnit{
+            .{ .file_path = "lib/macro_defs.zap", .source = "first authority\nsecond authority\nreference authority\n" },
+            .{ .file_path = "lib/caller.zap", .source = "outer_macro()\ninner_macro()\n" },
+        };
+        try emitDiagnosticsFromUnits(allocator, &context.diag_engine, &source_units);
+        for ([_][]const u8{
+            "lib/macro_defs.zap:1:7",
+            "lib/macro_defs.zap:2:8",
+            "lib/macro_defs.zap:3:11",
+            "in expansion of macro `inner_macro` (lib/caller.zap:2:1)",
+            "in expansion of macro `outer_macro` (lib/caller.zap:1:1)",
+        }) |expected_context| {
+            try std.testing.expect(std.mem.indexOf(u8, captured.items, expected_context) != null);
+        }
+    }
 }
 
 test "P4J2: Kernel collection OOM propagates instead of being swallowed" {

@@ -15,7 +15,11 @@ pub const TypeId = u32;
 pub const HygienicResolution = union(enum) {
     resolved: BindingId,
     absent,
-    ambiguous,
+    /// A maximal eligible candidate witnessing the conflict, never a
+    /// resolved binding. Error reporting retrieves its competing definition
+    /// with findBindingOutsideScopes. Keep the same scalar payload as the
+    /// success case so diagnostics do not enlarge every valid lookup result.
+    ambiguous: BindingId,
 };
 
 pub const PatternOccurrence = union(enum) {
@@ -41,10 +45,10 @@ pub const FamilyKey = struct {
 // their original scope set while identifiers introduced by the macro
 // pick up the macro-use scope.
 //
-// Resolution: among bindings with the same name, pick the binding
-// whose scope set is the largest subset of the reference's scope
-// set. This is what discriminates between user-supplied `tmp` and
-// macro-introduced `tmp` in the canonical swap-macro example.
+// Resolution: among eligible same-named bindings, the winning scope
+// set must include every other candidate's set. Cardinality alone
+// cannot order incomparable sets. This distinguishes user-supplied
+// `tmp` from macro-introduced `tmp` in the canonical swap example.
 //
 // Representation: sorted ArrayListUnmanaged. Sets are tiny in
 // practice (fewer than 8 scopes for typical identifiers); a sorted
@@ -1167,96 +1171,94 @@ pub const ScopeGraph = struct {
         return null;
     }
 
-    /// Flatt-2016 hygiene resolution. Among the bindings with the given
-    /// `name` that are lexically visible at `scope_id`, considers only
-    /// those whose `scopes` field is a subset
-    /// of the reference's `scopes`. Returns the one whose set is
-    /// strictly the largest (most-specific match wins). When two or
-    /// more candidate bindings tie at the maximum size, carry
-    /// *different* sets, and neither dominates the other, the result is
-    /// `null` — the contract is
-    /// "no decision" rather than an error code, so the caller (the
-    /// resolver/diagnostics pass) can attach a descriptive ambiguity
-    /// diagnostic with the relevant spans. Candidates tied at the
-    /// maximum size with the *same* set are not a conflict at all; see
-    /// the shadowing note in the loop. Returns `null` when no
-    /// binding's `scopes` is a subset of the reference set, including
-    /// the simple "no binding with this name" case.
+    /// Resolve an eligible binding whose scope set includes every other
+    /// eligible candidate's set. Candidates must be lexically visible and
+    /// carry a nonempty subset of the reference's scopes. Incomparable sets
+    /// are ambiguous even when their cardinalities differ.
     ///
-    /// This sits alongside `resolveBinding` rather than replacing it;
-    /// non-hygiene callsites continue to use the lexical chain
-    /// resolver while hygiene-aware passes consult this one.
+    /// Bindings with the same winning set retain source-order shadowing:
+    /// the most recently collected binding wins. Absence and ambiguity stay
+    /// distinct so callers only fall back lexically after genuine absence.
     pub fn resolveBindingByScopesStrict(
         self: *const ScopeGraph,
         scope_id: ScopeId,
         reference_scopes: ScopeSet,
         name: ast.StringId,
     ) HygienicResolution {
-        var best: ?BindingId = null;
-        var best_scopes: ScopeSet = .empty;
-        var best_len: usize = 0;
-        var tied: bool = false;
-        for (self.bindings.items) |binding| {
-            if (binding.name != name) continue;
-            if (self.scopeChainRetired(binding.scope_id)) continue;
-            // An empty scope set carries no hygiene claim: such bindings
-            // are plain source and resolve ONLY through the lexical chain.
-            // Admitting them here would make every same-named source
-            // binding graph-wide a tied candidate for any stamped
-            // reference — and a lone one anywhere in the graph would even
-            // win outright, capturing the reference across struct
-            // boundaries.
-            if (binding.scopes.isEmpty()) continue;
-            // The same hazard, one step subtler: a binding that DOES carry
-            // scopes is still only a candidate where it is lexically
-            // visible. Two sibling macro expansions each binding the same
-            // caller-supplied name produce two scope-carrying bindings in
-            // unrelated scopes, and either can be a subset of the other's
-            // reference set — so an unrestricted scan resolves a reference
-            // into the sibling's binding, or ties and fails closed. Scope
-            // sets refine a lexical candidate set; they never widen it.
-            if (!self.scopeEncloses(binding.scope_id, scope_id)) continue;
-            if (!binding.scopes.subsetOf(reference_scopes)) continue;
-            const candidate_len = binding.scopes.len();
-            if (best == null or candidate_len > best_len) {
-                best = binding.id;
-                best_scopes = binding.scopes;
-                best_len = candidate_len;
-                tied = false;
-            } else if (candidate_len == best_len) {
-                // Equal sizes reduce one-way inclusion to set equality, so
-                // `subsetOf` already answers "is this the same hygiene
-                // claim?" and no separate equality predicate is warranted.
-                //
-                // Two bindings making the SAME claim are one hygiene
-                // identity, and hygiene has nothing left to say about
-                // them: which one a reference names is ordinary lexical
-                // shadowing. `x = 1; x = x + 1` registers two bindings of
-                // one name in one scope — assignment creates no scope —
-                // stamped by one expansion, so treating that as a
-                // conflict makes every rebinding chain unresolvable.
-                // Bindings are appended in collection order and resolved
-                // during the source-order walk, so the candidates that
-                // exist here are exactly those preceding the reference
-                // and the last one seen is the most recent. That is the
-                // same winner `resolveBinding` picks, whose per-scope
-                // name map already keeps only the latest binding.
-                //
-                // `tied` is deliberately NOT cleared: a rival claim seen
-                // earlier in the scan conflicts with the whole shadowing
-                // chain, not merely with the member that happened to hold
-                // `best` at the time.
-                if (binding.scopes.subsetOf(best_scopes)) {
-                    best = binding.id;
-                    best_scopes = binding.scopes;
-                } else {
-                    tied = true;
+        var largest_binding: ?BindingId = null;
+        var largest_scopes = ScopeSet.empty;
+        var needs_inclusion_proof = false;
+        for (self.bindings.items) |*binding| {
+            if (!self.bindingMatchesHygienicReference(binding, scope_id, reference_scopes, name)) continue;
+            // A greatest set, if one exists, has maximum cardinality.
+            // Choose the last maximum so equal-set rebinding keeps the
+            // source-order winner. Until incomparable sets appear, the
+            // selected set provably includes every candidate seen so far.
+            if (binding.scopes.len() >= largest_scopes.len()) {
+                if (!needs_inclusion_proof and !largest_scopes.subsetOf(binding.scopes)) {
+                    needs_inclusion_proof = true;
                 }
+                largest_binding = binding.id;
+                largest_scopes = binding.scopes;
+            } else if (!needs_inclusion_proof and !binding.scopes.subsetOf(largest_scopes)) {
+                needs_inclusion_proof = true;
             }
         }
-        if (tied) return .ambiguous;
-        if (best) |binding_id| return .{ .resolved = binding_id };
-        return .absent;
+        const binding_id = largest_binding orelse return .absent;
+
+        // Nested sets need only the first scan. After incomparable sets,
+        // a later candidate may dominate all of them; prove that before
+        // resolving. Equality with the reference set is itself sufficient
+        // proof because every eligible candidate is its subset.
+        if (needs_inclusion_proof and largest_scopes.len() < reference_scopes.len()) {
+            if (self.findBindingOutsideScopes(scope_id, reference_scopes, name, largest_scopes) != null) {
+                return .{ .ambiguous = binding_id };
+            }
+        }
+        return .{ .resolved = binding_id };
+    }
+
+    /// Find a greatest-cardinality eligible binding not included in the
+    /// candidate's scope set, choosing the latest equal-set definition.
+    /// Resolution uses this inclusion proof; diagnostics reuse it to name
+    /// the competing definition only after resolution has failed.
+    pub fn findBindingOutsideScopes(
+        self: *const ScopeGraph,
+        scope_id: ScopeId,
+        reference_scopes: ScopeSet,
+        name: ast.StringId,
+        candidate_scopes: ScopeSet,
+    ) ?BindingId {
+        var conflicting_binding: ?BindingId = null;
+        var conflicting_scope_count: usize = 0;
+        for (self.bindings.items) |*binding| {
+            if (binding.name != name or binding.scopes.subsetOf(candidate_scopes)) continue;
+            if (self.bindingMatchesHygienicReference(binding, scope_id, reference_scopes, name) and
+                binding.scopes.len() >= conflicting_scope_count)
+            {
+                conflicting_binding = binding.id;
+                conflicting_scope_count = binding.scopes.len();
+            }
+        }
+        return conflicting_binding;
+    }
+
+    /// Keep candidate selection and the inclusion proof on the same
+    /// eligibility contract. Empty marks belong to lexical resolution;
+    /// nonempty marks refine lexical visibility without widening it to
+    /// sibling expansions or retired scopes.
+    fn bindingMatchesHygienicReference(
+        self: *const ScopeGraph,
+        binding: *const Binding,
+        scope_id: ScopeId,
+        reference_scopes: ScopeSet,
+        name: ast.StringId,
+    ) bool {
+        return binding.name == name and
+            !binding.scopes.isEmpty() and
+            !self.scopeChainRetired(binding.scope_id) and
+            self.scopeEncloses(binding.scope_id, scope_id) and
+            binding.scopes.subsetOf(reference_scopes);
     }
 
     pub fn resolveBindingByScopes(
@@ -1286,7 +1288,7 @@ pub const ScopeGraph = struct {
 
         return switch (self.resolveBindingByScopesStrict(scope_id, reference_scopes, name)) {
             .resolved => |binding_id| .{ .resolved = binding_id },
-            .ambiguous => .ambiguous,
+            .ambiguous => |ambiguity| .{ .ambiguous = ambiguity },
             .absent => if (self.resolveBinding(scope_id, name)) |binding_id|
                 .{ .resolved = binding_id }
             else
@@ -2365,10 +2367,7 @@ test "resolveBindingByScopes shadows between bindings that make the same hygiene
     try wide_reference.add(alloc, 2);
     try wide_reference.add(alloc, 3);
 
-    try std.testing.expectEqual(
-        HygienicResolution.ambiguous,
-        graph.resolveBindingByScopesStrict(body_scope, wide_reference, name),
-    );
+    try std.testing.expect(graph.resolveBindingByScopesStrict(body_scope, wide_reference, name) == .ambiguous);
 }
 
 test "resolveBindingByScopes returns null when no binding matches name" {
@@ -2459,6 +2458,133 @@ test "resolveBindingByScopes returns null on ambiguity (tied maximal subsets)" {
     try std.testing.expectEqual(@as(?BindingId, null), graph.resolveBindingByScopes(0, ref_scopes, name));
 }
 
+test "P1-03-05 hygiene rejects incomparable scope sets of different sizes" {
+    const allocator = std.testing.allocator;
+    const binding_name: ast.StringId = 83;
+    const candidate_orders = [_][2][]const ScopeId{
+        .{ &.{ 1, 2 }, &.{3} },
+        .{ &.{3}, &.{ 1, 2 } },
+    };
+
+    for (candidate_orders) |candidate_order| {
+        var graph = try ScopeGraph.init(allocator);
+        defer graph.deinit();
+        const body_scope = try graph.createScope(graph.prelude_scope, .block);
+        const lexical_binding = try graph.createBinding(
+            binding_name,
+            body_scope,
+            .variable,
+            .{ .start = 0, .end = 1 },
+        );
+
+        for (candidate_order) |scope_ids| {
+            var binding_scopes = ScopeSet.empty;
+            defer binding_scopes.deinit(allocator);
+            for (scope_ids) |scope_id| try binding_scopes.add(allocator, scope_id);
+            _ = try testAppendBindingWithScopes(&graph, binding_name, body_scope, binding_scopes);
+        }
+
+        var reference_scopes = ScopeSet.empty;
+        defer reference_scopes.deinit(allocator);
+        for ([_]ScopeId{ 1, 2, 3 }) |scope_id| try reference_scopes.add(allocator, scope_id);
+
+        try std.testing.expectEqual(
+            @as(?BindingId, lexical_binding),
+            graph.resolveBinding(body_scope, binding_name),
+        );
+        try std.testing.expect(graph.resolveBindingByScopesStrict(body_scope, reference_scopes, binding_name) == .ambiguous);
+        try std.testing.expect(graph.resolveBindingHygienicStrict(body_scope, binding_name, reference_scopes) == .ambiguous);
+        try std.testing.expectEqual(
+            @as(?BindingId, null),
+            graph.resolveBindingHygienic(body_scope, binding_name, reference_scopes),
+        );
+    }
+}
+
+test "P1-03-05 hygiene agrees with a finite scope inclusion oracle" {
+    const allocator = std.testing.allocator;
+    const binding_name: ast.StringId = 84;
+
+    // All ordered triples over three scope tokens include unequal-size
+    // rivals, later dominating candidates, and equal-set shadowing. The
+    // bitmask oracle is independent of ScopeSet's sorted representation:
+    // a winner must contain the union of every eligible candidate's set.
+    for (1..8) |first_mask| {
+        for (1..8) |second_mask| {
+            for (1..8) |third_mask| {
+                var graph = try ScopeGraph.init(allocator);
+                defer graph.deinit();
+                const body_scope = try graph.createScope(graph.prelude_scope, .block);
+                const candidate_masks = [_]usize{ first_mask, second_mask, third_mask };
+                const required_mask = first_mask | second_mask | third_mask;
+                var expected_binding: ?BindingId = null;
+                var candidate_bindings: [3]BindingId = undefined;
+
+                for (candidate_masks, &candidate_bindings) |candidate_mask, *candidate_binding| {
+                    var binding_scopes = ScopeSet.empty;
+                    defer binding_scopes.deinit(allocator);
+                    for (0..3) |token_index| {
+                        if (candidate_mask & (@as(usize, 1) << @intCast(token_index)) != 0) {
+                            try binding_scopes.add(allocator, @intCast(token_index + 1));
+                        }
+                    }
+                    const binding_id = try testAppendBindingWithScopes(
+                        &graph,
+                        binding_name,
+                        body_scope,
+                        binding_scopes,
+                    );
+                    candidate_binding.* = binding_id;
+                    if (candidate_mask == required_mask) expected_binding = binding_id;
+                }
+
+                var reference_scopes = ScopeSet.empty;
+                defer reference_scopes.deinit(allocator);
+                for ([_]ScopeId{ 1, 2, 3 }) |scope_id| try reference_scopes.add(allocator, scope_id);
+                // An extra reference mark prevents an exact-set shortcut,
+                // exercising the inclusion proof when a later candidate
+                // resolves an earlier conflict without matching the full
+                // reference set. Eligibility and the oracle stay unchanged.
+                for (0..2) |reference_variant| {
+                    if (reference_variant == 1) try reference_scopes.add(allocator, 4);
+                    const result = graph.resolveBindingByScopesStrict(body_scope, reference_scopes, binding_name);
+                    if (expected_binding) |expected| {
+                        try std.testing.expectEqual(HygienicResolution{ .resolved = expected }, result);
+                    } else switch (result) {
+                        .ambiguous => |candidate| {
+                            const conflicting = graph.findBindingOutsideScopes(
+                                body_scope,
+                                reference_scopes,
+                                binding_name,
+                                graph.bindings.items[candidate].scopes,
+                            ).?;
+                            // Check the witness independently with bitmasks:
+                            // both sides must be incomparable, maximal, and
+                            // the latest binding of their respective set.
+                            for ([_]BindingId{ candidate, conflicting }) |witness| {
+                                const witness_index = std.mem.indexOfScalar(BindingId, &candidate_bindings, witness).?;
+                                const witness_mask = candidate_masks[witness_index];
+                                for (candidate_masks, 0..) |candidate_mask, candidate_index| {
+                                    if (candidate_mask == witness_mask) {
+                                        try std.testing.expect(candidate_index <= witness_index);
+                                    } else {
+                                        try std.testing.expect(witness_mask & candidate_mask != witness_mask);
+                                    }
+                                }
+                            }
+                            const first_mask_value = candidate_masks[std.mem.indexOfScalar(BindingId, &candidate_bindings, candidate).?];
+                            const second_mask_value = candidate_masks[std.mem.indexOfScalar(BindingId, &candidate_bindings, conflicting).?];
+                            try std.testing.expect(first_mask_value & second_mask_value != first_mask_value);
+                            try std.testing.expect(first_mask_value & second_mask_value != second_mask_value);
+                        },
+                        else => return error.ExpectedAmbiguousBinding,
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "resolveBindingByScopes ignores bindings whose scopes are NOT a subset of the reference" {
     const alloc = std.testing.allocator;
     var graph = try ScopeGraph.init(alloc);
@@ -2542,10 +2668,7 @@ test "P0-07 scope identity substrate distinguishes resolved absent and ambiguous
     try second_scopes.add(allocator, 2);
     _ = try testAppendBindingWithScopes(&graph, name, 0, second_scopes);
 
-    try std.testing.expectEqual(
-        HygienicResolution.ambiguous,
-        graph.resolveBindingByScopesStrict(0, reference_scopes, name),
-    );
+    try std.testing.expect(graph.resolveBindingByScopesStrict(0, reference_scopes, name) == .ambiguous);
 }
 
 test "P0-07 scope identity substrate falls back lexically only after genuine hygiene absence" {
@@ -2605,10 +2728,7 @@ test "P0-07 scope identity substrate never falls back lexically after hygiene am
         @as(?BindingId, lexical_binding),
         graph.resolveBinding(function_scope, name),
     );
-    try std.testing.expectEqual(
-        HygienicResolution.ambiguous,
-        graph.resolveBindingHygienicStrict(function_scope, name, reference_scopes),
-    );
+    try std.testing.expect(graph.resolveBindingHygienicStrict(function_scope, name, reference_scopes) == .ambiguous);
     try std.testing.expectEqual(
         @as(?BindingId, null),
         graph.resolveBindingHygienic(function_scope, name, reference_scopes),

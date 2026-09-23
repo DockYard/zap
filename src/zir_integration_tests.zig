@@ -215,7 +215,7 @@ fn expectCompileFails(source: []const u8) !void {
 }
 
 fn expectCompileFailsWithDiagnostic(source: []const u8, expected_diagnostic: []const u8) !void {
-    try expectCompileFailsWithDiagnosticGated(source, expected_diagnostic, false, false);
+    try expectCompileFailsWithDiagnosticGated(source, &.{expected_diagnostic}, false, false);
 }
 
 /// Variant of `expectCompileFailsWithDiagnostic` whose synthesized
@@ -225,7 +225,7 @@ fn expectCompileFailsWithDiagnostic(source: []const u8, expected_diagnostic: []c
 /// `--zap-lib-dir` (the exe-relative stdlib copy under `zig-out/` has
 /// no sibling `src/runtime/concurrency`).
 fn expectGatedCompileFailsWithDiagnostic(source: []const u8, expected_diagnostic: []const u8) !void {
-    try expectCompileFailsWithDiagnosticGated(source, expected_diagnostic, true, true);
+    try expectCompileFailsWithDiagnosticGated(source, &.{expected_diagnostic}, true, true);
 }
 
 /// Variant for a gate-OFF build that still references `Process.*`: the
@@ -234,12 +234,12 @@ fn expectGatedCompileFailsWithDiagnostic(source: []const u8, expected_diagnostic
 /// via `--zap-lib-dir` so the `Process` stdlib module resolves (the gate
 /// error must come from the comptime gate, not a missing-module error).
 fn expectGateOffConcurrencyCompileFailsWithDiagnostic(source: []const u8, expected_diagnostic: []const u8) !void {
-    try expectCompileFailsWithDiagnosticGated(source, expected_diagnostic, false, true);
+    try expectCompileFailsWithDiagnosticGated(source, &.{expected_diagnostic}, false, true);
 }
 
 fn expectCompileFailsWithDiagnosticGated(
     source: []const u8,
-    expected_diagnostic: []const u8,
+    expected_diagnostics: []const []const u8,
     runtime_concurrency: bool,
     pin_repo_lib_dir: bool,
 ) !void {
@@ -336,12 +336,14 @@ fn expectCompileFailsWithDiagnosticGated(
         return error.Unexpected;
     }
 
-    if (std.mem.indexOf(u8, compile_result.stderr, expected_diagnostic) == null) {
-        std.debug.print(
-            "\n=== MISSING EXPECTED DIAGNOSTIC ===\nexpected substring: {s}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
-            .{ expected_diagnostic, compile_result.stdout, compile_result.stderr },
-        );
-        return error.Unexpected;
+    for (expected_diagnostics) |expected_diagnostic| {
+        if (std.mem.indexOf(u8, compile_result.stderr, expected_diagnostic) == null) {
+            std.debug.print(
+                "\n=== MISSING EXPECTED DIAGNOSTIC ===\nexpected substring: {s}\n=== stdout ===\n{s}\n=== stderr ===\n{s}\n",
+                .{ expected_diagnostic, compile_result.stdout, compile_result.stderr },
+            );
+            return error.Unexpected;
+        }
     }
 }
 
@@ -8911,6 +8913,80 @@ test "P0-03: the mutation seam's bounds decision dominates every element access 
         \\}
     ;
     try p003ExpectIndexBoundsDominance(source, "57005\n", "ReleaseFast");
+}
+
+const INCOMPARABLE_SCOPE_REFERENCE_MACRO =
+    \\  pub macro ambiguous_reference() -> Expr {
+    \\    # Extract raw metadata scalars from syntax wrappers.
+    \\    larger_template = quote { authority }
+    \\    other_template = quote { authority }
+    \\    reference_template = quote { authority }
+    \\    authority_name = elem(larger_template, 0)
+    \\    scope_metadata_key = elem(quote { scopes }, 0)
+    \\    identifier_context = elem(larger_template, 2)
+    \\    first_mark = elem(100001, 0)
+    \\    second_mark = elem(100002, 0)
+    \\    third_mark = elem(100003, 0)
+    \\    larger_scope_binding = tuple(authority_name, list_concat(elem(larger_template, 1), [tuple(scope_metadata_key, [first_mark, second_mark])]), identifier_context)
+    \\    other_scope_binding = tuple(authority_name, list_concat(elem(other_template, 1), [tuple(scope_metadata_key, [third_mark])]), identifier_context)
+    \\    reference = tuple(authority_name, list_concat(elem(reference_template, 1), [tuple(scope_metadata_key, [first_mark, second_mark, third_mark])]), identifier_context)
+    \\    larger_assignment = make_call("=", [larger_scope_binding, 11])
+    \\    other_assignment = make_call("=", [other_scope_binding, 22])
+    \\    make_call("__block__", [larger_assignment, other_assignment, reference])
+    \\  }
+;
+
+test "P1-03-05: incomparable macro scopes do not resolve by cardinality" {
+    try expectCompileFailsWithDiagnosticGated(
+        "pub struct TestProg {\n" ++ INCOMPARABLE_SCOPE_REFERENCE_MACRO ++ "\n" ++
+            \\  pub fn main() -> u8 {
+            \\    selected = ambiguous_reference()
+            \\    case selected {
+            \\      11 -> 0
+            \\      _ -> 1
+            \\    }
+            \\  }
+            \\}
+        ,
+        &.{
+            "ambiguous reference to `authority`",
+            "candidate binding defined here",
+            "test_prog.zap:4:31)",
+            "incomparable binding defined here",
+            "test_prog.zap:5:30)",
+            "in expansion of macro `ambiguous_reference`",
+            "test_prog.zap:21:16)",
+        },
+        false,
+        false,
+    );
+}
+
+test "P1-03-05: ambiguous local references cannot select a same-named function" {
+    try expectCompileFailsWithDiagnosticGated(
+        "pub struct TestProg {\n" ++ INCOMPARABLE_SCOPE_REFERENCE_MACRO ++ "\n" ++
+            \\  fn authority() -> u8 {
+            \\    0
+            \\  }
+            \\
+            \\  pub fn main() -> u8 {
+            \\    selected = ambiguous_reference()
+            \\    selected()
+            \\  }
+            \\}
+        ,
+        &.{
+            "ambiguous reference to `authority`",
+            "candidate binding defined here",
+            "test_prog.zap:4:31)",
+            "incomparable binding defined here",
+            "test_prog.zap:5:30)",
+            "in expansion of macro `ambiguous_reference`",
+            "test_prog.zap:25:16)",
+        },
+        false,
+        false,
+    );
 }
 
 // ============================================================

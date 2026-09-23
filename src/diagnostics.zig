@@ -446,6 +446,10 @@ pub const DiagnosticEngine = struct {
 
     allocator: std.mem.Allocator,
     diagnostics: std.ArrayList(Diagnostic),
+    /// Reported payloads outlive the pass or cache artifact that produced
+    /// them. Empty engines allocate nothing; the arena is populated only
+    /// when a diagnostic is recorded.
+    payload_arena: std.heap.ArenaAllocator,
     source: ?[]const u8,
     file_path: ?[]const u8,
     sources: std.ArrayList(SourceFile),
@@ -473,6 +477,7 @@ pub const DiagnosticEngine = struct {
         return .{
             .allocator = allocator,
             .diagnostics = .empty,
+            .payload_arena = std.heap.ArenaAllocator.init(allocator),
             .source = null,
             .file_path = null,
             .sources = .empty,
@@ -491,6 +496,7 @@ pub const DiagnosticEngine = struct {
 
     pub fn deinit(self: *DiagnosticEngine) void {
         self.diagnostics.deinit(self.allocator);
+        self.payload_arena.deinit();
         self.sources.deinit(self.allocator);
     }
 
@@ -548,10 +554,62 @@ pub const DiagnosticEngine = struct {
         });
     }
 
+    /// Capture a diagnostic before its producer can release temporary AST
+    /// or error storage. Source files and the string interner are supplied
+    /// separately and must remain live through rendering.
     pub fn reportDiagnostic(self: *DiagnosticEngine, diag: Diagnostic) !void {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.mutex.unlock();
-        try self.diagnostics.append(self.allocator, diag);
+        try self.diagnostics.ensureUnusedCapacity(self.allocator, 1);
+        const owned = try cloneDiagnosticPayload(self.payload_arena.allocator(), diag);
+        self.diagnostics.appendAssumeCapacity(owned);
+    }
+
+    /// Follow the canonical record's fields so adding a borrowed field
+    /// cannot silently reintroduce a dangling diagnostic. The only linked
+    /// structure is the expansion chain; copy it iteratively, preserving
+    /// parent order without consuming the host stack.
+    fn cloneDiagnosticPayload(allocator: std.mem.Allocator, value: anytype) std.mem.Allocator.Error!@TypeOf(value) {
+        const Value = @TypeOf(value);
+        if (Value == *const ast.ExpansionInfo) {
+            var first: ?*ast.ExpansionInfo = null;
+            var previous: ?*ast.ExpansionInfo = null;
+            var current: ?*const ast.ExpansionInfo = value;
+            while (current) |frame| : (current = frame.parent) {
+                const owned = try allocator.create(ast.ExpansionInfo);
+                owned.* = frame.*;
+                owned.disappeared_uses = try cloneDiagnosticPayload(allocator, frame.disappeared_uses);
+                owned.disappeared_bindings = try cloneDiagnosticPayload(allocator, frame.disappeared_bindings);
+                owned.parent = null;
+                if (previous) |parent_link| {
+                    parent_link.parent = owned;
+                } else {
+                    first = owned;
+                }
+                previous = owned;
+            }
+            return first.?;
+        } else switch (@typeInfo(Value)) {
+            .pointer => |pointer| {
+                if (pointer.size != .slice) @compileError("diagnostic pointer requires an explicit ownership rule: " ++ @typeName(Value));
+                if (pointer.child == u8) return allocator.dupe(u8, value);
+                const owned = try allocator.alloc(pointer.child, value.len);
+                for (value, owned) |element, *owned_element| {
+                    owned_element.* = try cloneDiagnosticPayload(allocator, element);
+                }
+                return owned;
+            },
+            .optional => return if (value) |present| try cloneDiagnosticPayload(allocator, present) else null,
+            .@"struct" => |structure| {
+                var owned = value;
+                inline for (structure.fields) |field| {
+                    @field(owned, field.name) = try cloneDiagnosticPayload(allocator, @field(value, field.name));
+                }
+                return owned;
+            },
+            .int, .@"enum", .bool => return value,
+            else => @compileError("diagnostic field requires an explicit ownership rule: " ++ @typeName(Value)),
+        }
     }
 
     pub fn err(self: *DiagnosticEngine, message: []const u8, span: ast.SourceSpan) !void {
@@ -1866,6 +1924,88 @@ test "macro-expansion backtrace renders the expansion chain as frame lines" {
     const output = try engine.format(alloc);
     try std.testing.expect(std.mem.find(u8, output, "in expansion of macro `unless`") != null);
     try std.testing.expect(std.mem.find(u8, output, "m.zap:2:3") != null);
+}
+
+test "diagnostic engine owns reported payloads after producer storage is reused" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReportedDiagnosticOwnership, .{});
+}
+
+fn checkReportedDiagnosticOwnership(allocator: std.mem.Allocator) !void {
+    var engine = DiagnosticEngine.init(allocator);
+    defer engine.deinit();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    engine.setInterner(&interner);
+    const macro_name = try interner.intern("original_macro");
+    const other_macro_name = try interner.intern("reused_storage");
+    var text = "original".*;
+    const span = ast.SourceSpan{ .start = 0, .end = 8, .line = 1, .col = 1 };
+    var disappeared_uses = [_]ast.SourceSpan{span};
+    var disappeared_bindings = [_]ast.BindingRef{.{ .name = macro_name, .span = span, .scope_id = 0 }};
+    var parent = ast.ExpansionInfo{ .call_site = span, .macro_name = macro_name };
+    var expansion = ast.ExpansionInfo{
+        .call_site = span,
+        .macro_name = macro_name,
+        .parent = &parent,
+        .disappeared_uses = &disappeared_uses,
+        .disappeared_bindings = &disappeared_bindings,
+    };
+    var notes = [_]Diagnostic.Note{.{ .message = &text, .span = span }};
+    var related = [_]RelatedSpan{.{ .message = &text, .span = span }};
+    var fixits = [_]FixIt{.{ .span = span, .replacement = &text, .description = &text }};
+    var causes = [_]Cause{.{ .code = &text, .message = &text, .span = span }};
+    var machine_data = [_]MachineDatum{.{ .key = &text, .value = &text }};
+    try engine.reportDiagnostic(.{
+        .severity = .@"error",
+        .message = &text,
+        .span = span,
+        .notes = &notes,
+        .label = &text,
+        .secondary_spans = &.{.{ .span = span, .label = &text }},
+        .help = &text,
+        .suggestion = .{ .span = span, .replacement = &text, .description = &text },
+        .code = &text,
+        .related_spans = &related,
+        .fixits = &fixits,
+        .cause_chain = &causes,
+        .machine_data = &machine_data,
+        .expansion = &expansion,
+        .ice_pass = &text,
+    });
+
+    // A failed staged expansion destroys its artifact arena before the
+    // driver renders the queued diagnostic. Mutating still-live storage
+    // makes that ownership contract deterministic without reading freed
+    // memory in this regression.
+    @memset(&text, 'x');
+    notes[0].span = null;
+    related[0].span.line = 99;
+    fixits[0].span.line = 99;
+    causes[0].span = null;
+    machine_data[0].key = "replaced";
+    expansion.macro_name = other_macro_name;
+    parent.call_site.line = 99;
+    disappeared_uses[0].line = 99;
+    disappeared_bindings[0].name = other_macro_name;
+
+    const captured = engine.diagnostics.items[0];
+    try std.testing.expectEqualStrings("original", captured.message);
+    try std.testing.expectEqualStrings("original", captured.notes[0].message);
+    try std.testing.expectEqual(span, captured.notes[0].span.?);
+    try std.testing.expectEqual(span, captured.related_spans[0].span);
+    try std.testing.expectEqual(span, captured.fixits[0].span);
+    try std.testing.expectEqual(span, captured.cause_chain[0].span.?);
+    try std.testing.expectEqualStrings("original", captured.machine_data[0].key);
+    try std.testing.expectEqualStrings("original", captured.suggestion.?.replacement);
+    try std.testing.expectEqual(macro_name, captured.expansion.?.macro_name);
+    try std.testing.expectEqual(span, captured.expansion.?.parent.?.call_site);
+    try std.testing.expectEqual(span, captured.expansion.?.disappeared_uses[0]);
+    try std.testing.expectEqual(macro_name, captured.expansion.?.disappeared_bindings[0].name);
+    const output = try engine.format(allocator);
+    defer allocator.free(output);
+    try std.testing.expect(std.mem.indexOf(u8, output, "reused_storage") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "xxxxxxxx") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "in expansion of macro `original_macro`") != null);
 }
 
 test "diagnostic stderr sink: real-stderr emission defaults off under is_test" {

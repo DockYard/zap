@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const scope = @import("scope.zig");
+const diagnostics = @import("diagnostics.zig");
 
 const MAX_COLLECTOR_AST_WALK_NODES: usize = 1_000_000;
 const MAX_COLLECTOR_AST_WALK_DEPTH: usize = 1024;
@@ -181,10 +182,7 @@ pub const Collector = struct {
     /// occurrence-conflict invariant stays fully strict — a conflict there
     /// means two walks genuinely disagreed about the same generation.
     occurrence_refresh: bool = false,
-    pub const Error = struct {
-        message: []const u8,
-        span: ast.SourceSpan,
-    };
+    pub const Error = diagnostics.Diagnostic;
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -224,7 +222,12 @@ pub const Collector = struct {
     }
 
     fn addError(self: *Collector, message: []const u8, span: ast.SourceSpan) !void {
-        try self.errors.append(self.allocator, .{ .message = message, .span = span });
+        try self.errors.append(self.allocator, .{
+            .severity = .@"error",
+            .domain = .name,
+            .message = message,
+            .span = span,
+        });
     }
 
     fn enterAstWalkBudget(self: *Collector, budget: *CollectorAstWalkBudget, span: ast.SourceSpan) !void {
@@ -259,7 +262,7 @@ pub const Collector = struct {
             "{s} `{s}` cannot start with `_` — single-underscore names are reserved for intentionally-unused bindings; rename to `{s}` or, if this is a language hook, use `__{s}__`",
             .{ kind, text, text[1..], text[1..] },
         );
-        try self.errors.append(self.allocator, .{ .message = message, .span = span });
+        try self.addError(message, span);
         return true;
     }
 
@@ -287,7 +290,7 @@ pub const Collector = struct {
             "{s} `{s}` uses a compiler-generated helper namespace — names containing `__clause_` or starting with `__anon_fn_`, `__eta_`, `__closure_`, or `__comprehension_` are reserved for entities the compiler mints; rename the {s}",
             .{ kind, text, kind },
         );
-        try self.errors.append(self.allocator, .{ .message = message, .span = span });
+        try self.addError(message, span);
         return true;
     }
 
@@ -889,7 +892,7 @@ pub const Collector = struct {
                                 "`@requires` is no longer supported — compile-time capabilities are inferred from the macro body's call graph",
                                 .{},
                             );
-                            try self.errors.append(self.allocator, .{ .message = msg, .span = span });
+                            try self.addError(msg, span);
                         }
                     }
                 }
@@ -1736,7 +1739,8 @@ pub const Collector = struct {
                         pattern,
                         .{ .lexical_pin = binding_id },
                     ),
-                    .absent, .ambiguous => try self.addMissingPinError(pin),
+                    .absent => try self.addMissingPinError(pin),
+                    .ambiguous => |candidate| try self.addAmbiguousBindingError(pin.name, pin.meta, scope_id, candidate),
                 }
             },
             .tuple => |tuple_pattern| {
@@ -1977,6 +1981,46 @@ pub const Collector = struct {
         try self.addError(message, pin.meta.span);
     }
 
+    fn addAmbiguousBindingError(
+        self: *Collector,
+        name: ast.StringId,
+        meta: ast.NodeMeta,
+        scope_id: scope.ScopeId,
+        candidate: scope.BindingId,
+    ) !void {
+        const conflicting = self.graph.findBindingOutsideScopes(
+            scope_id,
+            meta.scopes,
+            name,
+            self.graph.bindings.items[candidate].scopes,
+        ).?;
+        const message = try std.fmt.allocPrint(
+            self.allocator,
+            "ambiguous reference to `{s}`: eligible bindings have incomparable scope sets",
+            .{self.interner.get(name)},
+        );
+        errdefer self.allocator.free(message);
+        const related_spans = try self.allocator.alloc(diagnostics.RelatedSpan, 2);
+        errdefer self.allocator.free(related_spans);
+        related_spans[0] = .{
+            .span = self.graph.bindings.items[candidate].span,
+            .message = "candidate binding defined here",
+        };
+        related_spans[1] = .{
+            .span = self.graph.bindings.items[conflicting].span,
+            .message = "incomparable binding defined here",
+        };
+        try self.errors.append(self.allocator, .{
+            .severity = .@"error",
+            .domain = .name,
+            .message = message,
+            .span = meta.span,
+            .related_spans = related_spans,
+            .expansion = meta.expansion,
+            .help = "use distinct identifiers or preserve each binding's lexical scope when constructing macro syntax",
+        });
+    }
+
     fn addMissingBinarySizeBindingError(
         self: *Collector,
         variable: *const ast.VarRef,
@@ -2016,16 +2060,17 @@ pub const Collector = struct {
                 // identity under sequential rebinding. References that do
                 // not name a lexical binding (function references, struct
                 // names) resolve absent and are legitimately unrecorded;
-                // ambiguity is a hygiene conflict that must not invent an
-                // identity, so it is left for the reference's consumer to
-                // reject.
+                // ambiguity must be rejected here so later consumers
+                // cannot reinterpret it as an absent local binding and
+                // select a same-named function or struct.
                 switch (self.graph.resolveBindingHygienicStrict(
                     parent_scope,
                     vr.name,
                     vr.meta.scopes,
                 )) {
                     .resolved => |binding_id| try self.recordReferenceOccurrenceCollected(expr, binding_id),
-                    .absent, .ambiguous => {},
+                    .absent => {},
+                    .ambiguous => |candidate| try self.addAmbiguousBindingError(vr.name, vr.meta, parent_scope, candidate),
                 }
             },
             .if_expr => |ie| {
@@ -2286,6 +2331,70 @@ const Parser = @import("parser.zig").Parser;
 
 fn makeCollectorTestMeta() ast.NodeMeta {
     return .{ .span = .{ .start = 0, .end = 1 } };
+}
+
+test "P1-03-05 hygiene collection rejects ambiguous references and pins" {
+    for ([_]bool{ false, true }) |is_pin| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var interner = ast.StringInterner.init(allocator);
+        defer interner.deinit();
+        const binding_name = try interner.intern("authority");
+        var collector = try Collector.init(allocator, &interner, null);
+        defer collector.deinit();
+        const body_scope = try collector.graph.createScope(collector.graph.prelude_scope, .block);
+
+        const definition_spans = [_]ast.SourceSpan{
+            .{ .start = 0, .end = 9, .line = 1, .col = 1, .source_id = 0 },
+            .{ .start = 20, .end = 29, .line = 3, .col = 1, .source_id = 0 },
+        };
+        for ([_][]const scope.ScopeId{ &.{ 1, 2 }, &.{3} }, definition_spans) |scope_ids, definition_span| {
+            var binding_scopes = scope.ScopeSet.empty;
+            defer binding_scopes.deinit(allocator);
+            for (scope_ids) |scope_id| try binding_scopes.add(allocator, scope_id);
+            _ = try collector.graph.createBindingWithScopes(
+                binding_name,
+                body_scope,
+                .variable,
+                definition_span,
+                binding_scopes,
+            );
+        }
+
+        const expansion = ast.ExpansionInfo{
+            .call_site = .{ .start = 0, .end = 10, .line = 1, .col = 1, .source_id = 1 },
+            .macro_name = try interner.intern("make_authority"),
+        };
+        var reference_meta = makeCollectorTestMeta();
+        reference_meta.span = .{ .start = 10, .end = 19 };
+        reference_meta.expansion = &expansion;
+        for ([_]scope.ScopeId{ 1, 2, 3 }) |scope_id| {
+            try reference_meta.scopes.add(allocator, scope_id);
+        }
+        if (is_pin) {
+            const pattern = ast.Pattern{ .pin = .{ .meta = reference_meta, .name = binding_name } };
+            var budget = CollectorAstWalkBudget{};
+            try collector.resolvePatternPinsBudgeted(&pattern, body_scope, &budget);
+            try std.testing.expectEqual(null, collector.graph.patternOccurrence(&pattern));
+        } else {
+            const reference = ast.Expr{ .var_ref = .{ .meta = reference_meta, .name = binding_name } };
+            try collector.collectExprScopes(&reference, body_scope);
+            try std.testing.expectEqual(null, collector.graph.referenceOccurrence(&reference));
+        }
+
+        try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+        try std.testing.expectEqualStrings(
+            "ambiguous reference to `authority`: eligible bindings have incomparable scope sets",
+            collector.errors.items[0].message,
+        );
+        try std.testing.expectEqual(reference_meta.span, collector.errors.items[0].span);
+        const diagnostic = collector.errors.items[0];
+        try std.testing.expectEqual(@as(usize, 2), diagnostic.related_spans.len);
+        try std.testing.expectEqual(definition_spans[0], diagnostic.related_spans[0].span);
+        try std.testing.expectEqual(definition_spans[1], diagnostic.related_spans[1].span);
+        try std.testing.expectEqual(&expansion, diagnostic.expansion);
+    }
 }
 
 fn makeCollectorDeepParenPattern(

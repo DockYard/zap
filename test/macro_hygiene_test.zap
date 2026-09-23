@@ -31,6 +31,36 @@ pub struct MacroHygieneTest {
     }
   }
 
+  # Construct syntax through the public macro value representation. The
+  # first two authority bindings have incomparable scope sets. A later
+  # binding includes both sets, so it resolves the reference unambiguously.
+  # Rebinding that same set must still preserve sequential shadowing.
+  pub macro dominating_scope_reference() -> Expr {
+    # Extract raw metadata scalars from syntax wrappers.
+    identifier_template = quote { authority }
+    authority_name = elem(identifier_template, 0)
+    identifier_metadata = elem(identifier_template, 1)
+    scope_metadata_key = elem(quote { scopes }, 0)
+    identifier_context = elem(identifier_template, 2)
+    first_mark = elem(100001, 0)
+    second_mark = elem(100002, 0)
+    third_mark = elem(100003, 0)
+    larger_scope_binding = tuple(authority_name, list_concat(identifier_metadata, [tuple(scope_metadata_key, [first_mark, second_mark])]), identifier_context)
+    other_scope_binding = tuple(authority_name, list_concat(identifier_metadata, [tuple(scope_metadata_key, [third_mark])]), identifier_context)
+    union_scope_binding = tuple(authority_name, list_concat(identifier_metadata, [tuple(scope_metadata_key, [first_mark, second_mark, third_mark])]), identifier_context)
+    larger_assignment = make_call("=", [larger_scope_binding, 11])
+    other_assignment = make_call("=", [other_scope_binding, 22])
+    union_assignment = make_call("=", [union_scope_binding, 33])
+    shadowing_assignment = make_call("=", [union_scope_binding, 44])
+    make_call("__block__", [larger_assignment, other_assignment, union_assignment, shadowing_assignment, union_scope_binding])
+  }
+
+  describe("scope-set inclusion after incomparable bindings") {
+    test("a later superset resolves the reference and preserves equal-set shadowing") {
+      assert(dominating_scope_reference() == 44)
+    }
+  }
+
   describe("a macro-introduced pin with no caller-site binding of the same name") {
     test("denies a value unequal to the macro's own binding") {
       assert(gate_without_caller_collision(99) == :macro_deny)
