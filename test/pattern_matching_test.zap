@@ -579,6 +579,26 @@ pub struct PatternMatchingTest {
     }
   }
 
+  describe("a row selected after an earlier row fails binds its own variables") {
+    # The pattern compiler bound a stripped column's variable for the FIRST
+    # row only, so a row selected after an earlier row failed a later column
+    # lost its own bindings (and did not compile).
+    test("a later row's first-column binding survives the earlier row's literal") {
+      assert(later_row_first_column(7, 1) == 7)
+      assert(later_row_first_column(7, 2) == 9)
+    }
+
+    test("a later row's binding survives a literal switch on its own column") {
+      assert(later_row_second_column(3, 1) == 103)
+      assert(later_row_second_column(3, 5) == 8)
+    }
+
+    test("a later function clause keeps its own bindings") {
+      assert(later_clause({7, 1}) == 7)
+      assert(later_clause({7, 2}) == 9)
+    }
+  }
+
   describe("pin as a map-pattern value (P0-07 INV-6)") {
     # A pin in map-value position compares the value at the key against
     # the resolved lexical binding. Compile-red pre-fix (DEFECT-B).
@@ -1443,5 +1463,27 @@ pub struct PatternMatchingTest {
       Result.Ok(1) -> :deny
       _ -> :allow
     }
+  }
+
+  fn later_row_first_column(left :: i64, right :: i64) -> i64 {
+    case {left, right} {
+      {first, 1} -> first
+      {second, other} -> second + other
+    }
+  }
+
+  fn later_row_second_column(left :: i64, right :: i64) -> i64 {
+    case {left, right} {
+      {first, 1} -> first + 100
+      {_, other} -> left + other
+    }
+  }
+
+  fn later_clause({first, 1} :: {i64, i64}) -> i64 {
+    first
+  }
+
+  fn later_clause({second, other} :: {i64, i64}) -> i64 {
+    second + other
   }
 }

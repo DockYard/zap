@@ -8857,6 +8857,7 @@ pub const IrBuilder = struct {
                     .patterns = try pats.toOwnedSlice(self.allocator),
                     .body_index = @intCast(clause_idx),
                     .guard = clause.refinement,
+                    .pending_bindings = &.{},
                 });
             }
 
@@ -9126,6 +9127,7 @@ pub const IrBuilder = struct {
                     .patterns = try pats.toOwnedSlice(self.allocator),
                     .body_index = @intCast(clause_idx),
                     .guard = clause.refinement,
+                    .pending_bindings = &.{},
                 });
             }
 
@@ -13099,6 +13101,7 @@ pub const IrBuilder = struct {
                     .patterns = try pats.toOwnedSlice(self.allocator),
                     .body_index = @intCast(arm_idx),
                     .guard = arm.guard,
+                    .pending_bindings = &.{},
                 });
             }
 
@@ -23050,6 +23053,7 @@ test "IR records pattern matrix budget diagnostics with source span" {
         .patterns = &row_patterns,
         .body_index = 0,
         .guard = null,
+        .pending_bindings = &.{},
     }};
     const scrutinee_ids = [_]u32{0};
     var next_id: u32 = 1;

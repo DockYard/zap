@@ -1022,6 +1022,18 @@ pub const PatternRow = struct {
     patterns: []const ?*const MatchPattern,
     body_index: u32,
     guard: ?*const Expr,
+    /// Fresh bindings from columns a rule has already consumed, bound when
+    /// this row is selected (see `PendingBinding`).
+    pending_bindings: []const PendingBinding,
+};
+
+/// A fresh binding whose column a rule consumed before its row was
+/// selected. It is bound when the row is selected, on every path that
+/// selects it: a row other than the first is selected after an earlier row
+/// fails a later column or its guard, and must still see its own bindings.
+pub const PendingBinding = struct {
+    binding: PatternBinding,
+    scrutinee_id: u32,
 };
 
 pub const PatternMatrix = struct {
@@ -1289,7 +1301,9 @@ fn compilePatternMatrixWithBindings(
         } else {
             d.* = .{ .success = .{ .bindings = &.{}, .body_index = row.body_index } };
         }
-        return d;
+        // The row is selected: bind what its consumed columns held before
+        // its guard (which may read them) and its body.
+        return bindPendingThen(allocator, row.pending_bindings, d);
     }
 
     // Record every row's column-0 FRESH binding identity against this
@@ -1383,19 +1397,16 @@ fn stripColumnAndRecurse(
     next_id: *u32,
     bound_scrutinees: *BoundScrutinees,
 ) anyerror!*const Decision {
-    // Collect bindings from column 0 for first matching row
-    // Then strip column 0 and recurse
+    // Strip column 0 and recurse. Every row's fresh binding in the column
+    // stays pending until that row is selected: only one row wins, but
+    // which one depends on the columns and guards still to come.
     var new_rows = try allocator.alloc(PatternRow, matrix.rows.len);
     for (matrix.rows, 0..) |row, i| {
         const new_pats = if (row.patterns.len > 1)
             row.patterns[1..]
         else
             @as([]const ?*const MatchPattern, &.{});
-        new_rows[i] = .{
-            .patterns = new_pats,
-            .body_index = row.body_index,
-            .guard = row.guard,
-        };
+        new_rows[i] = try continueRow(allocator, row, new_pats, scrutinee_ids[0]);
     }
 
     const new_scrutinees = if (scrutinee_ids.len > 1)
@@ -1403,37 +1414,71 @@ fn stripColumnAndRecurse(
     else
         @as([]const u32, &.{});
 
-    // Check if column 0 first row has a bind pattern that needs to be recorded
-    const first_pat = if (matrix.rows[0].patterns.len > 0) matrix.rows[0].patterns[0] else null;
-    const sub_decision = try compilePatternMatrixWithBindings(allocator, .{
+    return compilePatternMatrixWithBindings(allocator, .{
         .rows = new_rows,
         .column_count = matrix.column_count - 1,
         .span = matrix.span,
     }, new_scrutinees, next_id, bound_scrutinees);
+}
 
-    if (first_pat != null and first_pat.?.* == .fresh_bind) {
-        // Emit storage only for the collector-classified fresh occurrence.
-        const binding = first_pat.?.fresh_bind;
-        const scrutinee_expr = try allocator.create(Expr);
-        scrutinee_expr.* = .{
-            .kind = .{ .scrutinee_get = scrutinee_ids[0] },
-            .type_id = types_mod.TypeStore.UNKNOWN,
-            .span = binding.span,
+/// The row that continues `row` once a rule has consumed its column 0, with
+/// `patterns` as its remaining columns. A fresh binding in the consumed
+/// column becomes a pending binding of the row (see `PendingBinding`).
+fn continueRow(
+    allocator: std.mem.Allocator,
+    row: PatternRow,
+    patterns: []const ?*const MatchPattern,
+    column_scrutinee_id: u32,
+) !PatternRow {
+    const head = if (row.patterns.len > 0) row.patterns[0] else null;
+    const pending_bindings = if (head != null and head.?.* == .fresh_bind) pending: {
+        const extended = try allocator.alloc(PendingBinding, row.pending_bindings.len + 1);
+        @memcpy(extended[0..row.pending_bindings.len], row.pending_bindings);
+        extended[row.pending_bindings.len] = .{
+            .binding = head.?.fresh_bind,
+            .scrutinee_id = column_scrutinee_id,
         };
-        const d = try allocator.create(Decision);
-        d.* = .{
+        break :pending extended;
+    } else row.pending_bindings;
+    return .{
+        .patterns = patterns,
+        .body_index = row.body_index,
+        .guard = row.guard,
+        .pending_bindings = pending_bindings,
+    };
+}
+
+/// `next`, preceded by a `.bind` node for each of a selected row's pending
+/// bindings, in the order their columns were consumed.
+fn bindPendingThen(
+    allocator: std.mem.Allocator,
+    pending_bindings: []const PendingBinding,
+    next: *const Decision,
+) !*const Decision {
+    var decision = next;
+    var index = pending_bindings.len;
+    while (index > 0) {
+        index -= 1;
+        const pending = pending_bindings[index];
+        const source = try allocator.create(Expr);
+        source.* = .{
+            .kind = .{ .scrutinee_get = pending.scrutinee_id },
+            .type_id = types_mod.TypeStore.UNKNOWN,
+            .span = pending.binding.span,
+        };
+        const bind = try allocator.create(Decision);
+        bind.* = .{
             .bind = .{
-                .binding_id = binding.binding_id,
-                .name = binding.name,
+                .binding_id = pending.binding.binding_id,
+                .name = pending.binding.name,
                 .local_index = 0, // resolved during IR lowering
-                .source = scrutinee_expr,
-                .next = sub_decision,
+                .source = source,
+                .next = decision,
             },
         };
-        return d;
+        decision = bind;
     }
-
-    return sub_decision;
+    return decision;
 }
 
 /// Whether the rule chosen for `constructor` leaves column 0 intact on the
@@ -1679,11 +1724,7 @@ fn compileTaggedVariantSwitch(
                 var new_pats: std.ArrayList(?*const MatchPattern) = .empty;
                 if (has_payload) try new_pats.append(allocator, null);
                 try new_pats.appendSlice(allocator, tail);
-                try sub_rows.append(allocator, .{
-                    .patterns = try new_pats.toOwnedSlice(allocator),
-                    .body_index = row.body_index,
-                    .guard = row.guard,
-                });
+                try sub_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
                 continue;
             }
             if (head.?.* != .tagged_variant_match) continue;
@@ -1694,11 +1735,7 @@ fn compileTaggedVariantSwitch(
                 try new_pats.append(allocator, tvm.payload);
             }
             try new_pats.appendSlice(allocator, tail);
-            try sub_rows.append(allocator, .{
-                .patterns = try new_pats.toOwnedSlice(allocator),
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+            try sub_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
         }
 
         var sub_scrutinees: std.ArrayList(u32) = .empty;
@@ -1823,11 +1860,7 @@ fn compileStructFields(
                 try new_pats.append(allocator, null);
             }
             try new_pats.appendSlice(allocator, tail);
-            try success_rows.append(allocator, .{
-                .patterns = try new_pats.toOwnedSlice(allocator),
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+            try success_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
             try failure_rows.append(allocator, row);
             continue;
         }
@@ -1850,11 +1883,7 @@ fn compileStructFields(
             try new_pats.append(allocator, matched);
         }
         try new_pats.appendSlice(allocator, tail);
-        try success_rows.append(allocator, .{
-            .patterns = try new_pats.toOwnedSlice(allocator),
-            .body_index = row.body_index,
-            .guard = row.guard,
-        });
+        try success_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
     }
 
     const success_decision = try compilePatternMatrixWithBindings(
@@ -1991,11 +2020,7 @@ fn compileMapFields(
             var new_pats: std.ArrayList(?*const MatchPattern) = .empty;
             for (keys.items) |_| try new_pats.append(allocator, null);
             try new_pats.appendSlice(allocator, tail);
-            try success_rows.append(allocator, .{
-                .patterns = try new_pats.toOwnedSlice(allocator),
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+            try success_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
             try failure_rows.append(allocator, row);
             continue;
         }
@@ -2018,11 +2043,7 @@ fn compileMapFields(
             try new_pats.append(allocator, matched);
         }
         try new_pats.appendSlice(allocator, tail);
-        try success_rows.append(allocator, .{
-            .patterns = try new_pats.toOwnedSlice(allocator),
-            .body_index = row.body_index,
-            .guard = row.guard,
-        });
+        try success_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
     }
 
     const success_decision = try compilePatternMatrixWithBindings(
@@ -2132,11 +2153,7 @@ fn compileLiteralSwitch(
             if (!literal_has_suffix) {
                 if (isWildcardPattern(pat) or is_this_literal) {
                     const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-                    try sub_rows.append(allocator, .{
-                        .patterns = new_pats,
-                        .body_index = row.body_index,
-                        .guard = row.guard,
-                    });
+                    try sub_rows.append(allocator, try continueRow(allocator, row, new_pats, scrutinee_ids[0]));
                 }
                 continue;
             }
@@ -2155,6 +2172,7 @@ fn compileLiteralSwitch(
                     .patterns = rewritten,
                     .body_index = row.body_index,
                     .guard = row.guard,
+                    .pending_bindings = row.pending_bindings,
                 });
             }
         }
@@ -2188,11 +2206,7 @@ fn compileLiteralSwitch(
                 try default_rows.append(allocator, row);
             } else {
                 const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-                try default_rows.append(allocator, .{
-                    .patterns = new_pats,
-                    .body_index = row.body_index,
-                    .guard = row.guard,
-                });
+                try default_rows.append(allocator, try continueRow(allocator, row, new_pats, scrutinee_ids[0]));
             }
         }
     }
@@ -2283,11 +2297,7 @@ fn compileAtomSwitch(
             if (!atom_has_suffix) {
                 if (isWildcardPattern(pat) or is_this_atom) {
                     const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-                    try sub_rows.append(allocator, .{
-                        .patterns = new_pats,
-                        .body_index = row.body_index,
-                        .guard = row.guard,
-                    });
+                    try sub_rows.append(allocator, try continueRow(allocator, row, new_pats, scrutinee_ids[0]));
                 }
                 continue;
             }
@@ -2304,6 +2314,7 @@ fn compileAtomSwitch(
                     .patterns = rewritten,
                     .body_index = row.body_index,
                     .guard = row.guard,
+                    .pending_bindings = row.pending_bindings,
                 });
             }
         }
@@ -2338,11 +2349,7 @@ fn compileAtomSwitch(
                 try default_rows.append(allocator, row);
             } else {
                 const new_pats = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-                try default_rows.append(allocator, .{
-                    .patterns = new_pats,
-                    .body_index = row.body_index,
-                    .guard = row.guard,
-                });
+                try default_rows.append(allocator, try continueRow(allocator, row, new_pats, scrutinee_ids[0]));
             }
         }
     }
@@ -2483,6 +2490,7 @@ fn compilePinGuard(
             .patterns = discharged,
             .body_index = row.body_index,
             .guard = row.guard,
+            .pending_bindings = row.pending_bindings,
         });
         // A discharged row with no surviving constraint matches
         // unconditionally, so no later row is reachable past it. Without
@@ -2642,11 +2650,7 @@ fn compileTupleCheck(
                 }
             }
 
-            try success_rows.append(allocator, .{
-                .patterns = try new_cols.toOwnedSlice(allocator),
-                .body_index = row.body_index,
-                .guard = row.guard,
-            });
+            try success_rows.append(allocator, try continueRow(allocator, row, try new_cols.toOwnedSlice(allocator), scrutinee_ids[0]));
         }
 
         // Build new scrutinee IDs for this arity's elements.
@@ -2772,11 +2776,7 @@ fn compileListCheck(
                 for (rest_pats) |rp| {
                     try expanded.append(allocator, rp);
                 }
-                try success_rows.append(allocator, .{
-                    .patterns = try expanded.toOwnedSlice(allocator),
-                    .body_index = row.body_index,
-                    .guard = row.guard,
-                });
+                try success_rows.append(allocator, try continueRow(allocator, row, try expanded.toOwnedSlice(allocator), scrutinee_ids[0]));
             } else if (isWildcardPattern(pat)) {
                 // Wildcards match any length — expand as N wildcards
                 var expanded: std.ArrayList(?*const MatchPattern) = .empty;
@@ -2786,11 +2786,7 @@ fn compileListCheck(
                 for (rest_pats) |rp| {
                     try expanded.append(allocator, rp);
                 }
-                try success_rows.append(allocator, .{
-                    .patterns = try expanded.toOwnedSlice(allocator),
-                    .body_index = row.body_index,
-                    .guard = row.guard,
-                });
+                try success_rows.append(allocator, try continueRow(allocator, row, try expanded.toOwnedSlice(allocator), scrutinee_ids[0]));
             }
         }
 
@@ -2977,11 +2973,7 @@ fn compileListConsCheck(
         }
 
         for (rest_pats) |rp| try expanded.append(allocator, rp);
-        try success_rows.append(allocator, .{
-            .patterns = try expanded.toOwnedSlice(allocator),
-            .body_index = row.body_index,
-            .guard = row.guard,
-        });
+        try success_rows.append(allocator, try continueRow(allocator, row, try expanded.toOwnedSlice(allocator), scrutinee_ids[0]));
     }
 
     const success_decision = try compilePatternMatrixWithBindings(allocator, .{
@@ -3037,11 +3029,7 @@ fn compileBinaryCheck(
             else
                 @as([]const ?*const MatchPattern, &.{});
             const tail_rows = try allocator.alloc(PatternRow, 1);
-            tail_rows[0] = .{
-                .patterns = tail_patterns,
-                .body_index = row.body_index,
-                .guard = row.guard,
-            };
+            tail_rows[0] = try continueRow(allocator, row, tail_patterns, scrutinee_ids[0]);
             const row_success = try compilePatternMatrixWithBindings(allocator, .{
                 .rows = tail_rows,
                 .column_count = if (matrix.column_count > 0) matrix.column_count - 1 else 0,
@@ -14009,6 +13997,137 @@ test "P0-07 lexical pins carry canonical storage from pattern compilation" {
     try std.testing.expectEqual(@as(u32, 6), storage.kind.local_get);
 }
 
+/// Test-only: on every root-to-leaf path of `decision`, the success leaf
+/// for `body_index` must be reached through a `.bind` for each identity in
+/// `expected_bindings`. Returns the number of such leaves visited.
+fn expectRowLeavesBindForTest(
+    decision: *const Decision,
+    body_index: u32,
+    expected_bindings: []const scope_mod.BindingId,
+    bound_on_path: *std.ArrayList(scope_mod.BindingId),
+) !usize {
+    switch (decision.*) {
+        .success => |leaf| {
+            if (leaf.body_index != body_index) return 0;
+            for (expected_bindings) |expected| {
+                if (std.mem.indexOfScalar(scope_mod.BindingId, bound_on_path.items, expected) == null)
+                    return error.RowLeafMissesItsBinding;
+            }
+            return 1;
+        },
+        .failure => return 0,
+        .bind => |bind_node| {
+            try bound_on_path.append(std.testing.allocator, bind_node.binding_id);
+            defer _ = bound_on_path.pop();
+            return expectRowLeavesBindForTest(bind_node.next, body_index, expected_bindings, bound_on_path);
+        },
+        .pin_load => |load| return expectRowLeavesBindForTest(load.next, body_index, expected_bindings, bound_on_path),
+        .guard => |node| return try expectRowLeavesBindForTest(node.success, body_index, expected_bindings, bound_on_path) +
+            try expectRowLeavesBindForTest(node.failure, body_index, expected_bindings, bound_on_path),
+        .check_tuple => |node| return try expectRowLeavesBindForTest(node.success, body_index, expected_bindings, bound_on_path) +
+            try expectRowLeavesBindForTest(node.failure, body_index, expected_bindings, bound_on_path),
+        .check_list => |node| return try expectRowLeavesBindForTest(node.success, body_index, expected_bindings, bound_on_path) +
+            try expectRowLeavesBindForTest(node.failure, body_index, expected_bindings, bound_on_path),
+        .check_list_cons => |node| return try expectRowLeavesBindForTest(node.success, body_index, expected_bindings, bound_on_path) +
+            try expectRowLeavesBindForTest(node.failure, body_index, expected_bindings, bound_on_path),
+        .check_binary => |node| return try expectRowLeavesBindForTest(node.success, body_index, expected_bindings, bound_on_path) +
+            try expectRowLeavesBindForTest(node.failure, body_index, expected_bindings, bound_on_path),
+        .extract_struct => |node| return try expectRowLeavesBindForTest(node.success, body_index, expected_bindings, bound_on_path) +
+            try expectRowLeavesBindForTest(node.failure, body_index, expected_bindings, bound_on_path),
+        .extract_map => |node| return try expectRowLeavesBindForTest(node.success, body_index, expected_bindings, bound_on_path) +
+            try expectRowLeavesBindForTest(node.failure, body_index, expected_bindings, bound_on_path),
+        .switch_literal => |node| {
+            var leaves = try expectRowLeavesBindForTest(node.default, body_index, expected_bindings, bound_on_path);
+            for (node.cases) |case| leaves += try expectRowLeavesBindForTest(case.next, body_index, expected_bindings, bound_on_path);
+            return leaves;
+        },
+        .switch_tag => |node| {
+            var leaves = try expectRowLeavesBindForTest(node.default, body_index, expected_bindings, bound_on_path);
+            for (node.cases) |case| leaves += try expectRowLeavesBindForTest(case.next, body_index, expected_bindings, bound_on_path);
+            return leaves;
+        },
+        .switch_variant => |node| {
+            var leaves = try expectRowLeavesBindForTest(node.default, body_index, expected_bindings, bound_on_path);
+            for (node.cases) |case| leaves += try expectRowLeavesBindForTest(case.next, body_index, expected_bindings, bound_on_path);
+            return leaves;
+        },
+    }
+}
+
+test "P0-07 a row selected after an earlier row fails binds its own fresh bindings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const span = makeHirTestMeta().span;
+
+    // case {left, right} { {a, 1} -> 0; {b, c} -> 1 }
+    // Row 1 is selected only after row 0's literal fails, so the variable
+    // rule's strip of the first column and the literal switch's consumption
+    // of the second must not drop row 1's `b` and `c`.
+    const a = try allocator.create(MatchPattern);
+    a.* = .{ .fresh_bind = .{ .name = 1, .binding_id = 401, .span = span } };
+    const one = try allocator.create(MatchPattern);
+    one.* = .{ .literal = .{ .int = 1 } };
+    const b = try allocator.create(MatchPattern);
+    b.* = .{ .fresh_bind = .{ .name = 2, .binding_id = 402, .span = span } };
+    const c = try allocator.create(MatchPattern);
+    c.* = .{ .fresh_bind = .{ .name = 3, .binding_id = 403, .span = span } };
+    const first_elements = [_]*const MatchPattern{ a, one };
+    const second_elements = [_]*const MatchPattern{ b, c };
+    const first_tuple = try allocator.create(MatchPattern);
+    first_tuple.* = .{ .tuple = &first_elements };
+    const second_tuple = try allocator.create(MatchPattern);
+    second_tuple.* = .{ .tuple = &second_elements };
+
+    // Row 0 of the second matrix carries a guard, the INV-4 shape: row 1 is
+    // selected on the guard's failure path.
+    const x = try allocator.create(MatchPattern);
+    x.* = .{ .fresh_bind = .{ .name = 4, .binding_id = 410, .span = span } };
+    const y = try allocator.create(MatchPattern);
+    y.* = .{ .fresh_bind = .{ .name = 5, .binding_id = 411, .span = span } };
+    const guard_condition = try allocator.create(Expr);
+    guard_condition.* = .{ .kind = .{ .bool_lit = true }, .type_id = types_mod.TypeStore.BOOL, .span = span };
+
+    const shapes = [_]struct {
+        rows: []const PatternRow,
+        row_one_bindings: []const scope_mod.BindingId,
+    }{
+        .{
+            .rows = &.{
+                .{ .patterns = &.{first_tuple}, .body_index = 0, .guard = null, .pending_bindings = &.{} },
+                .{ .patterns = &.{second_tuple}, .body_index = 1, .guard = null, .pending_bindings = &.{} },
+            },
+            .row_one_bindings = &.{ 402, 403 },
+        },
+        .{
+            .rows = &.{
+                .{ .patterns = &.{x}, .body_index = 0, .guard = guard_condition, .pending_bindings = &.{} },
+                .{ .patterns = &.{y}, .body_index = 1, .guard = null, .pending_bindings = &.{} },
+            },
+            .row_one_bindings = &.{411},
+        },
+    };
+
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    for (shapes) |shape| {
+        var next_id: u32 = 50;
+        var bound = BoundScrutinees.init(allocator);
+        const decision = try compilePatternMatrixWithBindings(
+            allocator,
+            .{ .rows = shape.rows, .column_count = 1, .span = span },
+            &.{0},
+            &next_id,
+            &bound,
+        );
+        var bound_on_path: std.ArrayList(scope_mod.BindingId) = .empty;
+        defer bound_on_path.deinit(std.testing.allocator);
+        const row_one_leaves = try expectRowLeavesBindForTest(decision, 1, shape.row_one_bindings, &bound_on_path);
+        try std.testing.expect(row_one_leaves > 0);
+    }
+}
+
 test "P0-07 out-of-matrix pins load from attached storage" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -14030,7 +14149,7 @@ test "P0-07 out-of-matrix pins load from attached storage" {
 
     const row_patterns = [_]?*const MatchPattern{pin};
     const rows = [_]PatternRow{
-        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null, .pending_bindings = &.{} },
     };
 
     var next_id: u32 = 50;
@@ -14110,7 +14229,7 @@ test "P0-07 a lexical pin's equality guard carries the pin occurrence's span" {
 
     const row_patterns = [_]?*const MatchPattern{compiled};
     const rows = [_]PatternRow{
-        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null, .pending_bindings = &.{} },
     };
     var next_id: u32 = 50;
     var bound = BoundScrutinees.init(allocator);
@@ -14193,7 +14312,7 @@ test "P0-07 a repeated bind's equality guard carries the repeat's span" {
 
     const row_patterns = [_]?*const MatchPattern{compiled};
     const rows = [_]PatternRow{
-        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null, .pending_bindings = &.{} },
     };
     var next_id: u32 = 50;
     var bound = BoundScrutinees.init(allocator);
@@ -14261,7 +14380,7 @@ test "P0-07 pattern scrutinees do not become borrowed call arguments" {
 
     const row_patterns = [_]?*const MatchPattern{equality_pattern};
     const rows = [_]PatternRow{
-        .{ .patterns = &row_patterns, .body_index = 0, .guard = user_guard },
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = user_guard, .pending_bindings = &.{} },
     };
     var next_id: u32 = 50;
     var bound = BoundScrutinees.init(allocator);
@@ -14340,7 +14459,7 @@ test "P0-07 a fresh bind's stored scrutinee carries the binding occurrence's spa
 
     const row_patterns = [_]?*const MatchPattern{compiled};
     const rows = [_]PatternRow{
-        .{ .patterns = &row_patterns, .body_index = 0, .guard = null },
+        .{ .patterns = &row_patterns, .body_index = 0, .guard = null, .pending_bindings = &.{} },
     };
     var next_id: u32 = 50;
     var bound = BoundScrutinees.init(allocator);
@@ -14517,9 +14636,9 @@ test "P0-07 atom switch keeps pin rows reachable on every path" {
     const row1 = [_]?*const MatchPattern{pin};
     const row2 = [_]?*const MatchPattern{wild};
     const rows = [_]PatternRow{
-        .{ .patterns = &row0, .body_index = 0, .guard = null },
-        .{ .patterns = &row1, .body_index = 1, .guard = null },
-        .{ .patterns = &row2, .body_index = 2, .guard = null },
+        .{ .patterns = &row0, .body_index = 0, .guard = null, .pending_bindings = &.{} },
+        .{ .patterns = &row1, .body_index = 1, .guard = null, .pending_bindings = &.{} },
+        .{ .patterns = &row2, .body_index = 2, .guard = null, .pending_bindings = &.{} },
     };
 
     var next_id: u32 = 50;
@@ -14576,9 +14695,9 @@ test "P0-07 tuple check keeps pin rows reachable on the default path" {
     const row1 = [_]?*const MatchPattern{pin};
     const row2 = [_]?*const MatchPattern{wild};
     const rows = [_]PatternRow{
-        .{ .patterns = &row0, .body_index = 0, .guard = null },
-        .{ .patterns = &row1, .body_index = 1, .guard = null },
-        .{ .patterns = &row2, .body_index = 2, .guard = null },
+        .{ .patterns = &row0, .body_index = 0, .guard = null, .pending_bindings = &.{} },
+        .{ .patterns = &row1, .body_index = 1, .guard = null, .pending_bindings = &.{} },
+        .{ .patterns = &row2, .body_index = 2, .guard = null, .pending_bindings = &.{} },
     };
 
     var next_id: u32 = 50;
@@ -14670,8 +14789,8 @@ test "P0-07 pin guards partition rows by exact binding identity" {
     const row_a_patterns = [_]?*const MatchPattern{pin_a};
     const row_b_patterns = [_]?*const MatchPattern{pin_b};
     const rows = [_]PatternRow{
-        .{ .patterns = &row_a_patterns, .body_index = 0, .guard = null },
-        .{ .patterns = &row_b_patterns, .body_index = 1, .guard = null },
+        .{ .patterns = &row_a_patterns, .body_index = 0, .guard = null, .pending_bindings = &.{} },
+        .{ .patterns = &row_b_patterns, .body_index = 1, .guard = null, .pending_bindings = &.{} },
     };
 
     var next_id: u32 = 50;
@@ -17195,6 +17314,7 @@ fn pinFreeSwitchDecisionNodes(column_count: u32, kind: PinFreeSwitchLiteralKind)
             .patterns = patterns,
             .body_index = @intCast(row_index),
             .guard = null,
+            .pending_bindings = &.{},
         });
     }
 
