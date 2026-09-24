@@ -119,7 +119,7 @@ pub struct BinaryPatternTest {
 
     test("sized string after a bit flag reads the correct bytes") {
       # byte0 flags (1 bit used) flushes to byte 1; then 2-byte slice "hi"
-      assert(flag_then_str("\x80hi!") == "hi")
+      assert(flag_then_str("\x80hi") == "hi")
     }
   }
 
@@ -485,7 +485,7 @@ pub struct BinaryPatternTest {
 
   fn first_byte(data :: String) -> i64 {
     case data {
-      <<a, _>> -> a
+      <<a, _rest::String>> -> a
       _ -> 0
     }
   }
@@ -629,11 +629,11 @@ pub struct BinaryPatternTest {
 
   # --- Zero-length slice helpers (ir-1--03) ---
 
-  # Explicit size(0): body must be "" regardless of trailing bytes.
-  # Pre-fix length 0 is the "rest" sentinel so body captures everything.
+  # Explicit size(0): body must be "", with the remaining bytes left to the
+  # tail. Pre-fix length 0 is the "rest" sentinel so body captures everything.
   fn zero_body(data :: String) -> String {
     case data {
-      <<_pad::u8, body::String-size(0)>> -> body
+      <<_pad::u8, body::String-size(0), _tail::String>> -> body
       _ -> "no match"
     }
   }

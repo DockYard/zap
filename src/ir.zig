@@ -3417,7 +3417,9 @@ const BinOffsetTracker = struct {
     /// boundary, so the tracker is byte-aligned before going dynamic).
     bit_offset: u8 = 0,
     /// Once true, the running BYTE offset lives in `dynamic_local` and the
-    /// static fields are no longer consulted.
+    /// static fields are no longer consulted. The offset is an `i64` whatever
+    /// the width of the size fields added to it: its constants carry an
+    /// explicit `i64` type, so a `u8` size cannot saturate it at 255.
     is_dynamic: bool = false,
     dynamic_local: LocalId = 0,
 
@@ -3464,7 +3466,7 @@ const BinOffsetTracker = struct {
         const delta_local = builder.next_local;
         builder.next_local += 1;
         try builder.current_instrs.append(builder.allocator, .{
-            .const_int = .{ .dest = delta_local, .value = @intCast(byte_count) },
+            .const_int = .{ .dest = delta_local, .value = @intCast(byte_count), .type_hint = .i64 },
         });
         const new_offset = builder.next_local;
         builder.next_local += 1;
@@ -3501,7 +3503,7 @@ const BinOffsetTracker = struct {
             const base_local = builder.next_local;
             builder.next_local += 1;
             try builder.current_instrs.append(builder.allocator, .{
-                .const_int = .{ .dest = base_local, .value = @intCast(self.static_bytes) },
+                .const_int = .{ .dest = base_local, .value = @intCast(self.static_bytes), .type_hint = .i64 },
             });
             const new_offset = builder.next_local;
             builder.next_local += 1;
@@ -8748,7 +8750,8 @@ pub const IrBuilder = struct {
                     // stays outside.
                     const clause_top = self.current_instrs;
                     self.current_instrs = .empty;
-                    const value_conditions = try self.emitBinaryValueConditions(&clause, &binary_plan);
+                    var value_conditions = try self.emitBinaryValueConditions(&clause, &binary_plan);
+                    defer value_conditions.deinit(self.allocator);
                     const dominated_prefix = self.current_instrs;
                     self.current_instrs = .empty;
                     // Extractions materialize decoded values: inside the nested
@@ -8763,49 +8766,22 @@ pub const IrBuilder = struct {
                     }
                     const matched_body = try self.current_instrs.toOwnedSlice(self.allocator);
                     self.current_instrs = dominated_prefix;
-                    const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, value_conditions, matched_body);
+                    const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, matched_body);
                     self.current_instrs = clause_top;
                     try self.current_instrs.append(self.allocator, outer_guard);
                     try self.current_instrs.append(self.allocator, .{
                         .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
                     });
                 } else {
-                    // No frame predicate: the value constraints (if any) are the
-                    // sole gate, in the original shape.
-                    const value_condition: ?LocalId = if (is_nil_clause)
-                        null
-                    else
-                        try self.conjoinBinaryValueConditions(
-                            try self.emitBinaryValueConditions(&clause, &binary_plan),
-                        );
-                    if (value_condition) |value_gate| {
-                        const clause_top = self.current_instrs;
-                        self.current_instrs = .empty;
+                    // No binary parameter (or the nil clause): no frame to
+                    // authorize and no value constraint.
+                    if (!is_nil_clause) {
                         try self.emitTupleBindings(&clause);
                         try self.emitStructBindings(&clause);
                         try self.emitBinaryExtractions(&clause, &binary_plan);
                         try self.emitMapBindings(&clause);
-                        const inner_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                        if (!self.currentInstrsEndInTerminator()) {
-                            try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = inner_result } });
-                        }
-                        const guarded_body = try self.current_instrs.toOwnedSlice(self.allocator);
-                        self.current_instrs = clause_top;
-                        try self.current_instrs.append(self.allocator, .{
-                            .guard_block = .{ .condition = value_gate, .body = guarded_body },
-                        });
-                        try self.current_instrs.append(self.allocator, .{
-                            .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
-                        });
-                    } else {
-                        if (!is_nil_clause) {
-                            try self.emitTupleBindings(&clause);
-                            try self.emitStructBindings(&clause);
-                            try self.emitBinaryExtractions(&clause, &binary_plan);
-                            try self.emitMapBindings(&clause);
-                        }
-                        body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
                     }
+                    body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
                 }
                 const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
                 self.current_instrs = saved;
@@ -10797,142 +10773,205 @@ pub const IrBuilder = struct {
         }
     };
 
-    /// Compute the minimum byte size a binary pattern requires, in `u64`
-    /// with an explicit overflow diagnostic so a hostile `size(n)` literal
-    /// (n up to 2^32-1) cannot wrap the accumulator or panic the compiler
-    /// (audit ir-1--07). Mirrors `hir.computeBinaryMinByteSize`.
-    fn binaryPatternMinBytes(self: *IrBuilder, segments: []const hir_mod.BinaryMatchSegment) !u32 {
-        var min_bits: u64 = 0;
-        for (segments) |seg| {
-            switch (seg.type_spec) {
-                .default => min_bits += 8,
-                .integer => |i| min_bits += i.bits,
-                .float => |f| min_bits += f.bits,
+    /// A cursor over a binary pattern's static layout. It advances with
+    /// exactly the cursor rules of the value walk (`lowerBinarySegment` over
+    /// `BinOffsetTracker`), so the frame gate, the prefix offsets and the
+    /// frame-completion decision agree with the reads they authorize: a
+    /// string literal occupies its bytes whatever its type spec; `.default`,
+    /// float, String and `utf8` segments first flush pending bits to the next
+    /// byte; an integer packs its bits (whole bytes once the layout is
+    /// runtime-sized); a runtime-sized segment counts its minimum width.
+    /// Sizes accumulate in `u64` and are checked against
+    /// `max_binary_pattern_bytes`, so a hostile `size(n)` literal cannot wrap
+    /// them (audit ir-1--07).
+    const BinaryPatternLayoutCursor = struct {
+        /// Whole bytes before the current bit position; a lower bound once
+        /// `dynamic`.
+        bytes: u64 = 0,
+        /// Bits already used in the current byte (0..7).
+        bits: u8 = 0,
+        /// A runtime-sized segment has been passed.
+        dynamic: bool = false,
+        /// The pattern ends in an unsized String, which consumes the rest.
+        consumes_rest: bool = false,
+
+        fn flush(self: *BinaryPatternLayoutCursor) void {
+            if (self.bits == 0) return;
+            self.bytes += 1;
+            self.bits = 0;
+        }
+
+        /// Advance past `segment`; `is_last` says whether it ends the pattern.
+        /// An unsized String anywhere but last is refused: it consumes the rest
+        /// of the data, so no later segment could be read.
+        fn advance(
+            self: *BinaryPatternLayoutCursor,
+            builder: *IrBuilder,
+            segment: hir_mod.BinaryMatchSegment,
+            is_last: bool,
+        ) !void {
+            if (segment.string_literal) |string_literal| {
+                self.flush();
+                self.bytes += builder.interner.get(string_literal).len;
+            } else switch (segment.type_spec) {
+                .default => {
+                    self.flush();
+                    self.bytes += 1;
+                },
+                .integer => |int_spec| {
+                    if (self.dynamic) {
+                        self.flush();
+                        self.bytes += (@as(u64, int_spec.bits) + 7) / 8;
+                    } else {
+                        const total: u32 = @as(u32, self.bits) + int_spec.bits;
+                        self.bytes += total / 8;
+                        self.bits = @intCast(total % 8);
+                    }
+                },
+                .float => |float_spec| {
+                    self.flush();
+                    self.bytes += @as(u64, float_spec.bits) / 8;
+                },
                 .string => {
-                    if (min_bits % 8 != 0) min_bits = (min_bits + 7) / 8 * 8;
-                    if (seg.string_literal) |sl| {
-                        min_bits += @as(u64, self.interner.get(sl).len) * 8;
-                    } else if (seg.size) |sz| {
-                        switch (sz) {
-                            .literal => |n| min_bits += @as(u64, n) * 8,
-                            .variable => {},
+                    self.flush();
+                    if (segment.size) |size| switch (size) {
+                        .literal => |byte_count| self.bytes += byte_count,
+                        .variable => self.dynamic = true,
+                    } else {
+                        if (!is_last) {
+                            try builder.reportBinarySegmentRefusal(
+                                segment.span,
+                                "an unsized String must be the last segment of a binary pattern",
+                                "it consumes the rest of the data, so nothing after it can be read; give it a size with `String-size(...)`, or move it to the end",
+                            );
+                            return error.BinaryPatternRestNotLast;
                         }
+                        self.consumes_rest = true;
                     }
                 },
-                .utf8 => min_bits += 8,
-                .utf16 => min_bits += 16,
-                .utf32 => min_bits += 32,
-            }
-            if (min_bits > max_binary_pattern_bytes * 8) return error.BinaryPatternTooLarge;
-        }
-        const min_bytes = (min_bits + 7) / 8;
-        if (min_bytes > max_binary_pattern_bytes) return error.BinaryPatternTooLarge;
-        return @intCast(min_bytes);
-    }
-
-    /// Whether every segment has a compile-time-fixed size, so the pattern
-    /// matches inputs of exactly one length. A variable-size string, an
-    /// unsized "rest" string, or a utf codepoint makes it variable.
-    fn binaryPatternIsFixed(segments: []const hir_mod.BinaryMatchSegment) bool {
-        for (segments) |seg| {
-            switch (seg.type_spec) {
-                .integer, .float, .default => {},
-                .string => {
-                    if (seg.string_literal != null) continue;
-                    const size = seg.size orelse return false;
-                    switch (size) {
-                        .literal => {},
-                        .variable => return false,
-                    }
+                .utf8 => {
+                    self.flush();
+                    // A codepoint is at least one byte wide.
+                    self.bytes += 1;
+                    self.dynamic = true;
                 },
-                .utf8, .utf16, .utf32 => return false,
+                // Refused by the value walk; runtime-sized here.
+                .utf16, .utf32 => self.dynamic = true,
             }
+            if (self.bytes > max_binary_pattern_bytes) return error.BinaryPatternTooLarge;
         }
-        return true;
+    };
+
+    /// A binary pattern's static layout (see `BinaryPatternLayoutCursor`).
+    const BinaryPatternLayout = struct {
+        /// The fewest bytes the data can hold; exact when `fixed`.
+        min_bytes: u32,
+        /// Every segment has a compile-time size and the pattern does not
+        /// consume the rest, so it matches exactly `min_bytes` bytes.
+        fixed: bool,
+        /// Bits the pattern leaves unused in its final byte (0..7).
+        padding_bits: u8,
+        /// The pattern ends in an unsized String, which consumes the rest.
+        consumes_rest: bool,
+
+        /// Whether the value walk must complete the frame: check padding bits,
+        /// or report where a runtime-sized pattern ends.
+        fn needsCompletion(self: BinaryPatternLayout) bool {
+            return !self.consumes_rest and (!self.fixed or self.padding_bits != 0);
+        }
+    };
+
+    fn binaryPatternLayout(
+        self: *IrBuilder,
+        segments: []const hir_mod.BinaryMatchSegment,
+    ) !BinaryPatternLayout {
+        var cursor: BinaryPatternLayoutCursor = .{};
+        for (segments, 0..) |segment, index| {
+            try cursor.advance(self, segment, index + 1 == segments.len);
+        }
+        const used_bits = cursor.bits;
+        cursor.flush();
+        if (cursor.bytes > max_binary_pattern_bytes) return error.BinaryPatternTooLarge;
+        return .{
+            .min_bytes = @intCast(cursor.bytes),
+            .fixed = !cursor.dynamic and !cursor.consumes_rest,
+            .padding_bits = if (used_bits == 0) 0 else 8 - used_bits,
+            .consumes_rest = cursor.consumes_rest,
+        };
     }
 
-    /// The exact total bit width of a fixed pattern (see
-    /// `binaryPatternIsFixed`). Caller must have checked the pattern is fixed.
-    fn binaryPatternTotalBits(self: *IrBuilder, segments: []const hir_mod.BinaryMatchSegment) u64 {
-        var total: u64 = 0;
-        for (segments) |seg| {
-            switch (seg.type_spec) {
-                .integer => |int_spec| total += int_spec.bits,
-                .float => |float_spec| total += float_spec.bits,
-                .default => total += 8,
-                .string => {
-                    if (seg.string_literal) |sl| {
-                        total += @as(u64, self.interner.get(sl).len) * 8;
-                    } else if (seg.size) |size| switch (size) {
-                        .literal => |n| total += @as(u64, n) * 8,
-                        .variable => {},
-                    };
-                },
-                .utf8, .utf16, .utf32 => {},
-            }
-        }
-        return total;
-    }
-
-    /// Emit the frame-length condition for a binary pattern, plus -- for a
-    /// fixed pattern whose total width is not a whole number of bytes -- a
-    /// check that the trailing padding bits of the final byte are zero.
-    ///
-    /// A fixed pattern matches EXACTLY `ceil(total_bits/8)` bytes: `len >=
-    /// min AND NOT (len >= min+1)`. A variable pattern keeps the `len >= min`
-    /// lower bound. The zero-padding check reads the `8 - total_bits%8`
-    /// unspecified low bits of the final byte and requires them zero, so a
-    /// non-byte-multiple pattern accepts only the canonical encoding rather
-    /// than every byte string whose data bits agree.
-    fn emitBinaryFrameCondition(
+    /// Emit the frame gate of a binary pattern over `data_local`: the range its
+    /// layout needs -- EXACT for a fixed pattern, `len >= min AND NOT (len >=
+    /// min + 1)`, so a closed pattern rejects trailing bytes -- and its
+    /// offset-aware prefix checks (audit ir-1--01: a string literal is compared
+    /// at its true byte position, within bounds; a prefix after a runtime-sized
+    /// segment is rejected). It reads no segment value. This
+    /// is the condition of the guard that authorizes every read of the frame;
+    /// the checks that read segment values run inside that guard
+    /// (`emitBinaryFramePadding`, `BinaryFrameEnd`).
+    fn emitBinaryFrameGate(
         self: *IrBuilder,
         data_local: LocalId,
         segments: []const hir_mod.BinaryMatchSegment,
+    ) !LocalId {
+        const layout = try self.binaryPatternLayout(segments);
+        var gate = try self.emitBinaryRangeCheck(data_local, .{ .static = 0 }, .{ .static = layout.min_bytes });
+        if (layout.fixed) {
+            const over_bytes = std.math.add(u32, layout.min_bytes, 1) catch return error.BinaryPatternTooLarge;
+            const over = try self.emitBinaryRangeCheck(data_local, .{ .static = 0 }, .{ .static = over_bytes });
+            gate = try self.emitAnd(gate, try self.emitNot(over));
+        }
+        if (try self.emitBinaryPrefixChecks(segments, data_local)) |prefix_condition| {
+            gate = try self.emitAnd(gate, prefix_condition);
+        }
+        return gate;
+    }
+
+    /// The zero-padding check of a pattern whose value walk stops inside a byte
+    /// (`tracker` is the walk's cursor after the last segment): the unused low
+    /// bits of that byte must be zero, so the pattern accepts only the
+    /// canonical encoding. It reads the frame, so it joins the value
+    /// constraints under the frame gate. Null when the walk ends on a byte
+    /// boundary (a pattern that consumes the rest always does).
+    fn emitBinaryFramePadding(
+        self: *IrBuilder,
+        data_local: LocalId,
+        tracker: *BinOffsetTracker,
     ) !?LocalId {
-        const min_bytes = try self.binaryPatternMinBytes(segments);
-        const fixed = binaryPatternIsFixed(segments);
+        if (tracker.is_dynamic or tracker.bitOffsetInByte() == 0) return null;
+        const used_bits = tracker.bitOffsetInByte();
+        const padding_local = self.next_local;
+        self.next_local += 1;
+        try self.current_instrs.append(self.allocator, .{
+            .bin_read_int = .{
+                .dest = padding_local,
+                .source = data_local,
+                .offset = try tracker.current(),
+                .bits = 8 - @as(u16, used_bits),
+                .signed = false,
+                .endianness = .big,
+                .bit_offset = used_bits,
+            },
+        });
+        const zero_local = self.next_local;
+        self.next_local += 1;
+        try self.current_instrs.append(self.allocator, .{
+            .const_int = .{ .dest = zero_local, .value = 0 },
+        });
+        const padding_is_zero = self.next_local;
+        self.next_local += 1;
+        try self.current_instrs.append(self.allocator, .{
+            .binary_op = .{ .dest = padding_is_zero, .op = .eq, .lhs = padding_local, .rhs = zero_local, .result_type = .bool_type },
+        });
+        return padding_is_zero;
+    }
 
-        var condition: ?LocalId = null;
-        if (min_bytes > 0) {
-            condition = try self.emitBinaryRangeCheck(data_local, .{ .static = 0 }, .{ .static = min_bytes });
-        }
-        if (fixed) {
-            // Reject a longer input: NOT (len >= min_bytes + 1).
-            const over = try self.emitBinaryRangeCheck(data_local, .{ .static = 0 }, .{ .static = min_bytes + 1 });
-            const not_over = try self.emitNot(over);
-            condition = if (condition) |c| try self.emitAnd(c, not_over) else not_over;
-
-            const total_bits = self.binaryPatternTotalBits(segments);
-            const remainder: u8 = @intCast(total_bits % 8);
-            if (remainder != 0) {
-                const padding_bits: u16 = 8 - remainder;
-                const padding_local = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .bin_read_int = .{
-                        .dest = padding_local,
-                        .source = data_local,
-                        .offset = .{ .static = @intCast(total_bits / 8) },
-                        .bits = padding_bits,
-                        .signed = false,
-                        .endianness = .big,
-                        .bit_offset = remainder,
-                    },
-                });
-                const zero_local = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .const_int = .{ .dest = zero_local, .value = 0 },
-                });
-                const padding_is_zero = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .binary_op = .{ .dest = padding_is_zero, .op = .eq, .lhs = padding_local, .rhs = zero_local, .result_type = .bool_type },
-                });
-                condition = if (condition) |c| try self.emitAnd(c, padding_is_zero) else padding_is_zero;
-            }
-        }
-        return condition;
+    /// Emit the check that `frame_end.data` holds no byte at
+    /// `frame_end.offset`. Every segment's range is already checked, so the
+    /// data holds at least that many bytes; it must not hold one more.
+    fn emitBinaryFrameEndCheck(self: *IrBuilder, frame_end: BinaryFrameEnd) !LocalId {
+        const trailing = try self.emitBinaryRangeCheck(frame_end.data, frame_end.offset, .{ .static = 1 });
+        return self.emitNot(trailing);
     }
 
     /// Emit the MATCH CONDITIONS for every binary-pattern parameter of a
@@ -10970,22 +11009,8 @@ pub const IrBuilder = struct {
                 .data_local = data_local,
             });
 
-            if (try self.emitBinaryFrameCondition(data_local, pat.binary_match.segments)) |frame_condition| {
-                condition = if (condition) |c| try self.emitAnd(c, frame_condition) else frame_condition;
-            }
-
-            // Offset-aware prefix checks. A string-literal segment is
-            // validated at its true byte position, not always at byte 0
-            // (audit ir-1--01). The conditions pass computes prefix offsets
-            // PURELY at compile time (no IR emission) so it never duplicates
-            // the extraction pass's reads. A prefix that follows a
-            // runtime-sized segment (its byte position is not statically
-            // known) is rejected with a diagnostic rather than silently
-            // checked at the wrong offset.
-            const prefix_cond = try self.emitBinaryPrefixChecks(pat.binary_match.segments, data_local);
-            if (prefix_cond) |pc| {
-                condition = if (condition) |c| try self.emitAnd(c, pc) else pc;
-            }
+            const frame_gate = try self.emitBinaryFrameGate(data_local, pat.binary_match.segments);
+            condition = if (condition) |c| try self.emitAnd(c, frame_gate) else frame_gate;
             // Value constraints (literal, pinned, repeated segments) READ the
             // frame, so they are deliberately NOT emitted here: they belong
             // inside the guard this frame/prefix gate authorizes. See
@@ -11011,16 +11036,19 @@ pub const IrBuilder = struct {
         const binding_locals = &(plan.binding_locals orelse return error.BinaryBindingLocalsNotPrepared);
         const resolver = BinarySizeResolver{ .binding_locals = binding_locals };
         var conditions: BinaryValueConditions = .{};
+        errdefer conditions.deinit(self.allocator);
         for (plan.params.items) |*param_data| {
             const param = clause.params[param_data.param_index];
             const pat = param.pattern orelse return error.MalformedDecisionTree;
             if (pat.* != .binary_match) return error.MalformedDecisionTree;
-            const param_conditions = try self.emitBinaryValueChecksSplit(
+            var param_conditions = try self.emitBinaryValueChecksSplit(
                 pat.binary_match.segments,
                 param_data.data_local,
                 resolver,
                 &param_data.reads,
             );
+            defer param_conditions.deinit(self.allocator);
+            try conditions.frame_ends.appendSlice(self.allocator, param_conditions.frame_ends.items);
             if (param_conditions.value) |segment_condition| {
                 conditions.value = if (conditions.value) |current|
                     try self.emitAnd(current, segment_condition)
@@ -11050,84 +11078,25 @@ pub const IrBuilder = struct {
         data_local: LocalId,
     ) !?LocalId {
         var condition: ?LocalId = null;
-        var static_byte: u64 = 0;
-        var static_bit: u8 = 0;
-        var statically_known = true;
-        for (segments) |seg| {
-            if (seg.string_literal) |sl| {
-                if (!statically_known) return error.BinaryPatternPrefixAfterDynamic;
-                if (static_bit != 0) {
-                    static_byte += 1;
-                    static_bit = 0;
-                }
-                if (static_byte > max_binary_pattern_bytes) return error.BinaryPatternTooLarge;
-                const prefix_str = self.interner.get(sl);
+        var cursor: BinaryPatternLayoutCursor = .{};
+        for (segments, 0..) |segment, index| {
+            if (segment.string_literal) |string_literal| {
+                if (cursor.dynamic) return error.BinaryPatternPrefixAfterDynamic;
+                cursor.flush();
+                if (cursor.bytes > max_binary_pattern_bytes) return error.BinaryPatternTooLarge;
                 const prefix_check = self.next_local;
                 self.next_local += 1;
                 try self.current_instrs.append(self.allocator, .{
                     .bin_match_prefix = .{
                         .dest = prefix_check,
                         .source = data_local,
-                        .offset = .{ .static = @intCast(static_byte) },
-                        .expected = prefix_str,
+                        .offset = .{ .static = @intCast(cursor.bytes) },
+                        .expected = self.interner.get(string_literal),
                     },
                 });
                 condition = if (condition) |c| try self.emitAnd(c, prefix_check) else prefix_check;
-                static_byte += prefix_str.len;
-                continue;
             }
-            // Advance the compile-time offset past a non-literal segment, or
-            // mark the offset no-longer-statically-known once a runtime-sized
-            // segment is seen (so a later literal is rejected, not mis-placed).
-            switch (seg.type_spec) {
-                .default => {
-                    if (static_bit != 0) {
-                        static_byte += 1;
-                        static_bit = 0;
-                    }
-                    static_byte += 1;
-                },
-                .integer => |int_spec| {
-                    // MSB-origin bit packing, uniform across widths: an integer
-                    // segment advances the cursor by exactly its bits, never
-                    // byte-aligning. A following byte-oriented segment (a string
-                    // literal, a `.default`, a float/utf) flushes to the next
-                    // byte itself, so the string-prefix offsets stay byte-exact.
-                    const total: u32 = static_bit + int_spec.bits;
-                    static_byte += total / 8;
-                    static_bit = @intCast(total % 8);
-                },
-                .float => |float_spec| {
-                    if (static_bit != 0) {
-                        static_byte += 1;
-                        static_bit = 0;
-                    }
-                    static_byte += @as(u64, float_spec.bits) / 8;
-                },
-                .string => {
-                    if (static_bit != 0) {
-                        static_byte += 1;
-                        static_bit = 0;
-                    }
-                    if (seg.size) |size| switch (size) {
-                        .literal => |n| static_byte += n,
-                        .variable => statically_known = false,
-                    } else {
-                        // Unsized "rest" consumes the remainder; nothing can
-                        // statically follow it.
-                        statically_known = false;
-                    }
-                },
-                .utf8 => {
-                    if (static_bit != 0) {
-                        static_byte += 1;
-                        static_bit = 0;
-                    }
-                    statically_known = false;
-                },
-                .utf16, .utf32 => statically_known = false,
-            }
-            if (static_byte > max_binary_pattern_bytes) return error.BinaryPatternTooLarge;
+            try cursor.advance(self, segment, index + 1 == segments.len);
         }
         return condition;
     }
@@ -11188,13 +11157,28 @@ pub const IrBuilder = struct {
     fn buildFrameAuthorizedBinaryMatch(
         self: *IrBuilder,
         frame_condition: LocalId,
-        conditions: BinaryValueConditions,
+        conditions: *const BinaryValueConditions,
         matched_body: []const Instruction,
     ) !Instruction {
-        // Innermost: the UTF-8 validity guard, immediately enclosing the body
-        // and the extractions that materialize decoded values, so nothing that
-        // consumes a decoded value runs before the decoder's proof is checked.
+        // Innermost: the runtime-sized ends. Their offsets are computed from
+        // decoded lengths, so they run under every proof those lengths need.
         var body = matched_body;
+        if (conditions.frame_ends.items.len > 0) {
+            var end_frame = self.pushInstructionBuffer();
+            errdefer end_frame.discardAndRestore();
+            var ends_met: ?LocalId = null;
+            for (conditions.frame_ends.items) |frame_end| {
+                const end_met = try self.emitBinaryFrameEndCheck(frame_end);
+                ends_met = if (ends_met) |current| try self.emitAnd(current, end_met) else end_met;
+            }
+            try self.current_instrs.append(self.allocator, .{
+                .guard_block = .{ .condition = ends_met.?, .body = body },
+            });
+            body = try end_frame.takeOwnedSliceAndRestore();
+        }
+        // Then the UTF-8 validity guard, enclosing the end check, the
+        // extractions that materialize decoded values, and the body, so nothing
+        // that consumes a decoded value runs before the decoder's proof holds.
         if (conditions.utf8_validity) |validity_gate| {
             const validity_guarded = try self.allocator.alloc(Instruction, 1);
             validity_guarded[0] = .{ .guard_block = .{ .condition = validity_gate, .body = body } };
@@ -11220,9 +11204,8 @@ pub const IrBuilder = struct {
     /// `guard_block` whose body holds every read, and a nested guard on the
     /// value constraints wraps the body; a `match_fail{.match_clause}` follows
     /// so a non-matching argument raises the no-matching-clause error instead
-    /// of binding zeroed garbage (audit ir-1--02). Without a frame predicate
-    /// the value constraints (if any) are the sole guard; without binary
-    /// params it is the plain inline sequence.
+    /// of binding zeroed garbage (audit ir-1--02). Without binary params it is
+    /// the plain inline sequence.
     fn emitClauseBindingsAndBody(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         var binary_plan: BinaryMatchPlan = .{};
         defer binary_plan.deinit(self.allocator);
@@ -11239,7 +11222,8 @@ pub const IrBuilder = struct {
             // than binding zeroed garbage (audit ir-1--02).
             const saved = self.current_instrs;
             self.current_instrs = .empty;
-            const value_conditions = try self.emitBinaryValueConditions(clause, &binary_plan);
+            var value_conditions = try self.emitBinaryValueConditions(clause, &binary_plan);
+            defer value_conditions.deinit(self.allocator);
             const dominated_prefix = self.current_instrs;
             self.current_instrs = .empty;
             // The extractions materialize decoded values, so they run only once
@@ -11255,7 +11239,7 @@ pub const IrBuilder = struct {
             }
             const matched_body = try self.current_instrs.toOwnedSlice(self.allocator);
             self.current_instrs = dominated_prefix;
-            const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, value_conditions, matched_body);
+            const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, matched_body);
             self.current_instrs = saved;
             try self.current_instrs.append(self.allocator, outer_guard);
             try self.current_instrs.append(self.allocator, .{
@@ -11264,44 +11248,18 @@ pub const IrBuilder = struct {
             return;
         }
 
-        // No frame predicate to authorize the reads: the value constraints (if
-        // any) are the sole gate, in the original shape.
-        const value_condition = try self.conjoinBinaryValueConditions(
-            try self.emitBinaryValueConditions(clause, &binary_plan),
-        );
-        if (value_condition == null) {
-            // No binary checks at all: emit bindings + body inline.
-            try self.emitTupleBindings(clause);
-            try self.emitStructBindings(clause);
-            try self.emitBinaryExtractions(clause, &binary_plan);
-            try self.emitMapBindings(clause);
-            const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
-            // Phase 3.b: skip the implicit trailing `ret` when the body
-            // already diverges (its tail is a propagating raise -> ret_raise).
-            if (!self.currentInstrsEndInTerminator()) {
-                try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
-            }
-            return;
-        }
-
-        const saved = self.current_instrs;
-        self.current_instrs = .empty;
+        // No binary parameter: no frame to authorize and no value constraint,
+        // so the bindings and body are emitted inline.
         try self.emitTupleBindings(clause);
         try self.emitStructBindings(clause);
         try self.emitBinaryExtractions(clause, &binary_plan);
         try self.emitMapBindings(clause);
         const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
+        // Phase 3.b: skip the implicit trailing `ret` when the body
+        // already diverges (its tail is a propagating raise -> ret_raise).
         if (!self.currentInstrsEndInTerminator()) {
             try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
         }
-        const guarded_body = try self.current_instrs.toOwnedSlice(self.allocator);
-        self.current_instrs = saved;
-        try self.current_instrs.append(self.allocator, .{
-            .guard_block = .{ .condition = value_condition.?, .body = guarded_body },
-        });
-        try self.current_instrs.append(self.allocator, .{
-            .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
-        });
     }
 
     /// Emit one strict frame-local binary range predicate.
@@ -12273,34 +12231,23 @@ pub const IrBuilder = struct {
         value: ?LocalId = null,
         /// Conjunction of every UTF-8 segment's decoder validity and bounds.
         utf8_validity: ?LocalId = null,
+        /// The runtime-sized ends the match must meet (see `BinaryFrameEnd`),
+        /// checked innermost by `buildFrameAuthorizedBinaryMatch`. Owned.
+        frame_ends: std.ArrayListUnmanaged(BinaryFrameEnd) = .empty,
+
+        fn deinit(self: *BinaryValueConditions, allocator: std.mem.Allocator) void {
+            self.frame_ends.deinit(allocator);
+        }
     };
 
-    /// Conjoin both halves of `conditions` into the single gate the
-    /// non-dominance lowerings expect, or null when the pattern has neither.
-    fn conjoinBinaryValueConditions(
-        self: *IrBuilder,
-        conditions: BinaryValueConditions,
-    ) !?LocalId {
-        if (conditions.value) |value| {
-            return if (conditions.utf8_validity) |validity|
-                try self.emitAnd(value, validity)
-            else
-                value;
-        }
-        return conditions.utf8_validity;
-    }
-
-    fn emitBinaryValueChecks(
-        self: *IrBuilder,
-        segments: []const hir_mod.BinaryMatchSegment,
-        data_local: LocalId,
-        resolver: BinarySizeResolver,
-        read_plan: *BinaryReadPlan,
-    ) !?LocalId {
-        return self.conjoinBinaryValueConditions(
-            try self.emitBinaryValueChecksSplit(segments, data_local, resolver, read_plan),
-        );
-    }
+    /// Where a closed binary pattern with runtime-sized segments must end:
+    /// `data` holds no byte at `offset`. The offset is computed from decoded
+    /// lengths -- size fields and UTF-8 widths -- so the check runs innermost,
+    /// under every proof those lengths depend on.
+    const BinaryFrameEnd = struct {
+        data: LocalId,
+        offset: BinOffset,
+    };
 
     fn emitBinaryValueChecksSplit(
         self: *IrBuilder,
@@ -12329,7 +12276,7 @@ pub const IrBuilder = struct {
             &relevant,
             &scan_budget,
         );
-        if (!relevant) return .{};
+        if (!relevant and !(try self.binaryPatternLayout(segments)).needsCompletion()) return .{};
 
         var assigned_bindings = BinaryBindingSet.init(self.allocator);
         defer assigned_bindings.deinit();
@@ -12364,6 +12311,7 @@ pub const IrBuilder = struct {
         budget: *RecursiveStructuralBudget,
     ) anyerror!BinaryValueConditions {
         var conditions: BinaryValueConditions = .{};
+        errdefer conditions.deinit(self.allocator);
         var tracker: BinOffsetTracker = .{};
         for (segments) |segment| {
             const site = try read_cursor.takeSite();
@@ -12394,6 +12342,18 @@ pub const IrBuilder = struct {
                 else
                     segment_condition;
             }
+        }
+        if (try self.emitBinaryFramePadding(data_local, &tracker)) |padding| {
+            conditions.value = if (conditions.value) |current|
+                try self.emitAnd(current, padding)
+            else
+                padding;
+        }
+        if (tracker.is_dynamic and !(try self.binaryPatternLayout(segments)).consumes_rest) {
+            try conditions.frame_ends.append(self.allocator, .{
+                .data = data_local,
+                .offset = try tracker.current(),
+            });
         }
         return conditions;
     }
@@ -12544,21 +12504,12 @@ pub const IrBuilder = struct {
         }
 
         if (nested_binary) |binary_match| {
-            const min_bytes = try self.binaryPatternMinBytes(binary_match.segments);
-            try self.emitBinaryRangeCondition(
-                &condition,
-                extract_dest.?,
-                .{ .static = 0 },
-                .{ .static = min_bytes },
-            );
-
-            if (try self.emitBinaryPrefixChecks(
-                binary_match.segments,
-                extract_dest.?,
-            )) |prefix_condition| {
-                condition = try self.emitAnd(condition.?, prefix_condition);
-            }
-            const nested = try self.emitBinaryValueChecksBudgeted(
+            // A nested frame is gated like an outer one: its exact range and
+            // prefixes here, its padding and runtime-sized end by the nested
+            // walk's completion.
+            const nested_gate = try self.emitBinaryFrameGate(extract_dest.?, binary_match.segments);
+            condition = if (condition) |current| try self.emitAnd(current, nested_gate) else nested_gate;
+            var nested = try self.emitBinaryValueChecksBudgeted(
                 binary_match.segments,
                 extract_dest.?,
                 resolver,
@@ -12568,11 +12519,15 @@ pub const IrBuilder = struct {
                 read_cursor,
                 budget,
             );
+            defer nested.deinit(self.allocator);
             if (nested.value) |nested_condition| {
                 condition = try self.emitAnd(condition.?, nested_condition);
             }
             if (nested.utf8_validity) |nested_validity| {
                 condition = try self.emitAnd(condition.?, nested_validity);
+            }
+            for (nested.frame_ends.items) |frame_end| {
+                condition = try self.emitAnd(condition.?, try self.emitBinaryFrameEndCheck(frame_end));
             }
         }
 
@@ -14763,20 +14718,10 @@ pub const IrBuilder = struct {
                 var read_plan: BinaryReadPlan = .{};
                 defer read_plan.deinit(self.allocator);
                 const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
-                const len_check_local = try self.emitBinaryRangeCheck(
-                    scrutinee_local,
-                    .{ .static = 0 },
-                    .{ .static = cb.min_byte_size },
-                );
-
-                // The frame predicate and the offset-aware prefix checks form the
-                // outer guard's condition. They are emitted at this level so they
-                // are VISIBLE to the guard they gate (audit ir-1--01: prefixes are
-                // checked at their true byte position, not always at byte 0).
-                var frame_gate = len_check_local;
-                if (try self.emitBinaryPrefixChecks(cb.segments, scrutinee_local)) |prefix_cond| {
-                    frame_gate = try self.emitAnd(frame_gate, prefix_cond);
-                }
+                // The read-free frame gate -- the pattern's exact frame and its
+                // offset-aware prefix checks -- is the outer guard's condition,
+                // emitted at this level so it is VISIBLE to the guard it gates.
+                const frame_gate = try self.emitBinaryFrameGate(scrutinee_local, cb.segments);
 
                 // Everything that READS the frame -- the literal/pinned/repeated
                 // value comparisons and the segment extractions -- runs inside
@@ -14785,12 +14730,13 @@ pub const IrBuilder = struct {
                 // guard `buildFrameAuthorizedBinaryMatch` places on it.
                 var dominated_frame = self.pushInstructionBuffer();
                 errdefer dominated_frame.discardAndRestore();
-                const value_conditions = try self.emitBinaryValueChecksSplit(
+                var value_conditions = try self.emitBinaryValueChecksSplit(
                     cb.segments,
                     scrutinee_local,
                     resolver,
                     &read_plan,
                 );
+                defer value_conditions.deinit(self.allocator);
 
                 var success_frame = self.pushInstructionBuffer();
                 errdefer success_frame.discardAndRestore();
@@ -14807,7 +14753,7 @@ pub const IrBuilder = struct {
                 );
                 try self.lowerDecisionTreeForCaseNode(cb.success, case_arms, scrutinee_map, dest, span, narrowing_context);
                 const success_body = try success_frame.takeOwnedSliceAndRestore();
-                const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, value_conditions, success_body);
+                const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, success_body);
                 dominated_frame.discardAndRestore();
                 try self.current_instrs.append(self.allocator, outer_guard);
                 try self.lowerDecisionTreeForCaseNode(cb.failure, case_arms, scrutinee_map, dest, span, narrowing_context);
@@ -15398,27 +15344,26 @@ pub const IrBuilder = struct {
                 var read_plan: BinaryReadPlan = .{};
                 defer read_plan.deinit(self.allocator);
                 const scrutinee_local = try self.resolveScrutinee(cb.scrutinee, scrutinee_map);
-                const len_check_local = try self.emitBinaryRangeCheck(
-                    scrutinee_local,
-                    .{ .static = 0 },
-                    .{ .static = cb.min_byte_size },
-                );
+                // The same authorization model as a case arm: the read-free
+                // frame gate is the outer guard's condition, and everything that
+                // READS the frame -- the value comparisons, the frame completion,
+                // the extractions -- runs inside it. A failed value check falls
+                // through to the next clause via the nested guard
+                // `buildFrameAuthorizedBinaryMatch` places on it.
+                const frame_gate = try self.emitBinaryFrameGate(scrutinee_local, cb.segments);
 
-                var dispatch_condition = len_check_local;
-                if (try self.emitBinaryPrefixChecks(cb.segments, scrutinee_local)) |prefix_condition| {
-                    dispatch_condition = try self.emitAnd(dispatch_condition, prefix_condition);
-                }
-                if (try self.emitBinaryValueChecks(
+                var dominated_frame = self.pushInstructionBuffer();
+                errdefer dominated_frame.discardAndRestore();
+                var value_conditions = try self.emitBinaryValueChecksSplit(
                     cb.segments,
                     scrutinee_local,
                     resolver,
                     &read_plan,
-                )) |value_condition| {
-                    dispatch_condition = try self.emitAnd(dispatch_condition, value_condition);
-                }
+                );
+                defer value_conditions.deinit(self.allocator);
 
-                var frame = self.pushInstructionBuffer();
-                errdefer frame.discardAndRestore();
+                var success_frame = self.pushInstructionBuffer();
+                errdefer success_frame.discardAndRestore();
 
                 // A refinement in the success subtree may read a binding from
                 // this binary pattern, so populate the owning clause's exact
@@ -15437,10 +15382,10 @@ pub const IrBuilder = struct {
                 // emitted sibling bodies in this node, and made refinement guard
                 // nodes unreachable.
                 try self.lowerDecisionTreeForDispatch(cb.success, clauses, scrutinee_map);
-                const success_body = try frame.takeOwnedSliceAndRestore();
-                try self.current_instrs.append(self.allocator, .{
-                    .guard_block = .{ .condition = dispatch_condition, .body = success_body },
-                });
+                const success_body = try success_frame.takeOwnedSliceAndRestore();
+                const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, success_body);
+                dominated_frame.discardAndRestore();
+                try self.current_instrs.append(self.allocator, outer_guard);
                 try self.lowerDecisionTreeForDispatch(cb.failure, clauses, scrutinee_map);
             },
             .bind => |bind_node| {
@@ -30338,12 +30283,13 @@ test "P0-07 R4-F3 condition-time binary size extraction selects local by Binding
     builder.next_local = 100;
     var read_plan: IrBuilder.BinaryReadPlan = .{};
     defer read_plan.deinit(alloc);
-    _ = try builder.emitBinaryValueChecks(
+    var conditions = try builder.emitBinaryValueChecksSplit(
         &segments,
         7,
         .{ .clause = &clause },
         &read_plan,
     );
+    defer conditions.deinit(alloc);
 
     var canonical_size_reads: usize = 0;
     var range_checks: [2]BinLenCheck = undefined;
@@ -30452,12 +30398,13 @@ test "P0-07 R4-F3 utf8 condition emits frame-local first-byte and decoded-width 
     builder.next_local = 100;
     var read_plan: IrBuilder.BinaryReadPlan = .{};
     defer read_plan.deinit(alloc);
-    const condition = try builder.emitBinaryValueChecks(
+    var conditions = try builder.emitBinaryValueChecksSplit(
         &.{segment},
         7,
         .{ .clause = &clause },
         &read_plan,
     );
+    defer conditions.deinit(alloc);
 
     var range_checks: [2]BinLenCheck = undefined;
     var range_check_count: usize = 0;
@@ -30490,7 +30437,7 @@ test "P0-07 R4-F3 utf8 condition emits frame-local first-byte and decoded-width 
         else => {},
     };
 
-    try std.testing.expect(condition != null);
+    try std.testing.expect(conditions.utf8_validity != null);
     try std.testing.expectEqual(@as(usize, 2), range_check_count);
     const read = utf8_read orelse return error.ExpectedUtf8Read;
     const advance = saturating_add orelse return error.ExpectedSaturatingAdd;
@@ -30504,7 +30451,7 @@ test "P0-07 R4-F3 utf8 condition emits frame-local first-byte and decoded-width 
             validity_conjunction.rhs == read.dest_valid,
     );
     const controlling_conjunction = boolean_ands[1];
-    try std.testing.expectEqual(condition.?, controlling_conjunction.dest);
+    try std.testing.expectEqual(conditions.utf8_validity.?, controlling_conjunction.dest);
     try std.testing.expect(
         controlling_conjunction.lhs == validity_conjunction.dest or
             controlling_conjunction.rhs == validity_conjunction.dest,
@@ -33630,6 +33577,54 @@ test "P0-07 task 474 zero-width integers materialize typed zeros before dynamic 
     }
 }
 
+test "P0-07 an unsized String before the last binary segment is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+
+    var builder = IrBuilder.init(allocator, &interner);
+    defer builder.deinit();
+    builder.next_local = 200;
+
+    // `<<rest::String, tag::u8>>`: the unsized String consumes the rest of
+    // the data, so `tag` could never be read. The refusal names the String.
+    const rest_span = ast.SourceSpan{ .start = 11, .end = 23 };
+    const rest_first = [_]hir_mod.BinaryMatchSegment{
+        .{
+            .pattern = null,
+            .type_spec = .string,
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = rest_span,
+        },
+        .{
+            .pattern = null,
+            .type_spec = .{ .integer = .{ .signed = false, .bits = 8 } },
+            .endianness = .big,
+            .size = null,
+            .string_literal = null,
+            .span = .{ .start = 25, .end = 32 },
+        },
+    };
+    try std.testing.expectError(error.BinaryPatternRestNotLast, builder.emitBinaryFrameGate(7, &rest_first));
+    try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
+    try std.testing.expectEqual(rest_span.start, builder.errors.items[0].span.start);
+    try std.testing.expectEqual(rest_span.end, builder.errors.items[0].span.end);
+
+    // `<<tag::u8, rest::String>>` is the valid order: it consumes the rest,
+    // so it is neither fixed nor completed by an end check.
+    const rest_last = [_]hir_mod.BinaryMatchSegment{ rest_first[1], rest_first[0] };
+    const layout = try builder.binaryPatternLayout(&rest_last);
+    try std.testing.expect(layout.consumes_rest);
+    try std.testing.expect(!layout.fixed);
+    try std.testing.expect(!layout.needsCompletion());
+    try std.testing.expectEqual(@as(u32, 1), layout.min_bytes);
+    try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
+}
+
 test "P0-07 task 474 nonzero sub-byte after dynamic preserves its diagnostic" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -34016,7 +34011,6 @@ fn task474ExpectBinaryEntryArtifacts(
             const decision = hir_mod.Decision{ .check_binary = .{
                 .scrutinee = scrutinee,
                 .owner_body_index = 0,
-                .min_byte_size = 8,
                 .segments = &segments,
                 .success = try testSuccessDecision(allocator, 0),
                 .failure = try testSuccessDecision(allocator, 1),

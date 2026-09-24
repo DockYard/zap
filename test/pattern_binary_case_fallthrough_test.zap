@@ -6,6 +6,7 @@ pub struct PatternBinaryCaseFallthroughTest {
       assert(tag("\x01\x05") == "one")
       assert(tag("\x02\x05") == "other")
       assert(tag("\x01") == "other")
+      assert(tag("\x01\x05\x06") == "other")
     }
 
     test("chained literal arms each stay reachable") {
@@ -46,6 +47,12 @@ pub struct PatternBinaryCaseFallthroughTest {
     test("a tail-recursive case keeps later rows' bindings through a failed guard") {
       assert(sum_down(10, 0) == 55)
       assert(sum_down(100000, 0) == 1099945)
+    }
+
+    test("a closed pattern rejects trailing bytes at every nesting level") {
+      assert(nested_payload("\x02ABCD") == "CD")
+      assert(nested_payload("\x02ABCDE") == "no match")
+      assert(nested_payload("\x01ABC") == "no match")
     }
 
     test("a function clause whose value check fails reaches the next clause") {
@@ -121,6 +128,13 @@ pub struct PatternBinaryCaseFallthroughTest {
       {0, _} -> total
       {_, reached} if reached > 1000000 -> reached
       {left, sum} -> sum_down(left - 1, sum + left)
+    }
+  }
+
+  fn nested_payload(data :: String) -> String {
+    case data {
+      <<<<length::u8, _inner::String-size(length)>>::String-size(3), payload::String-size(length)>> -> payload
+      _ -> "no match"
     }
   }
 

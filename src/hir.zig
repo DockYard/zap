@@ -865,7 +865,6 @@ pub const CheckBinaryNode = struct {
     /// arm/clause, which would resolve pins and extraction locals from a sibling
     /// row with the same segment positions.
     owner_body_index: u32,
-    min_byte_size: u32,
     segments: []const BinaryMatchSegment,
     success: *const Decision,
     failure: *const Decision,
@@ -3041,7 +3040,6 @@ fn compileBinaryCheck(
             node.* = .{ .check_binary = .{
                 .scrutinee = scrutinee_expr,
                 .owner_body_index = row.body_index,
-                .min_byte_size = try computeBinaryMinByteSize(segments),
                 .segments = segments,
                 .success = success,
                 .failure = continuation,
@@ -3184,7 +3182,6 @@ fn withFailureContinuation(
             result.* = .{ .check_binary = .{
                 .scrutinee = check.scrutinee,
                 .owner_body_index = check.owner_body_index,
-                .min_byte_size = check.min_byte_size,
                 .segments = check.segments,
                 .success = try withFailureContinuation(allocator, check.success, continuation, child_depth),
                 .failure = try withFailureContinuation(allocator, check.failure, continuation, child_depth),
@@ -3244,45 +3241,6 @@ fn allocatePatternMatrixContinuationNode(
         return error.PatternMatrixDecisionBudgetExceeded;
     try budget.enter(absolute_depth);
     return allocator.create(Decision);
-}
-
-/// Largest binary-pattern width (in bytes) representable downstream — the
-/// IR's `BinOffset.static` is a `u32`. Sizes are accumulated in `u64` and
-/// checked against this so a hostile `size(n)` literal (n up to 2^32-1)
-/// cannot wrap the accumulator or panic the compiler (audit ir-1--07).
-const max_binary_pattern_bytes: u64 = std.math.maxInt(u32);
-
-/// Compute the minimum byte size required by a binary pattern's segments.
-/// Sub-byte integer/float types accumulate bit-wise and round up; string
-/// segments with literal sizes contribute their byte length. All arithmetic
-/// is performed in `u64`; a pattern whose minimum width exceeds
-/// `max_binary_pattern_bytes` is rejected with a diagnostic rather than
-/// overflowing a `u32` (audit ir-1--07).
-fn computeBinaryMinByteSize(segments: []const BinaryMatchSegment) !u32 {
-    var min_bits: u64 = 0;
-    for (segments) |seg| {
-        switch (seg.type_spec) {
-            .default => min_bits += 8,
-            .integer => |i| min_bits += i.bits,
-            .float => |f| min_bits += f.bits,
-            .string => {
-                if (min_bits % 8 != 0) min_bits = (min_bits + 7) / 8 * 8;
-                if (seg.size) |sz| {
-                    switch (sz) {
-                        .literal => |n| min_bits += @as(u64, n) * 8,
-                        .variable => {},
-                    }
-                }
-            },
-            .utf8 => min_bits += 8,
-            .utf16 => min_bits += 16,
-            .utf32 => min_bits += 32,
-        }
-        if (min_bits > max_binary_pattern_bytes * 8) return error.BinaryPatternTooLarge;
-    }
-    const min_bytes = (min_bits + 7) / 8;
-    if (min_bytes > max_binary_pattern_bytes) return error.BinaryPatternTooLarge;
-    return @intCast(min_bytes);
 }
 
 fn literalEquals(a: LiteralValue, b: LiteralValue) bool {
