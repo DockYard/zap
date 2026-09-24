@@ -21448,6 +21448,12 @@ pub const BinaryHelpers = struct {
         return @intCast(shifted & mask);
     }
 
+    /// The host byte order, as a container-level (hence comptime) constant.
+    /// `std.mem.readInt` byte-swaps when its endianness differs from the host's;
+    /// a runtime-known endianness would compile that swap for every width, and
+    /// the backend cannot lower `@byteSwap` on integers near 65535 bits.
+    const native_endian = builtin.cpu.arch.endian();
+
     /// Read an arbitrary-width binary integer segment as its exact reified
     /// type.
     ///
@@ -21473,49 +21479,96 @@ pub const BinaryHelpers = struct {
         bit_offset: i64,
         endianness_little: i64,
     ) ResultType {
-        const info = @typeInfo(ResultType).int;
-        const bits: usize = info.bits;
+        const bits: usize = @typeInfo(ResultType).int.bits;
         if (bits == 0) return 0;
 
-        const UnsignedType = std.meta.Int(.unsigned, info.bits);
+        // The field spans `field_bytes` value-bytes. Each is assembled from
+        // the window as an 8-bit chunk, so the work is linear in the field's
+        // size and every shift is on a `u8`: no whole-width shift (which would
+        // be quadratic for wide fields and ill-typed for one-bit ones).
+        const field_bytes = (bits + 7) / 8;
+        const leading_bits = field_bytes * 8 - bits;
 
-        const o = byteIndex(offset, data.len);
         const start_bit: usize = if (bit_offset < 0) 0 else @intCast(bit_offset);
-        const total_bits = start_bit + bits;
-        const window_bytes = (total_bits + 7) / 8;
-        if (o >= data.len or window_bytes > data.len - o) return 0;
+        const first_byte = byteIndex(offset, data.len) +| start_bit / 8;
+        const field_start: usize = start_bit % 8;
+        const window_bytes = (field_start + bits + 7) / 8;
+        if (first_byte >= data.len or window_bytes > data.len - first_byte) return 0;
+        const window = data[first_byte..][0..window_bytes];
 
-        var raw: UnsignedType = 0;
+        // The value-bytes are laid out in the host's own byte order, so the
+        // final read is a plain reinterpretation with no byte swap.
+        var native_bytes: [field_bytes]u8 = undefined;
+        const most_significant_slot = nativeByteSlot(field_bytes, field_bytes - 1);
         if (endianness_little == 0) {
-            // Big-endian: the whole field, most-significant bit first.
-            var index: usize = 0;
-            while (index < bits) : (index += 1) {
-                const bit_position = start_bit + index;
-                const byte = data[o + bit_position / 8];
-                const bit: u1 = @intCast((byte >> @intCast(7 - bit_position % 8)) & 1);
-                raw = (raw << 1) | @as(UnsignedType, bit);
+            // Big-endian: the field right-aligned, most significant value-byte
+            // first. The chunk of significance `s` starts `8 * (field_bytes -
+            // 1 - s)` bits into the field, less `leading_bits`: the most
+            // significant chunk starts before the field, and those bits are
+            // masked off (or lie before the window and read as zero).
+            for (0..field_bytes) |index| {
+                const chunk_start = @as(isize, @intCast(field_start + index * 8)) - @as(isize, leading_bits);
+                native_bytes[nativeByteSlot(field_bytes, field_bytes - 1 - index)] = windowChunk(window, chunk_start);
             }
+            native_bytes[most_significant_slot] &= @as(u8, 0xFF) >> @intCast(leading_bits);
         } else {
-            // Little-endian: value-bytes least-significant first, each byte
-            // itself MSB-origin.
-            var byte_index: usize = 0;
-            while (byte_index * 8 < bits) : (byte_index += 1) {
-                const chunk_bits = @min(@as(usize, 8), bits - byte_index * 8);
-                var chunk: UnsignedType = 0;
-                var index: usize = 0;
-                while (index < chunk_bits) : (index += 1) {
-                    const bit_position = start_bit + byte_index * 8 + index;
-                    const byte = data[o + bit_position / 8];
-                    const bit: u1 = @intCast((byte >> @intCast(7 - bit_position % 8)) & 1);
-                    chunk = (chunk << 1) | @as(UnsignedType, bit);
-                }
-                raw |= chunk << @intCast(byte_index * 8);
+            // Little-endian: value-bytes least significant first, each one the
+            // next 8 field bits read MSB-origin; the most significant chunk
+            // holds only the field's remaining bits.
+            for (0..field_bytes) |index| {
+                native_bytes[nativeByteSlot(field_bytes, index)] = windowChunk(window, @intCast(field_start + index * 8));
             }
+            native_bytes[most_significant_slot] >>= @intCast(leading_bits);
         }
 
-        // For a signed result, reinterpret the exact-width magnitude as
-        // two's-complement; for an unsigned result this is the identity.
-        return @bitCast(raw);
+        const Unsigned = std.meta.Int(.unsigned, @typeInfo(ResultType).int.bits);
+        return @bitCast(assembleUnsigned(Unsigned, field_bytes, &native_bytes));
+    }
+
+    /// The index, in a host-byte-order image of a `field_bytes`-byte integer,
+    /// of the byte with the given significance (0 is least significant).
+    fn nativeByteSlot(comptime field_bytes: usize, significance: usize) usize {
+        return switch (native_endian) {
+            .little => significance,
+            .big => field_bytes - 1 - significance,
+        };
+    }
+
+    /// The 8 window bits starting at MSB-origin bit position `start`. Bits
+    /// before the window's first bit or after its last byte read as zero, so a
+    /// chunk never touches memory outside `window`.
+    fn windowChunk(window: []const u8, start: isize) u8 {
+        if (start < 0) return window[0] >> @intCast(-start);
+        const position: usize = @intCast(start);
+        const byte_index = position / 8;
+        const shift: u3 = @intCast(position % 8);
+        const high = window[byte_index] << shift;
+        if (shift == 0 or byte_index + 1 >= window.len) return high;
+        return high | (window[byte_index + 1] >> @intCast(8 - @as(u4, shift)));
+    }
+
+    /// The `Unsigned` whose value-bytes are `native_bytes`, a host-byte-order
+    /// image with every bit above the field width already zero. A single
+    /// byte-multiple integer holds the image whenever it fits Zig's 65535-bit
+    /// limit; the seven widest widths split off the most significant byte and
+    /// add it with one shift, which stays linear.
+    fn assembleUnsigned(
+        comptime Unsigned: type,
+        comptime field_bytes: usize,
+        native_bytes: *const [field_bytes]u8,
+    ) Unsigned {
+        if (comptime field_bytes * 8 <= std.math.maxInt(u16)) {
+            const Container = std.meta.Int(.unsigned, field_bytes * 8);
+            return @intCast(std.mem.readInt(Container, native_bytes, native_endian));
+        }
+        const Rest = std.meta.Int(.unsigned, (field_bytes - 1) * 8);
+        const most_significant = native_bytes[nativeByteSlot(field_bytes, field_bytes - 1)];
+        const rest_bytes = switch (native_endian) {
+            .little => native_bytes[0 .. field_bytes - 1],
+            .big => native_bytes[1..],
+        };
+        const rest = std.mem.readInt(Rest, rest_bytes, native_endian);
+        return (@as(Unsigned, most_significant) << ((field_bytes - 1) * 8)) | rest;
     }
 
     // --- Float reads ---
@@ -21625,6 +21678,72 @@ test "BinaryHelpers.readInteger decodes MSB-origin arbitrary widths" {
 
     // A zero-width read touches nothing and is the typed zero.
     try std.testing.expectEqual(@as(u0, 0), BinaryHelpers.readInteger(u0, &twelve, 0, 0, 0));
+}
+
+test "BinaryHelpers.readInteger decodes every narrow width, including one-bit fields" {
+    // Two bytes whose bit pattern distinguishes every field position.
+    const data = [_]u8{ 0b1011_0101, 0b0110_1001 };
+    const window: u16 = (@as(u16, data[0]) << 8) | data[1];
+    inline for (1..8) |width| {
+        const Unsigned = std.meta.Int(.unsigned, width);
+        const Signed = std.meta.Int(.signed, width);
+        // Every MSB-origin start bit whose field fits the two-byte window.
+        inline for (0..8) |bit_offset| {
+            const shift: u4 = @intCast(16 - bit_offset - width);
+            const expected: Unsigned = @truncate(window >> shift);
+            // A field narrower than a byte is one value-byte, so both byte
+            // orders read the same bits.
+            try std.testing.expectEqual(expected, BinaryHelpers.readInteger(Unsigned, &data, 0, bit_offset, 0));
+            try std.testing.expectEqual(expected, BinaryHelpers.readInteger(Unsigned, &data, 0, bit_offset, 1));
+            try std.testing.expectEqual(@as(Signed, @bitCast(expected)), BinaryHelpers.readInteger(Signed, &data, 0, bit_offset, 0));
+            try std.testing.expectEqual(@as(Signed, @bitCast(expected)), BinaryHelpers.readInteger(Signed, &data, 0, bit_offset, 1));
+        }
+    }
+}
+
+test "BinaryHelpers.readInteger decodes wide fields linearly, including the widest widths" {
+    // Asserted with `==`: formatting a value this wide on failure makes the
+    // compiler hang or crash.
+
+    // u65 and u129 big-endian: the field's first and last bits set.
+    var u65_bytes = [_]u8{0} ** 9;
+    u65_bytes[0] = 0x80;
+    u65_bytes[8] = 0x80;
+    try std.testing.expect(BinaryHelpers.readInteger(u65, &u65_bytes, 0, 0, 0) == (@as(u65, 1) << 64) | 1);
+
+    // u129 at bit offset 3, big-endian: bits {128, 65, 0} embedded MSB-origin.
+    var u129_bytes = [_]u8{0} ** 17;
+    u129_bytes[0] = 0x10; // field bit 0 (value bit 128) at window bit 3
+    u129_bytes[8] = 0x20; // field bit 63 (value bit 65) at window bit 66 = byte 8 bit 2
+    u129_bytes[16] = 0x10; // field bit 128 (value bit 0) at window bit 131 = byte 16 bit 3
+    const u129_expected = (@as(u129, 1) << 128) | (@as(u129, 1) << 65) | 1;
+    try std.testing.expect(BinaryHelpers.readInteger(u129, &u129_bytes, 0, 3, 0) == u129_expected);
+
+    // i129 little-endian: value-byte 0 = 0x01, top chunk (1 bit) set -> sign bit.
+    var i129_bytes = [_]u8{0} ** 17;
+    i129_bytes[0] = 0x01;
+    i129_bytes[16] = 0x80;
+    const i129_expected: i129 = @bitCast((@as(u129, 1) << 128) | 1);
+    try std.testing.expect(BinaryHelpers.readInteger(i129, &i129_bytes, 0, 0, 1) == i129_expected);
+
+    // The widest widths split off the most significant byte (65535 > 65528).
+    var wide = [_]u8{0xFF} ** 8192;
+    wide[8191] = 0xFE; // the 65535-bit field ends one bit early; its last bit is 1
+    try std.testing.expect(BinaryHelpers.readInteger(i65535, &wide, 0, 0, 0) == @as(i65535, -1));
+    var sparse = [_]u8{0} ** 8192;
+    sparse[0] = 0x80; // value bit 65534
+    sparse[4095] = 0x01; // value bit 32767
+    sparse[8191] = 0x02; // value bit 0
+    const sparse_expected = (@as(u65535, 1) << 65534) | (@as(u65535, 1) << 32767) | 1;
+    try std.testing.expect(BinaryHelpers.readInteger(u65535, &sparse, 0, 0, 0) == sparse_expected);
+
+    // Little-endian at the widest width: value-byte 0 is the least significant.
+    var little = [_]u8{0} ** 8192;
+    little[0] = 0x01;
+    try std.testing.expect(BinaryHelpers.readInteger(u65535, &little, 0, 0, 1) == @as(u65535, 1));
+
+    // A frame too short for the exact window is the typed zero.
+    try std.testing.expect(BinaryHelpers.readInteger(u65535, sparse[0..8191], 0, 0, 0) == @as(u65535, 0));
 }
 
 test "BinaryHelpers.rangeInBounds accepts only complete frame-local ranges" {
