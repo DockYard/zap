@@ -1013,6 +1013,7 @@ pub const MacroEngine = struct {
                     .params = clause.params,
                     .return_type = clause.return_type,
                     .refinement = clause.refinement,
+                    .type_bounds = clause.type_bounds,
                     .body = expanded.stmts,
                     .raises = clause.raises,
                 });
@@ -10857,6 +10858,7 @@ fn exerciseExpressionEvaluatorMacroCtValueOwnership(allocator: std.mem.Allocator
         .params = &params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &body_stmts,
     }};
     const macro_decl = ast.FunctionDecl{
@@ -10930,6 +10932,7 @@ fn exerciseStructLevelMacroCtValueOwnership(allocator: std.mem.Allocator) !void 
         .params = &params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &body_stmts,
     }};
     const macro_decl = ast.FunctionDecl{
@@ -11014,6 +11017,7 @@ fn exerciseDeclarationMacroCtValueOwnership(allocator: std.mem.Allocator) !void 
         .params = &macro_params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &macro_body,
     }};
     const macro_decl = ast.FunctionDecl{
@@ -11036,6 +11040,7 @@ fn exerciseDeclarationMacroCtValueOwnership(allocator: std.mem.Allocator) !void 
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     }};
     const original_decl = ast.FunctionDecl{
@@ -11081,6 +11086,7 @@ fn exerciseDeclarationMacroNoOutputCtValueOwnership(allocator: std.mem.Allocator
         .params = &macro_params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &macro_body,
     }};
     const macro_decl = ast.FunctionDecl{
@@ -11103,6 +11109,7 @@ fn exerciseDeclarationMacroNoOutputCtValueOwnership(allocator: std.mem.Allocator
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     }};
     const original_decl = ast.FunctionDecl{
@@ -11169,6 +11176,7 @@ fn exerciseUsingMacroCtValueOwnership(allocator: std.mem.Allocator) !void {
         .params = &params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &macro_body,
     }};
     const macro_decl = ast.FunctionDecl{

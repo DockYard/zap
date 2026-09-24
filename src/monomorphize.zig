@@ -254,7 +254,7 @@ pub fn monomorphize(
         .specializations = std.AutoHashMap(u64, u32).init(allocator),
         .specialization_counts = std.AutoHashMap(u32, u32).init(allocator),
         .new_groups = .empty,
-        .call_rewrites = std.AutoHashMap(u64, u32).init(allocator),
+        .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(allocator),
         .local_types = std.AutoHashMap(u32, TypeId).init(allocator),
         .errors = .empty,
     };
@@ -493,6 +493,14 @@ const NewGroupEntry = struct {
     target_struct_idx: ?usize = null,
 };
 
+/// What a call the scan redirected becomes: a direct call of `group_id`
+/// carrying `clause_index` -- the call's own index, except for a
+/// specialization that holds only the selected clause, which needs none.
+const CallRewrite = struct {
+    group_id: u32,
+    clause_index: ?u32,
+};
+
 const MonomorphContext = struct {
     allocator: Allocator,
     store: *TypeStore,
@@ -577,7 +585,8 @@ const MonomorphContext = struct {
     /// Newly created specialized groups
     new_groups: std.ArrayListUnmanaged(NewGroupEntry),
     /// Map from (call_site_hash) → new_group_id for rewriting
-    call_rewrites: std.AutoHashMap(u64, u32),
+    /// Calls the scan redirected, keyed by the call expression's address.
+    call_rewrites: std.AutoHashMap(u64, CallRewrite),
     /// Specializations created per source generic group.
     specialization_counts: std.AutoHashMap(u32, u32),
     /// Refusal diagnostics for unbounded specialization growth.
@@ -1546,6 +1555,7 @@ const MonomorphContext = struct {
             const empty_protocol_param_types: []const TypeId = &.{};
             const specialized = self.cloneGroupWithSubs(
                 group,
+                group.clauses,
                 &subs,
                 empty_protocol_param_types,
                 type_args.items,
@@ -1944,10 +1954,10 @@ const MonomorphContext = struct {
         // nested calls like List.empty?(Enum.map([], f)) where the inner
         // call has a concrete return type.
         if (!(try self.isConcreteRuntimeType(arg_type)) and arg.expr.kind == .call) {
-            if (self.call_rewrites.get(@intFromPtr(arg.expr))) |spec_id| {
+            if (self.call_rewrites.get(@intFromPtr(arg.expr))) |rewrite| {
                 for (self.new_groups.items) |entry| {
-                    if (entry.group.id == spec_id and entry.group.clauses.len > 0) {
-                        const spec_ret = entry.group.clauses[0].return_type;
+                    if (entry.group.id == rewrite.group_id and entry.group.clauses.len > 0) {
+                        const spec_ret = selectedClauseReturnType(&entry.group, arg.expr);
                         if (try self.isConcreteRuntimeType(spec_ret)) {
                             arg_type = spec_ret;
                         }
@@ -2117,8 +2127,8 @@ const MonomorphContext = struct {
             },
             .call => {
                 if (!(try self.isConcreteRuntimeType(type_id))) {
-                    if (self.call_rewrites.get(@intFromPtr(expr))) |rewritten_group_id| {
-                        if (self.findFunctionGroupById(rewritten_group_id)) |group| {
+                    if (self.call_rewrites.get(@intFromPtr(expr))) |rewrite| {
+                        if (self.findFunctionGroupById(rewrite.group_id)) |group| {
                             // FCC unified model: a devirtualized `Enumerable.next`
                             // over a `[fn(..) -> ..]` resolves to `List.next`
                             // whose return is `{Atom, Callable, List(Callable)}` —
@@ -2129,8 +2139,11 @@ const MonomorphContext = struct {
                             // recursive combinator call re-specializes for the
                             // boxed element. `typeArgIsMonomorphizationReady`
                             // accepts the boxed-element tuple, rejects free vars.
-                            if (group.clauses.len > 0 and (try self.typeArgIsMonomorphizationReady(group.clauses[0].return_type))) {
-                                type_id = group.clauses[0].return_type;
+                            if (group.clauses.len > 0) {
+                                const selected_return = selectedClauseReturnType(group, expr);
+                                if (try self.typeArgIsMonomorphizationReady(selected_return)) {
+                                    type_id = selected_return;
+                                }
                             }
                         }
                     }
@@ -2498,12 +2511,36 @@ const MonomorphContext = struct {
         return null;
     }
 
+    /// The clause index a call target carries, if any.
+    fn requestedClauseIndex(target: hir.CallTarget) ?u32 {
+        return switch (target) {
+            .direct => |direct| direct.clause_index,
+            .named => |named| named.clause_index,
+            else => null,
+        };
+    }
+
     fn callTargetClauseIndex(target: hir.CallTarget) usize {
         return switch (target) {
             .direct => |direct| if (direct.clause_index) |index| @intCast(index) else 0,
             .named => |named| if (named.clause_index) |index| @intCast(index) else 0,
             else => 0,
         };
+    }
+
+    /// The return type of the clause `call_expr` selected in `group` (which
+    /// has at least one clause). A specialization either keeps its source
+    /// group's clause order, so the call's recorded clause index names the
+    /// same clause in it, or holds only the selected clause, whose index 0
+    /// the call's (out-of-range) index falls back to. Clause 0 alone is right
+    /// only when it IS the selected clause -- a mixed family may list concrete
+    /// clauses, with other return types, before its generic one.
+    fn selectedClauseReturnType(group: *const hir.FunctionGroup, call_expr: *const hir.Expr) TypeId {
+        const index = switch (call_expr.kind) {
+            .call => |call| callTargetClauseIndex(call.target),
+            else => 0,
+        };
+        return group.clauses[if (index < group.clauses.len) index else 0].return_type;
     }
 
     fn callTargetParamType(
@@ -2737,7 +2774,7 @@ const MonomorphContext = struct {
 
                 const generic_group = self.generic_groups.get(target_id) orelse {
                     if (protocol_resolved_target) {
-                        try self.call_rewrites.put(@intFromPtr(expr), target_id);
+                        try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = target_id, .clause_index = requestedClauseIndex(call.target) });
                     }
                     return;
                 };
@@ -2748,6 +2785,27 @@ const MonomorphContext = struct {
                 if (selected_clause_index >= generic_group.clauses.len) return;
                 const selected_clause = &generic_group.clauses[selected_clause_index];
                 if (selected_clause.params.len != call.args.len) return;
+                // A call that selected a concrete clause of a mixed family (an
+                // `Integer` builtin-width clause beside the bounded generic
+                // one) binds no type variable: leave it exactly as a call into
+                // a non-generic group, before any unification work.
+                if (!(try clauseContainsTypeVar(self.store, selected_clause, self.allocator))) {
+                    if (protocol_resolved_target) {
+                        try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = target_id, .clause_index = requestedClauseIndex(call.target) });
+                    }
+                    return;
+                }
+                // A type-only overload specializes only the clause the call
+                // selected: its siblings are other overloads, reached through
+                // calls of their own rather than by runtime dispatch in this
+                // one, and a sibling reusing a type variable's name must not
+                // be rewritten by this call's bindings.
+                const selected_clause_only = hir.isTypeOnlyOverloadGroup(self.store, generic_group);
+                const specialized_clauses = if (selected_clause_only)
+                    generic_group.clauses[selected_clause_index .. selected_clause_index + 1]
+                else
+                    generic_group.clauses;
+                const rewritten_clause_index: ?u32 = if (selected_clause_only) null else requestedClauseIndex(call.target);
 
                 var subs = SubstitutionMap.init(self.allocator);
                 defer subs.deinit();
@@ -2893,11 +2951,14 @@ const MonomorphContext = struct {
                 // Each calling struct needs its own copy of the specialization
                 // so that call_direct resolves within the struct's own IR.
                 const struct_salt: u32 = if (self.current_scan_struct_idx) |idx| @intCast(idx) else 0;
+                // Two clauses of one type-only overload may bind the same type
+                // arguments; each has its own one-clause specialization.
+                const clause_salt: u64 = if (selected_clause_only) @as(u64, selected_clause_index) + 1 else 0;
                 const base_key = hashInstantiation(target_id, type_args.items);
-                const key = base_key +% @as(u64, struct_salt) *% 0x9E3779B97F4A7C15;
+                const key = base_key +% @as(u64, struct_salt) *% 0x9E3779B97F4A7C15 +% clause_salt *% 0xC2B2AE3D27D4EB4F;
                 if (self.specializations.get(key)) |existing_id| {
                     // Already have a specialization for this struct — just record the rewrite
-                    try self.call_rewrites.put(@intFromPtr(expr), existing_id);
+                    try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = existing_id, .clause_index = rewritten_clause_index });
                     // Update type_id for nested call resolution.
                     // Apply subs to the GENERIC GROUP's return type (which uses the
                     // same type var IDs as the subs), NOT expr.type_id (which uses
@@ -2915,7 +2976,7 @@ const MonomorphContext = struct {
 
                 // Create specialized clone
                 const new_id = self.next_group_id.*;
-                const specialized = self.cloneGroupWithSubs(generic_group, &subs, protocol_param_types, type_args.items, new_id, selected_clause_index) catch |err| switch (err) {
+                const specialized = self.cloneGroupWithSubs(generic_group, specialized_clauses, &subs, protocol_param_types, type_args.items, new_id, selected_clause_index) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.HirStructureTooDeep => {
                         try self.appendError(
@@ -2990,7 +3051,7 @@ const MonomorphContext = struct {
                 });
                 try self.specializations.put(key, new_id);
                 // Record this specific call expression for rewriting
-                try self.call_rewrites.put(@intFromPtr(expr), new_id);
+                try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = new_id, .clause_index = rewritten_clause_index });
 
                 // Update the call expression's type_id to the concrete return type.
                 // Apply subs to the GENERIC GROUP's return type (first_clause.return_type)
@@ -3280,9 +3341,12 @@ const MonomorphContext = struct {
         }
     }
 
+    /// Specialize `cloned_clauses` of `group` (every clause, or only the
+    /// selected one of a type-only overload) under `subs` into a new group.
     fn cloneGroupWithSubs(
         self: *MonomorphContext,
         group: *const hir.FunctionGroup,
+        cloned_clauses: []const hir.Clause,
         subs: *const SubstitutionMap,
         protocol_param_types: []const TypeId,
         type_args: []const TypeId,
@@ -3301,7 +3365,7 @@ const MonomorphContext = struct {
 
         var clone_budget = HirWalkBudget{};
         var new_clauses: std.ArrayListUnmanaged(hir.Clause) = .empty;
-        for (group.clauses) |clause| {
+        for (cloned_clauses) |clause| {
             // Substitute types in params
             var new_params = try self.allocator.alloc(hir.TypedParam, clause.params.len);
             for (clause.params, 0..) |param, i| {
@@ -3346,6 +3410,7 @@ const MonomorphContext = struct {
                 .cons_tail_bindings = clause.cons_tail_bindings,
                 .binary_bindings = clause.binary_bindings,
                 .map_bindings = clause.map_bindings,
+                .bounded_variables = try self.boundedVariablesLeftFree(clause.bounded_variables, subs),
             });
         }
 
@@ -3366,10 +3431,17 @@ const MonomorphContext = struct {
             }
             break :blk "";
         };
-        const qualified_base = if (source_struct_prefix.len > 0)
-            try std.fmt.allocPrint(self.allocator, "{s}_{s}", .{ source_struct_prefix, base_name })
+        // A one-clause specialization of a multi-clause overload is named for
+        // its clause: two clauses may bind the same type arguments.
+        const clause_base_name = if (cloned_clauses.len < group.clauses.len)
+            try std.fmt.allocPrint(self.allocator, "{s}__clause_{d}", .{ base_name, source_clause_index })
         else
             base_name;
+        defer if (cloned_clauses.len < group.clauses.len) self.allocator.free(clause_base_name);
+        const qualified_base = if (source_struct_prefix.len > 0)
+            try std.fmt.allocPrint(self.allocator, "{s}_{s}", .{ source_struct_prefix, clause_base_name })
+        else
+            clause_base_name;
         defer if (source_struct_prefix.len > 0) self.allocator.free(qualified_base);
 
         const mangled_str = try mangleName(self.allocator, qualified_base, self.store, type_args);
@@ -3386,6 +3458,22 @@ const MonomorphContext = struct {
             .clauses = try new_clauses.toOwnedSlice(self.allocator),
             .fallback_parent = group.fallback_parent,
         };
+    }
+
+    /// The bounded variables of a cloned clause that `subs` leaves free; a
+    /// bound variable is concrete in the clone and has nothing left to judge.
+    fn boundedVariablesLeftFree(
+        self: *MonomorphContext,
+        bounded_variables: []const types_mod.BoundedVariable,
+        subs: *const SubstitutionMap,
+    ) error{OutOfMemory}![]const types_mod.BoundedVariable {
+        if (bounded_variables.len == 0) return &.{};
+        var left_free: std.ArrayListUnmanaged(types_mod.BoundedVariable) = .empty;
+        for (bounded_variables) |bounded| {
+            if (subs.bindings.contains(bounded.variable)) continue;
+            try left_free.append(self.allocator, bounded);
+        }
+        return left_free.toOwnedSlice(self.allocator);
     }
 
     // -- Deep cloning for specialized copies -----------------------------------
@@ -3866,18 +3954,21 @@ const MonomorphContext = struct {
             .call => |call| {
                 // Check if this specific call expression was recorded for rewriting
                 // during the scan phase (using pointer identity).
-                if (self.call_rewrites.get(@intFromPtr(expr))) |new_id| {
+                if (self.call_rewrites.get(@intFromPtr(expr))) |rewrite| {
                     const mutable_expr: *hir.Expr = @constCast(expr);
                     switch (mutable_expr.kind) {
                         .call => |*c| {
                             switch (c.target) {
-                                .direct => |*dc| dc.function_group_id = new_id,
-                                .dispatch => |*dp| dp.function_group_id = new_id,
-                                .named => |nc| {
+                                .direct => |*dc| {
+                                    dc.function_group_id = rewrite.group_id;
+                                    dc.clause_index = rewrite.clause_index;
+                                },
+                                .dispatch => |*dp| dp.function_group_id = rewrite.group_id,
+                                .named => {
                                     // Rewrite named cross-struct call to direct call
                                     c.target = .{ .direct = .{
-                                        .function_group_id = new_id,
-                                        .clause_index = nc.clause_index,
+                                        .function_group_id = rewrite.group_id,
+                                        .clause_index = rewrite.clause_index,
                                     } };
                                 },
                                 else => {},
@@ -4438,7 +4529,7 @@ pub fn specializeSpawnManagers(
         .specializations = std.AutoHashMap(u64, u32).init(allocator),
         .specialization_counts = std.AutoHashMap(u32, u32).init(allocator),
         .new_groups = .empty,
-        .call_rewrites = std.AutoHashMap(u64, u32).init(allocator),
+        .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(allocator),
         .local_types = std.AutoHashMap(u32, TypeId).init(allocator),
         .errors = .empty,
     };
@@ -4579,7 +4670,7 @@ pub fn specializeSpawnManagers(
 
             var empty_subs = SubstitutionMap.init(allocator);
             defer empty_subs.deinit();
-            var cloned = try ctx.cloneGroupWithSubs(orig, &empty_subs, &[_]TypeId{}, &[_]TypeId{}, clone_id, 0);
+            var cloned = try ctx.cloneGroupWithSubs(orig, orig.clauses, &empty_subs, &[_]TypeId{}, &[_]TypeId{}, clone_id, 0);
 
             const base_name = interner.get(orig.name);
             const suffixed = try std.fmt.allocPrint(allocator, "{s}__mm_{s}", .{ base_name, modelSuffix(model) });
@@ -5129,16 +5220,26 @@ fn rewriteManagedSpawnCall(allocator: Allocator, site: ManagedSpawnSite, special
     }
 }
 
-/// Check if a function group has type variable parameters (is generic).
+/// Check if a function group has type variable parameters (is generic). ANY
+/// clause decides: a type-only overload group may hold concrete clauses
+/// beside a generic one in any order (`Integer`'s builtin-width clauses
+/// beside its bounded generic clause), and the generic clause's calls must
+/// still be specialized. A call whose selected clause binds no type variable
+/// is left alone by the scan, and a type-only overload's specialization holds
+/// only the selected clause, so the concrete clauses gain no copies.
 fn genericGroupContainsTypeVar(store: *const TypeStore, group: *const hir.FunctionGroup, allocator: Allocator) TypeWalkError!bool {
-    if (group.clauses.len == 0) return false;
-    const first_clause = &group.clauses[0];
-    for (first_clause.params) |param| {
+    for (group.clauses) |*clause| {
+        if (try clauseContainsTypeVar(store, clause, allocator)) return true;
+    }
+    return false;
+}
+
+/// Whether one clause's parameter or return types mention a type variable.
+fn clauseContainsTypeVar(store: *const TypeStore, clause: *const hir.Clause, allocator: Allocator) TypeWalkError!bool {
+    for (clause.params) |param| {
         if (try containsTypeVar(store, param.type_id, allocator)) return true;
     }
-    // Also check return type
-    if (try containsTypeVar(store, first_clause.return_type, allocator)) return true;
-    return false;
+    return try containsTypeVar(store, clause.return_type, allocator);
 }
 
 /// Check if a TypeId contains any type variables.
@@ -5384,7 +5485,7 @@ fn initTestMonomorphContext(
         .specializations = std.AutoHashMap(u64, u32).init(allocator),
         .specialization_counts = std.AutoHashMap(u32, u32).init(allocator),
         .new_groups = .empty,
-        .call_rewrites = std.AutoHashMap(u64, u32).init(allocator),
+        .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(allocator),
         .local_types = std.AutoHashMap(u32, TypeId).init(allocator),
         .errors = .empty,
     };
@@ -5642,7 +5743,7 @@ test "cloneGroupWithSubs propagates source-qualified name allocation OOM" {
     const type_args = [_]TypeId{TypeStore.I64};
     try std.testing.expectError(
         error.OutOfMemory,
-        ctx.cloneGroupWithSubs(&functions[0], &subs, &.{}, &type_args, next_group_id, 0),
+        ctx.cloneGroupWithSubs(&functions[0], functions[0].clauses, &subs, &.{}, &type_args, next_group_id, 0),
     );
 }
 
@@ -5758,7 +5859,7 @@ test "cloneGroupWithSubs does not fall back to base group name on mangle OOM" {
     const type_args = [_]TypeId{TypeStore.I64};
     try std.testing.expectError(
         error.OutOfMemory,
-        ctx.cloneGroupWithSubs(&group, &subs, &.{}, &type_args, next_group_id, 0),
+        ctx.cloneGroupWithSubs(&group, group.clauses, &subs, &.{}, &type_args, next_group_id, 0),
     );
 }
 
@@ -5911,7 +6012,7 @@ test "protocol constraint replacement compares substituted source params" {
         .specializations = std.AutoHashMap(u64, u32).init(alloc),
         .specialization_counts = std.AutoHashMap(u32, u32).init(alloc),
         .new_groups = .empty,
-        .call_rewrites = std.AutoHashMap(u64, u32).init(alloc),
+        .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(alloc),
         .local_types = std.AutoHashMap(u32, TypeId).init(alloc),
         .errors = .empty,
         .current_subs = &subs,
@@ -5967,7 +6068,7 @@ test "monomorphizer rejects structurally oversized specialization type arguments
         .specializations = std.AutoHashMap(u64, u32).init(alloc),
         .specialization_counts = std.AutoHashMap(u32, u32).init(alloc),
         .new_groups = .empty,
-        .call_rewrites = std.AutoHashMap(u64, u32).init(alloc),
+        .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(alloc),
         .local_types = std.AutoHashMap(u32, TypeId).init(alloc),
         .errors = .empty,
     };

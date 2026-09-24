@@ -433,6 +433,18 @@ Start small:
 
 That gives Zap most of the practical value without importing the hardest parts of modern type theory.
 
+### Implemented: `where` bounds on type variables
+
+A lowercase name in a signature is a type variable. A function clause may bound one after its return type (and `raises` row, before any `if` guard):
+
+```zap
+pub fn double(value :: width) -> width where width :: Integer {
+  value + value
+}
+```
+
+The variable then binds only to types the named struct represents. `Integer` admits every integer width (`u8` through `u65535`, `i8` through `i65535`) and nothing else, so `double(:ok)` is a compile error (`` `Atom` does not satisfy `where width :: Integer` ``). Several bounds are separated by commas, and the `where` may start on the next line. A bounded generic function may pass its own bounded variable to another function with the same bound; an unbounded variable may not. Inside the function the variable stands for every type its bound admits, so passing it where one particular type (say `i64`) is required is an error. A bounded function cannot be used as a function value (`&double/1`), and an anonymous function cannot declare bounds.
+
 ## 5. Exhaustiveness And Match Analysis
 
 ### Recommendation

@@ -2581,6 +2581,7 @@ fn collectStructExtendsAllocationFailureImpl(allocator: std.mem.Allocator) !void
             .params = &.{},
             .return_type = null,
             .refinement = null,
+            .type_bounds = &.{},
             .body = null,
         },
     };

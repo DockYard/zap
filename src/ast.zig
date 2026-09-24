@@ -372,6 +372,16 @@ pub const StructName = struct {
         }
         return buf.toOwnedSlice(alloc);
     }
+
+    /// Intern the dotted spelling of this name (`Foo.Bar`). A one-part name is
+    /// its part's own id, so only a dotted name allocates.
+    pub fn internDotted(self: StructName, alloc: std.mem.Allocator, interner: *StringInterner) !StringId {
+        if (self.parts.len == 0) return 0;
+        if (self.parts.len == 1) return self.parts[0];
+        const text = try self.joinedWith(alloc, interner, ".");
+        defer alloc.free(text);
+        return interner.intern(text);
+    }
 };
 
 // ============================================================
@@ -591,11 +601,26 @@ pub const FunctionDecl = struct {
     pub const Visibility = enum { public, private };
 };
 
+/// One `where variable :: Struct` bound on a function clause: the type
+/// variable named `variable` may only bind to a type that the struct `bound`
+/// represents -- `where width :: Integer` admits every integer width and
+/// nothing else.
+pub const TypeBound = struct {
+    meta: NodeMeta,
+    variable: StringId,
+    bound: StructName,
+};
+
 pub const FunctionClause = struct {
     meta: NodeMeta,
     params: []const Param,
     return_type: ?*const TypeExpr,
     refinement: ?*const Expr,
+    /// The clause's `where variable :: Struct` bounds in source order, empty
+    /// when it declares none. Deliberately required: every place that
+    /// rebuilds a clause must say what happens to its bounds, so none can
+    /// silently drop one.
+    type_bounds: []const TypeBound,
     body: ?[]const Stmt = null,
     /// Declared error row from a `raises` annotation on the signature.
     ///

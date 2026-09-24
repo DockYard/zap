@@ -10401,6 +10401,7 @@ test "interpreter: error captures function source span provenance" {
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &.{},
     };
     const decl = try alloc.create(ast.FunctionDecl);

@@ -13426,6 +13426,18 @@ fn remapFunctionClause(alloc: std.mem.Allocator, clause: *ast.FunctionClause, re
         }
         clause.raises = mutable_row;
     }
+    if (clause.type_bounds.len > 0) {
+        // Each `where` bound names a type variable and a struct with StringIds
+        // from the parser's per-unit local interner; remap both into the
+        // global interner like the types they restrict.
+        const mutable_bounds = try alloc.alloc(ast.TypeBound, clause.type_bounds.len);
+        for (clause.type_bounds, 0..) |bound, i| {
+            mutable_bounds[i] = bound;
+            mutable_bounds[i].variable = remap[bound.variable];
+            try remapStructName(alloc, &mutable_bounds[i].bound, remap);
+        }
+        clause.type_bounds = mutable_bounds;
+    }
     if (clause.refinement) |ref| {
         const mutable_ref = try alloc.create(ast.Expr);
         mutable_ref.* = ref.*;
@@ -14714,6 +14726,7 @@ fn makeP4J2KernelProgram(
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
     const function = try allocator.create(ast.FunctionDecl);
@@ -14752,6 +14765,7 @@ fn makeP4J2FunctionProgram(
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
     const function = try allocator.create(ast.FunctionDecl);
@@ -16326,6 +16340,47 @@ test "remap depth exhaustion reports a structured project diagnostic" {
     try std.testing.expect(diagnostic.help != null);
 }
 
+test "remapFunctionDecl rewrites where bounds through the remap table" {
+    // A `where width :: Numbers.Integer` bound holds local-interner StringIds
+    // for the variable and every struct-name part; the merge into the global
+    // interner must remap them, or the bound decodes to unrelated names.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const meta: ast.NodeMeta = .{ .span = .{ .start = 0, .end = 0 } };
+
+    const remap = try alloc.alloc(ast.StringId, 6);
+    for (remap, 0..) |*entry, index| entry.* = @intCast(5 - index);
+
+    const bound_parts = try alloc.alloc(ast.StringId, 2);
+    bound_parts[0] = 1;
+    bound_parts[1] = 2;
+    const bounds = try alloc.alloc(ast.TypeBound, 1);
+    bounds[0] = .{ .meta = meta, .variable = 0, .bound = .{ .parts = bound_parts, .span = meta.span } };
+    const clauses = try alloc.alloc(ast.FunctionClause, 1);
+    clauses[0] = .{
+        .meta = meta,
+        .params = &.{},
+        .return_type = null,
+        .refinement = null,
+        .type_bounds = bounds,
+        .body = null,
+    };
+    var fd: ast.FunctionDecl = .{
+        .meta = meta,
+        .name = 3,
+        .visibility = .public,
+        .clauses = clauses,
+    };
+
+    try remapFunctionDecl(alloc, &fd, remap);
+
+    const remapped = fd.clauses[0].type_bounds[0];
+    try std.testing.expectEqual(@as(ast.StringId, 5), remapped.variable);
+    try std.testing.expectEqual(@as(ast.StringId, 4), remapped.bound.parts[0]);
+    try std.testing.expectEqual(@as(ast.StringId, 3), remapped.bound.parts[1]);
+}
+
 test "remapFunctionDecl rewrites name_expr through the remap table" {
     // Regression: name_expr (used for `pub fn unquote(name)(...)`) holds
     // a var_ref to a local-interner StringId. Before the fix, the
@@ -16366,6 +16421,7 @@ test "remapFunctionDecl rewrites name_expr through the remap table" {
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
     var fd: ast.FunctionDecl = .{

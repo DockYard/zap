@@ -1797,6 +1797,7 @@ fn installRecursiveComptimeFunctionFixture(
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
     const decl = try alloc.create(ast.FunctionDecl);
@@ -1853,6 +1854,7 @@ fn installNestedArgumentComptimeFunctionFixture(
         .params = params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
 
@@ -1915,6 +1917,7 @@ fn installQuotedIntrinsicMacroFixture(
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
 
@@ -5446,6 +5449,7 @@ fn buildReflectionClauseSignature(
         try buf.str(" -> ");
         try appendReflectionTypeExpr(&buf, return_type, interner, graph);
     }
+    try signature.appendTypeBounds(&buf, clause.type_bounds, interner);
     if (clause.refinement) |refinement| {
         try buf.str(" if ");
         try signature.appendExpr(&buf, refinement, interner, graph);
@@ -7071,6 +7075,7 @@ test "docs-reflection: generic type arguments are retained in signatures" {
         .params = &params,
         .return_type = &list_type,
         .refinement = null,
+        .type_bounds = &.{},
     };
 
     const rendered = try buildReflectionClauseSignature(allocator, "identity", clause, &interner, &graph);

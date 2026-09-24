@@ -793,6 +793,7 @@ fn makePublicRaiseFunction(
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
 
@@ -818,6 +819,7 @@ fn makePublicFunctionWithBody(
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
 

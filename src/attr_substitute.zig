@@ -1102,6 +1102,7 @@ test "substituteAttributes borrows scope attribute lists without scratch leaks" 
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body[0..],
     }};
     const function_decl = try setup_alloc.create(ast.FunctionDecl);

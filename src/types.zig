@@ -46,11 +46,47 @@ pub const BindingOwnershipInfo = struct {
     active_borrows: u32 = 0,
 };
 
+/// The clause the type checker selected for one call: the function family it
+/// resolved and the clause's index in that family.
+pub const CallClauseSelection = struct {
+    family_id: scope_mod.FunctionFamilyId,
+    clause_index: u32,
+};
+
+/// A bounded type variable a call must satisfy, with its bound: a callee
+/// clause's variable instance for one call (type checker) or a HIR clause's
+/// variable (HIR builder, IR builder).
+pub const BoundedVariable = struct {
+    variable: TypeVarId,
+    bound: VariableBound,
+};
+
+/// What a `where variable :: Struct` bound says about one type variable: it
+/// binds only to a type whose representing struct
+/// (`TypeStore.typeToStructName`) is `struct_name` -- `Integer` for every
+/// integer width. A RIGID variable is one of the clause's own, seen from
+/// inside that clause: it stands for every type its bound admits, so no match
+/// may bind it to one of them. A FLEXIBLE variable is a callee's bounded
+/// variable instantiated at a call site, which must bind to a type the bound
+/// admits or to a variable carrying the same bound.
+pub const VariableBound = struct {
+    /// The variable's name in its clause, for diagnostics.
+    variable_name: ast.StringId,
+    /// The bound struct's dotted name, interned so bounds compare by id.
+    struct_name: ast.StringId,
+    rigid: bool,
+};
+
 pub const FunctionSignature = struct {
     params: []const TypeId,
     param_ownerships: []const Ownership,
     return_type: TypeId,
     return_ownership: Ownership = .shared,
+    /// The FLEXIBLE instances of the clause's `where`-bounded type variables
+    /// made for the call this signature was resolved for; each must bind,
+    /// through the call's arguments, to a type its bound admits
+    /// (`TypeStore.violatedTypeBound`).
+    bounded_variables: []const BoundedVariable = &.{},
 
     pub fn toFunctionType(self: FunctionSignature) Type.FunctionType {
         return .{
@@ -335,6 +371,15 @@ pub const TypeStore = struct {
     /// error-union return (`error{ZapRaise}!T`) carrying the boxed `Error`
     /// existential through the thread-local side-channel.
     inferred_raises: std.AutoHashMap(ast.StringId, []const TypeId),
+    /// The `where` bound each bounded type variable carries (see
+    /// `VariableBound`), recorded by the type checker for a clause's own
+    /// variables and for every call-site instance of a bounded callee.
+    variable_bounds: std.AutoHashMapUnmanaged(TypeVarId, VariableBound) = .empty,
+    /// The clause the type checker selected for each call it resolved against
+    /// a function family, keyed by the call's AST expression. The HIR builder
+    /// lowers such a call to exactly this clause, so a `where` bound -- which
+    /// only the checker judges -- can never be bypassed by a second selection.
+    call_clause_selections: std.AutoHashMapUnmanaged(*const ast.Expr, CallClauseSelection) = .empty,
     /// Whole-program `raises` call graph: caller row-key → the set of
     /// callee row-keys it invokes (both keyed by the same stable
     /// `"<Struct>.<method>/<arity>"` string as `inferred_raises`). Recorded
@@ -455,6 +500,8 @@ pub const TypeStore = struct {
         self.types.deinit(self.allocator);
         self.name_to_type.deinit();
         self.inferred_signatures.deinit();
+        self.variable_bounds.deinit(self.allocator);
+        self.call_clause_selections.deinit(self.allocator);
         var raises_it = self.inferred_raises.valueIterator();
         while (raises_it.next()) |row| self.allocator.free(row.*);
         self.inferred_raises.deinit();
@@ -1161,6 +1208,129 @@ pub const TypeStore = struct {
         return self.wideningCost(from, to) != null;
     }
 
+    /// Record that the type variable `variable` carries `bound`.
+    pub fn recordVariableBound(self: *TypeStore, variable: TypeVarId, bound: VariableBound) !void {
+        try self.variable_bounds.put(self.allocator, variable, bound);
+    }
+
+    /// The bound `type_id` carries when it is a bounded type variable.
+    pub fn variableBound(self: *const TypeStore, type_id: TypeId) ?VariableBound {
+        if (type_id >= self.types.items.len) return null;
+        return switch (self.types.items[type_id]) {
+            .type_var => |variable| self.variable_bounds.get(variable),
+            else => null,
+        };
+    }
+
+    /// A `where` bound a call breaks: the bounded variable, its bound, and
+    /// the type it bound to -- null when the call's arguments leave it
+    /// unbound (an argument of unknown type).
+    pub const ViolatedTypeBound = struct {
+        variable: TypeVarId,
+        bound: VariableBound,
+        binding: ?TypeId,
+    };
+
+    /// The first `where` bound a call breaks. A RIGID bounded variable (the
+    /// calling clause's own, standing for every type its bound admits) breaks
+    /// its bound by binding to anything in `subs`. Each variable in
+    /// `bounded_variables` (the callee's for this call) must bind, through
+    /// `subs`, to a type its bound's struct represents or to a variable
+    /// carrying the same bound: a `Term` argument binds it to `Term`, and an
+    /// argument of unknown type leaves it unbound, which no bound admits.
+    pub fn violatedTypeBound(
+        self: *const TypeStore,
+        bounded_variables: []const BoundedVariable,
+        subs: *const SubstitutionMap,
+        interner: *const ast.StringInterner,
+    ) ?ViolatedTypeBound {
+        if (self.variable_bounds.count() > 0) {
+            var iterator = subs.bindings.iterator();
+            while (iterator.next()) |entry| {
+                const bound = self.variable_bounds.get(entry.key_ptr.*) orelse continue;
+                if (bound.rigid) return .{ .variable = entry.key_ptr.*, .bound = bound, .binding = entry.value_ptr.* };
+            }
+        }
+        for (bounded_variables) |bounded| {
+            const binding: ?TypeId = subs.bindings.get(bounded.variable) orelse
+                if (subs.isTermConstrained(bounded.variable)) TERM else null;
+            if (binding) |bound_type| {
+                if (self.typeSatisfiesBound(bound_type, bounded.bound.struct_name, interner)) continue;
+            }
+            return .{ .variable = bounded.variable, .bound = bounded.bound, .binding = if (binding == UNKNOWN) null else binding };
+        }
+        return null;
+    }
+
+    fn typeSatisfiesBound(self: *const TypeStore, type_id: TypeId, struct_name: ast.StringId, interner: *const ast.StringInterner) bool {
+        if (type_id < self.types.items.len) {
+            switch (self.types.items[type_id]) {
+                .type_var => |variable| {
+                    const carried = self.variable_bounds.get(variable) orelse return false;
+                    return carried.struct_name == struct_name;
+                },
+                // An erroneous argument is already reported; a bound never
+                // adds a second diagnostic for it.
+                .error_type => return true,
+                else => {},
+            }
+        }
+        const represented = self.typeToStructName(type_id, interner) orelse return false;
+        return std.mem.eql(u8, represented, interner.get(struct_name));
+    }
+
+    /// Whether unifying `type_id` against a type binds `variable`: the
+    /// variable occurs in `type_id` somewhere other than inside a protocol
+    /// constraint's type parameters, which unification never binds.
+    pub fn bindsTypeVariable(self: *const TypeStore, type_id: TypeId, variable: TypeVarId) TypeGraphError!bool {
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.bindsTypeVariableBudgeted(type_id, variable, 0, &budget);
+    }
+
+    fn bindsTypeVariableBudgeted(self: *const TypeStore, type_id: TypeId, variable: TypeVarId, depth: usize, budget: *TypeGraphBudget) TypeGraphError!bool {
+        try budget.enter(depth);
+        return switch (self.getType(type_id)) {
+            .type_var => |candidate| candidate == variable,
+            .list => |list_type| try self.bindsTypeVariableBudgeted(list_type.element, variable, try budget.childDepth(depth), budget),
+            .tuple => |tuple_type| {
+                for (tuple_type.elements) |element| {
+                    if (try self.bindsTypeVariableBudgeted(element, variable, try budget.childDepth(depth), budget)) return true;
+                }
+                return false;
+            },
+            .function => |function_type| {
+                for (function_type.params) |param| {
+                    if (try self.bindsTypeVariableBudgeted(param, variable, try budget.childDepth(depth), budget)) return true;
+                }
+                return try self.bindsTypeVariableBudgeted(function_type.return_type, variable, try budget.childDepth(depth), budget);
+            },
+            .map => |map_type| (try self.bindsTypeVariableBudgeted(map_type.key, variable, try budget.childDepth(depth), budget)) or
+                (try self.bindsTypeVariableBudgeted(map_type.value, variable, try budget.childDepth(depth), budget)),
+            .applied => |applied_type| {
+                for (applied_type.args) |arg| {
+                    if (try self.bindsTypeVariableBudgeted(arg, variable, try budget.childDepth(depth), budget)) return true;
+                }
+                return false;
+            },
+            else => false,
+        };
+    }
+
+    /// Whether `type_id` mentions a type variable that carries a `where` bound.
+    pub fn mentionsBoundedTypeVariable(self: *const TypeStore, type_id: TypeId) TypeGraphError!bool {
+        if (self.variable_bounds.count() == 0) return false;
+        var budget = TypeGraphBudget.init(default_type_graph_limits);
+        return self.containsTypeVarsBudgeted(type_id, 0, &budget, isBoundedTypeVariable);
+    }
+
+    fn isBoundedTypeVariable(self: *const TypeStore, variable: TypeVarId) bool {
+        return self.variable_bounds.contains(variable);
+    }
+
+    fn isAnyTypeVariable(_: *const TypeStore, _: TypeVarId) bool {
+        return true;
+    }
+
     /// Whether an untyped integer-literal value (carried as the HIR's
     /// `i64`-domain `int_lit`) is representable by the integer type `to`.
     /// Used by the HIR-builder peer-type adoption (`unifyIntLiteralOperandType`)
@@ -1360,6 +1530,14 @@ pub const TypeStore = struct {
     /// overload shape, Wave 0).
     pub fn callMatchCostWithSubs(self: *const TypeStore, actual: TypeId, expected: TypeId, subs: *SubstitutionMap) TypeGraphError!?u32 {
         if (expected == UNKNOWN or actual == UNKNOWN or actual == ERROR) return 0;
+        if (expected == actual) return 0;
+        // A match involving a bounded type variable must record its binding
+        // -- `typeEquals` accepts a variable/variable pair without one -- so
+        // `violatedTypeBound` judges what the variable bound to.
+        if ((try self.mentionsBoundedTypeVariable(expected)) or (try self.mentionsBoundedTypeVariable(actual))) {
+            if (try self.unify(expected, actual, subs)) return 1;
+            return null;
+        }
         if (self.typeEquals(actual, expected)) return 0;
         // FCC unified model: a `fn(A) -> R` value and a `Callable({A}, R)`
         // existential are the same type in two representations. Accept the
@@ -1394,54 +1572,56 @@ pub const TypeStore = struct {
 
     fn containsTypeVarsWithLimits(self: *const TypeStore, type_id: TypeId, limits: TypeGraphLimits) TypeGraphError!bool {
         var budget = TypeGraphBudget.init(limits);
-        return self.containsTypeVarsBudgeted(type_id, 0, &budget);
+        return self.containsTypeVarsBudgeted(type_id, 0, &budget, isAnyTypeVariable);
     }
 
+    /// Whether `type_id` mentions a type variable that `counts` accepts.
     fn containsTypeVarsBudgeted(
         self: *const TypeStore,
         type_id: TypeId,
         depth: usize,
         budget: *TypeGraphBudget,
+        comptime counts: fn (*const TypeStore, TypeVarId) bool,
     ) TypeGraphError!bool {
         try budget.enter(depth);
         const typ = self.getType(type_id);
         return switch (typ) {
-            .type_var => true,
-            .list => |list_type| try self.containsTypeVarsBudgeted(list_type.element, try budget.childDepth(depth), budget),
+            .type_var => |variable| counts(self, variable),
+            .list => |list_type| try self.containsTypeVarsBudgeted(list_type.element, try budget.childDepth(depth), budget, counts),
             .tuple => |tuple_type| {
                 for (tuple_type.elements) |element| {
-                    if (try self.containsTypeVarsBudgeted(element, try budget.childDepth(depth), budget)) return true;
+                    if (try self.containsTypeVarsBudgeted(element, try budget.childDepth(depth), budget, counts)) return true;
                 }
                 return false;
             },
             .function => |function_type| {
                 for (function_type.params) |param| {
-                    if (try self.containsTypeVarsBudgeted(param, try budget.childDepth(depth), budget)) return true;
+                    if (try self.containsTypeVarsBudgeted(param, try budget.childDepth(depth), budget, counts)) return true;
                 }
-                if (try self.containsTypeVarsBudgeted(function_type.return_type, try budget.childDepth(depth), budget)) return true;
+                if (try self.containsTypeVarsBudgeted(function_type.return_type, try budget.childDepth(depth), budget, counts)) return true;
                 // A polymorphic effect marker (#201) is a free type
                 // variable — its presence makes the function type
                 // generic so the monomorphizer specializes per
                 // closure-argument effect.
                 if (function_type.effect_var) |ev| {
-                    if (try self.containsTypeVarsBudgeted(ev, try budget.childDepth(depth), budget)) return true;
+                    if (try self.containsTypeVarsBudgeted(ev, try budget.childDepth(depth), budget, counts)) return true;
                 }
                 return false;
             },
             .map => |map_type| {
-                return (try self.containsTypeVarsBudgeted(map_type.key, try budget.childDepth(depth), budget)) or
-                    (try self.containsTypeVarsBudgeted(map_type.value, try budget.childDepth(depth), budget));
+                return (try self.containsTypeVarsBudgeted(map_type.key, try budget.childDepth(depth), budget, counts)) or
+                    (try self.containsTypeVarsBudgeted(map_type.value, try budget.childDepth(depth), budget, counts));
             },
             .applied => |applied_type| {
-                if (try self.containsTypeVarsBudgeted(applied_type.base, try budget.childDepth(depth), budget)) return true;
+                if (try self.containsTypeVarsBudgeted(applied_type.base, try budget.childDepth(depth), budget, counts)) return true;
                 for (applied_type.args) |arg| {
-                    if (try self.containsTypeVarsBudgeted(arg, try budget.childDepth(depth), budget)) return true;
+                    if (try self.containsTypeVarsBudgeted(arg, try budget.childDepth(depth), budget, counts)) return true;
                 }
                 return false;
             },
             .protocol_constraint => |pc| {
                 for (pc.type_params) |tp| {
-                    if (try self.containsTypeVarsBudgeted(tp, try budget.childDepth(depth), budget)) return true;
+                    if (try self.containsTypeVarsBudgeted(tp, try budget.childDepth(depth), budget, counts)) return true;
                 }
                 return false;
             },
@@ -2603,6 +2783,13 @@ pub const TypeChecker = struct {
     // Track which bindings are referenced (for unused variable warnings)
     referenced_bindings: std.AutoHashMap(scope_mod.BindingId, void),
 
+
+    /// Each `where` bound's resolved struct name (null when it names no
+    /// struct), by bound. A bounded clause is resolved again for every call
+    /// site that considers it, so the struct-scope search runs once per bound
+    /// rather than once per candidate.
+    bound_struct_names: std.AutoHashMapUnmanaged(*const ast.TypeBound, ?ast.StringId) = .empty,
+
     // Ownership metadata for bindings. Phase 1 stores the foundation here,
     // but enforcement comes later.
     ownership_bindings: std.AutoHashMap(scope_mod.BindingId, BindingOwnershipInfo),
@@ -2879,6 +3066,7 @@ pub const TypeChecker = struct {
         self.errors.deinit(self.allocator);
         self.expr_types.deinit();
         self.referenced_bindings.deinit();
+        self.bound_struct_names.deinit(self.allocator);
         self.ownership_bindings.deinit();
         self.type_var_scope.deinit();
         self.eager_helper_in_flight.deinit();
@@ -4063,17 +4251,7 @@ pub const TypeChecker = struct {
     }
 
     fn internDottedStructName(self: *TypeChecker, struct_name: ast.StructName) !ast.StringId {
-        if (struct_name.parts.len == 0) return 0;
-        if (struct_name.parts.len == 1) return struct_name.parts[0];
-
-        var name_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer name_buf.deinit(self.allocator);
-        for (struct_name.parts, 0..) |part, index| {
-            if (index > 0) try name_buf.append(self.allocator, '.');
-            try name_buf.appendSlice(self.allocator, self.interner.get(part));
-        }
-        const interner_mut = @constCast(self.interner);
-        return try interner_mut.intern(name_buf.items);
+        return struct_name.internDotted(self.allocator, @constCast(self.interner));
     }
 
     /// Wrap a parametric receiver TypeId in an `.applied { base, args }`
@@ -4414,10 +4592,15 @@ pub const TypeChecker = struct {
             }
             if (self.current_impl != prev_impl) break;
         }
+        // The callee's type variables live in a scope of their own: a
+        // caller's same-named variable is a different variable, and each of
+        // the callee's bounded variables is a fresh FLEXIBLE instance for
+        // this call site (`instantiateClauseTypeBounds`).
+        var callee_type_var_scope = self.enterTypeVarScope();
+        defer callee_type_var_scope.restore();
         // Mirror the per-clause pre-population that buildClause does, so
         // resolveTypeExpr below sees the impl's K, V already bound.
         if (self.current_impl) |impl_d| {
-            self.type_var_scope.clearRetainingCapacity();
             for (impl_d.type_params) |tp_name_id| {
                 const tp_name = self.interner.get(tp_name_id);
                 const fresh = try self.store.freshVar();
@@ -4480,13 +4663,332 @@ pub const TypeChecker = struct {
             param_types.shrinkRetainingCapacity(call_arity);
             param_ownerships.shrinkRetainingCapacity(call_arity);
         }
+        const bounded_variables = try self.instantiateClauseTypeBounds(&clause, param_types.items);
 
         return .{
             .params = try param_types.toOwnedSlice(self.allocator),
             .param_ownerships = try param_ownerships.toOwnedSlice(self.allocator),
             .return_type = return_type,
             .return_ownership = self.defaultOwnershipForType(return_type),
+            .bounded_variables = bounded_variables,
         };
+    }
+
+    /// A `where` bound resolved against the scope its clause's signature just
+    /// populated: the bounded type variable and the bound struct's name.
+    const ResolvedTypeBound = struct {
+        variable: TypeVarId,
+        struct_name: ast.StringId,
+    };
+
+    /// Resolve one `where` bound, or null when its variable is not a type
+    /// variable of the clause or its struct does not exist.
+    fn resolveTypeBound(self: *TypeChecker, bound: *const ast.TypeBound) !?ResolvedTypeBound {
+        const variable_type = self.type_var_scope.get(self.interner.get(bound.variable)) orelse return null;
+        const variable = switch (self.store.getType(variable_type)) {
+            .type_var => |type_variable| type_variable,
+            else => return null,
+        };
+        const struct_name = (try self.boundStructName(bound)) orelse return null;
+        return .{ .variable = variable, .struct_name = struct_name };
+    }
+
+    /// The dotted name of the struct a `where` bound names, or null when no
+    /// such struct exists (see `bound_struct_names`).
+    fn boundStructName(self: *TypeChecker, bound: *const ast.TypeBound) !?ast.StringId {
+        const entry = try self.bound_struct_names.getOrPut(self.allocator, bound);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.bound_struct_names.remove(bound);
+        entry.value_ptr.* = if (self.graph.findStructScope(bound.bound) != null)
+            try self.internDottedStructName(bound.bound)
+        else
+            null;
+        return entry.value_ptr.*;
+    }
+
+    /// Record a callee clause's `where` bounds on the FLEXIBLE instances of
+    /// its type variables that `resolveClauseSignature` just created for one
+    /// call site, and return the instances the call's `params` bind -- the
+    /// ones its arguments must satisfy. A malformed bound is reported where
+    /// the clause is declared (`checkClauseTypeBounds`), not at every call.
+    fn instantiateClauseTypeBounds(self: *TypeChecker, clause: *const ast.FunctionClause, params: []const TypeId) ![]const BoundedVariable {
+        if (clause.type_bounds.len == 0) return &.{};
+        var bounded_variables: std.ArrayList(BoundedVariable) = .empty;
+        errdefer bounded_variables.deinit(self.allocator);
+        for (clause.type_bounds) |*bound| {
+            const resolved = (try self.resolveTypeBound(bound)) orelse continue;
+            const variable_bound: VariableBound = .{
+                .variable_name = bound.variable,
+                .struct_name = resolved.struct_name,
+                .rigid = false,
+            };
+            try self.store.recordVariableBound(resolved.variable, variable_bound);
+            for (params) |param| {
+                if (!(try self.store.bindsTypeVariable(param, resolved.variable))) continue;
+                try bounded_variables.append(self.allocator, .{ .variable = resolved.variable, .bound = variable_bound });
+                break;
+            }
+        }
+        return bounded_variables.toOwnedSlice(self.allocator);
+    }
+
+    /// Validate the `where` bounds of the clause being checked and record
+    /// them on its own, RIGID type variables (populated into `type_var_scope`
+    /// by its parameter and return types). Reports a bound that names no type
+    /// variable of the clause, names no struct, bounds a variable a second
+    /// time, or bounds a variable none of `param_types` binds -- one reached
+    /// only through a protocol constraint or the return type, which no call
+    /// could check.
+    fn checkClauseTypeBounds(self: *TypeChecker, clause: *const ast.FunctionClause, param_types: []const TypeId) !void {
+        for (clause.type_bounds, 0..) |*bound, index| {
+            const variable_name = self.interner.get(bound.variable);
+            const is_type_variable = if (self.type_var_scope.get(variable_name)) |variable_type|
+                self.store.getType(variable_type) == .type_var
+            else
+                false;
+            if (!is_type_variable) {
+                try self.addRichError(
+                    try std.fmt.allocPrint(self.allocator, "`{s}` is not a type variable of this clause", .{variable_name}),
+                    bound.meta.span,
+                    "a `where` bound restricts a type variable the clause's parameters or return type use",
+                    "use the type variable in the signature, or remove the bound",
+                );
+                continue;
+            }
+            var bounded_before = false;
+            for (clause.type_bounds[0..index]) |earlier| {
+                if (earlier.variable == bound.variable) bounded_before = true;
+            }
+            if (bounded_before) {
+                try self.addRichError(
+                    try std.fmt.allocPrint(self.allocator, "`{s}` is already bounded", .{variable_name}),
+                    bound.meta.span,
+                    "a type variable takes one `where` bound",
+                    "remove the second bound",
+                );
+                continue;
+            }
+            if ((try self.boundStructName(bound)) == null) {
+                const struct_text = try bound.bound.joinedWith(self.allocator, self.interner, ".");
+                defer self.allocator.free(struct_text);
+                try self.addRichError(
+                    try std.fmt.allocPrint(self.allocator, "`where {s} :: {s}` names no struct", .{ variable_name, struct_text }),
+                    bound.meta.span,
+                    "a `where` bound names the struct whose types the variable may take",
+                    "name a declared struct such as `Integer`",
+                );
+                continue;
+            }
+            const resolved = (try self.resolveTypeBound(bound)).?;
+            try self.store.recordVariableBound(resolved.variable, .{
+                .variable_name = bound.variable,
+                .struct_name = resolved.struct_name,
+                .rigid = true,
+            });
+            const bound_by_parameter = for (param_types) |param_type| {
+                if (try self.store.bindsTypeVariable(param_type, resolved.variable)) break true;
+            } else false;
+            if (!bound_by_parameter) {
+                const struct_text = try bound.bound.joinedWith(self.allocator, self.interner, ".");
+                defer self.allocator.free(struct_text);
+                try self.addRichError(
+                    try std.fmt.allocPrint(self.allocator, "`where {s} :: {s}` cannot be checked: no parameter binds `{s}`", .{ variable_name, struct_text, variable_name }),
+                    bound.meta.span,
+                    "a call gives a type variable its type through the parameters that use it",
+                    "bound a type variable a parameter's type uses directly; a protocol constraint such as `Enumerable(element)` does not bind its type parameters",
+                );
+            }
+        }
+    }
+
+    /// Report the `where` bound the call's unified argument types break, at
+    /// the argument whose parameter or own type mentions the bounded
+    /// variable.
+    fn reportViolatedTypeBound(
+        self: *TypeChecker,
+        signature: FunctionSignature,
+        subs: *const SubstitutionMap,
+        args: []const *const ast.Expr,
+    ) !void {
+        const violation = self.store.violatedTypeBound(signature.bounded_variables, subs, self.interner) orelse return;
+        var blamed_span: ?ast.SourceSpan = null;
+        for (args, 0..) |arg, index| {
+            const param_mentions = index < signature.params.len and try self.store.occursIn(violation.variable, signature.params[index], subs);
+            const arg_mentions = try self.store.occursIn(violation.variable, try self.inferExpr(arg), subs);
+            if (param_mentions or arg_mentions) {
+                blamed_span = arg.getMeta().span;
+                break;
+            }
+        }
+        const span = blamed_span orelse if (args.len > 0) args[0].getMeta().span else ast.SourceSpan{ .start = 0, .end = 0 };
+        const variable_name = self.interner.get(violation.bound.variable_name);
+        const struct_name = self.interner.get(violation.bound.struct_name);
+        const binding = violation.binding orelse {
+            try self.addRichError(
+                try std.fmt.allocPrint(self.allocator, "cannot check `where {s} :: {s}` for an argument of unknown type", .{ variable_name, struct_name }),
+                span,
+                "the type of this argument is not known here",
+                try std.fmt.allocPrint(self.allocator, "give the value a type `{s}` represents", .{struct_name}),
+            );
+            return;
+        };
+        const binding_name = self.clauseTypeVariableName(binding) orelse try self.typeToString(binding);
+        if (violation.bound.rigid) {
+            // The calling clause's own bounded variable stands for every type
+            // its bound admits; the call would pin it to one.
+            try self.addRichError(
+                try std.fmt.allocPrint(self.allocator, "`{s}` may be any type `{s}` represents, not only `{s}`", .{ variable_name, struct_name, binding_name }),
+                span,
+                try std.fmt.allocPrint(self.allocator, "this argument requires `{s}` to be `{s}`", .{ variable_name, binding_name }),
+                try std.fmt.allocPrint(self.allocator, "pass the value where every type `{s}` represents is accepted", .{struct_name}),
+            );
+        } else if (self.store.getType(binding) == .type_var) {
+            try self.addRichError(
+                try std.fmt.allocPrint(self.allocator, "`{s}` does not satisfy `where {s} :: {s}`", .{ binding_name, variable_name, struct_name }),
+                span,
+                try std.fmt.allocPrint(self.allocator, "`{s}` may be a type `{s}` does not represent", .{ binding_name, struct_name }),
+                try std.fmt.allocPrint(self.allocator, "bound it with `where {s} :: {s}`", .{ binding_name, struct_name }),
+            );
+        } else {
+            try self.addRichError(
+                try std.fmt.allocPrint(self.allocator, "`{s}` does not satisfy `where {s} :: {s}`", .{ binding_name, variable_name, struct_name }),
+                span,
+                try std.fmt.allocPrint(self.allocator, "this argument binds `{s}` to `{s}`", .{ variable_name, binding_name }),
+                try std.fmt.allocPrint(self.allocator, "`{s}` binds only to types `{s}` represents", .{ variable_name, struct_name }),
+            );
+        }
+    }
+
+    /// Judge the `where` bounds of a call whose arguments are not otherwise
+    /// checked: a callee with an `any` parameter or return type, whose
+    /// signature is instead inferred from the call. Its typed parameters
+    /// unify with their arguments and the bindings are judged like any other
+    /// call's.
+    fn reportTypeBoundsOfUncheckedCall(self: *TypeChecker, signature: FunctionSignature, args: []const *const ast.Expr) !void {
+        if (signature.bounded_variables.len == 0) return;
+        var subs = SubstitutionMap.init(self.allocator);
+        defer subs.deinit();
+        for (args, 0..) |arg, index| {
+            if (index >= signature.params.len) break;
+            const expected = signature.params[index];
+            if (expected == TypeStore.UNKNOWN) continue;
+            _ = try self.store.unify(expected, try self.inferExpr(arg), &subs);
+        }
+        try self.reportViolatedTypeBound(signature, &subs, args);
+    }
+
+    /// The name `type_id` has in the clause being checked, when it is one of
+    /// that clause's type variables.
+    fn clauseTypeVariableName(self: *const TypeChecker, type_id: TypeId) ?[]const u8 {
+        var iterator = self.type_var_scope.iterator();
+        while (iterator.next()) |entry| {
+            if (entry.value_ptr.* == type_id) return entry.key_ptr.*;
+        }
+        return null;
+    }
+
+    /// Check a call's arguments against the clause selected for it and return
+    /// the call's type. A generic signature unifies every argument, judges the
+    /// clause's `where` bounds over the joint bindings and substitutes them
+    /// into the return type; a monomorphic one reports each argument that does
+    /// not match its parameter. A mismatch points at the selected clause's
+    /// parameter annotation.
+    fn checkResolvedCallArguments(self: *TypeChecker, call: *const ast.CallExpr, resolved_call: ResolvedCallSignature) !TypeId {
+        const signature = resolved_call.signature;
+        // Check if the signature is generic (contains type variables)
+        var signature_is_generic = false;
+        for (signature.params) |param_type| {
+            if (try self.store.containsTypeVars(param_type)) {
+                signature_is_generic = true;
+                break;
+            }
+        }
+        if (!signature_is_generic and (try self.store.containsTypeVars(signature.return_type))) {
+            signature_is_generic = true;
+        }
+
+        if (signature_is_generic) {
+            // Generic call: use unification to bind type variables
+            var subs = SubstitutionMap.init(self.allocator);
+            var unification_failed = false;
+
+            for (call.args, 0..) |arg, idx| {
+                const arg_type = try self.inferExpr(arg);
+                if (idx < signature.params.len) {
+                    const expected = signature.params[idx];
+                    if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR) {
+                        const origin = self.familyParamOriginSpan(resolved_call.family_id, resolved_call.clause_index, idx);
+                        // The `where` bounds are judged once, over every
+                        // argument's binding, below.
+                        var argument_subs = SubstitutionMap.init(self.allocator);
+                        defer argument_subs.deinit();
+                        if ((try self.callMatchCostWithSubs(arg_type, expected, &argument_subs)) == null) {
+                            // task #361: an untyped numeric literal adopts
+                            // the concrete numeric param type (range-
+                            // checked); on adoption it already satisfies
+                            // `expected`, so skip the unify binding.
+                            if (try self.argMismatchSurvivesLiteralAdoption(arg, idx, expected)) {
+                                try self.reportArgumentTypeMismatchProvenance(arg, idx, expected, arg_type, origin);
+                                unification_failed = true;
+                            }
+                            continue;
+                        }
+                        const unified = try self.store.unify(expected, arg_type, &subs);
+                        if (!unified) {
+                            try self.reportArgumentTypeMismatchProvenance(arg, idx, expected, arg_type, origin);
+                            unification_failed = true;
+                        }
+                    }
+                }
+            }
+
+            // A broken bound leaves the substitution consistent: the call
+            // keeps its type.
+            if (!unification_failed) try self.reportViolatedTypeBound(signature, &subs, call.args);
+
+            // Apply substitutions to resolve the return type. See
+            // `applyToReturnType` for why this is the position-aware
+            // variant rather than plain `applyToType`.
+            const resolved_return = if (!unification_failed)
+                try subs.applyToReturnType(self.store, signature.return_type)
+            else
+                signature.return_type;
+
+            return resolved_return;
+        }
+
+        // Monomorphic call: report semantic argument mismatches but still
+        // return the declared return type. Infrastructure failures from
+        // argument inference or diagnostic construction must propagate; only
+        // explicit UNKNOWN/ERROR argument types suppress mismatch cascades.
+        for (call.args, 0..) |arg, idx| {
+            const arg_type = try self.inferExpr(arg);
+            if (idx < signature.params.len) {
+                const expected = signature.params[idx];
+                if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR and (try self.callMatchCost(arg_type, expected)) == null) {
+                    // task #361: untyped numeric literal adopts the
+                    // parameter's concrete numeric type (range-checked).
+                    if (try self.argMismatchSurvivesLiteralAdoption(arg, idx, expected)) {
+                        // Phase 4.b two-sided: point at the resolved callee
+                        // parameter's declared type as the expected-type
+                        // origin.
+                        const origin = self.familyParamOriginSpan(resolved_call.family_id, resolved_call.clause_index, idx);
+                        try self.reportArgumentTypeMismatchProvenance(arg, idx, expected, arg_type, origin);
+                    }
+                }
+            }
+        }
+        return signature.return_type;
+    }
+
+    /// Record the clause selected for a call with an AST expression of its own
+    /// (see `TypeStore.call_clause_selections`).
+    fn recordCallClauseSelection(self: *TypeChecker, site: ?*const ast.Expr, resolved: ResolvedCallSignature) !void {
+        const call_site = site orelse return;
+        try self.store.call_clause_selections.put(self.store.allocator, call_site, .{
+            .family_id = resolved.family_id,
+            .clause_index = resolved.clause_index,
+        });
     }
 
     fn resolveFamilySignature(self: *TypeChecker, scope_id: scope_mod.ScopeId, name: ast.StringId, arity: u32) !?FunctionSignature {
@@ -4509,7 +5011,23 @@ pub const TypeChecker = struct {
         arg_types: []const TypeId,
     ) !?ResolvedCallSignature {
         const resolved = self.graph.resolveFamilyAllowingDefaults(scope_id, name, arity) orelse return null;
-        const family = self.graph.getFamily(resolved.family_id);
+        return self.selectFamilyClause(resolved.family_id, resolved.declared_arity, name, arity, arg_types);
+    }
+
+    /// Select the clause of `family_id` a call with `arg_types` runs: the
+    /// cheapest clause whose parameters accept the arguments and whose
+    /// `where` bounds hold (ties go to the canonical parameter rank, then the
+    /// first clause), or clause 0 when none does -- the call's diagnostics
+    /// then come from checking it against that clause.
+    fn selectFamilyClause(
+        self: *TypeChecker,
+        family_id: scope_mod.FunctionFamilyId,
+        declared_arity: u32,
+        name: ast.StringId,
+        arity: u32,
+        arg_types: []const TypeId,
+    ) !?ResolvedCallSignature {
+        const family = self.graph.getFamily(family_id);
         if (family.clauses.items.len == 0) return null;
 
         var best_signature: ?FunctionSignature = null;
@@ -4518,7 +5036,7 @@ pub const TypeChecker = struct {
         var best_rank: u32 = std.math.maxInt(u32);
 
         for (family.clauses.items, 0..) |clause_ref, family_clause_index| {
-            const signature = (try self.resolveClauseSignature(name, arity, resolved.declared_arity, clause_ref)) orelse continue;
+            const signature = (try self.resolveClauseSignature(name, arity, declared_arity, clause_ref)) orelse continue;
             const cost = (try self.signatureCallMatchCost(signature, arg_types)) orelse continue;
             if (best_signature == null or cost < best_cost) {
                 best_signature = signature;
@@ -4538,15 +5056,15 @@ pub const TypeChecker = struct {
         if (best_signature) |signature| {
             return .{
                 .signature = signature,
-                .family_id = resolved.family_id,
+                .family_id = family_id,
                 .clause_index = best_clause_index,
             };
         }
 
-        const fallback = (try self.resolveClauseSignature(name, arity, resolved.declared_arity, family.clauses.items[0])) orelse return null;
+        const fallback = (try self.resolveClauseSignature(name, arity, declared_arity, family.clauses.items[0])) orelse return null;
         return .{
             .signature = fallback,
-            .family_id = resolved.family_id,
+            .family_id = family_id,
             .clause_index = 0,
         };
     }
@@ -4564,6 +5082,7 @@ pub const TypeChecker = struct {
             const cost = (try self.store.callMatchCostWithSubs(arg_type, expected, &subs)) orelse return null;
             total +|= cost;
         }
+        if (self.store.violatedTypeBound(signature.bounded_variables, &subs, self.interner) != null) return null;
         return total;
     }
 
@@ -4595,7 +5114,22 @@ pub const TypeChecker = struct {
         };
     }
 
+    /// Score one argument against one parameter, rejecting a match that pins
+    /// a rigid bounded variable (the calling clause's own) to one type. A
+    /// callee's bounds constrain what its variables bind to across EVERY
+    /// argument, so a call that unifies all of its arguments before judging
+    /// them scores each one with `callMatchCostWithSubs` instead.
     fn callMatchCost(self: *const TypeChecker, actual: TypeId, expected: TypeId) TypeGraphError!?u32 {
+        var subs = SubstitutionMap.init(self.allocator);
+        defer subs.deinit();
+        const cost = (try self.callMatchCostWithSubs(actual, expected, &subs)) orelse return null;
+        if (self.store.violatedTypeBound(&.{}, &subs, self.interner) != null) return null;
+        return cost;
+    }
+
+    /// `callMatchCost` without the `where` bound judgement: the bindings the
+    /// match makes land in the caller-owned `subs`, for the caller to judge.
+    fn callMatchCostWithSubs(self: *const TypeChecker, actual: TypeId, expected: TypeId, subs: *SubstitutionMap) TypeGraphError!?u32 {
         if (expected == TypeStore.UNKNOWN or actual == TypeStore.UNKNOWN or actual == TypeStore.ERROR) return 0;
 
         const expected_type = self.store.getType(expected);
@@ -4628,7 +5162,7 @@ pub const TypeChecker = struct {
             return null;
         }
 
-        return try self.store.callMatchCost(actual, expected);
+        return self.store.callMatchCostWithSubs(actual, expected, subs);
     }
 
     fn isTypeVar(self: *const TypeChecker, type_id: TypeId) bool {
@@ -4729,10 +5263,35 @@ pub const TypeChecker = struct {
         if (family.clauses.items.len == 0) {
             return null;
         }
+        if (try self.reportBoundedFunctionValue(target.family_id, fr.function, fr.arity, fr.meta.span)) return null;
         return try self.resolveClauseSignature(fr.function, fr.arity, target.declared_arity, family.clauses.items[0]);
     }
 
-    fn resolveFunctionValueSignature(self: *TypeChecker, scope_id: scope_mod.ScopeId, name: ast.StringId) !?FunctionSignature {
+    /// Report a use of a function with `where` bounds as a value: a function
+    /// value's type cannot carry a bound, so a call through the value could
+    /// bind a bounded variable unchecked. Returns true when it reported one.
+    fn reportBoundedFunctionValue(
+        self: *TypeChecker,
+        family_id: scope_mod.FunctionFamilyId,
+        name: ast.StringId,
+        arity: u32,
+        span: ast.SourceSpan,
+    ) !bool {
+        for (self.graph.getFamily(family_id).clauses.items) |clause_ref| {
+            if (clause_ref.clause_index >= clause_ref.decl.clauses.len) continue;
+            if (clause_ref.decl.clauses[clause_ref.clause_index].type_bounds.len == 0) continue;
+            try self.addRichError(
+                try std.fmt.allocPrint(self.allocator, "`{s}/{d}` has `where` bounds and cannot be used as a function value", .{ self.interner.get(name), arity }),
+                span,
+                "a function value's type cannot carry a `where` bound",
+                "call the function directly, or pass an anonymous function with concrete parameter types that calls it",
+            );
+            return true;
+        }
+        return false;
+    }
+
+    fn resolveFunctionValueSignature(self: *TypeChecker, scope_id: scope_mod.ScopeId, name: ast.StringId, span: ast.SourceSpan) !?FunctionSignature {
         var current: ?scope_mod.ScopeId = scope_id;
         var found: ?FunctionSignature = null;
         while (current) |sid| {
@@ -4741,6 +5300,7 @@ pub const TypeChecker = struct {
                 const key = entry.key_ptr.*;
                 if (key.name != name) continue;
                 if (found != null) return null;
+                if (try self.reportBoundedFunctionValue(entry.value_ptr.*, name, key.arity, span)) return null;
                 found = try self.resolveFamilySignature(sid, name, key.arity);
             }
             current = self.graph.getScope(sid).parent;
@@ -6738,7 +7298,10 @@ pub const TypeChecker = struct {
                 self.interner.get(pc.protocol_name)
             else
                 null,
-            .type_var => "{type_var}",
+            .type_var => if (self.store.variableBound(type_id)) |bound|
+                self.interner.get(bound.variable_name)
+            else
+                "{type_var}",
             else => null,
         };
     }
@@ -8617,7 +9180,7 @@ pub const TypeChecker = struct {
     /// The implicit type a literal clause parameter carries (`def foo(0)`,
     /// `(.., :async)`). Public because the HIR builder mirrors this exact
     /// mapping when stamping clause param types — the typed-clause overload
-    /// classification (`ir.isTypeOnlyOverloadGroup`) keys on HIR param types
+    /// classification (`hir.isTypeOnlyOverloadGroup`) keys on HIR param types
     /// agreeing with the checker's clause signatures.
     pub fn literalPatternType(literal: ast.LiteralPattern) TypeId {
         return switch (literal) {
@@ -8713,10 +9276,12 @@ pub const TypeChecker = struct {
     // ============================================================
 
     fn checkFunctionDecl(self: *TypeChecker, func: *const ast.FunctionDecl) !void {
-        for (func.clauses) |clause| {
-            try self.checkFunctionClause(func, &clause);
+        for (func.clauses) |*clause| {
+            try self.checkFunctionClause(func, clause);
         }
     }
+
+
 
     /// Recursively traverse statements to infer and record binding types.
     /// Handles nested blocks, case expressions, and if expressions that
@@ -9284,10 +9849,16 @@ pub const TypeChecker = struct {
         // `__state` type for protocol dispatch on `Enumerable.next(__state)`.
         const inferred_sig = self.store.inferred_signatures.get(func.name);
 
+        // The annotated parameter types, for the `where` bounds' check that a
+        // parameter binds each bounded variable.
+        var annotated_param_types: std.ArrayList(TypeId) = .empty;
+        defer annotated_param_types.deinit(self.allocator);
+
         // Resolve parameter types and populate bindings
         for (clause.params, 0..) |param, param_idx| {
             if (param.type_annotation) |ta| {
                 var param_type = try self.resolveTypeExpr(ta);
+                try annotated_param_types.append(self.allocator, param_type);
                 // #201 — make a higher-order closure parameter that the
                 // body INVOKES effect-polymorphic. Its declared closure
                 // type acquires a fresh effect variable so it is treated
@@ -9400,6 +9971,11 @@ pub const TypeChecker = struct {
         };
 
         try self.validateMainEntrypointReturnType(func, clause, declared_return);
+
+        // The parameter and return types have introduced the clause's type
+        // variables, so its `where` bounds resolve now onto those RIGID
+        // variables, which every use in the body (closures included) carries.
+        try self.checkClauseTypeBounds(clause, annotated_param_types.items);
 
         // Check refinement is Bool
         if (clause.refinement) |ref| {
@@ -9683,7 +10259,7 @@ pub const TypeChecker = struct {
                         );
                     }
 
-                    if (try self.resolveFunctionValueSignature(scope_id, vr.name)) |signature| {
+                    if (try self.resolveFunctionValueSignature(scope_id, vr.name, vr.meta.span)) |signature| {
                         if (self.resolveFunctionValueDecl(scope_id, vr.name)) |decl| {
                             const captured = try self.capturedBindingsForFunctionDecl(decl);
                             defer self.allocator.free(captured);
@@ -9719,7 +10295,7 @@ pub const TypeChecker = struct {
 
             .binary_op => |bo| self.inferBinaryOp(&bo),
             .unary_op => |uo| self.inferUnaryOp(&uo),
-            .call => |call| self.inferCall(&call),
+            .call => self.inferCall(&expr.call, expr),
 
             .tuple => |t| {
                 var elem_types: std.ArrayList(TypeId) = .empty;
@@ -10100,6 +10676,18 @@ pub const TypeChecker = struct {
             },
 
             .anonymous_function => |anon| {
+                // An anonymous function is a value, and a function value's
+                // type cannot carry a `where` bound.
+                for (anon.decl.clauses) |clause| {
+                    if (clause.type_bounds.len == 0) continue;
+                    try self.addRichError(
+                        "an anonymous function cannot declare `where` bounds",
+                        clause.type_bounds[0].meta.span,
+                        "a function value's type cannot carry a `where` bound",
+                        "use concrete parameter types, or declare a named function with the bound and call it",
+                    );
+                    return TypeStore.ERROR;
+                }
                 // #201 — checking the closure body records ITS `raise`s into
                 // the closure's OWN isolated accumulator (`checkFunctionClause`
                 // swaps in a fresh `current_raises` for every nested clause and
@@ -10123,7 +10711,7 @@ pub const TypeChecker = struct {
                 // with this closure.
                 const closure_raises = try self.closureDeclRaises(anon.decl);
                 if (self.current_scope) |scope_id| {
-                    if (try self.resolveFunctionValueSignature(scope_id, anon.decl.name)) |signature| {
+                    if (try self.resolveFunctionValueSignature(scope_id, anon.decl.name, anon.meta.span)) |signature| {
                         return try self.store.addFunctionTypeWithEffect(
                             signature.params,
                             signature.return_type,
@@ -10554,7 +11142,7 @@ pub const TypeChecker = struct {
                         .callee = inner.callee,
                         .args = new_args,
                     };
-                    return try self.inferCall(&synthetic);
+                    return try self.inferCall(&synthetic, null);
                 }
                 if (pipe.rhs.* == .var_ref) {
                     // Bare `lhs |> f` — equivalent to `f(lhs)`.
@@ -10565,7 +11153,7 @@ pub const TypeChecker = struct {
                         .callee = pipe.rhs,
                         .args = args,
                     };
-                    return try self.inferCall(&synthetic);
+                    return try self.inferCall(&synthetic, null);
                 }
                 _ = try self.inferExpr(pipe.lhs);
                 _ = try self.inferExpr(pipe.rhs);
@@ -10832,6 +11420,7 @@ pub const TypeChecker = struct {
         struct_name: ?ast.StructName,
         function_name: ast.StringId,
         raw_arity: u32,
+        site: ?*const ast.Expr,
     ) !TypeId {
         const target = (try self.resolveFunctionReferenceTarget(
             struct_name,
@@ -10855,35 +11444,15 @@ pub const TypeChecker = struct {
         // `?`). Recorded once per call site, keyed by the resolved family.
         try self.recordCalleeRaisesRow(target.family_id, call.meta.span);
 
-        const signature = (try self.resolveClauseSignature(function_name, @intCast(call.args.len), target.declared_arity, family.clauses.items[0])) orelse {
-            for (call.args) |arg| _ = try self.inferExpr(arg);
+        // A call through a reference runs the clause a direct call with the
+        // same arguments would, so it is selected, recorded for the HIR
+        // builder and checked exactly as one (`where` bounds included).
+        const arg_types = try self.inferCallArgTypes(call.args);
+        const resolved_call = (try self.selectFamilyClause(target.family_id, target.declared_arity, function_name, @intCast(call.args.len), arg_types)) orelse
             return TypeStore.UNKNOWN;
-        };
-
-        for (call.args, 0..) |arg, idx| {
-            const arg_type = try self.inferExpr(arg);
-            if (idx < signature.params.len) {
-                const expected = signature.params[idx];
-                if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR and (try self.callMatchCost(arg_type, expected)) == null) {
-                    // task #361: an untyped numeric literal argument adopts the
-                    // parameter's concrete numeric type (range-checked); only a
-                    // genuine non-literal mismatch is reported.
-                    if (try self.argMismatchSurvivesLiteralAdoption(arg, idx, expected)) {
-                        // Phase 4.b two-sided: hand the resolved clause's parameter
-                        // annotation span so the diagnostic points at where the
-                        // expected type came from. The clause ref resolves to its
-                        // owning FunctionDecl's clause; guard the clause_index in
-                        // case the family shape ever drifts.
-                        const clause_ref = family.clauses.items[0];
-                        const origin_span = if (clause_ref.clause_index < clause_ref.decl.clauses.len)
-                            clauseParamOriginSpan(&clause_ref.decl.clauses[clause_ref.clause_index], idx)
-                        else
-                            null;
-                        try self.reportArgumentTypeMismatchProvenance(arg, idx, expected, arg_type, origin_span);
-                    }
-                }
-            }
-        }
+        try self.recordCallClauseSelection(site, resolved_call);
+        const signature = resolved_call.signature;
+        const call_type = try self.checkResolvedCallArguments(call, resolved_call);
 
         // #201: now that the closure arguments have been type-checked (their
         // bodies' inferred `raises` rows are stored), instantiate the callee's
@@ -10904,7 +11473,7 @@ pub const TypeChecker = struct {
         // is handled at the value-call site directly; this transient is the
         // boxed analog. Set LAST (after arg inference) so an outer RHS call
         // wins over any nested-argument call.
-        return signature.return_type;
+        return call_type;
     }
 
     /// Eagerly type-check a `__closure_N` closure struct's `call` method so its
@@ -10988,17 +11557,20 @@ pub const TypeChecker = struct {
         return self.store.inferred_raises.get(key);
     }
 
-    fn inferCall(self: *TypeChecker, call: *const ast.CallExpr) !TypeId {
+    /// `site` is the call's own AST expression when it has one (a synthetic
+    /// call has none): the clause selected for it is recorded there
+    /// (`TypeStore.call_clause_selections`) for the HIR builder to follow.
+    fn inferCall(self: *TypeChecker, call: *const ast.CallExpr, site: ?*const ast.Expr) !TypeId {
         const arity: u32 = @intCast(call.args.len);
 
         if (call.callee.* == .function_ref) {
             const function_ref = call.callee.function_ref;
-            return try self.inferStaticFunctionCall(call, function_ref.struct_name, function_ref.function, function_ref.arity);
+            return try self.inferStaticFunctionCall(call, function_ref.struct_name, function_ref.function, function_ref.arity, site);
         }
 
         if (call.callee.* == .struct_expr) {
             if (try self.staticFunctionStructValue(call.callee.struct_expr)) |function_value| {
-                return try self.inferStaticFunctionCall(call, function_value.struct_name, function_value.function_name, function_value.arity);
+                return try self.inferStaticFunctionCall(call, function_value.struct_name, function_value.function_name, function_value.arity, site);
             }
         }
 
@@ -11099,6 +11671,7 @@ pub const TypeChecker = struct {
                 // widening is considered as a fallback.
                 const arg_types = try self.inferCallArgTypes(call.args);
                 if (try self.resolveFamilyCallSignature(scope_id, vr.name, arity, arg_types)) |resolved_call| {
+                    try self.recordCallClauseSelection(site, resolved_call);
                     const signature = resolved_call.signature;
                     // Phase 3.b: propagate the callee's `raises` row into the
                     // enclosing function's row (implicit propagation), keyed by the
@@ -11144,6 +11717,7 @@ pub const TypeChecker = struct {
                     }
 
                     if (has_unknown_params or signature.return_type == TypeStore.UNKNOWN) {
+                        try self.reportTypeBoundsOfUncheckedCall(signature, call.args);
                         var inferred_params = try self.allocator.alloc(TypeId, signature.params.len);
                         for (call.args, 0..) |arg, idx| {
                             const arg_type = try self.inferExpr(arg);
@@ -11244,7 +11818,11 @@ pub const TypeChecker = struct {
                             if (idx < signature.params.len) {
                                 const expected = signature.params[idx];
                                 if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR) {
-                                    if ((try self.callMatchCost(arg_type, expected)) == null) {
+                                    // The `where` bounds are judged once, over
+                                    // every argument's binding, below.
+                                    var argument_subs = SubstitutionMap.init(self.allocator);
+                                    defer argument_subs.deinit();
+                                    if ((try self.callMatchCostWithSubs(arg_type, expected, &argument_subs)) == null) {
                                         // task #361: an untyped numeric literal
                                         // adopts a concrete numeric parameter
                                         // type (range-checked). On adoption the
@@ -11265,6 +11843,11 @@ pub const TypeChecker = struct {
                                 }
                             }
                         }
+
+                        // A broken bound leaves the substitution itself
+                        // consistent, so the call keeps its resolved type
+                        // and reports nothing a second time downstream.
+                        if (!unification_failed) try self.reportViolatedTypeBound(signature, &subs, call.args);
 
                         // Apply substitutions to resolve the return type.
                         // Use the position-aware variant so type variables
@@ -11421,7 +12004,7 @@ pub const TypeChecker = struct {
                             }
                             const arg_types = try self.inferCallArgTypes(call.args);
                             if (try self.resolveFamilyCallSignature(mod_entry.scope_id, fa.field, arity, arg_types)) |resolved_call| {
-                                const signature = resolved_call.signature;
+                                try self.recordCallClauseSelection(site, resolved_call);
                                 // Phase 3.b: a struct-qualified call `Mod.f(...)`
                                 // to a function whose `raises` row is non-empty
                                 // propagates that row into the enclosing
@@ -11441,86 +12024,7 @@ pub const TypeChecker = struct {
                                 // so the instantiated effect surfaces here for
                                 // the enclosing `try`/`rescue` to discharge.
                                 try self.recordClosureArgEffectsForFamily(resolved_call.family_id, call.args, call.meta.span);
-                                // Check if the signature is generic (contains type variables)
-                                var mod_sig_is_generic = false;
-                                for (signature.params) |param_type| {
-                                    if (try self.store.containsTypeVars(param_type)) {
-                                        mod_sig_is_generic = true;
-                                        break;
-                                    }
-                                }
-                                if (!mod_sig_is_generic and (try self.store.containsTypeVars(signature.return_type))) {
-                                    mod_sig_is_generic = true;
-                                }
-
-                                if (mod_sig_is_generic) {
-                                    // Generic call: use unification to bind type variables
-                                    var mod_subs = SubstitutionMap.init(self.allocator);
-                                    var mod_unification_failed = false;
-
-                                    for (call.args, 0..) |arg, idx| {
-                                        const arg_type = try self.inferExpr(arg);
-                                        if (idx < signature.params.len) {
-                                            const expected = signature.params[idx];
-                                            if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR) {
-                                                const origin = self.familyParamOriginSpan(resolved_call.family_id, resolved_call.clause_index, idx);
-                                                if ((try self.callMatchCost(arg_type, expected)) == null) {
-                                                    // task #361: untyped numeric literal
-                                                    // adopts the concrete numeric param
-                                                    // type (range-checked); on adoption it
-                                                    // already satisfies `expected`, so skip
-                                                    // the unify binding.
-                                                    if (try self.argMismatchSurvivesLiteralAdoption(arg, idx, expected)) {
-                                                        try self.reportArgumentTypeMismatchProvenance(arg, idx, expected, arg_type, origin);
-                                                        mod_unification_failed = true;
-                                                    }
-                                                    continue;
-                                                }
-                                                const unified = try self.store.unify(expected, arg_type, &mod_subs);
-                                                if (!unified) {
-                                                    try self.reportArgumentTypeMismatchProvenance(arg, idx, expected, arg_type, origin);
-                                                    mod_unification_failed = true;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Apply substitutions to resolve the return type.
-                                    // See `applyToReturnType` for why we use
-                                    // the position-aware variant rather than
-                                    // plain `applyToType`.
-                                    const mod_resolved_return = if (!mod_unification_failed)
-                                        try mod_subs.applyToReturnType(self.store, signature.return_type)
-                                    else
-                                        signature.return_type;
-
-                                    return mod_resolved_return;
-                                }
-
-                                // Monomorphic call: report semantic argument
-                                // mismatches but still return the declared
-                                // return type. Infrastructure failures from
-                                // argument inference or diagnostic construction
-                                // must propagate; only explicit UNKNOWN/ERROR
-                                // argument types suppress mismatch cascades.
-                                for (call.args, 0..) |arg, idx| {
-                                    const arg_type = try self.inferExpr(arg);
-                                    if (idx < signature.params.len) {
-                                        const expected = signature.params[idx];
-                                        if (expected != TypeStore.UNKNOWN and arg_type != TypeStore.UNKNOWN and arg_type != TypeStore.ERROR and (try self.callMatchCost(arg_type, expected)) == null) {
-                                            // task #361: untyped numeric literal adopts the
-                                            // parameter's concrete numeric type (range-checked).
-                                            if (try self.argMismatchSurvivesLiteralAdoption(arg, idx, expected)) {
-                                                // Phase 4.b two-sided: point at the
-                                                // resolved callee parameter's declared
-                                                // type as the expected-type origin.
-                                                const origin = self.familyParamOriginSpan(resolved_call.family_id, resolved_call.clause_index, idx);
-                                                try self.reportArgumentTypeMismatchProvenance(arg, idx, expected, arg_type, origin);
-                                            }
-                                        }
-                                    }
-                                }
-                                return signature.return_type;
+                                return try self.checkResolvedCallArguments(call, resolved_call);
                             }
                             break;
                         }
@@ -14843,6 +15347,7 @@ test "literal pattern parameter types use builtin ids under store allocator fail
         .params = &params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &.{},
     };
     const clauses = [_]ast.FunctionClause{clause};
@@ -15561,6 +16066,7 @@ test "P0-07 annotated parameters record type on the collector-selected identity"
         .params = &params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
     const clauses = [_]ast.FunctionClause{clause};
@@ -16528,6 +17034,7 @@ test "resolveClauseSignature preserves OutOfMemory when impl type variable alloc
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &.{},
     };
     const clauses = [_]ast.FunctionClause{clause};
@@ -16582,6 +17089,7 @@ test "checkFunctionClause preserves OutOfMemory when impl type variable scope bi
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = &.{},
     };
     const clauses = [_]ast.FunctionClause{clause};
@@ -16797,6 +17305,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from parent return typ
         .params = &.{},
         .return_type = &parent_return_type,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
     const child_clause = ast.FunctionClause{
@@ -16804,6 +17313,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from parent return typ
         .params = &.{},
         .return_type = &child_return_type,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
     const parent_clauses = [_]ast.FunctionClause{parent_clause};
@@ -16898,6 +17408,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from child return type
         .params = &.{},
         .return_type = &parent_return_type,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
     const child_clause = ast.FunctionClause{
@@ -16905,6 +17416,7 @@ test "checkStructExtendsSignatures propagates OutOfMemory from child return type
         .params = &.{},
         .return_type = &child_return_type,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
     const parent_clauses = [_]ast.FunctionClause{parent_clause};
@@ -18659,6 +19171,474 @@ test "type check return type mismatch" {
     const err_label = checker.errors.items[0].label orelse "";
     try std.testing.expect(std.mem.find(u8, err_label, "i64") != null);
     try std.testing.expect(std.mem.find(u8, err_label, "String") != null);
+}
+
+/// Type-check `source` with every allocation in `arena_allocator` and return
+/// the checker so a test can inspect its diagnostics.
+fn typeCheckSourceForTest(arena_allocator: std.mem.Allocator, source: []const u8) !*TypeChecker {
+    const parser = try arena_allocator.create(Parser);
+    parser.* = try Parser.init(arena_allocator, source);
+    const program = try arena_allocator.create(ast.Program);
+    program.* = try parser.parseProgram();
+    const collector = try arena_allocator.create(Collector);
+    collector.* = try Collector.init(arena_allocator, parser.interner, null);
+    try collector.collectProgram(program);
+    const checker = try arena_allocator.create(TypeChecker);
+    checker.* = try TypeChecker.init(arena_allocator, parser.interner, &collector.graph);
+    try checker.checkProgram(program);
+    return checker;
+}
+
+fn isErrorSeverityForTest(diagnostic: TypeChecker.Error) bool {
+    const severity = diagnostic.severity orelse return true;
+    return severity == .@"error";
+}
+
+fn expectNoTypeErrorsForTest(checker: *const TypeChecker) !void {
+    var error_count: usize = 0;
+    for (checker.errors.items) |diagnostic| {
+        if (!isErrorSeverityForTest(diagnostic)) continue;
+        error_count += 1;
+        std.debug.print("unexpected diagnostic: {s}\n", .{diagnostic.message});
+    }
+    try std.testing.expectEqual(@as(usize, 0), error_count);
+}
+
+fn expectTypeErrorForTest(checker: *const TypeChecker, expected_fragment: []const u8) !void {
+    for (checker.errors.items) |diagnostic| {
+        if (!isErrorSeverityForTest(diagnostic)) continue;
+        if (std.mem.find(u8, diagnostic.message, expected_fragment) != null) return;
+    }
+    std.debug.print("expected a diagnostic containing \"{s}\", got:\n", .{expected_fragment});
+    for (checker.errors.items) |diagnostic| std.debug.print("  {s}\n", .{diagnostic.message});
+    return error.TestExpectedDiagnostic;
+}
+
+test "where bound: a bounded type variable binds any integer width" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn widths(small :: u8, signed :: i65535, wide :: u129) -> u129 {
+        \\    same(small)
+        \\    same(signed)
+        \\    same(wide)
+        \\  }
+        \\}
+    );
+    try expectNoTypeErrorsForTest(checker);
+}
+
+test "where bound: a type the bound's struct does not represent is rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn atom() -> Atom {
+        \\    same(:ok)
+        \\  }
+        \\
+        \\  pub fn text() -> String {
+        \\    same("text")
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`Atom` does not satisfy `where width :: Integer`");
+    try expectTypeErrorForTest(checker, "`String` does not satisfy `where width :: Integer`");
+}
+
+test "where bound: a bounded clause beside a concrete clause resolves by type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn kind(_value :: width) -> String where width :: Integer {
+        \\    "any integer"
+        \\  }
+        \\
+        \\  pub fn kind(_value :: i64) -> String {
+        \\    "exact i64"
+        \\  }
+        \\
+        \\  pub fn kinds(exact :: i64, wide :: u129) -> String {
+        \\    kind(exact)
+        \\    kind(wide)
+        \\  }
+        \\
+        \\  pub fn rejected() -> String {
+        \\    kind(:ok)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`Atom` does not satisfy `where width :: Integer`");
+    var bound_errors: usize = 0;
+    for (checker.errors.items) |diagnostic| {
+        if (isErrorSeverityForTest(diagnostic)) bound_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), bound_errors);
+}
+
+test "where bound: a bounded generic caller may pass its own bounded variable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const accepted = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn relay(value :: inner) -> inner where inner :: Integer {
+        \\    same(value)
+        \\  }
+        \\}
+    );
+    try expectNoTypeErrorsForTest(accepted);
+    const rejected = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn loose(value :: anything) -> anything {
+        \\    same(value)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(rejected, "does not satisfy `where width :: Integer`");
+}
+
+test "where bound: the bound must name a type variable of the clause and a struct" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const not_a_variable = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn f(value :: i64) -> i64 where missing :: Integer {
+        \\    value
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(not_a_variable, "`missing` is not a type variable of this clause");
+    const not_a_struct = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn f(value :: width) -> width where width :: Nowhere {
+        \\    value
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(not_a_struct, "`where width :: Nowhere` names no struct");
+}
+
+test "where bound: a caller's same-named type variable is not the callee's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Float {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn unbounded(value :: width) -> width {
+        \\    same(value)
+        \\  }
+        \\
+        \\  pub fn float_bounded(value :: width) -> width where width :: Float {
+        \\    same(value)
+        \\  }
+        \\}
+    );
+    var bound_errors: usize = 0;
+    for (checker.errors.items) |diagnostic| {
+        if (!isErrorSeverityForTest(diagnostic)) continue;
+        if (std.mem.find(u8, diagnostic.message, "does not satisfy `where width :: Integer`") != null) bound_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), bound_errors);
+}
+
+test "where bound: a bounded function is not usable as a function value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn apply(value :: element, transform :: fn(element) -> element) -> element {
+        \\    transform(value)
+        \\  }
+        \\
+        \\  pub fn misuse() -> Atom {
+        \\    apply(:ok, &same/1)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`same/1` has `where` bounds");
+}
+
+test "where bound: a variable may carry only one bound" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Float {}
+        \\
+        \\pub struct Test {
+        \\  pub fn f(value :: width) -> width where width :: Integer, width :: Float {
+        \\    value
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`width` is already bounded");
+}
+
+test "where bound: a closure relays its enclosing function's bounded variable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn relay(value :: inner) -> inner where inner :: Integer {
+        \\    call = fn() -> inner { same(value) }
+        \\    call()
+        \\  }
+        \\}
+    );
+    try expectNoTypeErrorsForTest(checker);
+}
+
+test "where bound: a bounded clause outranks a concrete clause the argument only widens into" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn kind(_value :: i64) -> String {
+        \\    "exact i64"
+        \\  }
+        \\
+        \\  pub fn kind(_value :: width) -> String where width :: Integer {
+        \\    "any integer"
+        \\  }
+        \\
+        \\  pub fn small(value :: u8) -> String {
+        \\    kind(value)
+        \\  }
+        \\}
+    );
+    try expectNoTypeErrorsForTest(checker);
+    try std.testing.expectEqual(@as(u32, 1), checker.store.call_clause_selections.count());
+    var selections = checker.store.call_clause_selections.valueIterator();
+    try std.testing.expectEqual(@as(u32, 1), selections.next().?.clause_index);
+}
+
+test "where bound: a bounded variable cannot be pinned to one of its types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn pair(left :: width, _right :: width) -> width where width :: Integer {
+        \\    left
+        \\  }
+        \\
+        \\  pub fn pinned(value :: inner, small :: u8) -> inner where inner :: Integer {
+        \\    pair(value, small)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`inner` may be any type `Integer` represents, not only `u8`");
+}
+
+test "where bound: a bounded variable is not one particular type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn exact(value :: i64) -> i64 {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn relay(value :: inner) -> i64 where inner :: Integer {
+        \\    exact(value)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "argument 1 expects `i64`, got `inner`");
+}
+
+test "where bound: a call through a function reference selects and checks like a direct call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const accepted = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn show(_value :: width) -> String where width :: Integer {
+        \\    "integer"
+        \\  }
+        \\
+        \\  pub fn show(_value :: f64) -> String {
+        \\    "float"
+        \\  }
+        \\
+        \\  pub fn run(value :: f32) -> String {
+        \\    &show/1(value)
+        \\  }
+        \\}
+    );
+    try expectNoTypeErrorsForTest(accepted);
+    try std.testing.expectEqual(@as(u32, 1), accepted.store.call_clause_selections.count());
+    var selections = accepted.store.call_clause_selections.valueIterator();
+    try std.testing.expectEqual(@as(u32, 1), selections.next().?.clause_index);
+    const rejected = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn run() -> Atom {
+        \\    &same/1(:ok)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(rejected, "`Atom` does not satisfy `where width :: Integer`");
+}
+
+test "where bound: an `any` parameter does not hide a bound" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn tag(_value :: width, _extra :: any) -> String where width :: Integer {
+        \\    "tagged"
+        \\  }
+        \\
+        \\  pub fn run() -> String {
+        \\    tag("text", 1)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`String` does not satisfy `where width :: Integer`");
+}
+
+test "where bound: a bounded function is not usable as a bare-name function value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn misuse() -> Atom {
+        \\    relay = same
+        \\    relay(:ok)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`same/1` has `where` bounds");
+}
+
+test "where bound: a Term argument does not satisfy a bound" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn run(value :: Term) -> Term {
+        \\    same(value)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "`Term` does not satisfy `where width :: Integer`");
+}
+
+test "where bound: an argument of unknown type cannot satisfy a bound" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn same(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn run(value :: any) -> i64 {
+        \\    same(value)
+        \\    0
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "cannot check `where width :: Integer`");
+}
+
+test "where bound: a variable no parameter binds cannot be bounded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub protocol Tally(element) {
+        \\  fn size(collection :: Tally(element)) -> i64
+        \\}
+        \\
+        \\pub struct Test {
+        \\  pub fn count(_items :: Tally(element)) -> i64 where element :: Integer {
+        \\    0
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "no parameter binds `element`");
 }
 
 test "type check top-level main rejects non-exit-code return type" {
@@ -22091,6 +23071,7 @@ test "resolveFamilyAllowingDefaults accepts shorter call when tail params have d
         .params = params,
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
 
@@ -22245,6 +23226,7 @@ test "bare pipe lhs |> f() resolves rhs at arity 1" {
         .params = run_func.clauses[0].params,
         .return_type = run_func.clauses[0].return_type,
         .refinement = run_func.clauses[0].refinement,
+        .type_bounds = run_func.clauses[0].type_bounds,
         .body = new_body,
     };
     const new_clauses = try alloc.alloc(ast.FunctionClause, 1);

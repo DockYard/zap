@@ -284,6 +284,9 @@ pub fn exprToCtValue(
             else
                 CtValue.nil;
             try arg_vals.append(ret_type);
+            if (v.decl.clauses[0].type_bounds.len != 0) {
+                try arg_vals.append(try typeBoundsToCtValue(alloc, interner, store, v.decl.clauses[0].type_bounds));
+            }
             const args = try arg_vals.toCtList();
             var owner = TemporaryCtValueOwner.init(alloc, store);
             defer owner.deinit();
@@ -2019,16 +2022,6 @@ fn aliasesTupleToStructRef(
     const meta_value = elems[1];
     const args_value = elems[2];
 
-    var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
-    defer parts.deinit(alloc);
-    if (args_value == .list) {
-        for (args_value.list.elems) |elem| {
-            if (elem == .atom) {
-                try parts.append(alloc, try interner.intern(elem.atom));
-            }
-        }
-    }
-
     // Decode parametric type-args from the meta keyword list, mirroring
     // the bare-`__aliases__` decode arm in `ctValueToExpr`.
     const owned_meta = node_meta;
@@ -2039,7 +2032,7 @@ fn aliasesTupleToStructRef(
 
     const expr = try alloc.create(ast.Expr);
     errdefer alloc.destroy(expr);
-    const name_parts = try parts.toOwnedSlice(alloc);
+    const name_parts = try aliasesArgsToNameParts(alloc, interner, args_value);
     errdefer freeDecodedSlice(alloc, name_parts);
 
     expr.* = .{ .struct_ref = .{
@@ -2048,6 +2041,83 @@ fn aliasesTupleToStructRef(
         .type_args = type_args,
     } };
     return expr;
+}
+
+/// Decode the atom segments of an `{:__aliases__, meta, [:Part, ...]}` args
+/// list into owned struct-name parts (empty for a non-list).
+fn aliasesArgsToNameParts(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    args_value: CtValue,
+) CtValueDecodeError![]const ast.StringId {
+    var parts: std.ArrayListUnmanaged(ast.StringId) = .empty;
+    defer parts.deinit(alloc);
+    if (args_value == .list) {
+        for (args_value.list.elems) |elem| {
+            if (elem == .atom) {
+                try parts.append(alloc, try interner.intern(elem.atom));
+            }
+        }
+    }
+    return try parts.toOwnedSlice(alloc);
+}
+
+/// Encode a clause's `where` bounds as a keyword list
+/// `[variable: {:__aliases__, [], [:Part, ...]}, ...]`: each bound's struct
+/// name in the same `__aliases__` form a struct reference encodes to.
+fn typeBoundsToCtValue(
+    alloc: Allocator,
+    interner: *const ast.StringInterner,
+    store: *AllocationStore,
+    bounds: []const ast.TypeBound,
+) error{OutOfMemory}!CtValue {
+    var pairs = TemporaryCtValueList.init(alloc, store);
+    defer pairs.deinit();
+    for (bounds) |bound| {
+        const struct_reference = ast.Expr{ .struct_ref = .{ .meta = bound.meta, .name = bound.bound } };
+        try pairs.append(try makeKeywordPair(alloc, store, interner.get(bound.variable), try exprToCtValue(alloc, interner, store, &struct_reference)));
+    }
+    return try pairs.toCtList();
+}
+
+/// Decode the `where` keyword list `typeBoundsToCtValue` produces into owned
+/// `ast.TypeBound`s. Anything but that shape is `InvalidCtValueShape`.
+fn ctValueToTypeBounds(
+    alloc: Allocator,
+    interner: *ast.StringInterner,
+    value: CtValue,
+) CtValueDecodeError![]const ast.TypeBound {
+    if (value != .list) return error.InvalidCtValueShape;
+    var bounds: std.ArrayListUnmanaged(ast.TypeBound) = .empty;
+    errdefer {
+        for (bounds.items) |bound| deinitDecodedStructName(alloc, bound.bound);
+        bounds.deinit(alloc);
+    }
+    for (value.list.elems) |pair| {
+        if (pair != .tuple or pair.tuple.elems.len != 2 or pair.tuple.elems[0] != .atom) return error.InvalidCtValueShape;
+        const aliases = pair.tuple.elems[1];
+        if (aliases != .tuple or aliases.tuple.elems.len != 3 or aliases.tuple.elems[0] != .atom or
+            !std.mem.eql(u8, aliases.tuple.elems[0].atom, "__aliases__")) return error.InvalidCtValueShape;
+        const name_args = aliases.tuple.elems[2];
+        if (name_args != .list or name_args.list.elems.len == 0) return error.InvalidCtValueShape;
+        for (name_args.list.elems) |part| {
+            if (part != .atom) return error.InvalidCtValueShape;
+        }
+        const variable = try interner.intern(pair.tuple.elems[0].atom);
+        const parts = try aliasesArgsToNameParts(alloc, interner, name_args);
+        errdefer freeDecodedSlice(alloc, parts);
+        try bounds.append(alloc, .{
+            .meta = .{ .span = .{ .start = 0, .end = 0 } },
+            .variable = variable,
+            .bound = .{ .parts = parts, .span = .{ .start = 0, .end = 0 } },
+        });
+    }
+    return try bounds.toOwnedSlice(alloc);
+}
+
+fn deinitDecodedTypeBoundSlice(alloc: Allocator, bounds: []const ast.TypeBound) void {
+    for (bounds) |bound| deinitDecodedStructName(alloc, bound.bound);
+    freeDecodedSlice(alloc, bounds);
 }
 
 /// Convert a CtValue 3-tuple back to an ast.Expr.
@@ -2409,6 +2479,7 @@ fn deinitDecodedFunctionClause(alloc: Allocator, clause: ast.FunctionClause) voi
     if (clause.refinement) |refinement| deinitDecodedExpr(alloc, refinement);
     if (clause.body) |body| deinitDecodedStmtSlice(alloc, body);
     if (clause.raises) |raises| deinitDecodedTypeExprSlice(alloc, raises);
+    deinitDecodedTypeBoundSlice(alloc, clause.type_bounds);
     deinitDecodedMeta(alloc, clause.meta);
 }
 
@@ -4269,7 +4340,7 @@ fn ctValueToExprBudgeted(
 
     // Anonymous function: {:fn, meta, [name, params, body]}
     // Reconstructed from exprToCtValue's anonymous_function handler.
-    if (std.mem.eql(u8, form_name, "fn") and (arg_elems.len == 3 or arg_elems.len == 4) and arg_elems[0] == .atom) {
+    if (std.mem.eql(u8, form_name, "fn") and arg_elems.len >= 3 and arg_elems.len <= 5 and arg_elems[0] == .atom) {
         {
             const interner_mut: *ast.StringInterner = @constCast(interner);
             const fn_name = try interner_mut.intern(arg_elems[0].atom);
@@ -4325,6 +4396,14 @@ fn ctValueToExprBudgeted(
             var return_type_owned = return_type != null;
             errdefer if (return_type_owned) deinitDecodedTypeExpr(alloc, return_type.?);
 
+            // `where` bounds (5th arg), absent in forms built before bounds existed.
+            const type_bounds: []const ast.TypeBound = if (arg_elems.len >= 5)
+                try ctValueToTypeBounds(alloc, interner_mut, arg_elems[4])
+            else
+                &.{};
+            var type_bounds_owned = true;
+            errdefer if (type_bounds_owned) deinitDecodedTypeBoundSlice(alloc, type_bounds);
+
             const clause_meta = try cloneDecodedMeta(alloc, node_meta);
             var clause_meta_owned = true;
             errdefer if (clause_meta_owned) deinitDecodedMeta(alloc, clause_meta);
@@ -4342,12 +4421,14 @@ fn ctValueToExprBudgeted(
                 .params = params_slice,
                 .return_type = return_type,
                 .refinement = null,
+                .type_bounds = type_bounds,
                 .body = body_slice,
             };
             clause_meta_owned = false;
             params_slice_owned = false;
             body_slice_owned = false;
             return_type_owned = false;
+            type_bounds_owned = false;
             var clauses_owned = true;
             errdefer {
                 if (clauses_owned) {
@@ -5847,6 +5928,11 @@ pub fn functionDeclToCtValue(
             try kw_elems.append(try makeKeywordPair(alloc, store, "when", try exprToCtValue(alloc, interner, store, guard)));
         }
 
+        // `where` bounds
+        if (clause.type_bounds.len != 0) {
+            try kw_elems.append(try makeKeywordPair(alloc, store, "where", try typeBoundsToCtValue(alloc, interner, store, clause.type_bounds)));
+        }
+
         const opts = try kw_elems.toCtList();
 
         // Clause: {:->, [], [head, opts]}
@@ -6216,6 +6302,8 @@ fn ctValueToStructItemBudgeted(
             var guard: ?*const ast.Expr = null;
             var guard_owned = false;
             errdefer if (guard_owned) deinitDecodedExpr(alloc, guard.?);
+            var type_bounds: []const ast.TypeBound = &.{};
+            errdefer deinitDecodedTypeBoundSlice(alloc, type_bounds);
 
             if (opts == .list) {
                 for (opts.list.elems) |pair| {
@@ -6233,6 +6321,10 @@ fn ctValueToStructItemBudgeted(
                             if (guard_owned) deinitDecodedExpr(alloc, guard.?);
                             guard = try ctValueToExprBudgeted(alloc, interner, pair.tuple.elems[1], budget);
                             guard_owned = true;
+                        } else if (std.mem.eql(u8, key, "where")) {
+                            deinitDecodedTypeBoundSlice(alloc, type_bounds);
+                            type_bounds = &.{};
+                            type_bounds = try ctValueToTypeBounds(alloc, interner, pair.tuple.elems[1]);
                         }
                     }
                 }
@@ -6247,12 +6339,14 @@ fn ctValueToStructItemBudgeted(
                 .params = params_slice,
                 .return_type = return_type,
                 .refinement = guard,
+                .type_bounds = type_bounds,
                 .body = body_stmts,
             });
             params_slice_owned = false;
             return_type_owned = false;
             body_stmts_owned = false;
             guard_owned = false;
+            type_bounds = &.{};
         }
 
         const decl = try alloc.create(ast.FunctionDecl);
@@ -6879,6 +6973,7 @@ test "declaration CtValue encoders clean temporaries on allocation failure" {
         .params = &params,
         .return_type = map_type,
         .refinement = body_value,
+        .type_bounds = &.{},
         .body = &body_stmts,
     }};
     const function_decl = try alloc.create(ast.FunctionDecl);
@@ -10243,6 +10338,7 @@ test "round-trip: function declaration to CtValue" {
         .params = params,
         .return_type = i64_type,
         .refinement = null,
+        .type_bounds = &.{},
         .body = body,
     };
 
@@ -10268,6 +10364,72 @@ test "round-trip: function declaration to CtValue" {
     const back = try ctValueToStructItem(alloc, &interner, ct);
     try std.testing.expect(back != null);
     try std.testing.expect(back.? == .function);
+}
+
+test "round-trip: where bounds survive a function declaration round trip" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+
+    // Build: pub fn same(value :: width) -> width where width :: Numbers.Integer { value }
+    const value_name = try interner.intern("value");
+    const width_name = try interner.intern("width");
+    const value_pattern = try alloc.create(ast.Pattern);
+    value_pattern.* = .{ .bind = .{ .meta = meta, .name = value_name } };
+    const width_type = try alloc.create(ast.TypeExpr);
+    width_type.* = .{ .variable = .{ .meta = meta, .name = width_name } };
+    const value_reference = try alloc.create(ast.Expr);
+    value_reference.* = .{ .var_ref = .{ .meta = meta, .name = value_name } };
+
+    const params = try alloc.alloc(ast.Param, 1);
+    params[0] = .{ .meta = meta, .pattern = value_pattern, .type_annotation = width_type };
+    const body = try alloc.alloc(ast.Stmt, 1);
+    body[0] = .{ .expr = value_reference };
+    const bound_parts = try alloc.alloc(ast.StringId, 2);
+    bound_parts[0] = try interner.intern("Numbers");
+    bound_parts[1] = try interner.intern("Integer");
+    const bounds = try alloc.alloc(ast.TypeBound, 1);
+    bounds[0] = .{ .meta = meta, .variable = width_name, .bound = .{ .parts = bound_parts, .span = meta.span } };
+
+    const clauses = try alloc.alloc(ast.FunctionClause, 1);
+    clauses[0] = .{
+        .meta = meta,
+        .params = params,
+        .return_type = width_type,
+        .refinement = null,
+        .type_bounds = bounds,
+        .body = body,
+    };
+    const func_decl = try alloc.create(ast.FunctionDecl);
+    func_decl.* = .{
+        .meta = meta,
+        .name = try interner.intern("same"),
+        .visibility = .public,
+        .clauses = clauses,
+    };
+
+    const ct = try structItemToCtValue(alloc, &interner, &store, .{ .function = func_decl });
+    const back = (try ctValueToStructItem(alloc, &interner, ct)).?;
+    const decoded_bounds = back.function.clauses[0].type_bounds;
+    try std.testing.expectEqual(@as(usize, 1), decoded_bounds.len);
+    try std.testing.expectEqualStrings("width", interner.get(decoded_bounds[0].variable));
+    try std.testing.expectEqual(@as(usize, 2), decoded_bounds[0].bound.parts.len);
+    try std.testing.expectEqualStrings("Numbers", interner.get(decoded_bounds[0].bound.parts[0]));
+    try std.testing.expectEqualStrings("Integer", interner.get(decoded_bounds[0].bound.parts[1]));
+
+    // The anonymous-function form carries the same bounds positionally.
+    const anonymous = try alloc.create(ast.Expr);
+    anonymous.* = .{ .anonymous_function = .{ .meta = meta, .decl = func_decl } };
+    const anonymous_ct = try exprToCtValue(alloc, &interner, &store, anonymous);
+    const anonymous_back = try ctValueToExpr(alloc, &interner, anonymous_ct);
+    const anonymous_bounds = anonymous_back.anonymous_function.decl.clauses[0].type_bounds;
+    try std.testing.expectEqual(@as(usize, 1), anonymous_bounds.len);
+    try std.testing.expectEqualStrings("width", interner.get(anonymous_bounds[0].variable));
+    try std.testing.expectEqualStrings("Integer", interner.get(anonymous_bounds[0].bound.parts[1]));
 }
 
 test "round-trip: struct declaration to CtValue" {

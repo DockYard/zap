@@ -130,11 +130,27 @@ pub fn buildClauseSignature(
         try buf.str(" -> ");
         try appendTypeExpr(&buf, ret, interner);
     }
+    try appendTypeBounds(&buf, clause.type_bounds, interner);
     if (clause.refinement) |refinement| {
         try buf.str(" if ");
         try appendExpr(&buf, refinement, interner, graph);
     }
     return buf.toOwnedSlice();
+}
+
+/// Render a clause's `where` bounds as they are written --
+/// ` where width :: Integer, other :: Pick.Width` -- or nothing when it has
+/// none. Shared by every clause-signature renderer.
+pub fn appendTypeBounds(buf: *Buffer, bounds: []const ast.TypeBound, interner: *const ast.StringInterner) Allocator.Error!void {
+    for (bounds, 0..) |bound, index| {
+        try buf.str(if (index == 0) " where " else ", ");
+        try buf.str(interner.get(bound.variable));
+        try buf.str(" :: ");
+        for (bound.bound.parts, 0..) |part, part_index| {
+            if (part_index > 0) try buf.char('.');
+            try buf.str(interner.get(part));
+        }
+    }
 }
 
 pub fn buildProtocolFunctionSignature(
@@ -561,4 +577,33 @@ test "protocol function signatures render explicit ownership qualifiers" {
     const rendered = try buildProtocolFunctionSignature(allocator, function_sig, &interner);
     defer allocator.free(rendered);
     try std.testing.expectEqualStrings("dispose(state :: unique Enumerable(element)) -> Nil", rendered);
+}
+
+test "clause signatures render where bounds after the return type" {
+    const allocator = std.testing.allocator;
+    var interner = ast.StringInterner.init(allocator);
+    defer interner.deinit();
+    var graph = try scope.ScopeGraph.init(allocator);
+    defer graph.deinit();
+
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    const width = try interner.intern("width");
+    const width_type = ast.TypeExpr{ .variable = .{ .meta = meta, .name = width } };
+    const first_bound_parts = [_]ast.StringId{try interner.intern("Integer")};
+    const second_bound_parts = [_]ast.StringId{ try interner.intern("Pick"), try interner.intern("Width") };
+    const bounds = [_]ast.TypeBound{
+        .{ .meta = meta, .variable = width, .bound = .{ .parts = &first_bound_parts, .span = meta.span } },
+        .{ .meta = meta, .variable = try interner.intern("other"), .bound = .{ .parts = &second_bound_parts, .span = meta.span } },
+    };
+    const clause = ast.FunctionClause{
+        .meta = meta,
+        .params = &.{},
+        .return_type = &width_type,
+        .refinement = null,
+        .type_bounds = &bounds,
+    };
+
+    const rendered = try buildClauseSignature(allocator, "same", clause, &interner, &graph);
+    defer allocator.free(rendered);
+    try std.testing.expectEqualStrings("same() -> width where width :: Integer, other :: Pick.Width", rendered);
 }

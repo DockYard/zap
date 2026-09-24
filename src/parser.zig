@@ -371,6 +371,24 @@ pub const Parser = struct {
     /// Used for multiline continuations (e.g. `|>` on the next line).
     /// If the target isn't found, parser state is unchanged.
     fn skipNewlinesForContinuation(self: *Parser, target: Token.Tag) void {
+        self.skipNewlinesWhenContinuedBy(.{ .token = target });
+    }
+
+    fn skipNewlinesForContextualKeyword(self: *Parser, keyword: []const u8) void {
+        self.skipNewlinesWhenContinuedBy(.{ .contextual_keyword = keyword });
+    }
+
+    /// What may continue a construct from the next line: a token such as
+    /// `if`, or a contextual keyword such as `where`, which lexes as an
+    /// identifier.
+    const Continuation = union(enum) {
+        token: Token.Tag,
+        contextual_keyword: []const u8,
+    };
+
+    /// Consume the newlines before the next token only when that token is
+    /// `continuation`; otherwise leave them in place.
+    fn skipNewlinesWhenContinuedBy(self: *Parser, continuation: Continuation) void {
         if (!self.check(.newline)) return;
 
         // Save parser + lexer state
@@ -383,7 +401,11 @@ pub const Parser = struct {
             _ = self.advance();
         }
 
-        if (self.check(target)) {
+        const continues = switch (continuation) {
+            .token => |tag| self.check(tag),
+            .contextual_keyword => |keyword| self.checkIdentifier(keyword),
+        };
+        if (continues) {
             // Target found — keep the consumed state
             return;
         }
@@ -2147,6 +2169,8 @@ pub const Parser = struct {
         // identifiers named `raises` are unaffected outside this position.
         const raises = try self.parseRaisesAnnotation();
 
+        const type_bounds = try self.parseTypeBounds();
+
         var refinement: ?*const ast.Expr = null;
         self.skipNewlinesForContinuation(.keyword_if);
         if (self.match(.keyword_if)) {
@@ -2161,6 +2185,7 @@ pub const Parser = struct {
                 .params = params,
                 .return_type = return_type,
                 .refinement = refinement,
+                .type_bounds = type_bounds,
                 .body = null,
                 .raises = raises,
             };
@@ -2187,9 +2212,61 @@ pub const Parser = struct {
             .params = params,
             .return_type = return_type,
             .refinement = refinement,
+            .type_bounds = type_bounds,
             .body = body,
             .raises = raises,
         };
+    }
+
+    /// Parse the optional `where` bounds after a clause's return type and
+    /// `raises` row -- `where variable :: Struct (, variable :: Struct)*`,
+    /// which may start on the next line. Returns an empty slice when the
+    /// clause declares none.
+    fn parseTypeBounds(self: *Parser) ![]const ast.TypeBound {
+        self.skipNewlinesForContextualKeyword("where");
+        if (!self.checkIdentifier("where")) return &.{};
+        _ = self.advance();
+
+        var bounds: std.ArrayList(ast.TypeBound) = .empty;
+        while (true) {
+            const start = self.currentSpan();
+            if (!self.check(.identifier)) {
+                try self.addRichError(
+                    "I was expecting a type variable in this `where` bound",
+                    start,
+                    "a `where` bound starts with the type variable it restricts",
+                    "write the bound as `where variable :: Struct`, e.g. `where width :: Integer`",
+                );
+                return error.ParseError;
+            }
+            const variable = try self.internToken(self.advance());
+            if (!self.match(.double_colon)) {
+                try self.addRichError(
+                    "I was expecting `::` after the type variable in this `where` bound",
+                    self.currentSpan(),
+                    "the type variable needs `::` and a struct name",
+                    "write the bound as `where variable :: Struct`, e.g. `where width :: Integer`",
+                );
+                return error.ParseError;
+            }
+            if (!self.check(.type_identifier)) {
+                try self.addRichError(
+                    "I was expecting a struct name after `::` in this `where` bound",
+                    self.currentSpan(),
+                    "the type variable binds only to types this struct represents",
+                    "name a struct such as `Integer`, e.g. `where width :: Integer`",
+                );
+                return error.ParseError;
+            }
+            const bound = try self.parseStructName();
+            try bounds.append(self.allocator, .{
+                .meta = .{ .span = ast.SourceSpan.merge(start, self.previousSpan()) },
+                .variable = variable,
+                .bound = bound,
+            });
+            if (!self.match(.comma)) break;
+        }
+        return try bounds.toOwnedSlice(self.allocator);
     }
 
     /// Parse an optional `raises` annotation following the return type.
@@ -7322,6 +7399,91 @@ test "parse refinement predicate" {
     const program = try parser.parseProgram();
     const func = program.structs[0].items[0].function;
     try std.testing.expect(func.clauses[0].refinement != null);
+}
+
+test "parse a where bound on a function clause" {
+    const source =
+        \\pub struct Test {
+        \\  pub fn double(value :: width) -> width where width :: Integer {
+        \\    value
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    defer parser.deinit();
+
+    const program = try parser.parseProgram();
+    const clause = program.structs[0].items[0].function.clauses[0];
+    try std.testing.expectEqual(@as(usize, 1), clause.type_bounds.len);
+    try std.testing.expectEqualStrings("width", parser.interner.get(clause.type_bounds[0].variable));
+    try std.testing.expectEqual(@as(usize, 1), clause.type_bounds[0].bound.parts.len);
+    try std.testing.expectEqualStrings("Integer", parser.interner.get(clause.type_bounds[0].bound.parts[0]));
+    try std.testing.expect(clause.body != null);
+}
+
+test "parse several where bounds on the next line, before a guard and after raises" {
+    const source =
+        \\pub struct Test {
+        \\  pub fn pick(left :: first, right :: second) -> first raises Pick.Error
+        \\    where first :: Integer, second :: Pick.Width if left > 0 {
+        \\    left
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    defer parser.deinit();
+
+    const program = try parser.parseProgram();
+    const clause = program.structs[0].items[0].function.clauses[0];
+    try std.testing.expect(clause.raises != null);
+    try std.testing.expectEqual(@as(usize, 2), clause.type_bounds.len);
+    try std.testing.expectEqualStrings("first", parser.interner.get(clause.type_bounds[0].variable));
+    try std.testing.expectEqualStrings("second", parser.interner.get(clause.type_bounds[1].variable));
+    try std.testing.expectEqual(@as(usize, 2), clause.type_bounds[1].bound.parts.len);
+    try std.testing.expectEqualStrings("Width", parser.interner.get(clause.type_bounds[1].bound.parts[1]));
+    try std.testing.expect(clause.refinement != null);
+}
+
+test "a clause without a where bound has no bounds" {
+    const source =
+        \\pub struct Test {
+        \\  pub fn plain(value :: i64) -> i64 {
+        \\    value
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var parser = try Parser.init(arena.allocator(), source);
+    defer parser.deinit();
+
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 0), program.structs[0].items[0].function.clauses[0].type_bounds.len);
+}
+
+test "a where bound needs a type variable, `::` and a struct name" {
+    const malformed_sources = [_][]const u8{
+        "pub struct Test {\n  pub fn f(value :: n) -> n where :: Integer {\n    value\n  }\n}\n",
+        "pub struct Test {\n  pub fn f(value :: n) -> n where n Integer {\n    value\n  }\n}\n",
+        "pub struct Test {\n  pub fn f(value :: n) -> n where n :: {\n    value\n  }\n}\n",
+        "pub struct Test {\n  pub fn f(value :: n) -> n where n :: Integer, {\n    value\n  }\n}\n",
+    };
+    for (malformed_sources) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var parser = try Parser.init(arena.allocator(), source);
+        defer parser.deinit();
+        try std.testing.expectError(error.ParseError, parser.parseProgram());
+        try std.testing.expect(parser.errors.items.len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, parser.errors.items[0].message, "where") != null);
+    }
 }
 
 test "parse assignment" {

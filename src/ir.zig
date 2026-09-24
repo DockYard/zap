@@ -7706,7 +7706,7 @@ pub const IrBuilder = struct {
                 if (func_group.id > max_group_id) max_group_id = func_group.id;
                 const func_name = self.interner.get(func_group.name);
                 const mangled_func_name = try mangleSymbolForZig(self.allocator, func_name);
-                if (self.type_store != null and self.isTypeOnlyOverloadGroup(&func_group)) {
+                if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, &func_group)) {
                     for (func_group.clauses, 0..) |_, clause_index| {
                         const qualified = try std.fmt.allocPrint(
                             self.allocator,
@@ -7725,7 +7725,7 @@ pub const IrBuilder = struct {
             if (func_group.id > max_group_id) max_group_id = func_group.id;
             const func_name = self.interner.get(func_group.name);
             const mangled_func_name = try mangleSymbolForZig(self.allocator, func_name);
-            if (self.type_store != null and self.isTypeOnlyOverloadGroup(&func_group)) {
+            if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, &func_group)) {
                 for (func_group.clauses, 0..) |_, clause_index| {
                     const qualified = try std.fmt.allocPrint(
                         self.allocator,
@@ -7889,75 +7889,6 @@ pub const IrBuilder = struct {
         };
     }
 
-    fn isTypeOnlyOverloadGroup(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) bool {
-        if (group.clauses.len < 2) return false;
-        for (group.clauses, 0..) |clause, clause_index| {
-            if (clause.refinement != null) return false;
-            for (clause.params, 0..) |param, param_index| {
-                if (param.pattern) |pattern| {
-                    switch (pattern.*) {
-                        .fresh_bind, .wildcard => {},
-                        // An atom-literal parameter (`Server.request`'s
-                        // `:async`) stays compatible with typed-clause
-                        // dispatch when the position is discriminated by TYPE
-                        // alone — the clauses then disagree on param (and
-                        // usually return) types, which the shared-signature
-                        // runtime dispatcher cannot represent: its untyped
-                        // pattern matrix treats the sibling's typed param as
-                        // a catch-all wildcard that first-match-shadows the
-                        // literal clause, and its single signature takes the
-                        // first clause's return type. The literal itself is
-                        // enforced inside the clause's own entrypoint
-                        // (`buildTypedClauseEntrypoint`'s literal guard).
-                        .literal => |literal| {
-                            if (literal != .atom) return false;
-                            if (!self.atomLiteralParamIsTypeDiscriminated(group, clause_index, param_index, param.type_id)) return false;
-                        },
-                        else => return false,
-                    }
-                }
-            }
-        }
-        for (0..group.arity) |param_index| {
-            const first_type = group.clauses[0].params[param_index].type_id;
-            for (group.clauses[1..]) |clause| {
-                if (param_index >= clause.params.len) continue;
-                if (!self.type_store.?.typeEquals(first_type, clause.params[param_index].type_id)) return true;
-            }
-        }
-        return false;
-    }
-
-    /// A clause parameter carrying an atom-literal pattern is TYPE-
-    /// discriminated when the parameter itself is Atom-typed and every
-    /// sibling clause's parameter at the same position has a type that can
-    /// never hold an atom (a concrete scalar). Static clause routing (the
-    /// typechecker's cost-based selection, mirrored by
-    /// `selectTypeOnlyNamedClause`) then always sends atom arguments to this
-    /// clause and non-atom arguments elsewhere, so no cross-clause runtime
-    /// dispatch is needed at the position. A sibling typed Atom, as a type
-    /// variable, or as any other atom-capable type keeps the group on the
-    /// shared-signature pattern dispatcher.
-    fn atomLiteralParamIsTypeDiscriminated(
-        self: *const IrBuilder,
-        group: *const hir_mod.FunctionGroup,
-        literal_clause_index: usize,
-        param_index: usize,
-        literal_param_type: types_mod.TypeId,
-    ) bool {
-        const ts = self.type_store orelse return false;
-        if (ts.getType(literal_param_type) != .atom_type) return false;
-        for (group.clauses, 0..) |clause, clause_index| {
-            if (clause_index == literal_clause_index) continue;
-            if (param_index >= clause.params.len) continue;
-            switch (ts.getType(clause.params[param_index].type_id)) {
-                .int, .float, .bool_type, .string_type => {},
-                else => return false,
-            }
-        }
-        return true;
-    }
-
     fn typeOnlyArgType(self: *const IrBuilder, arg: hir_mod.CallArg) hir_mod.TypeId {
         switch (arg.expr.kind) {
             .local_get => |local| {
@@ -7990,6 +7921,9 @@ pub const IrBuilder = struct {
             const cost = (try ts.callMatchCostWithSubs(self.typeOnlyArgType(arg), param.type_id, &subs)) orelse return null;
             total +|= cost;
         }
+        // A clause whose `where` bounds the arguments break is no candidate
+        // (`Demo.show(f32)` never reaches `show(v :: w) where w :: Integer`).
+        if (clause.bounded_variables.len > 0 and ts.violatedTypeBound(clause.bounded_variables, &subs, self.interner) != null) return null;
         return total;
     }
 
@@ -8047,7 +7981,7 @@ pub const IrBuilder = struct {
                 const declared_arity: usize = @intCast(function_group.arity);
                 if (declared_arity < call_arity) continue;
                 if (declared_arity > call_arity + 4) continue;
-                if (!self.isTypeOnlyOverloadGroup(&function_group)) continue;
+                if (!hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, &function_group)) continue;
 
                 _ = requested_clause_index;
 
@@ -8424,7 +8358,7 @@ pub const IrBuilder = struct {
         // dispatch) groups share one signature across clauses, so the
         // first-clause group check remains exact for them.
         if (self.type_store) |ts| {
-            if (self.isTypeOnlyOverloadGroup(group)) {
+            if (hir_mod.isTypeOnlyOverloadGroup(ts, group)) {
                 var any_concrete = false;
                 for (group.clauses) |*clause| {
                     if (!(try isGenericHirClause(ts, clause))) any_concrete = true;
@@ -8439,7 +8373,7 @@ pub const IrBuilder = struct {
             if (try isGenericHirGroup(ts, group)) return;
         }
 
-        if (self.type_store != null and self.isTypeOnlyOverloadGroup(group)) {
+        if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, group)) {
             for (group.clauses, 0..) |*clause, clause_index| {
                 try self.buildTypedClauseEntrypoint(group, clause, @intCast(clause_index));
             }

@@ -647,6 +647,7 @@ pub const Desugarer = struct {
                     .params = overridden_params,
                     .return_type = user_clause.return_type orelse return_type,
                     .refinement = user_clause.refinement,
+                    .type_bounds = user_clause.type_bounds,
                     .body = try self.desugarBlock(user_clause.body.?),
                 };
                 return try self.create(ast.FunctionDecl, .{
@@ -669,6 +670,7 @@ pub const Desugarer = struct {
             .params = params,
             .return_type = return_type,
             .refinement = null,
+            .type_bounds = &.{},
             .body = body,
         };
         return try self.create(ast.FunctionDecl, .{
@@ -986,6 +988,7 @@ pub const Desugarer = struct {
             .params = &.{},
             .return_type = return_type,
             .refinement = null,
+            .type_bounds = &.{},
             .body = statements,
         };
 
@@ -1108,6 +1111,7 @@ pub const Desugarer = struct {
                 .params = clause.params,
                 .return_type = return_type,
                 .refinement = if (clause.refinement) |r| try self.desugarExpr(r) else null,
+                .type_bounds = clause.type_bounds,
                 .body = body,
                 // Carry the declared `raises` row through desugar unchanged:
                 // type expressions in the row are not rewritten by desugar
@@ -2401,6 +2405,7 @@ pub const Desugarer = struct {
             .params = try self.allocSlice(ast.Param, &.{ self_param, args_param }),
             .return_type = return_type,
             .refinement = null,
+            .type_bounds = clause.type_bounds,
             .body = desugared_call_body,
             .raises = clause.raises,
         };
@@ -2692,6 +2697,7 @@ pub const Desugarer = struct {
                     .params = inner.params,
                     .return_type = inner.return_type,
                     .refinement = inner.refinement,
+                    .type_bounds = inner.type_bounds,
                     .body = new_body,
                     .raises = inner.raises,
                 };
@@ -3268,6 +3274,7 @@ pub const Desugarer = struct {
             }),
             .return_type = null,
             .refinement = null,
+            .type_bounds = &.{},
             .body = try self.allocSlice(ast.Stmt, &.{.{ .expr = case_expr }}),
         };
 
@@ -3608,6 +3615,10 @@ pub const Desugarer = struct {
     fn etaExpandFunctionRefArg(self: *Desugarer, fr: ast.FunctionRefExpr) !*const ast.Expr {
         const clause = self.resolveFunctionRefClause(fr) orelse
             return self.create(ast.Expr, .{ .function_ref = fr });
+        // A bounded function is not a function value: leave the reference for
+        // the type checker to reject rather than wrap it in a closure whose
+        // type would lose the bound.
+        if (clause.type_bounds.len != 0) return self.create(ast.Expr, .{ .function_ref = fr });
 
         const arity: usize = fr.arity;
         if (clause.params.len < arity) {
@@ -3666,6 +3677,7 @@ pub const Desugarer = struct {
             .params = params,
             .return_type = clause.return_type,
             .refinement = null,
+            .type_bounds = &.{},
             .body = body_stmts,
             .raises = clause.raises,
         };

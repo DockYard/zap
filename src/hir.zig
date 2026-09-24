@@ -160,7 +160,105 @@ pub const Clause = struct {
     cons_tail_bindings: []const ConsTailBinding = &.{},
     binary_bindings: []const BinaryBinding = &.{},
     map_bindings: []const MapBinding = &.{},
+    /// The clause's `where`-bounded type variables with their bounds. Sibling
+    /// clauses share a variable spelled the same way, so two clauses whose
+    /// parameters agree may still differ here -- which makes them a static,
+    /// type-selected overload (`isTypeOnlyOverloadGroup`) -- and a selection
+    /// among them rejects a clause whose bounds its arguments break.
+    bounded_variables: []const types_mod.BoundedVariable = &.{},
 };
+
+/// Whether a function group's clauses are told apart by their parameter
+/// TYPES -- a static overload whose clause the type checker selects per call,
+/// each clause lowered to an entrypoint of its own -- rather than by runtime
+/// pattern dispatch over one shared signature. The clauses must carry no
+/// guard and bind every parameter plainly (an atom literal only where its
+/// position is type-discriminated), and they must disagree on a parameter
+/// type or on their `where` bounds: `describe(v :: t) where t :: Integer`
+/// and `describe(v :: t) where t :: Float` share a parameter type but not a
+/// bound. The IR builder and the monomorphizer both classify with this.
+pub fn isTypeOnlyOverloadGroup(store: *const types_mod.TypeStore, group: *const FunctionGroup) bool {
+    if (group.clauses.len < 2) return false;
+    for (group.clauses, 0..) |clause, clause_index| {
+        if (clause.refinement != null) return false;
+        for (clause.params, 0..) |param, param_index| {
+            if (param.pattern) |pattern| {
+                switch (pattern.*) {
+                    .fresh_bind, .wildcard => {},
+                    // An atom-literal parameter (`Server.request`'s
+                    // `:async`) stays compatible with typed-clause
+                    // dispatch when the position is discriminated by TYPE
+                    // alone — the clauses then disagree on param (and
+                    // usually return) types, which the shared-signature
+                    // runtime dispatcher cannot represent: its untyped
+                    // pattern matrix treats the sibling's typed param as
+                    // a catch-all wildcard that first-match-shadows the
+                    // literal clause, and its single signature takes the
+                    // first clause's return type. The literal itself is
+                    // enforced inside the clause's own entrypoint
+                    // (`buildTypedClauseEntrypoint`'s literal guard).
+                    .literal => |literal| {
+                        if (literal != .atom) return false;
+                        if (!atomLiteralParamIsTypeDiscriminated(store, group, clause_index, param_index, param.type_id)) return false;
+                    },
+                    else => return false,
+                }
+            }
+        }
+    }
+    for (0..group.arity) |param_index| {
+        const first_type = group.clauses[0].params[param_index].type_id;
+        for (group.clauses[1..]) |clause| {
+            if (param_index >= clause.params.len) continue;
+            if (!store.typeEquals(first_type, clause.params[param_index].type_id)) return true;
+        }
+    }
+    for (group.clauses[1..]) |clause| {
+        if (!boundedVariablesAgree(group.clauses[0].bounded_variables, clause.bounded_variables)) return true;
+    }
+    return false;
+}
+
+/// A clause parameter carrying an atom-literal pattern is TYPE-
+/// discriminated when the parameter itself is Atom-typed and every
+/// sibling clause's parameter at the same position has a type that can
+/// never hold an atom (a concrete scalar). Static clause routing (the
+/// typechecker's cost-based selection, mirrored by
+/// `selectTypeOnlyNamedClause`) then always sends atom arguments to this
+/// clause and non-atom arguments elsewhere, so no cross-clause runtime
+/// dispatch is needed at the position. A sibling typed Atom, as a type
+/// variable, or as any other atom-capable type keeps the group on the
+/// shared-signature pattern dispatcher.
+fn atomLiteralParamIsTypeDiscriminated(
+    store: *const types_mod.TypeStore,
+    group: *const FunctionGroup,
+    literal_clause_index: usize,
+    param_index: usize,
+    literal_param_type: types_mod.TypeId,
+) bool {
+    if (store.getType(literal_param_type) != .atom_type) return false;
+    for (group.clauses, 0..) |clause, clause_index| {
+        if (clause_index == literal_clause_index) continue;
+        if (param_index >= clause.params.len) continue;
+        switch (store.getType(clause.params[param_index].type_id)) {
+            .int, .float, .bool_type, .string_type => {},
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// Whether two clauses bound the same type variables by the same structs.
+fn boundedVariablesAgree(left: []const types_mod.BoundedVariable, right: []const types_mod.BoundedVariable) bool {
+    if (left.len != right.len) return false;
+    for (left) |left_bounded| {
+        const found = for (right) |right_bounded| {
+            if (right_bounded.variable == left_bounded.variable and right_bounded.bound.struct_name == left_bounded.bound.struct_name) break true;
+        } else false;
+        if (!found) return false;
+    }
+    return true;
+}
 
 pub const TupleBinding = struct {
     binding_id: scope_mod.BindingId,
@@ -4627,9 +4725,14 @@ pub const HirBuilder = struct {
     }
 
     fn resolveCallInStruct(self: *HirBuilder, struct_name: []const u8, name: ast.StringId, arity: u32, args: []const CallArg) anyerror!?ResolvedFunctionCall {
-        // A bare reference matching multiple structs by leaf fails
-        // closed — discovery order never participates in which function
-        // runs (P1-02-A alias-capture class).
+        const struct_scope = (try self.callQualifierScope(struct_name)) orelse return null;
+        return try self.resolveCallInScope(struct_scope, name, arity, args);
+    }
+
+    /// The scope of the struct a call's qualifier names. A bare reference
+    /// matching multiple structs by leaf fails closed — discovery order never
+    /// participates in which function runs (P1-02-A alias-capture class).
+    fn callQualifierScope(self: *HirBuilder, struct_name: []const u8) anyerror!?scope_mod.ScopeId {
         if (try self.ambiguousBareStructReference(struct_name)) |candidates| {
             try self.addAmbiguousBareStructReferenceError(struct_name, candidates, .{ .start = 0, .end = 0 });
             return null;
@@ -4637,9 +4740,47 @@ pub const HirBuilder = struct {
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
             if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_name))) continue;
-            return try self.resolveCallInScope(struct_entry.scope_id, name, arity, args);
+            return struct_entry.scope_id;
         }
         return null;
+    }
+
+    /// The call info for the clause the type checker selected for
+    /// `call_site`, when that call resolves from `scope_id` to the family the
+    /// checker selected in; null when it recorded no selection for it. The
+    /// checker alone judges `where` bounds, so a call it resolved is lowered
+    /// to its clause rather than selected a second time here.
+    fn recordedCallInScope(
+        self: *HirBuilder,
+        scope_id: scope_mod.ScopeId,
+        name: ast.StringId,
+        arity: u32,
+        call_site: *const ast.Expr,
+        args: []const CallArg,
+    ) anyerror!?ResolvedFunctionCall {
+        const selection = self.type_store.call_clause_selections.get(call_site) orelse return null;
+        const resolved = self.graph.resolveFamilyAllowingDefaults(scope_id, name, arity) orelse return null;
+        if (resolved.family_id != selection.family_id) return null;
+        const family = self.graph.getFamily(resolved.family_id);
+        if (selection.clause_index >= family.clauses.items.len) return null;
+        return try self.resolveClauseCallInfo(name, arity, resolved.declared_arity, family.clauses.items[selection.clause_index], selection.clause_index, args);
+    }
+
+    /// The call info for the clause a call runs: the type checker's recorded
+    /// selection when it made one (`recordedCallInScope`), else this
+    /// builder's own resolution. Only calls the checker never saw take the
+    /// latter -- ones this builder generates, such as operators dispatched to
+    /// a protocol impl, whose clauses all admit the dispatched types.
+    fn selectedCallInScope(
+        self: *HirBuilder,
+        scope_id: scope_mod.ScopeId,
+        name: ast.StringId,
+        arity: u32,
+        call_site: *const ast.Expr,
+        args: []const CallArg,
+    ) anyerror!?ResolvedFunctionCall {
+        return (try self.recordedCallInScope(scope_id, name, arity, call_site, args)) orelse
+            try self.resolveCallInScope(scope_id, name, arity, args);
     }
 
     fn resolveClauseCallInfo(
@@ -5891,6 +6032,32 @@ pub const HirBuilder = struct {
         }
     }
 
+    /// The `where`-bounded type variables of the clause being built, read
+    /// from the type-variable scope its signature populated. The type checker
+    /// has validated every bound, so each names one of those variables and a
+    /// declared struct.
+    fn clauseBoundedVariables(self: *HirBuilder, clause: *const ast.FunctionClause) ![]const types_mod.BoundedVariable {
+        if (clause.type_bounds.len == 0) return &.{};
+        var bounded_variables: std.ArrayList(types_mod.BoundedVariable) = .empty;
+        errdefer bounded_variables.deinit(self.allocator);
+        for (clause.type_bounds) |bound| {
+            const variable_type = self.hir_type_var_scope.get(self.interner.get(bound.variable)) orelse continue;
+            const variable = switch (self.type_store.getType(variable_type)) {
+                .type_var => |type_variable| type_variable,
+                else => continue,
+            };
+            try bounded_variables.append(self.allocator, .{
+                .variable = variable,
+                .bound = .{
+                    .variable_name = bound.variable,
+                    .struct_name = try bound.bound.internDotted(self.allocator, @constCast(self.interner)),
+                    .rigid = false,
+                },
+            });
+        }
+        return bounded_variables.toOwnedSlice(self.allocator);
+    }
+
     fn buildClause(self: *HirBuilder, clause: *const ast.FunctionClause) !Clause {
         self.next_local = 0;
 
@@ -5952,7 +6119,7 @@ pub const HirBuilder = struct {
                 // `(.., :async)`) — the exact mapping the type checker applies
                 // to clause signatures. HIR param types must agree with the
                 // checker's: the typed-clause overload classification
-                // (`ir.isTypeOnlyOverloadGroup`) discriminates clauses on them.
+                // (`isTypeOnlyOverloadGroup`) discriminates clauses on them.
                 types_mod.TypeChecker.literalPatternType(param.pattern.literal)
             else
                 types_mod.TypeStore.UNKNOWN;
@@ -6176,6 +6343,7 @@ pub const HirBuilder = struct {
         const effective_return_type = try self.applyReturnTypeClosureEffect(return_type, body.result_type);
 
         return .{
+            .bounded_variables = try self.clauseBoundedVariables(clause),
             .params = try params.toOwnedSlice(self.allocator),
             .return_type = effective_return_type,
             .debug_span = firstExecutableSpan(body) orelse clause.meta.span,
@@ -7453,7 +7621,10 @@ pub const HirBuilder = struct {
                     const lookup_arity = fr.arity;
                     if (fr.struct_name) |struct_name| {
                         const struct_name_text = try self.structNameToString(struct_name);
-                        selected_call_info = try self.resolveCallInStruct(struct_name_text, fr.function, @intCast(call.args.len), args.items);
+                        selected_call_info = if (try self.callQualifierScope(struct_name_text)) |struct_scope|
+                            try self.selectedCallInScope(struct_scope, fr.function, @intCast(call.args.len), expr, args.items)
+                        else
+                            null;
                         break :blk .{ .named = .{
                             .struct_name = struct_name_text,
                             .name = self.interner.get(fr.function),
@@ -7464,7 +7635,7 @@ pub const HirBuilder = struct {
                     const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
                     if (self.graph.resolveFamilyAllowingDefaults(scope_id, fr.function, lookup_arity)) |resolved| {
                         if (self.family_to_group.get(resolved.family_id)) |group_id| {
-                            selected_call_info = try self.resolveCallInScope(scope_id, fr.function, @intCast(call.args.len), args.items);
+                            selected_call_info = try self.selectedCallInScope(scope_id, fr.function, @intCast(call.args.len), expr, args.items);
                             break :blk .{ .direct = .{
                                 .function_group_id = group_id,
                                 .clause_index = if (selected_call_info) |info| info.clause_index else null,
@@ -7479,7 +7650,7 @@ pub const HirBuilder = struct {
                     if (try self.staticFunctionStructValue(call.callee.struct_expr)) |function_value| {
                         const struct_scope = self.graph.findStructScope(function_value.struct_name);
                         if (struct_scope) |scope_id| {
-                            selected_call_info = try self.resolveCallInScope(scope_id, function_value.function_name, @intCast(call.args.len), args.items);
+                            selected_call_info = try self.selectedCallInScope(scope_id, function_value.function_name, @intCast(call.args.len), expr, args.items);
                             if (self.graph.resolveFamilyAllowingDefaults(scope_id, function_value.function_name, function_value.arity)) |resolved| {
                                 if (self.family_to_group.get(resolved.family_id)) |group_id| {
                                     break :blk .{ .direct = .{
@@ -7514,7 +7685,10 @@ pub const HirBuilder = struct {
                             (try self.protocolDispatchStruct(written_struct_name, args.items[0].expr.type_id)) orelse initial_mod
                         else
                             initial_mod;
-                        selected_call_info = try self.resolveCallInStruct(dispatched_mod, fa.field, @intCast(call.args.len), args.items);
+                        selected_call_info = if (try self.callQualifierScope(dispatched_mod)) |struct_scope|
+                            try self.selectedCallInScope(struct_scope, fa.field, @intCast(call.args.len), expr, args.items)
+                        else
+                            null;
                         break :blk .{ .named = .{ .struct_name = dispatched_mod, .name = func_name, .clause_index = if (selected_call_info) |info| info.clause_index else null } };
                     }
                     // :zig.function() or :zig.Struct.function() — bridge to Zig runtime
@@ -7586,13 +7760,18 @@ pub const HirBuilder = struct {
                     const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
                     if (self.graph.resolveFamily(scope_id, vr.name, @intCast(call.args.len))) |family_id| {
                         if (self.family_to_group.get(family_id)) |group_id| {
-                            selected_call_info = try self.resolveCallInScope(scope_id, vr.name, @intCast(call.args.len), args.items);
+                            selected_call_info = try self.selectedCallInScope(scope_id, vr.name, @intCast(call.args.len), expr, args.items);
                             break :blk .{ .direct = .{ .function_group_id = group_id, .clause_index = if (selected_call_info) |info| info.clause_index else null } };
                         }
                     }
                     // Check if this bare call resolves to an imported function
                     const import_struct = try self.resolveImport(vr.name, @intCast(call.args.len));
-                    break :blk .{ .named = .{ .struct_name = import_struct, .name = self.interner.get(vr.name) } };
+                    selected_call_info = try self.selectedCallInScope(scope_id, vr.name, @intCast(call.args.len), expr, args.items);
+                    break :blk .{ .named = .{
+                        .struct_name = import_struct,
+                        .name = self.interner.get(vr.name),
+                        .clause_index = if (selected_call_info) |info| info.clause_index else null,
+                    } };
                 } else blk: {
                     callee_expr = try self.buildExpr(call.callee);
                     break :blk .{ .closure = callee_expr.? };
@@ -12198,6 +12377,7 @@ fn makeHirTestEmptyClause() ast.FunctionClause {
         .params = &.{},
         .return_type = null,
         .refinement = null,
+        .type_bounds = &.{},
         .body = null,
     };
 }
