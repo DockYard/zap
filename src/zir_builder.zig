@@ -88,7 +88,7 @@ extern "c" fn zir_builder_emit_value_placeholder(handle: ?*ZirBuilderHandle) u32
 // Body tracking control (for branch body emission)
 extern "c" fn zir_builder_set_body_tracking(handle: ?*ZirBuilderHandle, enabled: bool) void;
 extern "c" fn zir_builder_get_inst_count(handle: ?*ZirBuilderHandle) u32;
-extern "c" fn zir_builder_begin_capture(handle: ?*ZirBuilderHandle) void;
+extern "c" fn zir_builder_begin_capture(handle: ?*ZirBuilderHandle) i32;
 extern "c" fn zir_builder_end_capture(handle: ?*ZirBuilderHandle, out_len: *u32) [*]const u32;
 extern "c" fn zir_builder_emit_if_else_bodies(handle: ?*ZirBuilderHandle, condition: u32, then_insts_ptr: [*]const u32, then_insts_len: u32, then_result: u32, else_insts_ptr: [*]const u32, else_insts_len: u32, else_result: u32, then_is_noreturn: u32, else_is_noreturn: u32) u32;
 extern "c" fn zir_builder_emit_cond_branch_with_bodies(handle: ?*ZirBuilderHandle, condition: u32, then_insts_ptr: [*]const u32, then_insts_len: u32, else_insts_ptr: [*]const u32, else_insts_len: u32) i32;
@@ -250,6 +250,10 @@ extern "c" fn zir_builder_emit_make_ptr_const(handle: ?*ZirBuilderHandle, alloc_
 // Loop instructions (Zig 0.16 loop/repeat ZIR instructions)
 extern "c" fn zir_builder_emit_loop(handle: ?*ZirBuilderHandle, body_ptr: [*]const u32, body_len: u32) u32;
 extern "c" fn zir_builder_emit_repeat(handle: ?*ZirBuilderHandle) i32;
+// Labeled blocks: a runtime `block` joined by `break`s from nested bodies.
+extern "c" fn zir_builder_reserve_block(handle: ?*ZirBuilderHandle) u32;
+extern "c" fn zir_builder_emit_break(handle: ?*ZirBuilderHandle, block_inst: u32, operand: u32) i32;
+extern "c" fn zir_builder_finish_block(handle: ?*ZirBuilderHandle, block_inst: u32, body_ptr: [*]const u32, body_len: u32) u32;
 
 // Body management
 extern "c" fn zir_builder_pop_body_inst(handle: ?*ZirBuilderHandle) u32;
@@ -792,19 +796,23 @@ fn mapParamType(zig_type: ir.ZigType) u32 {
 // ---------------------------------------------------------------------------
 
 /// True when the IR `instructions` slice's last instruction lowers to
-/// a ZIR-level noreturn terminator unconditionally. The ZIR backend
-/// uses this to decide whether to mark a captured branch body's
-/// result ref as `unreachable_value` (the body never produces a value
-/// the merge can consume) instead of `void_value`.
-///
-/// `tail_call` is intentionally NOT in this list — its noreturn-ness
-/// is loopify-state-dependent and must be checked through
-/// `instructionsEndNoReturnFor` (a method on ZirDriver) which has
-/// access to `loopify_slots`.
+/// a ZIR-level noreturn terminator. The ZIR backend uses this to decide
+/// whether to mark a captured branch body's result ref as
+/// `unreachable_value` (the body never produces a value the merge can
+/// consume) instead of `void_value`, and to omit a synthesized trailing
+/// `break` after a body that already transfers control.
 fn instructionsEndNoReturn(instructions: []const ir.Instruction) bool {
     if (instructions.len == 0) return false;
-    return switch (instructions[instructions.len - 1]) {
-        .match_fail, .match_error_return, .ret_raise, .ret => true,
+    return instructionIsNoReturn(instructions[instructions.len - 1]);
+}
+
+/// True for the instructions that never complete normally: returns and
+/// match failures leave the function, a `tail_call` leaves it (musttail) or
+/// ends the current iteration (loopified), and a `case_break` leaves its
+/// `case_block`.
+fn instructionIsNoReturn(instruction: ir.Instruction) bool {
+    return switch (instruction) {
+        .match_fail, .match_error_return, .ret_raise, .ret, .tail_call, .case_break => true,
         else => false,
     };
 }
@@ -889,9 +897,9 @@ pub const ZirDriver = struct {
     /// to `selected_emit_root`.
     selected_structs: ?[]const []const u8 = null,
     selected_emit_root: bool = false,
-    /// Tracks the dest local of the enclosing case_block so that case_break
-    /// can propagate its result value to the correct destination.
-    current_case_dest: ?ir.LocalId = null,
+    /// The reserved `block`s of the enclosing `case_block`s, innermost last.
+    /// A `case_break` breaks to the innermost one with its arm's value.
+    case_exit_blocks: std.ArrayListUnmanaged(u32) = .empty,
     /// The ZIR return type ref for the current function being emitted.
     /// 0 means void — used by the `.ret` handler to discard values from
     /// void functions instead of emitting a value return.
@@ -943,6 +951,12 @@ pub const ZirDriver = struct {
     /// runtime), so `param_get` reads the entry value and `tail_call`
     /// skips its store.
     loopify_slots: ?[]u32 = null,
+    /// The reserved `block` wrapping the loop-body copy being emitted in a
+    /// loopified function. A loopified `tail_call` stores the next
+    /// iteration's arguments and breaks to it, from however deep in the body
+    /// it sits; control then continues at the next body copy or the
+    /// back-edge. `null` outside loopification.
+    loopify_iteration_block: ?u32 = null,
     /// Parallel to `loopify_slots`: `true` at index `i` when that slot is a
     /// DIRECT (no-storage, loop-invariant) comptime-`fn` parameter rather
     /// than an `alloc`-backed mutable slot. See `loopify_slots`.
@@ -1192,6 +1206,7 @@ pub const ZirDriver = struct {
         self.emitted_function_names.deinit(self.allocator);
         self.local_refs.deinit(self.allocator);
         self.param_refs.deinit(self.allocator);
+        self.case_exit_blocks.deinit(self.allocator);
         self.closure_function_map.deinit(self.allocator);
         self.arc_share_skipped.deinit(self.allocator);
         self.arc_returned_locals.deinit(self.allocator);
@@ -1528,8 +1543,8 @@ pub const ZirDriver = struct {
         try self.local_refs.put(self.allocator, local, .{ .decl = .{ .struct_name = struct_name, .decl_name = decl_name } });
     }
 
-    fn beginCapture(self: *ZirDriver) void {
-        zir_builder_begin_capture(self.handle);
+    fn beginCapture(self: *ZirDriver) BuildError!void {
+        if (zir_builder_begin_capture(self.handle) != 0) return error.EmitFailed;
         self.capture_depth += 1;
     }
 
@@ -1542,35 +1557,6 @@ pub const ZirDriver = struct {
     fn discardCapture(self: *ZirDriver) void {
         var discard_len: u32 = 0;
         _ = self.endCapture(&discard_len);
-    }
-
-    /// Phase E.7: classify whether `instructions` ends in a ZIR-level
-    /// noreturn terminator, accounting for loopify state.
-    ///
-    /// In addition to the unconditional noreturn shapes captured by
-    /// `instructionsEndNoReturn` (`.match_fail`, `.match_error_return`,
-    /// `.ret`), a trailing `.tail_call` is noreturn ONLY when the
-    /// musttail lowering path is in effect — that path emits `musttail
-    /// call + ret` for the tail call, so the captured ZIR body ends
-    /// with a `ret`. In the loopify path the same `.tail_call` IR
-    /// emits stores to mutable parameter slots and falls through; the
-    /// captured body is NOT noreturn at the ZIR level (the wrapping
-    /// `loop` block's trailing `repeat` carries control back).
-    ///
-    /// Used by `emitIfExpr` and `emitSwitchLiteral` to pick the
-    /// correct branch-result ref when the IR sets `result = null` for
-    /// a tail-call-rewritten arm. Sema accepts `unreachable_value`
-    /// from a body that genuinely never produces a value, but
-    /// disagrees with `void_value` when the body actually ends in
-    /// `ret` (it sees the `ret` as a hard exit and the void claim as
-    /// dead code).
-    fn instructionsEndNoReturnFor(self: *const ZirDriver, instructions: []const ir.Instruction) bool {
-        if (instructions.len == 0) return false;
-        return switch (instructions[instructions.len - 1]) {
-            .match_fail, .match_error_return, .ret_raise, .ret => true,
-            .tail_call => self.loopify_slots == null,
-            else => false,
-        };
     }
 
     /// Map Zap-facing struct names to runtime struct names. Each Zap
@@ -3024,8 +3010,8 @@ pub const ZirDriver = struct {
     }
 
     /// Copy the most recent capture into driver-owned memory and close
-    /// the capture. Mirrors `emitGuardBlock`'s handling of the reused
-    /// capture buffer.
+    /// the capture. The builder reuses a capture's buffer for the next
+    /// capture opened at the same depth.
     fn endCaptureOwned(self: *ZirDriver, out: *std.ArrayListUnmanaged(u32)) BuildError!void {
         var capture_len: u32 = 0;
         const capture_ptr = self.endCapture(&capture_len);
@@ -3049,7 +3035,7 @@ pub const ZirDriver = struct {
         const vtable_non_null = zir_builder_emit_is_non_null(self.handle, box_vtable);
         if (vtable_non_null == error_ref) return error.EmitFailed;
 
-        self.beginCapture();
+        try self.beginCapture();
         var capture_open = true;
         errdefer if (capture_open) self.discardCapture();
 
@@ -3114,7 +3100,7 @@ pub const ZirDriver = struct {
         const vtable_non_null = zir_builder_emit_is_non_null(self.handle, box_vtable);
         if (vtable_non_null == error_ref) return error.EmitFailed;
 
-        self.beginCapture();
+        try self.beginCapture();
         var capture_open = true;
         errdefer if (capture_open) self.discardCapture();
 
@@ -3169,7 +3155,7 @@ pub const ZirDriver = struct {
         const refcount_active = try self.emitFieldValOf(runtime_import, "refcount_v1_active");
         // `refcount_v1_active or eager_individual_free` — a short-circuit
         // bool_br_or whose rhs is the second comptime-known decl val.
-        self.beginCapture();
+        try self.beginCapture();
         var rhs_open = true;
         errdefer if (rhs_open) self.discardCapture();
         const eager_free = try self.emitFieldValOf(runtime_import, "eager_individual_free");
@@ -3181,7 +3167,7 @@ pub const ZirDriver = struct {
         if (policy_clone == error_ref) return error.EmitFailed;
 
         // then: return clone(box);
-        self.beginCapture();
+        try self.beginCapture();
         var then_open = true;
         errdefer if (then_open) self.discardCapture();
         const clone_decl = zir_builder_emit_decl_val(self.handle, "clone".ptr, 5);
@@ -3194,7 +3180,7 @@ pub const ZirDriver = struct {
         then_open = false;
 
         // else: return box;
-        self.beginCapture();
+        try self.beginCapture();
         var else_open = true;
         errdefer if (else_open) self.discardCapture();
         if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
@@ -6862,7 +6848,7 @@ pub const ZirDriver = struct {
             // SAME back-edge gate gate-ON already emits for every loopified loop.
             // See `emitRecvArenaBackedgeGate`.
             try self.emitRecvArenaSeed();
-            self.beginCapture();
+            try self.beginCapture();
             loopify_capture_open = true;
         }
         errdefer if (loopify_capture_open) self.discardCapture();
@@ -6872,40 +6858,28 @@ pub const ZirDriver = struct {
         // K-unrolled tight loop). Each copy re-emits the full instruction
         // stream: dataflow between copies runs exclusively through the
         // loopify param slots (a `tail_call` in copy c stores its args and
-        // falls through to copy c+1's fresh `param_get` loads), and
-        // base-case arms `ret` out of the function from any copy, so the
-        // concatenation is exactly K consecutive iterations of the original
-        // loop body with one back-edge poll at the end.
+        // breaks out of copy c's iteration block — see `emitLoopIteration` —
+        // to copy c+1's fresh `param_get` loads), and base-case arms `ret`
+        // out of the function from any copy, so the concatenation is exactly
+        // K consecutive iterations of the original loop body with one
+        // back-edge poll at the end.
         var body_copy_index: u32 = 0;
         const body_copy_count: u32 = if (emit_loopified) self.loopify_backedge_unroll else 1;
         while (body_copy_index < body_copy_count) : (body_copy_index += 1) {
-            for (func.body) |block| {
-                self.current_block_instructions = block.instructions;
-
-                for (block.instructions, 0..) |instr, instr_idx| {
-                    self.current_instr_index = @intCast(instr_idx);
-                    self.emitInstruction(instr) catch |err| {
-                        std.log.err(
-                            "ZIR emit failed in function {s} at instruction {d} ({s}): {s}",
-                            .{ func.name, instr_idx, @tagName(instr), @errorName(err) },
-                        );
-                        return err;
-                    };
-                }
-            }
+            if (emit_loopified)
+                try self.emitLoopIteration(func)
+            else
+                try self.emitFunctionBodyInstructions(func);
         }
 
         if (emit_loopified) {
             // The loop body must end on a noreturn instruction or
-            // Sema's `analyzeBodyInner` walks past the end. The
-            // dispatcher's value-producing `block` (from
-            // `if_else_bodies`) ISN'T noreturn — its branches break
-            // out with `void` — so we append an explicit `repeat`
-            // here. Iterations that ret-from-the-function (matched
-            // base cases) never reach it; iterations that committed
-            // new args into the slots fall through the dispatcher's
-            // block and hit this `repeat`, jumping back to the loop
-            // header.
+            // Sema's `analyzeBodyInner` walks past the end, so we append
+            // an explicit `repeat` here. Iterations that ret-from-the-
+            // function (matched base cases) never reach it; an iteration
+            // whose tail call committed new args into the slots breaks out
+            // of the last copy's iteration block and hits this `repeat`,
+            // jumping back to the loop header.
             //
             // P2-J6 layer-2: the bare back-edge poll goes HERE, immediately
             // before the top-level `repeat`, so it runs exactly on the
@@ -7007,6 +6981,61 @@ pub const ZirDriver = struct {
         self.loopify_recv_arena_ref = null;
         self.loopify_recv_mark_node_ref = null;
         self.loopify_recv_mark_end_ref = null;
+    }
+
+    /// Emit every instruction of `func`'s body into the active body.
+    fn emitFunctionBodyInstructions(self: *ZirDriver, func: ir.Function) BuildError!void {
+        for (func.body) |block| {
+            self.current_block_instructions = block.instructions;
+
+            for (block.instructions, 0..) |instr, instr_idx| {
+                self.current_instr_index = @intCast(instr_idx);
+                self.emitInstruction(instr) catch |err| {
+                    std.log.err(
+                        "ZIR emit failed in function {s} at instruction {d} ({s}): {s}",
+                        .{ func.name, instr_idx, @tagName(instr), @errorName(err) },
+                    );
+                    return err;
+                };
+            }
+        }
+    }
+
+    /// Emit one copy of a loopified function's body inside an iteration
+    /// block. A `tail_call` stores the next iteration's arguments and breaks
+    /// to the block from however deep in the body it sits, so control
+    /// continues at the next body copy or the loop's back-edge.
+    fn emitLoopIteration(self: *ZirDriver, func: ir.Function) BuildError!void {
+        const iteration_block = zir_builder_reserve_block(self.handle);
+        if (iteration_block == error_ref) return error.EmitFailed;
+        self.loopify_iteration_block = iteration_block;
+        defer self.loopify_iteration_block = null;
+
+        try self.beginCapture();
+        var iteration_capture_open = true;
+        errdefer if (iteration_capture_open) self.discardCapture();
+
+        try self.emitFunctionBodyInstructions(func);
+        // A block body must end in a noreturn instruction: a body whose last
+        // instruction completes normally ends the iteration explicitly.
+        const body_ends_noreturn = func.body.len > 0 and
+            instructionsEndNoReturn(func.body[func.body.len - 1].instructions);
+        if (!body_ends_noreturn) {
+            try self.emitBreak(iteration_block, @intFromEnum(Zir.Inst.Ref.void_value));
+        }
+        var iteration_len: u32 = 0;
+        const iteration_ptr = self.endCapture(&iteration_len);
+        iteration_capture_open = false;
+        const iteration_insts = try self.allocator.dupe(u32, iteration_ptr[0..iteration_len]);
+        defer self.allocator.free(iteration_insts);
+
+        const iteration_ref = zir_builder_finish_block(
+            self.handle,
+            iteration_block,
+            iteration_insts.ptr,
+            @intCast(iteration_insts.len),
+        );
+        if (iteration_ref == error_ref) return error.EmitFailed;
     }
 
     /// Emit a `zap_runtime.Kernel.<name>(args...)` call — the P2-J6 layer-2
@@ -7669,7 +7698,7 @@ pub const ZirDriver = struct {
         var current_else_insts = CurrentElseInsts.init(self.allocator);
         defer current_else_insts.deinit();
 
-        self.beginCapture();
+        try self.beginCapture();
         var fallback_capture_open = true;
         errdefer if (fallback_capture_open) self.discardCapture();
 
@@ -7698,7 +7727,7 @@ pub const ZirDriver = struct {
             if (cond_ref == error_ref) return error.EmitFailed;
 
             const then_body = blk: {
-                self.beginCapture();
+                try self.beginCapture();
                 var capture_open = true;
                 errdefer if (capture_open) self.discardCapture();
 
@@ -7779,7 +7808,7 @@ pub const ZirDriver = struct {
                 } else 0;
                 const ref = if (type_hint_ref != 0)
                     zir_builder_emit_int_typed(self.handle, ci.value, type_hint_ref)
-                else if (self.current_case_dest != null)
+                else if (self.case_exit_blocks.items.len > 0)
                     zir_builder_emit_int_typed(self.handle, ci.value, @intFromEnum(Zir.Inst.Ref.i64_type))
                 else
                     zir_builder_emit_int(self.handle, ci.value);
@@ -7802,7 +7831,7 @@ pub const ZirDriver = struct {
                 const type_hint_ref: u32 = if (cf.type_hint) |type_hint| mapReturnType(type_hint) else 0;
                 const ref = if (type_hint_ref != 0)
                     zir_builder_emit_as(self.handle, type_hint_ref, raw_ref)
-                else if (self.current_case_dest != null)
+                else if (self.case_exit_blocks.items.len > 0)
                     zir_builder_emit_as(self.handle, @intFromEnum(Zir.Inst.Ref.f64_type), raw_ref)
                 else
                     raw_ref;
@@ -8482,7 +8511,7 @@ pub const ZirDriver = struct {
                 // them. The catch-basin expression value is then the
                 // result of the deepest success path (or the handler).
                 const then_body = blk: {
-                    self.beginCapture();
+                    try self.beginCapture();
                     var capture_open = true;
                     errdefer if (capture_open) self.discardCapture();
 
@@ -8515,7 +8544,7 @@ pub const ZirDriver = struct {
                 // notably `main`, which Zap lowers as `void`/`u8` to satisfy
                 // Zig's entry-point ABI even when the user wrote `-> String`.
                 const else_body = blk: {
-                    self.beginCapture();
+                    try self.beginCapture();
                     var capture_open = true;
                     errdefer if (capture_open) self.discardCapture();
 
@@ -8602,7 +8631,7 @@ pub const ZirDriver = struct {
                         // else branch instead, so the success path unwraps and
                         // yields the payload and the abort fires only on a real
                         // raise.
-                        self.beginCapture();
+                        try self.beginCapture();
                         var abort_capture_open = true;
                         errdefer if (abort_capture_open) self.discardCapture();
 
@@ -8967,17 +8996,14 @@ pub const ZirDriver = struct {
                         const ref = try self.refForValueLocal(arg);
                         try arg_refs.append(self.allocator, ref);
                     }
-                    // Commit the new arg values into their slots. The
-                    // wrapping `loop` block re-iterates implicitly when
-                    // its body falls through without breaking out, so
-                    // we don't emit an explicit `repeat` here — Sema's
-                    // ZIR `repeat` only resolves against the immediate
-                    // body of `loop`, and these stores live inside a
-                    // cond_br branch (case body of a switch_return /
-                    // optional_dispatch). Letting the if-else's normal
-                    // `break_inline` carry control back out of the
-                    // branch gives Sema an "unfinished" body, which it
-                    // turns into the loop back-edge.
+                    // Commit the new arg values into their slots, then
+                    // break to the iteration block: the tail call ends
+                    // this iteration from however deep in the body it
+                    // sits (a `case` arm, a switch prong, an `if`
+                    // branch), and control continues at the next body
+                    // copy or the loop's back-edge `repeat`. `repeat`
+                    // itself cannot be emitted here — Sema resolves it
+                    // only against the immediate body of `loop`.
                     for (arg_refs.items, 0..) |arg_ref, i| {
                         if (i >= slots.len) break;
                         // A DIRECT slot (loop-invariant comptime-`fn`
@@ -8990,6 +9016,8 @@ pub const ZirDriver = struct {
                         if (zir_builder_emit_store(self.handle, slots[i], arg_ref) != 0)
                             return error.EmitFailed;
                     }
+                    const iteration_block = self.loopify_iteration_block orelse return error.EmitFailed;
+                    try self.emitBreak(iteration_block, @intFromEnum(Zir.Inst.Ref.void_value));
                     return;
                 }
 
@@ -9202,10 +9230,9 @@ pub const ZirDriver = struct {
                 if (result != 0) return error.EmitFailed;
             },
             .guard_block => |gb| {
-                // Body-tracked emission: place body instructions inside a
-                // condbr_inline's then branch so Sema only analyzes (and
-                // executes) the body when the guard condition is true.
-                try self.emitGuardBlock(gb);
+                // A statement-if: Sema analyzes (and the program executes)
+                // the body only when the guard condition holds.
+                try self.emitDecisionGuard(gb);
             },
             // Never generated by IrBuilder — verified in ir.zig:
             // AST .branch is desugared before reaching IR (lowerExpr hits unreachable).
@@ -9248,17 +9275,17 @@ pub const ZirDriver = struct {
                         return error.EmitFailed;
                 }
             },
-            .case_break => |cbr| {
-                // Generated by IrBuilder in lowerDecisionTreeForCase at decision
-                // tree leaves. Propagates the matched arm's result value to the
-                // enclosing case_block's dest local (tracked via current_case_dest).
-                if (self.current_case_dest) |dest| {
-                    if (cbr.value) |val| {
-                        if (self.local_refs.get(val)) |value_ref| {
-                            try self.local_refs.put(self.allocator, dest, value_ref);
-                        }
-                    }
-                }
+            .case_break => |case_break| {
+                // A decision-tree leaf ends its case arm: break to the
+                // innermost enclosing `case_block` with the arm's value.
+                // Decision-tree lowering places `case_break` only inside a
+                // `case_block`, so an empty exit stack is malformed IR.
+                const case_exit_block = self.case_exit_blocks.getLastOrNull() orelse return error.EmitFailed;
+                const operand = if (case_break.value) |value|
+                    try self.refForValueLocal(value)
+                else
+                    @intFromEnum(Zir.Inst.Ref.void_value);
+                try self.emitBreak(case_exit_block, operand);
             },
             .jump => |j| {
                 if (j.bind_dest) |dest| {
@@ -11017,7 +11044,7 @@ pub const ZirDriver = struct {
                 if (is_nonnull == error_ref) return error.EmitFailed;
 
                 // Then branch: extract optional payload
-                self.beginCapture();
+                try self.beginCapture();
                 var then_capture_open = true;
                 errdefer if (then_capture_open) self.discardCapture();
 
@@ -11036,7 +11063,7 @@ pub const ZirDriver = struct {
                 // path — @import("zap_runtime").Kernel.nil_access(message),
                 // which calls crashReport with the canonical `nil_error` kind
                 // plus a symbolized Zap backtrace (Phase 2.f GP1).
-                self.beginCapture();
+                try self.beginCapture();
                 var else_capture_open = true;
                 errdefer if (else_capture_open) self.discardCapture();
 
@@ -11756,19 +11783,19 @@ pub const ZirDriver = struct {
         // no trailing `local_set`), OR — the pre-existing tail-call/early-
         // return case — when the branch yields no value (`*_result == null`)
         // and its captured body ends in a recognized noreturn terminator
-        // (`ret`/`match_fail`/musttail `tail_call`). Both must suppress the
+        // (`ret`/`match_fail`/`tail_call`). Both must suppress the
         // synthesized trailing break: the body is already terminal, so an
         // appended `break` would dangle after the noreturn instruction and
         // trip AIR Liveness. A noreturn branch's result ref is
         // `unreachable_value`, which Sema peer-merges with any value-producing
         // sibling branch's type.
         const then_is_noreturn = ie.then_is_noreturn or
-            (ie.then_result == null and self.instructionsEndNoReturnFor(ie.then_instrs));
+            (ie.then_result == null and instructionsEndNoReturn(ie.then_instrs));
         const else_is_noreturn = ie.else_is_noreturn or
-            (ie.else_result == null and self.instructionsEndNoReturnFor(ie.else_instrs));
+            (ie.else_result == null and instructionsEndNoReturn(ie.else_instrs));
 
         // --- then branch: capture top-level body instructions ---
-        self.beginCapture();
+        try self.beginCapture();
         var then_capture_open = true;
         errdefer if (then_capture_open) self.discardCapture();
 
@@ -11781,12 +11808,11 @@ pub const ZirDriver = struct {
 
         // Phase E.7: when the rewriter has collapsed the arm's
         // recursive call into a `tail_call`, `ie.then_result` is
-        // `null` and the captured ZIR ends in a `ret` (musttail) or
-        // falls through to the wrapping `loop`'s `repeat` (loopify).
-        // The musttail case is noreturn at the ZIR level and must
-        // emit `unreachable_value` so Sema does not treat the merge
-        // as reachable. The loopify case is fall-through; `void_value`
-        // is correct.
+        // `null` and the captured ZIR ends in a `ret` (musttail) or a
+        // `break` to the loop iteration block (loopify). Both are
+        // noreturn at the ZIR level, so the arm contributes
+        // `unreachable_value` and Sema does not treat the merge as
+        // reachable from it.
         const then_ref: u32 = if (then_is_noreturn)
             @intFromEnum(Zir.Inst.Ref.unreachable_value)
         else if (ie.then_result) |tr|
@@ -11800,7 +11826,7 @@ pub const ZirDriver = struct {
         then_insts.appendSliceAssumeCapacity(then_insts_ptr[0..then_len]);
 
         // --- else branch: capture top-level body instructions ---
-        self.beginCapture();
+        try self.beginCapture();
         var else_capture_open = true;
         errdefer if (else_capture_open) self.discardCapture();
 
@@ -11836,232 +11862,72 @@ pub const ZirDriver = struct {
         try self.setLocal(ie.dest, ref);
     }
 
-    /// Emit a flat IR instruction sequence that may contain `guard_block`s,
-    /// reorganizing it into nested if-else-bodies so that each guard's
-    /// failure path becomes the next guard (or the trailing default ops).
+    /// Emit one decision stream with the IR's sequential semantics (the
+    /// reference is `ctfe.zig`'s interpreter): the `pre_instrs`, arms, and
+    /// default of a `case_block`, a `guard_block` body, a `union_switch`
+    /// prong, or a function-clause dispatch body. A `guard_block` is a
+    /// statement-if whose body, when it completes without transferring
+    /// control, falls through to the next instruction of the stream.
+    /// Decision-tree lowering relies on that fall-through: a binary arm whose
+    /// frame check passes but whose value check fails continues with the
+    /// next arm's tests. Case arms leave their `case_block` through
+    /// `case_break`.
     ///
-    /// This is the same algorithm used by `emitFlatCaseBlock` for the
-    /// top-level case_block pre_instrs, factored out so it can be applied
-    /// to nested bodies (inside `guard_block` and inside captured arm/default
-    /// bodies of `emitFlatCaseBlock`). Without this, nested guard_blocks
-    /// produced by decision-tree lowering for patterns like `check_list →
-    /// switch_literal/switch_tag` would fall through into the trailing
-    /// default ops and execute both branches unconditionally.
-    ///
-    /// Recurses for both the trailing default body and each guard's own
-    /// body so that arbitrarily nested patterns (e.g. check_list →
-    /// check_tuple → switch_tag) all collapse correctly.
-    fn emitFlattenedGuardSequence(self: *ZirDriver, instrs: []const ir.Instruction) BuildError!void {
-        var has_guard = false;
+    /// Returns true when the stream ends in a noreturn instruction.
+    /// Instructions after one are unreachable and are not emitted.
+    fn emitDecisionStream(self: *ZirDriver, instrs: []const ir.Instruction) BuildError!bool {
         for (instrs) |instr| {
-            if (instr == .guard_block) {
-                has_guard = true;
-                break;
-            }
+            try self.emitInstruction(instr);
+            if (instructionIsNoReturn(instr)) return true;
         }
-        if (!has_guard) {
-            for (instrs, 0..) |i, instr_index| {
-                self.emitInstruction(i) catch |err| {
-                    std.log.err(
-                        "ZIR emit failed in flattened guard sequence at instruction {d} ({s}): {s}",
-                        .{ instr_index, @tagName(i), @errorName(err) },
-                    );
-                    return err;
-                };
-            }
-            return;
-        }
-
-        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
-        const dest_opt = self.current_case_dest;
-
-        var last_guard_idx: usize = 0;
-        for (instrs, 0..) |instr, idx| {
-            if (instr == .guard_block) last_guard_idx = idx;
-        }
-        const default_start = last_guard_idx + 1;
-        const default_instrs = instrs[default_start..];
-
-        var guards = std.ArrayListUnmanaged(struct {
-            setup_start: usize,
-            guard_idx: usize,
-        }).empty;
-        defer guards.deinit(self.allocator);
-
-        var prev_end: usize = 0;
-        for (instrs, 0..) |instr, idx| {
-            if (instr == .guard_block) {
-                try guards.append(self.allocator, .{
-                    .setup_start = prev_end,
-                    .guard_idx = idx,
-                });
-                prev_end = idx + 1;
-            }
-        }
-
-        // Hoist the leading SHARED setup — the extraction instructions before
-        // the first guard's condition is defined (e.g. the `list_get`/
-        // `list_tail` that decompose a list scrutinee). All guards reference
-        // these locals, but the reverse-order if-else construction below emits
-        // the LATER guards' setup first; without hoisting, an inner guard's
-        // condition `list_len_check` would reference a tail/head local whose
-        // defining `list_tail`/`list_get` lives in the FIRST guard's setup
-        // region and has not been emitted yet (the cause of an
-        // `EmitFailed` for a multi-length `check_list` chain nested inside a
-        // `check_list_cons` success body — audit hir-1--01 / TY-01 follow-on).
-        // This mirrors `emitFlatCaseBlock`'s `common_setup_end` hoist.
-        const shared_setup_end = if (guards.items.len > 0) blk: {
-            const first_guard = guards.items[0];
-            const first_gb = instrs[first_guard.guard_idx].guard_block;
-            const condition_idx = findInstructionDefiningLocal(
-                instrs[first_guard.setup_start..first_guard.guard_idx],
-                first_gb.condition,
-            ) orelse 0;
-            break :blk first_guard.setup_start + condition_idx;
-        } else 0;
-
-        for (instrs[0..shared_setup_end]) |si| try self.emitInstruction(si);
-
-        // Capture the trailing default body, recursing so any guard_blocks
-        // it contains are themselves flattened.
-        self.beginCapture();
-        var default_capture_open = true;
-        errdefer if (default_capture_open) self.discardCapture();
-
-        try self.emitFlattenedGuardSequence(default_instrs);
-        var default_len: u32 = 0;
-        const default_ptr = self.endCapture(&default_len);
-        default_capture_open = false;
-        const default_result: u32 = if (dest_opt) |d|
-            if (self.local_refs.get(d)) |vr| try self.materializeValueRef(vr) else void_ref
-        else if (self.instructionsEndNoReturnFor(default_instrs))
-            @intFromEnum(Zir.Inst.Ref.unreachable_value)
-        else
-            void_ref;
-
-        var current_else_insts = CurrentElseInsts.init(self.allocator);
-        defer current_else_insts.deinit();
-        try current_else_insts.replaceWithCopy(default_ptr[0..default_len]);
-        var current_else_result: u32 = default_result;
-
-        var gi = guards.items.len;
-        while (gi > 0) {
-            gi -= 1;
-            const guard = guards.items[gi];
-            const gb = instrs[guard.guard_idx].guard_block;
-            // Skip the hoisted shared setup; emit only this guard's own setup.
-            const setup_start = @max(guard.setup_start, shared_setup_end);
-            const setup_instrs = instrs[setup_start..guard.guard_idx];
-
-            for (setup_instrs) |si| try self.emitInstruction(si);
-
-            const cond_ref = try self.refForLocal(gb.condition);
-
-            self.beginCapture();
-            var body_capture_open = true;
-            errdefer if (body_capture_open) self.discardCapture();
-
-            try self.emitFlattenedGuardSequence(gb.body);
-            var body_len: u32 = 0;
-            const body_ptr = self.endCapture(&body_len);
-            body_capture_open = false;
-
-            const body_result: u32 = if (dest_opt) |d|
-                if (self.local_refs.get(d)) |vr| try self.materializeValueRef(vr) else void_ref
-            else
-                void_ref;
-
-            const body_insts = try self.allocator.alloc(u32, body_len);
-            @memcpy(body_insts, body_ptr[0..body_len]);
-
-            const else_insts = current_else_insts.get();
-            const ref = zir_builder_emit_if_else_bodies(
-                self.handle,
-                cond_ref,
-                body_insts.ptr,
-                @intCast(body_insts.len),
-                body_result,
-                else_insts.ptr,
-                @intCast(else_insts.len),
-                current_else_result,
-                0,
-                0,
-            );
-
-            self.allocator.free(body_insts);
-            current_else_insts.clear();
-
-            if (ref == error_ref) return error.EmitFailed;
-
-            if (gi > 0) {
-                const block_idx = zir_builder_pop_body_inst(self.handle);
-                try current_else_insts.replaceWithSingle(block_idx);
-                current_else_result = ref;
-            } else {
-                current_else_result = ref;
-            }
-        }
-
-        if (dest_opt) |d| {
-            try self.setLocal(d, current_else_result);
-        }
+        return false;
     }
 
-    /// Emit a guard block: if (condition) { body } else { void }.
-    /// Body instructions are captured and placed inside a condbr_inline's
-    /// then branch so Sema only analyzes them when the condition is true.
-    fn emitGuardBlock(self: *ZirDriver, gb: ir.GuardBlock) BuildError!void {
-        const cond_ref = try self.refForLocal(gb.condition);
+    /// Emit a `guard_block` as `if (condition) { body }`: the body runs only
+    /// when the condition holds, and a body that does not transfer control
+    /// falls through to the instruction after the guard.
+    fn emitDecisionGuard(self: *ZirDriver, guard: ir.GuardBlock) BuildError!void {
+        const condition_ref = try self.refForLocal(guard.condition);
 
-        // Capture body instructions, flattening any nested guard_blocks in
-        // the body into proper if-else-bodies so trailing default ops do
-        // not run unconditionally alongside the matching guard.
-        self.beginCapture();
+        try self.beginCapture();
         var body_capture_open = true;
         errdefer if (body_capture_open) self.discardCapture();
 
-        try self.emitFlattenedGuardSequence(gb.body);
+        const body_is_noreturn = try self.emitDecisionStream(guard.body);
         var body_len: u32 = 0;
         const body_ptr = self.endCapture(&body_len);
         body_capture_open = false;
 
-        // Copy body indices (capture buffer may be reused)
-        var body_insts = try std.ArrayListUnmanaged(u32).initCapacity(self.allocator, body_len);
-        defer body_insts.deinit(self.allocator);
-        body_insts.appendSliceAssumeCapacity(body_ptr[0..body_len]);
+        try self.emitStatementIf(condition_ref, body_ptr[0..body_len], body_is_noreturn);
+    }
 
-        const body_returns = gb.body.len > 0 and blk: {
-            const last = gb.body[gb.body.len - 1];
-            break :blk (last == .ret or last == .match_fail or last == .match_error_return or last == .ret_raise);
-        };
-
-        if (body_returns) {
-            const empty = [_]u32{};
-            if (zir_builder_emit_cond_branch_with_bodies(
-                self.handle,
-                cond_ref,
-                body_insts.items.ptr,
-                @intCast(body_insts.items.len),
-                &empty,
-                0,
-            ) != 0) return error.EmitFailed;
-        } else {
-            const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
-            const empty = [_]u32{};
-            const guard_ref = zir_builder_emit_if_else_bodies(
-                self.handle,
-                cond_ref,
-                body_insts.items.ptr,
-                @intCast(body_insts.items.len),
-                void_ref,
-                &empty,
-                0,
-                void_ref,
-                0,
-                0,
-            );
-            if (guard_ref == error_ref) return error.EmitFailed;
-        }
+    /// Emit `if (condition) { then_body }` with no else branch and no result.
+    /// `then_is_noreturn` omits the then branch's closing `break` when the
+    /// body already transfers control.
+    fn emitStatementIf(
+        self: *ZirDriver,
+        condition_ref: u32,
+        then_body: []const u32,
+        then_is_noreturn: bool,
+    ) BuildError!void {
+        // `then_body` may alias a capture buffer that the next capture reuses.
+        const then_insts = try self.allocator.dupe(u32, then_body);
+        defer self.allocator.free(then_insts);
+        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
+        const no_else = [_]u32{};
+        const if_ref = zir_builder_emit_if_else_bodies(
+            self.handle,
+            condition_ref,
+            then_insts.ptr,
+            @intCast(then_insts.len),
+            void_ref,
+            &no_else,
+            0,
+            void_ref,
+            @intFromBool(then_is_noreturn),
+            0,
+        );
+        if (if_ref == error_ref) return error.EmitFailed;
     }
 
     /// Emit a short-circuit boolean AND via ZIR bool_br_and instruction.
@@ -12174,7 +12040,7 @@ pub const ZirDriver = struct {
         if (is_non_null == error_ref) return error.EmitFailed;
 
         // Then-branch: deref the pointer payload and coerce to `?T`.
-        self.beginCapture();
+        try self.beginCapture();
         var then_capture_open = true;
         errdefer if (then_capture_open) self.discardCapture();
 
@@ -12191,7 +12057,7 @@ pub const ZirDriver = struct {
         @memcpy(then_insts, then_ptr[0..then_len]);
 
         // Else-branch: coerce `null` to `?T`.
-        self.beginCapture();
+        try self.beginCapture();
         var else_capture_open = true;
         errdefer if (else_capture_open) self.discardCapture();
 
@@ -12254,6 +12120,12 @@ pub const ZirDriver = struct {
         if (zir_builder_emit_repeat(self.handle) != 0) return error.EmitFailed;
     }
 
+    /// Emit a `break` carrying `operand` to a block reserved with
+    /// `zir_builder_reserve_block`.
+    fn emitBreak(self: *ZirDriver, block_inst: u32, operand: u32) BuildError!void {
+        if (zir_builder_emit_break(self.handle, block_inst, operand) != 0) return error.EmitFailed;
+    }
+
     /// Emit a switch_literal as a chain of if-else-bodies:
     ///   if (scrutinee == case0.value) { case0.body }
     ///   else if (scrutinee == case1.value) { case1.body }
@@ -12276,7 +12148,7 @@ pub const ZirDriver = struct {
         }
 
         // Capture the default body
-        self.beginCapture();
+        try self.beginCapture();
         var default_capture_open = true;
         errdefer if (default_capture_open) self.discardCapture();
 
@@ -12292,13 +12164,13 @@ pub const ZirDriver = struct {
         var default_len: u32 = 0;
         const default_ptr = self.endCapture(&default_len);
         default_capture_open = false;
-        // Phase E.7: also recognise `tail_call` as noreturn in non-
-        // loopify mode (see `instructionsEndNoReturnFor`). Without
-        // this, a tail-call-rewritten default arm would be treated as
-        // void-typed and Sema would reject the if/else merge.
+        // Phase E.7: also recognise `tail_call` as noreturn (see
+        // `instructionIsNoReturn`). Without this, a tail-call-rewritten
+        // default arm would be treated as void-typed and Sema would
+        // reject the if/else merge.
         const default_result: u32 = if (sl.default_result) |dr|
             try self.refForLocal(dr)
-        else if (self.instructionsEndNoReturnFor(sl.default_instrs))
+        else if (instructionsEndNoReturn(sl.default_instrs))
             @intFromEnum(Zir.Inst.Ref.unreachable_value)
         else
             @intFromEnum(Zir.Inst.Ref.void_value);
@@ -12342,7 +12214,7 @@ pub const ZirDriver = struct {
             }
 
             // Capture the case body
-            self.beginCapture();
+            try self.beginCapture();
             var case_capture_open = true;
             errdefer if (case_capture_open) self.discardCapture();
 
@@ -12361,11 +12233,10 @@ pub const ZirDriver = struct {
 
             // Phase E.7: a tail-call-rewritten case (`case.result == null`
             // because `tail_call` produces no merge value) is noreturn
-            // at the ZIR level when the function is musttail-lowered;
-            // emit `unreachable_value` so Sema does not consider the
-            // merge reachable from this arm. In loopify mode the same
-            // arm falls through to the wrapping `loop`'s `repeat` and
-            // `void_value` remains correct.
+            // at the ZIR level -- a musttail `ret`, or a `break` to the
+            // loop iteration block when loopified; emit
+            // `unreachable_value` so Sema does not consider the merge
+            // reachable from this arm.
             const case_result: u32 = if (case.result) |r|
                 self.refForLocal(r) catch |err| {
                     std.log.err(
@@ -12374,7 +12245,7 @@ pub const ZirDriver = struct {
                     );
                     return err;
                 }
-            else if (self.instructionsEndNoReturnFor(case.body_instrs))
+            else if (instructionsEndNoReturn(case.body_instrs))
                 @intFromEnum(Zir.Inst.Ref.unreachable_value)
             else
                 @intFromEnum(Zir.Inst.Ref.void_value);
@@ -12433,460 +12304,72 @@ pub const ZirDriver = struct {
         try self.setLocal(sl.dest, current_else_result);
     }
 
-    /// Emit a case_block as a chain of if-else-bodies, one per arm.
-    /// Pre-instructions are emitted normally (they set up scrutinee bindings).
-    /// Each arm's condition instructions are emitted before the if-else that
-    /// guards that arm's body, producing a nested if-else chain.
+    /// Emit a `case_block` as a labeled block with the IR's semantics (the
+    /// reference is `ctfe.zig`'s `execCaseBlock`):
+    ///
+    ///     case: {
+    ///         pre_instrs                                // a decision stream
+    ///         if (arm.condition) { arm.body; break :case arm.result }
+    ///         default_instrs; break :case default_result
+    ///     }
+    ///
+    /// Decision-tree lowering puts the whole match in `pre_instrs`, whose
+    /// leaves leave the block through `case_break`; `arms` and the default
+    /// are the explicit form. The block's value is the join of its `break`s.
     fn emitCaseBlock(self: *ZirDriver, cb: ir.CaseBlock) BuildError!void {
-        const saved_case_dest = self.current_case_dest;
-        self.current_case_dest = cb.dest;
-        defer self.current_case_dest = saved_case_dest;
+        const case_exit_block = zir_builder_reserve_block(self.handle);
+        if (case_exit_block == error_ref) return error.EmitFailed;
+        try self.case_exit_blocks.append(self.allocator, case_exit_block);
+        defer _ = self.case_exit_blocks.pop();
 
-        if (cb.arms.len == 0) {
-            // The Zap frontend lowers atom/pattern case blocks to flat
-            // pre_instrs containing match_atom + guard_block pairs, with
-            // the default body as trailing instructions. We must restructure
-            // this into nested if-else-bodies so branches don't fall through.
-            try self.emitFlatCaseBlock(cb);
-            return;
-        }
+        try self.beginCapture();
+        var body_capture_open = true;
+        errdefer if (body_capture_open) self.discardCapture();
 
-        // Pre-instructions are setup (e.g., tuple arm guards) — emit normally
-        for (cb.pre_instrs) |pi| try self.emitInstruction(pi);
+        try self.emitCaseBody(cb, case_exit_block);
+        var body_len: u32 = 0;
+        const body_ptr = self.endCapture(&body_len);
+        body_capture_open = false;
+        const body_insts = try self.allocator.dupe(u32, body_ptr[0..body_len]);
+        defer self.allocator.free(body_insts);
 
-        // Capture the default body
-        self.beginCapture();
-        var default_capture_open = true;
-        errdefer if (default_capture_open) self.discardCapture();
+        const case_ref = zir_builder_finish_block(
+            self.handle,
+            case_exit_block,
+            body_insts.ptr,
+            @intCast(body_insts.len),
+        );
+        if (case_ref == error_ref) return error.EmitFailed;
+        try self.setLocal(cb.dest, case_ref);
+    }
 
-        for (cb.default_instrs) |di| try self.emitInstruction(di);
-        var default_len: u32 = 0;
-        const default_ptr = self.endCapture(&default_len);
-        default_capture_open = false;
-        const default_result: u32 = if (cb.default_result) |dr|
-            try self.refForLocal(dr)
-        else if (self.instructionsEndNoReturnFor(cb.default_instrs))
-            @intFromEnum(Zir.Inst.Ref.unreachable_value)
-        else
-            @intFromEnum(Zir.Inst.Ref.void_value);
+    /// Emit the body of a `case_block`'s labeled block. Every path ends in a
+    /// `break` to `case_exit_block` or in another noreturn instruction.
+    fn emitCaseBody(self: *ZirDriver, cb: ir.CaseBlock, case_exit_block: u32) BuildError!void {
+        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
+        if (try self.emitDecisionStream(cb.pre_instrs)) return;
 
-        var current_else_insts = CurrentElseInsts.init(self.allocator);
-        defer current_else_insts.deinit();
-        try current_else_insts.replaceWithCopy(default_ptr[0..default_len]);
-        var current_else_result: u32 = default_result;
+        for (cb.arms) |arm| {
+            for (arm.cond_instrs) |cond_instr| try self.emitInstruction(cond_instr);
+            const condition_ref = try self.refForLocal(arm.condition);
 
-        // Process arms in REVERSE order
-        var i = cb.arms.len;
-        while (i > 0) {
-            i -= 1;
-            const arm = cb.arms[i];
-
-            // Emit condition setup instructions (these define the condition local)
-            for (arm.cond_instrs) |ci| try self.emitInstruction(ci);
-
-            // Get the condition ref
-            const cond_ref = try self.refForLocal(arm.condition);
-
-            // Capture the arm body
-            self.beginCapture();
+            try self.beginCapture();
             var arm_capture_open = true;
             errdefer if (arm_capture_open) self.discardCapture();
 
-            for (arm.body_instrs) |bi| try self.emitInstruction(bi);
+            if (!try self.emitDecisionStream(arm.body_instrs)) {
+                const arm_ref = if (arm.result) |result| try self.refForValueLocal(result) else void_ref;
+                try self.emitBreak(case_exit_block, arm_ref);
+            }
             var arm_len: u32 = 0;
             const arm_ptr = self.endCapture(&arm_len);
             arm_capture_open = false;
-
-            // Phase E.7: tail-call-rewritten arms have `result == null`
-            // and the captured ZIR ends in a noreturn `ret` (musttail
-            // mode). Use `unreachable_value` so Sema does not try to
-            // type-merge the arm into the enclosing block.
-            const arm_result: u32 = if (arm.result) |r|
-                try self.refForLocal(r)
-            else if (self.instructionsEndNoReturnFor(arm.body_instrs))
-                @intFromEnum(Zir.Inst.Ref.unreachable_value)
-            else
-                @intFromEnum(Zir.Inst.Ref.void_value);
-
-            const arm_insts = try self.allocator.alloc(u32, arm_len);
-            @memcpy(arm_insts, arm_ptr[0..arm_len]);
-
-            // Emit: if (arm.condition) { arm_body } else { current_else }
-            const else_insts = current_else_insts.get();
-            const ref = zir_builder_emit_if_else_bodies(
-                self.handle,
-                cond_ref,
-                arm_insts.ptr,
-                @intCast(arm_insts.len),
-                arm_result,
-                else_insts.ptr,
-                @intCast(else_insts.len),
-                current_else_result,
-                0,
-                0,
-            );
-
-            self.allocator.free(arm_insts);
-            current_else_insts.clear();
-
-            if (ref == error_ref) return error.EmitFailed;
-
-            if (i > 0) {
-                const block_idx = zir_builder_pop_body_inst(self.handle);
-                try current_else_insts.replaceWithSingle(block_idx);
-                current_else_result = ref;
-            } else {
-                current_else_result = ref;
-            }
+            try self.emitStatementIf(condition_ref, arm_ptr[0..arm_len], true);
         }
 
-        // The last ref produced is the result of the entire case block
-        try self.setLocal(cb.dest, current_else_result);
-    }
-
-    /// Find the setup instruction that defines a guard condition local.
-    fn findInstructionDefiningLocal(
-        instructions: []const ir.Instruction,
-        local: ir.LocalId,
-    ) ?usize {
-        for (instructions, 0..) |instruction, idx| {
-            if (instructionDefinesLocal(instruction, local)) return idx;
-        }
-        return null;
-    }
-
-    fn instructionDefinesLocal(instruction: ir.Instruction, local: ir.LocalId) bool {
-        switch (instruction) {
-            .bin_read_utf8 => |value| return value.dest_valid == local or
-                value.dest_codepoint == local or value.dest_len == local,
-            else => {},
-        }
-        return if (instructionDest(instruction)) |dest| dest == local else false;
-    }
-
-    fn instructionDest(instruction: ir.Instruction) ?ir.LocalId {
-        return switch (instruction) {
-            .const_int => |value| value.dest,
-            .const_float => |value| value.dest,
-            .const_string => |value| value.dest,
-            .const_bool => |value| value.dest,
-            .const_atom => |value| value.dest,
-            .const_nil => |dest| dest,
-            .tuple_init => |value| value.dest,
-            .list_init => |value| value.dest,
-            .list_cons => |value| value.dest,
-            .map_init => |value| value.dest,
-            .struct_init => |value| value.dest,
-            .union_init => |value| value.dest,
-            .box_as_protocol => |value| value.dest,
-            .protocol_dispatch => |value| value.dest,
-            .protocol_box_unbox => |value| value.dest,
-            .protocol_box_vtable_eq => |value| value.dest,
-            .enum_literal => |value| value.dest,
-            .field_get => |value| value.dest,
-            .index_get => |value| value.dest,
-            .list_len_check => |value| value.dest,
-            .list_get => |value| value.dest,
-            .list_is_not_empty => |value| value.dest,
-            .list_head => |value| value.dest,
-            .list_tail => |value| value.dest,
-            .map_has_key => |value| value.dest,
-            .map_get => |value| value.dest,
-            .binary_op => |value| value.dest,
-            .unary_op => |value| value.dest,
-            .call_direct => |value| value.dest,
-            .call_named => |value| value.dest,
-            .call_closure => |value| value.dest,
-            .call_dispatch => |value| value.dest,
-            .call_builtin => |value| value.dest,
-            .try_call_named => |value| value.dest,
-            .error_catch => |value| value.dest,
-            .unwrap_error_union => |value| value.dest,
-            .if_expr => |value| value.dest,
-            .case_block => |value| value.dest,
-            .switch_literal => |value| value.dest,
-            .union_switch => |value| value.dest,
-            .match_atom => |value| value.dest,
-            .match_variant_tag => |value| value.dest,
-            .variant_payload_get => |value| value.dest,
-            .match_int => |value| value.dest,
-            .match_float => |value| value.dest,
-            .match_string => |value| value.dest,
-            .match_type => |value| value.dest,
-            .make_closure => |value| value.dest,
-            .capture_get => |value| value.dest,
-            .optional_unwrap => |value| value.dest,
-            .bin_len_check => |value| value.dest,
-            .bin_read_int => |value| value.dest,
-            .bin_read_float => |value| value.dest,
-            .bin_slice => |value| value.dest,
-            .bin_match_prefix => |value| value.dest,
-            .int_widen => |value| value.dest,
-            .float_widen => |value| value.dest,
-            .typed_undef => |value| value.dest,
-            .phi => |value| value.dest,
-            .reset => |value| value.dest,
-            .reuse_alloc => |value| value.dest,
-            .local_get => |value| value.dest,
-            .borrow_value => |value| value.dest,
-            .copy_value => |value| value.dest,
-            .local_set => |value| value.dest,
-            .move_value => |value| value.dest,
-            .share_value => |value| value.dest,
-            .param_get => |value| value.dest,
-            .ret,
-            .field_set,
-            .set_safety,
-            .guard_block,
-            .branch,
-            .cond_branch,
-            .switch_tag,
-            .switch_return,
-            .union_switch_return,
-            .optional_dispatch,
-            .match_fail,
-            .match_error_return,
-            .ret_raise,
-            .cond_return,
-            .case_break,
-            .jump,
-            .retain,
-            .release,
-            .bin_read_utf8,
-            .tail_call,
-            // Debug-info markers do not define a destination local.
-            .dbg_stmt,
-            .dbg_var,
-            => null,
-        };
-    }
-
-    /// Handle a case_block where the frontend put all logic in pre_instrs
-    /// as a flat sequence of guard_blocks (atom/pattern matching). We extract
-    /// the guard_blocks as arms and restructure into nested if-else-bodies.
-    fn emitFlatCaseBlock(self: *ZirDriver, cb: ir.CaseBlock) BuildError!void {
-        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
-
-        // Split pre_instrs into: setup before each guard, guard_blocks, and
-        // trailing default instructions after the last guard_block.
-        // Find the index of the last guard_block to determine where default starts.
-        var last_guard_idx: ?usize = null;
-        for (cb.pre_instrs, 0..) |instr, idx| {
-            if (instr == .guard_block) last_guard_idx = idx;
-        }
-
-        if (last_guard_idx == null) {
-            // No guard_blocks — just emit everything as body instructions
-            for (cb.pre_instrs) |pi| try self.emitInstruction(pi);
-            for (cb.default_instrs) |di| try self.emitInstruction(di);
-            if (cb.default_result) |dr| {
-                if (self.local_refs.get(dr)) |value_ref| {
-                    try self.local_refs.put(self.allocator, cb.dest, value_ref);
-                }
-            }
-            return;
-        }
-
-        // Collect guard_blocks from pre_instrs (with their preceding setup).
-        // We process them in REVERSE order for nested if-else construction.
-        var guards = std.ArrayListUnmanaged(struct {
-            setup_start: usize,
-            guard_idx: usize,
-        }).empty;
-        defer guards.deinit(self.allocator);
-
-        var prev_end: usize = 0;
-        for (cb.pre_instrs, 0..) |instr, idx| {
-            if (instr == .guard_block) {
-                try guards.append(self.allocator, .{
-                    .setup_start = prev_end,
-                    .guard_idx = idx,
-                });
-                prev_end = idx + 1;
-            }
-        }
-
-        const common_setup_end = if (guards.items.len > 0) blk: {
-            const first_guard = guards.items[0];
-            const first_guard_block = cb.pre_instrs[first_guard.guard_idx].guard_block;
-            const condition_idx = findInstructionDefiningLocal(
-                cb.pre_instrs[first_guard.setup_start..first_guard.guard_idx],
-                first_guard_block.condition,
-            ) orelse 0;
-            break :blk first_guard.setup_start + condition_idx;
-        } else 0;
-
-        for (cb.pre_instrs[0..common_setup_end]) |setup_instr| {
-            try self.emitInstruction(setup_instr);
-        }
-
-        // Instructions after the last guard_block are the default body.
-        const default_start = last_guard_idx.? + 1;
-        const default_pre_instrs = cb.pre_instrs[default_start..];
-
-        // Capture the default body (from both trailing pre_instrs and default_instrs).
-        self.beginCapture();
-        var default_capture_open = true;
-        errdefer if (default_capture_open) self.discardCapture();
-
-        for (default_pre_instrs) |di| try self.emitInstruction(di);
-        for (cb.default_instrs) |di| try self.emitInstruction(di);
-        var default_len: u32 = 0;
-        const default_ptr = self.endCapture(&default_len);
-        default_capture_open = false;
-        var default_result: u32 = if (cb.default_result) |dr|
-            try self.refForLocal(dr)
-        else if (self.instructionsEndNoReturnFor(default_pre_instrs) or self.instructionsEndNoReturnFor(cb.default_instrs))
-            @intFromEnum(Zir.Inst.Ref.unreachable_value)
-        else
-            void_ref;
-
-        // If default_result is still void but default body was captured,
-        // check if case_break inside the body set cb.dest
-        if (default_result == void_ref and (default_len > 0 or default_pre_instrs.len > 0)) {
-            default_result = if (self.local_refs.get(cb.dest)) |vr| try self.materializeValueRef(vr) else void_ref;
-        }
-
-        var current_else_insts = CurrentElseInsts.init(self.allocator);
-        defer current_else_insts.deinit();
-        try current_else_insts.replaceWithCopy(default_ptr[0..default_len]);
-        var current_else_result: u32 = default_result;
-
-        var index_get_pre_emitted = false;
-
-        // If the default body is empty AND there's a catch-all guard (_ pattern),
-        // use the last guard's body as the default instead of void.
-        // The last guard has condition=true (always matches), so the empty default
-        // is unreachable. Promoting the catch-all to the default avoids a void
-        // else branch that Sema can't merge with the other types.
-        if (current_else_result == @intFromEnum(Zir.Inst.Ref.void_value) and
-            default_pre_instrs.len == 0 and
-            cb.default_instrs.len == 0 and
-            guards.items.len > 0)
-        {
-            const last_guard = guards.items[guards.items.len - 1];
-            const last_gb = cb.pre_instrs[last_guard.guard_idx].guard_block;
-
-            // If this is the ONLY guard (catch-all), emit body as top-level instructions
-            if (guards.items.len == 1) {
-                // Emit setup instructions (e.g., match_type)
-                for (cb.pre_instrs[common_setup_end..last_guard.guard_idx]) |si| try self.emitInstruction(si);
-                // Emit body instructions at top level (flatten any nested
-                // guard_blocks so trailing default ops do not run alongside).
-                try self.emitFlattenedGuardSequence(last_gb.body);
-                // The case_break in the body sets cb.dest
-                const result = if (self.local_refs.get(cb.dest)) |vr| try self.materializeValueRef(vr) else @intFromEnum(Zir.Inst.Ref.void_value);
-                try self.setLocal(cb.dest, result);
-                return;
-            }
-
-            // Multiple guards — emit shared setup (index_get for tuple element
-            // extraction) before capturing the catch-all body. Guard bodies
-            // reference these locals via local_get, so they must be defined
-            // before any body is captured. Per-guard setup (match_atom) is
-            // emitted later in the reverse loop.
-            for (guards.items) |guard| {
-                const setup_start = @max(guard.setup_start, common_setup_end);
-                for (cb.pre_instrs[setup_start..guard.guard_idx]) |si| {
-                    if (std.meta.activeTag(si) == .index_get) {
-                        try self.emitInstruction(si);
-                    }
-                }
-            }
-            index_get_pre_emitted = true;
-
-            // Capture the catch-all body as default. Flatten nested
-            // guard_blocks so that trailing default ops inside the catchall
-            // body do not execute alongside the matching inner guard.
-            self.beginCapture();
-            var catchall_capture_open = true;
-            errdefer if (catchall_capture_open) self.discardCapture();
-
-            try self.emitFlattenedGuardSequence(last_gb.body);
-            var catchall_len: u32 = 0;
-            const catchall_ptr = self.endCapture(&catchall_len);
-            catchall_capture_open = false;
-
-            const catchall_result: u32 = if (self.local_refs.get(cb.dest)) |vr| try self.materializeValueRef(vr) else @intFromEnum(Zir.Inst.Ref.void_value);
-
-            try current_else_insts.replaceWithCopy(catchall_ptr[0..catchall_len]);
-            current_else_result = catchall_result;
-
-            _ = guards.pop();
-        }
-
-        // Process guards in REVERSE order to build nested if-else chain
-        var gi = guards.items.len;
-        while (gi > 0) {
-            gi -= 1;
-            const guard = guards.items[gi];
-            const gb = cb.pre_instrs[guard.guard_idx].guard_block;
-            const setup_start = @max(guard.setup_start, common_setup_end);
-            const setup_instrs = cb.pre_instrs[setup_start..guard.guard_idx];
-
-            // Emit per-guard setup. Skip index_get if already pre-emitted
-            // before the catchall capture.
-            for (setup_instrs) |si| {
-                if (index_get_pre_emitted and std.meta.activeTag(si) == .index_get) continue;
-                try self.emitInstruction(si);
-            }
-
-            // Get the guard condition ref
-            const cond_ref = try self.refForLocal(gb.condition);
-
-            // Capture the guard body. Flatten nested guard_blocks (e.g.
-            // those produced by inner switch_literal/switch_tag/check_list
-            // lowerings) so each inner branch is a proper if-else and
-            // trailing default ops do not run unconditionally.
-            self.beginCapture();
-            var body_capture_open = true;
-            errdefer if (body_capture_open) self.discardCapture();
-
-            try self.emitFlattenedGuardSequence(gb.body);
-            var body_len: u32 = 0;
-            const body_ptr = self.endCapture(&body_len);
-            body_capture_open = false;
-
-            // The guard body contains case_break which sets cb.dest via
-            // current_case_dest. Use that ref as the body result.
-            const body_result: u32 = if (self.local_refs.get(cb.dest)) |vr| try self.materializeValueRef(vr) else void_ref;
-
-            const body_insts = try self.allocator.alloc(u32, body_len);
-            @memcpy(body_insts, body_ptr[0..body_len]);
-
-            // Emit: if (guard_cond) { guard_body } else { current_else }
-            const else_insts = current_else_insts.get();
-            const ref = zir_builder_emit_if_else_bodies(
-                self.handle,
-                cond_ref,
-                body_insts.ptr,
-                @intCast(body_insts.len),
-                body_result,
-                else_insts.ptr,
-                @intCast(else_insts.len),
-                current_else_result,
-                0,
-                0,
-            );
-
-            self.allocator.free(body_insts);
-            current_else_insts.clear();
-
-            if (ref == error_ref) return error.EmitFailed;
-
-            if (gi > 0) {
-                // Inner — pop block_inline from body for nesting
-                const block_idx = zir_builder_pop_body_inst(self.handle);
-                try current_else_insts.replaceWithSingle(block_idx);
-                current_else_result = ref;
-            } else {
-                // Outermost — block_inline stays in function body
-                current_else_result = ref;
-            }
-        }
-
-        // Set the case_block result
-        try self.setLocal(cb.dest, current_else_result);
+        if (try self.emitDecisionStream(cb.default_instrs)) return;
+        const default_ref = if (cb.default_result) |result| try self.refForValueLocal(result) else void_ref;
+        try self.emitBreak(case_exit_block, default_ref);
     }
 
     /// Emit a switch_return as a chain of if-else-bodies.
@@ -12903,7 +12386,7 @@ pub const ZirDriver = struct {
             // now lowers to an error union) must NOT get a trailing `ret`
             // appended after it — that would place a `ret` after a hard exit.
             if (sr.default_result) |dr| {
-                if (!self.instructionsEndNoReturnFor(sr.default_instrs)) {
+                if (!instructionsEndNoReturn(sr.default_instrs)) {
                     const ref = try self.refForLocal(dr);
                     if (zir_builder_emit_ret(self.handle, ref) != 0) return error.EmitFailed;
                 }
@@ -12913,13 +12396,13 @@ pub const ZirDriver = struct {
 
         // Capture the default body (includes the return). Skip the trailing
         // `ret` when the body already ends in a no-return terminator.
-        self.beginCapture();
+        try self.beginCapture();
         var default_capture_open = true;
         errdefer if (default_capture_open) self.discardCapture();
 
         for (sr.default_instrs) |di| try self.emitInstruction(di);
         if (sr.default_result) |dr| {
-            if (!self.instructionsEndNoReturnFor(sr.default_instrs)) {
+            if (!instructionsEndNoReturn(sr.default_instrs)) {
                 const ref = try self.refForLocal(dr);
                 if (zir_builder_emit_ret(self.handle, ref) != 0) return error.EmitFailed;
             }
@@ -12959,13 +12442,13 @@ pub const ZirDriver = struct {
             // a propagating `ret_raise` now that the function emits an error
             // union — must NOT get a trailing `ret` appended after the hard
             // exit, which Sema would reject as a `ret` after a terminator.
-            self.beginCapture();
+            try self.beginCapture();
             var case_capture_open = true;
             errdefer if (case_capture_open) self.discardCapture();
 
             for (case.body_instrs) |bi| try self.emitInstruction(bi);
             if (case.return_value) |rv| {
-                if (!self.instructionsEndNoReturnFor(case.body_instrs)) {
+                if (!instructionsEndNoReturn(case.body_instrs)) {
                     const ref = try self.refForLocal(rv);
                     if (zir_builder_emit_ret(self.handle, ref) != 0) {
                         return error.EmitFailed;
@@ -13048,7 +12531,7 @@ pub const ZirDriver = struct {
             if (cond_ref == error_ref) return error.EmitFailed;
 
             // Capture case body (payload extraction + field bindings + body + return)
-            self.beginCapture();
+            try self.beginCapture();
             var case_capture_open = true;
             errdefer if (case_capture_open) self.discardCapture();
 
@@ -13092,7 +12575,7 @@ pub const ZirDriver = struct {
             // a propagating `ret_raise` now that the function emits an error
             // union) must NOT get a trailing `ret` after the hard exit.
             if (case.return_value) |rv| {
-                if (!self.instructionsEndNoReturnFor(case.body_instrs)) {
+                if (!instructionsEndNoReturn(case.body_instrs)) {
                     const ref = try self.refForLocal(rv);
                     if (zir_builder_emit_ret(self.handle, ref) != 0) {
                         return error.EmitFailed;
@@ -13155,7 +12638,7 @@ pub const ZirDriver = struct {
         if (is_non_null == error_ref) return error.EmitFailed;
 
         // then-branch: unwrap, override param ref, emit struct body, ret.
-        self.beginCapture();
+        try self.beginCapture();
         var then_capture_open = true;
         errdefer if (then_capture_open) self.discardCapture();
 
@@ -13192,7 +12675,7 @@ pub const ZirDriver = struct {
         @memcpy(then_insts, then_ptr[0..then_len]);
 
         // else-branch: emit nil body, ret.
-        self.beginCapture();
+        try self.beginCapture();
         var else_capture_open = true;
         errdefer if (else_capture_open) self.discardCapture();
 
@@ -13283,7 +12766,6 @@ pub const ZirDriver = struct {
             try names_ptrs.append(self.allocator, case.variant_name.ptr);
             try names_lens.append(self.allocator, @intCast(case.variant_name.len));
             try captures.append(self.allocator, @intFromBool(has_capture));
-            try noreturn_flags.append(self.allocator, @intFromBool(instructionsEndNoReturn(case.body_instrs)));
 
             // Bind every payload local to the capture placeholder so prong
             // body reads of the payload resolve to the captured value. A
@@ -13296,11 +12778,11 @@ pub const ZirDriver = struct {
             const prong = try self.emitSwitchProngBody(
                 case.body_instrs,
                 case.return_value,
-                us.dest,
                 &all_body_insts,
             );
             try body_lens.append(self.allocator, prong.body_len);
             try body_results.append(self.allocator, prong.result_ref);
+            try noreturn_flags.append(self.allocator, @intFromBool(prong.is_noreturn));
         }
 
         // Optional else prong (the `_` catch-all / decision-tree default).
@@ -13308,15 +12790,14 @@ pub const ZirDriver = struct {
         var else_result: u32 = void_ref;
         var else_is_noreturn: u32 = 0;
         if (us.has_else) {
-            else_is_noreturn = @intFromBool(instructionsEndNoReturn(us.else_instrs));
             const prong = try self.emitSwitchProngBody(
                 us.else_instrs,
                 us.else_result,
-                us.dest,
                 &all_body_insts,
             );
             else_len = prong.body_len;
             else_result = prong.result_ref;
+            else_is_noreturn = @intFromBool(prong.is_noreturn);
         }
 
         const result = zir_builder_add_switch_block(
@@ -13345,29 +12826,23 @@ pub const ZirDriver = struct {
     const SwitchProngEmit = struct {
         body_len: u32,
         result_ref: u32,
+        /// The prong body ends in a noreturn instruction, so it needs no
+        /// synthesized trailing `break` and its result is unused.
+        is_noreturn: bool,
     };
 
     /// Emit one switch prong / else body with body_tracking OFF, appending
     /// the body's instruction indices to `out_insts`. Returns the number of
-    /// instructions emitted and the prong's result Ref.
+    /// instructions emitted, the prong's result Ref, and whether the body
+    /// ends in a noreturn instruction.
     ///
-    /// The prong result is resolved one of two ways:
-    ///   * if `explicit_result` is non-null, that local's Ref is the result
-    ///     (the simple `Variant(v) -> expr` arm shape — the decision-tree
-    ///     leaf records the arm body value as `return_value`);
-    ///   * otherwise the body's `case_break` instructions write the result to
-    ///     `case_dest` (the `union_switch.dest` local), exactly as
-    ///     `emitFlatCaseBlock` does, so nested guards / sub-patterns inside a
-    ///     prong body keep working. The result Ref is read from `case_dest`
-    ///     after the body.
-    ///
-    /// The body is emitted through `emitFlattenedGuardSequence`, not a plain
-    /// loop, for the same reason `emitFlatCaseBlock` does it: decision-tree
-    /// lowering of a refutable sub-pattern or an arm guard puts a
-    /// `guard_block` in the prong body, and a `guard_block` emitted flat
-    /// falls through into the trailing default ops so both branches run
-    /// unconditionally. `current_case_dest` is set above precisely so the
-    /// flattener resolves each branch's result to this prong's dest.
+    /// A prong body is a decision stream (see `emitDecisionStream`): a
+    /// `union_switch` is how decision-tree lowering matches a tagged-union
+    /// scrutinee inside a `case_block`, so each prong's leaves leave that
+    /// `case_block` through `case_break`, and a refutable sub-pattern's
+    /// `guard_block` falls through to the prong's next test. A prong that
+    /// completes yields `explicit_result` when the IR names one (the simple
+    /// `Variant(v) -> expr` arm shape) and `void` otherwise.
     ///
     /// Every body instruction — including `call_named` — is emitted through
     /// the normal `emitInstruction` path. The `call_named` handler resolves
@@ -13395,19 +12870,21 @@ pub const ZirDriver = struct {
         self: *ZirDriver,
         instrs: []const ir.Instruction,
         explicit_result: ?ir.LocalId,
-        case_dest: ir.LocalId,
         out_insts: *std.ArrayListUnmanaged(u32),
     ) BuildError!SwitchProngEmit {
-        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
-        const saved_case_dest = self.current_case_dest;
-        self.current_case_dest = case_dest;
-        defer self.current_case_dest = saved_case_dest;
-
-        self.beginCapture();
+        try self.beginCapture();
         var capture_open = true;
         errdefer if (capture_open) self.discardCapture();
 
-        try self.emitFlattenedGuardSequence(instrs);
+        const is_noreturn = try self.emitDecisionStream(instrs);
+        // Resolved inside the capture: materializing the result may emit
+        // instructions, which belong to the prong body.
+        const result_ref: u32 = if (is_noreturn)
+            @intFromEnum(Zir.Inst.Ref.unreachable_value)
+        else if (explicit_result) |result|
+            try self.refForValueLocal(result)
+        else
+            @intFromEnum(Zir.Inst.Ref.void_value);
         var captured_len: u32 = 0;
         const captured_ptr = self.endCapture(&captured_len);
         capture_open = false;
@@ -13417,14 +12894,7 @@ pub const ZirDriver = struct {
             try out_insts.append(self.allocator, inst_i);
         }
 
-        const result_ref: u32 = if (explicit_result) |rv|
-            try self.refForValueLocal(rv)
-        else if (self.local_refs.get(case_dest)) |vr|
-            try self.materializeValueRef(vr)
-        else
-            void_ref;
-
-        return .{ .body_len = body_len, .result_ref = result_ref };
+        return .{ .body_len = body_len, .result_ref = result_ref, .is_noreturn = is_noreturn };
     }
 };
 
@@ -14146,7 +13616,7 @@ fn p007ObserveIntegerRoute(
     const destination: ir.LocalId = 2;
     const global_count_before = zir_builder_get_inst_count(driver.handle);
 
-    driver.beginCapture();
+    try driver.beginCapture();
     var capture_open = true;
     errdefer if (capture_open) driver.discardCapture();
     try driver.emitInstruction(.{ .bin_read_int = .{
@@ -14499,7 +13969,7 @@ fn p007ObserveAffineIntegerRoutes(
     try driver.setLocal(source_local, source_ref);
 
     const global_count_before = zir_builder_get_inst_count(driver.handle);
-    driver.beginCapture();
+    try driver.beginCapture();
     var capture_open = true;
     errdefer if (capture_open) driver.discardCapture();
 
@@ -15259,7 +14729,7 @@ fn p007EmitRuntimeAssert(
     const failed_condition = zir_builder_emit_bool_not(driver.handle, condition);
     if (failed_condition == error_ref) return error.EmitFailed;
 
-    driver.beginCapture();
+    try driver.beginCapture();
     var capture_open = true;
     errdefer if (capture_open) driver.discardCapture();
 
@@ -15332,7 +14802,7 @@ fn p007EmitThenBodyExecutionProof(driver: *ZirDriver, exit_function: u32) !void 
     );
     if (reached == error_ref) return error.EmitFailed;
 
-    driver.beginCapture();
+    try driver.beginCapture();
     var capture_open = true;
     errdefer if (capture_open) driver.discardCapture();
 
@@ -16800,23 +16270,8 @@ test "ZirDriver current else instruction ownership is guarded across nested emit
             .initial_replace_marker = "try current_else_insts.replaceWithCopy(else_ptr[0..else_len]);",
         },
         .{
-            .start_marker = "fn emitFlattenedGuardSequence",
-            .end_marker = "/// Emit a guard block",
-            .initial_replace_marker = "try current_else_insts.replaceWithCopy(default_ptr[0..default_len]);",
-        },
-        .{
             .start_marker = "fn emitSwitchLiteral",
-            .end_marker = "/// Emit a case_block as a chain",
-            .initial_replace_marker = "try current_else_insts.replaceWithCopy(default_ptr[0..default_len]);",
-        },
-        .{
-            .start_marker = "fn emitCaseBlock",
-            .end_marker = "/// Find the setup instruction",
-            .initial_replace_marker = "try current_else_insts.replaceWithCopy(default_ptr[0..default_len]);",
-        },
-        .{
-            .start_marker = "fn emitFlatCaseBlock",
-            .end_marker = "/// Emit a switch_return",
+            .end_marker = "/// Emit a `case_block` as a labeled block",
             .initial_replace_marker = "try current_else_insts.replaceWithCopy(default_ptr[0..default_len]);",
         },
         .{
@@ -16879,7 +16334,7 @@ test "ZirDriver closure switch dispatch balances capture cleanup on error at sou
 
     try expectCaptureCleanupBalance(switch_source, 2);
 
-    const fallback_begin = std.mem.indexOf(u8, switch_source, "self.beginCapture();") orelse return error.TestUnexpectedResult;
+    const fallback_begin = std.mem.indexOf(u8, switch_source, "try self.beginCapture();") orelse return error.TestUnexpectedResult;
     const fallback_errdefer = std.mem.indexOfPos(u8, switch_source, fallback_begin, "errdefer if (fallback_capture_open) self.discardCapture();") orelse return error.TestUnexpectedResult;
     const fallback_call = std.mem.indexOfPos(u8, switch_source, fallback_errdefer, "fallback_ref = zir_builder_emit_call_ref") orelse return error.TestUnexpectedResult;
     const fallback_end = std.mem.indexOfPos(u8, switch_source, fallback_call, "const else_ptr = self.endCapture(&else_len);") orelse return error.TestUnexpectedResult;
@@ -16889,7 +16344,7 @@ test "ZirDriver closure switch dispatch balances capture cleanup on error at sou
     try std.testing.expect(fallback_errdefer < fallback_call);
     try std.testing.expect(fallback_end < fallback_close);
 
-    const then_begin = std.mem.indexOfPos(u8, switch_source, fallback_call, "self.beginCapture();") orelse return error.TestUnexpectedResult;
+    const then_begin = std.mem.indexOfPos(u8, switch_source, fallback_call, "try self.beginCapture();") orelse return error.TestUnexpectedResult;
     const then_errdefer = std.mem.indexOfPos(u8, switch_source, then_begin, "errdefer if (capture_open) self.discardCapture();") orelse return error.TestUnexpectedResult;
     const direct_call = std.mem.indexOfPos(u8, switch_source, then_errdefer, "const direct_ref = try self.emitNamedCallToTarget") orelse return error.TestUnexpectedResult;
 
@@ -16911,13 +16366,13 @@ test "ZirDriver try_call_named balances capture cleanup on error at source level
     const try_call_end = std.mem.indexOfPos(u8, source, try_call_start, "            // Error catch") orelse return error.TestUnexpectedResult;
     const try_call_source = source[try_call_start..try_call_end];
 
-    const begin_count = std.mem.count(u8, try_call_source, "self.beginCapture();");
+    const begin_count = std.mem.count(u8, try_call_source, "try self.beginCapture();");
     const guarded_cleanup_count = std.mem.count(u8, try_call_source, "errdefer if (capture_open) self.discardCapture();");
 
     try std.testing.expectEqual(@as(usize, 2), begin_count);
     try std.testing.expectEqual(begin_count, guarded_cleanup_count);
 
-    const then_begin = std.mem.indexOf(u8, try_call_source, "self.beginCapture();") orelse return error.TestUnexpectedResult;
+    const then_begin = std.mem.indexOf(u8, try_call_source, "try self.beginCapture();") orelse return error.TestUnexpectedResult;
     const then_errdefer = std.mem.indexOfPos(u8, try_call_source, then_begin, "errdefer if (capture_open) self.discardCapture();") orelse return error.TestUnexpectedResult;
     const payload_emit = std.mem.indexOfPos(u8, try_call_source, then_errdefer, "const payload = zir_builder_emit_optional_payload_unsafe") orelse return error.TestUnexpectedResult;
     const then_end = std.mem.indexOfPos(u8, try_call_source, payload_emit, "const then_ptr = self.endCapture(&then_len);") orelse return error.TestUnexpectedResult;
@@ -16927,7 +16382,7 @@ test "ZirDriver try_call_named balances capture cleanup on error at source level
     try std.testing.expect(then_errdefer < payload_emit);
     try std.testing.expect(then_end < then_close);
 
-    const else_begin = std.mem.indexOfPos(u8, try_call_source, then_close, "self.beginCapture();") orelse return error.TestUnexpectedResult;
+    const else_begin = std.mem.indexOfPos(u8, try_call_source, then_close, "try self.beginCapture();") orelse return error.TestUnexpectedResult;
     const else_errdefer = std.mem.indexOfPos(u8, try_call_source, else_begin, "errdefer if (capture_open) self.discardCapture();") orelse return error.TestUnexpectedResult;
     const handler_loop = std.mem.indexOfPos(u8, try_call_source, else_errdefer, "for (tcn.handler_instrs) |hi| try self.emitInstruction(hi);") orelse return error.TestUnexpectedResult;
     const handler_result = std.mem.indexOfPos(u8, try_call_source, handler_loop, "const handler_result_ref = if (tcn.handler_result) |hr|") orelse return error.TestUnexpectedResult;
@@ -16941,7 +16396,7 @@ test "ZirDriver try_call_named balances capture cleanup on error at source level
 }
 
 fn expectCaptureCleanupBalance(function_source: []const u8, expected_begin_count: usize) !void {
-    const begin_marker = "self.beginCapture();";
+    const begin_marker = "try self.beginCapture();";
     const errdefer_marker = "errdefer if (";
     const discard_marker = ") self.discardCapture();";
     const end_marker = "self.endCapture(&";
@@ -17004,6 +16459,11 @@ test "ZirDriver P4J2 remaining capture cleanup paths are balanced at source leve
             .begin_count = 1,
         },
         .{
+            .start_marker = "fn emitLoopIteration",
+            .end_marker = "/// Emit a `zap_runtime.Kernel.<name>(args...)` call",
+            .begin_count = 1,
+        },
+        .{
             .start_marker = "            .unwrap_error_union => |ueu| {",
             .end_marker = "            // Builtin calls",
             .begin_count = 1,
@@ -17015,17 +16475,12 @@ test "ZirDriver P4J2 remaining capture cleanup paths are balanced at source leve
         },
         .{
             .start_marker = "fn emitIfExpr",
-            .end_marker = "/// Emit a flat IR instruction sequence",
+            .end_marker = "/// Emit one decision stream",
             .begin_count = 2,
         },
         .{
-            .start_marker = "fn emitFlattenedGuardSequence",
-            .end_marker = "/// Emit a guard block",
-            .begin_count = 2,
-        },
-        .{
-            .start_marker = "fn emitGuardBlock",
-            .end_marker = "/// Emit a short-circuit boolean AND",
+            .start_marker = "fn emitDecisionGuard",
+            .end_marker = "/// Emit `if (condition) { then_body }`",
             .begin_count = 1,
         },
         .{
@@ -17035,18 +16490,18 @@ test "ZirDriver P4J2 remaining capture cleanup paths are balanced at source leve
         },
         .{
             .start_marker = "fn emitSwitchLiteral",
-            .end_marker = "/// Emit a case_block as a chain",
+            .end_marker = "/// Emit a `case_block` as a labeled block",
             .begin_count = 2,
         },
         .{
             .start_marker = "fn emitCaseBlock",
-            .end_marker = "/// Find the setup instruction",
-            .begin_count = 2,
+            .end_marker = "/// Emit the body of a `case_block`",
+            .begin_count = 1,
         },
         .{
-            .start_marker = "fn emitFlatCaseBlock",
+            .start_marker = "fn emitCaseBody",
             .end_marker = "/// Emit a switch_return",
-            .begin_count = 3,
+            .begin_count = 1,
         },
         .{
             .start_marker = "fn emitSwitchReturn",
@@ -17096,7 +16551,7 @@ test "ZirDriver try_call_named owns then body until if-else emission at source l
     const then_copy = std.mem.indexOfPos(u8, try_call_source, then_alloc, "@memcpy(then_insts, then_ptr[0..then_len]);") orelse return error.TestUnexpectedResult;
     const then_transfer = std.mem.indexOfPos(u8, try_call_source, then_copy, "break :blk .{ .insts = then_insts, .result = success_value_ref };") orelse return error.TestUnexpectedResult;
     const then_defer = std.mem.indexOfPos(u8, try_call_source, then_transfer, "defer self.allocator.free(then_body.insts);") orelse return error.TestUnexpectedResult;
-    const else_begin = std.mem.indexOfPos(u8, try_call_source, then_defer, "self.beginCapture();") orelse return error.TestUnexpectedResult;
+    const else_begin = std.mem.indexOfPos(u8, try_call_source, then_defer, "try self.beginCapture();") orelse return error.TestUnexpectedResult;
     const emit_if_else = std.mem.indexOfPos(u8, try_call_source, else_begin, "const result = zir_builder_emit_if_else_bodies(") orelse return error.TestUnexpectedResult;
     const result_check = std.mem.indexOfPos(u8, try_call_source, emit_if_else, "if (result == error_ref) return error.EmitFailed;") orelse return error.TestUnexpectedResult;
 

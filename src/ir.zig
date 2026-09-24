@@ -13912,13 +13912,14 @@ pub const IrBuilder = struct {
         // `condbr` merge trips Zig's "value with comptime-only type
         // 'comptime_int' depends on runtime control flow". This is the same
         // branch-merge peer-coercion a regular `case` gets for free via the
-        // `case_block` lowering (`current_case_dest` forces `i64`), which the
-        // hand-rolled `if_expr` rescue dispatch does not. Concretize the tail
-        // to the joined result type here so every arm yields the SAME concrete
-        // type to the merge. A no-op (returns the tail unchanged) when the join
-        // is non-numeric (a `String`/struct arm value is already concrete) or
-        // has no usable type; for a concrete-numeric join it always emits an
-        // `@as` (an identity `@as` is a codegen no-op — see the helper).
+        // `case_block` lowering (a literal inside a case block is typed
+        // `i64`), which the hand-rolled `if_expr` rescue dispatch does not.
+        // Concretize the tail to the joined result type here so every arm
+        // yields the SAME concrete type to the merge. A no-op (returns the
+        // tail unchanged) when the join is non-numeric (a `String`/struct arm
+        // value is already concrete) or has no usable type; for a
+        // concrete-numeric join it always emits an `@as` (an identity `@as`
+        // is a codegen no-op — see the helper).
         const coerced_body_result = try self.coerceRescueArmTailToJoined(body_result, joined_type);
 
         try self.current_instrs.append(self.allocator, .{
@@ -14582,10 +14583,9 @@ pub const IrBuilder = struct {
             .check_tuple => |ct| {
                 // For case expressions in statically typed code, the tuple type
                 // check always passes. Emit element extraction and inner guards
-                // at the CURRENT level (no guard_block wrapper). This ensures
-                // inner guard_blocks (from atom switches) appear as flat siblings
-                // in the case_block's pre_instrs, enabling proper if-else nesting
-                // by emitFlatCaseBlock.
+                // at the CURRENT level (no guard_block wrapper): the inner
+                // guard_blocks (from atom switches) are siblings in the
+                // case_block's decision stream.
                 const scrutinee_local = try self.resolveScrutinee(ct.scrutinee, scrutinee_map);
                 // When the scrutinee is a tuple extracted from a heterogeneous
                 // keyword list (param-backed list_get with `via_helper`), the
@@ -14640,7 +14640,7 @@ pub const IrBuilder = struct {
                     try scrutinee_map.put(ct.element_scrutinee_ids[i], elem_local);
                 }
                 // Lower success subtree at the same level — inner guards become
-                // flat guard_blocks that emitFlatCaseBlock can process
+                // sibling guard_blocks of this decision stream
                 try self.lowerDecisionTreeForCaseNode(ct.success, case_arms, scrutinee_map, dest, span, narrowing_context);
             },
             .check_list => |cl| {
