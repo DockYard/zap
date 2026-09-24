@@ -445,6 +445,30 @@ pub fn double(value :: width) -> width where width :: Integer {
 
 The variable then binds only to types the named struct represents. `Integer` admits every integer width (`u8` through `u65535`, `i8` through `i65535`) and nothing else, so `double(:ok)` is a compile error (`` `Atom` does not satisfy `where width :: Integer` ``). Several bounds are separated by commas, and the `where` may start on the next line. A bounded generic function may pass its own bounded variable to another function with the same bound; an unbounded variable may not. Inside the function the variable stands for every type its bound admits, so passing it where one particular type (say `i64`) is required is an error. A bounded function cannot be used as a function value (`&double/1`), and an anonymous function cannot declare bounds.
 
+Bounds select clauses when the program compiles; guards and patterns select them when it runs. A family whose clauses declare different bounds is an overload that each call resolves from its argument types, so none of its clauses may carry a guard or a pattern checked at run time:
+
+```zap
+# Chosen per call by argument type: allowed.
+pub fn show(_value :: whole) -> String where whole :: Integer {
+  "integer"
+}
+
+pub fn show(_value :: fraction) -> String where fraction :: Float {
+  "float"
+}
+
+# A guard among clauses that declare the same bounds: allowed.
+pub fn sign(value :: whole) -> String where whole :: Integer if value > 0 {
+  "positive"
+}
+
+pub fn sign(_value :: whole) -> String where whole :: Integer {
+  "not positive"
+}
+```
+
+Giving the second `sign` clause the bound `whole :: Float` instead, or bounding a differently named variable, is a compile error (`` clauses of `sign/1` with different `where` bounds cannot be chosen at run time ``): give every clause the same bounds on the same type variables, or move the guard into the clause body.
+
 ## 5. Exhaustiveness And Match Analysis
 
 ### Recommendation

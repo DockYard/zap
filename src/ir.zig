@@ -7905,58 +7905,6 @@ pub const IrBuilder = struct {
         return arg.expr.type_id;
     }
 
-    fn typeOnlyClauseMatchCost(self: *const IrBuilder, clause: *const hir_mod.Clause, call_arity: usize, args: []const hir_mod.CallArg) TypeWalkError!?u32 {
-        const ts = self.type_store orelse return null;
-        if (args.len < call_arity) return null;
-        if (clause.params.len < call_arity) return null;
-
-        // ONE substitution map for the whole clause: a generic clause's
-        // type variables must bind consistently ACROSS its parameters
-        // (`(Box(t), t)` rejects `(Box(Tag), String)`), or a concrete
-        // sibling clause can never win the overload (Wave 0).
-        var subs = types_mod.SubstitutionMap.init(self.allocator);
-        defer subs.deinit();
-        var total: u32 = 0;
-        for (args[0..call_arity], clause.params[0..call_arity]) |arg, param| {
-            const cost = (try ts.callMatchCostWithSubs(self.typeOnlyArgType(arg), param.type_id, &subs)) orelse return null;
-            total +|= cost;
-        }
-        // A clause whose `where` bounds the arguments break is no candidate
-        // (`Demo.show(f32)` never reaches `show(v :: w) where w :: Integer`).
-        if (clause.bounded_variables.len > 0 and ts.violatedTypeBound(clause.bounded_variables, &subs, self.interner) != null) return null;
-        return total;
-    }
-
-    fn typeOnlyClauseCanonicalRank(self: *const IrBuilder, clause: *const hir_mod.Clause, call_arity: usize, args: []const hir_mod.CallArg) u32 {
-        if (args.len < call_arity or clause.params.len < call_arity) return std.math.maxInt(u32);
-
-        var total: u32 = 0;
-        for (args[0..call_arity], clause.params[0..call_arity]) |arg, param| {
-            if (self.typeOnlyArgType(arg) != types_mod.TypeStore.UNKNOWN) continue;
-            total +|= self.canonicalTypeRank(param.type_id);
-        }
-        return total;
-    }
-
-    fn canonicalTypeRank(self: *const IrBuilder, type_id: types_mod.TypeId) u32 {
-        const ts = self.type_store orelse return 1024;
-        const typ = ts.getType(type_id);
-        return switch (typ) {
-            .int => |int_info| blk: {
-                const bits = @as(i32, int_info.bits);
-                const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
-                const sign_penalty: u32 = if (int_info.signedness == .signed) 0 else 1;
-                break :blk dist * 2 + sign_penalty;
-            },
-            .float => |float_info| blk: {
-                const bits = @as(i32, float_info.bits);
-                const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
-                break :blk @as(u32, 256) + dist;
-            },
-            else => 1024,
-        };
-    }
-
     fn selectTypeOnlyNamedClause(
         self: *IrBuilder,
         struct_prefix: []const u8,
@@ -7965,13 +7913,17 @@ pub const IrBuilder = struct {
         args: []const hir_mod.CallArg,
         requested_clause_index: ?u32,
     ) TypeWalkError!?TypedClauseResolution {
-        _ = self.type_store orelse return null;
+        const ts = self.type_store orelse return null;
         const program = self.known_name_program orelse return null;
+        if (args.len < call_arity) return null;
+        _ = requested_clause_index;
+
+        const arg_types = try self.allocator.alloc(types_mod.TypeId, call_arity);
+        defer self.allocator.free(arg_types);
+        for (args[0..call_arity], arg_types) |arg, *arg_type| arg_type.* = self.typeOnlyArgType(arg);
 
         var best: ?TypedClauseResolution = null;
-        var best_cost: u32 = std.math.maxInt(u32);
-        var best_rank: u32 = std.math.maxInt(u32);
-
+        var best_choice: ?hir_mod.TypeOnlyClauseChoice = null;
         for (program.structs) |candidate_struct| {
             const candidate_prefix = try self.structNameToPrefix(candidate_struct.name);
             if (!std.mem.eql(u8, candidate_prefix, struct_prefix)) continue;
@@ -7981,30 +7933,17 @@ pub const IrBuilder = struct {
                 const declared_arity: usize = @intCast(function_group.arity);
                 if (declared_arity < call_arity) continue;
                 if (declared_arity > call_arity + 4) continue;
-                if (!hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, &function_group)) continue;
+                if (!hir_mod.isTypeOnlyOverloadGroup(ts, &function_group)) continue;
 
-                _ = requested_clause_index;
-
-                for (function_group.clauses, 0..) |*clause, clause_index| {
-                    const cost = (try self.typeOnlyClauseMatchCost(clause, call_arity, args)) orelse continue;
-                    if (best == null or cost < best_cost) {
-                        best = .{
-                            .declared_arity = function_group.arity,
-                            .clause_index = @intCast(clause_index),
-                        };
-                        best_cost = cost;
-                        best_rank = self.typeOnlyClauseCanonicalRank(clause, call_arity, args);
-                    } else if (cost == best_cost) {
-                        const rank = self.typeOnlyClauseCanonicalRank(clause, call_arity, args);
-                        if (rank < best_rank) {
-                            best = .{
-                                .declared_arity = function_group.arity,
-                                .clause_index = @intCast(clause_index),
-                            };
-                            best_rank = rank;
-                        }
-                    }
+                const choice = (try hir_mod.chooseTypeOnlyClause(self.allocator, ts, self.interner, &function_group, arg_types)) orelse continue;
+                if (best_choice) |current| {
+                    if (choice.cost > current.cost or (choice.cost == current.cost and choice.rank >= current.rank)) continue;
                 }
+                best_choice = choice;
+                best = .{
+                    .declared_arity = function_group.arity,
+                    .clause_index = choice.clause_index,
+                };
             }
         }
 
@@ -22146,6 +22085,10 @@ fn isGenericHirGroup(store: *const types_mod.TypeStore, group: *const hir_mod.Fu
 /// its concrete clauses rather than being skipped wholesale on the first
 /// clause's genericity.
 fn isGenericHirClause(store: *const types_mod.TypeStore, clause: *const hir_mod.Clause) TypeWalkError!bool {
+    // A `where` bound still left to judge marks the generic original, whose
+    // bounds only a specialization's bindings discharge: it is never built as
+    // an `anytype` function a call could run for a type the bound rejects.
+    if (clause.bounded_variables.len > 0) return true;
     for (clause.params) |param| {
         // UNKNOWN (any) parameters are NOT generic — they compile to anytype in Zig
         if (param.type_id == types_mod.TypeStore.UNKNOWN) continue;
@@ -26153,12 +26096,15 @@ fn buildIrProgramForParametricTest(
     hir_program_box.* = hir_program_value;
 
     var next_id: u32 = hir_builder.next_group_id;
+    var specializations: monomorphize_mod.Specializations = .{};
+    defer specializations.deinit(arena_allocator);
     const mono_result = try monomorphize_mod.monomorphize(
         arena_allocator,
         hir_program_box,
         checker.store,
         &next_id,
         @constCast(parser_box.interner),
+        &specializations,
     );
     const post_mono = try arena_allocator.create(hir_mod.Program);
     post_mono.* = mono_result.program;
@@ -27100,12 +27046,15 @@ test "IR builder's applied specialization table indexes by name and TypeId" {
     hir_program_box.* = hir_program_value;
 
     var next_id: u32 = hir_builder.next_group_id;
+    var specializations: monomorphize_mod.Specializations = .{};
+    defer specializations.deinit(alloc);
     const mono_result = try monomorphize_mod.monomorphize(
         alloc,
         hir_program_box,
         checker.store,
         &next_id,
         @constCast(parser_box.interner),
+        &specializations,
     );
     const post_mono = try alloc.create(hir_mod.Program);
     post_mono.* = mono_result.program;
@@ -27177,12 +27126,15 @@ fn buildIrProgramForProtocolTest(
     hir_program_box.* = hir_program_value;
 
     var next_id: u32 = hir_builder.next_group_id;
+    var specializations: monomorphize_mod.Specializations = .{};
+    defer specializations.deinit(arena_allocator);
     const mono_result = try monomorphize_mod.monomorphize(
         arena_allocator,
         hir_program_box,
         checker.store,
         &next_id,
         @constCast(parser_box.interner),
+        &specializations,
     );
     const post_mono = try arena_allocator.create(hir_mod.Program);
     post_mono.* = mono_result.program;
@@ -34695,4 +34647,36 @@ test "P1-02-A: the packed prefix+name+arity symbol is injective across struct/fu
     const packed_a = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s_a, mangled_b, 1 });
     const packed_b = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s, mangled_a_b, 1 });
     try std.testing.expect(!std.mem.eql(u8, packed_a, packed_b));
+}
+
+test "where bound: the IR never builds a clause whose bound no specialization judged" {
+    // `bounded` and `open` both take a bare type variable and return a
+    // concrete type, which the IR otherwise builds as an `anytype` function.
+    // Built, `bounded` could run for a type its bound rejects; only its
+    // specializations are functions.
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub struct Demo {
+        \\  pub fn bounded(_value :: width) -> String where width :: Integer {
+        \\    "bounded"
+        \\  }
+        \\
+        \\  pub fn open(_value :: width) -> String {
+        \\    "open"
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var interner: *ast.StringInterner = undefined;
+    const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
+    var built_bounded = false;
+    var built_open = false;
+    for (program.functions) |function| {
+        if (std.mem.indexOf(u8, function.name, "bounded") != null) built_bounded = true;
+        if (std.mem.indexOf(u8, function.name, "open") != null) built_open = true;
+    }
+    try std.testing.expect(!built_bounded);
+    try std.testing.expect(built_open);
 }

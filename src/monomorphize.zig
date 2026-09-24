@@ -188,7 +188,8 @@ const TypeWalker = struct {
 pub const MonomorphResult = struct {
     /// The transformed program with specialized function groups added.
     program: hir.Program,
-    /// Number of specializations created.
+    /// Number of specializations the program holds: this run's and those an
+    /// earlier run made (`Specializations`).
     specialization_count: u32,
     /// Compile errors collected while refusing unbounded specialization growth.
     errors: []const MonomorphError = &.{},
@@ -233,12 +234,17 @@ fn buildProtocolNameIndex(
 /// sites in the program to find concrete instantiations. Creates specialized
 /// copies of the generic function with concrete types substituted, and
 /// rewires call sites to point to the specialized versions.
+///
+/// `specializations` holds the specializations made so far and receives this
+/// run's: a caller that monomorphizes a growing program again passes the same
+/// one each time (`Specializations`), and a one-off run passes an empty one.
 pub fn monomorphize(
     allocator: Allocator,
     program: *const hir.Program,
     store: *TypeStore,
     next_group_id: *u32,
     interner: *ast.StringInterner,
+    specializations: *Specializations,
 ) !MonomorphResult {
     var ctx = MonomorphContext{
         .allocator = allocator,
@@ -251,9 +257,7 @@ pub fn monomorphize(
         .protocol_name_ids = try buildProtocolNameIndex(allocator, program, interner),
         .generic_groups = std.AutoHashMap(u32, *const hir.FunctionGroup).init(allocator),
         .generic_owner_structs = std.AutoHashMap(u32, ?ast.StructName).init(allocator),
-        .specializations = std.AutoHashMap(u64, u32).init(allocator),
-        .specialization_counts = std.AutoHashMap(u32, u32).init(allocator),
-        .new_groups = .empty,
+        .specializations = specializations.*,
         .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(allocator),
         .local_types = std.AutoHashMap(u32, TypeId).init(allocator),
         .errors = .empty,
@@ -261,9 +265,7 @@ pub fn monomorphize(
     defer ctx.protocol_name_ids.deinit(allocator);
     defer ctx.generic_groups.deinit();
     defer ctx.generic_owner_structs.deinit();
-    defer ctx.specializations.deinit();
-    defer ctx.specialization_counts.deinit();
-    defer ctx.new_groups.deinit(allocator);
+    defer specializations.* = ctx.specializations;
     defer ctx.call_rewrites.deinit();
     defer ctx.local_types.deinit();
 
@@ -286,13 +288,14 @@ pub fn monomorphize(
     if (ctx.errors.items.len > 0) {
         return .{
             .program = program.*,
-            .specialization_count = @intCast(ctx.new_groups.items.len),
+            .specialization_count = @intCast(ctx.specializations.groups.items.len),
             .errors = try ctx.errors.toOwnedSlice(allocator),
         };
     }
 
-    // If no generic functions, return the program unchanged
-    if (ctx.generic_groups.count() == 0) {
+    // If no generic functions, and so no specializations, return the
+    // program unchanged
+    if (ctx.generic_groups.count() == 0 and ctx.specializations.groups.items.len == 0) {
         return .{ .program = program.*, .specialization_count = 0 };
     }
 
@@ -330,11 +333,11 @@ pub fn monomorphize(
     // Transitive scan: rescan newly created specializations until fixpoint.
     {
         var scan_start: usize = 0;
-        while (scan_start < ctx.new_groups.items.len) {
-            const scan_end = ctx.new_groups.items.len;
-            // Copy entries to scan since scanning may append to new_groups,
+        while (scan_start < ctx.specializations.groups.items.len) {
+            const scan_end = ctx.specializations.groups.items.len;
+            // Copy entries to scan since scanning may append specializations,
             // which can reallocate and invalidate the items slice.
-            var entries_to_scan = try ctx.collectTransitiveScanEntries(ctx.new_groups.items[scan_start..scan_end]);
+            var entries_to_scan = try ctx.collectTransitiveScanEntries(ctx.specializations.groups.items[scan_start..scan_end]);
             defer entries_to_scan.deinit(allocator);
             for (entries_to_scan.items) |entry| {
                 ctx.current_scan_struct_idx = entry.target_struct_idx;
@@ -370,7 +373,7 @@ pub fn monomorphize(
     var boxed_impl_specs: std.ArrayListUnmanaged(hir.BoxedImplSpec) = .empty;
     defer boxed_impl_specs.deinit(allocator);
     {
-        const forced_scan_start = ctx.new_groups.items.len;
+        const forced_scan_start = ctx.specializations.groups.items.len;
         ctx.forceBoxedImplSpecializations(&boxed_impl_specs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Structural type-walk budget refusals: a type too large to
@@ -383,9 +386,9 @@ pub fn monomorphize(
         // functions — run the transitive scan over them to fixpoint,
         // exactly like the call-driven Phase B closure above.
         var scan_start: usize = forced_scan_start;
-        while (scan_start < ctx.new_groups.items.len) {
-            const scan_end = ctx.new_groups.items.len;
-            var entries_to_scan = try ctx.collectTransitiveScanEntries(ctx.new_groups.items[scan_start..scan_end]);
+        while (scan_start < ctx.specializations.groups.items.len) {
+            const scan_end = ctx.specializations.groups.items.len;
+            var entries_to_scan = try ctx.collectTransitiveScanEntries(ctx.specializations.groups.items[scan_start..scan_end]);
             defer entries_to_scan.deinit(allocator);
             for (entries_to_scan.items) |entry| {
                 ctx.current_scan_struct_idx = entry.target_struct_idx;
@@ -404,7 +407,7 @@ pub fn monomorphize(
     if (ctx.errors.items.len > 0) {
         return .{
             .program = program.*,
-            .specialization_count = @intCast(ctx.new_groups.items.len),
+            .specialization_count = @intCast(ctx.specializations.groups.items.len),
             .errors = try ctx.errors.toOwnedSlice(allocator),
         };
     }
@@ -419,7 +422,7 @@ pub fn monomorphize(
         for (mod.functions) |group| {
             try new_fns.append(allocator, group);
         }
-        for (ctx.new_groups.items) |entry| {
+        for (ctx.specializations.groups.items) |entry| {
             if (entry.target_struct_idx) |target_idx| {
                 // Cross-struct: place in calling struct
                 if (target_idx == mod_idx) {
@@ -449,7 +452,7 @@ pub fn monomorphize(
     for (program.top_functions) |group| {
         try new_top_fns.append(allocator, group);
     }
-    for (ctx.new_groups.items) |entry| {
+    for (ctx.specializations.groups.items) |entry| {
         for (program.top_functions) |orig_group| {
             if (entry.source_group_id == orig_group.id) {
                 try new_top_fns.append(allocator, entry.group);
@@ -479,7 +482,7 @@ pub fn monomorphize(
             .protocols = program.protocols,
             .impls = program.impls,
         },
-        .specialization_count = @intCast(ctx.new_groups.items.len),
+        .specialization_count = @intCast(ctx.specializations.groups.items.len),
         .errors = try ctx.errors.toOwnedSlice(allocator),
         .boxed_impl_specs = try boxed_impl_specs.toOwnedSlice(allocator),
     };
@@ -493,9 +496,33 @@ const NewGroupEntry = struct {
     target_struct_idx: ?usize = null,
 };
 
+/// The specializations monomorphization has made. The staged compile pipeline
+/// monomorphizes its growing program again after every struct and keeps one
+/// of these across the runs: a later run places and reuses the specializations
+/// an earlier run made instead of making them again, so every call that run
+/// rewrote keeps its target, and each specialization is made once. Such a
+/// caller must allocate later groups' ids after them (`monomorphize`'s
+/// `next_group_id`) and pass a program that extends the earlier run's (the
+/// same structs, in the same order, and more).
+pub const Specializations = struct {
+    /// Specialization key (`specializationKey`) -> the specialized group's id.
+    ids: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    /// Generic group id -> how many specializations of it exist.
+    counts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// The specialized groups, in the order they were made, each with the
+    /// struct it is placed in.
+    groups: std.ArrayListUnmanaged(NewGroupEntry) = .empty,
+
+    pub fn deinit(self: *Specializations, allocator: Allocator) void {
+        self.ids.deinit(allocator);
+        self.counts.deinit(allocator);
+        self.groups.deinit(allocator);
+    }
+};
+
 /// What a call the scan redirected becomes: a direct call of `group_id`
-/// carrying `clause_index` -- the call's own index, except for a
-/// specialization that holds only the selected clause, which needs none.
+/// carrying `clause_index`, the index of the call's clause in that group --
+/// none for a one-clause specialization.
 const CallRewrite = struct {
     group_id: u32,
     clause_index: ?u32,
@@ -580,15 +607,12 @@ const MonomorphContext = struct {
     /// (which, for a clone, is the generic's owning struct). Phase C copies the
     /// row under both so producer and both consumers agree.
     generic_owner_structs: std.AutoHashMap(u32, ?ast.StructName),
-    /// Map from hash(group_id, type_args) → specialized group_id
-    specializations: std.AutoHashMap(u64, u32),
-    /// Newly created specialized groups
-    new_groups: std.ArrayListUnmanaged(NewGroupEntry),
+    /// The specializations made so far: this run's, after those of the
+    /// earlier runs its caller kept (`Specializations`).
+    specializations: Specializations,
     /// Map from (call_site_hash) → new_group_id for rewriting
     /// Calls the scan redirected, keyed by the call expression's address.
     call_rewrites: std.AutoHashMap(u64, CallRewrite),
-    /// Specializations created per source generic group.
-    specialization_counts: std.AutoHashMap(u32, u32),
     /// Refusal diagnostics for unbounded specialization growth.
     errors: std.ArrayListUnmanaged(MonomorphError),
 
@@ -946,7 +970,7 @@ const MonomorphContext = struct {
             };
         }
 
-        if (self.new_groups.items.len >= MAX_TOTAL_SPECIALIZATIONS) {
+        if (self.specializations.groups.items.len >= MAX_TOTAL_SPECIALIZATIONS) {
             try self.appendError(
                 span,
                 "monomorphization exceeded the total specialization limit while specializing `{s}/{d}`",
@@ -955,7 +979,7 @@ const MonomorphContext = struct {
             return false;
         }
 
-        const result = try self.specialization_counts.getOrPut(generic_group.id);
+        const result = try self.specializations.counts.getOrPut(self.allocator, generic_group.id);
         if (!result.found_existing) result.value_ptr.* = 0;
         if (result.value_ptr.* >= MAX_SPECIALIZATIONS_PER_GENERIC) {
             try self.appendError(
@@ -1487,12 +1511,26 @@ const MonomorphContext = struct {
     ) !?hir.BoxedImplMethodSpec {
         const group = located.group;
         if (group.clauses.len == 0) return null;
-        const clause = &group.clauses[0];
+        // A boxed value calls ONE clause per vtable method. A bounded
+        // type-only overload specializes the clause its boxed receiver's
+        // instantiation selects; any other group specializes every clause, and
+        // a pattern-dispatched group's clauses all declare its first clause's
+        // bounds (`hir.HirBuilder.checkBoundedClauseSelection`). An
+        // instantiation the bounds reject is skipped like any unspecializable
+        // method: this pass specializes every parametric impl for every
+        // instantiation in the program, boxed or not.
+        const selected_clause_only = hir.groupHasTypeBounds(group) and hir.isTypeOnlyOverloadGroup(self.store, group);
+        const clause_index: usize = if (selected_clause_only) blk: {
+            const choice = (try hir.chooseTypeOnlyClause(self.allocator, self.store, self.interner, group, &.{target_type_id})) orelse return null;
+            break :blk choice.clause_index;
+        } else 0;
+        const clause = &group.clauses[clause_index];
         if (clause.params.len == 0) return null;
 
         var subs = SubstitutionMap.init(self.allocator);
         defer subs.deinit();
         if (!(try self.store.unify(clause.params[0].type_id, target_type_id, &subs))) return null;
+        if (clause.bounded_variables.len > 0 and self.store.violatedTypeBound(clause.bounded_variables, &subs, self.interner) != null) return null;
         const substituted_return = try subs.applyToType(self.store, clause.return_type);
         if (try containsTypeVar(self.store, substituted_return, self.allocator)) return null;
         for (clause.params) |param| {
@@ -1540,12 +1578,11 @@ const MonomorphContext = struct {
         if (type_args.items.len == 0) return null;
 
         const struct_salt: u32 = @intCast(located.struct_idx);
-        const base_key = hashInstantiation(group.id, type_args.items);
-        const key = base_key +% @as(u64, struct_salt) *% 0x9E3779B97F4A7C15;
+        const key = specializationKey(group.id, type_args.items, struct_salt, if (selected_clause_only) clause_index else null);
 
         const specialized_name: []const u8 = blk: {
-            if (self.specializations.get(key)) |existing_id| {
-                for (self.new_groups.items) |entry| {
+            if (self.specializations.ids.get(key)) |existing_id| {
+                for (self.specializations.groups.items) |entry| {
                     if (entry.group.id == existing_id) break :blk self.interner.get(entry.group.name);
                 }
                 return null; // stale key with no group — refuse rather than mis-name
@@ -1555,12 +1592,12 @@ const MonomorphContext = struct {
             const empty_protocol_param_types: []const TypeId = &.{};
             const specialized = self.cloneGroupWithSubs(
                 group,
-                group.clauses,
+                if (selected_clause_only) group.clauses[clause_index .. clause_index + 1] else group.clauses,
                 &subs,
                 empty_protocol_param_types,
                 type_args.items,
                 new_id,
-                0,
+                clause_index,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -1573,12 +1610,12 @@ const MonomorphContext = struct {
                 },
             };
             self.next_group_id.* += 1;
-            try self.new_groups.append(self.allocator, .{
+            try self.specializations.groups.append(self.allocator, .{
                 .group = specialized,
                 .source_group_id = group.id,
                 .target_struct_idx = located.struct_idx,
             });
-            try self.specializations.put(key, new_id);
+            try self.specializations.ids.put(self.allocator, key, new_id);
             break :blk self.interner.get(specialized.name);
         };
 
@@ -1955,9 +1992,9 @@ const MonomorphContext = struct {
         // call has a concrete return type.
         if (!(try self.isConcreteRuntimeType(arg_type)) and arg.expr.kind == .call) {
             if (self.call_rewrites.get(@intFromPtr(arg.expr))) |rewrite| {
-                for (self.new_groups.items) |entry| {
+                for (self.specializations.groups.items) |entry| {
                     if (entry.group.id == rewrite.group_id and entry.group.clauses.len > 0) {
-                        const spec_ret = selectedClauseReturnType(&entry.group, arg.expr);
+                        const spec_ret = rewrittenClauseReturnType(&entry.group, rewrite);
                         if (try self.isConcreteRuntimeType(spec_ret)) {
                             arg_type = spec_ret;
                         }
@@ -2140,7 +2177,7 @@ const MonomorphContext = struct {
                             // boxed element. `typeArgIsMonomorphizationReady`
                             // accepts the boxed-element tuple, rejects free vars.
                             if (group.clauses.len > 0) {
-                                const selected_return = selectedClauseReturnType(group, expr);
+                                const selected_return = rewrittenClauseReturnType(group, rewrite);
                                 if (try self.typeArgIsMonomorphizationReady(selected_return)) {
                                     type_id = selected_return;
                                 }
@@ -2451,7 +2488,7 @@ const MonomorphContext = struct {
         for (self.program.top_functions) |*group| {
             if (group.id == group_id) return group;
         }
-        for (self.new_groups.items) |*entry| {
+        for (self.specializations.groups.items) |*entry| {
             if (entry.group.id == group_id) return &entry.group;
         }
         return null;
@@ -2511,6 +2548,34 @@ const MonomorphContext = struct {
         return null;
     }
 
+    /// The clause of bounded type-only overload `group` that a call the type
+    /// checker did not select runs, chosen from its argument types once they
+    /// are concrete. A call in a generic body waits (null) for that body's
+    /// specialization; anywhere else an argument of unknown type, or no clause
+    /// admitting the concrete types, is a compile error, never a guess.
+    fn selectClauseFromArgumentTypes(
+        self: *MonomorphContext,
+        group: *const hir.FunctionGroup,
+        args: []const hir.CallArg,
+        span: ast.SourceSpan,
+    ) !?usize {
+        const arg_types = try self.allocator.alloc(TypeId, args.len);
+        defer self.allocator.free(arg_types);
+        for (args, arg_types) |arg, *arg_type| {
+            arg_type.* = try self.resolveCallArgumentType(arg, null, null, false);
+            if (try self.typeArgIsMonomorphizationReady(arg_type.*)) continue;
+            if (!(try self.currentScanIsGeneric())) {
+                try self.appendError(span, "cannot choose a clause of `{s}/{d}`: the type of an argument is not known here", .{ self.interner.get(group.name), group.arity });
+            }
+            return null;
+        }
+        const choice = (try hir.chooseTypeOnlyClause(self.allocator, self.store, self.interner, group, arg_types)) orelse {
+            try self.appendError(span, "no clause of `{s}/{d}` accepts this call's argument types", .{ self.interner.get(group.name), group.arity });
+            return null;
+        };
+        return choice.clause_index;
+    }
+
     /// The clause index a call target carries, if any.
     fn requestedClauseIndex(target: hir.CallTarget) ?u32 {
         return switch (target) {
@@ -2528,19 +2593,16 @@ const MonomorphContext = struct {
         };
     }
 
-    /// The return type of the clause `call_expr` selected in `group` (which
-    /// has at least one clause). A specialization either keeps its source
-    /// group's clause order, so the call's recorded clause index names the
-    /// same clause in it, or holds only the selected clause, whose index 0
-    /// the call's (out-of-range) index falls back to. Clause 0 alone is right
-    /// only when it IS the selected clause -- a mixed family may list concrete
-    /// clauses, with other return types, before its generic one.
-    fn selectedClauseReturnType(group: *const hir.FunctionGroup, call_expr: *const hir.Expr) TypeId {
-        const index = switch (call_expr.kind) {
-            .call => |call| callTargetClauseIndex(call.target),
-            else => 0,
-        };
-        return group.clauses[if (index < group.clauses.len) index else 0].return_type;
+    /// The return type of the clause a call the scan redirected runs in its
+    /// new target `group`: the clause `rewrite` names there, or a one-clause
+    /// specialization's only clause. The call's own clause index names a
+    /// clause of the group it was written against, which a mixed family's
+    /// concrete clauses may precede. `UNKNOWN` when the index names no
+    /// clause of `group`.
+    fn rewrittenClauseReturnType(group: *const hir.FunctionGroup, rewrite: CallRewrite) TypeId {
+        const index = rewrite.clause_index orelse 0;
+        if (index >= group.clauses.len) return types_mod.TypeStore.UNKNOWN;
+        return group.clauses[index].return_type;
     }
 
     fn callTargetParamType(
@@ -2781,7 +2843,20 @@ const MonomorphContext = struct {
 
                 // Unify arg types with param types to find type variable bindings
                 if (generic_group.clauses.len == 0) return;
-                const selected_clause_index = callTargetClauseIndex(call.target);
+                // The call's clause index is the type checker's selection in
+                // the group it resolved to. A call dispatched through a
+                // protocol, or one the HIR builder left open because its
+                // family has `where` bounds, has none for this group: a
+                // bounded type-only overload's clause is then chosen here from
+                // the concrete argument types, under those bounds.
+                const checker_clause_index: ?u32 = if (protocol_resolved_target) null else requestedClauseIndex(call.target);
+                const selected_by_arguments = checker_clause_index == null and
+                    hir.groupHasTypeBounds(generic_group) and
+                    hir.isTypeOnlyOverloadGroup(self.store, generic_group);
+                const selected_clause_index: usize = if (selected_by_arguments)
+                    (try self.selectClauseFromArgumentTypes(generic_group, call.args, expr.span)) orelse return
+                else
+                    callTargetClauseIndex(call.target);
                 if (selected_clause_index >= generic_group.clauses.len) return;
                 const selected_clause = &generic_group.clauses[selected_clause_index];
                 if (selected_clause.params.len != call.args.len) return;
@@ -2790,7 +2865,9 @@ const MonomorphContext = struct {
                 // one) binds no type variable: leave it exactly as a call into
                 // a non-generic group, before any unification work.
                 if (!(try clauseContainsTypeVar(self.store, selected_clause, self.allocator))) {
-                    if (protocol_resolved_target) {
+                    if (selected_by_arguments) {
+                        try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = target_id, .clause_index = @intCast(selected_clause_index) });
+                    } else if (protocol_resolved_target) {
                         try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = target_id, .clause_index = requestedClauseIndex(call.target) });
                     }
                     return;
@@ -2800,7 +2877,7 @@ const MonomorphContext = struct {
                 // calls of their own rather than by runtime dispatch in this
                 // one, and a sibling reusing a type variable's name must not
                 // be rewritten by this call's bindings.
-                const selected_clause_only = hir.isTypeOnlyOverloadGroup(self.store, generic_group);
+                const selected_clause_only = selected_by_arguments or hir.isTypeOnlyOverloadGroup(self.store, generic_group);
                 const specialized_clauses = if (selected_clause_only)
                     generic_group.clauses[selected_clause_index .. selected_clause_index + 1]
                 else
@@ -2904,6 +2981,34 @@ const MonomorphContext = struct {
                     }
                 }
 
+                // A clause with `where` bounds runs only with bindings that
+                // satisfy them, so they are judged before anything below can
+                // leave the call on the generic group. Outside a generic body a
+                // bound the call breaks is a compile error -- one it cannot even
+                // check, an argument of unknown type binding nothing, included.
+                // In a generic body a binding may still be the body's own type
+                // variable; the body's specialization is scanned again with
+                // concrete types and judges the call then. Every clause of a
+                // pattern-dispatched group declares the selected clause's
+                // bounds (`hir.HirBuilder.checkBoundedClauseSelection`).
+                if (selected_clause.bounded_variables.len > 0) {
+                    if (self.store.violatedTypeBound(selected_clause.bounded_variables, &subs, self.interner)) |violation| {
+                        const binding_is_concrete = if (violation.binding) |binding| try self.typeArgIsMonomorphizationReady(binding) else false;
+                        if (!binding_is_concrete and try self.currentScanIsGeneric()) return;
+                        if (binding_is_concrete) {
+                            try self.appendError(expr.span, "no clause of `{s}/{d}` accepts this call's argument types", .{ self.interner.get(generic_group.name), generic_group.arity });
+                        } else {
+                            try self.appendError(expr.span, "cannot check `where {s} :: {s}` of `{s}/{d}` for an argument of unknown type", .{
+                                self.interner.get(violation.bound.variable_name),
+                                self.interner.get(violation.bound.struct_name),
+                                self.interner.get(generic_group.name),
+                                generic_group.arity,
+                            });
+                        }
+                        return;
+                    }
+                }
+
                 // Collect concrete type args sorted by type variable ID for determinism
                 var type_args: std.ArrayListUnmanaged(TypeId) = .empty;
                 defer type_args.deinit(self.allocator);
@@ -2951,12 +3056,8 @@ const MonomorphContext = struct {
                 // Each calling struct needs its own copy of the specialization
                 // so that call_direct resolves within the struct's own IR.
                 const struct_salt: u32 = if (self.current_scan_struct_idx) |idx| @intCast(idx) else 0;
-                // Two clauses of one type-only overload may bind the same type
-                // arguments; each has its own one-clause specialization.
-                const clause_salt: u64 = if (selected_clause_only) @as(u64, selected_clause_index) + 1 else 0;
-                const base_key = hashInstantiation(target_id, type_args.items);
-                const key = base_key +% @as(u64, struct_salt) *% 0x9E3779B97F4A7C15 +% clause_salt *% 0xC2B2AE3D27D4EB4F;
-                if (self.specializations.get(key)) |existing_id| {
+                const key = specializationKey(target_id, type_args.items, struct_salt, if (selected_clause_only) selected_clause_index else null);
+                if (self.specializations.ids.get(key)) |existing_id| {
                     // Already have a specialization for this struct — just record the rewrite
                     try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = existing_id, .clause_index = rewritten_clause_index });
                     // Update type_id for nested call resolution.
@@ -3044,12 +3145,12 @@ const MonomorphContext = struct {
                     },
                 };
                 self.next_group_id.* += 1;
-                try self.new_groups.append(self.allocator, .{
+                try self.specializations.groups.append(self.allocator, .{
                     .group = specialized,
                     .source_group_id = target_id,
                     .target_struct_idx = self.current_scan_struct_idx,
                 });
-                try self.specializations.put(key, new_id);
+                try self.specializations.ids.put(self.allocator, key, new_id);
                 // Record this specific call expression for rewriting
                 try self.call_rewrites.put(@intFromPtr(expr), .{ .group_id = new_id, .clause_index = rewritten_clause_index });
 
@@ -4526,9 +4627,7 @@ pub fn specializeSpawnManagers(
         .protocol_name_ids = try buildProtocolNameIndex(allocator, program, interner),
         .generic_groups = std.AutoHashMap(u32, *const hir.FunctionGroup).init(allocator),
         .generic_owner_structs = std.AutoHashMap(u32, ?ast.StructName).init(allocator),
-        .specializations = std.AutoHashMap(u64, u32).init(allocator),
-        .specialization_counts = std.AutoHashMap(u32, u32).init(allocator),
-        .new_groups = .empty,
+        .specializations = .{},
         .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(allocator),
         .local_types = std.AutoHashMap(u32, TypeId).init(allocator),
         .errors = .empty,
@@ -4536,9 +4635,7 @@ pub fn specializeSpawnManagers(
     defer ctx.protocol_name_ids.deinit(allocator);
     defer ctx.generic_groups.deinit();
     defer ctx.generic_owner_structs.deinit();
-    defer ctx.specializations.deinit();
-    defer ctx.specialization_counts.deinit();
-    defer ctx.new_groups.deinit(allocator);
+    defer ctx.specializations.deinit(allocator);
     defer ctx.call_rewrites.deinit();
     defer ctx.local_types.deinit();
 
@@ -5411,6 +5508,15 @@ fn promoteContainerVarsExceptScalarReturn(
     }
 }
 
+/// The key of a specialization of `group_id` under `type_args`, placed in the
+/// struct `struct_salt` names. A one-clause specialization of a type-only
+/// overload also keys on its clause (`single_clause`): two clauses may bind
+/// the same type arguments.
+fn specializationKey(group_id: u32, type_args: []const TypeId, struct_salt: u32, single_clause: ?usize) u64 {
+    const clause_salt: u64 = if (single_clause) |clause_index| @as(u64, clause_index) + 1 else 0;
+    return hashInstantiation(group_id, type_args) +% @as(u64, struct_salt) *% 0x9E3779B97F4A7C15 +% clause_salt *% 0xC2B2AE3D27D4EB4F;
+}
+
 /// Hash a (group_id, type_args) pair for deduplication.
 fn hashInstantiation(group_id: u32, type_args: []const TypeId) u64 {
     var hasher = std.hash.Wyhash.init(0);
@@ -5482,9 +5588,7 @@ fn initTestMonomorphContext(
         .protocol_name_ids = buildProtocolNameIndex(allocator, program, interner) catch .empty,
         .generic_groups = std.AutoHashMap(u32, *const hir.FunctionGroup).init(allocator),
         .generic_owner_structs = std.AutoHashMap(u32, ?ast.StructName).init(allocator),
-        .specializations = std.AutoHashMap(u64, u32).init(allocator),
-        .specialization_counts = std.AutoHashMap(u32, u32).init(allocator),
-        .new_groups = .empty,
+        .specializations = .{},
         .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(allocator),
         .local_types = std.AutoHashMap(u32, TypeId).init(allocator),
         .errors = .empty,
@@ -5495,9 +5599,7 @@ fn deinitTestMonomorphContext(ctx: *MonomorphContext) void {
     ctx.protocol_name_ids.deinit(ctx.allocator);
     ctx.generic_groups.deinit();
     ctx.generic_owner_structs.deinit();
-    ctx.specializations.deinit();
-    ctx.specialization_counts.deinit();
-    ctx.new_groups.deinit(ctx.allocator);
+    ctx.specializations.deinit(ctx.allocator);
     ctx.call_rewrites.deinit();
     ctx.local_types.deinit();
     ctx.errors.deinit(ctx.allocator);
@@ -5599,6 +5701,450 @@ fn cyclicListType(store: *TypeStore, allocator: Allocator) !TypeId {
     const type_id: TypeId = @intCast(store.types.items.len);
     try store.types.append(allocator, .{ .list = .{ .element = type_id } });
     return type_id;
+}
+
+test "a call the type checker never selects fails closed when no clause admits its concrete arguments" {
+    // `meters == ratio` dispatches to `impl Comparator for Meters` in the
+    // HIR builder; the type checker checks no comparison operands, so the
+    // clause is chosen here from the concrete argument types. The bounded
+    // clause's `count :: Integer` rejects f64 and the concrete clause takes
+    // `Meters`: no clause admits the call.
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub protocol Comparator {
+        \\  fn ==(left, right) -> Bool
+        \\}
+        \\
+        \\pub struct Meters {
+        \\  value :: i64
+        \\}
+        \\
+        \\pub impl Comparator for Meters {
+        \\  pub fn ==(_left :: Meters, _right :: count) -> Bool where count :: Integer {
+        \\    true
+        \\  }
+        \\
+        \\  pub fn ==(_left :: Meters, _right :: Meters) -> Bool {
+        \\    true
+        \\  }
+        \\}
+        \\
+        \\pub struct Demo {
+        \\  pub fn run(meters :: Meters, ratio :: f64) -> Bool {
+        \\    meters == ratio
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
+
+    var next_id: u32 = builder.next_group_id;
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner), &specializations);
+
+    var reported = false;
+    for (result.errors) |monomorph_error| {
+        if (std.mem.find(u8, monomorph_error.message, "no clause of `==/2` accepts") != null) reported = true;
+    }
+    try std.testing.expect(reported);
+}
+
+test "a boxed instantiation of a type-only impl specializes the one clause its bounds admit" {
+    // A vtable method dispatches to ONE clause. `Totals(f64)` boxes a
+    // `Bag(f64)`, whose `kind` clauses differ only by bound: the Float
+    // clause (index 1) is specialized alone, and `Totals(i64)` gets the
+    // Integer clause (index 0).
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub struct Float {}
+        \\
+        \\pub protocol Totals(member) {
+        \\  fn kind(bag :: Totals(member)) -> String
+        \\}
+        \\
+        \\pub struct Bag(member) {
+        \\  item :: member
+        \\}
+        \\
+        \\pub impl Totals(member) for Bag(member) {
+        \\  pub fn kind(_bag :: Bag(member)) -> String where member :: Integer {
+        \\    "integer"
+        \\  }
+        \\
+        \\  pub fn kind(_bag :: Bag(member)) -> String where member :: Float {
+        \\    "float"
+        \\  }
+        \\}
+        \\
+        \\pub struct Demo {
+        \\  pub fn box_float(value :: f64) -> Totals(f64) {
+        \\    %Bag(f64){item: value}
+        \\  }
+        \\
+        \\  pub fn box_integer(value :: i64) -> Totals(i64) {
+        \\    %Bag(i64){item: value}
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    defer builder.deinit();
+    const hir_program = try builder.buildProgram(&program);
+
+    var next_id: u32 = builder.next_group_id;
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner), &specializations);
+    for (result.errors) |monomorph_error| std.debug.print("unexpected monomorphize error: {s}\n", .{monomorph_error.message});
+    try std.testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    var float_clause = false;
+    var integer_clause = false;
+    for (result.boxed_impl_specs) |spec| {
+        for (spec.methods) |method| {
+            if (std.mem.find(u8, method.local_symbol, "kind__clause_1__f64") != null) float_clause = true;
+            if (std.mem.find(u8, method.local_symbol, "kind__clause_0__i64") != null) integer_clause = true;
+        }
+    }
+    try std.testing.expect(float_clause);
+    try std.testing.expect(integer_clause);
+}
+
+/// The HIR of a test program with what monomorphizing it needs.
+const HirForTest = struct {
+    program: *hir.Program,
+    store: *TypeStore,
+    interner: *ast.StringInterner,
+    next_group_id: u32,
+};
+
+/// Parse, collect, type-check and build the HIR of `source`, every
+/// allocation in `alloc`.
+fn buildHirForTest(alloc: Allocator, source: []const u8) !HirForTest {
+    const parser = try alloc.create(Parser);
+    parser.* = try Parser.init(alloc, source);
+    const program = try alloc.create(ast.Program);
+    program.* = try parser.parseProgram();
+    const collector = try alloc.create(Collector);
+    collector.* = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(program);
+    const checker = try alloc.create(types_mod.TypeChecker);
+    checker.* = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    try checker.checkProgram(program);
+    const builder = try alloc.create(HirBuilder);
+    builder.* = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    const hir_program = try alloc.create(hir.Program);
+    hir_program.* = try builder.buildProgram(program);
+    return .{
+        .program = hir_program,
+        .store = checker.store,
+        .interner = @constCast(parser.interner),
+        .next_group_id = builder.next_group_id,
+    };
+}
+
+/// Monomorphize a program `buildHirForTest` built, from no specializations.
+fn monomorphizeForTest(alloc: Allocator, built: *HirForTest) !MonomorphResult {
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    return monomorphize(alloc, built.program, built.store, &built.next_group_id, built.interner, &specializations);
+}
+
+/// The function group named `name` in a test program's HIR.
+fn groupNamedForTest(program: *const hir.Program, interner: *const ast.StringInterner, name: []const u8) ?*const hir.FunctionGroup {
+    for (program.structs) |mod| {
+        for (mod.functions) |*group| {
+            if (std.mem.eql(u8, interner.get(group.name), name)) return group;
+        }
+    }
+    return null;
+}
+
+/// The call a test program's function named `name` ends its first clause
+/// with.
+fn lastCallOfGroupForTest(program: *const hir.Program, interner: *const ast.StringInterner, name: []const u8) !*const hir.Expr {
+    const group = groupNamedForTest(program, interner, name) orelse return error.TestGroupNotFound;
+    const body = group.clauses[0].body;
+    return switch (body.stmts[body.stmts.len - 1]) {
+        .expr => |expr| if (expr.kind == .call) expr else error.TestCallNotFound,
+        else => error.TestCallNotFound,
+    };
+}
+
+/// The names of `program`'s function groups in struct `struct_index`, sorted.
+fn sortedGroupNamesForTest(alloc: Allocator, program: *const hir.Program, interner: *const ast.StringInterner, struct_index: usize) ![]const []const u8 {
+    const functions = program.structs[struct_index].functions;
+    const names = try alloc.alloc([]const u8, functions.len);
+    for (functions, names) |group, *name| name.* = interner.get(group.name);
+    std.mem.sort([]const u8, names, {}, struct {
+        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+            return std.mem.order(u8, left, right) == .lt;
+        }
+    }.lessThan);
+    return names;
+}
+
+const staged_specialization_source =
+    \\pub struct Generic {
+    \\  pub fn wrap(value :: element) -> element {
+    \\    Generic.inner(value)
+    \\  }
+    \\
+    \\  pub fn inner(value :: element) -> element {
+    \\    value
+    \\  }
+    \\}
+    \\
+    \\pub struct First {
+    \\  pub fn run(value :: i64) -> i64 {
+    \\    Generic.wrap(value)
+    \\  }
+    \\}
+    \\
+    \\pub struct Second {
+    \\  pub fn run(value :: i64) -> i64 {
+    \\    Generic.wrap(value)
+    \\  }
+    \\
+    \\  pub fn other(value :: f64) -> f64 {
+    \\    Generic.inner(value)
+    \\  }
+    \\}
+;
+
+test "a later monomorphization of a grown program keeps the targets an earlier run rewrote calls to" {
+    // The staged pipeline monomorphizes its program again after every
+    // struct. `First.run`'s call, rewritten by the first run, must still name
+    // a specialization in every later run's program.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var staged = try buildHirForTest(alloc, staged_specialization_source);
+    var specializations: Specializations = .{};
+    const first_program = hir.Program{
+        .structs = staged.program.structs[0..2],
+        .top_functions = staged.program.top_functions,
+        .protocols = staged.program.protocols,
+        .impls = staged.program.impls,
+    };
+    const first_run = try monomorphize(alloc, &first_program, staged.store, &staged.next_group_id, staged.interner, &specializations);
+    try std.testing.expectEqual(@as(usize, 0), first_run.errors.len);
+    const first_call = try lastCallOfGroupForTest(staged.program, staged.interner, "run");
+    const first_target = first_call.kind.call.target.direct.function_group_id;
+
+    const second_run = try monomorphize(alloc, staged.program, staged.store, &staged.next_group_id, staged.interner, &specializations);
+    try std.testing.expectEqual(@as(usize, 0), second_run.errors.len);
+    try std.testing.expectEqual(first_target, first_call.kind.call.target.direct.function_group_id);
+    const placed = for (second_run.program.structs[1].functions) |group| {
+        if (group.id == first_target) break true;
+    } else false;
+    try std.testing.expect(placed);
+    // The first run's specializations were kept, not made again: `First`
+    // holds the same groups after the second run.
+    const before = first_run.program.structs[1].functions;
+    const after = second_run.program.structs[1].functions;
+    try std.testing.expectEqual(before.len, after.len);
+    for (before, after) |group_before, group_after| try std.testing.expectEqual(group_before.id, group_after.id);
+}
+
+test "a staged monomorphization makes one run's specializations when generic bodies pass their type variables on" {
+    // A concrete call INSIDE a generic body differs: the first run rewrites
+    // it in the generic's own body, and a later run's clone of that body
+    // keeps the call to the generic's copy (a valid cross-struct call)
+    // rather than making a copy for the clone's struct.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var staged = try buildHirForTest(alloc, staged_specialization_source);
+    var specializations: Specializations = .{};
+    const first_program = hir.Program{
+        .structs = staged.program.structs[0..2],
+        .top_functions = staged.program.top_functions,
+        .protocols = staged.program.protocols,
+        .impls = staged.program.impls,
+    };
+    _ = try monomorphize(alloc, &first_program, staged.store, &staged.next_group_id, staged.interner, &specializations);
+    const staged_result = try monomorphize(alloc, staged.program, staged.store, &staged.next_group_id, staged.interner, &specializations);
+    try std.testing.expectEqual(@as(usize, 0), staged_result.errors.len);
+
+    var whole = try buildHirForTest(alloc, staged_specialization_source);
+    const whole_result = try monomorphizeForTest(alloc, &whole);
+    try std.testing.expectEqual(@as(usize, 0), whole_result.errors.len);
+
+    try std.testing.expectEqual(whole_result.specialization_count, staged_result.specialization_count);
+    try std.testing.expectEqual(whole_result.program.structs.len, staged_result.program.structs.len);
+    for (0..whole_result.program.structs.len) |struct_index| {
+        const whole_names = try sortedGroupNamesForTest(alloc, &whole_result.program, whole.interner, struct_index);
+        const staged_names = try sortedGroupNamesForTest(alloc, &staged_result.program, staged.interner, struct_index);
+        try std.testing.expectEqual(whole_names.len, staged_names.len);
+        for (whole_names, staged_names) |whole_name, staged_name| try std.testing.expectEqualStrings(whole_name, staged_name);
+    }
+}
+
+test "a bounded clause reached without the type checker fails closed on an argument of unknown type" {
+    // `meters == other` passes an `any` argument to a clause bounded
+    // `count :: Integer`. It binds nothing, so the bound cannot be checked,
+    // and the call must not be left on the generic clause.
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub protocol Comparator {
+        \\  fn ==(left, right) -> Bool
+        \\}
+        \\
+        \\pub struct Meters {
+        \\  value :: i64
+        \\}
+        \\
+        \\pub impl Comparator for Meters {
+        \\  pub fn ==(_left :: Meters, _right :: count) -> Bool where count :: Integer {
+        \\    true
+        \\  }
+        \\}
+        \\
+        \\pub struct Demo {
+        \\  pub fn run(meters :: Meters, other :: any) -> Bool {
+        \\    meters == other
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var built = try buildHirForTest(arena.allocator(), source);
+    const result = try monomorphizeForTest(arena.allocator(), &built);
+    var reported = false;
+    for (result.errors) |monomorph_error| {
+        if (std.mem.find(u8, monomorph_error.message, "cannot check `where count :: Integer` of `==/2` for an argument of unknown type") != null) reported = true;
+    }
+    try std.testing.expect(reported);
+}
+
+test "a single bounded clause reached without the type checker fails closed on a type its bound rejects" {
+    // `meters == ratio` dispatches to a one-clause impl family: no overload
+    // is selected, and the clause's specialization must still honor
+    // `count :: Integer`.
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub protocol Comparator {
+        \\  fn ==(left, right) -> Bool
+        \\}
+        \\
+        \\pub struct Meters {
+        \\  value :: i64
+        \\}
+        \\
+        \\pub impl Comparator for Meters {
+        \\  pub fn ==(_left :: Meters, _right :: count) -> Bool where count :: Integer {
+        \\    true
+        \\  }
+        \\}
+        \\
+        \\pub struct Demo {
+        \\  pub fn run(meters :: Meters, ratio :: f64) -> Bool {
+        \\    meters == ratio
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var built = try buildHirForTest(arena.allocator(), source);
+    const result = try monomorphizeForTest(arena.allocator(), &built);
+    var reported = false;
+    for (result.errors) |monomorph_error| {
+        if (std.mem.find(u8, monomorph_error.message, "no clause of `==/2` accepts") != null) reported = true;
+    }
+    try std.testing.expect(reported);
+}
+
+test "a boxed instantiation no clause admits is skipped, not an error" {
+    // Phase B.2 specializes every parametric impl of `Totals` for every
+    // concrete `Totals(X)` in the program, boxed or not: `Totals(String)`
+    // (boxing a `Sack`) makes it try `Bag(String)`, which no `Bag` clause's
+    // bound admits. That impl is skipped for String.
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub struct Float {}
+        \\
+        \\pub protocol Totals(member) {
+        \\  fn kind(bag :: Totals(member)) -> String
+        \\}
+        \\
+        \\pub struct Bag(member) {
+        \\  item :: member
+        \\}
+        \\
+        \\pub struct Sack(member) {
+        \\  item :: member
+        \\}
+        \\
+        \\pub impl Totals(member) for Bag(member) {
+        \\  pub fn kind(_bag :: Bag(member)) -> String where member :: Integer {
+        \\    "integer"
+        \\  }
+        \\
+        \\  pub fn kind(_bag :: Bag(member)) -> String where member :: Float {
+        \\    "float"
+        \\  }
+        \\}
+        \\
+        \\pub impl Totals(member) for Sack(member) {
+        \\  pub fn kind(_sack :: Sack(member)) -> String {
+        \\    "sack"
+        \\  }
+        \\}
+        \\
+        \\pub struct Demo {
+        \\  pub fn label(value :: String) -> Totals(String) {
+        \\    %Sack(String){item: value}
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var built = try buildHirForTest(arena.allocator(), source);
+    const result = try monomorphizeForTest(arena.allocator(), &built);
+    for (result.errors) |monomorph_error| std.debug.print("unexpected monomorphize error: {s}\n", .{monomorph_error.message});
+    try std.testing.expectEqual(@as(usize, 0), result.errors.len);
 }
 
 test "structNameMatchesQualifier preserves multi-segment match and no-match semantics" {
@@ -6009,9 +6555,7 @@ test "protocol constraint replacement compares substituted source params" {
         .protocol_name_ids = try buildProtocolNameIndex(alloc, &empty_program, &interner),
         .generic_groups = std.AutoHashMap(u32, *const hir.FunctionGroup).init(alloc),
         .generic_owner_structs = std.AutoHashMap(u32, ?ast.StructName).init(alloc),
-        .specializations = std.AutoHashMap(u64, u32).init(alloc),
-        .specialization_counts = std.AutoHashMap(u32, u32).init(alloc),
-        .new_groups = .empty,
+        .specializations = .{},
         .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(alloc),
         .local_types = std.AutoHashMap(u32, TypeId).init(alloc),
         .errors = .empty,
@@ -6022,9 +6566,7 @@ test "protocol constraint replacement compares substituted source params" {
     defer ctx.protocol_name_ids.deinit(alloc);
     defer ctx.generic_groups.deinit();
     defer ctx.generic_owner_structs.deinit();
-    defer ctx.specializations.deinit();
-    defer ctx.specialization_counts.deinit();
-    defer ctx.new_groups.deinit(alloc);
+    defer ctx.specializations.deinit(alloc);
     defer ctx.call_rewrites.deinit();
     defer ctx.local_types.deinit();
     defer ctx.errors.deinit(alloc);
@@ -6065,9 +6607,7 @@ test "monomorphizer rejects structurally oversized specialization type arguments
         .protocol_name_ids = try buildProtocolNameIndex(alloc, &empty_program, &interner),
         .generic_groups = std.AutoHashMap(u32, *const hir.FunctionGroup).init(alloc),
         .generic_owner_structs = std.AutoHashMap(u32, ?ast.StructName).init(alloc),
-        .specializations = std.AutoHashMap(u64, u32).init(alloc),
-        .specialization_counts = std.AutoHashMap(u32, u32).init(alloc),
-        .new_groups = .empty,
+        .specializations = .{},
         .call_rewrites = std.AutoHashMap(u64, CallRewrite).init(alloc),
         .local_types = std.AutoHashMap(u32, TypeId).init(alloc),
         .errors = .empty,
@@ -6075,9 +6615,7 @@ test "monomorphizer rejects structurally oversized specialization type arguments
     defer ctx.protocol_name_ids.deinit(alloc);
     defer ctx.generic_groups.deinit();
     defer ctx.generic_owner_structs.deinit();
-    defer ctx.specializations.deinit();
-    defer ctx.specialization_counts.deinit();
-    defer ctx.new_groups.deinit(alloc);
+    defer ctx.specializations.deinit(alloc);
     defer ctx.call_rewrites.deinit();
     defer ctx.local_types.deinit();
     defer ctx.errors.deinit(alloc);
@@ -6156,7 +6694,9 @@ test "monomorphizer reports oversized generic signatures during discovery" {
     };
 
     var next_group_id: u32 = 18;
-    const result = try monomorphize(alloc, &program, &store, &next_group_id, &interner);
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &program, &store, &next_group_id, &interner, &specializations);
 
     try std.testing.expectEqual(@as(usize, 1), result.errors.len);
     try std.testing.expectEqual(@as(usize, 10), result.errors[0].span.start);
@@ -6257,13 +6797,20 @@ test "generic call scan reports TypeStore.unify graph budget exhaustion" {
     var store = try TypeStore.init(alloc, &interner);
     defer store.deinit();
 
+    // The clause is generic (its second parameter is a type variable), so
+    // the scan unifies the call against it; the cyclic first parameter
+    // exhausts the type-graph budget there. A clause with no type variable
+    // is left alone before any unification.
     const param_type = try cyclicListType(&store, alloc);
     const arg_type = try cyclicListType(&store, alloc);
+    const variable_param_type = try store.freshVar();
     const span = ast.SourceSpan{ .start = 81, .end = 82 };
 
     const arg_expr = try testExpr(alloc, .nil_lit, arg_type, span);
-    const args = try alloc.alloc(hir.CallArg, 1);
+    const variable_arg_expr = try testExpr(alloc, .nil_lit, TypeStore.I64, span);
+    const args = try alloc.alloc(hir.CallArg, 2);
     args[0] = .{ .expr = arg_expr };
+    args[1] = .{ .expr = variable_arg_expr };
     const call_expr = try testExpr(alloc, .{ .call = .{
         .target = .{ .direct = .{ .function_group_id = 41 } },
         .args = args,
@@ -6273,11 +6820,17 @@ test "generic call scan reports TypeStore.unify graph budget exhaustion" {
     const decision = try alloc.create(hir.Decision);
     decision.* = .{ .success = .{ .bindings = &.{}, .body_index = 0 } };
     const body = try emptyBlock(alloc);
-    const params = try alloc.alloc(hir.TypedParam, 1);
+    const params = try alloc.alloc(hir.TypedParam, 2);
     params[0] = .{
         .binding_id = null,
         .name = null,
         .type_id = param_type,
+        .pattern = null,
+    };
+    params[1] = .{
+        .binding_id = null,
+        .name = null,
+        .type_id = variable_param_type,
         .pattern = null,
     };
     const clauses = try alloc.alloc(hir.Clause, 1);
@@ -6294,7 +6847,7 @@ test "generic call scan reports TypeStore.unify graph budget exhaustion" {
         .id = 41,
         .scope_id = 0,
         .name = function_name,
-        .arity = 1,
+        .arity = 2,
         .clauses = clauses,
         .fallback_parent = null,
     };
@@ -6517,7 +7070,9 @@ test "monomorphizer reports deep clone budget failure with generic context" {
     };
 
     var next_group_id: u32 = 3;
-    const result = try monomorphize(alloc, &program, &store, &next_group_id, &interner);
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &program, &store, &next_group_id, &interner, &specializations);
 
     try std.testing.expectEqual(@as(usize, 1), result.errors.len);
     try std.testing.expectEqual(@as(usize, 81), result.errors[0].span.start);
@@ -6601,7 +7156,9 @@ test "monomorphizer specializes generic helper on distinct parametric struct arg
     const hir_program = try builder.buildProgram(&program);
 
     var next_id: u32 = builder.next_group_id;
-    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner));
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner), &specializations);
 
     // `unbox` is specialized once per concrete instantiation of the
     // type variable `t` (the parametric `Box(t)` parameter type
@@ -6673,7 +7230,9 @@ test "monomorphizer dedupes specializations for identical parametric args" {
     const hir_program = try builder.buildProgram(&program);
 
     var next_id: u32 = builder.next_group_id;
-    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner));
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner), &specializations);
 
     var unbox_specializations: usize = 0;
     for (result.program.structs) |demo| {
@@ -6739,7 +7298,9 @@ test "monomorphizer transitively scans concrete protocol-constrained helper clon
     const hir_program = try builder.buildProgram(&desugared);
 
     var next_id: u32 = builder.next_group_id;
-    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner));
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner), &specializations);
 
     var saw_member_next_specialization = false;
     var saw_dispose_and_return_specialization = false;
@@ -6913,7 +7474,9 @@ test "monomorphizer rewrites erased protocol helper with concrete result type" {
     const hir_program = try builder.buildProgram(&desugared);
 
     var next_id: u32 = builder.next_group_id;
-    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner));
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner), &specializations);
 
     var dispose_specialization_id: ?u32 = null;
     var empty_group: ?*const hir.FunctionGroup = null;
@@ -6978,7 +7541,9 @@ test "monomorphizer substitutes field-access type through cloned body" {
     const hir_program = try builder.buildProgram(&program);
 
     var next_id: u32 = builder.next_group_id;
-    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner));
+    var specializations: Specializations = .{};
+    defer specializations.deinit(alloc);
+    const result = try monomorphize(alloc, &hir_program, checker.store, &next_id, @constCast(parser.interner), &specializations);
 
     var int_return_seen = false;
     var string_return_seen = false;

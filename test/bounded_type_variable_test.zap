@@ -1,56 +1,58 @@
-pub struct BoundedOverloads {
-  pub fn show(_value :: width) -> String where width :: Integer {
+pub protocol BoundedTally(member) {
+  fn describe(tally :: BoundedTally(member), item :: member) -> String
+}
+
+pub struct BoundedCounter(member) {
+  seed :: member
+}
+
+pub impl BoundedTally(member) for BoundedCounter(member) {
+  pub fn describe(_tally :: BoundedCounter(member), _item :: member) -> String where member :: Integer {
     "integer"
   }
 
-  pub fn show(_value :: f64) -> String {
+  pub fn describe(_tally :: BoundedCounter(member), _item :: member) -> String where member :: Float {
     "float"
   }
+}
 
-  pub fn weigh(_value :: f64) -> String {
-    "float"
+pub struct BoundedMeters {
+  value :: i64
+}
+
+pub impl Comparator for BoundedMeters {
+  pub fn ==(_left :: BoundedMeters, _right :: count) -> Bool where count :: Integer {
+    true
   }
 
-  pub fn weigh(_value :: width) -> String where width :: Integer {
-    "integer"
+  pub fn ==(left :: BoundedMeters, right :: BoundedMeters) -> Bool {
+    left.value == right.value
   }
 
-  pub fn label(_value :: whole) -> String where whole :: Integer {
-    "integer label"
+  pub fn !=(left :: BoundedMeters, right :: BoundedMeters) -> Bool {
+    left.value != right.value
   }
 
-  pub fn label(_value :: f64) -> String {
-    "float label"
+  pub fn <(left :: BoundedMeters, right :: BoundedMeters) -> Bool {
+    left.value < right.value
   }
 
-  pub fn describe(_value :: t) -> String where t :: Integer {
-    "integer"
+  pub fn >(left :: BoundedMeters, right :: BoundedMeters) -> Bool {
+    left.value > right.value
   }
 
-  pub fn describe(_value :: t) -> String where t :: Float {
-    "float"
+  pub fn <=(left :: BoundedMeters, right :: BoundedMeters) -> Bool {
+    left.value <= right.value
   }
 
-  pub fn describe_bare(value :: f64) -> String {
-    describe(value)
-  }
-
-  pub fn grow(value :: fraction) -> fraction where fraction :: Float {
-    value
-  }
-
-  pub fn grow(value :: whole) -> whole where whole :: Integer {
-    double_whole(value)
-  }
-
-  pub fn double_whole(value :: whole) -> whole where whole :: Integer {
-    value + value
+  pub fn >=(left :: BoundedMeters, right :: BoundedMeters) -> Bool {
+    left.value >= right.value
   }
 }
 
 pub struct BoundedTypeVariableTest {
   use Zest.Case
-  import BoundedOverloads, only: [label: 1]
+  import BoundedTypeVariableTest.Overloads, only: [label: 1]
 
   describe("where bounds on type variables") {
     test("a bounded generic function runs at each integer width it is called with") {
@@ -93,7 +95,7 @@ pub struct BoundedTypeVariableTest {
     }
 
     test("clauses told apart only by their bounds stay distinct") {
-      assert(BoundedOverloads.describe_bare(2.5) == "float")
+      assert(BoundedTypeVariableTest.Overloads.describe_bare(2.5) == "float")
       assert(qualified_describe_float(2.5) == "float")
       assert(qualified_describe_integer(3) == "integer")
     }
@@ -110,6 +112,24 @@ pub struct BoundedTypeVariableTest {
     test("a bounded clause of a mixed family specializes the generic calls in its body") {
       assert(grow_u8(21) == 42)
       assert(grow_f64(2.5) == 2.5)
+    }
+
+    test("a guard chooses among clauses that declare the same bounds") {
+      assert(BoundedTypeVariableTest.Overloads.sign_of(3) == "positive")
+      assert(BoundedTypeVariableTest.Overloads.sign_of(-3) == "not positive")
+      assert(BoundedTypeVariableTest.Overloads.sign_of_small(-8) == "not positive")
+    }
+
+    test("a call through a protocol runs the clause whose bound the argument satisfies") {
+      assert(describe_float(2.5) == "float")
+      assert(describe_integer(3) == "integer")
+    }
+
+    test("an operator reaches a bounded clause of a user impl only for a type its bound admits") {
+      meters = %BoundedMeters{value: 5}
+      assert(meters == 5)
+      assert(meters == %BoundedMeters{value: 5})
+      assert(meters != %BoundedMeters{value: 6})
     }
   }
 
@@ -206,11 +226,11 @@ pub struct BoundedTypeVariableTest {
   }
 
   fn qualified_show_float(value :: f32) -> String {
-    BoundedOverloads.show(value)
+    BoundedTypeVariableTest.Overloads.show(value)
   }
 
   fn qualified_show_integer(value :: u8) -> String {
-    BoundedOverloads.show(value)
+    BoundedTypeVariableTest.Overloads.show(value)
   }
 
   fn imported_label_float(value :: f32) -> String {
@@ -222,26 +242,38 @@ pub struct BoundedTypeVariableTest {
   }
 
   fn qualified_describe_float(value :: f64) -> String {
-    BoundedOverloads.describe(value)
+    BoundedTypeVariableTest.Overloads.describe(value)
   }
 
   fn qualified_describe_integer(value :: u16) -> String {
-    BoundedOverloads.describe(value)
+    BoundedTypeVariableTest.Overloads.describe(value)
   }
 
   fn referenced_show_float(value :: f32) -> String {
-    &BoundedOverloads.show/1(value)
+    &BoundedTypeVariableTest.Overloads.show/1(value)
   }
 
   fn referenced_weigh_float(value :: f32) -> String {
-    &BoundedOverloads.weigh/1(value)
+    &BoundedTypeVariableTest.Overloads.weigh/1(value)
   }
 
   fn grow_u8(value :: u8) -> u8 {
-    BoundedOverloads.grow(value)
+    BoundedTypeVariableTest.Overloads.grow(value)
   }
 
   fn grow_f64(value :: f64) -> f64 {
-    BoundedOverloads.grow(value)
+    BoundedTypeVariableTest.Overloads.grow(value)
+  }
+
+  fn describe_float(value :: f64) -> String {
+    describe_through(%BoundedCounter(f64){seed: value}, value)
+  }
+
+  fn describe_integer(value :: i64) -> String {
+    describe_through(%BoundedCounter(i64){seed: value}, value)
+  }
+
+  fn describe_through(tally :: BoundedTally(member), item :: member) -> String {
+    BoundedTally.describe(tally, item)
   }
 }

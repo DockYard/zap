@@ -248,6 +248,87 @@ fn atomLiteralParamIsTypeDiscriminated(
     return true;
 }
 
+/// A clause of a type-only overload chosen for one call, with the cost and
+/// canonical rank that ordered it, so choices from several groups (default
+/// arities) compare.
+pub const TypeOnlyClauseChoice = struct {
+    clause_index: u32,
+    cost: u32,
+    rank: u32,
+};
+
+/// Choose the clause of type-only overload `group` that a call with
+/// `arg_types` runs, judged on those types: the cheapest clause whose
+/// parameters accept the arguments under one joint substitution and whose
+/// `where` bounds its bindings satisfy; among equal costs the lowest canonical
+/// rank of the parameters an unknown argument meets, then the first clause.
+/// Null when no clause accepts the call. The IR builder re-selects
+/// struct-qualified calls with it, and the monomorphizer selects the calls the
+/// type checker did not.
+pub fn chooseTypeOnlyClause(
+    allocator: std.mem.Allocator,
+    store: *const types_mod.TypeStore,
+    interner: *const ast.StringInterner,
+    group: *const FunctionGroup,
+    arg_types: []const TypeId,
+) types_mod.TypeGraphError!?TypeOnlyClauseChoice {
+    var best: ?TypeOnlyClauseChoice = null;
+    for (group.clauses, 0..) |*clause, clause_index| {
+        const cost = (try typeOnlyClauseMatchCost(allocator, store, interner, clause, arg_types)) orelse continue;
+        const rank = typeOnlyClauseCanonicalRank(store, clause, arg_types);
+        if (best) |current| {
+            if (cost > current.cost or (cost == current.cost and rank >= current.rank)) continue;
+        }
+        best = .{ .clause_index = @intCast(clause_index), .cost = cost, .rank = rank };
+    }
+    return best;
+}
+
+/// The cost of `clause` for a call with `arg_types` -- its leading
+/// parameters; defaults cover the rest -- or null when an argument does not
+/// fit. Every argument matches under ONE substitution, so a generic clause's
+/// variables bind consistently across its parameters (`(Box(t), t)` rejects
+/// `(Box(Tag), String)`, or a concrete sibling clause could never win), and
+/// the clause's `where` bounds must hold for those bindings.
+fn typeOnlyClauseMatchCost(
+    allocator: std.mem.Allocator,
+    store: *const types_mod.TypeStore,
+    interner: *const ast.StringInterner,
+    clause: *const Clause,
+    arg_types: []const TypeId,
+) types_mod.TypeGraphError!?u32 {
+    if (clause.params.len < arg_types.len) return null;
+    var subs = types_mod.SubstitutionMap.init(allocator);
+    defer subs.deinit();
+    var total: u32 = 0;
+    for (arg_types, clause.params[0..arg_types.len]) |arg_type, param| {
+        const cost = (try store.callMatchCostWithSubs(arg_type, param.type_id, &subs)) orelse return null;
+        total +|= cost;
+    }
+    if (clause.bounded_variables.len > 0 and store.violatedTypeBound(clause.bounded_variables, &subs, interner) != null) return null;
+    return total;
+}
+
+/// The canonical rank of the parameters of `clause` that an argument of
+/// unknown type meets (`TypeStore.canonicalTypeRank`).
+fn typeOnlyClauseCanonicalRank(store: *const types_mod.TypeStore, clause: *const Clause, arg_types: []const TypeId) u32 {
+    if (clause.params.len < arg_types.len) return std.math.maxInt(u32);
+    var total: u32 = 0;
+    for (arg_types, clause.params[0..arg_types.len]) |arg_type, param| {
+        if (arg_type != types_mod.TypeStore.UNKNOWN) continue;
+        total +|= store.canonicalTypeRank(param.type_id);
+    }
+    return total;
+}
+
+/// Whether any clause of `group` declares `where` bounds.
+pub fn groupHasTypeBounds(group: *const FunctionGroup) bool {
+    for (group.clauses) |clause| {
+        if (clause.bounded_variables.len > 0) return true;
+    }
+    return false;
+}
+
 /// Whether two clauses bound the same type variables by the same structs.
 fn boundedVariablesAgree(left: []const types_mod.BoundedVariable, right: []const types_mod.BoundedVariable) bool {
     if (left.len != right.len) return false;
@@ -4651,6 +4732,12 @@ pub const HirBuilder = struct {
         const resolved = self.graph.resolveFamilyAllowingDefaults(scope_id, name, arity) orelse return null;
         const family = self.graph.getFamily(resolved.family_id);
         if (family.clauses.items.len == 0) return null;
+        // This selection cannot judge `where` bounds (argument types here may
+        // still be generic), so a family with bounds is never chosen for
+        // here: its call is selected where the argument types are concrete
+        // -- by the monomorphizer or the IR builder (`chooseTypeOnlyClause`)
+        // -- unless the type checker recorded the choice.
+        if (self.graph.familyHasTypeBounds(resolved.family_id)) return null;
 
         // Single-pass overload selection. We track three pieces of state:
         //   `best`     — the current best ResolvedFunctionCall (lowest cost,
@@ -4704,22 +4791,7 @@ pub const HirBuilder = struct {
         const count = @min(call_info.param_types.len, args.len);
         for (args[0..count], call_info.param_types[0..count]) |arg, expected| {
             if (arg.expr.type_id != types_mod.TypeStore.UNKNOWN) continue;
-            const expected_t = self.type_store.getType(expected);
-            const slot: u32 = switch (expected_t) {
-                .int => |int_info| blk: {
-                    const bits = @as(i32, int_info.bits);
-                    const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
-                    const sign_penalty: u32 = if (int_info.signedness == .signed) 0 else 1;
-                    break :blk dist * 2 + sign_penalty;
-                },
-                .float => |float_info| blk: {
-                    const bits = @as(i32, float_info.bits);
-                    const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
-                    break :blk @as(u32, 256) + dist;
-                },
-                else => 1024,
-            };
-            total +|= slot;
+            total +|= self.type_store.canonicalTypeRank(expected);
         }
         return total;
     }
@@ -5678,7 +5750,7 @@ pub const HirBuilder = struct {
 
         const first = decls[0];
         const fallback_span: ast.SourceSpan = if (first.clauses.len > 0) first.clauses[0].meta.span else .{ .start = 0, .end = 0 };
-        return .{
+        const group: FunctionGroup = .{
             .id = group_id,
             .scope_id = scope_id,
             .name = first.name,
@@ -5689,6 +5761,32 @@ pub const HirBuilder = struct {
             .clauses = try clauses.toOwnedSlice(self.allocator),
             .fallback_parent = null,
         };
+        try self.checkBoundedClauseSelection(&group, decls);
+        return group;
+    }
+
+    /// `where` bounds choose a family's clause per call from the argument
+    /// types (`isTypeOnlyOverloadGroup`); a guard, or a pattern checked when
+    /// the function runs, chooses among clauses sharing one signature. A
+    /// family mixes the two only when every clause declares the same bounds,
+    /// so one call's bindings admit all of its clauses or none of them.
+    /// `decls` declared `group`'s clauses, in order.
+    fn checkBoundedClauseSelection(self: *HirBuilder, group: *const FunctionGroup, decls: []const *const ast.FunctionDecl) !void {
+        if (!groupHasTypeBounds(group) or isTypeOnlyOverloadGroup(self.type_store, group)) return;
+        var clause_index: usize = 0;
+        for (decls) |decl| {
+            for (decl.clauses) |*declared_clause| {
+                defer clause_index += 1;
+                if (boundedVariablesAgree(group.clauses[0].bounded_variables, group.clauses[clause_index].bounded_variables)) continue;
+                try self.errors.append(self.allocator, .{
+                    .message = try std.fmt.allocPrint(self.allocator, "clauses of `{s}/{d}` with different `where` bounds cannot be chosen at run time", .{ self.interner.get(group.name), group.arity }),
+                    .span = declared_clause.meta.span,
+                    .label = "this clause does not declare the first clause's bounds on the same type variables, and a guard or a pattern chooses among the clauses when the function runs",
+                    .help = "a call chooses among clauses with different bounds by its argument types alone: give every clause the same bounds on the same type variables, or move the guard or pattern into the clause body",
+                });
+                return;
+            }
+        }
     }
 
     fn buildFunctionGroup(
@@ -5842,7 +5940,7 @@ pub const HirBuilder = struct {
         self.parent_assignment_bindings = saved_parent_bindings;
 
         const fallback_span: ast.SourceSpan = if (func.clauses.len > 0) func.clauses[0].meta.span else .{ .start = 0, .end = 0 };
-        return .{
+        const group: FunctionGroup = .{
             .id = group_id,
             .scope_id = scope_id,
             .name = func.name,
@@ -5853,6 +5951,8 @@ pub const HirBuilder = struct {
             .clauses = try clauses.toOwnedSlice(self.allocator),
             .fallback_parent = fallback_parent,
         };
+        try self.checkBoundedClauseSelection(&group, &.{func});
+        return group;
     }
 
     fn firstExecutableSpan(block: *const Block) ?ast.SourceSpan {
@@ -17472,4 +17572,104 @@ fn pinFreeSwitchDecisionNodes(column_count: u32, kind: PinFreeSwitchLiteralKind)
         &bound_scrutinees,
     );
     return budget.nodes;
+}
+
+/// The HIR builder's errors for `source`, which must type-check cleanly.
+/// Every allocation lives in `alloc`.
+fn hirBuildErrorsForTest(alloc: std.mem.Allocator, source: []const u8) ![]const HirBuilder.Error {
+    const parser = try alloc.create(Parser);
+    parser.* = try Parser.init(alloc, source);
+    const program = try alloc.create(ast.Program);
+    program.* = try parser.parseProgram();
+    const collector = try alloc.create(Collector);
+    collector.* = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(program);
+    const checker = try alloc.create(types_mod.TypeChecker);
+    checker.* = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    try checker.checkProgram(program);
+    try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
+    const builder = try alloc.create(HirBuilder);
+    builder.* = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    _ = try builder.buildProgram(program);
+    return builder.errors.items;
+}
+
+test "where bound: clauses with different bounds cannot also be chosen by a guard" {
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub struct Float {}
+        \\
+        \\pub struct Demo {
+        \\  pub fn sign(_value :: kind) -> String where kind :: Float {
+        \\    "float"
+        \\  }
+        \\
+        \\  pub fn sign(value :: kind) -> String where kind :: Integer if value > 0 {
+        \\    "positive integer"
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const errors = try hirBuildErrorsForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 1), errors.len);
+    try std.testing.expectEqualStrings("clauses of `sign/1` with different `where` bounds cannot be chosen at run time", errors[0].message);
+    // Located at the head of the clause whose bounds differ.
+    const clause_start = std.mem.indexOf(u8, source, "pub fn sign(value").?;
+    const clause_line_end = clause_start + std.mem.indexOfScalar(u8, source[clause_start..], '\n').?;
+    try std.testing.expect(errors[0].span.start >= clause_start and errors[0].span.start < clause_line_end);
+}
+
+test "where bound: clauses with different bounds cannot also be chosen by a pattern" {
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub struct Float {}
+        \\
+        \\pub struct Demo {
+        \\  pub fn first({left, _right} :: {kind, kind}) -> kind where kind :: Integer {
+        \\    left
+        \\  }
+        \\
+        \\  pub fn first({left, _right} :: {kind, kind}) -> kind where kind :: Float {
+        \\    left
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const errors = try hirBuildErrorsForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 1), errors.len);
+    try std.testing.expectEqualStrings("clauses of `first/1` with different `where` bounds cannot be chosen at run time", errors[0].message);
+}
+
+test "where bound: a guard chooses among clauses that declare the same bounds" {
+    const source =
+        \\pub struct Integer {}
+        \\
+        \\pub struct Float {}
+        \\
+        \\pub struct Demo {
+        \\  pub fn sign(value :: whole) -> String where whole :: Integer if value > 0 {
+        \\    "positive"
+        \\  }
+        \\
+        \\  pub fn sign(_value :: whole) -> String where whole :: Integer {
+        \\    "not positive"
+        \\  }
+        \\
+        \\  pub fn show(_value :: whole) -> String where whole :: Integer {
+        \\    "integer"
+        \\  }
+        \\
+        \\  pub fn show(_value :: fraction) -> String where fraction :: Float {
+        \\    "float"
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const errors = try hirBuildErrorsForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), errors.len);
 }

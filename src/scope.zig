@@ -1059,6 +1059,15 @@ pub const ScopeGraph = struct {
         return &self.families.items[id];
     }
 
+    /// Whether any clause of family `id` declares `where` bounds.
+    pub fn familyHasTypeBounds(self: *const ScopeGraph, id: FunctionFamilyId) bool {
+        for (self.getFamily(id).clauses.items) |clause_ref| {
+            if (clause_ref.clause_index >= clause_ref.decl.clauses.len) continue;
+            if (clause_ref.decl.clauses[clause_ref.clause_index].type_bounds.len > 0) return true;
+        }
+        return false;
+    }
+
     pub fn getFamilyMut(self: *ScopeGraph, id: FunctionFamilyId) *FunctionFamily {
         return &self.families.items[id];
     }

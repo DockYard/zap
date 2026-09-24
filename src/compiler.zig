@@ -5232,7 +5232,9 @@ const Pipeline = struct {
         type_store: *zap.types.TypeStore,
         next_group_id: *u32,
     ) CompileError!zap.hir.Program {
-        const result = zap.monomorphize.monomorphize(self.alloc, hir_program, type_store, next_group_id, self.ctx.interner) catch |err| switch (err) {
+        var specializations: zap.monomorphize.Specializations = .{};
+        defer specializations.deinit(self.alloc);
+        const result = zap.monomorphize.monomorphize(self.alloc, hir_program, type_store, next_group_id, self.ctx.interner, &specializations) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
         };
         if (result.errors.len > 0) {
@@ -5781,7 +5783,12 @@ fn stagedMacroExpandAndDesugar(
     shared_store.* = try zap.types.TypeStore.init(alloc, interner);
 
     var hir_results: std.ArrayListUnmanaged(StructHirResult) = .empty;
+    // The next function group id, shared by every struct's HIR build and the
+    // staged monomorphization runs, whose specializations stay in
+    // `staged_specializations` for the whole staged compilation.
     var group_id_offset: u32 = 0;
+    var staged_specializations: zap.monomorphize.Specializations = .{};
+    defer staged_specializations.deinit(alloc);
     // Shared monotonic closure counter for the WHOLE staged compilation, so
     // synthesized `__closure_N` names stay globally unique across every
     // per-struct pass + the top-level program (no cross-file collisions).
@@ -5830,7 +5837,8 @@ fn stagedMacroExpandAndDesugar(
             collector,
             diag_engine,
             shared_store,
-            group_id_offset,
+            &group_id_offset,
+            &staged_specializations,
         );
         const rebuild_ms = staged_timer.lapMs();
         if (profilingEnabled() and (expand_ms + hir_ms + rebuild_ms) >= 100) {
@@ -5943,7 +5951,12 @@ fn stagedMacroExpandAndDesugarCached(
     shared_store.* = try zap.types.TypeStore.init(alloc, interner);
 
     var hir_results: std.ArrayListUnmanaged(StructHirResult) = .empty;
+    // The next function group id, shared by every struct's HIR build and the
+    // staged monomorphization runs, whose specializations stay in
+    // `staged_specializations` for the whole staged compilation.
     var group_id_offset: u32 = 0;
+    var staged_specializations: zap.monomorphize.Specializations = .{};
+    defer staged_specializations.deinit(alloc);
     var staged_ir_dirty = false;
     // Shared monotonic closure counter for the WHOLE cached staged
     // compilation, so freshly re-expanded structs + the top-level program
@@ -5966,7 +5979,8 @@ fn stagedMacroExpandAndDesugarCached(
                 collector,
                 diag_engine,
                 shared_store,
-                group_id_offset,
+                &group_id_offset,
+                &staged_specializations,
             );
             rebuild_ms = staged_timer.lapMs();
             staged_ir_dirty = false;
@@ -6022,7 +6036,8 @@ fn stagedMacroExpandAndDesugarCached(
             collector,
             diag_engine,
             shared_store,
-            group_id_offset,
+            &group_id_offset,
+            &staged_specializations,
         );
         staged_ir_dirty = false;
     }
@@ -6799,7 +6814,8 @@ fn rebuildStagedIr(
     collector: *zap.Collector,
     diag_engine: *zap.DiagnosticEngine,
     shared_store: *zap.types.TypeStore,
-    group_id_offset: u32,
+    next_group_id: *u32,
+    specializations: *zap.monomorphize.Specializations,
 ) CompileError!ir.Program {
     var all_hir_structs: std.ArrayListUnmanaged(zap.hir.Struct) = .empty;
     var all_hir_top_fns: std.ArrayListUnmanaged(zap.hir.FunctionGroup) = .empty;
@@ -6827,8 +6843,11 @@ fn rebuildStagedIr(
         .impls = all_hir_impls.toOwnedSlice(alloc) catch return error.OutOfMemory,
     };
 
-    var mono_next = group_id_offset;
-    const mono_result = zap.monomorphize.monomorphize(alloc, &combined_hir, shared_store, &mono_next, interner) catch |err| switch (err) {
+    // The per-struct HIR is monomorphized again after every later struct, and
+    // a run rewrites its calls in place: `specializations` carries the
+    // specializations those calls now target into every later run, and
+    // `next_group_id` hands the ids after them to the next struct's groups.
+    const mono_result = zap.monomorphize.monomorphize(alloc, &combined_hir, shared_store, next_group_id, interner, specializations) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
     };
     if (mono_result.errors.len > 0) {

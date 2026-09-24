@@ -1279,6 +1279,26 @@ pub const TypeStore = struct {
         return std.mem.eql(u8, represented, interner.get(struct_name));
     }
 
+    /// How far `type_id` is from the canonical numeric type an argument of
+    /// unknown type is taken to be (`i64`, then `f64`): the tie-break among
+    /// equally cheap overload clauses, lower first.
+    pub fn canonicalTypeRank(self: *const TypeStore, type_id: TypeId) u32 {
+        return switch (self.getType(type_id)) {
+            .int => |int_info| blk: {
+                const bits = @as(i32, int_info.bits);
+                const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
+                const sign_penalty: u32 = if (int_info.signedness == .signed) 0 else 1;
+                break :blk dist * 2 + sign_penalty;
+            },
+            .float => |float_info| blk: {
+                const bits = @as(i32, float_info.bits);
+                const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
+                break :blk @as(u32, 256) + dist;
+            },
+            else => 1024,
+        };
+    }
+
     /// Whether unifying `type_id` against a type binds `variable`: the
     /// variable occurs in `type_id` somewhere other than inside a protocol
     /// constraint's type parameters, which unification never binds.
@@ -4732,14 +4752,22 @@ pub const TypeChecker = struct {
         return bounded_variables.toOwnedSlice(self.allocator);
     }
 
+    /// An annotated parameter of the clause being checked, with its type.
+    const AnnotatedParam = struct {
+        param: *const ast.Param,
+        type_id: TypeId,
+    };
+
     /// Validate the `where` bounds of the clause being checked and record
     /// them on its own, RIGID type variables (populated into `type_var_scope`
     /// by its parameter and return types). Reports a bound that names no type
     /// variable of the clause, names no struct, bounds a variable a second
-    /// time, or bounds a variable none of `param_types` binds -- one reached
-    /// only through a protocol constraint or the return type, which no call
-    /// could check.
-    fn checkClauseTypeBounds(self: *TypeChecker, clause: *const ast.FunctionClause, param_types: []const TypeId) !void {
+    /// time, or bounds a variable none of `params` binds -- one reached only
+    /// through a protocol constraint or the return type, which no call could
+    /// check -- and a default on a parameter whose type uses a bounded
+    /// variable: a bound is checked against the arguments a call passes, and
+    /// a default is not one.
+    fn checkClauseTypeBounds(self: *TypeChecker, clause: *const ast.FunctionClause, params: []const AnnotatedParam) !void {
         for (clause.type_bounds, 0..) |*bound, index| {
             const variable_name = self.interner.get(bound.variable);
             const is_type_variable = if (self.type_var_scope.get(variable_name)) |variable_type|
@@ -4785,8 +4813,8 @@ pub const TypeChecker = struct {
                 .struct_name = resolved.struct_name,
                 .rigid = true,
             });
-            const bound_by_parameter = for (param_types) |param_type| {
-                if (try self.store.bindsTypeVariable(param_type, resolved.variable)) break true;
+            const bound_by_parameter = for (params) |annotated| {
+                if (try self.store.bindsTypeVariable(annotated.type_id, resolved.variable)) break true;
             } else false;
             if (!bound_by_parameter) {
                 const struct_text = try bound.bound.joinedWith(self.allocator, self.interner, ".");
@@ -4796,6 +4824,16 @@ pub const TypeChecker = struct {
                     bound.meta.span,
                     "a call gives a type variable its type through the parameters that use it",
                     "bound a type variable a parameter's type uses directly; a protocol constraint such as `Enumerable(element)` does not bind its type parameters",
+                );
+            }
+            for (params) |annotated| {
+                const default = annotated.param.default orelse continue;
+                if (!(try self.store.bindsTypeVariable(annotated.type_id, resolved.variable))) continue;
+                try self.addRichError(
+                    try std.fmt.allocPrint(self.allocator, "a parameter whose type uses `{s}` cannot have a default value", .{variable_name}),
+                    default.getMeta().span,
+                    try std.fmt.allocPrint(self.allocator, "`where {s} :: {s}` is checked against the arguments a call passes, and a default is not one", .{ variable_name, self.interner.get(resolved.struct_name) }),
+                    "remove the default, or give the parameter a concrete type",
                 );
             }
         }
@@ -5091,27 +5129,9 @@ pub const TypeChecker = struct {
         const count = @min(signature.params.len, arg_types.len);
         for (arg_types[0..count], signature.params[0..count]) |arg_type, expected| {
             if (arg_type != TypeStore.UNKNOWN) continue;
-            total +|= self.canonicalTypeRank(expected);
+            total +|= self.store.canonicalTypeRank(expected);
         }
         return total;
-    }
-
-    fn canonicalTypeRank(self: *const TypeChecker, type_id: TypeId) u32 {
-        const typ = self.store.getType(type_id);
-        return switch (typ) {
-            .int => |int_info| blk: {
-                const bits = @as(i32, int_info.bits);
-                const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
-                const sign_penalty: u32 = if (int_info.signedness == .signed) 0 else 1;
-                break :blk dist * 2 + sign_penalty;
-            },
-            .float => |float_info| blk: {
-                const bits = @as(i32, float_info.bits);
-                const dist: u32 = @intCast(if (bits >= 64) bits - 64 else 64 - bits);
-                break :blk @as(u32, 256) + dist;
-            },
-            else => 1024,
-        };
     }
 
     /// Score one argument against one parameter, rejecting a match that pins
@@ -5277,18 +5297,14 @@ pub const TypeChecker = struct {
         arity: u32,
         span: ast.SourceSpan,
     ) !bool {
-        for (self.graph.getFamily(family_id).clauses.items) |clause_ref| {
-            if (clause_ref.clause_index >= clause_ref.decl.clauses.len) continue;
-            if (clause_ref.decl.clauses[clause_ref.clause_index].type_bounds.len == 0) continue;
-            try self.addRichError(
-                try std.fmt.allocPrint(self.allocator, "`{s}/{d}` has `where` bounds and cannot be used as a function value", .{ self.interner.get(name), arity }),
-                span,
-                "a function value's type cannot carry a `where` bound",
-                "call the function directly, or pass an anonymous function with concrete parameter types that calls it",
-            );
-            return true;
-        }
-        return false;
+        if (!self.graph.familyHasTypeBounds(family_id)) return false;
+        try self.addRichError(
+            try std.fmt.allocPrint(self.allocator, "`{s}/{d}` has `where` bounds and cannot be used as a function value", .{ self.interner.get(name), arity }),
+            span,
+            "a function value's type cannot carry a `where` bound",
+            "call the function directly, or pass an anonymous function with concrete parameter types that calls it",
+        );
+        return true;
     }
 
     fn resolveFunctionValueSignature(self: *TypeChecker, scope_id: scope_mod.ScopeId, name: ast.StringId, span: ast.SourceSpan) !?FunctionSignature {
@@ -9849,16 +9865,17 @@ pub const TypeChecker = struct {
         // `__state` type for protocol dispatch on `Enumerable.next(__state)`.
         const inferred_sig = self.store.inferred_signatures.get(func.name);
 
-        // The annotated parameter types, for the `where` bounds' check that a
-        // parameter binds each bounded variable.
-        var annotated_param_types: std.ArrayList(TypeId) = .empty;
-        defer annotated_param_types.deinit(self.allocator);
+        // The annotated parameters with their types, for the `where` bounds'
+        // checks: a parameter binds each bounded variable, and none of those
+        // parameters has a default.
+        var annotated_params: std.ArrayList(AnnotatedParam) = .empty;
+        defer annotated_params.deinit(self.allocator);
 
         // Resolve parameter types and populate bindings
         for (clause.params, 0..) |param, param_idx| {
             if (param.type_annotation) |ta| {
                 var param_type = try self.resolveTypeExpr(ta);
-                try annotated_param_types.append(self.allocator, param_type);
+                try annotated_params.append(self.allocator, .{ .param = &clause.params[param_idx], .type_id = param_type });
                 // #201 — make a higher-order closure parameter that the
                 // body INVOKES effect-polymorphic. Its declared closure
                 // type acquires a fresh effect variable so it is treated
@@ -9975,7 +9992,7 @@ pub const TypeChecker = struct {
         // The parameter and return types have introduced the clause's type
         // variables, so its `where` bounds resolve now onto those RIGID
         // variables, which every use in the body (closures included) carries.
-        try self.checkClauseTypeBounds(clause, annotated_param_types.items);
+        try self.checkClauseTypeBounds(clause, annotated_params.items);
 
         // Check refinement is Bool
         if (clause.refinement) |ref| {
@@ -19639,6 +19656,21 @@ test "where bound: a variable no parameter binds cannot be bounded" {
         \\}
     );
     try expectTypeErrorForTest(checker, "no parameter binds `element`");
+}
+
+test "where bound: a parameter of a bounded type cannot have a default value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn pad(value :: i64, _fill :: width = 2) -> i64 where width :: Integer {
+        \\    value
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "cannot have a default value");
 }
 
 test "type check top-level main rejects non-exit-code return type" {
