@@ -8342,31 +8342,10 @@ pub const ZirDriver = struct {
                 // resolved target (e.g. `add(5)` -> `S__add__2`).
                 const resolved_call_name: []const u8 = cn.name;
                 if (self.program) |prog| {
-                    for (prog.functions) |func| {
+                    for (prog.functions) |*func| {
                         if (func.defaults.len == 0) continue;
                         if (!std.mem.eql(u8, func.name, cn.name)) continue;
-                        const full_arity = func.params.len;
-                        if (args.items.len >= full_arity) break;
-                        const first_default_idx = full_arity - func.defaults.len;
-                        // Every non-default parameter must be supplied; a call
-                        // arriving with fewer args than the first defaulted
-                        // position is an under-supply the front end should never
-                        // produce. Surface it rather than left-shifting the
-                        // defaults into the wrong parameter slots.
-                        if (args.items.len < first_default_idx) return error.EmitFailed;
-                        var pi = args.items.len;
-                        while (pi < full_arity) : (pi += 1) {
-                            const di = pi - first_default_idx;
-                            const default_ref: u32 = switch (func.defaults[di]) {
-                                .int => |v| zir_builder_emit_int(self.handle, v),
-                                .float => |v| zir_builder_emit_float(self.handle, v),
-                                .string => |v| zir_builder_emit_str(self.handle, v.ptr, @intCast(v.len)),
-                                .bool_val => |v| zir_builder_emit_bool(self.handle, v),
-                                .nil => @intFromEnum(Zir.Inst.Ref.null_value),
-                            };
-                            if (default_ref == error_ref) return error.EmitFailed;
-                            try args.append(self.allocator, default_ref);
-                        }
+                        try self.appendDefaultArguments(func, &args);
                         break;
                     }
                 }
@@ -9117,6 +9096,7 @@ pub const ZirDriver = struct {
 
                         {
                             const target_func = selected_func orelse self.findFunctionById(cd.function);
+                            if (target_func) |function| try self.appendDefaultArguments(&function, &args);
                             const target_struct = if (target_func) |tf| tf.struct_name else null;
                             const is_cross = xmod: {
                                 if (target_struct == null and self.current_emit_struct == null) break :xmod false;
@@ -12118,6 +12098,33 @@ pub const ZirDriver = struct {
     /// Emit a repeat instruction (jump back to loop header).
     fn emitRepeat(self: *ZirDriver) BuildError!void {
         if (zir_builder_emit_repeat(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// Append the default value of every parameter of `function` a call
+    /// leaves out -- the trailing ones past `args` -- emitting each default
+    /// BEFORE the call (so it does not interfere with addCall's instruction
+    /// prediction). A call already supplying every parameter is unchanged.
+    fn appendDefaultArguments(self: *ZirDriver, function: *const ir.Function, args: *std.ArrayListUnmanaged(u32)) BuildError!void {
+        const full_arity = function.params.len;
+        if (args.items.len >= full_arity or function.defaults.len == 0) return;
+        const first_default_idx = full_arity - function.defaults.len;
+        // Every non-default parameter must be supplied; a call arriving with
+        // fewer args than the first defaulted position is an under-supply the
+        // front end should never produce. Surface it rather than left-shifting
+        // the defaults into the wrong parameter slots.
+        if (args.items.len < first_default_idx) return error.EmitFailed;
+        var parameter_index = args.items.len;
+        while (parameter_index < full_arity) : (parameter_index += 1) {
+            const default_ref: u32 = switch (function.defaults[parameter_index - first_default_idx]) {
+                .int => |v| zir_builder_emit_int(self.handle, v),
+                .float => |v| zir_builder_emit_float(self.handle, v),
+                .string => |v| zir_builder_emit_str(self.handle, v.ptr, @intCast(v.len)),
+                .bool_val => |v| zir_builder_emit_bool(self.handle, v),
+                .nil => @intFromEnum(Zir.Inst.Ref.null_value),
+            };
+            if (default_ref == error_ref) return error.EmitFailed;
+            try args.append(self.allocator, default_ref);
+        }
     }
 
     /// Call the function `name` (the one being emitted, or another

@@ -7858,8 +7858,12 @@ pub const HirBuilder = struct {
                         }
                     }
                     const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
-                    if (self.graph.resolveFamily(scope_id, vr.name, @intCast(call.args.len))) |family_id| {
-                        if (self.family_to_group.get(family_id)) |group_id| {
+                    // A local call may leave trailing defaulted arguments out;
+                    // it still calls its family's group directly (the backend
+                    // fills the defaults), so the monomorphizer specializes it
+                    // like any other call.
+                    if (self.graph.resolveFamilyAllowingDefaults(scope_id, vr.name, @intCast(call.args.len))) |resolved| {
+                        if (self.family_to_group.get(resolved.family_id)) |group_id| {
                             selected_call_info = try self.selectedCallInScope(scope_id, vr.name, @intCast(call.args.len), expr, args.items);
                             break :blk .{ .direct = .{ .function_group_id = group_id, .clause_index = if (selected_call_info) |info| info.clause_index else null } };
                         }
@@ -9536,6 +9540,25 @@ pub const HirBuilder = struct {
         return never_typed;
     }
 
+    /// An error-pipe step after the first omits its piped-in first argument,
+    /// so resolving its callee at the call's own arity can find another
+    /// family -- a shorter `f/n`, or a longer one through its defaults. The IR
+    /// resolves each such step by name at its piped arity
+    /// (`formatErrorPipeCallName`), so a local step whose call resolved to a
+    /// group directly keeps a named target instead.
+    fn pipeStepCalledByName(self: *HirBuilder, built_expr: *const Expr, step: *const ast.Expr) !*const Expr {
+        if (built_expr.kind != .call or built_expr.kind.call.target != .direct) return built_expr;
+        if (step.* != .call or step.call.callee.* != .var_ref) return built_expr;
+        var named_call = built_expr.kind.call;
+        named_call.target = .{ .named = .{
+            .struct_name = null,
+            .name = self.interner.get(step.call.callee.var_ref.name),
+        } };
+        var named_expr = built_expr.*;
+        named_expr.kind = .{ .call = named_call };
+        return try self.create(Expr, named_expr);
+    }
+
     /// Build an error pipe expression: chain ~> handler
     /// Flattens the pipe chain, builds each step, detects which return tagged
     /// unions, and produces an ErrorPipeHir that the IR builder lowers to
@@ -9560,8 +9583,9 @@ pub const HirBuilder = struct {
         // Step 0 is the base call. Steps 1+ are pipe rhs (need lhs piped in as first arg).
         var hir_steps: std.ArrayList(ErrorPipeStep) = .empty;
         errdefer hir_steps.deinit(self.allocator);
-        for (ast_steps.items) |step| {
-            const hir_expr = try self.buildExpr(step);
+        for (ast_steps.items, 0..) |step, step_index| {
+            const built_expr = try self.buildExpr(step);
+            const hir_expr = if (step_index == 0) built_expr else try self.pipeStepCalledByName(built_expr, step);
             // Check if this step calls a multi-clause function (needs __try variant)
             const is_dispatched = blk: {
                 if (step.* == .call) {

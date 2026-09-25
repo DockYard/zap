@@ -6262,6 +6262,28 @@ pub const IrBuilder = struct {
         return .{ .start = 0, .end = 0 };
     }
 
+    /// Report a direct call that reaches a clause whose `where` bounds no
+    /// specialization judged. The monomorphizer rewrites every call into a
+    /// bounded family to a specialization, or reports it, and the IR never
+    /// builds such a clause (`isGenericHirClause`); a call still aimed at one
+    /// from a function the IR builds escaped both, and would name a function
+    /// that does not exist.
+    fn reportCallToUnjudgedBounds(self: *IrBuilder, group_id: FunctionId, clause_index: ?u32, span: ast.SourceSpan) !void {
+        // The per-struct pipelines lower one struct at a time; a callee in
+        // another struct is found in the whole-program view.
+        const group = findHirFunctionGroupById(self.current_hir_program, group_id) orelse
+            findHirFunctionGroupById(self.known_name_program, group_id) orelse
+            return;
+        if (group.clauses.len == 0) return;
+        const index: usize = if (clause_index) |selected| selected else 0;
+        if (index >= group.clauses.len or group.clauses[index].bounded_variables.len == 0) return;
+        try self.errors.append(self.allocator, .{
+            .message = "this call was never specialized, so the `where` bounds of the function it calls were never checked",
+            .span = span,
+            .help = "this is a compiler bug: every call into a function with `where` bounds must be specialized for its argument types",
+        });
+    }
+
     fn reportPatternMatrixBudgetExceeded(
         self: *IrBuilder,
         context: PatternMatrixDiagnosticContext,
@@ -6473,13 +6495,18 @@ pub const IrBuilder = struct {
     }
 
     fn hirFunctionGroupById(self: *const IrBuilder, group_id: FunctionId) ?*const hir_mod.FunctionGroup {
-        const program = self.current_hir_program orelse return null;
-        for (program.structs) |*struct_info| {
+        return findHirFunctionGroupById(self.current_hir_program, group_id);
+    }
+
+    /// The function group `group_id` names in `program`, if any.
+    fn findHirFunctionGroupById(program: ?*const hir_mod.Program, group_id: FunctionId) ?*const hir_mod.FunctionGroup {
+        const searched_program = program orelse return null;
+        for (searched_program.structs) |*struct_info| {
             for (struct_info.functions) |*function_group| {
                 if (function_group.id == group_id) return function_group;
             }
         }
-        for (program.top_functions) |*function_group| {
+        for (searched_program.top_functions) |*function_group| {
             if (function_group.id == group_id) return function_group;
         }
         return null;
@@ -20182,6 +20209,7 @@ pub const IrBuilder = struct {
 
                 switch (call.target) {
                     .direct => |dc| {
+                        try self.reportCallToUnjudgedBounds(dc.function_group_id, dc.clause_index, expr.span);
                         const lowered_args = try args.toOwnedSlice(self.allocator);
                         const lowered_modes = try arg_modes.toOwnedSlice(self.allocator);
                         try self.current_instrs.append(self.allocator, .{

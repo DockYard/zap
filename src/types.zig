@@ -10146,6 +10146,20 @@ pub const TypeChecker = struct {
                 return value_type;
             },
             .function_decl => |func| {
+                // Only a struct's functions are specialized per call, and a
+                // bound is judged by that specialization: like an anonymous
+                // function, a function declared inside another cannot declare
+                // `where` bounds.
+                for (func.clauses) |clause| {
+                    if (clause.type_bounds.len == 0) continue;
+                    try self.addRichError(
+                        "a local function cannot declare `where` bounds",
+                        clause.type_bounds[0].meta.span,
+                        "a bound is judged where a call specializes the function, and a local function is not specialized per call",
+                        "declare the function on the struct, or use concrete parameter types",
+                    );
+                    return TypeStore.ERROR;
+                }
                 try self.checkFunctionDecl(func);
                 return TypeStore.NIL;
             },
@@ -19229,6 +19243,25 @@ fn expectTypeErrorForTest(checker: *const TypeChecker, expected_fragment: []cons
     std.debug.print("expected a diagnostic containing \"{s}\", got:\n", .{expected_fragment});
     for (checker.errors.items) |diagnostic| std.debug.print("  {s}\n", .{diagnostic.message});
     return error.TestExpectedDiagnostic;
+}
+
+test "where bound: a local function cannot declare bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const checker = try typeCheckSourceForTest(arena.allocator(),
+        \\pub struct Integer {}
+        \\
+        \\pub struct Test {
+        \\  pub fn run(value :: i64) -> String {
+        \\    fn describe(_value :: width) -> String where width :: Integer {
+        \\      "integer"
+        \\    }
+        \\
+        \\    describe(value)
+        \\  }
+        \\}
+    );
+    try expectTypeErrorForTest(checker, "a local function cannot declare `where` bounds");
 }
 
 test "where bound: a bounded type variable binds any integer width" {

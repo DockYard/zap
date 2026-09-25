@@ -305,32 +305,17 @@ pub fn monomorphize(
     for (program.structs, 0..) |mod, mod_idx| {
         ctx.current_scan_struct_idx = mod_idx;
         for (mod.functions) |*group| {
-            for (group.clauses) |clause| {
-                ctx.current_scan_params = clause.params;
-                ctx.local_types.clearRetainingCapacity();
-                try ctx.scanBlock(clause.body);
-                ctx.current_scan_params = null;
-            }
+            for (group.clauses) |clause| try ctx.scanClause(clause);
         }
     }
     ctx.current_scan_struct_idx = null;
     for (program.top_functions) |*group| {
-        for (group.clauses) |clause| {
-            ctx.current_scan_params = clause.params;
-            ctx.local_types.clearRetainingCapacity();
-            try ctx.scanBlock(clause.body);
-            ctx.current_scan_params = null;
-        }
+        for (group.clauses) |clause| try ctx.scanClause(clause);
     }
 
     // Transitive scan: rescan newly created specializations until fixpoint.
     // Each specialization may contain calls to other generic functions that
     // also need specialization (e.g. Enum.take → List.take).
-    // Skip specializations that are still generic (contain type vars) — they
-    // came from scanning generic function bodies before the skip was added
-    // or from partial unifications, and their bodies would just create more
-    // bogus generic specializations.
-    // Transitive scan: rescan newly created specializations until fixpoint.
     {
         var scan_start: usize = 0;
         while (scan_start < ctx.specializations.groups.items.len) {
@@ -341,12 +326,7 @@ pub fn monomorphize(
             defer entries_to_scan.deinit(allocator);
             for (entries_to_scan.items) |entry| {
                 ctx.current_scan_struct_idx = entry.target_struct_idx;
-                for (entry.group.clauses) |clause| {
-                    ctx.current_scan_params = clause.params;
-                    ctx.local_types.clearRetainingCapacity();
-                    try ctx.scanBlock(clause.body);
-                    ctx.current_scan_params = null;
-                }
+                for (entry.group.clauses) |clause| try ctx.scanClause(clause);
             }
             scan_start = scan_end;
         }
@@ -392,12 +372,7 @@ pub fn monomorphize(
             defer entries_to_scan.deinit(allocator);
             for (entries_to_scan.items) |entry| {
                 ctx.current_scan_struct_idx = entry.target_struct_idx;
-                for (entry.group.clauses) |clause| {
-                    ctx.current_scan_params = clause.params;
-                    ctx.local_types.clearRetainingCapacity();
-                    try ctx.scanBlock(clause.body);
-                    ctx.current_scan_params = null;
-                }
+                for (entry.group.clauses) |clause| try ctx.scanClause(clause);
             }
             scan_start = scan_end;
         }
@@ -464,15 +439,11 @@ pub fn monomorphize(
     // Phase D: Rewrite call sites in all expressions (structs + top functions)
     for (new_structs.items) |*mod| {
         for (mod.functions) |*group| {
-            for (group.clauses) |clause| {
-                try ctx.rewriteBlock(clause.body);
-            }
+            for (group.clauses) |clause| try ctx.rewriteClause(clause);
         }
     }
     for (new_top_fns.items) |*group| {
-        for (group.clauses) |clause| {
-            try ctx.rewriteBlock(clause.body);
-        }
+        for (group.clauses) |clause| try ctx.rewriteClause(clause);
     }
 
     return .{
@@ -993,19 +964,19 @@ const MonomorphContext = struct {
         return true;
     }
 
+    /// The specializations of `entries` to scan, copied: scanning appends
+    /// specializations, which can reallocate the list `entries` points into.
+    /// A specialization that stays generic in a variable the call left
+    /// unbound (an argument of unknown type) is scanned too: its calls that
+    /// ARE concrete are specialized like any others, and the ones that still
+    /// carry the free variable wait, as in a generic original's body.
     fn collectTransitiveScanEntries(
         self: *MonomorphContext,
         entries: []const NewGroupEntry,
     ) error{OutOfMemory}!std.ArrayListUnmanaged(NewGroupEntry) {
         var entries_to_scan: std.ArrayListUnmanaged(NewGroupEntry) = .empty;
         errdefer entries_to_scan.deinit(self.allocator);
-
-        for (entries) |entry| {
-            if (!try self.isGenericGroup(&entry.group)) {
-                try entries_to_scan.append(self.allocator, entry);
-            }
-        }
-
+        try entries_to_scan.appendSlice(self.allocator, entries);
         return entries_to_scan;
     }
 
@@ -2530,6 +2501,7 @@ const MonomorphContext = struct {
 
     fn resolveNamedCall(self: *const MonomorphContext, nc: hir.NamedCall, arity: u32) Allocator.Error!?u32 {
         const target_struct = nc.struct_name orelse return null;
+        var defaults_covered_group_id: ?u32 = null;
         for (self.program.structs) |mod| {
             // Check if this struct's name matches the target. The qualifier may
             // be the bare last segment, the `_`-joined form (the HIR builder's
@@ -2537,15 +2509,20 @@ const MonomorphContext = struct {
             // canonical dotted form — match all three for multi-segment user
             // structs (e.g. `Zap.CombinatorFactory`).
             if (!try self.structNameMatchesQualifier(mod.name, target_struct)) continue;
-            // Search for the function by name and arity
+            // Search for the function by name and arity: the family of the
+            // call's own arity, else one whose trailing parameters the call
+            // leaves to their defaults (the resolution the ZIR backend fills
+            // defaults for, audit zirb-2--02).
             for (mod.functions) |*group| {
                 const group_name = self.interner.get(group.name);
-                if (std.mem.eql(u8, group_name, nc.name) and group.arity == arity) {
-                    return group.id;
+                if (!std.mem.eql(u8, group_name, nc.name)) continue;
+                if (group.arity == arity) return group.id;
+                if (defaults_covered_group_id == null and groupDefaultsParamsFrom(group, arity)) {
+                    defaults_covered_group_id = group.id;
                 }
             }
         }
-        return null;
+        return defaults_covered_group_id;
     }
 
     /// The clause of bounded type-only overload `group` that a call the type
@@ -2701,6 +2678,16 @@ const MonomorphContext = struct {
         return target;
     }
 
+    /// Scan one clause for calls to specialize: its guard, then its body, with
+    /// its parameters in scope. A call in a guard is a call like any other.
+    fn scanClause(self: *MonomorphContext, clause: hir.Clause) error{OutOfMemory}!void {
+        self.current_scan_params = clause.params;
+        defer self.current_scan_params = null;
+        self.local_types.clearRetainingCapacity();
+        if (clause.refinement) |refinement| try self.scanExpr(refinement);
+        try self.scanBlock(clause.body);
+    }
+
     fn scanBlock(self: *MonomorphContext, block: *const hir.Block) error{OutOfMemory}!void {
         var budget = HirWalkBudget{};
         self.scanBlockBudgeted(block, &budget, 0) catch |err| {
@@ -2750,6 +2737,7 @@ const MonomorphContext = struct {
                         var snapshot = try self.cloneLocalTypes();
                         defer snapshot.deinit();
                         self.local_types.clearRetainingCapacity();
+                        if (clause.refinement) |refinement| try self.scanExprBudgeted(refinement, budget, depth + 1);
                         try self.scanBlockBudgeted(clause.body, budget, depth + 1);
                         self.restoreLocalTypes(&snapshot);
                     }
@@ -2859,7 +2847,10 @@ const MonomorphContext = struct {
                     callTargetClauseIndex(call.target);
                 if (selected_clause_index >= generic_group.clauses.len) return;
                 const selected_clause = &generic_group.clauses[selected_clause_index];
-                if (selected_clause.params.len != call.args.len) return;
+                // A call may leave out trailing defaulted arguments; its
+                // arguments bind the parameters they supply.
+                if (!clauseDefaultsParamsFrom(selected_clause, call.args.len)) return;
+                const supplied_params = selected_clause.params[0..call.args.len];
                 // A call that selected a concrete clause of a mixed family (an
                 // `Integer` builtin-width clause beside the bounded generic
                 // one) binds no type variable: leave it exactly as a call into
@@ -2898,7 +2889,7 @@ const MonomorphContext = struct {
                 // callback arg is an unresolved function reference).
                 for (0..2) |pass| {
                     const allow_default_empty_protocol_list = pass == 1;
-                    for (selected_clause.params, call.args, 0..) |param, arg, param_index| {
+                    for (supplied_params, call.args, 0..) |param, arg, param_index| {
                         const arg_type = try self.resolveCallArgumentType(
                             arg,
                             param.type_id,
@@ -2974,7 +2965,7 @@ const MonomorphContext = struct {
                     const return_uses_var_as_scalar = try self.scalarTypeVarSetForReturn(generic_group, selected_clause.return_type, expr.span);
                     var return_scalar_set = return_uses_var_as_scalar orelse return;
                     defer return_scalar_set.deinit();
-                    for (selected_clause.params, call.args) |param, arg| {
+                    for (supplied_params, call.args) |param, arg| {
                         const arg_type = try self.resolveCallArgumentType(arg, param.type_id, &subs, true);
                         if (arg_type == types_mod.TypeStore.UNKNOWN or arg_type == types_mod.TypeStore.ERROR) continue;
                         if (!try self.promoteContainerVarsForCall(generic_group, param.type_id, arg_type, &return_scalar_set, &subs, expr.span)) return;
@@ -3213,7 +3204,15 @@ const MonomorphContext = struct {
             .ret_raise => |rr| try self.scanExprBudgeted(rr.stash_call, budget, depth + 1),
             .union_init => |ui| try self.scanExprBudgeted(ui.value, budget, depth + 1),
             .error_pipe => |ep| {
-                for (ep.steps) |step| {
+                // A step after the first omits its piped-in first argument, so
+                // its arguments do not line up with its callee's parameters:
+                // the IR calls it by name at its piped arity. Only the calls in
+                // its arguments are scanned.
+                for (ep.steps, 0..) |step, step_index| {
+                    if (step_index > 0 and step.expr.kind == .call) {
+                        for (step.expr.kind.call.args) |arg| try self.scanExprBudgeted(arg.expr, budget, depth + 1);
+                        continue;
+                    }
                     try self.scanExprBudgeted(step.expr, budget, depth + 1);
                 }
                 try self.scanExprBudgeted(ep.handler, budget, depth + 1);
@@ -4010,6 +4009,12 @@ const MonomorphContext = struct {
 
     // -- Rewriting call sites -------------------------------------------------
 
+    /// Rewrite the calls `scanClause` recorded in one clause's guard and body.
+    fn rewriteClause(self: *MonomorphContext, clause: hir.Clause) error{OutOfMemory}!void {
+        if (clause.refinement) |refinement| try self.rewriteExpr(refinement);
+        try self.rewriteBlock(clause.body);
+    }
+
     fn rewriteBlock(self: *MonomorphContext, block: *const hir.Block) error{OutOfMemory}!void {
         var budget = HirWalkBudget{};
         self.rewriteBlockBudgeted(block, &budget, 0) catch |err| {
@@ -4030,6 +4035,7 @@ const MonomorphContext = struct {
                 .local_set => |ls| try self.rewriteExprBudgeted(ls.value, budget, depth + 1),
                 .function_group => |fg| {
                     for (fg.clauses) |clause| {
+                        if (clause.refinement) |refinement| try self.rewriteExprBudgeted(refinement, budget, depth + 1);
                         try self.rewriteBlockBudgeted(clause.body, budget, depth + 1);
                     }
                 },
@@ -5506,6 +5512,27 @@ fn promoteContainerVarsExceptScalarReturn(
             else => {},
         }
     }
+}
+
+/// Whether a call supplying `supplied` arguments reaches `clause`: every
+/// parameter it leaves out has a default.
+fn clauseDefaultsParamsFrom(clause: *const hir.Clause, supplied: usize) bool {
+    if (supplied > clause.params.len) return false;
+    for (clause.params[supplied..]) |param| {
+        if (param.default == null) return false;
+    }
+    return true;
+}
+
+/// Whether a call supplying `supplied` arguments, fewer than `group`'s arity,
+/// reaches it through defaults: every clause defaults every parameter the call
+/// leaves out.
+fn groupDefaultsParamsFrom(group: *const hir.FunctionGroup, supplied: usize) bool {
+    if (supplied >= group.arity or group.clauses.len == 0) return false;
+    for (group.clauses) |*clause| {
+        if (!clauseDefaultsParamsFrom(clause, supplied)) return false;
+    }
+    return true;
 }
 
 /// The key of a specialization of `group_id` under `type_args`, placed in the
