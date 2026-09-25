@@ -38,6 +38,31 @@ pub struct CatchBasinTest {
       assert(try_fn_handler_extra("one") == "1")
       assert(try_fn_handler_extra("nope") == "fallback: nope")
     }
+
+    test("a step whose name has an underscore reaches its function") {
+      assert(try_parse_word("one") == "1")
+      assert(try_parse_word("nope") == "no word: nope")
+    }
+
+    test("a struct-qualified step reaches its function") {
+      assert(try_qualified("good") == "valid!")
+      assert(try_qualified("bad") == "rejected: bad")
+    }
+
+    test("a step leaving a defaulted argument out takes its default") {
+      assert(try_defaulted("good") == "valid?")
+      assert(try_defaulted("bad") == "rejected: bad")
+    }
+
+    test("a later step calling a local function reaches it") {
+      assert(try_local_step("good") == "valid, locally")
+      assert(try_local_step("bad") == "rejected: bad")
+    }
+
+    test("a dispatched step calling a local function reaches it or the basin") {
+      assert(try_local_dispatch("one") == "1")
+      assert(try_local_dispatch("nope") == "no local: nope")
+    }
   }
 
   # Multi-clause function — only matches specific strings
@@ -110,5 +135,78 @@ pub struct CatchBasinTest {
     input
     |> parse()
     ~> fallback("fallback: ")
+  }
+
+  # Step names are resolved like ordinary calls: mangled, struct-qualified,
+  # and through trailing defaults
+  fn parse_word("one" :: String) -> String {
+    "1"
+  }
+
+  fn parse_word("two" :: String) -> String {
+    "2"
+  }
+
+  fn try_parse_word(input :: String) -> String {
+    input
+    |> parse_word()
+    ~> {
+      val -> "no word: " <> val
+    }
+  }
+
+  pub fn add_bang(value :: String) -> String {
+    value <> "!"
+  }
+
+  fn try_qualified(input :: String) -> String {
+    input
+    |> validate()
+    |> CatchBasinTest.add_bang()
+    ~> {
+      val -> "rejected: " <> val
+    }
+  }
+
+  fn add_suffix(value :: String, suffix :: String = "?") -> String {
+    value <> suffix
+  }
+
+  fn try_defaulted(input :: String) -> String {
+    input
+    |> validate()
+    |> add_suffix()
+    ~> {
+      val -> "rejected: " <> val
+    }
+  }
+
+  fn try_local_step(input :: String) -> String {
+    fn mark_local(value :: String) -> String {
+      value <> ", locally"
+    }
+
+    input
+    |> validate()
+    |> mark_local()
+    ~> {
+      val -> "rejected: " <> val
+    }
+  }
+
+  fn try_local_dispatch(input :: String) -> String {
+    fn local_word("one" :: String) -> String {
+      "1"
+    }
+
+    fn local_word("two" :: String) -> String {
+      "2"
+    }
+
+    input
+    |> local_word()
+    ~> {
+      val -> "no local: " <> val
+    }
   }
 }

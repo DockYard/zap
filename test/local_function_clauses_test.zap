@@ -71,6 +71,11 @@ pub struct LocalFunctionClausesTest {
       assert(nested_in_later_clause(0, 7) == 7)
       assert(nested_in_later_clause(3, 7) == 10)
     }
+
+    test("stays out of calls outside its enclosing function") {
+      assert(LocalFunctionClausesTest.padded(5) == 6)
+      assert(scaled_by_local_padded(5) == 50)
+    }
   }
 
   fn small?(value :: i64) -> Bool {
@@ -242,5 +247,21 @@ pub struct LocalFunctionClausesTest {
     }
 
     outer(value)
+  }
+
+  @doc = """
+    Adds `amount`, one unless given, to `value`.
+    """
+
+  pub fn padded(value :: i64, amount :: i64 = 1) -> i64 {
+    value + amount
+  }
+
+  fn scaled_by_local_padded(value :: i64) -> i64 {
+    fn padded(candidate :: i64) -> i64 {
+      candidate * 10
+    }
+
+    padded(value)
   }
 }

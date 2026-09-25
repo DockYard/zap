@@ -9703,23 +9703,40 @@ pub const HirBuilder = struct {
         return never_typed;
     }
 
-    /// An error-pipe step after the first omits its piped-in first argument,
-    /// so resolving its callee at the call's own arity can find another
-    /// family -- a shorter `f/n`, or a longer one through its defaults. The IR
-    /// resolves each such step by name at its piped arity
-    /// (`formatErrorPipeCallName`), so a local step whose call resolved to a
-    /// group directly keeps a named target instead.
-    fn pipeStepCalledByName(self: *HirBuilder, built_expr: *const Expr, step: *const ast.Expr) !*const Expr {
-        if (built_expr.kind != .call or built_expr.kind.call.target != .direct) return built_expr;
+    /// An error-pipe step omits its piped-in first argument, so its callee
+    /// is resolved at the PIPED arity, in the step's own scope: the call's
+    /// own arity can reach another family (a shorter `f/n`, or a longer one
+    /// through its defaults). A bare callee naming a family in scope -- a
+    /// struct function or a local one -- calls that family's group; any
+    /// other bare callee keeps a named target, which the IR resolves by
+    /// name at the piped arity. A callee bound to a value (a closure
+    /// parameter or binding) is not a function name: it keeps its target.
+    fn pipeStepAtPipedArity(self: *HirBuilder, built_expr: *const Expr, step: *const ast.Expr) !*const Expr {
+        if (built_expr.kind != .call) return built_expr;
+        switch (built_expr.kind.call.target) {
+            .direct, .named => {},
+            .closure, .dispatch, .builtin => return built_expr,
+        }
         if (step.* != .call or step.call.callee.* != .var_ref) return built_expr;
-        var named_call = built_expr.kind.call;
-        named_call.target = .{ .named = .{
-            .struct_name = null,
-            .name = self.interner.get(step.call.callee.var_ref.name),
-        } };
-        var named_expr = built_expr.*;
-        named_expr.kind = .{ .call = named_call };
-        return try self.create(Expr, named_expr);
+        const callee_name = step.call.callee.var_ref.name;
+        const piped_arity: u32 = @intCast(step.call.args.len + 1);
+        const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
+        var step_call = built_expr.kind.call;
+        const piped_group_id: ?u32 = if (self.graph.resolveFamilyAllowingDefaults(scope_id, callee_name, piped_arity)) |resolved|
+            self.family_to_group.get(resolved.family_id)
+        else
+            null;
+        if (piped_group_id) |group_id| {
+            step_call.target = .{ .direct = .{ .function_group_id = group_id } };
+        } else if (step_call.target == .direct) {
+            step_call.target = .{ .named = .{
+                .struct_name = null,
+                .name = self.interner.get(callee_name),
+            } };
+        } else return built_expr;
+        var step_expr = built_expr.*;
+        step_expr.kind = .{ .call = step_call };
+        return try self.create(Expr, step_expr);
     }
 
     /// Build an error pipe expression: chain ~> handler
@@ -9748,9 +9765,11 @@ pub const HirBuilder = struct {
         errdefer hir_steps.deinit(self.allocator);
         for (ast_steps.items, 0..) |step, step_index| {
             const built_expr = try self.buildExpr(step);
-            const hir_expr = if (step_index == 0) built_expr else try self.pipeStepCalledByName(built_expr, step);
-            // Check if this step calls a multi-clause function (needs __try variant)
+            const hir_expr = if (step_index == 0) built_expr else try self.pipeStepAtPipedArity(built_expr, step);
+            // Check if this step calls a multi-clause function (needs __try
+            // variant). Step 0 is the piped base value, not a step.
             const is_dispatched = blk: {
+                if (step_index == 0) break :blk false;
                 if (step.* == .call) {
                     const callee = step.call.callee;
                     const arity: u32 = @intCast(step.call.args.len + 1);
@@ -17788,6 +17807,38 @@ fn hirBuildForTest(alloc: std.mem.Allocator, source: []const u8) !HirBuildForTes
     builder.* = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
     const hir_program = try builder.buildProgram(program);
     return .{ .program = hir_program, .builder = builder };
+}
+
+test "an error-pipe step calling a closure-valued parameter keeps calling the parameter" {
+    const source =
+        \\pub struct Demo {
+        \\  pub fn check(value :: i64) -> i64 {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn run(value :: i64, check :: fn(i64) -> i64) -> i64 {
+        \\    value
+        \\    |> check()
+        \\    ~> {
+        \\      _ -> 0
+        \\    }
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try hirBuildForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+    var run_group: ?*const FunctionGroup = null;
+    for (built.program.structs[0].functions) |*group| {
+        if (std.mem.eql(u8, built.builder.interner.get(group.name), "run")) run_group = group;
+    }
+    const body = run_group.?.clauses[0].body;
+    const tail = body.stmts[body.stmts.len - 1];
+    try std.testing.expect(tail == .expr and tail.expr.kind == .error_pipe);
+    const step = tail.expr.kind.error_pipe.steps[1].expr;
+    try std.testing.expect(step.kind == .call);
+    try std.testing.expect(step.kind.call.target == .closure);
 }
 
 test "a local function's later clause calls a sibling declared between its clauses by group" {

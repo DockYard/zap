@@ -3342,6 +3342,13 @@ const InstructionBufferFrame = struct {
     }
 };
 
+/// A HIR function group and the struct prefix its symbol is emitted under
+/// (null: top level).
+const EmittedFunctionGroup = struct {
+    group: *const hir_mod.FunctionGroup,
+    struct_prefix: ?[]const u8,
+};
+
 const OwnedIrString = struct {
     value: []const u8,
     owned: bool,
@@ -6028,6 +6035,11 @@ pub const IrBuilder = struct {
     term_tuple_locals: std.AutoHashMap(LocalId, ZigType),
     current_struct_prefix: ?[]const u8,
     known_function_names: std.StringHashMap(void),
+    /// Every HIR function group this build can call by group id -- struct,
+    /// top-level and local (nested) groups -- with the struct it is emitted
+    /// in, so a call naming a group by id finds its symbol name
+    /// (`groupSymbolName`). Local groups are recorded by the pre-build scan.
+    function_groups_by_id: std.AutoHashMapUnmanaged(FunctionId, EmittedFunctionGroup) = .empty,
     synthesized_type_defs: std.ArrayList(TypeDef),
     /// Maps function name → union dispatch info for call-site wrapping
     union_dispatch_map: std.StringHashMap(UnionDispatchInfo),
@@ -6229,6 +6241,7 @@ pub const IrBuilder = struct {
         self.synthesized_type_defs.deinit(self.allocator);
         self.union_dispatch_map.deinit();
         self.known_function_names.deinit();
+        self.function_groups_by_id.deinit(self.allocator);
         self.try_variant_names.deinit();
         self.applied_specializations.deinit(self.allocator);
         self.applied_id_to_spec.deinit();
@@ -7729,42 +7742,16 @@ pub const IrBuilder = struct {
         const name_program = self.known_name_program orelse hir_program;
         for (name_program.structs) |mod| {
             const struct_prefix = try self.structNameToPrefix(mod.name);
-            for (mod.functions) |func_group| {
+            for (mod.functions) |*func_group| {
                 if (func_group.id > max_group_id) max_group_id = func_group.id;
-                const func_name = self.interner.get(func_group.name);
-                const mangled_func_name = try mangleSymbolForZig(self.allocator, func_name);
-                if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, &func_group)) {
-                    for (func_group.clauses, 0..) |_, clause_index| {
-                        const qualified = try std.fmt.allocPrint(
-                            self.allocator,
-                            "{s}__{s}__{d}__clause_{d}",
-                            .{ struct_prefix, mangled_func_name, func_group.arity, clause_index },
-                        );
-                        try self.known_function_names.put(qualified, {});
-                    }
-                } else {
-                    const qualified = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ struct_prefix, mangled_func_name, func_group.arity });
-                    try self.known_function_names.put(qualified, {});
-                }
+                try self.registerKnownFunctionName(func_group, struct_prefix);
+                try self.function_groups_by_id.put(self.allocator, func_group.id, .{ .group = func_group, .struct_prefix = struct_prefix });
             }
         }
-        for (name_program.top_functions) |func_group| {
+        for (name_program.top_functions) |*func_group| {
             if (func_group.id > max_group_id) max_group_id = func_group.id;
-            const func_name = self.interner.get(func_group.name);
-            const mangled_func_name = try mangleSymbolForZig(self.allocator, func_name);
-            if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, &func_group)) {
-                for (func_group.clauses, 0..) |_, clause_index| {
-                    const qualified = try std.fmt.allocPrint(
-                        self.allocator,
-                        "{s}__{d}__clause_{d}",
-                        .{ mangled_func_name, func_group.arity, clause_index },
-                    );
-                    try self.known_function_names.put(qualified, {});
-                }
-            } else {
-                const qualified = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ mangled_func_name, func_group.arity });
-                try self.known_function_names.put(qualified, {});
-            }
+            try self.registerKnownFunctionName(func_group, null);
+            try self.function_groups_by_id.put(self.allocator, func_group.id, .{ .group = func_group, .struct_prefix = null });
         }
         // The per-struct IR build path computes `max_group_id` from
         // *this struct's* HIR only. To prevent `__try` IDs from
@@ -7780,19 +7767,23 @@ pub const IrBuilder = struct {
         // Second pass: pre-scan for ~> error pipe chains to identify functions
         // that need __try variants. This must happen before building function bodies
         // so that __try variants are generated during buildFunctionGroup.
+        // Each struct's steps resolve in that struct, as its bodies will.
+        const struct_prefix_before_scan = self.current_struct_prefix;
         for (hir_program.structs) |mod| {
-            const struct_prefix = try self.structNameToPrefix(mod.name);
+            self.current_struct_prefix = try self.structNameToPrefix(mod.name);
             for (mod.functions) |func_group| {
                 for (func_group.clauses) |clause| {
-                    try self.scanForTryVariantNames(clause.body, struct_prefix);
+                    try self.scanForTryVariantNames(clause.body);
                 }
             }
         }
+        self.current_struct_prefix = null;
         for (hir_program.top_functions) |func_group| {
             for (func_group.clauses) |clause| {
-                try self.scanForTryVariantNames(clause.body, null);
+                try self.scanForTryVariantNames(clause.body);
             }
         }
+        self.current_struct_prefix = struct_prefix_before_scan;
 
         // Fourth pass: build function bodies
         for (hir_program.structs) |mod| {
@@ -8114,13 +8105,7 @@ pub const IrBuilder = struct {
         var entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
         errdefer if (entry_instrs_owner) |entry_instrs| self.allocator.free(entry_instrs);
 
-        const raw_name = if (group.name < self.interner.strings.items.len)
-            self.interner.get(group.name)
-        else
-            "anonymous";
-        const mangled_raw_name = try mangleSymbolForZig(self.allocator, raw_name);
-        defer if (mangled_raw_name.ptr != raw_name.ptr) self.allocator.free(mangled_raw_name);
-        const local_name = try std.fmt.allocPrint(self.allocator, "{s}__{d}__clause_{d}", .{ mangled_raw_name, group.arity, clause_index });
+        const local_name = try self.groupLocalSymbolName(group, clause_index);
         var local_name_owner: ?[]const u8 = local_name;
         errdefer if (local_name_owner) |owned_local_name| self.allocator.free(owned_local_name);
         const name_str = if (self.current_struct_prefix) |prefix|
@@ -8768,13 +8753,7 @@ pub const IrBuilder = struct {
         var entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
         errdefer if (entry_instrs_owner) |entry_instrs| self.allocator.free(entry_instrs);
 
-        const raw_name = if (group.name < self.interner.strings.items.len)
-            self.interner.get(group.name)
-        else
-            "anonymous";
-        const mangled_raw_name = try mangleSymbolForZig(self.allocator, raw_name);
-        defer if (mangled_raw_name.ptr != raw_name.ptr) self.allocator.free(mangled_raw_name);
-        const local_name = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ mangled_raw_name, group.arity });
+        const local_name = try self.groupLocalSymbolName(group, null);
         var local_name_owner: ?[]const u8 = local_name;
         errdefer if (local_name_owner) |owned_local_name| self.allocator.free(owned_local_name);
         const name_str = if (self.current_struct_prefix) |prefix|
@@ -18410,23 +18389,18 @@ pub const IrBuilder = struct {
     /// Pre-scan HIR block to find error_pipe expressions with
     /// is_dispatched steps, registering their function names in try_variant_names.
     /// This runs before function bodies are built so __try variants are generated.
-    fn scanForTryVariantNames(self: *IrBuilder, block: *const hir_mod.Block, struct_prefix: ?[]const u8) error{ OutOfMemory, IrStructuralBudgetExceeded }!void {
-        try self.scanTryVariantFrames(.{ .block = block }, struct_prefix);
+    fn scanForTryVariantNames(self: *IrBuilder, block: *const hir_mod.Block) error{ OutOfMemory, IrStructuralBudgetExceeded, UnknownFunctionGroup }!void {
+        try self.scanTryVariantFrames(.{ .block = block });
     }
 
-    fn scanExprForTryVariants(self: *IrBuilder, expr: *const hir_mod.Expr, struct_prefix: ?[]const u8) error{ OutOfMemory, IrStructuralBudgetExceeded }!void {
-        try self.scanTryVariantFrames(.{ .expr = expr }, struct_prefix);
-    }
-
-    fn scanBlockForTryVariants(self: *IrBuilder, block: *const hir_mod.Block, struct_prefix: ?[]const u8) error{ OutOfMemory, IrStructuralBudgetExceeded }!void {
-        try self.scanTryVariantFrames(.{ .block = block }, struct_prefix);
+    fn scanExprForTryVariants(self: *IrBuilder, expr: *const hir_mod.Expr) error{ OutOfMemory, IrStructuralBudgetExceeded, UnknownFunctionGroup }!void {
+        try self.scanTryVariantFrames(.{ .expr = expr });
     }
 
     fn scanTryVariantFrames(
         self: *IrBuilder,
         root: TryVariantScanFrame,
-        struct_prefix: ?[]const u8,
-    ) error{ OutOfMemory, IrStructuralBudgetExceeded }!void {
+    ) error{ OutOfMemory, IrStructuralBudgetExceeded, UnknownFunctionGroup }!void {
         var stack: std.ArrayList(TryVariantScanFrame) = .empty;
         defer stack.deinit(self.allocator);
         try stack.append(self.allocator, root);
@@ -18444,6 +18418,18 @@ pub const IrBuilder = struct {
 
             switch (frame) {
                 .block => |block| {
+                    // A block's local functions are recorded before anything in
+                    // their scope is scanned: a dispatched step may call one by
+                    // group id. They stay out of `known_function_names` -- a
+                    // local is visible only in its scope, never to a call
+                    // resolved by name.
+                    for (block.stmts) |stmt| switch (stmt) {
+                        .function_group => |local_group| try self.function_groups_by_id.put(self.allocator, local_group.id, .{
+                            .group = local_group,
+                            .struct_prefix = self.current_struct_prefix,
+                        }),
+                        .expr, .local_set => {},
+                    };
                     var stmt_index = block.stmts.len;
                     while (stmt_index != 0) {
                         stmt_index -= 1;
@@ -18468,7 +18454,7 @@ pub const IrBuilder = struct {
                             step_index -= 1;
                             const step = ep.steps[step_index];
                             if (step.is_dispatched and step.expr.kind == .call) {
-                                try self.registerTryVariantForErrorPipeStep(step, struct_prefix);
+                                try self.registerTryVariantForErrorPipeStep(step);
                             }
                             try stack.append(self.allocator, .{ .expr = step.expr });
                         }
@@ -18674,31 +18660,20 @@ pub const IrBuilder = struct {
         }
     }
 
+    /// Register the function a dispatched error-pipe step calls, so its
+    /// `__try` variant is built. The name is the one the step's call
+    /// resolves to (`resolveErrorPipeStepCallName`), in the current struct.
     fn registerTryVariantForErrorPipeStep(
         self: *IrBuilder,
         step: hir_mod.ErrorPipeStep,
-        struct_prefix: ?[]const u8,
-    ) error{OutOfMemory}!void {
+    ) error{ OutOfMemory, UnknownFunctionGroup }!void {
         const call = step.expr.kind.call;
-        // +1 for the piped value which becomes the first argument.
-        const call_arity = call.args.len + 1;
-        var call_name = switch (call.target) {
-            .named => |n| blk: {
-                if (n.struct_name) |mod| break :blk OwnedIrString{
-                    .value = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ mod, n.name, call_arity }),
-                    .owned = true,
-                };
-                if (struct_prefix) |prefix| break :blk OwnedIrString{
-                    .value = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ prefix, n.name, call_arity }),
-                    .owned = true,
-                };
-                break :blk OwnedIrString{
-                    .value = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ n.name, call_arity }),
-                    .owned = true,
-                };
-            },
+        switch (call.target) {
+            .named, .direct => {},
             else => return,
-        };
+        }
+        // +1 for the piped value which becomes the first argument.
+        var call_name = try self.resolveErrorPipeStepCallName(call, call.args.len + 1);
         errdefer call_name.deinit(self.allocator);
         try self.try_variant_names.ensureUnusedCapacity(1);
         const entry = self.try_variant_names.getOrPutAssumeCapacity(call_name.value);
@@ -18710,25 +18685,25 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// Build the mangled name used by error-pipe call lowering:
-    /// `Mod__name__N` when there is a struct prefix, `name__N` otherwise.
-    /// Mirrors what the rest of the IR uses so that the `__try` variant
-    /// resolved at the call site matches the concrete function we emit.
-    fn formatErrorPipeCallName(self: *IrBuilder, call: hir_mod.CallExpr, arity: usize) anyerror!OwnedIrString {
+    /// The IR name an error-pipe step calls at its piped `arity`: the symbol
+    /// of the group a `.direct` step names (HIR resolved it at the piped
+    /// arity in the step's scope), else resolved exactly as an ordinary named
+    /// call (mangled symbol names; a trailing defaulted parameter left out
+    /// reaches the higher-arity function) in the current struct. The name is
+    /// owned: it moves into the step's instruction or the try-variant registry.
+    fn resolveErrorPipeStepCallName(self: *IrBuilder, call: hir_mod.CallExpr, arity: usize) error{ OutOfMemory, UnknownFunctionGroup }!OwnedIrString {
         return switch (call.target) {
-            .named => |n| blk: {
-                if (n.struct_name) |mod| break :blk .{
-                    .value = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ mod, n.name, arity }),
-                    .owned = true,
-                };
-                if (self.current_struct_prefix) |prefix| break :blk .{
-                    .value = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ prefix, n.name, arity }),
-                    .owned = true,
-                };
-                break :blk .{
-                    .value = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ n.name, arity }),
-                    .owned = true,
-                };
+            .direct => |direct| blk: {
+                const emitted = self.function_groups_by_id.get(direct.function_group_id) orelse return error.UnknownFunctionGroup;
+                break :blk .{ .value = try self.groupSymbolName(emitted.group, null, emitted.struct_prefix), .owned = true };
+            },
+            .named => |named| blk: {
+                const resolved = if (named.struct_name) |struct_name|
+                    try self.resolveQualifiedCall(struct_name, named.name, arity)
+                else
+                    try self.resolveBareCall(named.name, @intCast(arity));
+                const owned_name = if (resolved.ptr == named.name.ptr) try self.allocator.dupe(u8, resolved) else resolved;
+                break :blk .{ .value = owned_name, .owned = true };
             },
             else => .{ .value = "unknown", .owned = false },
         };
@@ -18818,7 +18793,7 @@ pub const IrBuilder = struct {
         const ep_call_arity = arg_locals.items.len;
         try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
 
-        var call_name = try self.formatErrorPipeCallName(call, ep_call_arity);
+        var call_name = try self.resolveErrorPipeStepCallName(call, ep_call_arity);
         errdefer call_name.deinit(self.allocator);
 
         var final_args_owner: ?[]LocalId = try arg_locals.toOwnedSlice(self.allocator);
@@ -18889,7 +18864,7 @@ pub const IrBuilder = struct {
         const call_dest = self.next_local;
         self.next_local += 1;
         const ep_call_arity = arg_locals.items.len;
-        var call_name = try self.formatErrorPipeCallName(call, ep_call_arity);
+        var call_name = try self.resolveErrorPipeStepCallName(call, ep_call_arity);
         errdefer call_name.deinit(self.allocator);
 
         var try_name_owner: ?[]const u8 = try std.fmt.allocPrint(self.allocator, "{s}__try", .{call_name.value});
@@ -20370,12 +20345,7 @@ pub const IrBuilder = struct {
                                 const candidate = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}__clause_{d}", .{ mod, mangled_call_name, call_arity, clause_index });
                                 if (self.known_function_names.contains(candidate)) break :blk candidate;
                             }
-                            var try_a: usize = call_arity;
-                            while (try_a <= call_arity + 4) : (try_a += 1) {
-                                const candidate = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ mod, mangled_call_name, try_a });
-                                if (self.known_function_names.contains(candidate)) break :blk candidate;
-                            }
-                            break :blk try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ mod, mangled_call_name, call_arity });
+                            break :blk try self.resolveQualifiedCall(mod, nc.name, call_arity);
                         } else try self.resolveBareCall(nc.name, @intCast(call_arity));
 
                         // Default params handled at ZIR call site (see zir_builder.zig call_named handler)
@@ -21473,6 +21443,62 @@ pub const IrBuilder = struct {
         return "UnknownType";
     }
 
+    /// Register the IR symbol names `group` is emitted under, in the struct
+    /// named by `struct_prefix` (null: top level) -- one `__clause_N`
+    /// entrypoint per clause of a type-only overload group, else
+    /// `<prefix>__<name>__<arity>` -- so name-resolved calls find it.
+    fn registerKnownFunctionName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, struct_prefix: ?[]const u8) !void {
+        if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, group)) {
+            for (group.clauses, 0..) |_, clause_index| {
+                try self.known_function_names.put(try self.groupSymbolName(group, clause_index, struct_prefix), {});
+            }
+        } else {
+            try self.known_function_names.put(try self.groupSymbolName(group, null, struct_prefix), {});
+        }
+    }
+
+    /// The symbol `group` -- or, given `clause_index`, one clause
+    /// entrypoint of a type-only overload group -- is emitted under within
+    /// its struct: `<name>__<arity>` (then `__clause_<index>`), the name
+    /// mangled for Zig.
+    fn groupLocalSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize) ![]const u8 {
+        const raw_name = if (group.name < self.interner.strings.items.len)
+            self.interner.get(group.name)
+        else
+            "anonymous";
+        const mangled_name = try mangleSymbolForZig(self.allocator, raw_name);
+        defer if (mangled_name.ptr != raw_name.ptr) self.allocator.free(mangled_name);
+        return if (clause_index) |index|
+            std.fmt.allocPrint(self.allocator, "{s}__{d}__clause_{d}", .{ mangled_name, group.arity, index })
+        else
+            std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ mangled_name, group.arity });
+    }
+
+    /// `groupLocalSymbolName` qualified by the struct the group is emitted in
+    /// (`struct_prefix`; null: top level): the group's full IR symbol.
+    fn groupSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize, struct_prefix: ?[]const u8) ![]const u8 {
+        const local_name = try self.groupLocalSymbolName(group, clause_index);
+        const prefix = struct_prefix orelse return local_name;
+        defer self.allocator.free(local_name);
+        return std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ prefix, local_name });
+    }
+
+    /// Resolve a call to `name` in struct `struct_name` with `arity`
+    /// arguments to its IR function name: the function declared at that
+    /// arity, else one at a higher arity whose trailing parameters have
+    /// defaults (the backend fills them), else the exact-arity name.
+    fn resolveQualifiedCall(self: *IrBuilder, struct_name: []const u8, name: []const u8, arity: usize) ![]const u8 {
+        const mangled_name = try mangleSymbolForZig(self.allocator, name);
+        defer if (mangled_name.ptr != name.ptr) self.allocator.free(mangled_name);
+        var candidate_arity: usize = arity;
+        while (candidate_arity <= arity + 4) : (candidate_arity += 1) {
+            const candidate = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ struct_name, mangled_name, candidate_arity });
+            if (self.known_function_names.contains(candidate)) return candidate;
+            self.allocator.free(candidate);
+        }
+        return try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ struct_name, mangled_name, arity });
+    }
+
     /// Resolve a bare function call to a qualified name with arity.
     /// Resolution order: current struct → Kernel → top-level → bare name.
     /// Also checks higher arities for functions with default parameters.
@@ -21481,6 +21507,7 @@ pub const IrBuilder = struct {
         // qualified candidates match the entries registered in
         // known_function_names (which are also mangled).
         const mangled_name = try mangleSymbolForZig(self.allocator, name);
+        defer if (mangled_name.ptr != name.ptr) self.allocator.free(mangled_name);
         // Try exact arity first, then higher arities (for default params)
         var try_arity: u32 = arity;
         while (try_arity <= arity + 4) : (try_arity += 1) {
@@ -21488,11 +21515,13 @@ pub const IrBuilder = struct {
             if (self.current_struct_prefix) |prefix| {
                 const qualified = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ prefix, mangled_name, try_arity });
                 if (self.known_function_names.contains(qualified)) return qualified;
+                self.allocator.free(qualified);
             }
             // 2. Top-level function (bare name with arity)
             {
                 const top_name = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ mangled_name, try_arity });
                 if (self.known_function_names.contains(top_name)) return top_name;
+                self.allocator.free(top_name);
             }
             // Kernel functions are resolved via auto-import in the collector —
             // they appear as regular imports in the struct scope, so steps 1-2
@@ -26464,12 +26493,45 @@ test "P4J2 error-pipe try variant registration frees duplicate formatted names" 
         .span = p4j2Span(),
     };
     const step = hir_mod.ErrorPipeStep{ .expr = &call_expr, .is_dispatched = true };
+    try builder.known_function_names.put("step__1", {});
 
-    try builder.registerTryVariantForErrorPipeStep(step, null);
-    try builder.registerTryVariantForErrorPipeStep(step, null);
+    try builder.registerTryVariantForErrorPipeStep(step);
+    try builder.registerTryVariantForErrorPipeStep(step);
 
     try std.testing.expectEqual(@as(usize, 1), builder.try_variant_names.count());
     try std.testing.expect(builder.try_variant_names.contains("step__1"));
+}
+
+test "P4J2 error-pipe try variant registration owns a step name that resolves to no function" {
+    var interner = ast.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+
+    var builder = IrBuilder.init(std.testing.allocator, &interner);
+    defer {
+        deinitP4J2TryVariantKeys(&builder);
+        builder.deinit();
+    }
+
+    const call_expr = hir_mod.Expr{
+        .kind = .{ .call = .{
+            .target = .{ .named = .{ .struct_name = null, .name = "missing" } },
+            .args = &.{},
+        } },
+        .type_id = types_mod.TypeStore.I64,
+        .span = p4j2Span(),
+    };
+    const step = hir_mod.ErrorPipeStep{ .expr = &call_expr, .is_dispatched = true };
+
+    // Resolution keeps the bare name, as an ordinary call would; the
+    // registry still owns its key (the call's name is borrowed).
+    try builder.registerTryVariantForErrorPipeStep(step);
+    try builder.registerTryVariantForErrorPipeStep(step);
+
+    try std.testing.expectEqual(@as(usize, 1), builder.try_variant_names.count());
+    var keys = builder.try_variant_names.keyIterator();
+    const key = keys.next().?.*;
+    try std.testing.expectEqualStrings("missing", key);
+    try std.testing.expect(key.ptr != call_expr.kind.call.target.named.name.ptr);
 }
 
 test "P4J2 lowerSingleErrorPipeCall rolls back owned call payloads on allocation failure" {
@@ -34263,7 +34325,8 @@ test "scanExprForTryVariants handles deep expression chains without native recur
         } });
     }
 
-    try builder.scanExprForTryVariants(current, null);
+    try builder.known_function_names.put("step__1", {});
+    try builder.scanExprForTryVariants(current);
     try std.testing.expect(builder.try_variant_names.contains("step__1"));
 }
 
