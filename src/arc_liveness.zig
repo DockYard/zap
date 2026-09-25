@@ -2315,6 +2315,11 @@ const Analyzer = struct {
                 }
             },
             .try_call_named => |tc| {
+                // The call consumes its `.owned` argument slots before
+                // either path runs: the `__try` variant owns them whether
+                // or not a clause matches (its no-match exit releases
+                // them).
+                self.applyCallConsumeEffect(null, tc.name, tc.args, owns, consumed_owned_param_slots);
                 // Order mirrors the analyzer flatten traversal: handler_instrs first,
                 // then success_instrs.
                 var handler_owns = try owns.clone(self.allocator);
@@ -4721,13 +4726,22 @@ pub fn isTerminator(instr: ir.Instruction) bool {
 /// live-before set at the parent terminator id; per-arm refinement
 /// (if needed by a future drop-insertion pass) is computable from
 /// each arm's `return_value` plus the parent's set.
-fn isReturnEquivalentTerminator(instr: ir.Instruction) bool {
+///
+/// `match_error_return` is a `__try` variant's no-match exit: it
+/// returns null to the catch basin, so every local the variant still
+/// owns -- an `.owned` parameter the caller moved in included -- is
+/// released before it.
+///
+/// `arc_drop_insertion` inserts its scope-exit drops at exactly these
+/// terminators.
+pub fn isReturnEquivalentTerminator(instr: ir.Instruction) bool {
     return switch (instr) {
         .ret,
         .cond_return,
         .tail_call,
         .switch_return,
         .union_switch_return,
+        .match_error_return,
         => true,
         else => false,
     };
@@ -4971,7 +4985,7 @@ pub fn collectUses(
         .match_fail => |x| {
             if (x.message_local) |l| try buf.append(allocator, l);
         },
-        .match_error_return => |x| try buf.append(allocator, x.scrutinee),
+        .match_error_return => {},
         // Phase 3.b: a propagating raise is a pure error-return terminator;
         // the boxed error's use is accounted for by the preceding
         // recoverable_raise call instruction, not here.

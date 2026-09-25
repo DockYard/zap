@@ -2813,6 +2813,11 @@ pub const TypeChecker = struct {
     // Ownership metadata for bindings. Phase 1 stores the foundation here,
     // but enforcement comes later.
     ownership_bindings: std.AutoHashMap(scope_mod.BindingId, BindingOwnershipInfo),
+    /// The piped value of every step of the `~>` chains being inferred. A
+    /// catch basin receives a step's piped value when no clause of the
+    /// step's function matches, so the step shares it: a unique parameter
+    /// cannot consume it (`applyCallOwnershipWithSafeParams`).
+    catch_basin_piped_values: std.ArrayList(*const ast.Expr) = .empty,
     analysis_context: ?*const escape_lattice.AnalysisContext,
     analysis_program: ?*const ir.Program,
 
@@ -3088,6 +3093,7 @@ pub const TypeChecker = struct {
         self.referenced_bindings.deinit();
         self.bound_struct_names.deinit(self.allocator);
         self.ownership_bindings.deinit();
+        self.catch_basin_piped_values.deinit(self.allocator);
         self.type_var_scope.deinit();
         self.eager_helper_in_flight.deinit();
         self.alias_resolution_stack.deinit(self.allocator);
@@ -4519,6 +4525,15 @@ pub const TypeChecker = struct {
                     }
                 }
             }
+            if (ownership == .unique and self.isCatchBasinPipedValue(arg)) {
+                try self.addHardError(
+                    "cannot pass a catch-basin step's piped value to a unique parameter",
+                    arg.getMeta().span,
+                    "the catch basin receives this value when no clause matches",
+                    "give the parameter shared ownership, or call the function outside the `~>` pipe",
+                );
+                continue;
+            }
             if (arg.* != .var_ref) continue;
             const vr = arg.var_ref;
             const binding_id = self.graph.resolveBindingHygienic(scope_id, vr.name, vr.meta.scopes) orelse continue;
@@ -4552,6 +4567,13 @@ pub const TypeChecker = struct {
             }
         }
         return try borrowed.toOwnedSlice(self.allocator);
+    }
+
+    fn isCatchBasinPipedValue(self: *const TypeChecker, expr: *const ast.Expr) bool {
+        for (self.catch_basin_piped_values.items) |piped_value| {
+            if (piped_value == expr) return true;
+        }
+        return false;
     }
 
     fn endBorrowedBindings(self: *TypeChecker, borrowed_bindings: []const scope_mod.BindingId) !void {
@@ -11225,6 +11247,12 @@ pub const TypeChecker = struct {
             // error_pipe: the chain may return a tagged union, but ~> handles the
             // Error variant, so the expression type is the Ok variant's inner type.
             .error_pipe => |ep| {
+                const piped_values_before = self.catch_basin_piped_values.items.len;
+                defer self.catch_basin_piped_values.shrinkRetainingCapacity(piped_values_before);
+                var chain_link = ep.chain;
+                while (chain_link.* == .pipe) : (chain_link = chain_link.pipe.lhs) {
+                    try self.catch_basin_piped_values.append(self.allocator, chain_link.pipe.lhs);
+                }
                 const chain_type = try self.inferExpr(ep.chain);
                 if (chain_type < self.store.types.items.len) {
                     const ct = self.store.types.items[chain_type];
@@ -20891,6 +20919,52 @@ test "shared binding cannot satisfy unique parameter ownership" {
         if (std.mem.find(u8, err.message, "cannot pass shared value") != null) {
             found = true;
             break;
+        }
+    }
+    try std.testing.expect(found);
+}
+
+test "a catch-basin step cannot pass its piped value to a unique parameter" {
+    const source =
+        \\pub struct Demo {
+        \\  fn claim(receiver :: unique %{Atom => i64}, :go :: Atom) -> %{Atom => i64} {
+        \\    receiver
+        \\  }
+        \\
+        \\  pub fn run(mode :: Atom) -> %{Atom => i64} {
+        \\    %{kept: 7}
+        \\    |> claim(mode)
+        \\    ~> {
+        \\      _ -> %{kept: 0}
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    // The catch basin receives the piped value when no clause matches, so
+    // the step shares it: a unique parameter cannot consume it.
+    const piped_value_start = std.mem.indexOf(u8, source, "%{kept: 7}").?;
+    var found = false;
+    for (checker.errors.items) |err| {
+        if (std.mem.find(u8, err.message, "cannot pass a catch-basin step's piped value to a unique parameter") != null) {
+            try std.testing.expectEqual(@as(u32, @intCast(piped_value_start)), err.span.start);
+            found = true;
         }
     }
     try std.testing.expect(found);

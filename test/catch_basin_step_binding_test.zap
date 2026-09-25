@@ -26,6 +26,16 @@ pub struct CatchBasinStepBindingTest {
       assert(basin_returns_input(:stop) == 7)
       assert(basin_returns_input(:go) == 8)
     }
+
+    test("passes a uniquely owned extra argument to the step") {
+      assert(grown_size(:go) == 3)
+      assert(grown_size(:stop) == 0)
+    }
+
+    test("reaches the catch basin from a step whose clause binds a map in its body") {
+      assert(bound_size(:go) == 2)
+      assert(bound_size(:stop) == -1)
+    }
   }
 
   describe("a catch-basin step binding a parameter by name -- leak freedom") {
@@ -35,6 +45,20 @@ pub struct CatchBasinStepBindingTest {
       assert_no_leaks {
         assert(basin_returns_input(:go) == 8)
         assert(basin_returns_input(:stop) == 7)
+      }
+    }
+
+    test("releases a uniquely owned extra argument on the matching and the basin path") {
+      assert_no_leaks {
+        assert(grown_size(:go) == 3)
+        assert(grown_size(:stop) == 0)
+      }
+    }
+
+    test("releases a step's body bindings on the matching and the basin path") {
+      assert_no_leaks {
+        assert(bound_size(:go) == 2)
+        assert(bound_size(:stop) == -1)
       }
     }
   }
@@ -82,5 +106,32 @@ pub struct CatchBasinStepBindingTest {
     }
 
     Map.get(basin, :kept, -1)
+  }
+
+  fn grow_map(:go :: Atom, extra :: unique %{Atom => i64}) -> %{Atom => i64} {
+    Map.put(extra, :c, 3)
+  }
+
+  fn grown_size(mode :: Atom) -> i64 {
+    result = mode
+    |> grow_map(%{a: 1, b: 2})
+    ~> {
+      _ -> %{}
+    }
+
+    Map.size(result)
+  }
+
+  fn size_after_put(:go :: Atom, source :: %{Atom => i64}) -> i64 {
+    grown = Map.put(source, :b, 2)
+    Map.size(grown)
+  }
+
+  fn bound_size(mode :: Atom) -> i64 {
+    mode
+    |> size_after_put(%{a: 1})
+    ~> {
+      _ -> -1
+    }
   }
 }

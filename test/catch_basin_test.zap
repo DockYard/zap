@@ -69,6 +69,10 @@ pub struct CatchBasinTest {
       assert(try_tagged("nope") == {:error, 0})
     }
 
+    test("a step's own argument fills the parameter after the piped value") {
+      assert(try_pick_amount(10, 3) == 3)
+    }
+
     test("a dispatched step succeeding with an empty list yields the empty list") {
       assert(List.length(try_listed("none")) == 0)
       assert(List.length(try_listed("one")) == 1)
@@ -251,5 +255,26 @@ pub struct CatchBasinTest {
     ~> {
       _ -> [9, 9, 9]
     }
+  }
+
+  fn pick_amount(_value :: i64, amount :: i32 = 1) -> i32 {
+    amount
+  }
+
+  fn try_pick_amount(input :: i64, amount :: i32) -> i32 {
+    input
+    |> validate_number()
+    |> pick_amount(amount)
+    ~> {
+      _ -> 0
+    }
+  }
+
+  fn validate_number(value :: i64) -> i64 if value > 0 {
+    value
+  }
+
+  fn validate_number(_value :: i64) -> i64 if false {
+    0
   }
 }

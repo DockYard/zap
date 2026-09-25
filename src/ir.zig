@@ -3117,11 +3117,10 @@ pub const MatchFail = struct {
     };
 };
 
-/// Like match_fail but returns error.NoMatchingClause instead of panicking.
-/// Used in __try function variants for the ~> catch basin operator.
-pub const MatchErrorReturn = struct {
-    scrutinee: LocalId, // the unmatched value
-};
+/// Like match_fail but returns null instead of panicking: a `__try`
+/// variant's no-match exit, for the `~>` catch basin operator. It has no
+/// operands -- the caller hands the unmatched value to the basin itself.
+pub const MatchErrorReturn = struct {};
 
 /// Phase 3.b — a propagating `raise` terminator: `return error.ZapRaise`.
 /// Carries no operands — the boxed `Error` existential is stashed into the
@@ -3339,6 +3338,36 @@ const InstructionBufferFrame = struct {
         self.builder.current_instrs = self.saved;
         self.active = false;
         return owned;
+    }
+};
+
+/// What call-argument preparation (`IrBuilder.prepareCallArgument`) reads
+/// about one argument besides its lowered local.
+const CallArgumentFacts = struct {
+    mode: ValueMode,
+    /// The argument's HIR expression; null for a value that is already a
+    /// local, such as an error-pipe step's piped value.
+    expr: ?*const hir_mod.Expr,
+    /// The type the call site expects (`CallArg.expected_type`).
+    expected_type: hir_mod.TypeId,
+    /// The argument's type as far as ownership goes (`typeOnlyArgType`).
+    ownership_type: hir_mod.TypeId,
+};
+
+/// A call's prepared arguments: the locals passed, their value modes, the
+/// facts each was prepared from, and the shared copies released once the
+/// call returns.
+const LoweredCallArguments = struct {
+    args: std.ArrayList(LocalId) = .empty,
+    arg_modes: std.ArrayList(ValueMode) = .empty,
+    slot_facts: std.ArrayList(CallArgumentFacts) = .empty,
+    shared_release_locals: std.ArrayList(LocalId) = .empty,
+
+    fn deinit(self: *LoweredCallArguments, allocator: std.mem.Allocator) void {
+        self.args.deinit(allocator);
+        self.arg_modes.deinit(allocator);
+        self.slot_facts.deinit(allocator);
+        self.shared_release_locals.deinit(allocator);
     }
 };
 
@@ -7921,6 +7950,349 @@ pub const IrBuilder = struct {
         }
 
         return arg.expr.type_id;
+    }
+
+    /// Lower one HIR call argument to a local, with the target slot's type
+    /// as the expected type (`arity` arguments in all; this one at
+    /// `arg_index`). A borrowed argument lowers without a copy.
+    fn lowerCallArgumentExpr(self: *IrBuilder, target: hir_mod.CallTarget, arity: usize, arg_index: usize, arg: hir_mod.CallArg) !LocalId {
+        const saved_expected_type = self.current_expected_type;
+        const target_expected_type = self.callTargetExpectedType(target, arity, arg_index) orelse arg.expected_type;
+        self.current_expected_type = if (target_expected_type != types_mod.TypeStore.UNKNOWN and
+            target_expected_type != types_mod.TypeStore.ERROR)
+            target_expected_type
+        else
+            null;
+        defer self.current_expected_type = saved_expected_type;
+        return if (arg.mode == .borrow)
+            try self.lowerBorrowArgumentExpr(arg.expr)
+        else
+            try self.lowerExpr(arg.expr);
+    }
+
+    /// The facts call-argument preparation reads from an HIR argument.
+    fn callArgumentFacts(self: *const IrBuilder, arg: hir_mod.CallArg) CallArgumentFacts {
+        return .{
+            .mode = arg.mode,
+            .expr = arg.expr,
+            .expected_type = arg.expected_type,
+            .ownership_type = self.typeOnlyArgType(arg),
+        };
+    }
+
+    /// Prepare the lowered `arg_local` as argument `arg_index` of a call to
+    /// `target` with `arity` arguments and append it to `lowered`: a moved
+    /// ARC value is passed by `move_value`, a shared one by a retained
+    /// `share_value` released after the call, a borrowed one as is.
+    fn prepareCallArgument(
+        self: *IrBuilder,
+        target: hir_mod.CallTarget,
+        arity: usize,
+        arg_index: usize,
+        arg_local: LocalId,
+        facts: CallArgumentFacts,
+        lowered: *LoweredCallArguments,
+    ) !void {
+        const arg_ownership_type = facts.ownership_type;
+        const arg_expr_type = if (facts.expr) |arg_expr| arg_expr.type_id else types_mod.TypeStore.UNKNOWN;
+        // A `.move` arg whose value will be auto-boxed into a
+        // `ProtocolBox` (the target slot is `.protocol_box`) must
+        // NOT move the pre-box concrete value here: that value is a
+        // stack struct (`.trivial`), and moving it produces a
+        // `.trivial` move dest that trips ARC verifier V11. The
+        // OWNING value is the box, constructed below by
+        // `maybeBoxAsProtocol`; the ownership transfer (`move_value`)
+        // is emitted there, over the box local. So pass the raw
+        // value through unchanged here and let the post-box move
+        // carry the `.move` semantics.
+        const arg_autoboxes = blk_box: {
+            const tgt = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
+            if (tgt == types_mod.TypeStore.UNKNOWN or tgt == types_mod.TypeStore.ERROR) break :blk_box false;
+            break :blk_box (try typeIdToZigTypeWithStore(tgt, self.type_store)) == .protocol_box;
+        };
+        const lowered_arg = switch (facts.mode) {
+            .move => blk: {
+                // Partial-move fix: a concrete-parametric protocol
+                // box extracted from a struct field and CONSUMED
+                // here is an unretained borrow of the parent's
+                // field. Route it through the manager-adaptive
+                // clone-on-share so the consume owns its own inner
+                // and does not steal the reference the parent's
+                // scope-exit whole-struct drop re-releases (the
+                // boxed-existential-field double-free). A no-op for
+                // every non-box / non-field-extracted `.move` arg.
+                const consume_local = if (facts.expr) |arg_expr| try self.cloneConsumedBoxFieldExtraction(arg_local, arg_expr) else arg_local;
+                if (arg_autoboxes) break :blk consume_local;
+                const should_move_arc = blk_move: {
+                    if (self.owned_transfer_locals.contains(consume_local)) {
+                        break :blk_move true;
+                    }
+                    const target_ownership_type = self.callTargetExpectedType(target, arity, arg_index) orelse facts.expected_type;
+                    if (target_ownership_type != types_mod.TypeStore.UNKNOWN and
+                        target_ownership_type != types_mod.TypeStore.ERROR and
+                        (self.isArcManagedType(target_ownership_type) or self.typeIdIsProtocolConstraint(target_ownership_type)))
+                    {
+                        break :blk_move true;
+                    }
+                    if (arg_ownership_type != types_mod.TypeStore.UNKNOWN and
+                        arg_ownership_type != types_mod.TypeStore.ERROR and
+                        self.isArcManagedType(arg_ownership_type))
+                    {
+                        break :blk_move true;
+                    }
+                    if (arg_expr_type != types_mod.TypeStore.UNKNOWN and
+                        arg_expr_type != types_mod.TypeStore.ERROR and
+                        self.isArcManagedType(arg_expr_type))
+                    {
+                        break :blk_move true;
+                    }
+                    break :blk_move self.isArcManagedLocal(consume_local);
+                };
+                if (!should_move_arc) break :blk consume_local;
+                const moved_local = self.next_local;
+                self.next_local += 1;
+                try self.current_instrs.append(self.allocator, .{ .move_value = .{ .dest = moved_local, .source = consume_local } });
+                try self.recordMoveValueMetadata(moved_local, consume_local);
+                break :blk moved_local;
+            },
+            .share => blk: {
+                const has_arg_ownership_type = arg_ownership_type != types_mod.TypeStore.UNKNOWN and
+                    arg_ownership_type != types_mod.TypeStore.ERROR;
+                // Three-tier resolution of the share's HIR
+                // source type, in order of preference:
+                //   1. `arg_ownership_type` from the call
+                //      target's parameter signature (most
+                //      authoritative when known).
+                //   2. `arg_expr_type` from the type checker
+                //      (works when the type checker resolved
+                //      the expression to a concrete type).
+                //   3. `local_hir_types[arg_local]` from the
+                //      IR-builder's type tracking (the
+                //      fallback that catches `t.left` /
+                //      `t.right` field accesses on indirect-
+                //      storage recursive struct types where
+                //      the HIR type checker leaves the
+                //      expression type as `UNKNOWN`. Without
+                //      this fallback, no `share_value` is
+                //      emitted at the call site, so no post-
+                //      call `.release` is paired with the
+                //      field-extracted local's `.retain` —
+                //      the binarytrees-class leak.
+                const arg_local_hir = self.local_hir_types.get(arg_local);
+                const arg_local_hir_is_arc = if (arg_local_hir) |tid|
+                    self.isArcManagedType(tid)
+                else
+                    false;
+                const share_hir_source = if (has_arg_ownership_type)
+                    arg_ownership_type
+                else if (arg_expr_type != types_mod.TypeStore.UNKNOWN and arg_expr_type != types_mod.TypeStore.ERROR)
+                    arg_expr_type
+                else if (arg_local_hir) |tid|
+                    tid
+                else
+                    arg_expr_type;
+                const should_share_arc = if (has_arg_ownership_type)
+                    self.isArcManagedType(arg_ownership_type)
+                else if (self.isArcManagedType(arg_expr_type))
+                    true
+                else
+                    arg_local_hir_is_arc;
+                if (should_share_arc) {
+                    const shared_local = self.next_local;
+                    self.next_local += 1;
+                    try self.current_instrs.append(self.allocator, .{ .share_value = .{ .dest = shared_local, .source = arg_local } });
+                    // Phase 1 Class A item 2: emit an
+                    // explicit `.retain { kind: .normal }`
+                    // for the share's dest so the IR carries
+                    // the retain semantics that the ZIR
+                    // `.share_value` mode=retain handler
+                    // used to emit implicitly via
+                    // `retainAny`. The `.share_value` is
+                    // now pure dataflow alias; the retain
+                    // is the IR-level signal every analysis
+                    // pass can see. The ConsumeSiteRewriter
+                    // strips this `.retain` when it rewrites
+                    // the `.share_value` to `.move_value`
+                    // (consume mode transfers ownership
+                    // without bumping refcount).
+                    try self.current_instrs.append(self.allocator, .{ .retain = .{ .value = shared_local, .kind = .normal } });
+                    if (self.known_local_types.get(arg_local)) |src_type| {
+                        try self.known_local_types.put(shared_local, src_type);
+                    }
+                    // Phase E.5 Gap 1: propagate the source's
+                    // HIR type onto `shared_local` so the
+                    // verifier's V2 invariant (release target
+                    // must match the local's HIR-derived
+                    // ownership class) sees the shared local
+                    // as ARC-managed. Without this propagation
+                    // a downstream `.release{value=shared_local}`
+                    // looks like it targets a `.trivial` local
+                    // (the default for unknown HIR types) and
+                    // the verifier raises a spurious mismatch.
+                    //
+                    // Phase H.1: prefer `arg_expr_type` when
+                    // it is ARC-managed and the source local's
+                    // tracked HIR type is `UNKNOWN` or non-ARC.
+                    // The for-comprehension desugaring produces
+                    // call results whose `local_hir_types` entry
+                    // ends up tagged with the synthetic
+                    // `UNKNOWN` type, but the type checker has
+                    // resolved the call's `expr.type_id` to the
+                    // correct list type. Using the type-checked
+                    // expression type at the share site keeps
+                    // the shared-local's ownership class in
+                    // sync with the runtime ABI: we already
+                    // know `arg_expr_type` is ARC-managed
+                    // (the surrounding `if` predicate gates
+                    // the branch on exactly that).
+                    const tracked_hir = self.local_hir_types.get(arg_local);
+                    const shared_hir_type: hir_mod.TypeId = if (tracked_hir) |tid|
+                        (if (self.isArcManagedType(tid)) tid else share_hir_source)
+                    else
+                        share_hir_source;
+                    try self.local_hir_types.put(shared_local, shared_hir_type);
+                    // Propagate param-backed marker so dispatch
+                    // encoders that fall back to runtime type-
+                    // derived helpers for `param: anytype`
+                    // bridge calls still see the share'd local
+                    // as param-backed. Otherwise the encoder
+                    // would burn the post-monomorph nominal
+                    // type into the call name, but the runtime
+                    // value may carry a different instantiation
+                    // (e.g. Map(K, Term)) and trip a type
+                    // mismatch in the generated Zig.
+                    if (self.param_backed_locals.contains(arg_local)) {
+                        try self.param_backed_locals.put(shared_local, {});
+                    }
+                    try lowered.shared_release_locals.append(self.allocator, shared_local);
+                    break :blk shared_local;
+                }
+                break :blk arg_local;
+            },
+            .borrow => arg_local,
+        };
+        try lowered.args.append(self.allocator, lowered_arg);
+        try lowered.arg_modes.append(self.allocator, facts.mode);
+        try lowered.slot_facts.append(self.allocator, facts);
+    }
+
+    /// Finish a call's prepared arguments in place: box a concrete value
+    /// passed to a protocol-typed slot, and widen a numeric argument
+    /// narrower than its slot.
+    fn finishCallArguments(self: *IrBuilder, target: hir_mod.CallTarget, arity: usize, lowered: *LoweredCallArguments) !void {
+        // Phase 1.2.5 Gap 2 follow-up: call-site auto-boxing into
+        // a `runtime.ProtocolBox`. When the target parameter slot
+        // is typed as `.protocol_box(P)` (a `protocol_constraint`
+        // function parameter) and the supplied argument is a
+        // concrete struct value implementing `P`, wrap it via
+        // `maybeBoxAsProtocol`. The struct-literal and union-
+        // variant lowering paths already auto-box at construction
+        // sites; this extends the same coercion to ordinary call
+        // arguments. Without it, calling `Demo.walk(%Outer{})`
+        // against `pub fn walk(e :: Error)` passes the bare
+        // concrete value where a ProtocolBox is expected, and
+        // downstream lowering attempts to emit a
+        // `zap_runtime.Error` namespace member that does not
+        // exist.
+        if (self.type_store) |ts| {
+            for (lowered.slot_facts.items, 0..) |facts, i| {
+                const target_expected_type =
+                    self.callTargetExpectedType(target, arity, i) orelse
+                    facts.expected_type;
+                if (target_expected_type == types_mod.TypeStore.UNKNOWN) continue;
+                if (target_expected_type == types_mod.TypeStore.ERROR) continue;
+                const expected_zig_type = try typeIdToZigTypeWithStore(target_expected_type, ts);
+                if (expected_zig_type != .protocol_box) continue;
+                const boxed = try self.maybeBoxAsProtocol(lowered.args.items[i], expected_zig_type);
+                lowered.args.items[i] = boxed;
+                // Ownership transfer of a freshly-boxed `.move` argument.
+                // The `.move`/`.share`/`.borrow` arg-shape branch above
+                // ran on the PRE-box concrete value (a stack struct — no
+                // ARC handling); `maybeBoxAsProtocol` constructed the
+                // owning `ProtocolBox` HERE. A `.move` arg whose value
+                // is auto-boxed therefore never emitted the
+                // `move_value` that ownership transfer requires, so the
+                // box kept a scope-exit release in the caller. Emit the
+                // move now over the box local: its `+1` transfers into
+                // the call, the move clears the caller's scope-exit
+                // release, and V7 sees a `.move` producer for the
+                // callee's `.owned` slot. This closes the
+                // recoverable-raise side-channel double-free —
+                // `Kernel.recoverable_raise(box)` is a `.move` arg into
+                // the `.owned` wrapper slot, so the raising scope must
+                // NOT also drop the box (the recovered box is the sole
+                // owner). `moved_box` inherits the box's
+                // `known_local_types` AND `local_hir_types` so
+                // `computeLocalOwnership` classifies it `.owned` (the
+                // box's HIR type is the `protocol_constraint` stamped by
+                // `maybeBoxAsProtocol`); without the HIR type it would
+                // be `.trivial` and trip ARC verifier V11. Gated on the
+                // box carrying that HIR type so the move only fires for
+                // genuinely owned boxes.
+                if (i < lowered.arg_modes.items.len and lowered.arg_modes.items[i] == .move) {
+                    if (self.local_hir_types.get(boxed)) |_| {
+                        const moved_box = self.next_local;
+                        self.next_local += 1;
+                        try self.current_instrs.append(self.allocator, .{
+                            .move_value = .{ .dest = moved_box, .source = boxed },
+                        });
+                        try self.recordMoveValueMetadata(moved_box, boxed);
+                        lowered.args.items[i] = moved_box;
+                    }
+                }
+            }
+        }
+
+        // Implicit numeric widening: insert int_widen/float_widen
+        // when an arg's type is narrower than the expected param type.
+        if (self.type_store) |ts| {
+            for (lowered.slot_facts.items, 0..) |facts, i| {
+                const expected = facts.expected_type;
+                if (expected == types_mod.TypeStore.UNKNOWN) continue;
+                const actual = facts.ownership_type;
+                if (actual == types_mod.TypeStore.UNKNOWN) continue;
+                if (ts.canWidenTo(actual, expected)) {
+                    const widened_local = self.next_local;
+                    self.next_local += 1;
+                    const dest_zig_type = try typeIdToZigTypeWithStore(expected, self.type_store);
+                    const actual_type = ts.getType(actual);
+                    if (actual_type == .int) {
+                        try self.current_instrs.append(self.allocator, .{
+                            .int_widen = .{ .dest = widened_local, .source = lowered.args.items[i], .dest_type = dest_zig_type },
+                        });
+                    } else if (actual_type == .float) {
+                        try self.current_instrs.append(self.allocator, .{
+                            .float_widen = .{ .dest = widened_local, .source = lowered.args.items[i], .dest_type = dest_zig_type },
+                        });
+                    } else {
+                        continue;
+                    }
+                    lowered.args.items[i] = widened_local;
+                }
+            }
+        }
+    }
+
+    /// Lower an error-pipe step's arguments exactly as an ordinary call's:
+    /// the piped value first -- shared, since the catch basin receives it
+    /// when no clause matches -- then the step's own arguments.
+    fn lowerErrorPipeStepArguments(self: *IrBuilder, call: hir_mod.CallExpr, pipe_val: LocalId) !LoweredCallArguments {
+        const arity = call.args.len + 1;
+        var lowered: LoweredCallArguments = .{};
+        errdefer lowered.deinit(self.allocator);
+        try self.prepareCallArgument(call.target, arity, 0, pipe_val, .{
+            .mode = .share,
+            .expr = null,
+            .expected_type = types_mod.TypeStore.UNKNOWN,
+            .ownership_type = self.local_hir_types.get(pipe_val) orelse types_mod.TypeStore.UNKNOWN,
+        }, &lowered);
+        for (call.args, 0..) |arg, step_arg_index| {
+            const arg_index = step_arg_index + 1;
+            const arg_local = try self.lowerCallArgumentExpr(call.target, arity, arg_index, arg);
+            try self.prepareCallArgument(call.target, arity, arg_index, arg_local, self.callArgumentFacts(arg), &lowered);
+        }
+        try self.finishCallArguments(call.target, arity, &lowered);
+        return lowered;
     }
 
     fn selectTypeOnlyNamedClause(
@@ -15009,7 +15381,7 @@ pub const IrBuilder = struct {
                 if (self.try_mode) {
                     // Return sentinel empty string — caller checks and substitutes handler
                     try self.current_instrs.append(self.allocator, .{
-                        .match_error_return = .{ .scrutinee = 0 },
+                        .match_error_return = .{},
                     });
                 } else {
                     try self.current_instrs.append(self.allocator, .{
@@ -18782,27 +19154,21 @@ pub const IrBuilder = struct {
     /// call's result so it can be threaded into the next pipe step.
     fn lowerSingleErrorPipeCall(self: *IrBuilder, step: hir_mod.ErrorPipeStep, pipe_val: LocalId) anyerror!LocalId {
         const call = step.expr.kind.call;
-        var arg_locals: std.ArrayList(LocalId) = .empty;
-        defer arg_locals.deinit(self.allocator);
-        try arg_locals.append(self.allocator, pipe_val);
-        for (call.args) |arg| {
-            try arg_locals.append(self.allocator, try self.lowerExpr(arg.expr));
-        }
+        var lowered = try self.lowerErrorPipeStepArguments(call, pipe_val);
+        defer lowered.deinit(self.allocator);
         const call_dest = self.next_local;
         self.next_local += 1;
-        const ep_call_arity = arg_locals.items.len;
-        try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
+        const ep_call_arity = call.args.len + 1;
+        try self.current_instrs.ensureUnusedCapacity(self.allocator, 1 + lowered.shared_release_locals.items.len);
 
         var call_name = try self.resolveErrorPipeStepCallName(call, ep_call_arity);
         errdefer call_name.deinit(self.allocator);
 
-        var final_args_owner: ?[]LocalId = try arg_locals.toOwnedSlice(self.allocator);
-        arg_locals = .empty;
+        var final_args_owner: ?[]LocalId = try lowered.args.toOwnedSlice(self.allocator);
         errdefer if (final_args_owner) |final_args| self.allocator.free(final_args);
 
-        var modes_owner: ?[]ValueMode = try self.allocator.alloc(ValueMode, final_args_owner.?.len);
+        var modes_owner: ?[]ValueMode = try lowered.arg_modes.toOwnedSlice(self.allocator);
         errdefer if (modes_owner) |modes| self.allocator.free(modes);
-        @memset(modes_owner.?, .share);
 
         self.current_instrs.appendAssumeCapacity(.{
             .call_named = .{
@@ -18814,6 +19180,9 @@ pub const IrBuilder = struct {
         });
         final_args_owner = null;
         modes_owner = null;
+        for (lowered.shared_release_locals.items) |shared_local| {
+            self.current_instrs.appendAssumeCapacity(.{ .release = .{ .value = shared_local } });
+        }
         // The step result local is allocated HERE, outside `lowerExpr`'s
         // dest allocation, so it never receives the `local_hir_types`
         // stamp `lowerExpr` gives every ordinary expression dest. Without
@@ -18855,15 +19224,11 @@ pub const IrBuilder = struct {
         defer self.leaveErrorPipeTryLowering();
 
         const call = step.expr.kind.call;
-        var arg_locals: std.ArrayList(LocalId) = .empty;
-        defer arg_locals.deinit(self.allocator);
-        try arg_locals.append(self.allocator, pipe_val);
-        for (call.args) |arg| {
-            try arg_locals.append(self.allocator, try self.lowerExpr(arg.expr));
-        }
+        var step_arguments = try self.lowerErrorPipeStepArguments(call, pipe_val);
+        defer step_arguments.deinit(self.allocator);
         const call_dest = self.next_local;
         self.next_local += 1;
-        const ep_call_arity = arg_locals.items.len;
+        const ep_call_arity = call.args.len + 1;
         var call_name = try self.resolveErrorPipeStepCallName(call, ep_call_arity);
         errdefer call_name.deinit(self.allocator);
 
@@ -18924,13 +19289,11 @@ pub const IrBuilder = struct {
         try self.current_instrs.ensureUnusedCapacity(self.allocator, 1);
         try self.try_variant_names.ensureUnusedCapacity(1);
 
-        var final_args_owner: ?[]LocalId = try arg_locals.toOwnedSlice(self.allocator);
-        arg_locals = .empty;
+        var final_args_owner: ?[]LocalId = try step_arguments.args.toOwnedSlice(self.allocator);
         errdefer if (final_args_owner) |final_args| self.allocator.free(final_args);
 
-        var modes_owner: ?[]ValueMode = try self.allocator.alloc(ValueMode, final_args_owner.?.len);
+        var modes_owner: ?[]ValueMode = try step_arguments.arg_modes.toOwnedSlice(self.allocator);
         errdefer if (modes_owner) |modes| self.allocator.free(modes);
-        @memset(modes_owner.?, .share);
 
         const try_variant_entry = self.try_variant_names.getOrPutAssumeCapacity(call_name.value);
         if (try_variant_entry.found_existing) {
@@ -18958,6 +19321,9 @@ pub const IrBuilder = struct {
         modes_owner = null;
         handler_instrs_owner = null;
         success_instrs_owner = null;
+        for (step_arguments.shared_release_locals.items) |shared_local| {
+            try self.current_instrs.append(self.allocator, .{ .release = .{ .value = shared_local } });
+        }
         // The basin dest is allocated HERE, outside `lowerExpr`'s dest
         // allocation (the `.error_pipe` arm returns this local INSTEAD of
         // the `dest` it pre-stamped), so without an explicit stamp it has
@@ -19895,298 +20261,16 @@ pub const IrBuilder = struct {
                 }
             },
             .call => |call| {
-                var args: std.ArrayList(LocalId) = .empty;
-                var arg_modes: std.ArrayList(ValueMode) = .empty;
-                var shared_release_locals: std.ArrayList(LocalId) = .empty;
+                var lowered_arguments: LoweredCallArguments = .{};
                 for (call.args, 0..) |arg, arg_index| {
-                    const arg_ownership_type = self.typeOnlyArgType(arg);
-                    const arg_local = blk: {
-                        const saved_expected_type = self.current_expected_type;
-                        const target_expected_type = self.callTargetExpectedType(call.target, call.args.len, arg_index) orelse arg.expected_type;
-                        self.current_expected_type = if (target_expected_type != types_mod.TypeStore.UNKNOWN and
-                            target_expected_type != types_mod.TypeStore.ERROR)
-                            target_expected_type
-                        else
-                            null;
-                        defer self.current_expected_type = saved_expected_type;
-                        break :blk if (arg.mode == .borrow)
-                            try self.lowerBorrowArgumentExpr(arg.expr)
-                        else
-                            try self.lowerExpr(arg.expr);
-                    };
-                    // A `.move` arg whose value will be auto-boxed into a
-                    // `ProtocolBox` (the target slot is `.protocol_box`) must
-                    // NOT move the pre-box concrete value here: that value is a
-                    // stack struct (`.trivial`), and moving it produces a
-                    // `.trivial` move dest that trips ARC verifier V11. The
-                    // OWNING value is the box, constructed below by
-                    // `maybeBoxAsProtocol`; the ownership transfer (`move_value`)
-                    // is emitted there, over the box local. So pass the raw
-                    // value through unchanged here and let the post-box move
-                    // carry the `.move` semantics.
-                    const arg_autoboxes = blk_box: {
-                        const tgt = self.callTargetExpectedType(call.target, call.args.len, arg_index) orelse arg.expected_type;
-                        if (tgt == types_mod.TypeStore.UNKNOWN or tgt == types_mod.TypeStore.ERROR) break :blk_box false;
-                        break :blk_box (try typeIdToZigTypeWithStore(tgt, self.type_store)) == .protocol_box;
-                    };
-                    const lowered_arg = switch (arg.mode) {
-                        .move => blk: {
-                            // Partial-move fix: a concrete-parametric protocol
-                            // box extracted from a struct field and CONSUMED
-                            // here is an unretained borrow of the parent's
-                            // field. Route it through the manager-adaptive
-                            // clone-on-share so the consume owns its own inner
-                            // and does not steal the reference the parent's
-                            // scope-exit whole-struct drop re-releases (the
-                            // boxed-existential-field double-free). A no-op for
-                            // every non-box / non-field-extracted `.move` arg.
-                            const consume_local = try self.cloneConsumedBoxFieldExtraction(arg_local, arg.expr);
-                            if (arg_autoboxes) break :blk consume_local;
-                            const should_move_arc = blk_move: {
-                                if (self.owned_transfer_locals.contains(consume_local)) {
-                                    break :blk_move true;
-                                }
-                                const target_ownership_type = self.callTargetExpectedType(call.target, call.args.len, arg_index) orelse arg.expected_type;
-                                if (target_ownership_type != types_mod.TypeStore.UNKNOWN and
-                                    target_ownership_type != types_mod.TypeStore.ERROR and
-                                    (self.isArcManagedType(target_ownership_type) or self.typeIdIsProtocolConstraint(target_ownership_type)))
-                                {
-                                    break :blk_move true;
-                                }
-                                if (arg_ownership_type != types_mod.TypeStore.UNKNOWN and
-                                    arg_ownership_type != types_mod.TypeStore.ERROR and
-                                    self.isArcManagedType(arg_ownership_type))
-                                {
-                                    break :blk_move true;
-                                }
-                                if (arg.expr.type_id != types_mod.TypeStore.UNKNOWN and
-                                    arg.expr.type_id != types_mod.TypeStore.ERROR and
-                                    self.isArcManagedType(arg.expr.type_id))
-                                {
-                                    break :blk_move true;
-                                }
-                                break :blk_move self.isArcManagedLocal(consume_local);
-                            };
-                            if (!should_move_arc) break :blk consume_local;
-                            const moved_local = self.next_local;
-                            self.next_local += 1;
-                            try self.current_instrs.append(self.allocator, .{ .move_value = .{ .dest = moved_local, .source = consume_local } });
-                            try self.recordMoveValueMetadata(moved_local, consume_local);
-                            break :blk moved_local;
-                        },
-                        .share => blk: {
-                            const has_arg_ownership_type = arg_ownership_type != types_mod.TypeStore.UNKNOWN and
-                                arg_ownership_type != types_mod.TypeStore.ERROR;
-                            // Three-tier resolution of the share's HIR
-                            // source type, in order of preference:
-                            //   1. `arg_ownership_type` from the call
-                            //      target's parameter signature (most
-                            //      authoritative when known).
-                            //   2. `arg.expr.type_id` from the type checker
-                            //      (works when the type checker resolved
-                            //      the expression to a concrete type).
-                            //   3. `local_hir_types[arg_local]` from the
-                            //      IR-builder's type tracking (the
-                            //      fallback that catches `t.left` /
-                            //      `t.right` field accesses on indirect-
-                            //      storage recursive struct types where
-                            //      the HIR type checker leaves the
-                            //      expression type as `UNKNOWN`. Without
-                            //      this fallback, no `share_value` is
-                            //      emitted at the call site, so no post-
-                            //      call `.release` is paired with the
-                            //      field-extracted local's `.retain` —
-                            //      the binarytrees-class leak.
-                            const arg_local_hir = self.local_hir_types.get(arg_local);
-                            const arg_local_hir_is_arc = if (arg_local_hir) |tid|
-                                self.isArcManagedType(tid)
-                            else
-                                false;
-                            const share_hir_source = if (has_arg_ownership_type)
-                                arg_ownership_type
-                            else if (arg.expr.type_id != types_mod.TypeStore.UNKNOWN and arg.expr.type_id != types_mod.TypeStore.ERROR)
-                                arg.expr.type_id
-                            else if (arg_local_hir) |tid|
-                                tid
-                            else
-                                arg.expr.type_id;
-                            const should_share_arc = if (has_arg_ownership_type)
-                                self.isArcManagedType(arg_ownership_type)
-                            else if (self.isArcManagedType(arg.expr.type_id))
-                                true
-                            else
-                                arg_local_hir_is_arc;
-                            if (should_share_arc) {
-                                const shared_local = self.next_local;
-                                self.next_local += 1;
-                                try self.current_instrs.append(self.allocator, .{ .share_value = .{ .dest = shared_local, .source = arg_local } });
-                                // Phase 1 Class A item 2: emit an
-                                // explicit `.retain { kind: .normal }`
-                                // for the share's dest so the IR carries
-                                // the retain semantics that the ZIR
-                                // `.share_value` mode=retain handler
-                                // used to emit implicitly via
-                                // `retainAny`. The `.share_value` is
-                                // now pure dataflow alias; the retain
-                                // is the IR-level signal every analysis
-                                // pass can see. The ConsumeSiteRewriter
-                                // strips this `.retain` when it rewrites
-                                // the `.share_value` to `.move_value`
-                                // (consume mode transfers ownership
-                                // without bumping refcount).
-                                try self.current_instrs.append(self.allocator, .{ .retain = .{ .value = shared_local, .kind = .normal } });
-                                if (self.known_local_types.get(arg_local)) |src_type| {
-                                    try self.known_local_types.put(shared_local, src_type);
-                                }
-                                // Phase E.5 Gap 1: propagate the source's
-                                // HIR type onto `shared_local` so the
-                                // verifier's V2 invariant (release target
-                                // must match the local's HIR-derived
-                                // ownership class) sees the shared local
-                                // as ARC-managed. Without this propagation
-                                // a downstream `.release{value=shared_local}`
-                                // looks like it targets a `.trivial` local
-                                // (the default for unknown HIR types) and
-                                // the verifier raises a spurious mismatch.
-                                //
-                                // Phase H.1: prefer `arg.expr.type_id` when
-                                // it is ARC-managed and the source local's
-                                // tracked HIR type is `UNKNOWN` or non-ARC.
-                                // The for-comprehension desugaring produces
-                                // call results whose `local_hir_types` entry
-                                // ends up tagged with the synthetic
-                                // `UNKNOWN` type, but the type checker has
-                                // resolved the call's `expr.type_id` to the
-                                // correct list type. Using the type-checked
-                                // expression type at the share site keeps
-                                // the shared-local's ownership class in
-                                // sync with the runtime ABI: we already
-                                // know `arg.expr.type_id` is ARC-managed
-                                // (the surrounding `if` predicate gates
-                                // the branch on exactly that).
-                                const tracked_hir = self.local_hir_types.get(arg_local);
-                                const shared_hir_type: hir_mod.TypeId = if (tracked_hir) |tid|
-                                    (if (self.isArcManagedType(tid)) tid else share_hir_source)
-                                else
-                                    share_hir_source;
-                                try self.local_hir_types.put(shared_local, shared_hir_type);
-                                // Propagate param-backed marker so dispatch
-                                // encoders that fall back to runtime type-
-                                // derived helpers for `param: anytype`
-                                // bridge calls still see the share'd local
-                                // as param-backed. Otherwise the encoder
-                                // would burn the post-monomorph nominal
-                                // type into the call name, but the runtime
-                                // value may carry a different instantiation
-                                // (e.g. Map(K, Term)) and trip a type
-                                // mismatch in the generated Zig.
-                                if (self.param_backed_locals.contains(arg_local)) {
-                                    try self.param_backed_locals.put(shared_local, {});
-                                }
-                                try shared_release_locals.append(self.allocator, shared_local);
-                                break :blk shared_local;
-                            }
-                            break :blk arg_local;
-                        },
-                        .borrow => arg_local,
-                    };
-                    try args.append(self.allocator, lowered_arg);
-                    try arg_modes.append(self.allocator, arg.mode);
+                    const arg_local = try self.lowerCallArgumentExpr(call.target, call.args.len, arg_index, arg);
+                    try self.prepareCallArgument(call.target, call.args.len, arg_index, arg_local, self.callArgumentFacts(arg), &lowered_arguments);
                 }
-
-                // Phase 1.2.5 Gap 2 follow-up: call-site auto-boxing into
-                // a `runtime.ProtocolBox`. When the target parameter slot
-                // is typed as `.protocol_box(P)` (a `protocol_constraint`
-                // function parameter) and the supplied argument is a
-                // concrete struct value implementing `P`, wrap it via
-                // `maybeBoxAsProtocol`. The struct-literal and union-
-                // variant lowering paths already auto-box at construction
-                // sites; this extends the same coercion to ordinary call
-                // arguments. Without it, calling `Demo.walk(%Outer{})`
-                // against `pub fn walk(e :: Error)` passes the bare
-                // concrete value where a ProtocolBox is expected, and
-                // downstream lowering attempts to emit a
-                // `zap_runtime.Error` namespace member that does not
-                // exist.
-                if (self.type_store) |ts| {
-                    for (call.args, 0..) |arg, i| {
-                        if (i >= args.items.len) break;
-                        const target_expected_type =
-                            self.callTargetExpectedType(call.target, call.args.len, i) orelse
-                            arg.expected_type;
-                        if (target_expected_type == types_mod.TypeStore.UNKNOWN) continue;
-                        if (target_expected_type == types_mod.TypeStore.ERROR) continue;
-                        const expected_zig_type = try typeIdToZigTypeWithStore(target_expected_type, ts);
-                        if (expected_zig_type != .protocol_box) continue;
-                        const boxed = try self.maybeBoxAsProtocol(args.items[i], expected_zig_type);
-                        args.items[i] = boxed;
-                        // Ownership transfer of a freshly-boxed `.move` argument.
-                        // The `.move`/`.share`/`.borrow` arg-shape branch above
-                        // ran on the PRE-box concrete value (a stack struct — no
-                        // ARC handling); `maybeBoxAsProtocol` constructed the
-                        // owning `ProtocolBox` HERE. A `.move` arg whose value
-                        // is auto-boxed therefore never emitted the
-                        // `move_value` that ownership transfer requires, so the
-                        // box kept a scope-exit release in the caller. Emit the
-                        // move now over the box local: its `+1` transfers into
-                        // the call, the move clears the caller's scope-exit
-                        // release, and V7 sees a `.move` producer for the
-                        // callee's `.owned` slot. This closes the
-                        // recoverable-raise side-channel double-free —
-                        // `Kernel.recoverable_raise(box)` is a `.move` arg into
-                        // the `.owned` wrapper slot, so the raising scope must
-                        // NOT also drop the box (the recovered box is the sole
-                        // owner). `moved_box` inherits the box's
-                        // `known_local_types` AND `local_hir_types` so
-                        // `computeLocalOwnership` classifies it `.owned` (the
-                        // box's HIR type is the `protocol_constraint` stamped by
-                        // `maybeBoxAsProtocol`); without the HIR type it would
-                        // be `.trivial` and trip ARC verifier V11. Gated on the
-                        // box carrying that HIR type so the move only fires for
-                        // genuinely owned boxes.
-                        if (i < arg_modes.items.len and arg_modes.items[i] == .move) {
-                            if (self.local_hir_types.get(boxed)) |_| {
-                                const moved_box = self.next_local;
-                                self.next_local += 1;
-                                try self.current_instrs.append(self.allocator, .{
-                                    .move_value = .{ .dest = moved_box, .source = boxed },
-                                });
-                                try self.recordMoveValueMetadata(moved_box, boxed);
-                                args.items[i] = moved_box;
-                            }
-                        }
-                    }
-                }
-
-                // Implicit numeric widening: insert int_widen/float_widen
-                // when an arg's type is narrower than the expected param type.
-                if (self.type_store) |ts| {
-                    for (call.args, 0..) |arg, i| {
-                        if (i >= args.items.len) break;
-                        const expected = arg.expected_type;
-                        if (expected == types_mod.TypeStore.UNKNOWN) continue;
-                        const actual = self.typeOnlyArgType(arg);
-                        if (actual == types_mod.TypeStore.UNKNOWN) continue;
-                        if (ts.canWidenTo(actual, expected)) {
-                            const widened_local = self.next_local;
-                            self.next_local += 1;
-                            const dest_zig_type = try typeIdToZigTypeWithStore(expected, self.type_store);
-                            const actual_type = ts.getType(actual);
-                            if (actual_type == .int) {
-                                try self.current_instrs.append(self.allocator, .{
-                                    .int_widen = .{ .dest = widened_local, .source = args.items[i], .dest_type = dest_zig_type },
-                                });
-                            } else if (actual_type == .float) {
-                                try self.current_instrs.append(self.allocator, .{
-                                    .float_widen = .{ .dest = widened_local, .source = args.items[i], .dest_type = dest_zig_type },
-                                });
-                            } else {
-                                continue;
-                            }
-                            args.items[i] = widened_local;
-                        }
-                    }
-                }
+                try self.finishCallArguments(call.target, call.args.len, &lowered_arguments);
+                lowered_arguments.slot_facts.deinit(self.allocator);
+                var args = lowered_arguments.args;
+                var arg_modes = lowered_arguments.arg_modes;
+                const shared_release_locals = lowered_arguments.shared_release_locals;
 
                 switch (call.target) {
                     .direct => |dc| {

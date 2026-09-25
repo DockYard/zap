@@ -4776,6 +4776,11 @@ pub const HirBuilder = struct {
     fn resolveFunctionParamOwnerships(self: *HirBuilder, name: ast.StringId, arity: u32) anyerror!?[]const Ownership {
         const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
         const family_id = self.graph.resolveFamily(scope_id, name, arity) orelse return null;
+        return self.familyParamOwnerships(family_id);
+    }
+
+    /// The parameter ownerships of family `family_id`, from its first clause.
+    fn familyParamOwnerships(self: *HirBuilder, family_id: scope_mod.FunctionFamilyId) anyerror!?[]const Ownership {
         const family = self.graph.getFamily(family_id);
         if (family.clauses.items.len == 0) return null;
         const clause_ref = family.clauses.items[0];
@@ -4848,6 +4853,11 @@ pub const HirBuilder = struct {
     fn resolveFunctionParamTypes(self: *HirBuilder, name: ast.StringId, arity: u32) anyerror!?[]const types_mod.TypeId {
         const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
         const family_id = self.graph.resolveFamily(scope_id, name, arity) orelse return null;
+        return self.familyParamTypes(family_id);
+    }
+
+    /// The parameter types of family `family_id`, from its first clause.
+    fn familyParamTypes(self: *HirBuilder, family_id: scope_mod.FunctionFamilyId) anyerror!?[]const types_mod.TypeId {
         const family = self.graph.getFamily(family_id);
         if (family.clauses.items.len == 0) return null;
         const clause_ref = family.clauses.items[0];
@@ -9722,12 +9732,14 @@ pub const HirBuilder = struct {
         const piped_arity: u32 = @intCast(step.call.args.len + 1);
         const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
         var step_call = built_expr.kind.call;
-        const piped_group_id: ?u32 = if (self.graph.resolveFamilyAllowingDefaults(scope_id, callee_name, piped_arity)) |resolved|
+        const resolved_family = self.graph.resolveFamilyAllowingDefaults(scope_id, callee_name, piped_arity);
+        const piped_group_id: ?u32 = if (resolved_family) |resolved|
             self.family_to_group.get(resolved.family_id)
         else
             null;
         if (piped_group_id) |group_id| {
             step_call.target = .{ .direct = .{ .function_group_id = group_id } };
+            step_call.args = try self.pipeStepArgumentsAtPipedArity(step_call.args, resolved_family.?.family_id);
         } else if (step_call.target == .direct) {
             step_call.target = .{ .named = .{
                 .struct_name = null,
@@ -9737,6 +9749,28 @@ pub const HirBuilder = struct {
         var step_expr = built_expr.*;
         step_expr.kind = .{ .call = step_call };
         return try self.create(Expr, step_expr);
+    }
+
+    /// A step's own arguments were built at the call's arity, so their modes
+    /// and expected types came from the parameters at their own positions.
+    /// Behind the piped value, argument `i` fills parameter `i + 1` of the
+    /// family the step calls (`family_id`, resolved at the piped arity):
+    /// take its mode and expected type from there.
+    fn pipeStepArgumentsAtPipedArity(self: *HirBuilder, args: []const CallArg, family_id: scope_mod.FunctionFamilyId) ![]const CallArg {
+        const param_types = try self.familyParamTypes(family_id);
+        const param_ownerships = try self.familyParamOwnerships(family_id);
+        const piped_args = try self.allocator.dupe(CallArg, args);
+        for (piped_args, 0..) |*arg, step_arg_index| {
+            const param_index = step_arg_index + 1;
+            arg.expected_type = if (param_types) |types|
+                (if (param_index < types.len) types[param_index] else types_mod.TypeStore.UNKNOWN)
+            else
+                types_mod.TypeStore.UNKNOWN;
+            if (param_ownerships) |ownerships| {
+                if (param_index < ownerships.len) applyOwnershipsToCallArgs(arg[0..1], ownerships[param_index .. param_index + 1]);
+            }
+        }
+        return piped_args;
     }
 
     /// Build an error pipe expression: chain ~> handler

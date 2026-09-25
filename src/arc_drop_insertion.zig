@@ -1422,7 +1422,7 @@ fn relocateDropsInTopLevelStream(
     // The terminator is the last instruction; the scope-exit drops are the
     // maximal run of `.release` instructions immediately before it.
     const terminator_index = stream.len - 1;
-    if (!isReturnEquivalentTerminator(stream[terminator_index])) return null;
+    if (!arc_liveness.isReturnEquivalentTerminator(stream[terminator_index])) return null;
 
     var drop_run_start = terminator_index;
     while (drop_run_start > 0 and stream[drop_run_start - 1] == .release) {
@@ -2033,7 +2033,7 @@ const StreamRebuilder = struct {
             => return &.{},
             else => {},
         }
-        if (!isReturnEquivalentTerminator(instr.*)) return &.{};
+        if (!arc_liveness.isReturnEquivalentTerminator(instr.*)) return &.{};
         const maybe_live_set = self.ownership.live_before_ret.get(id);
         const maybe_owned_set = self.ownership.owned_at_ret.get(id);
         if (maybe_live_set == null and maybe_owned_set == null) return &.{};
@@ -2312,12 +2312,6 @@ const InstructionOutcome = struct {
     retains_before: []ir.Instruction,
 };
 
-/// Mirror of `arc_liveness.isReturnEquivalentTerminator`. Re-declared
-/// here rather than imported to keep the predicate inside this file's
-/// commit boundary; if the analyzer's set ever changes the failure
-/// mode is "drops are not inserted at the new shape" — which is a
-/// crash-free regression that the test suite catches via the
-/// live-before-ret coverage tests.
 /// Synthesize the end-of-struct-arm release for an `optional_dispatch`
 /// whose scrutinee parameter has `.owned` convention. Returns `null`
 /// when the dispatch doesn't fit that shape.
@@ -2370,18 +2364,6 @@ fn instructionsContainOwnedOptionalDispatch(
         if (finder.found) return true;
     }
     return false;
-}
-
-fn isReturnEquivalentTerminator(instr: ir.Instruction) bool {
-    return switch (instr) {
-        .ret,
-        .cond_return,
-        .tail_call,
-        .switch_return,
-        .union_switch_return,
-        => true,
-        else => false,
-    };
 }
 
 /// Returns true when `local_id` names a formal parameter local of
