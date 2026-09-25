@@ -2131,8 +2131,149 @@ fn mapPatternKeyToHir(allocator: std.mem.Allocator, key: *const ast.Expr) anyerr
     return node;
 }
 
-/// Compile a column where the first pattern is `map_match`. The shape mirrors
-/// `compileStructFields` but indexes by key expression rather than field name.
+/// Whether two map-pattern keys are the same key: map-pattern keys are
+/// constant literals (`mapPatternKeyToHir`), so equal kinds with equal values.
+/// Each occurrence is its own AST node, so keys are never compared by pointer.
+fn mapPatternKeysEqual(left: *const ast.Expr, right: *const ast.Expr) bool {
+    return switch (left.*) {
+        .atom_literal => |value| right.* == .atom_literal and right.atom_literal.value == value.value,
+        .int_literal => |value| right.* == .int_literal and right.int_literal.value == value.value,
+        .string_literal => |value| right.* == .string_literal and right.string_literal.value == value.value,
+        .bool_literal => |value| right.* == .bool_literal and right.bool_literal.value == value.value,
+        else => false,
+    };
+}
+
+/// The first key a map pattern in column 0 of `matrix` names, row order: the
+/// next key `compileMapFields` decides. The first remaining field of the
+/// first map row can always be decided (`mapFieldDecidable`): any repeated
+/// binding in it refers to an occurrence already decided.
+fn firstMapPatternKey(matrix: PatternMatrix) ?*const ast.Expr {
+    for (matrix.rows) |row| {
+        if (row.patterns.len == 0) continue;
+        const head = row.patterns[0] orelse continue;
+        if (head.* != .map_match) continue;
+        if (head.map_match.field_bindings.len > 0) return head.map_match.field_bindings[0].key;
+    }
+    return null;
+}
+
+/// The sub-pattern map pattern `head` matches `key`'s value with, when it
+/// names `key` and that field can be decided now (`mapFieldDecidable`).
+fn mapPatternValueFor(allocator: std.mem.Allocator, head: ?*const MatchPattern, key: *const ast.Expr) !?*const MatchPattern {
+    const pattern = head orelse return null;
+    if (pattern.* != .map_match) return null;
+    for (pattern.map_match.field_bindings, 0..) |field, field_index| {
+        if (!mapPatternKeysEqual(field.key, key)) continue;
+        if (!try mapFieldDecidable(allocator, pattern.map_match, field_index)) return null;
+        return field.pattern;
+    }
+    return null;
+}
+
+/// Whether field `field_index` of `map_match` can be decided before the
+/// pattern's other remaining fields: no repeated binding in it refers to a
+/// binding one of those fields binds first. Another row can decide a key out
+/// of this pattern's own field order, and a repeated binding matched before
+/// its first occurrence would have nothing to compare against.
+fn mapFieldDecidable(allocator: std.mem.Allocator, map_match: MapMatch, field_index: usize) !bool {
+    var repeated_binding_ids: std.ArrayList(scope_mod.BindingId) = .empty;
+    defer repeated_binding_ids.deinit(allocator);
+    try collectPatternBindingIds(allocator, map_match.field_bindings[field_index].pattern, .repeated_bind, &repeated_binding_ids);
+    if (repeated_binding_ids.items.len == 0) return true;
+    var fresh_binding_ids: std.ArrayList(scope_mod.BindingId) = .empty;
+    defer fresh_binding_ids.deinit(allocator);
+    for (map_match.field_bindings, 0..) |field, other_index| {
+        if (other_index == field_index) continue;
+        try collectPatternBindingIds(allocator, field.pattern, .fresh_bind, &fresh_binding_ids);
+    }
+    for (repeated_binding_ids.items) |repeated| {
+        for (fresh_binding_ids.items) |fresh| {
+            if (repeated == fresh) return false;
+        }
+    }
+    return true;
+}
+
+/// Append the binding id of every `occurrence` (a fresh or a repeated
+/// binding) anywhere inside `pattern`.
+fn collectPatternBindingIds(
+    allocator: std.mem.Allocator,
+    pattern: *const MatchPattern,
+    occurrence: std.meta.Tag(MatchPattern),
+    binding_ids: *std.ArrayList(scope_mod.BindingId),
+) !void {
+    var pending: std.ArrayList(*const MatchPattern) = .empty;
+    defer pending.deinit(allocator);
+    try pending.append(allocator, pattern);
+    while (pending.pop()) |current| {
+        switch (current.*) {
+            .fresh_bind => |binding| if (occurrence == .fresh_bind) try binding_ids.append(allocator, binding.binding_id),
+            .repeated_bind => |binding| if (occurrence == .repeated_bind) try binding_ids.append(allocator, binding.binding_id),
+            .wildcard, .lexical_pin, .literal => {},
+            .tuple => |elements| try pending.appendSlice(allocator, elements),
+            .list => |elements| try pending.appendSlice(allocator, elements),
+            .list_cons => |cons| {
+                try pending.appendSlice(allocator, cons.heads);
+                try pending.append(allocator, cons.tail);
+            },
+            .struct_match => |struct_match| for (struct_match.field_bindings) |field| {
+                try pending.append(allocator, field.pattern);
+            },
+            .map_match => |nested| for (nested.field_bindings) |field| {
+                try pending.append(allocator, field.pattern);
+            },
+            .binary_match => |binary| for (binary.segments) |segment| {
+                if (segment.pattern) |segment_pattern| try pending.append(allocator, segment_pattern);
+            },
+            .tagged_variant_match => |variant| if (variant.payload) |payload| try pending.append(allocator, payload),
+        }
+    }
+}
+
+/// Map pattern `head` without its `key` field, or null (every map matches)
+/// when no other key is left.
+fn mapPatternWithout(allocator: std.mem.Allocator, head: *const MatchPattern, key: *const ast.Expr) !?*const MatchPattern {
+    var remaining: std.ArrayList(MapFieldBind) = .empty;
+    var removed = false;
+    for (head.map_match.field_bindings) |field| {
+        if (!removed and mapPatternKeysEqual(field.key, key)) {
+            removed = true;
+            continue;
+        }
+        try remaining.append(allocator, field);
+    }
+    if (remaining.items.len == 0) return null;
+    const pattern = try allocator.create(MatchPattern);
+    pattern.* = .{ .map_match = .{ .field_bindings = try remaining.toOwnedSlice(allocator) } };
+    return pattern;
+}
+
+/// `matrix` with every map pattern in column 0 that names no key left --
+/// `%{}`, or one whose keys `compileMapFields` has all decided -- replaced by
+/// a wildcard: it matches every map. The column then dispatches on what
+/// remains, so a whole-map pin after it keeps its check.
+fn withKeylessMapPatternsAsWildcards(allocator: std.mem.Allocator, matrix: PatternMatrix) !PatternMatrix {
+    const rows = try allocator.alloc(PatternRow, matrix.rows.len);
+    for (matrix.rows, rows) |row, *converted| {
+        converted.* = row;
+        if (row.patterns.len == 0) continue;
+        const head = row.patterns[0] orelse continue;
+        if (head.* != .map_match or head.map_match.field_bindings.len > 0) continue;
+        const patterns = try allocator.dupe(?*const MatchPattern, row.patterns);
+        patterns[0] = null;
+        converted.patterns = patterns;
+    }
+    return .{ .rows = rows, .column_count = matrix.column_count, .span = matrix.span };
+}
+
+/// A map pattern matches a map holding every key it names. The column is
+/// decided one key at a time: the first key a map row names splits the rows
+/// into those the key's presence admits -- a row naming it, with the key's
+/// value as a new column, and every row that does not constrain it -- and
+/// those its absence admits, every row not naming it. The map column stays
+/// for the keys still to decide, so rows naming different keys each match
+/// when their own keys are present, in row order.
 fn compileMapFields(
     allocator: std.mem.Allocator,
     matrix: PatternMatrix,
@@ -2141,104 +2282,83 @@ fn compileMapFields(
     next_id: *u32,
     bound_scrutinees: *BoundScrutinees,
 ) anyerror!*const Decision {
-    // Collect distinct keys by AST pointer identity (parser de-duplicates
-    // literal keys — a coarser equivalence check would need an interpreter).
-    var keys: std.ArrayList(*const ast.Expr) = .empty;
+    const decided_key = firstMapPatternKey(matrix) orelse
+        return compilePatternMatrixWithBindings(
+            allocator,
+            try withKeylessMapPatternsAsWildcards(allocator, matrix),
+            scrutinee_ids,
+            next_id,
+            bound_scrutinees,
+        );
+
+    const value_scrutinee_id = next_id.*;
+    next_id.* += 1;
+    // The looked-up key must be the REAL key expression — the IR's
+    // `extract_map` lowering lowers `key.*` to the runtime `map_get` /
+    // `map_has_key` key operand. Map-pattern keys are constant literals
+    // (atom shorthand `%{a: v}` or arrow `%{lit => v}`), so convert the
+    // literal AST key into its HIR literal form.
+    const extractions = try allocator.alloc(MapKeyExtraction, 1);
+    extractions[0] = .{ .key = try mapPatternKeyToHir(allocator, decided_key), .scrutinee_id = value_scrutinee_id };
+
+    // A branch takes no row after one that matches everything left in it
+    // (no guard, every pattern a wildcard): no later row can be reached there.
+    var present_rows: std.ArrayList(PatternRow) = .empty;
+    var absent_rows: std.ArrayList(PatternRow) = .empty;
+    var present_decided = false;
+    var absent_decided = false;
     for (matrix.rows) |row| {
-        if (row.patterns.len == 0) continue;
-        const pat = row.patterns[0];
-        if (isWildcardPattern(pat)) continue;
-        if (pat.?.* != .map_match) continue;
-        for (pat.?.map_match.field_bindings) |fb| {
-            var found = false;
-            for (keys.items) |existing| {
-                if (existing == fb.key) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) try keys.append(allocator, fb.key);
-        }
-    }
-
-    if (keys.items.len == 0) {
-        return stripColumnAndRecurse(allocator, matrix, scrutinee_ids, next_id, bound_scrutinees);
-    }
-
-    var extractions: std.ArrayList(MapKeyExtraction) = .empty;
-    var key_scrutinee_ids: std.ArrayList(u32) = .empty;
-    for (keys.items) |key_expr| {
-        const sid = next_id.*;
-        next_id.* += 1;
-        // The looked-up key must be the REAL key expression — the IR's
-        // `extract_map` lowering lowers `key.*` to the runtime `map_get` /
-        // `map_has_key` key operand. A `nil_lit` placeholder (the prior
-        // behaviour) made the IR emit `nil` as the key, which is a type
-        // error against the `Map(K, V)` key parameter and silently broke
-        // every bare map-pattern arm. Map-pattern keys are constant
-        // literals (atom shorthand `%{a: v}` or arrow `%{lit => v}`), so
-        // convert the literal AST key into its HIR literal form.
-        const key_hir = try mapPatternKeyToHir(allocator, key_expr);
-        try extractions.append(allocator, .{ .key = key_hir, .scrutinee_id = sid });
-        try key_scrutinee_ids.append(allocator, sid);
-    }
-
-    const remaining_scrutinees = if (scrutinee_ids.len > 1) scrutinee_ids[1..] else @as([]const u32, &.{});
-    var combined_ids: std.ArrayList(u32) = .empty;
-    try combined_ids.appendSlice(allocator, key_scrutinee_ids.items);
-    try combined_ids.appendSlice(allocator, remaining_scrutinees);
-
-    var success_rows: std.ArrayList(PatternRow) = .empty;
-    var failure_rows: std.ArrayList(PatternRow) = .empty;
-    for (matrix.rows) |row| {
+        if (present_decided and absent_decided) break;
         if (row.patterns.len == 0) continue;
         const head = row.patterns[0];
-        const tail = if (row.patterns.len > 1) row.patterns[1..] else @as([]const ?*const MatchPattern, &.{});
-        if (isWildcardPattern(head)) {
-            var new_pats: std.ArrayList(?*const MatchPattern) = .empty;
-            for (keys.items) |_| try new_pats.append(allocator, null);
-            try new_pats.appendSlice(allocator, tail);
-            try success_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
-            try failure_rows.append(allocator, row);
-            continue;
-        }
-        if (head.?.* != .map_match) {
-            // Pins, repeated binds, and other shapes keep their own test
-            // on the shape-mismatch path, column intact.
-            try failure_rows.append(allocator, row);
-            continue;
-        }
-        const mm = head.?.map_match;
-        var new_pats: std.ArrayList(?*const MatchPattern) = .empty;
-        for (keys.items) |k| {
-            var matched: ?*const MatchPattern = null;
-            for (mm.field_bindings) |fb| {
-                if (fb.key == k) {
-                    matched = fb.pattern;
-                    break;
-                }
+        const tail = row.patterns[1..];
+        var present_patterns: std.ArrayList(?*const MatchPattern) = .empty;
+        if (try mapPatternValueFor(allocator, head, decided_key)) |value_pattern| {
+            try present_patterns.append(allocator, value_pattern);
+            try present_patterns.append(allocator, try mapPatternWithout(allocator, head.?, decided_key));
+        } else {
+            // A wildcard, a whole-map binding or pin, or a map pattern not
+            // naming the key (or not able to decide it yet): the key's
+            // presence decides nothing for it.
+            try present_patterns.append(allocator, null);
+            try present_patterns.append(allocator, head);
+            if (!absent_decided) {
+                try absent_rows.append(allocator, row);
+                if (row.guard == null and allWildcardPatterns(row.patterns)) absent_decided = true;
             }
-            try new_pats.append(allocator, matched);
         }
-        try new_pats.appendSlice(allocator, tail);
-        try success_rows.append(allocator, try continueRow(allocator, row, try new_pats.toOwnedSlice(allocator), scrutinee_ids[0]));
+        try present_patterns.appendSlice(allocator, tail);
+        if (!present_decided) {
+            const patterns = try present_patterns.toOwnedSlice(allocator);
+            try present_rows.append(allocator, .{
+                .patterns = patterns,
+                .body_index = row.body_index,
+                .guard = row.guard,
+                .pending_bindings = row.pending_bindings,
+            });
+            if (row.guard == null and allWildcardPatterns(patterns)) present_decided = true;
+        }
     }
 
-    const success_decision = try compilePatternMatrixWithBindings(
+    const present_ids = try allocator.alloc(u32, scrutinee_ids.len + 1);
+    present_ids[0] = value_scrutinee_id;
+    @memcpy(present_ids[1..], scrutinee_ids);
+
+    const present_decision = try compilePatternMatrixWithBindings(
         allocator,
         .{
-            .rows = try success_rows.toOwnedSlice(allocator),
-            .column_count = @as(u32, @intCast(keys.items.len)) + (matrix.column_count - 1),
+            .rows = try present_rows.toOwnedSlice(allocator),
+            .column_count = matrix.column_count + 1,
             .span = matrix.span,
         },
-        try combined_ids.toOwnedSlice(allocator),
+        present_ids,
         next_id,
         bound_scrutinees,
     );
-    const failure_decision = try compilePatternMatrixWithBindings(
+    const absent_decision = try compilePatternMatrixWithBindings(
         allocator,
         .{
-            .rows = try failure_rows.toOwnedSlice(allocator),
+            .rows = try absent_rows.toOwnedSlice(allocator),
             .column_count = matrix.column_count,
             .span = matrix.span,
         },
@@ -2250,9 +2370,9 @@ fn compileMapFields(
     const node = try allocator.create(Decision);
     node.* = .{ .extract_map = .{
         .scrutinee = scrutinee_expr,
-        .keys = try extractions.toOwnedSlice(allocator),
-        .success = success_decision,
-        .failure = failure_decision,
+        .keys = extractions,
+        .success = present_decision,
+        .failure = absent_decision,
     } };
     return node;
 }
@@ -17696,4 +17816,85 @@ test "where bound: a guard chooses among clauses that declare the same bounds" {
     defer arena.deinit();
     const errors = try hirBuildErrorsForTest(arena.allocator(), source);
     try std.testing.expectEqual(@as(usize, 0), errors.len);
+}
+
+const MapPatternMatrixShape = enum {
+    /// Row i: `%{kind: :value_i}`, then a catch-all -- one key, a literal per row.
+    same_key_literals,
+    /// Row i: `%{key_i: bound_i}`, then a catch-all -- a different key per row.
+    distinct_key_binds,
+};
+
+/// Compiles a `row_count`-row map-pattern matrix of `shape` and reports the
+/// decision nodes it consumed. Every key is its own AST node, as the parser
+/// builds one per occurrence.
+fn mapPatternDecisionNodes(row_count: u32, shape: MapPatternMatrixShape) !u32 {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var rows: std.ArrayList(PatternRow) = .empty;
+    for (0..row_count) |row_index| {
+        const key = try allocator.create(ast.Expr);
+        key.* = .{ .atom_literal = .{
+            .meta = makeHirTestMeta(),
+            .value = switch (shape) {
+                .same_key_literals => 1,
+                .distinct_key_binds => @intCast(100 + row_index),
+            },
+        } };
+        const value = try allocator.create(MatchPattern);
+        value.* = switch (shape) {
+            .same_key_literals => .{ .literal = .{ .atom = @intCast(200 + row_index) } },
+            .distinct_key_binds => .{ .fresh_bind = .{
+                .name = @intCast(300 + row_index),
+                .binding_id = @intCast(400 + row_index),
+                .span = makeHirTestMeta().span,
+            } },
+        };
+        const fields = try allocator.alloc(MapFieldBind, 1);
+        fields[0] = .{ .key = key, .pattern = value };
+        const map_pattern = try allocator.create(MatchPattern);
+        map_pattern.* = .{ .map_match = .{ .field_bindings = fields } };
+        const patterns = try allocator.alloc(?*const MatchPattern, 1);
+        patterns[0] = map_pattern;
+        try rows.append(allocator, .{ .patterns = patterns, .body_index = @intCast(row_index), .guard = null, .pending_bindings = &.{} });
+    }
+    const catch_all = try allocator.alloc(?*const MatchPattern, 1);
+    catch_all[0] = null;
+    try rows.append(allocator, .{ .patterns = catch_all, .body_index = row_count, .guard = null, .pending_bindings = &.{} });
+
+    const scrutinee_ids = [_]u32{0};
+    var next_id: u32 = 900;
+    var bound_scrutinees = BoundScrutinees.init(allocator);
+    var budget = PatternMatrixBudget{};
+    active_pattern_matrix_budget = &budget;
+    defer active_pattern_matrix_budget = null;
+    _ = try compilePatternMatrixWithBindings(
+        allocator,
+        .{ .rows = rows.items, .column_count = 1, .span = makeHirTestMeta().span },
+        &scrutinee_ids,
+        &next_id,
+        &bound_scrutinees,
+    );
+    return budget.nodes;
+}
+
+test "P0-07 map pattern decisions grow linearly with rows naming one key" {
+    // `case event { %{kind: :v1} -> ..; ...; %{kind: :vN} -> ..; _ -> .. }`:
+    // every row names the same key (a separate AST node per row), so the key
+    // is decided once and its values switch -- doubling the rows roughly
+    // doubles the nodes rather than squaring or exponentiating them.
+    const six = try mapPatternDecisionNodes(6, .same_key_literals);
+    const twelve = try mapPatternDecisionNodes(12, .same_key_literals);
+    try std.testing.expect(twelve <= 3 * six);
+}
+
+test "P0-07 map pattern decisions grow linearly with rows naming different keys" {
+    // `fn h(%{k1: v}) ..; ..; fn h(%{kN: v}) ..; fn h(_) ..`: a row whose
+    // pattern binds its only key's value matches once that key is present,
+    // so no later row is decided under it.
+    const six = try mapPatternDecisionNodes(6, .distinct_key_binds);
+    const twelve = try mapPatternDecisionNodes(12, .distinct_key_binds);
+    try std.testing.expect(twelve <= 3 * six);
 }

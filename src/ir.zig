@@ -14762,81 +14762,11 @@ pub const IrBuilder = struct {
                 try self.lowerDecisionTreeForCaseNode(es.success, case_arms, scrutinee_map, dest, span, narrowing_context);
             },
             .extract_map => |em| {
-                const scrutinee_local = try self.resolveScrutinee(em.scrutinee, scrutinee_map);
-                // Pull the map's K/V from the scrutinee's known type
-                // so the ZIR emitter looks up the right `Map(K, V)`
-                // cell. Falls back to atom→i64 for legacy maps that
-                // don't carry concrete types.
-                const map_zig_type = self.known_local_types.get(scrutinee_local) orelse ZigType.any;
-                const key_type: ZigType = if (map_zig_type == .map) map_zig_type.map.key.* else .atom;
-                const value_type: ZigType = if (map_zig_type == .map) map_zig_type.map.value.* else .i64;
-                // Resolve the map's value HIR type so the extracted
-                // local participates in `arc_managed_locals` when the
-                // value type is ARC-managed (List, Map, recursive
-                // struct, etc.). Same fix shape as commit ce5e715
-                // (`emitMapBindings`) applied to the decision-tree
-                // case-extraction path.
-                const value_hir_type: ?hir_mod.TypeId = blk: {
-                    const ts = self.type_store orelse break :blk null;
-                    const scrutinee_hir = self.local_hir_types.get(scrutinee_local) orelse break :blk null;
-                    const t = ts.getType(scrutinee_hir);
-                    if (t != .map) break :blk null;
-                    break :blk t.map.value;
-                };
-                // Unlike the function-dispatch path (where a typed `%{K -> V}`
-                // PARAMETER is guaranteed by its type to be a map and every
-                // key extraction structurally "matches"), a map pattern in a
-                // case/with/for ARM (`%{a: v} ->`) must match ONLY when the
-                // scrutinee actually contains every named key — otherwise it
-                // would bind defaults and wrongly shadow later arms (GAP-P3-02
-                // / FU-34). Emit a `map_has_key` presence check per key, AND
-                // them together, guard the value extraction + success subtree
-                // on the combined condition, then lower the failure subtree as
-                // the fall-through (mirroring `check_list`).
-                var presence_condition: ?LocalId = null;
-                for (em.keys) |ke| {
-                    const key_local = try self.lowerExpr(ke.key);
-                    const has_key_local = self.next_local;
-                    self.next_local += 1;
-                    try self.current_instrs.append(self.allocator, .{
-                        .map_has_key = .{
-                            .dest = has_key_local,
-                            .map = scrutinee_local,
-                            .key = key_local,
-                            .key_type = key_type,
-                            .value_type = value_type,
-                        },
-                    });
-                    presence_condition = if (presence_condition) |prev|
-                        try self.emitAnd(prev, has_key_local)
-                    else
-                        has_key_local;
-                }
-
+                const extraction = try self.resolveMapPatternExtraction(em, scrutinee_map);
+                const presence_condition = try self.emitMapPatternPresenceCondition(extraction, em.keys);
                 var frame = self.pushInstructionBuffer();
                 errdefer frame.discardAndRestore();
-                for (em.keys) |ke| {
-                    const key_local = try self.lowerExpr(ke.key);
-                    const default_local = try self.emitDefaultValueForType(value_type);
-                    const value_local = self.next_local;
-                    self.next_local += 1;
-                    if (value_hir_type) |vht| {
-                        try self.local_hir_types.put(value_local, vht);
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .map_get = .{
-                            .dest = value_local,
-                            .map = scrutinee_local,
-                            .key = key_local,
-                            .default = default_local,
-                            .key_type = key_type,
-                            .value_type = value_type,
-                        },
-                    });
-                    try self.emitArcRetainOnAggregateExtract(value_local);
-                    try self.known_local_types.put(value_local, value_type);
-                    try scrutinee_map.put(ke.scrutinee_id, value_local);
-                }
+                try self.emitMapPatternValueExtraction(extraction, em.keys, scrutinee_map);
                 try self.lowerDecisionTreeForCaseNode(em.success, case_arms, scrutinee_map, dest, span, narrowing_context);
                 const success_body = try frame.takeOwnedSliceAndRestore();
 
@@ -14852,6 +14782,111 @@ pub const IrBuilder = struct {
                     self.allocator.free(success_body);
                 }
             },
+        }
+    }
+
+    /// A map pattern's scrutinee with the key and value types its extraction
+    /// reads it at (`resolveMapPatternExtraction`).
+    const MapPatternExtraction = struct {
+        scrutinee_local: LocalId,
+        key_type: ZigType,
+        value_type: ZigType,
+        /// The map's value HIR type, so an extracted value of an ARC-managed
+        /// type (List, Map, recursive struct, ...) joins `arc_managed_locals`
+        /// (the fix shape of commit ce5e715 for `emitMapBindings`).
+        value_hir_type: ?hir_mod.TypeId,
+    };
+
+    /// Resolve the map an `extract_map` decision node matches and the key
+    /// and value types its extraction uses: the scrutinee's known `Map(K, V)`
+    /// type, or atom -> i64 for a legacy map carrying no concrete types.
+    fn resolveMapPatternExtraction(
+        self: *IrBuilder,
+        extract_map: hir_mod.ExtractMapNode,
+        scrutinee_map: *std.AutoHashMap(u32, LocalId),
+    ) !MapPatternExtraction {
+        const scrutinee_local = try self.resolveScrutinee(extract_map.scrutinee, scrutinee_map);
+        const map_zig_type = self.known_local_types.get(scrutinee_local) orelse ZigType.any;
+        const value_hir_type: ?hir_mod.TypeId = blk: {
+            const ts = self.type_store orelse break :blk null;
+            const scrutinee_hir = self.local_hir_types.get(scrutinee_local) orelse break :blk null;
+            const t = ts.getType(scrutinee_hir);
+            if (t != .map) break :blk null;
+            break :blk t.map.value;
+        };
+        return .{
+            .scrutinee_local = scrutinee_local,
+            .key_type = if (map_zig_type == .map) map_zig_type.map.key.* else .atom,
+            .value_type = if (map_zig_type == .map) map_zig_type.map.value.* else .i64,
+            .value_hir_type = value_hir_type,
+        };
+    }
+
+    /// Emit a `map_has_key` check for every key of an `extract_map` node and
+    /// return their conjunction, or null for `%{}`, which every map matches.
+    /// A map pattern matches only a map holding the keys it names -- in a
+    /// `case` arm and in a function head alike: a map's type says nothing
+    /// about which keys it holds, and extracting an absent key would bind a
+    /// default and run the arm or clause (GAP-P3-02 / FU-34). The HIR decides
+    /// one key per node (`compileMapFields`), so rows naming different keys
+    /// each match on their own keys.
+    fn emitMapPatternPresenceCondition(
+        self: *IrBuilder,
+        extraction: MapPatternExtraction,
+        keys: []const hir_mod.MapKeyExtraction,
+    ) !?LocalId {
+        var presence_condition: ?LocalId = null;
+        for (keys) |key_extraction| {
+            const key_local = try self.lowerExpr(key_extraction.key);
+            const has_key_local = self.next_local;
+            self.next_local += 1;
+            try self.current_instrs.append(self.allocator, .{
+                .map_has_key = .{
+                    .dest = has_key_local,
+                    .map = extraction.scrutinee_local,
+                    .key = key_local,
+                    .key_type = extraction.key_type,
+                    .value_type = extraction.value_type,
+                },
+            });
+            presence_condition = if (presence_condition) |previous|
+                try self.emitAnd(previous, has_key_local)
+            else
+                has_key_local;
+        }
+        return presence_condition;
+    }
+
+    /// Extract every key of an `extract_map` node (present, per
+    /// `emitMapPatternPresenceCondition`) into the scrutinee its sub-pattern
+    /// matches.
+    fn emitMapPatternValueExtraction(
+        self: *IrBuilder,
+        extraction: MapPatternExtraction,
+        keys: []const hir_mod.MapKeyExtraction,
+        scrutinee_map: *std.AutoHashMap(u32, LocalId),
+    ) !void {
+        for (keys) |key_extraction| {
+            const key_local = try self.lowerExpr(key_extraction.key);
+            const default_local = try self.emitDefaultValueForType(extraction.value_type);
+            const value_local = self.next_local;
+            self.next_local += 1;
+            if (extraction.value_hir_type) |value_hir_type| {
+                try self.local_hir_types.put(value_local, value_hir_type);
+            }
+            try self.current_instrs.append(self.allocator, .{
+                .map_get = .{
+                    .dest = value_local,
+                    .map = extraction.scrutinee_local,
+                    .key = key_local,
+                    .default = default_local,
+                    .key_type = extraction.key_type,
+                    .value_type = extraction.value_type,
+                },
+            });
+            try self.emitArcRetainOnAggregateExtract(value_local);
+            try self.known_local_types.put(value_local, extraction.value_type);
+            try scrutinee_map.put(key_extraction.scrutinee_id, value_local);
         }
     }
 
@@ -15383,49 +15418,25 @@ pub const IrBuilder = struct {
                 try self.lowerDecisionTreeForDispatch(es.success, clauses, scrutinee_map);
             },
             .extract_map => |em| {
-                const scrutinee_local = try self.resolveScrutinee(em.scrutinee, scrutinee_map);
-                // Pull the map's K/V from the scrutinee's known type
-                // so the ZIR emitter looks up the right `Map(K, V)`
-                // cell. Falls back to atom→i64 for legacy maps that
-                // don't carry concrete types.
-                const map_zig_type = self.known_local_types.get(scrutinee_local) orelse ZigType.any;
-                const key_type: ZigType = if (map_zig_type == .map) map_zig_type.map.key.* else .atom;
-                const value_type: ZigType = if (map_zig_type == .map) map_zig_type.map.value.* else .i64;
-                // Same plumbing as the dispatch path's extract_struct
-                // and the case path's extract_map: resolve the map's
-                // value HIR type and populate `local_hir_types` so the
-                // value-extracted local enters `arc_managed_locals`
-                // when it's ARC-managed.
-                const value_hir_type: ?hir_mod.TypeId = blk: {
-                    const ts = self.type_store orelse break :blk null;
-                    const scrutinee_hir = self.local_hir_types.get(scrutinee_local) orelse break :blk null;
-                    const t = ts.getType(scrutinee_hir);
-                    if (t != .map) break :blk null;
-                    break :blk t.map.value;
-                };
-                for (em.keys) |ke| {
-                    const key_local = try self.lowerExpr(ke.key);
-                    const default_local = try self.emitDefaultValueForType(value_type);
-                    const value_local = self.next_local;
-                    self.next_local += 1;
-                    if (value_hir_type) |vht| {
-                        try self.local_hir_types.put(value_local, vht);
-                    }
-                    try self.current_instrs.append(self.allocator, .{
-                        .map_get = .{
-                            .dest = value_local,
-                            .map = scrutinee_local,
-                            .key = key_local,
-                            .default = default_local,
-                            .key_type = key_type,
-                            .value_type = value_type,
-                        },
-                    });
-                    try self.emitArcRetainOnAggregateExtract(value_local);
-                    try self.known_local_types.put(value_local, value_type);
-                    try scrutinee_map.put(ke.scrutinee_id, value_local);
-                }
+                const extraction = try self.resolveMapPatternExtraction(em, scrutinee_map);
+                const presence_condition = try self.emitMapPatternPresenceCondition(extraction, em.keys);
+                var frame = self.pushInstructionBuffer();
+                errdefer frame.discardAndRestore();
+                try self.emitMapPatternValueExtraction(extraction, em.keys, scrutinee_map);
                 try self.lowerDecisionTreeForDispatch(em.success, clauses, scrutinee_map);
+                const success_body = try frame.takeOwnedSliceAndRestore();
+
+                if (presence_condition) |condition| {
+                    try self.current_instrs.append(self.allocator, .{
+                        .guard_block = .{ .condition = condition, .body = success_body },
+                    });
+                    try self.lowerDecisionTreeForDispatch(em.failure, clauses, scrutinee_map);
+                } else {
+                    // No keys to check (an empty `%{}` pattern matches any
+                    // map): the extraction body is unconditional.
+                    try self.current_instrs.appendSlice(self.allocator, success_body);
+                    self.allocator.free(success_body);
+                }
             },
         }
     }
@@ -34805,13 +34816,17 @@ test "a function's only clause fails the match when its guard or a pattern rejec
         \\  pub fn first([head | _rest] :: [i64]) -> i64 {
         \\    head
         \\  }
+        \\
+        \\  pub fn named(%{name: name} :: %{Atom => String}) -> String {
+        \\    name
+        \\  }
         \\}
     ;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var interner: *ast.StringInterner = undefined;
     const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
-    for ([_][]const u8{ "positive__1", "zero__1", "yes__1", "greet__1", "tagged__1", "first__1" }) |name| {
+    for ([_][]const u8{ "positive__1", "zero__1", "yes__1", "greet__1", "tagged__1", "first__1", "named__1" }) |name| {
         try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, name) > 0);
     }
 }
