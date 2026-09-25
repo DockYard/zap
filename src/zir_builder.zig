@@ -6644,13 +6644,7 @@ pub const ZirDriver = struct {
             self.emitted_main_entry = true;
         }
 
-        // __try variants return optionals: ?ReturnType.
-        // On no-match, they return null. The caller checks and runs the handler.
         const is_try_variant = std.mem.endsWith(u8, func.name, "__try");
-        if (is_try_variant) {
-            if (zir_builder_set_optional_return_type(self.handle) != 0)
-                return error.EmitFailed;
-        }
 
         // Declare the return type. Primitives are handled by mapReturnType
         // above (well-known ZIR refs). Complex types need dedicated ZIR
@@ -6661,6 +6655,16 @@ pub const ZirDriver = struct {
         // Skip for main — Zig requires main to return void or u8.
         if (!is_main and ret_type == 0 and func.return_type != .void and func.return_type != .nil) {
             try self.emitComplexReturnType(func.return_type);
+        }
+
+        // __try variants return optionals: ?ReturnType. On no-match they
+        // return null; the caller checks and runs the handler. Like the
+        // error-union wrap below, this runs AFTER the payload return type is
+        // fully established: the fork composes `?<payload>` from it, so a
+        // tuple / struct / container payload is kept.
+        if (is_try_variant) {
+            if (zir_builder_set_optional_return_type(self.handle) != 0)
+                return error.EmitFailed;
         }
 
         // Phase 3.b: a function carrying the `raises` effect returns a Zig

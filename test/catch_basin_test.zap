@@ -63,6 +63,17 @@ pub struct CatchBasinTest {
       assert(try_local_dispatch("one") == "1")
       assert(try_local_dispatch("nope") == "no local: nope")
     }
+
+    test("a dispatched step returning a tuple yields it or the basin's value") {
+      assert(try_tagged("one") == {:ok, 1})
+      assert(try_tagged("nope") == {:error, 0})
+    }
+
+    test("a dispatched step succeeding with an empty list yields the empty list") {
+      assert(List.length(try_listed("none")) == 0)
+      assert(List.length(try_listed("one")) == 1)
+      assert(List.length(try_listed("nope")) == 3)
+    }
   }
 
   # Multi-clause function — only matches specific strings
@@ -207,6 +218,38 @@ pub struct CatchBasinTest {
     |> local_word()
     ~> {
       val -> "no local: " <> val
+    }
+  }
+
+  fn tag_word("one" :: String) -> {Atom, i64} {
+    {:ok, 1}
+  }
+
+  fn tag_word("two" :: String) -> {Atom, i64} {
+    {:ok, 2}
+  }
+
+  fn try_tagged(input :: String) -> {Atom, i64} {
+    input
+    |> tag_word()
+    ~> {
+      _ -> {:error, 0}
+    }
+  }
+
+  fn list_word("none" :: String) -> [i64] {
+    []
+  }
+
+  fn list_word("one" :: String) -> [i64] {
+    [1]
+  }
+
+  fn try_listed(input :: String) -> [i64] {
+    input
+    |> list_word()
+    ~> {
+      _ -> [9, 9, 9]
     }
   }
 }
