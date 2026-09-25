@@ -21544,7 +21544,12 @@ pub const IrBuilder = struct {
     /// The symbol `group` -- or, given `clause_index`, one clause
     /// entrypoint of a type-only overload group -- is emitted under within
     /// its struct: `<name>__<arity>` (then `__clause_<index>`), the name
-    /// mangled for Zig.
+    /// mangled for Zig. A local (nested or anonymous) function is visible
+    /// only in its enclosing scope, so two enclosing functions may each
+    /// declare one of the same name and arity: its name carries its group id
+    /// (`<name>__local_<id>__<arity>`), so each has its own symbol. Mangling
+    /// doubles every underscore of a source name, so `_<id>` never collides
+    /// with one.
     fn groupLocalSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize) ![]const u8 {
         const raw_name = if (group.name < self.interner.strings.items.len)
             self.interner.get(group.name)
@@ -21552,10 +21557,15 @@ pub const IrBuilder = struct {
             "anonymous";
         const mangled_name = try mangleSymbolForZig(self.allocator, raw_name);
         defer if (mangled_name.ptr != raw_name.ptr) self.allocator.free(mangled_name);
-        return if (clause_index) |index|
-            std.fmt.allocPrint(self.allocator, "{s}__{d}__clause_{d}", .{ mangled_name, group.arity, index })
+        const scoped_name = if (group.is_local)
+            try std.fmt.allocPrint(self.allocator, "{s}__local_{d}", .{ mangled_name, group.id })
         else
-            std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ mangled_name, group.arity });
+            mangled_name;
+        defer if (scoped_name.ptr != mangled_name.ptr) self.allocator.free(scoped_name);
+        return if (clause_index) |index|
+            std.fmt.allocPrint(self.allocator, "{s}__{d}__clause_{d}", .{ scoped_name, group.arity, index })
+        else
+            std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ scoped_name, group.arity });
     }
 
     /// `groupLocalSymbolName` qualified by the struct the group is emitted in

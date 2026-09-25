@@ -72,6 +72,11 @@ pub struct LocalFunctionClausesTest {
       assert(nested_in_later_clause(3, 7) == 10)
     }
 
+    test("keeps same-named locals of different enclosing functions apart") {
+      assert(first_owner(1) == "first 1")
+      assert(second_owner(1) == "second 1")
+    }
+
     test("stays out of calls outside its enclosing function") {
       assert(LocalFunctionClausesTest.padded(5) == 6)
       assert(scaled_by_local_padded(5) == 50)
@@ -263,5 +268,21 @@ pub struct LocalFunctionClausesTest {
     }
 
     padded(value)
+  }
+
+  fn first_owner(value :: i64) -> String {
+    fn helper(candidate :: i64) -> String {
+      "first #{Integer.to_string(candidate)}"
+    }
+
+    helper(value)
+  }
+
+  fn second_owner(value :: i64) -> String {
+    fn helper(candidate :: i64) -> String {
+      "second #{Integer.to_string(candidate)}"
+    }
+
+    helper(value)
   }
 }
