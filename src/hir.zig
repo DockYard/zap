@@ -3752,6 +3752,37 @@ fn operatorProtocol(op: ast.BinaryOp.Op) ?OperatorMeta {
 // HIR builder — converts typed AST to HIR
 // ============================================================
 
+/// Function declarations grouped by name and arity, in first-declaration
+/// order. Every `fn` declaring one name at one arity in a struct body, or
+/// in one block, contributes its clauses, in order, to one function; the
+/// same name at another arity is another function.
+const FunctionDeclFamilies = struct {
+    order: std.ArrayList(scope_mod.FamilyKey) = .empty,
+    decls_by_key: std.AutoHashMapUnmanaged(scope_mod.FamilyKey, std.ArrayList(*const ast.FunctionDecl)) = .empty,
+
+    fn add(self: *FunctionDeclFamilies, allocator: std.mem.Allocator, func: *const ast.FunctionDecl) !void {
+        const arity: u32 = if (func.clauses.len > 0) @intCast(func.clauses[0].params.len) else 0;
+        const key: scope_mod.FamilyKey = .{ .name = func.name, .arity = arity };
+        const entry = try self.decls_by_key.getOrPut(allocator, key);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .empty;
+            try self.order.append(allocator, key);
+        }
+        try entry.value_ptr.append(allocator, func);
+    }
+
+    fn decls(self: *const FunctionDeclFamilies, key: scope_mod.FamilyKey) []const *const ast.FunctionDecl {
+        return self.decls_by_key.get(key).?.items;
+    }
+
+    fn deinit(self: *FunctionDeclFamilies, allocator: std.mem.Allocator) void {
+        var family_decls = self.decls_by_key.valueIterator();
+        while (family_decls.next()) |list| list.deinit(allocator);
+        self.decls_by_key.deinit(allocator);
+        self.order.deinit(allocator);
+    }
+};
+
 pub const HirBuilder = struct {
     allocator: std.mem.Allocator,
     interner: *const ast.StringInterner,
@@ -5723,27 +5754,14 @@ pub const HirBuilder = struct {
     }
 
     fn buildStruct(self: *HirBuilder, mod: *const ast.StructDecl, mod_scope: scope_mod.ScopeId) !Struct {
-        // Group struct functions by {name, arity} so that same-name
-        // functions with different arities become separate groups.
-        const FnGroupKey = struct { name: ast.StringId, arity: u32 };
-        var fn_order: std.ArrayList(FnGroupKey) = .empty;
-        var fn_groups = std.AutoHashMap(FnGroupKey, std.ArrayList(*const ast.FunctionDecl)).init(self.allocator);
-        defer fn_groups.deinit();
+        var families: FunctionDeclFamilies = .{};
+        defer families.deinit(self.allocator);
 
         var type_defs: std.ArrayList(TypeDef) = .empty;
 
         for (mod.items) |item| {
             switch (item) {
-                .function, .priv_function => |func| {
-                    const arity: u32 = if (func.clauses.len > 0) @intCast(func.clauses[0].params.len) else 0;
-                    const key = FnGroupKey{ .name = func.name, .arity = arity };
-                    const entry = try fn_groups.getOrPut(key);
-                    if (!entry.found_existing) {
-                        entry.value_ptr.* = .empty;
-                        try fn_order.append(self.allocator, key);
-                    }
-                    try entry.value_ptr.append(self.allocator, func);
-                },
+                .function, .priv_function => |func| try families.add(self.allocator, func),
                 .type_decl => |td| {
                     try type_defs.append(self.allocator, .{
                         .name = td.name,
@@ -5779,23 +5797,19 @@ pub const HirBuilder = struct {
         // Pre-register all declared function families in family_to_group
         // so that function references like &name/arity can resolve any
         // sibling function regardless of declaration order.
-        for (fn_order.items) |key| {
-            if (fn_groups.getPtr(key)) |_| {
-                if (self.graph.resolveFamily(mod_scope, key.name, key.arity)) |family_id| {
-                    if (!self.family_to_group.contains(family_id)) {
-                        const pre_id = self.next_group_id;
-                        self.next_group_id += 1;
-                        try self.family_to_group.put(family_id, pre_id);
-                    }
+        for (families.order.items) |key| {
+            if (self.graph.resolveFamily(mod_scope, key.name, key.arity)) |family_id| {
+                if (!self.family_to_group.contains(family_id)) {
+                    const pre_id = self.next_group_id;
+                    self.next_group_id += 1;
+                    try self.family_to_group.put(family_id, pre_id);
                 }
             }
         }
 
         var functions: std.ArrayList(FunctionGroup) = .empty;
-        for (fn_order.items) |key| {
-            if (fn_groups.getPtr(key)) |decls| {
-                try functions.append(self.allocator, try self.buildMergedFunctionGroup(decls.items, mod_scope));
-            }
+        for (families.order.items) |key| {
+            try functions.append(self.allocator, try self.buildMergedFunctionGroup(families.decls(key), mod_scope));
         }
 
         return .{
@@ -5909,31 +5923,33 @@ pub const HirBuilder = struct {
         }
     }
 
+    /// Build the local (nested) or anonymous function `decls` declare, as
+    /// group `group_id`: the clauses of every declaration, in order, as one
+    /// group that captures what its clauses read from enclosing functions.
     fn buildFunctionGroup(
         self: *HirBuilder,
-        func: *const ast.FunctionDecl,
+        group_id: u32,
+        decls: []const *const ast.FunctionDecl,
         scope_id: scope_mod.ScopeId,
         fallback_parent: ?u32,
         is_local: bool,
     ) !FunctionGroup {
-        const group_id = self.next_group_id;
-        self.next_group_id += 1;
-
-        const arity: u32 = if (func.clauses.len > 0) @intCast(func.clauses[0].params.len) else 0;
-        if (self.graph.resolveFamily(scope_id, func.name, arity)) |family_id| {
+        const first = decls[0];
+        const arity: u32 = if (first.clauses.len > 0) @intCast(first.clauses[0].params.len) else 0;
+        if (self.graph.resolveFamily(scope_id, first.name, arity)) |family_id| {
             try self.family_to_group.put(family_id, group_id);
         }
 
         const saved_function_name = self.current_function_name;
         const saved_function_name_id = self.current_function_name_id;
-        self.current_function_name = self.interner.get(func.name);
-        self.current_function_name_id = func.name;
+        self.current_function_name = self.interner.get(first.name);
+        self.current_function_name_id = first.name;
         // Phase 3.b: does this function carry the `raises` effect (non-empty
         // inferred/declared row)? If so, a propagating `raise` in its body
         // lowers to `ret_raise`. Resolved from the type store via the stable
         // qualified key built from the owning struct prefix + name + arity.
         const saved_emits_error_union = self.current_function_emits_error_union;
-        self.current_function_emits_error_union = try self.functionEmitsErrorUnion(func, scope_id, arity);
+        self.current_function_emits_error_union = try self.functionEmitsErrorUnion(first, scope_id, arity);
         // #201 — a nested function is a fresh error-handling boundary;
         // an enclosing `try` body's depth must not leak into it (see
         // `buildMergedFunctionGroup` for the full rationale). Reset to 0
@@ -5960,7 +5976,6 @@ pub const HirBuilder = struct {
         const saved_param_names = self.current_param_names;
         const saved_param_binding_ids = self.current_param_binding_ids;
         const saved_param_types = self.current_param_types;
-        self.current_function_root_scope = if (func.clauses.len > 0) self.graph.resolveClauseScope(func.clauses[0].meta) else null;
         self.current_capture_map = std.AutoHashMap(scope_mod.BindingId, u32).init(self.allocator);
         self.current_capture_list = .empty;
 
@@ -5989,9 +6004,15 @@ pub const HirBuilder = struct {
         self.current_map_bindings = .empty;
         self.current_case_bindings = .empty;
 
+        // Each clause has its own function scope, so the root that
+        // separates a clause's own bindings from captured ones is that
+        // clause's scope.
         var clauses: std.ArrayList(Clause) = .empty;
-        for (func.clauses) |clause| {
-            try clauses.append(self.allocator, try self.buildClause(&clause));
+        for (decls) |func| {
+            for (func.clauses) |*clause| {
+                self.current_function_root_scope = self.graph.resolveClauseScope(clause.meta);
+                try clauses.append(self.allocator, try self.buildClause(clause));
+            }
         }
 
         const captures = try self.current_capture_list.toOwnedSlice(self.allocator);
@@ -6000,7 +6021,7 @@ pub const HirBuilder = struct {
         // Validate function naming conventions:
         // - Functions ending with ? must return Bool
         // - Functions ending with ! must call raise() or another ! function
-        const func_name = self.interner.get(func.name);
+        const func_name = self.interner.get(first.name);
         if (func_name.len > 0) {
             const last_char = func_name[func_name.len - 1];
             if (last_char == '?') {
@@ -6012,7 +6033,7 @@ pub const HirBuilder = struct {
                     {
                         try self.errors.append(self.allocator, .{
                             .message = try std.fmt.allocPrint(self.allocator, "function '{s}' ends with '?' but does not return Bool — ? functions must always return Bool", .{func_name}),
-                            .span = func.clauses[0].meta.span,
+                            .span = first.clauses[0].meta.span,
                         });
                         break;
                     }
@@ -6030,7 +6051,7 @@ pub const HirBuilder = struct {
                 if (!has_raise) {
                     try self.errors.append(self.allocator, .{
                         .message = try std.fmt.allocPrint(self.allocator, "function '{s}' ends with '!' but does not raise — ! functions must call raise() or another ! function", .{func_name}),
-                        .span = func.clauses[0].meta.span,
+                        .span = first.clauses[0].meta.span,
                     });
                 }
             }
@@ -6059,11 +6080,11 @@ pub const HirBuilder = struct {
         self.current_case_bindings = saved_case_bindings;
         self.parent_assignment_bindings = saved_parent_bindings;
 
-        const fallback_span: ast.SourceSpan = if (func.clauses.len > 0) func.clauses[0].meta.span else .{ .start = 0, .end = 0 };
+        const fallback_span: ast.SourceSpan = if (first.clauses.len > 0) first.clauses[0].meta.span else .{ .start = 0, .end = 0 };
         const group: FunctionGroup = .{
             .id = group_id,
             .scope_id = scope_id,
-            .name = func.name,
+            .name = first.name,
             .arity = arity,
             .debug_span = if (clauses.items.len > 0) clauses.items[0].debug_span else fallback_span,
             .is_local = is_local,
@@ -6071,7 +6092,7 @@ pub const HirBuilder = struct {
             .clauses = try clauses.toOwnedSlice(self.allocator),
             .fallback_parent = fallback_parent,
         };
-        try self.checkBoundedClauseSelection(&group, &.{func});
+        try self.checkBoundedClauseSelection(&group, decls);
         return group;
     }
 
@@ -7053,16 +7074,35 @@ pub const HirBuilder = struct {
         const bindings_base_len = self.current_assignment_bindings.items.len;
         defer self.current_assignment_bindings.shrinkRetainingCapacity(bindings_base_len);
 
+        // The block's `fn` statements declaring one name at one arity are
+        // one local function, as in a struct body: the collector gathers
+        // their clauses into one family, and a call chooses among all of
+        // them.
+        var local_families: FunctionDeclFamilies = .{};
+        defer local_families.deinit(self.allocator);
         for (stmts) |stmt| {
             switch (stmt) {
-                .function_decl => |func| {
-                    const group_scope = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
-                    const group = try self.buildFunctionGroup(func, group_scope, null, true);
-                    const group_ptr = try self.create(FunctionGroup, group);
-                    try hir_stmts.append(self.allocator, .{ .function_group = group_ptr });
-                },
+                .function_decl => |func| try local_families.add(self.allocator, func),
                 else => {},
             }
+        }
+        // Every local family's group is known before any is built, so a
+        // clause calling a sibling -- declared after it, or between the
+        // caller's own clauses -- calls that sibling's group.
+        const group_scope = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
+        const local_group_ids = try self.allocator.alloc(u32, local_families.order.items.len);
+        defer self.allocator.free(local_group_ids);
+        for (local_families.order.items, local_group_ids) |key, *group_id| {
+            group_id.* = self.next_group_id;
+            self.next_group_id += 1;
+            if (self.graph.resolveFamily(group_scope, key.name, key.arity)) |family_id| {
+                try self.family_to_group.put(family_id, group_id.*);
+            }
+        }
+        for (local_families.order.items, local_group_ids) |key, group_id| {
+            const group = try self.buildFunctionGroup(group_id, local_families.decls(key), group_scope, null, true);
+            const group_ptr = try self.create(FunctionGroup, group);
+            try hir_stmts.append(self.allocator, .{ .function_group = group_ptr });
         }
 
         // Index of the final `.expr` statement (the one whose value
@@ -7120,8 +7160,9 @@ pub const HirBuilder = struct {
                     const value = if (assign.value.* == .anonymous_function) blk: {
                         const anon = assign.value.anonymous_function;
                         const function_type = try self.resolveFunctionValueType(anon.decl.name);
-                        const group_scope = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
-                        const group = try self.buildFunctionGroup(anon.decl, group_scope, null, true);
+                        const group_id = self.next_group_id;
+                        self.next_group_id += 1;
+                        const group = try self.buildFunctionGroup(group_id, &.{anon.decl}, group_scope, null, true);
                         const group_ptr = try self.create(FunctionGroup, group);
                         try hir_stmts.append(self.allocator, .{ .function_group = group_ptr });
                         break :blk try self.buildFunctionValueExpr(group.id, function_type, anon.meta.span);
@@ -8853,7 +8894,9 @@ pub const HirBuilder = struct {
                 // specialize a higher-order callee per closure-argument
                 // effect.
                 function_type = try self.applyClosureValueEffect(function_type, anon.decl, group_scope);
-                const group = try self.buildFunctionGroup(anon.decl, group_scope, null, true);
+                const group_id = self.next_group_id;
+                self.next_group_id += 1;
+                const group = try self.buildFunctionGroup(group_id, &.{anon.decl}, group_scope, null, true);
                 const group_ptr = try self.create(FunctionGroup, group);
                 const closure_expr = try self.buildFunctionValueExpr(group.id, function_type, anon.meta.span);
                 const block = try self.create(Block, .{
@@ -17720,7 +17763,16 @@ fn pinFreeSwitchDecisionNodes(column_count: u32, kind: PinFreeSwitchLiteralKind)
 
 /// The HIR builder's errors for `source`, which must type-check cleanly.
 /// Every allocation lives in `alloc`.
+const HirBuildForTest = struct {
+    program: Program,
+    builder: *const HirBuilder,
+};
+
 fn hirBuildErrorsForTest(alloc: std.mem.Allocator, source: []const u8) ![]const HirBuilder.Error {
+    return (try hirBuildForTest(alloc, source)).builder.errors.items;
+}
+
+fn hirBuildForTest(alloc: std.mem.Allocator, source: []const u8) !HirBuildForTest {
     const parser = try alloc.create(Parser);
     parser.* = try Parser.init(alloc, source);
     const program = try alloc.create(ast.Program);
@@ -17734,8 +17786,52 @@ fn hirBuildErrorsForTest(alloc: std.mem.Allocator, source: []const u8) ![]const 
     try std.testing.expectEqual(@as(usize, 0), checker.errors.items.len);
     const builder = try alloc.create(HirBuilder);
     builder.* = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
-    _ = try builder.buildProgram(program);
-    return builder.errors.items;
+    const hir_program = try builder.buildProgram(program);
+    return .{ .program = hir_program, .builder = builder };
+}
+
+test "a local function's later clause calls a sibling declared between its clauses by group" {
+    const source =
+        \\pub struct Demo {
+        \\  pub fn relay(value :: i64) -> i64 {
+        \\    fn route(0 :: i64) -> i64 {
+        \\      0
+        \\    }
+        \\
+        \\    fn step(candidate :: i64) -> i64 {
+        \\      candidate
+        \\    }
+        \\
+        \\    fn route(candidate :: i64) -> i64 {
+        \\      step(candidate)
+        \\    }
+        \\
+        \\    route(value)
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const built = try hirBuildForTest(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), built.builder.errors.items.len);
+    const relay = built.program.structs[0].functions[0];
+    var route: ?*const FunctionGroup = null;
+    var step: ?*const FunctionGroup = null;
+    for (relay.clauses[0].body.stmts) |stmt| switch (stmt) {
+        .function_group => |group| {
+            const name = built.builder.interner.get(group.name);
+            if (std.mem.eql(u8, name, "route")) route = group;
+            if (std.mem.eql(u8, name, "step")) step = group;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), route.?.clauses.len);
+    const later_body = route.?.clauses[1].body;
+    const tail = later_body.stmts[later_body.stmts.len - 1];
+    try std.testing.expect(tail == .expr and tail.expr.kind == .call);
+    const target = tail.expr.kind.call.target;
+    try std.testing.expect(target == .direct);
+    try std.testing.expectEqual(step.?.id, target.direct.function_group_id);
 }
 
 test "where bound: clauses with different bounds cannot also be chosen by a guard" {

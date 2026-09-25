@@ -27,10 +27,7 @@ pub struct WhereBoundCallSitesTest {
     }
 
     test("runs from the guard of a local function") {
-      # A local function's guard reaching a bounded family compiles: the
-      # call is specialized. (A local function's guarded clause is never
-      # chosen today -- P0-07-REPRO-LOCAL-FUNCTION-GUARD -- so only the
-      # fallback clause is asserted.)
+      assert(local_label(3) == "small")
       assert(local_label(30) == "big")
     }
   }
