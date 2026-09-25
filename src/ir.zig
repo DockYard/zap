@@ -8462,10 +8462,12 @@ pub const IrBuilder = struct {
 
         var uses_decision_tree = false;
 
-        if (group.clauses.len == 1) {
-            // Single clause — no dispatch needed. Emit tuple/struct/binary/map
-            // bindings and the body; a binary pattern's length/prefix checks
-            // gate the body via a guard + match_fail (audit ir-1--02).
+        if (group.clauses.len == 1 and try self.singleClauseMatchesEveryArgument(first_clause)) {
+            // A single clause every argument matches — no dispatch needed.
+            // Emit tuple/struct/binary/map bindings and the body; a binary
+            // pattern's length/prefix checks gate the body via a guard +
+            // match_fail (audit ir-1--02). A single clause that can fail to
+            // match lowers through the decision tree below.
             try self.emitClauseBindingsAndBody(first_clause);
         } else if (try self.canSwitchDispatch(group)) |switch_param| {
             // Emit switch_return for integer literal dispatch
@@ -9405,8 +9407,6 @@ pub const IrBuilder = struct {
         // which compiled cleanly but blew the stack at scale. The
         // ZIR-level loopification dispatch makes the byref case work
         // correctly, so the IR rewrite always runs.
-        _ = params;
-        _ = return_type;
 
         var result: std.ArrayList(Instruction) = .empty;
         for (instrs) |instr| {
@@ -9496,93 +9496,94 @@ pub const IrBuilder = struct {
                             (if (unwrap.dest == r.value.?) unwrap.source else null)
                         else
                             r.value.?;
-                        if (call_slot > 0 and linear_expected_dest != null and result.items[call_slot - 1] == .call_named) {
-                            const cn = result.items[call_slot - 1].call_named;
-                            if (std.mem.eql(u8, cn.name, func_name) and linear_expected_dest.? == cn.dest) {
-                                // Phase E.8 orphan-share fix: scan
-                                // the trailing arg-cleanup releases
-                                // and find their matching prelude
-                                // `.share_value` instructions. We
-                                // will drop both the trailing
-                                // release AND the matching
-                                // `.share_value` from the prelude,
-                                // then substitute the call's arg with
-                                // the share's source. Without this,
-                                // the share_value's retain would
-                                // accumulate +1 refcount per
-                                // iteration (Phase F retry-3 leak).
-                                var dropped_share_dests = std.AutoHashMap(LocalId, void).init(self.allocator);
-                                defer dropped_share_dests.deinit();
-                                var arg_substitutions = std.AutoHashMap(LocalId, LocalId).init(self.allocator);
-                                defer arg_substitutions.deinit();
-                                try collectOrphanShareRewrites(
-                                    result.items[0 .. call_slot - 1],
-                                    result.items[probe..],
-                                    cn.args,
-                                    &dropped_share_dests,
-                                    &arg_substitutions,
-                                );
+                        const linear_self_call: ?SelfTailCall = if (call_slot > 0 and linear_expected_dest != null)
+                            selfTailCall(result.items[call_slot - 1], func_name, enclosing_function_id, linear_expected_dest.?)
+                        else
+                            null;
+                        if (linear_self_call) |self_call| {
+                            // Phase E.8 orphan-share fix: scan
+                            // the trailing arg-cleanup releases
+                            // and find their matching prelude
+                            // `.share_value` instructions. We
+                            // will drop both the trailing
+                            // release AND the matching
+                            // `.share_value` from the prelude,
+                            // then substitute the call's arg with
+                            // the share's source. Without this,
+                            // the share_value's retain would
+                            // accumulate +1 refcount per
+                            // iteration (Phase F retry-3 leak).
+                            var dropped_share_dests = std.AutoHashMap(LocalId, void).init(self.allocator);
+                            defer dropped_share_dests.deinit();
+                            var arg_substitutions = std.AutoHashMap(LocalId, LocalId).init(self.allocator);
+                            defer arg_substitutions.deinit();
+                            try collectOrphanShareRewrites(
+                                result.items[0 .. call_slot - 1],
+                                result.items[probe..],
+                                self_call.args,
+                                &dropped_share_dests,
+                                &arg_substitutions,
+                            );
 
-                                // For each trailing tail-mappable
-                                // instruction, decide:
-                                //   * `.release{value=arg}` — drop on
-                                //     rewrite (callee inherits
-                                //     ownership through tail jump).
-                                //   * everything else — preserve before
-                                //     the new `tail_call` so the
-                                //     refcount op observes pre-tail
-                                //     state and fires before control
-                                //     leaves the function.
-                                var preserved: std.ArrayList(Instruction) = .empty;
-                                defer preserved.deinit(self.allocator);
-                                for (result.items[probe..]) |trailing| {
-                                    std.debug.assert(isTailMappableTrailingInstr(trailing));
-                                    if (isTailReleaseOfArg(trailing, cn.args)) continue;
-                                    try preserved.append(self.allocator, trailing);
-                                }
-
-                                // Build the new prelude in a fresh
-                                // ArrayList, eliding any `.share_value`
-                                // whose dest is in the drop set. We
-                                // can't mutate `result.items[0..probe-1]`
-                                // in place because shrinking it would
-                                // require a memmove; collecting into
-                                // a temp slice keeps the code clear.
-                                var rebuilt_prelude: std.ArrayList(Instruction) = .empty;
-                                defer rebuilt_prelude.deinit(self.allocator);
-                                for (result.items[0 .. call_slot - 1]) |prelude_instr| {
-                                    switch (prelude_instr) {
-                                        .share_value => |sv| {
-                                            if (dropped_share_dests.contains(sv.dest)) continue;
-                                        },
-                                        .retain => |retain| {
-                                            if (dropped_share_dests.contains(retain.value)) continue;
-                                        },
-                                        else => {},
-                                    }
-                                    try rebuilt_prelude.append(self.allocator, prelude_instr);
-                                }
-
-                                // Truncate result and re-emit the
-                                // rebuilt prelude, preserved
-                                // trailing instructions, and the new
-                                // `tail_call` (with substituted args).
-                                // The original `ret` is dropped — the
-                                // tail_call is itself the terminator.
-                                const substituted_args = try applyArgSubstitutions(self.allocator, cn.args, &arg_substitutions);
-                                result.clearRetainingCapacity();
-                                for (rebuilt_prelude.items) |kept| {
-                                    try result.append(self.allocator, kept);
-                                }
-                                for (preserved.items) |kept| {
-                                    try result.append(self.allocator, kept);
-                                }
-                                try result.append(self.allocator, .{ .tail_call = .{
-                                    .name = cn.name,
-                                    .args = substituted_args,
-                                } });
-                                continue; // skip the ret
+                            // For each trailing tail-mappable
+                            // instruction, decide:
+                            //   * `.release{value=arg}` — drop on
+                            //     rewrite (callee inherits
+                            //     ownership through tail jump).
+                            //   * everything else — preserve before
+                            //     the new `tail_call` so the
+                            //     refcount op observes pre-tail
+                            //     state and fires before control
+                            //     leaves the function.
+                            var preserved: std.ArrayList(Instruction) = .empty;
+                            defer preserved.deinit(self.allocator);
+                            for (result.items[probe..]) |trailing| {
+                                std.debug.assert(isTailMappableTrailingInstr(trailing));
+                                if (isTailReleaseOfArg(trailing, self_call.args)) continue;
+                                try preserved.append(self.allocator, trailing);
                             }
+
+                            // Build the new prelude in a fresh
+                            // ArrayList, eliding any `.share_value`
+                            // whose dest is in the drop set. We
+                            // can't mutate `result.items[0..probe-1]`
+                            // in place because shrinking it would
+                            // require a memmove; collecting into
+                            // a temp slice keeps the code clear.
+                            var rebuilt_prelude: std.ArrayList(Instruction) = .empty;
+                            defer rebuilt_prelude.deinit(self.allocator);
+                            for (result.items[0 .. call_slot - 1]) |prelude_instr| {
+                                switch (prelude_instr) {
+                                    .share_value => |sv| {
+                                        if (dropped_share_dests.contains(sv.dest)) continue;
+                                    },
+                                    .retain => |retain| {
+                                        if (dropped_share_dests.contains(retain.value)) continue;
+                                    },
+                                    else => {},
+                                }
+                                try rebuilt_prelude.append(self.allocator, prelude_instr);
+                            }
+
+                            // Truncate result and re-emit the
+                            // rebuilt prelude, preserved
+                            // trailing instructions, and the new
+                            // `tail_call` (with substituted args).
+                            // The original `ret` is dropped — the
+                            // tail_call is itself the terminator.
+                            const substituted_args = try applyArgSubstitutions(self.allocator, self_call.args, &arg_substitutions);
+                            result.clearRetainingCapacity();
+                            for (rebuilt_prelude.items) |kept| {
+                                try result.append(self.allocator, kept);
+                            }
+                            for (preserved.items) |kept| {
+                                try result.append(self.allocator, kept);
+                            }
+                            try result.append(self.allocator, .{ .tail_call = .{
+                                .name = self_call.name,
+                                .args = substituted_args,
+                            } });
+                            continue; // skip the ret
                         }
 
                         // Phase E.7: structural tail-call through `if_expr`
@@ -9657,10 +9658,50 @@ pub const IrBuilder = struct {
                     }
                     try result.append(self.allocator, instr);
                 },
+                .guard_block => |guard| {
+                    // The dispatch decision tree nests every clause body it
+                    // checks -- a guarded or pattern-matched clause, a
+                    // function's only refutable clause included -- in guard
+                    // blocks; the body ends in the clause's `ret`, so a
+                    // self-call in tail position there is the function's.
+                    try result.append(self.allocator, .{ .guard_block = .{
+                        .condition = guard.condition,
+                        .body = try self.rewriteTailCalls(guard.body, func_name, enclosing_function_id, params, return_type),
+                    } });
+                },
                 else => try result.append(self.allocator, instr),
             }
         }
         return try result.toOwnedSlice(self.allocator);
+    }
+
+    /// A self-call of the function being rewritten, found in tail position:
+    /// its arguments and the name its `tail_call` carries.
+    const SelfTailCall = struct {
+        args: []const LocalId,
+        name: []const u8,
+    };
+
+    /// `instruction` as a call of the enclosing function whose result is
+    /// `expected_dest`, or null: a `call_named` by the function's name, or a
+    /// `call_direct` to its id. A `call_direct` counts only when its
+    /// `function` field references the enclosing function -- every direct
+    /// call whose result is the value in tail position satisfies the dest
+    /// check alone, and rewriting a sibling-function call (e.g. `add_ten(0)`
+    /// in a `case` arm of `compute`) into `tail_call name=compute` would
+    /// recurse without end.
+    fn selfTailCall(instruction: Instruction, func_name: []const u8, enclosing_function_id: FunctionId, expected_dest: LocalId) ?SelfTailCall {
+        return switch (instruction) {
+            .call_named => |call| if (std.mem.eql(u8, call.name, func_name) and call.dest == expected_dest)
+                .{ .args = call.args, .name = call.name }
+            else
+                null,
+            .call_direct => |call| if (call.function == enclosing_function_id and call.dest == expected_dest)
+                .{ .args = call.args, .name = func_name }
+            else
+                null,
+            else => null,
+        };
     }
 
     const TailCallRewrite = struct {
@@ -9775,41 +9816,8 @@ pub const IrBuilder = struct {
             return_value.?;
         if (expected_call_dest == null) return .{ .instrs = body, .rewritten = false };
 
-        const TailCallShape = struct {
-            args: []const LocalId,
-            tail_name: []const u8,
-            dest_matches: bool,
-        };
-        const shape: ?TailCallShape = blk: {
-            switch (call_instr) {
-                .call_direct => |cd| break :blk .{
-                    .args = cd.args,
-                    .tail_name = func_name,
-                    // A `call_direct` only counts as a tail-recursive
-                    // self-call when its `function` field references the
-                    // enclosing function. Without this guard, a sibling-
-                    // function call (e.g., `add_ten(0)` in a `case` arm
-                    // of `compute`) would be rewritten into
-                    // `tail_call name=compute`, producing unbounded
-                    // self-recursion at runtime. The dest-equality
-                    // check alone is insufficient: every direct call
-                    // whose result becomes the arm's value satisfies
-                    // it, regardless of which function was actually
-                    // invoked.
-                    .dest_matches = cd.function == enclosing_function_id and cd.dest == expected_call_dest.?,
-                },
-                .call_named => |cn| break :blk .{
-                    .args = cn.args,
-                    .tail_name = cn.name,
-                    .dest_matches = std.mem.eql(u8, cn.name, func_name) and cn.dest == expected_call_dest.?,
-                },
-                else => break :blk null,
-            }
-        };
-        if (shape == null or !shape.?.dest_matches) {
+        const sh = selfTailCall(call_instr, func_name, enclosing_function_id, expected_call_dest.?) orelse
             return .{ .instrs = body, .rewritten = false };
-        }
-        const sh = shape.?;
 
         // Phase E.8 orphan-share fix — see `rewriteTailCalls` for
         // full reasoning. Mirror the same scan-and-substitute logic
@@ -9853,7 +9861,7 @@ pub const IrBuilder = struct {
         }
         const substituted_args = try applyArgSubstitutions(self.allocator, sh.args, &arg_substitutions);
         try new_body.append(self.allocator, .{
-            .tail_call = .{ .name = sh.tail_name, .args = substituted_args },
+            .tail_call = .{ .name = sh.name, .args = substituted_args },
         });
         return .{ .instrs = try new_body.toOwnedSlice(self.allocator), .rewritten = true };
     }
@@ -11067,6 +11075,22 @@ pub const IrBuilder = struct {
         }
         const dominated_body = try self.current_instrs.toOwnedSlice(self.allocator);
         return .{ .guard_block = .{ .condition = frame_condition, .body = dominated_body } };
+    }
+
+    /// Whether a function's only clause matches every argument its parameter
+    /// types admit, apart from a binary frame, which `emitClauseBindingsAndBody`
+    /// gates itself: no guard, and no other parameter pattern that can fail
+    /// (`patternCanFailToMatch`). Such a clause lowers straight into its body;
+    /// any other lowers through the decision tree, so an argument it rejects
+    /// fails the match.
+    fn singleClauseMatchesEveryArgument(self: *IrBuilder, clause: *const hir_mod.Clause) error{OutOfMemory}!bool {
+        if (clause.refinement != null) return false;
+        for (clause.params) |param| {
+            const pattern = param.pattern orelse continue;
+            if (pattern.* == .binary_match) continue;
+            if (try patternCanFailToMatch(self.allocator, pattern)) return false;
+        }
+        return true;
     }
 
     /// Emit all of a single-clause function's parameter bindings
@@ -21696,15 +21720,17 @@ fn zigTypeToEncodedName(zig_type: ZigType) ?[]const u8 {
     };
 }
 
-/// Walks every destructure-binding kind on every clause and returns one past
-/// the maximum local_index used. The result is the lower bound for fresh
 /// Whether a HIR `MatchPattern` is total — guaranteed to match any value of
 /// its declared parameter type without runtime inspection. Fresh bindings and
 /// wildcards qualify; repeated bindings and lexical pins are runtime equality
 /// constraints, and literals, tuples, lists, struct patterns, maps, list-cons,
 /// and binary patterns all perform some structural check and so can fail to
 /// match. Used by `__try`-variant generation to decide whether a
-/// single-clause function needs a dispatch wrapper for catch-basin callers.
+/// single-clause function needs a dispatch wrapper for catch-basin callers;
+/// it mirrors the HIR's `isTotalParamPattern`, which marks the pipe steps
+/// that call the `__try` variant, so the two must stay in step. Whether a
+/// pattern can actually reject an argument of its type is
+/// `patternCanFailToMatch`.
 fn isTotalMatchPattern(pattern: *const hir_mod.MatchPattern) bool {
     return switch (pattern.*) {
         .wildcard, .fresh_bind => true,
@@ -21713,6 +21739,29 @@ fn isTotalMatchPattern(pattern: *const hir_mod.MatchPattern) bool {
     };
 }
 
+/// Whether matching `pattern` can fail for an argument of its parameter's
+/// declared type: a literal, a pin or a repeated binding, a list, cons or map
+/// shape, a union variant or a binary frame, at any depth. Bindings, wildcards
+/// and tuple or struct destructurings of them match every argument.
+fn patternCanFailToMatch(allocator: std.mem.Allocator, pattern: *const hir_mod.MatchPattern) error{OutOfMemory}!bool {
+    var pending: std.ArrayList(*const hir_mod.MatchPattern) = .empty;
+    defer pending.deinit(allocator);
+    try pending.append(allocator, pattern);
+    while (pending.pop()) |current| {
+        switch (current.*) {
+            .wildcard, .fresh_bind => {},
+            .tuple => |elements| try pending.appendSlice(allocator, elements),
+            .struct_match => |struct_match| for (struct_match.field_bindings) |field| {
+                try pending.append(allocator, field.pattern);
+            },
+            else => return true,
+        }
+    }
+    return false;
+}
+
+/// Walks every destructure-binding kind on every clause and returns one past
+/// the maximum local_index used. The result is the lower bound for fresh
 /// local allocation in the function body (binding locals live above this).
 /// All six binding kinds (tuple/struct/list/cons_tail/binary/map) must be
 /// covered — omitting any one silently corrupts the local layout for the
@@ -34679,4 +34728,220 @@ test "where bound: the IR never builds a clause whose bound no specialization ju
     }
     try std.testing.expect(!built_bounded);
     try std.testing.expect(built_open);
+}
+
+/// The number of `match_fail` instructions, at any depth, in the one function
+/// of `program` whose local name starts with `name_prefix`.
+fn matchFailCountForTest(allocator: std.mem.Allocator, program: Program, name_prefix: []const u8) !usize {
+    var found: ?Function = null;
+    for (program.functions) |function| {
+        if (!std.mem.startsWith(u8, function.local_name, name_prefix)) continue;
+        if (found != null) return error.TestFunctionNameAmbiguous;
+        found = function;
+    }
+    const function = found orelse return error.TestFunctionNotFound;
+    const Counter = struct {
+        count: usize = 0,
+        fn visit(counter: *@This(), instruction: *const Instruction) void {
+            if (instruction.* == .match_fail) counter.count += 1;
+        }
+    };
+    var counter = Counter{};
+    for (function.body) |block| try forEachInstructionInStream(allocator, block.instructions, &counter, Counter.visit);
+    return counter.count;
+}
+
+test "a function's only clause fails the match when its guard or a pattern rejects the argument" {
+    const source =
+        \\pub struct Demo {
+        \\  pub fn positive(value :: i64) -> String if value > 0 {
+        \\    "positive"
+        \\  }
+        \\
+        \\  pub fn zero(0) -> String {
+        \\    "zero"
+        \\  }
+        \\
+        \\  pub fn yes(:yes) -> String {
+        \\    "yes"
+        \\  }
+        \\
+        \\  pub fn greet("hi") -> String {
+        \\    "hello"
+        \\  }
+        \\
+        \\  pub fn tagged({:ok, value} :: {Atom, i64}) -> i64 {
+        \\    value
+        \\  }
+        \\
+        \\  pub fn first([head | _rest] :: [i64]) -> i64 {
+        \\    head
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var interner: *ast.StringInterner = undefined;
+    const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
+    for ([_][]const u8{ "positive__1", "zero__1", "yes__1", "greet__1", "tagged__1", "first__1" }) |name| {
+        try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, name) > 0);
+    }
+}
+
+test "an overload specialization's only clause keeps its atom literal check" {
+    // `send(mode, value)` with an `Atom` argument selects the `:async`
+    // clause by type; its specialization holds that clause alone, and a
+    // `mode` other than `:async` must fail the match rather than run it.
+    const source =
+        \\pub struct Demo {
+        \\  pub fn send(:async, payload :: element) -> element {
+        \\    payload
+        \\  }
+        \\
+        \\  pub fn send(_timeout :: i64, payload :: element) -> element {
+        \\    payload
+        \\  }
+        \\
+        \\  pub fn run(mode :: Atom, value :: i64) -> i64 {
+        \\    send(mode, value)
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var interner: *ast.StringInterner = undefined;
+    const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
+    try std.testing.expect(try matchFailCountForTest(arena.allocator(), program, "Demo__send____clause__0") > 0);
+}
+
+test "a function's only clause that matches every argument lowers without a match failure" {
+    const source =
+        \\pub struct Demo {
+        \\  pub fn swap({left, right} :: {i64, i64}) -> {i64, i64} {
+        \\    {right, left}
+        \\  }
+        \\
+        \\  pub fn same(value :: i64) -> i64 {
+        \\    value
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var interner: *ast.StringInterner = undefined;
+    const program = try buildIrProgramForParametricTest(arena.allocator(), source, &interner);
+    try std.testing.expectEqual(@as(usize, 0), try matchFailCountForTest(arena.allocator(), program, "swap__1"));
+    try std.testing.expectEqual(@as(usize, 0), try matchFailCountForTest(arena.allocator(), program, "same__1"));
+}
+
+test "a self-call in tail position inside a dispatch guard block becomes a tail call" {
+    // The dispatch decision tree nests a checked clause's body in a
+    // `guard_block` ending in the clause's `ret` -- a guarded clause of a
+    // multi-clause function, or a function's only refutable clause:
+    //
+    //   guard_block %5 {
+    //     %20 = call_named(name="count", args=[%10])
+    //     ret %20
+    //   }
+    //   match_fail
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    var ir_builder = IrBuilder.init(alloc, &interner);
+    defer ir_builder.deinit();
+
+    const args = try alloc.alloc(LocalId, 1);
+    args[0] = 10;
+    const arg_modes = try alloc.alloc(ValueMode, 1);
+    arg_modes[0] = .share;
+
+    const guard_body = try alloc.alloc(Instruction, 2);
+    guard_body[0] = .{ .call_named = .{ .dest = 20, .name = "count", .args = args, .arg_modes = arg_modes } };
+    guard_body[1] = .{ .ret = .{ .value = 20 } };
+    const instrs = try alloc.alloc(Instruction, 2);
+    instrs[0] = .{ .guard_block = .{ .condition = 5, .body = guard_body } };
+    instrs[1] = .{ .match_fail = .{ .message = "no matching clause", .kind = .match_clause } };
+
+    const params = try alloc.alloc(Param, 1);
+    params[0] = .{ .name = "n", .type_expr = .void, .type_id = null };
+
+    const rewritten = try ir_builder.rewriteTailCalls(instrs, "count", 0, params, .void);
+    try std.testing.expectEqual(@as(usize, 2), rewritten.len);
+    const rewritten_body = rewritten[0].guard_block.body;
+    var saw_tail_call = false;
+    var saw_call_named_to_self = false;
+    for (rewritten_body) |instruction| {
+        switch (instruction) {
+            .tail_call => |tail_call| if (std.mem.eql(u8, tail_call.name, "count")) {
+                saw_tail_call = true;
+            },
+            .call_named => |call| if (std.mem.eql(u8, call.name, "count")) {
+                saw_call_named_to_self = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_tail_call);
+    try std.testing.expect(!saw_call_named_to_self);
+    try std.testing.expect(rewritten[1] == .match_fail);
+}
+
+test "a direct self-call in tail position becomes a tail call at any depth of the dispatch tree" {
+    // A bare local self-call lowers to `call_direct` on the enclosing
+    // function's id -- in a multi-clause function's last clause (the
+    // function's top level) and in a checked clause (a dispatch guard block):
+    //
+    //   guard_block %5 {
+    //     %21 = call_direct(function=7, args=[%11])
+    //     ret %21
+    //   }
+    //   %20 = call_direct(function=7, args=[%10])
+    //   ret %20
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    defer interner.deinit();
+
+    var ir_builder = IrBuilder.init(alloc, &interner);
+    defer ir_builder.deinit();
+
+    const outer_args = try alloc.alloc(LocalId, 1);
+    outer_args[0] = 10;
+    const inner_args = try alloc.alloc(LocalId, 1);
+    inner_args[0] = 11;
+    const arg_modes = try alloc.alloc(ValueMode, 1);
+    arg_modes[0] = .share;
+
+    const guard_body = try alloc.alloc(Instruction, 2);
+    guard_body[0] = .{ .call_direct = .{ .dest = 21, .function = 7, .args = inner_args, .arg_modes = arg_modes } };
+    guard_body[1] = .{ .ret = .{ .value = 21 } };
+    const instrs = try alloc.alloc(Instruction, 3);
+    instrs[0] = .{ .guard_block = .{ .condition = 5, .body = guard_body } };
+    instrs[1] = .{ .call_direct = .{ .dest = 20, .function = 7, .args = outer_args, .arg_modes = arg_modes } };
+    instrs[2] = .{ .ret = .{ .value = 20 } };
+
+    const params = try alloc.alloc(Param, 1);
+    params[0] = .{ .name = "n", .type_expr = .void, .type_id = null };
+
+    const rewritten = try ir_builder.rewriteTailCalls(instrs, "Demo__countdown__1", 7, params, .void);
+    try std.testing.expectEqual(@as(usize, 2), rewritten.len);
+    try std.testing.expect(rewritten[1] == .tail_call);
+    try std.testing.expectEqualStrings("Demo__countdown__1", rewritten[1].tail_call.name);
+    const rewritten_body = rewritten[0].guard_block.body;
+    try std.testing.expectEqual(@as(usize, 1), rewritten_body.len);
+    try std.testing.expect(rewritten_body[0] == .tail_call);
+
+    // A direct call to ANOTHER function in tail position stays a call.
+    const sibling_instrs = try alloc.alloc(Instruction, 2);
+    sibling_instrs[0] = .{ .call_direct = .{ .dest = 20, .function = 8, .args = outer_args, .arg_modes = arg_modes } };
+    sibling_instrs[1] = .{ .ret = .{ .value = 20 } };
+    const sibling_rewritten = try ir_builder.rewriteTailCalls(sibling_instrs, "Demo__countdown__1", 7, params, .void);
+    try std.testing.expect(sibling_rewritten[0] == .call_direct);
+    try std.testing.expect(sibling_rewritten[1] == .ret);
 }

@@ -946,10 +946,10 @@ pub const ZirDriver = struct {
     /// has no runtime storage and cannot back a mutable stack slot — the
     /// corresponding entry `loopify_slots[i]` holds the original param
     /// value Ref directly (not an `alloc` pointer). Such a parameter is
-    /// loop-invariant (the self-recursion threads the same comptime
-    /// callback every iteration — you cannot select a comptime `fn` at
-    /// runtime), so `param_get` reads the entry value and `tail_call`
-    /// skips its store.
+    /// loop-invariant — you cannot select a comptime `fn` at runtime — so
+    /// `param_get` reads the entry value and a `tail_call` passing the
+    /// parameter on skips its store; a `tail_call` passing another callback
+    /// there calls another instantiation of the function instead of looping.
     loopify_slots: ?[]u32 = null,
     /// The reserved `block` wrapping the loop-body copy being emitted in a
     /// loopified function. A loopified `tail_call` stores the next
@@ -958,8 +958,8 @@ pub const ZirDriver = struct {
     /// back-edge. `null` outside loopification.
     loopify_iteration_block: ?u32 = null,
     /// Parallel to `loopify_slots`: `true` at index `i` when that slot is a
-    /// DIRECT (no-storage, loop-invariant) comptime-`fn` parameter rather
-    /// than an `alloc`-backed mutable slot. See `loopify_slots`.
+    /// DIRECT (no-storage) comptime-`fn` parameter rather than an
+    /// `alloc`-backed mutable slot. See `loopify_slots`.
     loopify_slot_direct: ?[]bool = null,
     /// P2-J6 layer-2 bare back-edge poll (plan item 2.5). When the current
     /// function is emitted loopified and the `runtime_concurrency` gate is
@@ -6943,11 +6943,10 @@ pub const ZirDriver = struct {
             // value. `@TypeOf(param)` is that bare `fn` type, which has
             // no runtime storage — `alloc` of it is illegal Zig
             // ("variable of type 'fn (...) ...' must be const or
-            // comptime"). Such a parameter is loop-invariant: the
-            // self-recursion carries the same comptime callback every
-            // iteration. Give it a DIRECT slot (the entry value Ref, no
-            // storage); `param_get` reads it and `tail_call` skips its
-            // store.
+            // comptime"). Such a parameter is loop-invariant. Give it a
+            // DIRECT slot (the entry value Ref, no storage); `param_get`
+            // reads it, a `tail_call` passing it on skips its store, and
+            // one passing another callback is emitted as a call.
             const is_comptime_fn_param = blk: {
                 if (i < capture_count) break :blk false;
                 const param_index = i - capture_count;
@@ -8996,6 +8995,21 @@ pub const ZirDriver = struct {
                         const ref = try self.refForValueLocal(arg);
                         try arg_refs.append(self.allocator, ref);
                     }
+                    // A DIRECT slot (a comptime `fn` param) carries the
+                    // callback the function was entered with. A self-call
+                    // passing a different callback there -- `alternate(g,
+                    // f, ...)` swapping its callbacks -- calls another
+                    // instantiation of the function, not this loop: emit it
+                    // as that call.
+                    if (self.loopify_slot_direct) |direct| {
+                        for (arg_refs.items, 0..) |arg_ref, i| {
+                            if (i >= slots.len or i >= direct.len) break;
+                            if (direct[i] and arg_ref != slots[i]) {
+                                try self.emitSelfCallAndReturn(tc.name, arg_refs.items);
+                                return;
+                            }
+                        }
+                    }
                     // Commit the new arg values into their slots, then
                     // break to the iteration block: the tail call ends
                     // this iteration from however deep in the body it
@@ -9045,31 +9059,17 @@ pub const ZirDriver = struct {
                     _ = try self.emitKernelCall("procReductionTick", &.{});
                 }
 
-                // Guaranteed tail call: set always_tail modifier (4) so LLVM
-                // emits a tail call that reuses the current stack frame.
-                // Tail calls are always intra-struct (self-recursion).
-                zir_builder_set_call_modifier(self.handle, 4); // always_tail
                 var args: std.ArrayListUnmanaged(u32) = .empty;
                 defer args.deinit(self.allocator);
                 for (tc.args) |arg| {
                     const ref = try self.refForValueLocal(arg);
                     try args.append(self.allocator, ref);
                 }
-                const tail_name = if (self.current_emit_struct != null)
-                    if (self.findFunctionByName(tc.name)) |tf| tf.local_name else tc.name
-                else
-                    tc.name;
-                const call_ref = zir_builder_emit_call(
-                    self.handle,
-                    tail_name.ptr,
-                    @intCast(tail_name.len),
-                    args.items.ptr,
-                    @intCast(args.items.len),
-                );
-                if (call_ref == error_ref) return error.EmitFailed;
-                if (zir_builder_emit_ret(self.handle, call_ref) != 0) {
-                    return error.EmitFailed;
-                }
+                // Guaranteed tail call: set always_tail modifier (4) so LLVM
+                // emits a tail call that reuses the current stack frame.
+                // Tail calls are always intra-struct (self-recursion).
+                zir_builder_set_call_modifier(self.handle, 4); // always_tail
+                try self.emitSelfCallAndReturn(tc.name, args.items);
             },
 
             // Enum literal — intern as atom
@@ -12118,6 +12118,26 @@ pub const ZirDriver = struct {
     /// Emit a repeat instruction (jump back to loop header).
     fn emitRepeat(self: *ZirDriver) BuildError!void {
         if (zir_builder_emit_repeat(self.handle) != 0) return error.EmitFailed;
+    }
+
+    /// Call the function `name` (the one being emitted, or another
+    /// instantiation of it) with `arg_refs` and return its result: the call
+    /// a self-`tail_call` makes when it is not this function's loop back-edge.
+    /// A call modifier set just before (`always_tail`) applies to this call.
+    fn emitSelfCallAndReturn(self: *ZirDriver, name: []const u8, arg_refs: []const u32) BuildError!void {
+        const call_name = if (self.current_emit_struct != null)
+            if (self.findFunctionByName(name)) |function| function.local_name else name
+        else
+            name;
+        const call_ref = zir_builder_emit_call(
+            self.handle,
+            call_name.ptr,
+            @intCast(call_name.len),
+            arg_refs.ptr,
+            @intCast(arg_refs.len),
+        );
+        if (call_ref == error_ref) return error.EmitFailed;
+        if (zir_builder_emit_ret(self.handle, call_ref) != 0) return error.EmitFailed;
     }
 
     /// Emit a `break` carrying `operand` to a block reserved with

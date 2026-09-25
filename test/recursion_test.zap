@@ -41,6 +41,18 @@ pub struct RecursionTest {
     test("tail recursive countdown reaches zero") {
       assert(countdown(10) == 0)
     }
+
+    test("a bare self-call in the last clause of a guarded function recurses a million deep") {
+      assert(drain(1000000) == 0)
+    }
+
+    test("a self-call passing its callback on recurses a million deep") {
+      assert(apply_times(fn(value :: i64) -> i64 { value + 1 }, 1000000, 0) == 1000000)
+    }
+
+    test("a self-call that swaps its callbacks runs the swapped callbacks") {
+      assert(alternate(fn(value :: i64) -> i64 { value + 1 }, fn(value :: i64) -> i64 { value * 10 }, 3, 1) == 21)
+    }
   }
 
   pub struct LoopState {
@@ -107,5 +119,29 @@ pub struct RecursionTest {
 
   fn countdown(n :: i64) -> i64 {
     countdown(n - 1)
+  }
+
+  fn drain(n :: i64) -> i64 if n <= 0 {
+    0
+  }
+
+  fn drain(n :: i64) -> i64 {
+    drain(n - 1)
+  }
+
+  fn apply_times(step :: fn(i64) -> i64, remaining :: i64, value :: i64) -> i64 if remaining > 0 {
+    apply_times(step, remaining - 1, step(value))
+  }
+
+  fn apply_times(_step :: fn(i64) -> i64, _remaining :: i64, value :: i64) -> i64 {
+    value
+  }
+
+  fn alternate(first :: fn(i64) -> i64, second :: fn(i64) -> i64, remaining :: i64, value :: i64) -> i64 if remaining > 0 {
+    alternate(second, first, remaining - 1, first(value))
+  }
+
+  fn alternate(_first :: fn(i64) -> i64, _second :: fn(i64) -> i64, _remaining :: i64, value :: i64) -> i64 {
+    value
   }
 }

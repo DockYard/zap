@@ -1,0 +1,122 @@
+@doc = """
+  A function head matches only the arguments its guard and patterns admit,
+  whether the function has one clause or several: a guard, a literal at any
+  depth and a list shape are checked, not assumed. A matching argument runs
+  the clause and binds its variables; a non-matching one moves on to the next
+  clause, and past the last clause fails the match (asserted on the lowered
+  IR by the `only clause` IR tests, since a failed match ends the process). A
+  self-call in tail position inside a checked clause stays a tail call.
+  """
+
+pub struct FunctionHeadMatchTest {
+  use Zest.Case
+
+  describe("a function's only clause") {
+    test("runs its body for an argument its guard admits") {
+      assert(positive(3) == "positive")
+    }
+
+    test("runs its body for arguments matching its literal patterns") {
+      assert(zero(0) == "zero")
+      assert(yes(:yes) == "yes")
+      assert(greet("hi") == "hello")
+      assert(tagged({:ok, 5}) == 5)
+      assert(pair({0, 9}) == 9)
+    }
+
+    test("binds the elements of a list pattern") {
+      assert(first([4, 5, 6]) == 4)
+      assert(second([4, 5, 6]) == 5)
+    }
+
+    test("binds the value of a map key its pattern names") {
+      assert(named(%{name: "ada"}) == "ada")
+    }
+
+    test("keeps a self-call in tail position a tail call") {
+      assert(count_down_to_zero(1000000, 0) == 500000500000)
+    }
+  }
+
+  describe("a guarded clause before its function's last clause") {
+    test("keeps a self-call in tail position a tail call") {
+      assert(count_up(0, 1000000) == 1000000)
+    }
+  }
+
+  describe("a struct pattern in a checked function head -- leak freedom") {
+    # `assert_no_leaks` observes the releases under `Memory.Tracking`; it is a
+    # documented no-op under the refcounted `Memory.ARC` corpus manager.
+    test("releases the field it binds") {
+      assert_no_leaks {
+        node = %FunctionHeadMatchTest.Node{kind: :branch, children: doubled([1, 2, 3])}
+        assert(List.length(children_of(node)) == 3)
+      }
+    }
+  }
+
+  fn positive(value :: i64) -> String if value > 0 {
+    "positive"
+  }
+
+  fn zero(0) -> String {
+    "zero"
+  }
+
+  fn yes(:yes) -> String {
+    "yes"
+  }
+
+  fn greet("hi") -> String {
+    "hello"
+  }
+
+  fn tagged({:ok, value} :: {Atom, i64}) -> i64 {
+    value
+  }
+
+  fn pair({0, second} :: {i64, i64}) -> i64 {
+    second
+  }
+
+  fn first([head | _rest] :: [i64]) -> i64 {
+    head
+  }
+
+  fn second([_head, element | _rest] :: [i64]) -> i64 {
+    element
+  }
+
+  fn named(%{name: name} :: %{Atom => String}) -> String {
+    name
+  }
+
+  fn count_down_to_zero(remaining :: i64, total :: i64) -> i64 if remaining >= 0 {
+    if remaining == 0 {
+      total
+    } else {
+      count_down_to_zero(remaining - 1, total + remaining)
+    }
+  }
+
+  fn count_up(count :: i64, limit :: i64) -> i64 if count < limit {
+    count_up(count + 1, limit)
+  }
+
+  fn count_up(count :: i64, _limit :: i64) -> i64 {
+    count
+  }
+
+  fn doubled(values :: [i64]) -> [i64] {
+    Enum.map(values, fn(value :: i64) -> i64 { value * 2 })
+  }
+
+  fn children_of(%FunctionHeadMatchTest.Node{kind: :branch, children: children} :: FunctionHeadMatchTest.Node) -> [i64] {
+    children
+  }
+}
+
+pub struct FunctionHeadMatchTest.Node {
+  kind :: Atom
+  children :: [i64]
+}
