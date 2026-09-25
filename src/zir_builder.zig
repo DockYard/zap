@@ -8968,12 +8968,14 @@ pub const ZirDriver = struct {
             //     recursion.
             .tail_call => |tc| {
                 if (self.loopify_slots) |slots| {
-                    var arg_refs: std.ArrayListUnmanaged(u32) = .empty;
+                    var arg_refs = try self.tailCallArgumentRefs(tc);
                     defer arg_refs.deinit(self.allocator);
-                    for (tc.args) |arg| {
-                        const ref = try self.refForValueLocal(arg);
-                        try arg_refs.append(self.allocator, ref);
-                    }
+                    // The back-edge commits the next iteration's value of
+                    // EVERY parameter. A tail call still short of one -- an
+                    // omitted parameter whose default is not recorded on the
+                    // function -- would leave its slot holding the previous
+                    // iteration's value.
+                    if (arg_refs.items.len != slots.len) return error.EmitFailed;
                     // A DIRECT slot (a comptime `fn` param) carries the
                     // callback the function was entered with. A self-call
                     // passing a different callback there -- `alternate(g,
@@ -8981,9 +8983,8 @@ pub const ZirDriver = struct {
                     // instantiation of the function, not this loop: emit it
                     // as that call.
                     if (self.loopify_slot_direct) |direct| {
-                        for (arg_refs.items, 0..) |arg_ref, i| {
-                            if (i >= slots.len or i >= direct.len) break;
-                            if (direct[i] and arg_ref != slots[i]) {
+                        for (arg_refs.items, direct, slots) |arg_ref, is_direct, slot| {
+                            if (is_direct and arg_ref != slot) {
                                 try self.emitSelfCallAndReturn(tc.name, arg_refs.items);
                                 return;
                             }
@@ -8998,13 +8999,12 @@ pub const ZirDriver = struct {
                     // itself cannot be emitted here — Sema resolves it
                     // only against the immediate body of `loop`.
                     for (arg_refs.items, 0..) |arg_ref, i| {
-                        if (i >= slots.len) break;
                         // A DIRECT slot (loop-invariant comptime-`fn`
                         // param) has no mutable storage — the callee
                         // receives the same comptime callback, so there
                         // is nothing to commit. Skip its store.
                         if (self.loopify_slot_direct) |direct| {
-                            if (i < direct.len and direct[i]) continue;
+                            if (direct[i]) continue;
                         }
                         if (zir_builder_emit_store(self.handle, slots[i], arg_ref) != 0)
                             return error.EmitFailed;
@@ -9038,12 +9038,8 @@ pub const ZirDriver = struct {
                     _ = try self.emitKernelCall("procReductionTick", &.{});
                 }
 
-                var args: std.ArrayListUnmanaged(u32) = .empty;
+                var args = try self.tailCallArgumentRefs(tc);
                 defer args.deinit(self.allocator);
-                for (tc.args) |arg| {
-                    const ref = try self.refForValueLocal(arg);
-                    try args.append(self.allocator, ref);
-                }
                 // Guaranteed tail call: set always_tail modifier (4) so LLVM
                 // emits a tail call that reuses the current stack frame.
                 // Tail calls are always intra-struct (self-recursion).
@@ -12125,6 +12121,20 @@ pub const ZirDriver = struct {
             if (default_ref == error_ref) return error.EmitFailed;
             try args.append(self.allocator, default_ref);
         }
+    }
+
+    /// The argument refs of a self `tail_call`: its arguments, then the
+    /// defaults of the parameters it leaves out. Those parameters take
+    /// their defaults on this call -- a loop back-edge must not keep the
+    /// previous iteration's values in their slots.
+    fn tailCallArgumentRefs(self: *ZirDriver, tail_call: ir.TailCall) BuildError!std.ArrayListUnmanaged(u32) {
+        var arg_refs: std.ArrayListUnmanaged(u32) = .empty;
+        errdefer arg_refs.deinit(self.allocator);
+        for (tail_call.args) |arg| {
+            try arg_refs.append(self.allocator, try self.refForValueLocal(arg));
+        }
+        if (self.findFunctionByName(tail_call.name)) |target| try self.appendDefaultArguments(&target, &arg_refs);
+        return arg_refs;
     }
 
     /// Call the function `name` (the one being emitted, or another

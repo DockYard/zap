@@ -53,6 +53,11 @@ pub struct RecursionTest {
     test("a self-call that swaps its callbacks runs the swapped callbacks") {
       assert(alternate(fn(value :: i64) -> i64 { value + 1 }, fn(value :: i64) -> i64 { value * 10 }, 3, 1) == 21)
     }
+
+    test("a self tail call leaving a defaulted argument out passes the default") {
+      assert(reset_accumulator(6) == 100)
+      assert(count_down(3) == 100)
+    }
   }
 
   pub struct LoopState {
@@ -143,5 +148,25 @@ pub struct RecursionTest {
 
   fn alternate(_first :: fn(i64) -> i64, _second :: fn(i64) -> i64, _remaining :: i64, value :: i64) -> i64 {
     value
+  }
+
+  fn reset_accumulator(remaining :: i64, accumulator :: i64 = 100) -> i64 {
+    if remaining == 0 {
+      accumulator
+    } else {
+      if remaining == 5 {
+        reset_accumulator(remaining - 1, 1)
+      } else {
+        reset_accumulator(remaining - 1)
+      }
+    }
+  }
+
+  fn count_down(remaining :: i64, accumulator :: i64 = 100) -> i64 {
+    case remaining {
+      0 -> accumulator
+      2 -> count_down(1, 7)
+      _ -> count_down(remaining - 1)
+    }
   }
 }
