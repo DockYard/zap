@@ -8758,18 +8758,8 @@ pub const IrBuilder = struct {
                 .{},
             );
 
-            // Seed each positional scrutinee with the parameter's one canonical
-            // entry-local. Creating a second raw `param_get` here would split one
-            // runtime ownership slot across two locals and make a direct
-            // BindingId appear to have no authoritative decision-tree storage.
-            var scrutinee_map = std.AutoHashMap(u32, LocalId).init(self.allocator);
+            var scrutinee_map = try self.parameterScrutineeMap(group.arity);
             defer scrutinee_map.deinit();
-            for (0..group.arity) |i| {
-                const param_index: u32 = @intCast(i);
-                const param_local = self.current_param_locals.get(param_index) orelse
-                    return error.MissingPatternBindingStorage;
-                try scrutinee_map.put(param_index, param_local);
-            }
 
             try self.lowerDecisionTreeForDispatchWithSpan(decision, group.clauses, &scrutinee_map, patternMatrixSpanForFunctionGroup(group));
         }
@@ -8982,10 +8972,8 @@ pub const IrBuilder = struct {
             self.param_backed_locals.clearRetainingCapacity();
             self.rescue_unboxed_borrow_locals.clearRetainingCapacity();
             self.term_tuple_locals.clearRetainingCapacity();
-            self.current_param_locals.clearRetainingCapacity();
-            self.current_param_types = .empty;
-            self.current_param_hir_types = .empty;
-            self.current_param_unique_owners = .empty;
+            // `current_param_types` / `_hir_types` / `_unique_owners` still
+            // describe this function's parameters, which the variant shares.
 
             // Reserve binding locals (same as normal function)
             self.next_local = try self.computeMaxBindingLocalForClauses(group.clauses, patternMatrixSpanForFunctionGroup(group));
@@ -9027,23 +9015,13 @@ pub const IrBuilder = struct {
                 .{},
             );
 
-            var try_scrutinee_map = std.AutoHashMap(u32, LocalId).init(self.allocator);
+            // Every parameter gets its entry-local: a variant is built only
+            // for decision-tree dispatch, never for the union / optional
+            // dispatch that addresses one parameter by index instead.
+            std.debug.assert(union_param_idx == null and optional_param_idx == null);
+            try self.emitCanonicalParamLocals(final_params, null);
+            var try_scrutinee_map = try self.parameterScrutineeMap(group.arity);
             defer try_scrutinee_map.deinit();
-            for (0..group.arity) |i| {
-                const param_local = self.next_local;
-                self.next_local += 1;
-                try self.current_instrs.append(self.allocator, .{
-                    .param_get = .{ .dest = param_local, .index = @intCast(i) },
-                });
-                const param_type = try typeIdToZigTypeWithStore(first_clause.params[i].type_id, self.type_store);
-                if (param_type != .any) {
-                    try self.known_local_types.put(param_local, param_type);
-                }
-                // Track HIR type for ARC-managed pattern-binding decisions.
-                try self.local_hir_types.put(param_local, first_clause.params[i].type_id);
-                try self.param_backed_locals.put(param_local, {});
-                try try_scrutinee_map.put(@intCast(i), param_local);
-            }
 
             try self.lowerDecisionTreeForDispatchWithSpan(try_decision, group.clauses, &try_scrutinee_map, patternMatrixSpanForFunctionGroup(group));
 
@@ -18338,6 +18316,23 @@ pub const IrBuilder = struct {
         if (self.term_tuple_locals.get(source)) |tuple_type| {
             try self.term_tuple_locals.put(dest, tuple_type);
         }
+    }
+
+    /// Seed each positional scrutinee of a function's decision tree with
+    /// its parameter's one canonical entry-local (`emitCanonicalParamLocals`).
+    /// A second raw `param_get` would split one runtime ownership slot across
+    /// two locals and leave a parameter-bound BindingId without its
+    /// authoritative decision-tree storage.
+    fn parameterScrutineeMap(self: *IrBuilder, arity: u32) !std.AutoHashMap(u32, LocalId) {
+        var scrutinee_map = std.AutoHashMap(u32, LocalId).init(self.allocator);
+        errdefer scrutinee_map.deinit();
+        for (0..arity) |i| {
+            const param_index: u32 = @intCast(i);
+            const param_local = self.current_param_locals.get(param_index) orelse
+                return error.MissingPatternBindingStorage;
+            try scrutinee_map.put(param_index, param_local);
+        }
+        return scrutinee_map;
     }
 
     /// Emit one entry-local for each function parameter.
