@@ -21645,7 +21645,9 @@ pub const IrBuilder = struct {
     /// variants, so every call into the group wraps its dispatch argument
     /// (`wrapUnionDispatchArgument`). Idempotent.
     fn registerUnionDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup, struct_prefix: ?[]const u8) !void {
-        if (group.clauses.len == 0 or self.union_dispatch_map.contains(group.id)) return;
+        // Union dispatch needs two clauses (`unionDispatchTypeNames`); the
+        // cheap test keeps the program-wide pre-pass off single-clause groups.
+        if (group.clauses.len < 2 or self.union_dispatch_map.contains(group.id)) return;
         const param_index = switch (try self.groupDispatch(group)) {
             .union_variant => |index| index,
             else => return,
