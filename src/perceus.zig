@@ -72,12 +72,6 @@ pub const DeconstructionSite = struct {
         case_block,
         switch_tag,
         if_expr,
-        /// Multi-clause `f(nil) / f(t :: T)` shape lowered to
-        /// `optional_dispatch`. The struct branch unwraps `?T` to the
-        /// boxed `*const T` payload and consumes it. Treated as a
-        /// deconstruction site so the payload is dropped at the end of
-        /// the struct branch.
-        optional_dispatch,
     };
 };
 
@@ -110,13 +104,6 @@ pub const FunctionStats = struct {
     drop_specializations: u32,
     deconstruction_sites: u32,
     construction_sites: u32,
-};
-
-/// Function-id + scrutinee-param-index pair surfaced by the
-/// destructive-optional-dispatch detector.
-pub const DestructiveOptionalDispatch = struct {
-    function: ir.FunctionId,
-    scrutinee_param: u32,
 };
 
 fn deinitReusePairSlice(
@@ -175,31 +162,18 @@ fn deinitConstructionSiteList(
     construction_sites.deinit(allocator);
 }
 
-/// The local an `optional_dispatch`'s payload branch binds the unwrapped
-/// payload to: the dest of the branch's first `param_get` of the
-/// dispatched parameter (see `ir.OptionalDispatch`), or null when the
-/// branch never reads it.
-fn optionalDispatchPayloadLocal(od: ir.OptionalDispatch) ?ir.LocalId {
-    for (od.struct_instrs) |instr| {
-        if (instr == .param_get and instr.param_get.index == od.scrutinee_param) return instr.param_get.dest;
-    }
-    return null;
-}
-
 /// Complete results from the Perceus analysis pass.
 pub const AnalysisResult = struct {
     reuse_pairs: []const lattice.ReusePair,
     arc_ops: []const lattice.ArcOperation,
     drop_specializations: []const DropSpecialization,
     function_stats: []const FunctionStats,
-    destructive_optional_dispatch: []const DestructiveOptionalDispatch,
 
     pub fn deinit(self: *const AnalysisResult, allocator: std.mem.Allocator) void {
         deinitReusePairSlice(allocator, self.reuse_pairs);
         deinitArcOperationSlice(allocator, self.arc_ops);
         deinitDropSpecializationSlice(allocator, self.drop_specializations);
         allocator.free(self.function_stats);
-        allocator.free(self.destructive_optional_dispatch);
     }
 };
 
@@ -219,13 +193,6 @@ pub const PerceusAnalyzer = struct {
     arc_ops: std.ArrayList(lattice.ArcOperation),
     drop_specializations: std.ArrayList(DropSpecialization),
     function_stats: std.ArrayList(FunctionStats),
-    /// Function ids (with the scrutinee param index) whose optional-
-    /// dispatch struct branch is "destructive": every indirect-storage
-    /// child of the scrutinee is extracted-and-consumed by a call,
-    /// so the parent never observes those children again. Surfaces in
-    /// `AnalysisContext.destructive_optional_dispatch` for the ZIR
-    /// backend to act on.
-    destructive_funcs: std.AutoHashMapUnmanaged(ir.FunctionId, u32),
 
     // Working state for current function
     current_function_id: ir.FunctionId,
@@ -246,7 +213,6 @@ pub const PerceusAnalyzer = struct {
             .arc_ops = .empty,
             .drop_specializations = .empty,
             .function_stats = .empty,
-            .destructive_funcs = .empty,
             .current_function_id = 0,
             .current_decon_sites = .empty,
         };
@@ -267,7 +233,6 @@ pub const PerceusAnalyzer = struct {
         }
         self.drop_specializations.deinit(self.allocator);
         self.function_stats.deinit(self.allocator);
-        self.destructive_funcs.deinit(self.allocator);
         for (self.current_decon_sites.items) |decon| {
             self.allocator.free(decon.path);
         }
@@ -280,16 +245,6 @@ pub const PerceusAnalyzer = struct {
             try self.analyzeFunction(&func);
         }
 
-        var destructive_list: std.ArrayList(DestructiveOptionalDispatch) = .empty;
-        errdefer destructive_list.deinit(self.allocator);
-        var destructive_iter = self.destructive_funcs.iterator();
-        while (destructive_iter.next()) |entry| {
-            try destructive_list.append(self.allocator, .{
-                .function = entry.key_ptr.*,
-                .scrutinee_param = entry.value_ptr.*,
-            });
-        }
-
         const reuse_pairs = try self.reuse_pairs.toOwnedSlice(self.allocator);
         errdefer deinitReusePairSlice(self.allocator, reuse_pairs);
 
@@ -300,17 +255,12 @@ pub const PerceusAnalyzer = struct {
         errdefer deinitDropSpecializationSlice(self.allocator, drop_specializations);
 
         const function_stats = try self.function_stats.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(function_stats);
-
-        const destructive_optional_dispatch = try destructive_list.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(destructive_optional_dispatch);
 
         return .{
             .reuse_pairs = reuse_pairs,
             .arc_ops = arc_ops,
             .drop_specializations = drop_specializations,
             .function_stats = function_stats,
-            .destructive_optional_dispatch = destructive_optional_dispatch,
         };
     }
 
@@ -521,41 +471,6 @@ pub const PerceusAnalyzer = struct {
                         .if_expr,
                     );
                 }
-            },
-            .optional_dispatch => |od| {
-                // Multi-clause `f(nil) / f(t :: T)` lowering. The struct
-                // branch unwraps `?T` to a boxed `*const T` payload and
-                // consumes it. Recording this as a deconstruction site
-                // lets the drop-spec generator emit a release of the
-                // payload at the end of the struct branch — without
-                // this, recursive `Tree`-shaped functions like
-                // `Binarytrees.check` would never release the trees
-                // their callers transferred ownership of, which is the
-                // direct cause of the binarytrees-N=21 OOM.
-                //
-                // The scrutinee is the unwrapped payload local rather
-                // than the optional parameter itself: drop emission
-                // operates on the boxed pointer (`*const T`) inside
-                // the struct branch, where the value is live and the
-                // type is concrete. The struct branch's own `param_get`
-                // of the dispatched parameter defines that local.
-                const payload_local = optionalDispatchPayloadLocal(od) orelse return;
-                const type_info = TypeInfo{
-                    .name = null,
-                    .kind = .struct_type,
-                    .num_fields = 0,
-                };
-                const match_id = self.nextMatchSiteId();
-                try self.appendDeconstructionSite(
-                    function_id,
-                    block_label,
-                    path_snapshot,
-                    instr_index,
-                    payload_local,
-                    type_info,
-                    match_id,
-                    .optional_dispatch,
-                );
             },
             else => {},
         }
@@ -1176,295 +1091,8 @@ pub const PerceusAnalyzer = struct {
                 then_drops = null;
                 insertion_path = null;
             },
-            .optional_dispatch => |od| {
-                // Optional-dispatch struct branch: emit a single drop
-                // specialization whose field_drop targets the boxed
-                // payload local (the deconstruction site's scrutinee,
-                // `optionalDispatchPayloadLocal`). With the recursive-type
-                // boxing ABI, the payload local holds `*const T` — the
-                // source-Arc pointer — so `releaseAny(alloc, payload)`
-                // performs a real deep release of the entire
-                // substructure.
-                //
-                // No drop is generated when:
-                //   * The param's source type is not a recursive
-                //     struct optional. The boxing ABI only kicks in
-                //     for recursive struct types; for primitive or
-                //     non-recursive struct optionals the payload is
-                //     a value, not a `*const T` Arc pointer, and
-                //     `releaseAny` would reject it at comptime.
-                if (od.scrutinee_param >= func.params.len) return;
-                const param_type = func.params[od.scrutinee_param].type_expr;
-                if (!self.paramTypeRequiresArcDrop(param_type)) return;
-                const destructive = try self.isDestructiveOptionalDispatch(&od, func);
-                if (destructive) {
-                    try self.destructive_funcs.put(self.allocator, func.id, od.scrutinee_param);
-                }
-                const drops = try self.allocator.alloc(FieldDrop, 1);
-                errdefer self.allocator.free(drops);
-                drops[0] = .{
-                    .field_name = "__optional_payload",
-                    .field_index = 0,
-                    .needs_recursive_drop = true,
-                    .local = decon.scrutinee,
-                    .kind = if (destructive) .shallow else .deep,
-                };
-                const insertion_path = try self.allocator.dupe(lattice.StreamStep, decon.path);
-                errdefer self.allocator.free(insertion_path);
-                try self.drop_specializations.append(self.allocator, .{
-                    .match_site = decon.match_site_id,
-                    .constructor_tag = 0,
-                    .field_drops = drops,
-                    .function = func.id,
-                    .insertion_point = .{
-                        .function = func.id,
-                        .block = decon.block,
-                        .path = insertion_path,
-                        .instr_index = decon.instr_index,
-                        .position = .after,
-                        .expected_identity = ir.fingerprintInstruction(instr),
-                    },
-                });
-            },
             else => {},
         }
-    }
-
-    /// Decide whether an optional-dispatch struct branch is "destructive"
-    /// — every indirect-storage Arc'd child of the scrutinee is
-    /// extracted by a `field_get` whose result is immediately consumed
-    /// by a function call (transferring ownership), and the scrutinee-
-    /// derived locals themselves are never used outside `field_get`
-    /// reads. When that pattern holds, the parent observes none of its
-    /// children after the body runs, so:
-    ///   * `field_get` of an indirect-storage recursive field on the
-    ///     scrutinee can skip its `retainAnyOpt` — the inner consumer
-    ///     takes the only handle, no second owner exists to balance;
-    ///   * the optional-dispatch drop emits a shallow `freeAny`
-    ///     instead of `releaseAny`, because deep-walking the parent
-    ///     would dereference child pointers the consumers already
-    ///     freed.
-    ///
-    /// Conservatively rejects unfamiliar instruction shapes: any
-    /// non-trivial use of a scrutinee-derived local outside a
-    /// recognised `field_get`/extraction pattern returns false, falling
-    /// back to the safe deep-release + retain path.
-    fn isDestructiveOptionalDispatch(
-        self: *const PerceusAnalyzer,
-        od: *const ir.OptionalDispatch,
-        func: *const ir.Function,
-    ) !bool {
-        if (od.scrutinee_param >= func.params.len) return false;
-        const param_type = func.params[od.scrutinee_param].type_expr;
-        const inner = switch (param_type) {
-            .optional => |opt| opt.*,
-            else => return false,
-        };
-        const struct_name = switch (inner) {
-            .struct_ref => |n| n,
-            else => return false,
-        };
-
-        // Count indirect-storage fields on the scrutinee's struct so
-        // we can require the body to extract every one. If even one
-        // is left unextracted, that child still has the parent as its
-        // sole owner and dropping shallowly would leak it.
-        var indirect_count: u32 = 0;
-        var struct_fields: []const ir.StructFieldDef = &.{};
-        for (self.program.type_defs) |td| {
-            if (!std.mem.eql(u8, td.name, struct_name)) continue;
-            switch (td.kind) {
-                .struct_def => |def| {
-                    struct_fields = def.fields;
-                    for (def.fields) |f| {
-                        if (f.storage == .indirect) indirect_count += 1;
-                    }
-                },
-                else => return false,
-            }
-            break;
-        }
-        if (indirect_count == 0) return false;
-
-        // Pass 1: collect scrutinee-derived locals and indirect-extracted locals.
-        // A scrutinee-derived local is any `param_get(scrutinee_param)` dest.
-        // An indirect-extracted local is any `field_get` whose object is a
-        // scrutinee-derived local AND whose field is indirect-storage.
-        var scrutinee_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
-        defer @constCast(&scrutinee_locals).deinit(self.allocator);
-        var extracted_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty;
-        defer @constCast(&extracted_locals).deinit(self.allocator);
-        var fields_extracted: std.StringHashMapUnmanaged(void) = .empty;
-        defer @constCast(&fields_extracted).deinit(self.allocator);
-
-        for (od.struct_instrs) |instr| {
-            switch (instr) {
-                .param_get => |pg| {
-                    if (pg.index == od.scrutinee_param) {
-                        try scrutinee_locals.put(self.allocator, pg.dest, {});
-                    }
-                },
-                .field_get => |fg| {
-                    if (!scrutinee_locals.contains(fg.object)) continue;
-                    for (struct_fields) |def_field| {
-                        if (!std.mem.eql(u8, def_field.name, fg.field)) continue;
-                        if (def_field.storage == .indirect) {
-                            try extracted_locals.put(self.allocator, fg.dest, {});
-                            try fields_extracted.put(self.allocator, def_field.name, {});
-                        }
-                        break;
-                    }
-                },
-                else => {},
-            }
-        }
-
-        // Every indirect-storage field must have been extracted at least
-        // once. Otherwise some child still hangs off the parent and a
-        // shallow drop would leak it.
-        var missing_count: u32 = 0;
-        for (struct_fields) |def_field| {
-            if (def_field.storage != .indirect) continue;
-            if (!fields_extracted.contains(def_field.name)) missing_count += 1;
-        }
-        if (missing_count != 0) return false;
-
-        // Pass 2: validate every instruction's reads.
-        //   * scrutinee-derived locals may appear only as `field_get.object`.
-        //   * extracted locals may appear only as `call_named`/`call_direct`/
-        //     `call_dispatch`/`tail_call` arguments (consumed) or as the
-        //     value being passed through a transparent `local_get`/`move_value`/
-        //     `share_value` propagation that itself terminates in a call.
-        //
-        // Any other shape (return, store, binary op, etc. reading those
-        // locals) breaks the destructive assumption.
-        for (od.struct_instrs) |instr| {
-            if (!instructionUsesAreBorrowSafe(instr, &scrutinee_locals, &extracted_locals)) return false;
-        }
-        return true;
-    }
-
-    /// Walk the read operands of `instr` and verify that no scrutinee-
-    /// derived local escapes its borrow context. See
-    /// `isDestructiveOptionalDispatch` for the policy.
-    fn instructionUsesAreBorrowSafe(
-        instr: ir.Instruction,
-        scrutinee_locals: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-        extracted_locals: *const std.AutoHashMapUnmanaged(ir.LocalId, void),
-    ) bool {
-        const reads_scrutinee = struct {
-            fn check(s: *const std.AutoHashMapUnmanaged(ir.LocalId, void), id: ir.LocalId) bool {
-                return s.contains(id);
-            }
-        }.check;
-        const reads_extracted = reads_scrutinee;
-
-        switch (instr) {
-            .const_int, .const_float, .const_string, .const_bool, .const_atom, .const_nil => return true,
-            .param_get => return true,
-            .field_get => |fg| {
-                // `fg.object` is allowed to be a scrutinee_local — that's the
-                // borrow-extraction shape we explicitly want.
-                if (reads_extracted(extracted_locals, fg.object)) return false;
-                return true;
-            },
-            .local_get => |lg| {
-                // Reading a scrutinee-derived local through `local_get` would
-                // produce another live alias outside the borrow's `field_get`
-                // protocol. Reject conservatively. Same logic for extracted.
-                if (reads_scrutinee(scrutinee_locals, lg.source)) return false;
-                if (reads_extracted(extracted_locals, lg.source)) return false;
-                return true;
-            },
-            .local_set => |ls| {
-                if (reads_scrutinee(scrutinee_locals, ls.value)) return false;
-                if (reads_extracted(extracted_locals, ls.value)) return false;
-                return true;
-            },
-            .move_value => |mv| {
-                if (reads_scrutinee(scrutinee_locals, mv.source)) return false;
-                if (reads_extracted(extracted_locals, mv.source)) return false;
-                return true;
-            },
-            .share_value => |sv| {
-                if (reads_scrutinee(scrutinee_locals, sv.source)) return false;
-                if (reads_extracted(extracted_locals, sv.source)) return false;
-                return true;
-            },
-            .field_set => |fs| {
-                if (reads_scrutinee(scrutinee_locals, fs.object)) return false;
-                if (reads_scrutinee(scrutinee_locals, fs.value)) return false;
-                if (reads_extracted(extracted_locals, fs.object)) return false;
-                if (reads_extracted(extracted_locals, fs.value)) return false;
-                return true;
-            },
-            .call_named => |cn| {
-                for (cn.args) |a| if (reads_scrutinee(scrutinee_locals, a)) return false;
-                // Extracted locals are *expected* as call args — that is
-                // the consumption that justifies the destructive shape.
-                return true;
-            },
-            .call_direct => |cd| {
-                for (cd.args) |a| if (reads_scrutinee(scrutinee_locals, a)) return false;
-                return true;
-            },
-            .tail_call => |tc| {
-                for (tc.args) |a| if (reads_scrutinee(scrutinee_locals, a)) return false;
-                return true;
-            },
-            .binary_op => |bo| {
-                if (reads_scrutinee(scrutinee_locals, bo.lhs) or reads_scrutinee(scrutinee_locals, bo.rhs)) return false;
-                if (reads_extracted(extracted_locals, bo.lhs) or reads_extracted(extracted_locals, bo.rhs)) return false;
-                return true;
-            },
-            .unary_op => |uo| {
-                if (reads_scrutinee(scrutinee_locals, uo.operand)) return false;
-                if (reads_extracted(extracted_locals, uo.operand)) return false;
-                return true;
-            },
-            .ret => |r| {
-                if (r.value) |v| {
-                    if (reads_scrutinee(scrutinee_locals, v)) return false;
-                    if (reads_extracted(extracted_locals, v)) return false;
-                }
-                return true;
-            },
-            // Anything else: be conservative. Dispatches, allocations,
-            // and aggregate inits could all leak a scrutinee handle in
-            // ways this analyzer doesn't model.
-            else => return false,
-        }
-    }
-
-    /// Returns true when an optional-dispatch parameter's type matches
-    /// the boxing ABI — i.e. an optional of a struct that participates
-    /// in a layout cycle, marked by at least one `FieldStorage.indirect`
-    /// field on the named struct. Only those payloads are passed as
-    /// `*const T` Arc pointers; primitive or non-recursive optionals
-    /// stay value-shaped, and emitting `releaseAny` for them would feed
-    /// `arcPtrChild` a non-pointer and trip its `@compileError`.
-    fn paramTypeRequiresArcDrop(self: *const PerceusAnalyzer, t: ir.ZigType) bool {
-        const inner = switch (t) {
-            .optional => |opt| opt.*,
-            else => t,
-        };
-        const struct_name = switch (inner) {
-            .struct_ref => |name| name,
-            else => return false,
-        };
-        for (self.program.type_defs) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, struct_name)) continue;
-            switch (type_def.kind) {
-                .struct_def => |def| {
-                    for (def.fields) |field| {
-                        if (field.storage == .indirect) return true;
-                    }
-                    return false;
-                },
-                else => return false,
-            }
-        }
-        return false;
     }
 
     fn extractFieldDropsFromArm(
@@ -2005,125 +1633,6 @@ fn makeFunction(id: ir.FunctionId, name: []const u8, body: []const ir.Block) ir.
         .is_closure = false,
         .captures = &.{},
     };
-}
-
-const DestructiveOptionalDispatchFixture = struct {
-    tree_type: ir.ZigType,
-    optional_tree_type: ir.ZigType,
-    params: [1]ir.Param,
-    tree_fields: [1]ir.StructFieldDef,
-    type_defs: [1]ir.TypeDef,
-    struct_instrs: [4]ir.Instruction,
-    optional_dispatch: ir.OptionalDispatch,
-    block_instrs: [1]ir.Instruction,
-    blocks: [1]ir.Block,
-    functions: [1]ir.Function,
-    program: ir.Program,
-    decon: DeconstructionSite,
-
-    fn init(self: *@This()) void {
-        self.tree_type = .{ .struct_ref = "Tree" };
-        self.optional_tree_type = .{ .optional = &self.tree_type };
-        self.params = .{
-            .{ .name = "tree", .type_expr = self.optional_tree_type },
-        };
-        self.tree_fields = .{
-            .{
-                .name = "left",
-                .type_expr = self.optional_tree_type,
-                .storage = .indirect,
-            },
-        };
-        self.type_defs = .{
-            .{
-                .name = "Tree",
-                .kind = .{ .struct_def = .{ .fields = &self.tree_fields } },
-            },
-        };
-        self.struct_instrs = .{
-            .{ .param_get = .{ .dest = 1, .index = 0 } },
-            .{ .field_get = .{ .dest = 2, .object = 1, .field = "left" } },
-            .{ .call_named = .{ .dest = 3, .name = "consume_tree", .args = &.{2}, .arg_modes = &.{} } },
-            .{ .ret = .{ .value = 3 } },
-        };
-        self.optional_dispatch = .{
-            .scrutinee_param = 0,
-            .nil_instrs = &.{},
-            .struct_instrs = &self.struct_instrs,
-        };
-        self.block_instrs = .{
-            .{ .optional_dispatch = self.optional_dispatch },
-        };
-        self.blocks = .{
-            makeBlock(0, &self.block_instrs),
-        };
-        var function = makeFunction(0, "destructive_optional", &self.blocks);
-        function.arity = 1;
-        function.params = &self.params;
-        self.functions = .{function};
-        self.program = .{
-            .functions = &self.functions,
-            .type_defs = &self.type_defs,
-            .entry = null,
-        };
-        self.decon = .{
-            .function = function.id,
-            .block = 0,
-            .path = &.{},
-            .instr_index = 0,
-            .scrutinee = 1,
-            .scrutinee_type = .{ .name = "Tree", .kind = .struct_type, .num_fields = 1 },
-            .match_site_id = 0,
-            .match_kind = .optional_dispatch,
-        };
-    }
-};
-
-fn expectDestructiveOptionalDispatchAnalysis(allocator: std.mem.Allocator) !void {
-    var fixture: DestructiveOptionalDispatchFixture = undefined;
-    fixture.init();
-
-    var analyzer = PerceusAnalyzer.init(allocator, &fixture.program);
-    defer analyzer.deinit();
-
-    const result = try analyzer.analyze();
-    defer result.deinit(allocator);
-
-    try testing.expectEqual(@as(usize, 1), result.destructive_optional_dispatch.len);
-    try testing.expectEqual(@as(ir.FunctionId, 0), result.destructive_optional_dispatch[0].function);
-    try testing.expectEqual(@as(u32, 0), result.destructive_optional_dispatch[0].scrutinee_param);
-    try testing.expectEqual(@as(usize, 1), result.drop_specializations.len);
-    try testing.expectEqual(@as(usize, 1), result.drop_specializations[0].field_drops.len);
-    try testing.expectEqual(FieldDrop.Kind.shallow, result.drop_specializations[0].field_drops[0].kind);
-    try testing.expectEqual(@as(?ir.LocalId, 1), result.drop_specializations[0].field_drops[0].local);
-}
-
-fn expectDestructiveOptionalDispatchDetectorAccepts(allocator: std.mem.Allocator) !void {
-    var fixture: DestructiveOptionalDispatchFixture = undefined;
-    fixture.init();
-
-    var analyzer = PerceusAnalyzer.init(allocator, &fixture.program);
-    defer analyzer.deinit();
-
-    try testing.expect(try analyzer.isDestructiveOptionalDispatch(
-        &fixture.optional_dispatch,
-        &fixture.functions[0],
-    ));
-}
-
-fn expectDestructiveOptionalDispatchDropSpecialization(allocator: std.mem.Allocator) !void {
-    var fixture: DestructiveOptionalDispatchFixture = undefined;
-    fixture.init();
-
-    var analyzer = PerceusAnalyzer.init(allocator, &fixture.program);
-    defer analyzer.deinit();
-
-    try analyzer.generateDropSpecialization(&fixture.decon, &fixture.functions[0]);
-
-    try testing.expectEqual(@as(usize, 1), analyzer.drop_specializations.items.len);
-    try testing.expectEqual(@as(usize, 1), analyzer.drop_specializations.items[0].field_drops.len);
-    try testing.expectEqual(FieldDrop.Kind.shallow, analyzer.drop_specializations.items[0].field_drops[0].kind);
-    try testing.expectEqual(@as(?u32, 0), analyzer.destructive_funcs.get(fixture.functions[0].id));
 }
 
 fn expectConstructionDiscoveryAllocationFailureCleanup(allocator: std.mem.Allocator) !void {
@@ -3034,32 +2543,111 @@ test "drop specialization skips non-ARC field extracts" {
     try testing.expectEqual(@as(?ir.LocalId, 11), drop_spec.field_drops[0].local);
 }
 
-test "destructive optional dispatch records shallow drop specialization" {
-    try expectDestructiveOptionalDispatchAnalysis(testing.allocator);
+/// `link_count(link :: Link, count)` beside `link_count(nil, count)`, as a
+/// release policy hands it to Perceus: the self-call is a tail call inside
+/// the optional dispatch's payload branch, and the branch reads the
+/// narrowed payload through its own `param_get` (%1), whose ownership is
+/// the parameter's convention.
+const LinkCountOptionalDispatchFixture = struct {
+    link_type: ir.ZigType,
+    optional_link_type: ir.ZigType,
+    params: [2]ir.Param,
+    link_fields: [2]ir.StructFieldDef,
+    type_defs: [1]ir.TypeDef,
+    nil_instrs: [3]ir.Instruction,
+    struct_instrs: [7]ir.Instruction,
+    block_instrs: [2]ir.Instruction,
+    blocks: [1]ir.Block,
+    param_conventions: [2]ir.ParamConvention,
+    local_ownership: [11]ir.OwnershipClass,
+    functions: [1]ir.Function,
+    program: ir.Program,
+
+    fn init(self: *@This(), payload_convention: ir.ParamConvention) void {
+        self.link_type = .{ .struct_ref = "Link" };
+        self.optional_link_type = .{ .optional = &self.link_type };
+        self.params = .{
+            .{ .name = "link", .type_expr = self.optional_link_type },
+            .{ .name = "count", .type_expr = .i64 },
+        };
+        self.link_fields = .{
+            .{ .name = "value", .type_expr = .i64 },
+            .{ .name = "next", .type_expr = self.optional_link_type, .storage = .indirect },
+        };
+        self.type_defs = .{
+            .{ .name = "Link", .kind = .{ .struct_def = .{ .fields = &self.link_fields } } },
+        };
+        self.nil_instrs = .{
+            .{ .const_nil = 9 },
+            .{ .borrow_value = .{ .dest = 10, .source = 0 } },
+            .{ .ret = .{ .value = 10 } },
+        };
+        self.struct_instrs = .{
+            .{ .param_get = .{ .dest = 1, .index = 0 } },
+            .{ .borrow_value = .{ .dest = 4, .source = 1 } },
+            .{ .field_get = .{ .dest = 3, .object = 4, .field = "next" } },
+            .{ .borrow_value = .{ .dest = 7, .source = 0 } },
+            .{ .const_int = .{ .dest = 8, .value = 1 } },
+            .{ .call_named = .{ .dest = 6, .name = "Integer___plus__2__clause_3", .args = &.{ 7, 8 }, .arg_modes = &.{} } },
+            .{ .tail_call = .{ .name = "link_count", .args = &.{ 3, 6 } } },
+        };
+        self.block_instrs = .{
+            .{ .param_get = .{ .dest = 0, .index = 1 } },
+            .{ .optional_dispatch = .{
+                .scrutinee_param = 0,
+                .nil_instrs = &self.nil_instrs,
+                .struct_instrs = &self.struct_instrs,
+            } },
+        };
+        self.blocks = .{makeBlock(0, &self.block_instrs)};
+        self.param_conventions = .{ payload_convention, .trivial };
+        const payload_ownership: ir.OwnershipClass = if (payload_convention == .owned) .owned else .borrowed;
+        self.local_ownership = [_]ir.OwnershipClass{.trivial} ** 11;
+        self.local_ownership[1] = payload_ownership;
+        self.local_ownership[3] = .borrowed;
+        self.local_ownership[4] = .borrowed;
+        var function = makeFunction(0, "link_count", &self.blocks);
+        function.arity = 2;
+        function.params = &self.params;
+        function.param_conventions = &self.param_conventions;
+        function.local_ownership = &self.local_ownership;
+        function.local_count = 11;
+        self.functions = .{function};
+        self.program = .{
+            .functions = &self.functions,
+            .type_defs = &self.type_defs,
+            .entry = null,
+        };
+    }
+};
+
+/// The narrowed optional payload is an ordinary parameter local: the
+/// standard drop machinery releases it at its branch's exits when the
+/// parameter is `.owned` and never when it is `.borrowed`, in every
+/// optimize policy. Perceus must add no release of its own -- one that
+/// ignores the convention trips ARC verifier V1 on a borrowed payload and
+/// would release an owned payload a second time.
+fn expectNoPerceusReleaseOfNarrowedPayload(payload_convention: ir.ParamConvention) !void {
+    const allocator = testing.allocator;
+    var fixture: LinkCountOptionalDispatchFixture = undefined;
+    fixture.init(payload_convention);
+
+    var analyzer = PerceusAnalyzer.init(allocator, &fixture.program);
+    defer analyzer.deinit();
+    const result = try analyzer.analyze();
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 0), result.drop_specializations.len);
+    try testing.expectEqual(@as(usize, 0), result.arc_ops.len);
+    try testing.expectEqual(@as(usize, 0), result.reuse_pairs.len);
 }
 
-test "destructive optional dispatch analysis cleans up destructive list on allocation failure" {
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        expectDestructiveOptionalDispatchAnalysis,
-        .{},
-    );
+test "a borrowed optional payload passing a field to its own tail call gets no Perceus release" {
+    try expectNoPerceusReleaseOfNarrowedPayload(.borrowed);
 }
 
-test "destructive optional dispatch detector propagates allocation failure" {
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        expectDestructiveOptionalDispatchDetectorAccepts,
-        .{},
-    );
-}
-
-test "destructive optional dispatch drop specialization propagates allocation failure" {
-    try testing.checkAllAllocationFailures(
-        testing.allocator,
-        expectDestructiveOptionalDispatchDropSpecialization,
-        .{},
-    );
+test "an owned optional payload gets no Perceus release beside its branch-exit drops" {
+    try expectNoPerceusReleaseOfNarrowedPayload(.owned);
 }
 
 test "construction discovery cleans up owned paths on allocation failure" {

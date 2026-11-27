@@ -924,8 +924,6 @@ pub const ZirDriver = struct {
     type_rewrite_arena: ?std.heap.ArenaAllocator = null,
     /// ID of the function currently being emitted (for analysis lookups).
     current_function_id: ir.FunctionId = 0,
-    /// Parameter ownership conventions for the function currently being emitted.
-    current_function_param_conventions: []const ir.ParamConvention = &.{},
     /// Local ownership classes for the function currently being emitted.
     /// Release lowering uses this as the final type-blind guard against
     /// scheduling ARC runtime calls for locals that the IR classifies as
@@ -1084,14 +1082,6 @@ pub const ZirDriver = struct {
     /// that resolve to `Map(K, Term).{get,...}` and other Term-
     /// returning runtime functions.
     term_typed_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
-    /// Locals known to alias the scrutinee parameter of a destructive
-    /// optional-dispatch (per `AnalysisContext.destructive_optional_dispatch`).
-    /// Tracked per-function: when `param_get`'s `index` matches the
-    /// destructive scrutinee param, its `dest` local goes into this
-    /// set. `field_get` reads of those locals on indirect-storage
-    /// recursive fields skip the `retainAnyOpt` retain — under the
-    /// destructive shape there's no second owner to balance against.
-    destructive_scrutinee_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
     /// The parameter a sum-parameter dispatch branch is emitting under,
     /// narrowed to its payload: while an `optional_dispatch` payload branch
     /// or a `union_switch_return` case is emitted, a `param_get` of
@@ -1236,7 +1226,6 @@ pub const ZirDriver = struct {
         }
         self.reuse_backed_struct_locals.deinit(self.allocator);
         self.term_typed_locals.deinit(self.allocator);
-        self.destructive_scrutinee_locals.deinit(self.allocator);
         self.reuse_backed_union_locals.deinit(self.allocator);
         self.reuse_backed_tuple_locals.deinit(self.allocator);
         self.capture_param_refs.deinit(self.allocator);
@@ -1336,24 +1325,6 @@ pub const ZirDriver = struct {
     /// The IR builder already detects and marks tail-recursive calls as tail_call.
     /// Check if ARC operations should be skipped for a value.
     /// Only skips when the value was explicitly analyzed and found stack-eligible.
-    /// Tag `pg.dest` as a destructive-scrutinee local when the function
-    /// is in the destructive-optional-dispatch set and `pg.index` matches
-    /// its scrutinee param. The `field_get` retain emitter consults this
-    /// set to decide whether to skip `retainAnyOpt` on indirect-storage
-    /// recursive field reads of this local.
-    fn markDestructiveScrutineeIfApplicable(self: *ZirDriver, pg: ir.ParamGet) !void {
-        const actx = self.analysis_context orelse return;
-        const dscrut = actx.destructive_optional_dispatch.get(self.current_function_id) orelse return;
-        if (pg.index != dscrut) return;
-        if (self.currentParamConvention(pg.index) != .owned) return;
-        try self.destructive_scrutinee_locals.put(self.allocator, pg.dest, {});
-    }
-
-    fn currentParamConvention(self: *const ZirDriver, param_index: u32) ir.ParamConvention {
-        if (param_index >= self.current_function_param_conventions.len) return .trivial;
-        return self.current_function_param_conventions[param_index];
-    }
-
     fn shouldSkipArc(self: *const ZirDriver, local: ir.LocalId) bool {
         // Phase 6: when the active manager does not declare REFCOUNT_V1
         // the compiler statically elides every retain/release call
@@ -6511,7 +6482,6 @@ pub const ZirDriver = struct {
         self.closure_function_map.clearRetainingCapacity();
         self.param_derived_closure_locals.clearRetainingCapacity();
         self.capture_param_refs.clearRetainingCapacity();
-        self.destructive_scrutinee_locals.clearRetainingCapacity();
         self.narrowed_param = null;
         // ARC-bookkeeping sets are keyed by per-function LocalId; clear
         // them here so a previous function's local id can never alias
@@ -6573,7 +6543,6 @@ pub const ZirDriver = struct {
         const saved_active_declared_caps = self.declared_caps;
         defer self.declared_caps = saved_active_declared_caps;
         self.declared_caps = self.effectiveDeclaredCaps(func);
-        self.current_function_param_conventions = func.param_conventions;
         self.current_function_local_ownership = func.local_ownership;
         self.current_function_return_type = func.return_type;
         self.current_function_is_closure = func.captures.len > 0;
@@ -8104,7 +8073,6 @@ pub const ZirDriver = struct {
                     if (narrowed.index == pg.index) {
                         try self.setLocal(pg.dest, narrowed.ref);
                         try self.markParamDerivedClosureLocal(pg.dest);
-                        try self.markDestructiveScrutineeIfApplicable(pg);
                         return;
                     }
                 }
@@ -8122,7 +8090,6 @@ pub const ZirDriver = struct {
                         const loaded = try self.loopifyLoadParam(pg.index);
                         try self.setLocal(pg.dest, loaded);
                         try self.markParamDerivedClosureLocal(pg.dest);
-                        try self.markDestructiveScrutineeIfApplicable(pg);
                         return;
                     }
                 }
@@ -8132,7 +8099,6 @@ pub const ZirDriver = struct {
                 if (pg.index < self.param_refs.items.len) {
                     try self.setLocal(pg.dest, self.param_refs.items[pg.index]);
                     try self.markParamDerivedClosureLocal(pg.dest);
-                    try self.markDestructiveScrutineeIfApplicable(pg);
                 } else if (self.local_refs.get(pg.index)) |value_ref| {
                     const materialized = try self.materializeValueRef(value_ref);
                     try self.setLocal(pg.dest, materialized);
@@ -9791,17 +9757,6 @@ pub const ZirDriver = struct {
                                 // (`runtime.zig:1538-1554` unwraps optionals),
                                 // so the previous `retainAnyOpt` specialization
                                 // is unnecessary.
-                                //
-                                // The destructive-scrutinee retain-elision
-                                // optimization (skip the retain when the parent
-                                // is being destructively consumed) is not yet
-                                // re-implemented at the IR level. The current
-                                // behavior is correctness-preserving over-
-                                // retain, paired with the matching scope-exit
-                                // `.release` from `arc_drop_insertion`. A
-                                // future arc_optimizer pass can elide the
-                                // pair when destructive_scrutinee_locals
-                                // proves the consumer owns the +1.
                             }
                         }
                     }
