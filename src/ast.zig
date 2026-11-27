@@ -597,8 +597,24 @@ pub const FunctionDecl = struct {
     name_expr: ?*const Expr = null,
     clauses: []const FunctionClause,
     visibility: Visibility,
+    /// Who declared this function. Provenance, not spelling, decides
+    /// whether a declaration may occupy a reserved compiler helper
+    /// namespace (`__for_*`, `__anon_fn_*`, ...): the collector rejects
+    /// a `.source` claim on one. The macro data codec has no
+    /// representation for this field, so a quoted or macro-built
+    /// function always decodes as `.source` and can never forge
+    /// compiler ownership.
+    origin: Origin = .source,
 
     pub const Visibility = enum { public, private };
+
+    pub const Origin = enum {
+        /// Written in a program or produced by macro expansion.
+        source,
+        /// Minted by a compiler pass (for example desugar's
+        /// for-comprehension helper `__for_N`).
+        compiler_generated,
+    };
 };
 
 /// One `where variable :: Struct` bound on a function clause: the type

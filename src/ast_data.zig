@@ -10366,6 +10366,56 @@ test "round-trip: function declaration to CtValue" {
     try std.testing.expect(back.? == .function);
 }
 
+test "RESIDUAL-05: macro data cannot carry compiler provenance — decoded functions are always source" {
+    // `FunctionDecl.origin == .compiler_generated` is what admits a
+    // declaration into the reserved compiler helper namespaces
+    // (`__for_N`, ...). Provenance has no data representation, so a
+    // quoted or macro-built function — even one built from a genuinely
+    // compiler-minted declaration — decodes as `.source` and a source
+    // claim on a reserved name is still rejected by the collector.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+
+    const state_name = try interner.intern("state");
+    const state_pattern = try alloc.create(ast.Pattern);
+    state_pattern.* = .{ .bind = .{ .meta = meta, .name = state_name } };
+    const state_reference = try alloc.create(ast.Expr);
+    state_reference.* = .{ .var_ref = .{ .meta = meta, .name = state_name } };
+
+    const params = try alloc.alloc(ast.Param, 1);
+    params[0] = .{ .meta = meta, .pattern = state_pattern, .type_annotation = null };
+    const body = try alloc.alloc(ast.Stmt, 1);
+    body[0] = .{ .expr = state_reference };
+    const clauses = try alloc.alloc(ast.FunctionClause, 1);
+    clauses[0] = .{
+        .meta = meta,
+        .params = params,
+        .return_type = null,
+        .refinement = null,
+        .type_bounds = &.{},
+        .body = body,
+    };
+    const helper_decl = try alloc.create(ast.FunctionDecl);
+    helper_decl.* = .{
+        .meta = meta,
+        .name = try interner.intern("__for_0"),
+        .visibility = .private,
+        .clauses = clauses,
+        .origin = .compiler_generated,
+    };
+
+    const encoded = try structItemToCtValue(alloc, &interner, &store, .{ .priv_function = helper_decl });
+    const decoded = (try ctValueToStructItem(alloc, &interner, encoded)).?;
+    try std.testing.expect(decoded == .priv_function);
+    try std.testing.expectEqualStrings("__for_0", interner.get(decoded.priv_function.name));
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.source, decoded.priv_function.origin);
+}
+
 test "round-trip: where bounds survive a function declaration round trip" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

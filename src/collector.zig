@@ -272,10 +272,13 @@ pub const Collector = struct {
     /// names are predictable — a source declaration claiming one breaks
     /// or redirects the generated entity (the P1-02-A helper-prediction
     /// class, demonstrated live: a source `main__1__clause_0` broke a
-    /// legitimate multi-clause `main/1`'s compilation).
+    /// legitimate multi-clause `main/1`'s compilation). `__for_` is the
+    /// for-comprehension helper desugar mints (`__for_{N}`, a private
+    /// struct function called by name); desugar marks that declaration
+    /// `.compiler_generated`, which is what admits it.
     fn isGeneratedNamespaceName(text: []const u8) bool {
         if (std.mem.indexOf(u8, text, "__clause_") != null) return true;
-        const generated_prefixes = [_][]const u8{ "__anon_fn_", "__eta_", "__closure_", "__comprehension_" };
+        const generated_prefixes = [_][]const u8{ "__anon_fn_", "__eta_", "__closure_", "__for_" };
         for (generated_prefixes) |prefix| {
             if (std.mem.startsWith(u8, text, prefix)) return true;
         }
@@ -287,8 +290,26 @@ pub const Collector = struct {
         if (!isGeneratedNamespaceName(text)) return false;
         const message = try std.fmt.allocPrint(
             self.allocator,
-            "{s} `{s}` uses a compiler-generated helper namespace — names containing `__clause_` or starting with `__anon_fn_`, `__eta_`, `__closure_`, or `__comprehension_` are reserved for entities the compiler mints; rename the {s}",
+            "{s} `{s}` uses a compiler-generated helper namespace — names containing `__clause_` or starting with `__anon_fn_`, `__eta_`, `__closure_`, or `__for_` are reserved for entities the compiler mints; rename the {s}",
             .{ kind, text, kind },
+        );
+        try self.addError(message, span);
+        return true;
+    }
+
+    /// Transactional type-name claim: exactly one admitted owner per
+    /// canonical type name. `ScopeGraph.registerType` overwrites
+    /// `type_name_to_id`, so without this check a later union would
+    /// silently replace a data struct's (or another union's) identity and
+    /// a later data struct a union's. Records a located diagnostic and
+    /// returns true when `name` is already owned; callers then register
+    /// nothing.
+    fn rejectDuplicateTypeName(self: *Collector, name: ast.StringId, span: ast.SourceSpan) !bool {
+        if (self.graph.resolveTypeByName(name) == null) return false;
+        const message = try std.fmt.allocPrint(
+            self.allocator,
+            "type '{s}' is already defined",
+            .{self.interner.get(name)},
         );
         try self.addError(message, span);
         return true;
@@ -343,9 +364,10 @@ pub const Collector = struct {
                     pending_top_attrs.clearRetainingCapacity();
                 },
                 .union_decl => |ed| {
-                    const type_id = try self.collectUnion(ed, self.graph.prelude_scope);
-                    for (pending_top_attrs.items) |top_attr| {
-                        try self.graph.types.items[type_id].attributes.append(self.allocator, top_attr);
+                    if (try self.collectUnion(ed, self.graph.prelude_scope)) |type_id| {
+                        for (pending_top_attrs.items) |top_attr| {
+                            try self.graph.types.items[type_id].attributes.append(self.allocator, top_attr);
+                        }
                     }
                     pending_top_attrs.clearRetainingCapacity();
                 },
@@ -524,31 +546,37 @@ pub const Collector = struct {
             }
         }
 
-        const mod_scope = try self.graph.createScope(parent_scope, .struct_scope);
-        try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(mod.meta.span), mod_scope);
-        try self.graph.registerStruct(mod.name, mod_scope, mod);
-
         // Data structs and truly empty marker structs are nominal types.
         // Function-only structs remain module-like namespaces and are not
-        // registered as value types.
-        if ((mod.fields.len > 0 or mod.items.len == 0) and mod.name.parts.len > 0) {
+        // registered as value types (which is what lets `pub union Option`
+        // and the function-only `pub struct Option` compose under one
+        // name). A nominal struct's type-name claim is checked here, with
+        // the struct-name claim above, BEFORE any registry mutation.
+        const nominal_type_name: ?ast.StringId = if ((mod.fields.len > 0 or mod.items.len == 0) and mod.name.parts.len > 0) blk: {
             // Build the full qualified name (e.g., "Zap.Env") for type
             // registration. The scratch buffer is freed unconditionally —
             // `intern` copies its input — and any OOM during composition
             // propagates as a hard error so a truncated name never reaches
             // the type-name registry.
-            const type_name_id = if (mod.name.parts.len == 1)
-                mod.name.parts[0]
-            else blk: {
-                var name_buf: std.ArrayListUnmanaged(u8) = .empty;
-                defer name_buf.deinit(self.allocator);
-                for (mod.name.parts, 0..) |part, i| {
-                    if (i > 0) try name_buf.appendSlice(self.allocator, ".");
-                    try name_buf.appendSlice(self.allocator, self.interner.get(part));
-                }
-                const interner_mut = @constCast(self.interner);
-                break :blk try interner_mut.intern(name_buf.items);
-            };
+            if (mod.name.parts.len == 1) break :blk mod.name.parts[0];
+            var name_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer name_buf.deinit(self.allocator);
+            for (mod.name.parts, 0..) |part, i| {
+                if (i > 0) try name_buf.appendSlice(self.allocator, ".");
+                try name_buf.appendSlice(self.allocator, self.interner.get(part));
+            }
+            const interner_mut = @constCast(self.interner);
+            break :blk try interner_mut.intern(name_buf.items);
+        } else null;
+        if (nominal_type_name) |type_name_id| {
+            if (try self.rejectDuplicateTypeName(type_name_id, mod.meta.span)) return;
+        }
+
+        const mod_scope = try self.graph.createScope(parent_scope, .struct_scope);
+        try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(mod.meta.span), mod_scope);
+        try self.graph.registerStruct(mod.name, mod_scope, mod);
+
+        if (nominal_type_name) |type_name_id| {
             _ = try self.graph.registerType(
                 type_name_id,
                 mod_scope,
@@ -901,6 +929,18 @@ pub const Collector = struct {
     }
 
     fn collectProtocol(self: *Collector, proto: *const ast.ProtocolDecl) !void {
+        // Transactional claim, like `collectStruct`: exactly one admitted
+        // owner per canonical protocol name, checked BEFORE any scope or
+        // registry mutation. A second declaration would otherwise append a
+        // second registry entry that name lookups resolve ambiguously.
+        for (self.graph.protocols.items) |existing| {
+            if (!sameStructName(existing.name, proto.name)) continue;
+            const full_name = try self.formatStructName(proto.name);
+            defer self.allocator.free(full_name);
+            const message = try std.fmt.allocPrint(self.allocator, "protocol '{s}' is already defined", .{full_name});
+            try self.addError(message, proto.meta.span);
+            return;
+        }
         const proto_scope = try self.graph.createScope(self.graph.prelude_scope, .struct_scope);
         try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(proto.meta.span), proto_scope);
         try self.graph.protocols.append(self.allocator, .{
@@ -1165,11 +1205,9 @@ pub const Collector = struct {
         return try name.toDottedString(self.allocator, self.interner);
     }
 
-    const DeclOrigin = enum { source, synthesized };
-
     pub fn collectFunction(self: *Collector, func: *const ast.FunctionDecl, parent_scope: scope.ScopeId) !void {
         var budget = CollectorAstWalkBudget{};
-        try self.collectFunctionBudgeted(func, parent_scope, &budget, .source);
+        try self.collectFunctionBudgeted(func, parent_scope, &budget, func.origin);
     }
 
     fn collectFunctionBudgeted(
@@ -1177,11 +1215,13 @@ pub const Collector = struct {
         func: *const ast.FunctionDecl,
         parent_scope: scope.ScopeId,
         budget: *CollectorAstWalkBudget,
-        /// `.source` — declared by a program (source claims on the
-        /// generated helper namespaces are rejected). `.synthesized` —
-        /// minted by the compiler (anonymous function lowering); those
-        /// names ARE the reserved namespace by construction.
-        origin: DeclOrigin,
+        /// `.source` — declared by a program or a macro (source claims on
+        /// the generated helper namespaces are rejected).
+        /// `.compiler_generated` — minted by the compiler: a declaration
+        /// whose own `origin` says so (desugar's `__for_N` helper), or an
+        /// anonymous-function decl, whose name the compiler assigns by
+        /// syntactic position.
+        origin: ast.FunctionDecl.Origin,
     ) !void {
         const diagnostic_span = if (func.clauses.len > 0)
             func.clauses[0].meta.span
@@ -1198,12 +1238,12 @@ pub const Collector = struct {
             // Reject SOURCE claims on the compiler-generated helper
             // namespaces: clause entrypoints (`*__clause_*`), anonymous
             // functions (`__anon_fn_*`), eta wrappers (`__eta_*`),
-            // closure structs (`__closure_*`), and comprehensions
-            // (`__comprehension_*`) are minted by the compiler from
+            // closure structs (`__closure_*`), and for-comprehension
+            // helpers (`__for_*`) are minted by the compiler from
             // predictable source-derived material — a source claim breaks
             // or redirects the generated entity (P1-02-A
             // helper-prediction class). Compiler-minted declarations
-            // (origin .synthesized) own the namespace by construction.
+            // (origin .compiler_generated) own the namespace.
             if (origin == .source) {
                 if (try self.rejectGeneratedNamespaceName(func.name, func.clauses[0].meta.span, "function")) return;
             }
@@ -1280,7 +1320,7 @@ pub const Collector = struct {
 
     fn collectMacro(self: *Collector, mac: *const ast.FunctionDecl, parent_scope: scope.ScopeId) !void {
         var budget = CollectorAstWalkBudget{};
-        try self.collectMacroBudgeted(mac, parent_scope, &budget, .source);
+        try self.collectMacroBudgeted(mac, parent_scope, &budget, mac.origin);
     }
 
     fn collectMacroBudgeted(
@@ -1288,7 +1328,7 @@ pub const Collector = struct {
         mac: *const ast.FunctionDecl,
         parent_scope: scope.ScopeId,
         budget: *CollectorAstWalkBudget,
-        origin: DeclOrigin,
+        origin: ast.FunctionDecl.Origin,
     ) !void {
         const diagnostic_span = if (mac.clauses.len > 0)
             mac.clauses[0].meta.span
@@ -1380,7 +1420,11 @@ pub const Collector = struct {
         );
     }
 
-    fn collectUnion(self: *Collector, ed: *const ast.UnionDecl, parent_scope: scope.ScopeId) !scope.TypeId {
+    /// Register a union's type. Returns null when the name is already
+    /// owned by another type (the located diagnostic is recorded and
+    /// nothing is registered).
+    fn collectUnion(self: *Collector, ed: *const ast.UnionDecl, parent_scope: scope.ScopeId) !?scope.TypeId {
+        if (try self.rejectDuplicateTypeName(ed.name, ed.meta.span)) return null;
         return try self.graph.registerType(
             ed.name,
             parent_scope,
@@ -1620,8 +1664,8 @@ pub const Collector = struct {
         // First pass: hoist local function declarations
         for (stmts) |stmt| {
             switch (stmt) {
-                .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, .source),
-                .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, .source),
+                .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, func.origin),
+                .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, mac.origin),
                 else => {},
             }
         }
@@ -2137,8 +2181,8 @@ pub const Collector = struct {
                 // macros that produce {function_decl, call} blocks at expression level.
                 for (blk.stmts) |stmt| {
                     switch (stmt) {
-                        .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, .source),
-                        .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, .source),
+                        .function_decl => |func| try self.collectFunctionBudgeted(func, parent_scope, budget, func.origin),
+                        .macro_decl => |mac| try self.collectMacroBudgeted(mac, parent_scope, budget, mac.origin),
                         else => {},
                     }
                 }
@@ -2151,7 +2195,7 @@ pub const Collector = struct {
                 try self.collectBlockBudgeted(blk.stmts, blk_scope, budget);
             },
             .anonymous_function => |anon| {
-                try self.collectFunctionBudgeted(anon.decl, parent_scope, budget, .synthesized);
+                try self.collectFunctionBudgeted(anon.decl, parent_scope, budget, .compiler_generated);
             },
             .call => |c| {
                 // Recurse into call arguments to find anonymous functions
@@ -4285,7 +4329,7 @@ test "P1-02-A: an empty marker struct cannot shadow an existing declaration of t
     try std.testing.expect(std.mem.indexOf(u8, err_msg, "already defined") != null);
 }
 
-test "P1-02-A: source cannot claim generated helper namespaces (clause entrypoints, anon-fn, eta, closure)" {
+test "P1-02-A RESIDUAL-05: source cannot claim generated helper namespaces (clause entrypoints, anon-fn, eta, closure, for-comprehension)" {
     // The audit's helper-prediction class: clause entrypoints are named
     // `{fn}__{arity}__clause_{i}` and closure/anon helpers `__anon_fn_*`,
     // `__closure_*` — counter/name-derived and predictable. A source
@@ -4298,7 +4342,9 @@ test "P1-02-A: source cannot claim generated helper namespaces (clause entrypoin
         "pub fn __anon_fn_0(x :: i64) -> i64 { x }",
         "pub fn __eta_0(x :: i64) -> i64 { x }",
         "pub fn __closure_helper(x :: i64) -> i64 { x }",
-        "pub fn __comprehension_0(x :: i64) -> i64 { x }",
+        // The for-comprehension helper desugar mints and calls by name
+        // (`__for_{N}`, a private struct function) — RESIDUAL-05.
+        "fn __for_0(state) { state }",
     };
     for (reserved_patterns) |decl_line| {
         const source = try std.fmt.allocPrint(std.testing.allocator, "pub struct Evil {{\n  {s}\n}}", .{decl_line});
@@ -4320,4 +4366,159 @@ test "P1-02-A: source cannot claim generated helper namespaces (clause entrypoin
         const err_msg = collector.errors.items[0].message;
         try std.testing.expect(std.mem.indexOf(u8, err_msg, "compiler-generated") != null);
     }
+}
+
+/// Collect `source` and return the collector so a duplicate-declaration
+/// test can inspect both the diagnostics and the registries.
+fn collectForDuplicateDeclarationTest(alloc: std.mem.Allocator, source: []const u8) !Collector {
+    var parser = try Parser.init(alloc, source);
+    const program = try alloc.create(ast.Program);
+    program.* = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    collector.collectProgram(program) catch {};
+    return collector;
+}
+
+/// Byte offset of the `occurrence`-th (0-based) instance of `needle`.
+fn nthOccurrenceOffset(haystack: []const u8, needle: []const u8, occurrence: usize) u32 {
+    var start: usize = 0;
+    var remaining = occurrence;
+    while (std.mem.indexOfPos(u8, haystack, start, needle)) |position| {
+        if (remaining == 0) return @intCast(position);
+        remaining -= 1;
+        start = position + 1;
+    }
+    unreachable;
+}
+
+test "RESIDUAL-07: duplicate protocol declaration is a located diagnostic and is not registered twice" {
+    const source =
+        \\pub protocol Gamma {
+        \\  fn describe(value) -> String
+        \\}
+        \\pub protocol Gamma {
+        \\  fn other(value) -> String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "protocol 'Gamma' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Gamma", 1), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.protocols.items.len);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Gamma", 0), collector.graph.protocols.items[0].decl.meta.span.start);
+}
+
+test "RESIDUAL-07: a union cannot replace a data struct's type identity" {
+    const source =
+        \\pub struct Beta {
+        \\  value :: i64
+        \\}
+        \\pub union Beta {
+        \\  First
+        \\  Second
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Beta' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub union Beta", 0), diagnostic.span.start);
+    const beta_id = collector.interner.lookupExisting("Beta").?;
+    const type_id = collector.graph.resolveTypeByName(beta_id).?;
+    try std.testing.expect(collector.graph.types.items[type_id].kind == .struct_type);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Beta", 0), collector.graph.types.items[type_id].kind.struct_type.meta.span.start);
+}
+
+test "RESIDUAL-07: a data struct cannot replace a union's type identity" {
+    // One program collects its structs before its top-level unions, so a
+    // union reaches the registry first only when it lives in an earlier
+    // program — the per-struct-program final collection shape. Split one
+    // parse into a union-only program and a struct-only program and
+    // collect them in that order into one graph.
+    const source =
+        \\pub union Beta {
+        \\  First
+        \\  Second
+        \\}
+        \\pub struct Beta {
+        \\  value :: i64
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    try std.testing.expectEqual(@as(usize, 1), program.structs.len);
+    var union_items: std.ArrayListUnmanaged(ast.TopItem) = .empty;
+    for (program.top_items) |item| {
+        if (item == .union_decl) try union_items.append(alloc, item);
+    }
+    try std.testing.expectEqual(@as(usize, 1), union_items.items.len);
+    const union_program = ast.Program{ .structs = &.{}, .top_items = union_items.items };
+    const struct_program = ast.Program{ .structs = program.structs, .top_items = &.{} };
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgramSurface(&union_program);
+    try collector.collectProgramSurface(&struct_program);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Beta' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Beta", 0), diagnostic.span.start);
+    const beta_id = collector.interner.lookupExisting("Beta").?;
+    const type_id = collector.graph.resolveTypeByName(beta_id).?;
+    try std.testing.expect(collector.graph.types.items[type_id].kind == .union_type);
+    // The rejected struct claimed nothing: no struct registry entry.
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.structs.items.len);
+}
+
+test "RESIDUAL-07: duplicate union declaration is a located diagnostic" {
+    const source =
+        \\pub union Beta {
+        \\  First
+        \\}
+        \\pub union Beta {
+        \\  Second
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Beta' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub union Beta", 1), diagnostic.span.start);
+    const beta_id = collector.interner.lookupExisting("Beta").?;
+    const type_id = collector.graph.resolveTypeByName(beta_id).?;
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub union Beta", 0), collector.graph.types.items[type_id].kind.union_type.meta.span.start);
+}
+
+test "RESIDUAL-07: a union and a function-only struct still compose under one name" {
+    // `lib/option.zap` shape: the union owns the type identity and the
+    // function-only struct contributes the associated-function namespace.
+    const source =
+        \\pub union Beta {
+        \\  First
+        \\}
+        \\pub struct Beta {
+        \\  pub fn first?(value :: Beta) -> Bool {
+        \\    true
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
 }

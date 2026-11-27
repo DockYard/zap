@@ -1124,6 +1124,7 @@ pub const Desugarer = struct {
             .name = func.name,
             .clauses = try new_clauses.toOwnedSlice(self.allocator),
             .visibility = func.visibility,
+            .origin = func.origin,
         });
     }
 
@@ -3283,6 +3284,10 @@ pub const Desugarer = struct {
             .name = helper_name,
             .clauses = try self.allocSlice(ast.FunctionClause, &.{clause}),
             .visibility = .private,
+            // `__for_` is a reserved compiler namespace; this provenance
+            // is what admits the helper past the collector's source-claim
+            // rejection in every later collection of the desugared items.
+            .origin = .compiler_generated,
         });
         try self.pending_helpers.append(self.allocator, .{ .priv_function = func_decl });
 
@@ -4001,6 +4006,58 @@ test "for outside macro body is still lifted into __for_N helper" {
         }
     }
     try std.testing.expect(found_helper);
+}
+
+test "RESIDUAL-05: the compiler-minted __for_N helper is admitted by refresh and by a fresh final collection" {
+    // `__for_` is a reserved compiler namespace: a SOURCE `fn __for_0`
+    // is rejected at declaration. The helper desugar itself mints must
+    // still be admitted by every later collection that walks the
+    // desugared struct items — the staged refresh on the first graph and
+    // the fresh final collection — because its provenance, not its
+    // spelling, says the compiler owns it.
+    const Collector = @import("collector.zig").Collector;
+    const source =
+        \\pub struct Test {
+        \\  pub fn run(xs :: List(i64)) -> List(i64) {
+        \\    for x <- xs { x + 1 }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var first_collector = try Collector.init(alloc, parser.interner, null);
+    try first_collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), first_collector.errors.items.len);
+
+    var desugarer = Desugarer.init(alloc, parser.interner, &first_collector.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    var helper: ?*const ast.FunctionDecl = null;
+    for (desugared.structs[0].items) |item| {
+        if (item != .priv_function) continue;
+        if (std.mem.startsWith(u8, parser.interner.get(item.priv_function.name), "__for_")) {
+            helper = item.priv_function;
+        }
+    }
+    try std.testing.expect(helper != null);
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, helper.?.origin);
+    // Re-desugaring a declaration (staged + extra loops) keeps provenance.
+    const redesugared_helper = try desugarer.desugarFunctionDecl(helper.?);
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, redesugared_helper.origin);
+
+    try first_collector.refreshStructFunctionDeclarations(&desugared);
+    try std.testing.expectEqual(@as(usize, 0), first_collector.errors.items.len);
+
+    var final_collector = try Collector.init(alloc, parser.interner, null);
+    try final_collector.collectProgram(&desugared);
+    try std.testing.expectEqual(@as(usize, 0), final_collector.errors.items.len);
 }
 
 // ============================================================

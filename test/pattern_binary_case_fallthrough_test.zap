@@ -39,9 +39,9 @@ pub struct PatternBinaryCaseFallthroughTest {
     }
 
     test("a union payload literal that fails reaches a later row that binds the payload") {
-      assert(describe_reading(Reading.Level(0)) == "empty")
-      assert(describe_reading(Reading.Level(7)) == "7")
-      assert(describe_reading(Reading.Missing) == "missing")
+      assert(describe_reading(LevelReading.Level(0)) == "empty")
+      assert(describe_reading(LevelReading.Level(7)) == "7")
+      assert(describe_reading(LevelReading.Missing) == "missing")
     }
 
     test("a tail-recursive case keeps later rows' bindings through a failed guard") {
@@ -62,7 +62,7 @@ pub struct PatternBinaryCaseFallthroughTest {
     }
   }
 
-  pub union Reading {
+  pub union LevelReading {
     Level :: i64
     Missing
   }
@@ -115,10 +115,10 @@ pub struct PatternBinaryCaseFallthroughTest {
     }
   }
 
-  fn describe_reading(reading :: Reading) -> String {
+  fn describe_reading(reading :: LevelReading) -> String {
     case reading {
-      Reading.Level(0) -> "empty"
-      Reading.Level(level) -> Integer.to_string(level)
+      LevelReading.Level(0) -> "empty"
+      LevelReading.Level(level) -> Integer.to_string(level)
       _ -> "missing"
     }
   }
