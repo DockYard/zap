@@ -1754,6 +1754,88 @@ never a shared pointer; P3-J4 makes that copy correct across models.
   pid invariant). The model bits and generation are read together, never
   separately.
 
+### 10.7 Transactional relocation (concurrency P1-PROG-03a)
+
+A region move (section 8.6) crosses two heaps and two managers, so every step
+that decides *whether* it may happen is owned by the kernel and checked against
+facts the caller cannot supply. This section is the contract later programs
+consume (P0-02 adds the producer descriptor and resource kind to the same
+slots; P0-09 extends the admission with root-provider fields).
+
+**Admission (who may move).** At spawn the kernel mints an immutable
+`ManagerAdmission` (section 10.5). Its relocation half is present only for a
+REFC v1.2 manager that attests a non-zero `RLOC` domain (section 8.9). One
+comparison decides every relocation question: a region detached into domain D
+may be enqueued into, or adopted by, a process only when that process is
+relocation-admitted with domain exactly D. A zero domain never matches,
+including another zero domain.
+
+**What a message carries.** Every envelope records how its payload travels:
+
+| Transfer | Payload | Reclaimed, if nobody takes it, by |
+|---|---|---|
+| `copied` | a byte block (or nothing) | the message system |
+| `region` | a detached manager block, plus a kernel-stamped witness `{domain, reclaim}` | `witness.reclaim` — the DETACHING manager's `free_detached_region` |
+| `flight` | a Blob or Socket reference (never a manager block) | the flight's own reclaim hook |
+
+The witness is stamped from the SENDER's admission; no caller passes a domain or
+a reclaim function for a region. Because the reclaim authority is the detaching
+manager's static, context-free free function, an orphan is reclaimed correctly
+after the sender has exited, from any thread, and never by the binary's
+manifest manager or the receiver's manager.
+
+**The five steps.** Exactly one of "adopt and commit" or "reclaim" happens for
+every region.
+
+1. **Prepare** — `zap_proc_region_move_admissible(process, target)`: the target
+   is resolved generation-checked under pin and its admission compared with the
+   sender's. Advisory: a "no" sends a copy instead.
+2. **Detach** — the sender's manager runs `detach_region` on the sender's own
+   context. Only the sender can undo it (by re-adopting into its own heap).
+3. **Publish** — `zap_proc_send_region(process, target, root, len)`: under pin,
+   after the liveness check, the kernel refuses the enqueue with
+   `relocation_domain_mismatch` (status 3) unless the target's admitted domain
+   equals the witness domain; nothing is allocated on refusal. The domain is
+   immutable per pid generation and generations are never reissued, so this
+   check cannot race. On `relocation_domain_mismatch` the sender re-adopts and
+   sends a copy (the `Process.send_move` contract); on `dead_lettered` or
+   out-of-memory it re-adopts and releases.
+4. **Receive** — `zap_proc_envelope_begin_region_adopt(process, envelope, &view)`
+   refuses a non-region fragment (`not_a_region`) or a witness from another
+   domain (`relocation_domain_mismatch`, with both domain ids in the view) and
+   in both cases KEEPS the reclaim obligation. On `ready` the runtime validates
+   the payload against the receive type BEFORE adopting (today the cell-header
+   shape; after P0-02 the producer descriptor, in the same slot — reading an
+   orphan's bytes is safe because it is still mapped), then the receiver's
+   manager runs `adopt_region` on the receiver's own context, then
+   `zap_proc_envelope_commit_region_adopt(envelope)` clears the witness. No
+   safepoint may fall between adopt and commit.
+5. **Abort** — any refusal or validation failure is a located fault. Interim
+   (before process-local faults, P0-01): a whole-image panic whose message names
+   the receive type and, for a domain refusal, both domain ids, with the
+   runtime's symbolized trace to the receive site. Either way the envelope free
+   still reclaims through the witness.
+
+Flights are taken with `zap_proc_envelope_take_flight(envelope)`, which hands
+out a flight and refuses (returns null, obligation intact) anything else, so a
+region can never be mistaken for a Blob, String or Socket reference, and a
+flight can never reach `adopt_region`.
+
+**Invariants.** I1: a region is linked into at most one heap at any time.
+I2: only the binding's admission produces domain claims. I3: the reclaim
+authority is the detaching manager's static, context-free free function.
+I4: adopt and commit are adjacent. I5: a domain is immutable per pid
+generation. I6: a zero domain never matches. I7: copy sends are unchanged; the
+domain check runs only for regions.
+
+**Outcome types.** The design spec named a new `SendOutcome` variant for the
+publish refusal. The kernel instead returns a separate `RegionSendOutcome
+{delivered, dead_lettered, relocation_domain_mismatch}` from the region publish:
+`SendOutcome` is also produced by the exit/kill signal paths and consumed by
+every copy-send caller, none of which can see a domain refusal, so a shared
+three-state enum would force impossible arms on all of them. The C ABI is
+unchanged by that choice (`relocation_domain_mismatch` is status 3).
+
 ---
 
 ## 11. Extension model

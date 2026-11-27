@@ -30,6 +30,15 @@
   escalation traverses at most 2-3 classes.
 
   Declared capabilities: REFCOUNT_V1.
+
+  ## Relocation domain
+
+  ARC belongs to the first-party PageBlock relocation domain: a large
+  (page-backed) `List`/`Map` buffer it detaches can be moved by
+  `Process.send_move` — re-parented in O(1), never copied — to a
+  process whose manager attests the same domain (`Memory.ARC` or
+  `Memory.ORC`), and it adopts regions only from that domain. A move
+  to any other receiver is an identical copy.
   """
 
 pub struct Memory.ARC {

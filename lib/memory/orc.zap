@@ -41,6 +41,15 @@
   capability descriptor, never a new Axis-A model. The compiler
   resolves the ORC primitive backend from this adapter's declaring
   source file (`src/memory/orc/manager.zig`) by package convention.
+
+  ## Relocation domain
+
+  ORC belongs to the first-party PageBlock relocation domain, shared
+  with `Memory.ARC` (the two managers' large-block format is
+  byte-identical): a large `List`/`Map` buffer moves by
+  `Process.send_move` in O(1), with no copy, between ORC and ARC
+  processes in either direction, and ORC adopts regions only from that
+  domain. A move to any other receiver is an identical copy.
   """
 
 pub struct Memory.ORC {

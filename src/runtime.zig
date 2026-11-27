@@ -4389,12 +4389,44 @@ const ZapConcurrencyKernel = struct {
         out_payload_pointer: *?[*]const u8,
         out_payload_len: *usize,
     ) callconv(.c) *anyopaque;
-    /// If the parked envelope carries a MOVED graph, returns its root pointer and
-    /// transfers ownership to the caller (which adopts it); else null (a copied
-    /// payload the caller reconstructs from the byte view). Called right after
-    /// `zap_proc_receive_park`.
-    extern fn zap_proc_envelope_take_moved(envelope_handle: *anyopaque) callconv(.c) ?[*]const u8;
+    /// How a parked envelope's payload travels: `envelope_transfer_copied`,
+    /// `envelope_transfer_region` or `envelope_transfer_flight` (the kernel's
+    /// `ZapEnvelopeTransfer`). Read once per receive to pick the decode arm.
+    extern fn zap_proc_envelope_transfer_kind(envelope_handle: *anyopaque) callconv(.c) u8;
+    /// BEGIN the transactional region receive: refuses a non-region fragment
+    /// (`region_adopt_not_a_region`) or a witness from another relocation domain
+    /// (`region_adopt_relocation_domain_mismatch`, both domain ids in the view)
+    /// WITHOUT touching the reclaim obligation; on `region_adopt_ready` the view
+    /// carries the root. The caller validates, adopts, then commits.
+    extern fn zap_proc_envelope_begin_region_adopt(
+        process: *anyopaque,
+        envelope_handle: *anyopaque,
+        out_view: *RegionAdoptView,
+    ) callconv(.c) i32;
+    /// COMMIT a region receive after the adopt: clears the witness, so the
+    /// envelope free reclaims nothing. Adjacent to the adopt (no safepoint).
+    extern fn zap_proc_envelope_commit_region_adopt(envelope_handle: *anyopaque) callconv(.c) void;
+    /// Take a FLIGHT (Blob/Socket reference) out of the envelope and own it;
+    /// null — obligation untouched — for a copied payload or a region.
+    extern fn zap_proc_envelope_take_flight(envelope_handle: *anyopaque) callconv(.c) ?[*]const u8;
     extern fn zap_proc_envelope_free(envelope_handle: *anyopaque) callconv(.c) void;
+    /// Mirror of the kernel's `ZapRegionAdoptView` (signature-identical; see the
+    /// module cross-reference): the root on `ready`, and the witness domain plus
+    /// this process's admitted domain (all-zero when not relocation-admitted).
+    pub const RegionAdoptView = extern struct {
+        root: ?[*]const u8,
+        witness_domain: AbiV1.ZapRelocationDomainIdV1,
+        receiver_domain: AbiV1.ZapRelocationDomainIdV1,
+    };
+    /// `zap_proc_envelope_transfer_kind` results (kernel `ZapEnvelopeTransfer`).
+    pub const envelope_transfer_copied: u8 = 0;
+    pub const envelope_transfer_region: u8 = 1;
+    pub const envelope_transfer_flight: u8 = 2;
+    /// `zap_proc_envelope_begin_region_adopt` statuses (kernel
+    /// `ZapRegionAdoptStatus`).
+    pub const region_adopt_ready: i32 = 0;
+    pub const region_adopt_not_a_region: i32 = 1;
+    pub const region_adopt_relocation_domain_mismatch: i32 = 3;
     // P6-J2 `Zap.Blob` — THE one sanctioned atomically-refcounted immutable
     // share tier (research.md §6.4 regime 2). Every payload-touching intrinsic
     // is ownership-gated against the calling process's blob ledger (see
@@ -5198,6 +5230,53 @@ fn movedCellPayloadByteLength(comptime Cell: type, cell: *const Cell) usize {
         return Cell.bufferSize(cell.capacity, cell.entry_cap);
     }
     return Cell.bufferSize(cell.cap);
+}
+
+/// Capacity of the stack buffer a receive-side located fault renders into
+/// (the domain-mismatch message is ~250 bytes plus the receive type name).
+const region_fault_message_capacity: usize = 512;
+
+/// The Zap surface spelling of a move-eligible receive type, for located
+/// faults: `[E]` for a flat `List(E)` cell, `%{K => V}` for a flat `Map(K, V)`
+/// cell (scalar element names as the walker scalars spell them).
+fn regionReceiveTypeName(comptime Cell: type) []const u8 {
+    if (comptime @hasField(Cell, "entry_cap")) {
+        return "%{" ++ regionScalarName(Cell.KeyType) ++ " => " ++ regionScalarName(Cell.ValueType) ++ "}";
+    }
+    return "[" ++ regionScalarName(Cell.Element) ++ "]";
+}
+
+/// A walker scalar's Zap spelling (`Bool` for `bool`; the numeric types keep
+/// their names).
+fn regionScalarName(comptime Scalar: type) []const u8 {
+    return if (Scalar == bool) "Bool" else @typeName(Scalar);
+}
+
+/// Render the receive-side relocation-domain refusal into `buffer`: names the
+/// receive type, the witness (detaching) domain and this process's admitted
+/// domain, each as `high:low` in hex. Truncates rather than fails (a located
+/// fault must always print something).
+fn renderRegionDomainMismatch(
+    buffer: []u8,
+    receive_type_name: []const u8,
+    witness_domain: AbiV1.ZapRelocationDomainIdV1,
+    receiver_domain: AbiV1.ZapRelocationDomainIdV1,
+) []const u8 {
+    const receiver_admitted = receiver_domain.high != 0 or receiver_domain.low != 0;
+    return std.fmt.bufPrint(
+        buffer,
+        "zap: Process.receive relocation domain mismatch at a `{s}` receive: the region was " ++
+            "detached in relocation domain {x:0>16}:{x:0>16}, but this process's relocation " ++
+            "domain is {x:0>16}:{x:0>16}{s} (nothing was adopted; the detaching manager reclaims it)",
+        .{
+            receive_type_name,
+            witness_domain.high,
+            witness_domain.low,
+            receiver_domain.high,
+            receiver_domain.low,
+            if (receiver_admitted) "" else " (not relocation-admitted)",
+        },
+    ) catch "zap: Process.receive relocation domain mismatch (the located-fault message did not fit its buffer)";
 }
 
 /// If `T` is the runtime representation of a Zap map value —
@@ -7160,36 +7239,44 @@ pub const ProcessRuntime = struct {
     /// caller owns the envelope and frees it after this returns (the
     /// payload view borrows from it until then).
     ///
-    /// Same-model O(1) region-move receive (P3-J5; Map: P6-J1): if the
-    /// envelope carries a MOVED value graph (not a copied byte blob), take
-    /// ownership of it, ADOPT its backing into THIS process's heap, and return
-    /// it IN PLACE — no reconstruction, no copy, and for a `Map` NO hash-table
-    /// rebuild (the cell layout is position-independent — see
-    /// `movableFlatMapCell`'s layout-survival argument — so every lookup works
-    /// immediately). The sender only ever moves a flat `List(scalar)` or flat
-    /// `Map(scalar, scalar)` cell (see `send_message_moved`), so the moved root
-    /// IS a `MessageType` value; a moved payload for any other receive type is
-    /// a protocol violation.
+    /// The envelope's transfer kind (`zap_proc_envelope_transfer_kind`) picks
+    /// the arm, so a payload is only ever interpreted as what it is:
+    ///
+    ///   * a FLIGHT (a Blob or Socket reference) is taken only by the Blob,
+    ///     large-String and Socket arms (`zap_proc_envelope_take_flight`);
+    ///   * a REGION (a detached manager block, P3-J5 / P6-J1) is received only
+    ///     by a flat `List`/`Map` receive, transactionally (P1-PROG-03a):
+    ///     begin (kind + relocation domain checked by the kernel), validate
+    ///     the cell against the receive type, adopt into THIS process's heap,
+    ///     commit — returned IN PLACE, no copy, and for a `Map` no hash-table
+    ///     rebuild (the cell layout is position-independent, see
+    ///     `movableFlatMapCell`);
+    ///   * a COPIED payload is reconstructed by the walker.
+    ///
+    /// Every other pairing is a located fault (`regionReceiveFault` /
+    /// `movedPayloadKindFault`): a whole-image panic naming the receive type,
+    /// raised before anything is adopted, so the reclaim obligation stays with
+    /// the envelope.
     fn decodeReceivedEnvelope(
         comptime MessageType: type,
         envelope: *anyopaque,
         payload_pointer: ?[*]const u8,
         payload_len: usize,
     ) MessageType {
+        const transfer = ZapConcurrencyKernel.zap_proc_envelope_transfer_kind(envelope);
+
         // `Zap.Blob` receive (P6-J2): a blob message always arrives as a
-        // moved envelope carrying the SHARED payload pointer (zero bytes
-        // copied). Adopt the flight reference — it becomes this process's
-        // owned, ledger-tracked reference (no count change) — and rebuild
-        // the one-word handle struct. A copied payload arriving at a Blob
-        // receive is a sender/receiver type disagreement (the raw typed
-        // receive trusts the caller, same contract as below).
+        // FLIGHT carrying the SHARED payload pointer (zero bytes copied).
+        // Adopt the flight reference — it becomes this process's owned,
+        // ledger-tracked reference (no count change) — and rebuild the
+        // one-word handle struct. Anything else arriving at a Blob receive is
+        // a sender/receiver type disagreement.
         if (comptime isBlobHandleStruct(MessageType)) {
-            const moved_root = ZapConcurrencyKernel.zap_proc_envelope_take_moved(envelope) orelse @panic(
-                "zap: Process.receive got a copied payload for a Blob receive type (protocol violation — the sender and receiver message types disagree)",
-            );
+            const flight_root = ZapConcurrencyKernel.zap_proc_envelope_take_flight(envelope) orelse
+                movedPayloadKindFault(MessageType, transfer);
             const handle_bits = ZapConcurrencyKernel.zap_blob_adopt(
                 requireCurrentProcessHandle(),
-                moved_root,
+                flight_root,
             );
             if (handle_bits == 0) @panic(
                 "zap: Process.receive out of memory recording the received Blob reference",
@@ -7200,43 +7287,44 @@ pub const ProcessRuntime = struct {
         }
 
         // Large blob-backed `String` receive (P6-J3): the envelope carries
-        // the shared payload pointer plus the STRING length. Adopt the
-        // flight reference into this process's ledger (drained at teardown
-        // — the same process-lifetime discipline adopted walker strings
-        // already have) and return the payload view ITSELF as the string:
-        // zero bytes copied, the received string's pointer IS the sender's.
-        // A copied (sub-threshold) string payload takes the walker decode
-        // below unchanged.
+        // the shared payload pointer plus the STRING length as a FLIGHT.
+        // Adopt the flight reference into this process's ledger (drained at
+        // teardown — the same process-lifetime discipline adopted walker
+        // strings already have) and return the payload view ITSELF as the
+        // string: zero bytes copied, the received string's pointer IS the
+        // sender's. A copied (sub-threshold) string payload takes the walker
+        // decode below unchanged; a region is never a string.
         if (comptime MessageType == []const u8) {
-            if (ZapConcurrencyKernel.zap_proc_envelope_take_moved(envelope)) |moved_root| {
+            if (transfer == ZapConcurrencyKernel.envelope_transfer_flight) {
+                const flight_root = ZapConcurrencyKernel.zap_proc_envelope_take_flight(envelope) orelse
+                    movedPayloadKindFault(MessageType, transfer);
                 const handle_bits = ZapConcurrencyKernel.zap_blob_adopt(
                     requireCurrentProcessHandle(),
-                    moved_root,
+                    flight_root,
                 );
                 if (handle_bits == 0) @panic(
                     "zap: Process.receive out of memory recording the received String's blob reference",
                 );
-                return moved_root[0..payload_len];
+                return flight_root[0..payload_len];
             }
         }
 
         // `Socket`/`SocketListener` receive (S3 cross-process handoff): a socket
-        // message always arrives as a MOVED envelope carrying the 8-byte flight
-        // cell the sender minted (the successor handle bits). Take the moved
-        // fragment (clearing it so envelope_free does NOT run the reclaim hook),
-        // then ADOPT it — complete the handoff (in-flight → owned), record it in
-        // this process's ledger, register the socket-sweep. take_moved → adopt
-        // must be ADJACENT with no fallible code between: the fragment is cleared
-        // by take_moved, so anything failing before adopt would strand the flight
+        // message always arrives as a FLIGHT carrying the 8-byte cell the
+        // sender minted (the successor handle bits). Take the flight (clearing
+        // it so envelope_free does NOT run the reclaim hook), then ADOPT it —
+        // complete the handoff (in-flight → owned), record it in this process's
+        // ledger, register the socket-sweep. take_flight → adopt must be
+        // ADJACENT with no fallible code between: the fragment is cleared by
+        // take_flight, so anything failing before adopt would strand the flight
         // cell; `zap_socket_adopt` self-closes on its own internal failure. The
         // move-only twin of the Blob receive arm above.
         if (comptime isSocketHandleStruct(MessageType)) {
-            const moved_root = ZapConcurrencyKernel.zap_proc_envelope_take_moved(envelope) orelse @panic(
-                "zap: Process.receive got a copied payload for a Socket receive type (protocol violation — the sender and receiver message types disagree)",
-            );
+            const flight_root = ZapConcurrencyKernel.zap_proc_envelope_take_flight(envelope) orelse
+                movedPayloadKindFault(MessageType, transfer);
             const handle_bits = ZapConcurrencyKernel.zap_socket_adopt(
                 requireCurrentProcessHandle(),
-                moved_root,
+                flight_root,
             );
             if (handle_bits == 0) @panic(
                 "zap: Process.receive out of memory recording the received Socket reference",
@@ -7246,30 +7334,12 @@ pub const ProcessRuntime = struct {
             return socket_message;
         }
 
-        if (ZapConcurrencyKernel.zap_proc_envelope_take_moved(envelope)) |moved_root| {
+        if (transfer != ZapConcurrencyKernel.envelope_transfer_copied) {
             if (comptime movableContainerCell(MessageType)) |Cell| {
-                const alignment = comptime Cell.bufferAlign();
-                ArcRuntime.adoptRegion(@constCast(moved_root), payload_len, alignment);
-                incrementSharedRuntimeCounter(&region_move_adopts_total);
-                const received_cell: MessageType = @ptrCast(@alignCast(moved_root));
-                // Post-adopt shape check — the moved-path mirror of the copy
-                // path's `CorruptMessage` abort below. A moved payload whose
-                // cell header does not reproduce the envelope's byte length
-                // under the receive type's layout is a sender/receiver type
-                // disagreement between two MOVABLE shapes (e.g. a moved flat
-                // `List` at a `Map` receive); returning it would fabricate
-                // garbage from misread header fields. Adopt-then-abort keeps
-                // the region owned by this process, so teardown reclaims it.
-                if (movedCellPayloadByteLength(Cell, received_cell.?) != payload_len) @panic(
-                    "zap: Process.receive got a MOVED payload whose cell header does not match the " ++
-                        "receive type's layout (protocol violation — the sender's message type differs " ++
-                        "in shape from the receive type; raw typed receive trusts the caller, the " ++
-                        "receive construct's message-union check narrows this)",
-                );
-                return received_cell;
-            } else {
-                @panic("zap: Process.receive got a MOVED payload for a non-movable receive type (protocol violation — the sender and receiver message types disagree)");
+                if (transfer != ZapConcurrencyKernel.envelope_transfer_region) movedPayloadKindFault(MessageType, transfer);
+                return adoptReceivedRegion(MessageType, Cell, envelope, payload_len);
             }
+            movedPayloadKindFault(MessageType, transfer);
         }
 
         const blob: []const u8 = if (payload_pointer) |pointer| pointer[0..payload_len] else &.{};
@@ -7283,6 +7353,93 @@ pub const ProcessRuntime = struct {
                     "trusts the caller; the receive construct's message-union check narrows this)",
             ),
         };
+    }
+
+    /// The transactional region receive (spec §3.3 step 4, P1-PROG-03a) for a
+    /// flat `List`/`Map` receive type whose cell is `Cell`:
+    ///
+    ///   1. BEGIN — the kernel refuses a non-region fragment or a witness from
+    ///      another relocation domain, before the reclaim obligation is
+    ///      touched; a refusal is a located fault naming both domains.
+    ///   2. VALIDATE — the moved cell's own header must reproduce the
+    ///      envelope's byte length under the receive type's layout (P0-02
+    ///      replaces this with the producer descriptor, in the same slot).
+    ///      Reading the orphan's bytes is safe: it is detached but still
+    ///      mapped, and nothing has been adopted yet.
+    ///   3. ADOPT — the receiver's OWN manager links the block into THIS
+    ///      process's heap.
+    ///   4. COMMIT — the witness is cleared, so the envelope free reclaims
+    ///      nothing. Adjacent to the adopt: no safepoint between them (I4).
+    ///
+    /// A fault at step 1 or 2 leaves the obligation with the envelope: the
+    /// region is never linked into this heap.
+    fn adoptReceivedRegion(
+        comptime MessageType: type,
+        comptime Cell: type,
+        envelope: *anyopaque,
+        payload_len: usize,
+    ) MessageType {
+        var view: ZapConcurrencyKernel.RegionAdoptView = undefined;
+        const status = ZapConcurrencyKernel.zap_proc_envelope_begin_region_adopt(
+            requireCurrentProcessHandle(),
+            envelope,
+            &view,
+        );
+        if (status == ZapConcurrencyKernel.region_adopt_relocation_domain_mismatch) {
+            regionReceiveFault(comptime regionReceiveTypeName(Cell), view.witness_domain, view.receiver_domain);
+        }
+        if (status != ZapConcurrencyKernel.region_adopt_ready) @panic(
+            "zap concurrency runtime: the kernel refused to begin a region adopt for an envelope it reported as a region (runtime/kernel disagreement)",
+        );
+        const region_root = view.root orelse @panic(
+            "zap concurrency runtime: a ready region adopt carried no root (runtime/kernel disagreement)",
+        );
+        const received_cell: *const Cell = @ptrCast(@alignCast(region_root));
+        if (movedCellPayloadByteLength(Cell, received_cell) != payload_len) @panic(
+            "zap: Process.receive got a MOVED region whose cell header does not match the `" ++
+                comptime regionReceiveTypeName(Cell) ++ "` receive layout (protocol violation — the " ++
+                "sender's message type differs in shape from the receive type; raw typed receive " ++
+                "trusts the caller, the receive construct's message-union check narrows this)",
+        );
+        ArcRuntime.adoptRegion(@constCast(region_root), payload_len, comptime Cell.bufferAlign());
+        ZapConcurrencyKernel.zap_proc_envelope_commit_region_adopt(envelope);
+        incrementSharedRuntimeCounter(&region_move_adopts_total);
+        return received_cell;
+    }
+
+    /// The located fault for a region whose witness domain is not this
+    /// process's admitted domain (interim, before process-local faults:
+    /// a whole-image panic; the crash handler's symbolized trace points at the
+    /// receive site). Unreachable through the kernel's enqueue check unless
+    /// something is broken — this is the defense-in-depth half.
+    fn regionReceiveFault(
+        receive_type_name: []const u8,
+        witness_domain: AbiV1.ZapRelocationDomainIdV1,
+        receiver_domain: AbiV1.ZapRelocationDomainIdV1,
+    ) noreturn {
+        @branchHint(.cold);
+        var buffer: [region_fault_message_capacity]u8 = undefined;
+        @panic(renderRegionDomainMismatch(&buffer, receive_type_name, witness_domain, receiver_domain));
+    }
+
+    /// The located fault for a moved payload of the wrong KIND for the receive
+    /// type: a flight at a container receive, a region at a Blob/String/Socket
+    /// or non-movable receive, or a copied payload at a Blob/Socket receive.
+    fn movedPayloadKindFault(comptime MessageType: type, transfer: u8) noreturn {
+        @branchHint(.cold);
+        const what: []const u8 = switch (transfer) {
+            ZapConcurrencyKernel.envelope_transfer_region => "a moved manager REGION",
+            ZapConcurrencyKernel.envelope_transfer_flight => "a moved Blob/Socket FLIGHT",
+            else => "a COPIED payload",
+        };
+        var buffer: [region_fault_message_capacity]u8 = undefined;
+        const message = std.fmt.bufPrint(
+            &buffer,
+            "zap: Process.receive got {s} for a `{s}` receive (protocol violation — the sender " ++
+                "and receiver message types disagree; nothing was adopted)",
+            .{ what, comptime zapTypeDisplayName(MessageType) },
+        ) catch "zap: Process.receive got a moved payload of the wrong kind for the receive type (protocol violation)";
+        @panic(message);
     }
 
     /// Terminate the calling process at this point (the kernel's
@@ -29492,24 +29649,18 @@ test "Phase 4 ABI: test-only ARC core vtable shape matches spec" {
 }
 
 test "P1-PROG-03a: the region domain-mismatch fault names both domains and the receive type" {
-    // RED until CP4 lands the located-fault renderer; gated so the file
-    // compiles at every commit and the presence check is the failing assertion.
-    const declarations = @This();
-    const declared = comptime @hasDecl(declarations, "renderRegionDomainMismatch") and
-        @hasDecl(declarations, "regionReceiveTypeName") and
-        @hasDecl(declarations, "region_fault_message_capacity");
-    try std.testing.expect(declared);
-    if (comptime declared) {
-        var buffer: [declarations.region_fault_message_capacity]u8 = undefined;
-        const foreign_domain = AbiV1.ZapRelocationDomainIdV1{ .high = 0xb6590404a99bdb43, .low = 0xe59c685351c5e1f8 };
-        const page_block_domain = AbiV1.ZapRelocationDomainIdV1{ .high = 0xfe91067948d2f9b3, .low = 0x2e980592b314a47e };
-        const list_message = declarations.renderRegionDomainMismatch(&buffer, comptime declarations.regionReceiveTypeName(List(i64)), foreign_domain, page_block_domain);
-        for ([_][]const u8{ "relocation domain mismatch", "b6590404a99bdb43", "e59c685351c5e1f8", "fe91067948d2f9b3", "2e980592b314a47e", "[i64]" }) |needle| {
-            try std.testing.expect(std.mem.indexOf(u8, list_message, needle) != null);
-        }
-        const map_message = declarations.renderRegionDomainMismatch(&buffer, comptime declarations.regionReceiveTypeName(Map(i64, f64)), foreign_domain, page_block_domain);
-        try std.testing.expect(std.mem.indexOf(u8, map_message, "%{i64 => f64}") != null);
+    var buffer: [region_fault_message_capacity]u8 = undefined;
+    const foreign_domain = AbiV1.ZapRelocationDomainIdV1{ .high = 0xb6590404a99bdb43, .low = 0xe59c685351c5e1f8 };
+    const page_block_domain = AbiV1.ZapRelocationDomainIdV1{ .high = 0xfe91067948d2f9b3, .low = 0x2e980592b314a47e };
+    const list_message = renderRegionDomainMismatch(&buffer, comptime regionReceiveTypeName(List(i64)), foreign_domain, page_block_domain);
+    for ([_][]const u8{ "relocation domain mismatch", "b6590404a99bdb43", "e59c685351c5e1f8", "fe91067948d2f9b3", "2e980592b314a47e", "[i64]" }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, list_message, needle) != null);
     }
+    const map_message = renderRegionDomainMismatch(&buffer, comptime regionReceiveTypeName(Map(i64, f64)), foreign_domain, page_block_domain);
+    try std.testing.expect(std.mem.indexOf(u8, map_message, "%{i64 => f64}") != null);
+    // An unadmitted receiver (all-zero domain) is named as such.
+    const unadmitted_message = renderRegionDomainMismatch(&buffer, comptime regionReceiveTypeName(List(i64)), foreign_domain, .{ .high = 0, .low = 0 });
+    try std.testing.expect(std.mem.indexOf(u8, unadmitted_message, "not relocation-admitted") != null);
 }
 
 test "P1-PROG-03a: test-only ARC manager attests its own relocation domain through RLOC" {

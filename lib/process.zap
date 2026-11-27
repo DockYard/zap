@@ -349,15 +349,22 @@ pub struct Process {
   }
 
   @doc = """
-    Sends `message` to `pid` by MOVE, CONSUMING it — the same-model O(1)
-    region-move send. Unlike `send` (which deep-copies), `send_move` transfers
-    ownership of the value to the receiver: when the value is uniquely owned
-    (rc == 1), region-closed, and its backing is relocatable, the sender
-    re-parents the whole subgraph to a same-model receiver in O(1) with NO copy
-    — the fix for the deep-copy cost of large payloads. Every other case (an
-    aliased value, a cross-model receiver, a non-relocatable backing) degrades
-    transparently to the copy `send`; the result is identical, only the cost
-    differs.
+    Sends `message` to `pid` by MOVE, CONSUMING it — the O(1) region-move
+    send. Unlike `send` (which deep-copies), `send_move` transfers ownership of
+    the value to the receiver: when the value is uniquely owned (rc == 1),
+    region-closed, and its backing is relocatable, the sender re-parents the
+    whole subgraph to the receiver in O(1) with NO copy — the fix for the
+    deep-copy cost of large payloads.
+
+    A move happens only WITHIN ONE RELOCATION DOMAIN: the sender's and the
+    receiver's memory managers must both attest the same domain (a manager
+    declares the single domain its region format belongs to; `Memory.ARC` and
+    `Memory.ORC` share the first-party PageBlock domain). The runtime checks
+    the domain itself; nothing in the program supplies it. Every other receiver
+    — another domain, a manager with no domain (Arena, Tracking, GC, or a
+    refcounting manager that attests none), as well as an aliased value or a
+    non-relocatable backing — gets an identical COPY, exactly as `send` would
+    deliver; the result is the same, only the cost differs.
 
     `send_move` CONSUMES `message`: after `Process.send_move(pid, value)`, using
     `value` again is a use-after-move compile error (the value now belongs to

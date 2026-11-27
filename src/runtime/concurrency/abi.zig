@@ -1950,18 +1950,108 @@ export fn zap_proc_region_move_admissible(process: *anyopaque, target_pid_bits: 
     return contextFromHandle(process).regionMoveAdmissible(concurrency.Pid.fromBits(target_pid_bits));
 }
 
-/// If the parked envelope carries a MOVED payload (a region or a flight),
-/// return its root pointer and TRANSFER ownership to the caller (clearing the
-/// fragment so the following `zap_proc_envelope_free` neither reclaims nor
-/// byte-frees it); otherwise return null (a copied payload the caller
-/// reconstructs from the byte view). Called by the receive lowering
-/// immediately after `zap_proc_receive_park`.
-export fn zap_proc_envelope_take_moved(envelope_handle: *anyopaque) callconv(.c) ?[*]const u8 {
+/// How a parked envelope's payload travels (`mailbox.Transfer`'s tag), as the
+/// C-ABI `u8` `zap_proc_envelope_transfer_kind` returns. The receive lowering
+/// reads it once to pick the decode arm: a copied payload is reconstructed
+/// from the byte view, a region goes through the transactional adopt, a
+/// flight through `zap_proc_envelope_take_flight`.
+pub const ZapEnvelopeTransfer = struct {
+    pub const copied: u8 = 0;
+    pub const region: u8 = 1;
+    pub const flight: u8 = 2;
+};
+
+/// Status of `zap_proc_envelope_begin_region_adopt` (P1-PROG-03a).
+pub const ZapRegionAdoptStatus = struct {
+    /// A region of THIS process's relocation domain: `view.root` is its root.
+    /// Validate it, adopt it, then `zap_proc_envelope_commit_region_adopt`.
+    pub const ready: i32 = 0;
+    /// The fragment is not a region (a copied payload or a Blob/Socket
+    /// flight). The obligation is untouched.
+    pub const not_a_region: i32 = 1;
+    /// A region whose witness domain is not this process's admitted domain
+    /// (unreachable through the enqueue check unless something is broken).
+    /// `view` carries both domain ids; the obligation is untouched. Same code
+    /// as the publish refusal (`ZapProcStatus.relocation_domain_mismatch`).
+    pub const relocation_domain_mismatch: i32 = 3;
+};
+
+/// What `zap_proc_envelope_begin_region_adopt` reports. `root` is set on
+/// `ready`; the two domains are set on every status for which they exist (the
+/// witness domain for any region, the receiver's admitted domain or all-zero
+/// when this process is not relocation-admitted).
+pub const ZapRegionAdoptView = extern struct {
+    root: ?[*]const u8,
+    witness_domain: ZapRelocationDomainIdV1,
+    receiver_domain: ZapRelocationDomainIdV1,
+};
+
+/// The `mailbox.Transfer` tag of a parked envelope (see `ZapEnvelopeTransfer`).
+export fn zap_proc_envelope_transfer_kind(envelope_handle: *anyopaque) callconv(.c) u8 {
     const envelope: *mailbox_module.Envelope = @ptrCast(@alignCast(envelope_handle));
-    if (envelope.fragment.transfer == .copied) return null;
+    return switch (envelope.fragment.transfer) {
+        .copied => ZapEnvelopeTransfer.copied,
+        .region => ZapEnvelopeTransfer.region,
+        .flight => ZapEnvelopeTransfer.flight,
+    };
+}
+
+/// BEGIN the transactional region receive (spec §3.3 step 4): check — BEFORE
+/// the reclaim obligation is touched — that the parked envelope carries a
+/// region and that its kernel-stamped witness domain is the calling process's
+/// admitted domain (`relocationAdmissible`, the one comparison). On `ready`
+/// the caller validates the payload against its receive type, adopts it into
+/// its own heap, and immediately commits (no safepoint between adopt and
+/// commit). On any refusal, and on a validation failure after `ready`, the
+/// caller does NOT commit: the obligation stays, and `zap_proc_envelope_free`
+/// reclaims through the witness. An abort needs no call.
+export fn zap_proc_envelope_begin_region_adopt(
+    process: *anyopaque,
+    envelope_handle: *anyopaque,
+    out_view: *ZapRegionAdoptView,
+) callconv(.c) i32 {
+    const context = contextFromHandle(process);
+    const envelope: *mailbox_module.Envelope = @ptrCast(@alignCast(envelope_handle));
+    const admission = context.record.pcb.manager.admission;
+    const zero_domain = ZapRelocationDomainIdV1{ .high = 0, .low = 0 };
+    out_view.* = .{
+        .root = null,
+        .witness_domain = zero_domain,
+        .receiver_domain = if (admission.relocation) |relocation| relocation.domain else zero_domain,
+    };
+    const witness = switch (envelope.fragment.transfer) {
+        .region => |region_witness| region_witness,
+        .copied, .flight => return ZapRegionAdoptStatus.not_a_region,
+    };
+    out_view.witness_domain = witness.domain;
+    if (!process_module.relocationAdmissible(witness.domain, admission)) return ZapRegionAdoptStatus.relocation_domain_mismatch;
+    out_view.root = envelope.fragment.payload_pointer;
+    return ZapRegionAdoptStatus.ready;
+}
+
+/// COMMIT a region receive: the caller has adopted the region into its own
+/// heap, so the witness — and with it the reclaim obligation — is cleared and
+/// the following `zap_proc_envelope_free` performs a pure header free. Only
+/// valid after `zap_proc_envelope_begin_region_adopt` answered `ready` on this
+/// envelope; anything else is a runtime bug and aborts.
+export fn zap_proc_envelope_commit_region_adopt(envelope_handle: *anyopaque) callconv(.c) void {
+    const envelope: *mailbox_module.Envelope = @ptrCast(@alignCast(envelope_handle));
+    if (envelope.fragment.transfer != .region) @panic(
+        "zap concurrency kernel: region adopt committed on an envelope that carries no region (runtime receive bug)",
+    );
+    envelope.fragment = .{};
+}
+
+/// Take a FLIGHT (a Blob or Socket reference) out of a parked envelope: return
+/// its root and TRANSFER ownership to the caller, clearing the fragment so the
+/// following `zap_proc_envelope_free` neither reclaims nor byte-frees it.
+/// Returns null — with the fragment and its obligation untouched — for
+/// anything that is not a flight: a copied payload, or a region (a region is
+/// only ever adopted transactionally, never handed out as a flight).
+export fn zap_proc_envelope_take_flight(envelope_handle: *anyopaque) callconv(.c) ?[*]const u8 {
+    const envelope: *mailbox_module.Envelope = @ptrCast(@alignCast(envelope_handle));
+    if (envelope.fragment.transfer != .flight) return null;
     const root = envelope.fragment.payload_pointer;
-    // Ownership transfers to the receiver (which adopts the graph): clear the
-    // fragment so `zap_proc_envelope_free` performs a pure header free.
     envelope.fragment = .{};
     return root;
 }
@@ -1994,8 +2084,8 @@ export fn zap_proc_receive_park(
 export fn zap_proc_envelope_free(envelope_handle: *anyopaque) callconv(.c) void {
     const envelope: *mailbox_module.Envelope = @ptrCast(@alignCast(envelope_handle));
     if (envelope.fragment.transfer != .copied) {
-        // A MOVED payload the receiver did NOT take (a taken move clears the
-        // fragment via `zap_proc_envelope_take_moved`, so this branch sees only
+        // A MOVED payload the receiver did NOT take (a committed region adopt
+        // or a taken flight clears the fragment, so this branch sees only
         // orphans). A region is reclaimed through its witness — the DETACHING
         // manager's static free function, never this receiver's manager or the
         // manifest's; a flight through its own hook.
@@ -3510,7 +3600,7 @@ export fn zap_socket_adopt(process: *anyopaque, payload_pointer: [*]const u8) ca
     @memcpy(std.mem.asBytes(&successor_bits), payload_pointer[0..@sizeOf(u64)]);
     const successor = concurrency.SocketHandle.fromBits(successor_bits);
     // Complete the handoff: in-flight && owner == this process (defense against
-    // forged/replayed fragments; the take_moved fragment-clear is the first
+    // forged/replayed fragments; the take_flight fragment-clear is the first
     // no-double-adopt guard, this in-flight clear under the lock is the second).
     if (!runtime_state.socket_domain.completeHandoff(successor, context.selfPid().toBits())) {
         if (runtime_state.socket_domain.close(successor)) |closed| closeResolvedSocket(closed);
@@ -5326,7 +5416,8 @@ export fn zap_proc_receive_correlated(
 /// `zap_proc_receive_correlated`, returning it as the same opaque
 /// borrowed-payload reference `zap_proc_receive_park` yields (release it
 /// with `zap_proc_envelope_free`; a moved payload is claimed with
-/// `zap_proc_envelope_take_moved`). Aborts if nothing is stashed — the
+/// `zap_proc_envelope_begin_region_adopt`/`..._commit_region_adopt` or
+/// `zap_proc_envelope_take_flight`). Aborts if nothing is stashed — the
 /// call/await machinery always pairs the two calls.
 export fn zap_proc_take_correlated(
     process: *anyopaque,
@@ -6057,8 +6148,8 @@ fn handoffAdoptReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callcon
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    const moved_root = zap_proc_envelope_take_moved(envelope) orelse
-        @panic("handoff receiver expected a MOVED socket envelope, got a copied payload");
+    const moved_root = zap_proc_envelope_take_flight(envelope) orelse
+        @panic("handoff receiver expected a socket FLIGHT envelope, got another payload");
     const adopted = zap_socket_adopt(process, moved_root);
     probe.receiver_adopted_bits = adopted;
     probe.receiver_is_live = zap_socket_is_live(process, adopted);
@@ -7507,7 +7598,7 @@ test "abi: send to a dead pid dead-letters and reclaims the payload block" {
 //                    invoke the reclaim (the CALLER re-owns the reference);
 //   * teardown-drain → a delivered-but-never-received flight envelope drained
 //                    by the receiver's teardown must reclaim EXACTLY ONCE;
-//   * delivered+taken → `zap_proc_envelope_take_moved` transfers ownership
+//   * delivered+taken → `zap_proc_envelope_take_flight` transfers ownership
 //                    and clears the fragment, so the following envelope free
 //                    must NOT reclaim.
 // ---------------------------------------------------------------------------
@@ -7629,7 +7720,7 @@ fn movedAdoptReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     // Take ownership of the moved graph (clears the fragment), then free the
     // envelope header — which must NOT invoke the reclaim.
-    probe.taken_root = zap_proc_envelope_take_moved(envelope);
+    probe.taken_root = zap_proc_envelope_take_flight(envelope);
     zap_proc_envelope_free(envelope);
 }
 
@@ -7942,7 +8033,7 @@ fn blobShareReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.
 
     // (2) The blob envelope: adopt the flight reference as our own.
     envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    const moved_root = zap_proc_envelope_take_moved(envelope).?;
+    const moved_root = zap_proc_envelope_take_flight(envelope).?;
     const handle_bits = zap_blob_adopt(process, moved_root);
     std.debug.assert(handle_bits != 0);
     zap_proc_envelope_free(envelope);
@@ -8357,7 +8448,7 @@ fn stringSendReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(
     // (2) The string envelope: adopt the flight reference; the received
     // string is the payload view itself — zero bytes copied.
     envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    const moved_root = zap_proc_envelope_take_moved(envelope).?;
+    const moved_root = zap_proc_envelope_take_flight(envelope).?;
     std.debug.assert(zap_blob_adopt(process, moved_root) != 0);
     zap_proc_envelope_free(envelope);
     const received: []const u8 = moved_root[0..payload_len];
@@ -8821,13 +8912,12 @@ test "abi: a hibernated process is torn down cleanly at runtime deinit (no wake 
 //     never by a caller-chosen (manifest) hook (K7);
 //   * the publish OOM path still rolls back with no reclaim (K9, guard).
 //
-// The cells publish through `zap_proc_send_region` / `zap_proc_send_flight`
-// and pre-check with `zap_proc_region_move_admissible`; the test cores attest
+// The cells publish through `zap_proc_send_region` / `zap_proc_send_flight`,
+// pre-check with `zap_proc_region_move_admissible`, and receive regions
+// through `zap_proc_envelope_begin_region_adopt` + `..._commit_region_adopt`
+// (flights through `zap_proc_envelope_take_flight`); the test cores attest
 // through the kernel's own `RLOC`/`REFC` declarations, and K1 reads the
-// `ManagerAdmission` `createProcessBinding` minted into the PCB. The receive
-// side still takes through `zap_proc_envelope_take_moved` (K5/K6 stay red
-// until CP4 swaps it for `zap_proc_envelope_begin_region_adopt` without
-// renaming the tests).
+// `ManagerAdmission` `createProcessBinding` minted into the PCB.
 // ---------------------------------------------------------------------------
 
 /// REFC descriptor size of a v1.1 manager (six slots, no relocate slots).
@@ -9061,8 +9151,26 @@ const RelocationSendProbe = struct {
     first_envelope_was_marker: ?bool = null,
     /// The root the receiver's region take returned, if any.
     taken_root: ?[*]const u8 = null,
+    /// The receiver's `zap_proc_envelope_begin_region_adopt` status and view,
+    /// when it ran one.
+    begin_status: ?i32 = null,
+    begin_view: ?ZapRegionAdoptView = null,
     receiver_finished: bool = false,
 };
+
+/// The receive side of a region move as the runtime runs it: begin, and only
+/// on `ready` commit (validation and the manager adopt sit between the two in
+/// the runtime; the test cores' payload needs neither).
+fn relocationBeginAndCommitRegion(process: *anyopaque, envelope: *anyopaque, probe: *RelocationSendProbe) void {
+    var view: ZapRegionAdoptView = undefined;
+    const status = zap_proc_envelope_begin_region_adopt(process, envelope, &view);
+    probe.begin_status = status;
+    probe.begin_view = view;
+    if (status == ZapRegionAdoptStatus.ready) {
+        zap_proc_envelope_commit_region_adopt(envelope);
+        probe.taken_root = view.root;
+    }
+}
 
 /// Sender for K2/K3/K4: publish the region, THEN a plain marker (pairwise
 /// FIFO), so the receiver's first envelope tells whether the region was
@@ -9090,8 +9198,7 @@ fn relocationFirstEnvelopeReceiverEntry(process: *anyopaque, argument: ?*anyopaq
         @intFromPtr(payload_pointer.?) == @intFromPtr(&relocation_payload_storage);
     probe.first_envelope_was_marker = !is_region and payload_len == relocation_marker_payload.len and
         std.mem.eql(u8, payload_pointer.?[0..payload_len], relocation_marker_payload);
-    // CP4: zap_proc_envelope_begin_region_adopt + commit.
-    if (is_region) probe.taken_root = zap_proc_envelope_take_moved(envelope);
+    if (is_region) relocationBeginAndCommitRegion(process, envelope, probe);
     zap_proc_envelope_free(envelope);
     probe.receiver_finished = true;
 }
@@ -9247,8 +9354,7 @@ fn relocationRegionTakeReceiverEntry(process: *anyopaque, argument: ?*anyopaque)
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    // CP4: zap_proc_envelope_begin_region_adopt (must answer not_a_region).
-    probe.taken_root = zap_proc_envelope_take_moved(envelope);
+    relocationBeginAndCommitRegion(process, envelope, probe);
     zap_proc_envelope_free(envelope);
     probe.receiver_finished = true;
 }
@@ -9273,6 +9379,7 @@ test "abi: relocation — region take refuses a flight fragment and keeps its re
     try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
     try testing.expect(probe.receiver_finished);
     try testing.expectEqual(@as(?[*]const u8, null), probe.taken_root);
+    try testing.expectEqual(@as(?i32, ZapRegionAdoptStatus.not_a_region), probe.begin_status);
     try testing.expectEqual(@as(usize, 1), relocation_caller_hook_count.load(.monotonic));
 }
 
@@ -9296,9 +9403,7 @@ fn relocationForeignWitnessReceiverEntry(process: *anyopaque, argument: ?*anyopa
             .reclaim = RelocationCoreDomainB.countingFreeDetachedRegion,
         } },
     };
-    // CP4: zap_proc_envelope_begin_region_adopt (must answer
-    // relocation_domain_mismatch and leave the fragment intact).
-    probe.taken_root = zap_proc_envelope_take_moved(@ptrCast(envelope));
+    relocationBeginAndCommitRegion(process, @ptrCast(envelope), probe);
     zap_proc_envelope_free(@ptrCast(envelope));
     probe.receiver_finished = true;
 }
@@ -9317,9 +9422,13 @@ test "abi: relocation — receive-side domain mismatch keeps the obligation" {
 
     // A domain-B witness reaching a domain-A receive is refused before the
     // obligation is touched, and the free reclaims exactly once — through the
-    // witness (B's free function), not the receiving manager's.
+    // witness (B's free function), not the receiving manager's. The view names
+    // both domains for the located fault.
     try testing.expect(probe.receiver_finished);
     try testing.expectEqual(@as(?[*]const u8, null), probe.taken_root);
+    try testing.expectEqual(@as(?i32, ZapRegionAdoptStatus.relocation_domain_mismatch), probe.begin_status);
+    try testing.expectEqual(test_relocation_domain_b, probe.begin_view.?.witness_domain);
+    try testing.expectEqual(test_relocation_domain_a, probe.begin_view.?.receiver_domain);
     try testing.expectEqual(@as(usize, 1), RelocationCoreDomainB.free_detached_region_count.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
 }
@@ -9593,7 +9702,7 @@ fn relocationFlightTakeReceiverEntry(process: *anyopaque, argument: ?*anyopaque)
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    probe.taken_root = zap_proc_envelope_take_moved(envelope);
+    probe.taken_root = zap_proc_envelope_take_flight(envelope);
     zap_proc_envelope_free(envelope);
     probe.receiver_finished = true;
 }
