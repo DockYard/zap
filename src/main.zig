@@ -16347,7 +16347,7 @@ test "CD-07: a superseded generation that cannot be deleted never fails the reso
     try extractEmbeddedZigLibFixtureForTest(cache_home);
 }
 
-test "CD-07: existing lease files are locked through read-only opens" {
+test "CD-07: a read-only lease file serves shared leases and is skipped by exclusive ones" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
@@ -16363,9 +16363,105 @@ test "CD-07: existing lease files are locked through read-only opens" {
     try writeEmbeddedZigLibTestGeneration(store_dir, superseded_digest);
     try store_dir.setFilePermissions(global_io, superseded_digest ++ embedded_zig_lib_lease_suffix, .fromMode(0o444), .{});
 
+    // The own generation's shared lease locks the read-only file.
     try extractEmbeddedZigLibFixtureForTest(cache_home);
-    try expectEmbeddedZigLibStoreEntry(store_dir, superseded_digest, false);
-    try expectEmbeddedZigLibStoreEntry(store_dir, superseded_digest ++ embedded_zig_lib_lease_suffix, false);
+    // Reclamation needs an exclusive lock, which needs a writable open, so
+    // the superseded generation is left for a later run, untouched.
+    try expectEmbeddedZigLibStoreEntry(store_dir, superseded_digest ++ "/std/std.zig", true);
+    try expectEmbeddedZigLibStoreEntry(store_dir, superseded_digest ++ embedded_zig_lib_lease_suffix, true);
+    try expectNoEmbeddedZigLibPrivateTrees(store_dir);
+}
+
+// Linux emulates flock() with POSIX record locks on NFS and CIFS, and those
+// need a descriptor open for reading to take a shared lock and one open for
+// writing to take an exclusive lock; otherwise the lock fails with EBADF.
+
+test "CD-07: an exclusive lease on an existing lease file holds it open for writing" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "" });
+
+    const lease = switch (try openEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = .exclusive, .wait = false })) {
+        .held => |held| held,
+        else => return error.TestUnexpectedResult,
+    };
+    defer lease.release(global_io);
+    try lease.file.writePositionalAll(global_io, "x", 0);
+}
+
+test "CD-07: a lease on an existing lease file holds it open for reading" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "x" });
+
+    for ([_]std.Io.File.Lock{ .shared, .exclusive }) |lock| {
+        const lease = switch (try openEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = lock, .wait = false })) {
+            .held => |held| held,
+            else => return error.TestUnexpectedResult,
+        };
+        defer lease.release(global_io);
+        var byte: [1]u8 = undefined;
+        try testing.expectEqual(@as(usize, 1), try lease.file.readPositionalAll(global_io, &byte, 0));
+    }
+}
+
+test "CD-07: a created lease file is held open for reading and writing" {
+    for ([_]std.Io.File.Lock{ .shared, .exclusive }) |lock| {
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+
+        const lease = switch (try createEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = lock, .wait = false })) {
+            .held => |held| held,
+            else => return error.TestUnexpectedResult,
+        };
+        defer lease.release(global_io);
+        try lease.file.writePositionalAll(global_io, "x", 0);
+        var byte: [1]u8 = undefined;
+        try testing.expectEqual(@as(usize, 1), try lease.file.readPositionalAll(global_io, &byte, 0));
+    }
+}
+
+test "CD-07: tree entries listed without a type are typed without following links, then flushed and descended" {
+    var tmp_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.createDirPath(global_io, "std/crypto");
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "std/crypto/tls.zig", .data = "" });
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "std/std.zig", .data = "" });
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "README", .data = "" });
+    try tmp_dir.dir.symLink(global_io, "std", "std-link", .{ .is_directory = true });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var inventory: EmbeddedZigLibTreeInventory = .{};
+    var walker = try tmp_dir.dir.walkSelectively(testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(global_io)) |entry| {
+        // As a filesystem without d_type support lists it: DT_UNKNOWN.
+        var untyped_entry = entry;
+        untyped_entry.kind = .unknown;
+        try inventory.add(arena, global_io, &walker, untyped_entry);
+    }
+
+    const file_paths = inventory.file_paths.items;
+    std.mem.sort([]const u8, file_paths, {}, embeddedZigLibTestPathLessThan);
+    try testing.expectEqual(@as(usize, 3), file_paths.len);
+    try testing.expectEqualStrings("README", file_paths[0]);
+    try testing.expectEqualStrings("std/crypto/tls.zig", file_paths[1]);
+    try testing.expectEqualStrings("std/std.zig", file_paths[2]);
+
+    // The link is neither flushed as a directory nor walked into.
+    const directories = inventory.directories.items;
+    try testing.expectEqual(@as(usize, 2), directories.len);
+    const std_index: usize = if (std.mem.eql(u8, directories[0].path, "std")) 0 else 1;
+    try testing.expectEqualStrings("std", directories[std_index].path);
+    try testing.expectEqual(@as(usize, 1), directories[std_index].depth);
+    try testing.expectEqualStrings("std/crypto", directories[1 - std_index].path);
+    try testing.expectEqual(@as(usize, 2), directories[1 - std_index].depth);
+}
+
+fn embeddedZigLibTestPathLessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.lessThan(u8, lhs, rhs);
 }
 
 test "CD-07: resolving a published generation creates no private tree directory" {
@@ -16453,6 +16549,22 @@ test "CD-07: the corrupt-generation report names the generation and how to clear
     const removal = try std.fmt.allocPrint(testing.allocator, "rm -rf '{s}'", .{generation_path});
     defer testing.allocator.free(removal);
     try testing.expect(std.mem.indexOf(u8, report, removal) != null);
+}
+
+test "CD-07: the corrupt-generation report quotes a path holding a single quote for the shell" {
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    const generation_path = try embeddedZigLibGenerationPath(testing.allocator, "/home/o'brien", &digest_hex);
+    defer testing.allocator.free(generation_path);
+    const report = try std.fmt.allocPrint(testing.allocator, "{f}", .{EmbeddedZigLibCorruptGenerationReport{ .generation_path = generation_path }});
+    defer testing.allocator.free(report);
+
+    const removal = try std.fmt.allocPrint(
+        testing.allocator,
+        "  rm -rf '/home/o'\\''brien/.cache/zap/" ++ embedded_zig_lib_store_name ++ "/{s}'\n",
+        .{&digest_hex},
+    );
+    defer testing.allocator.free(removal);
+    try testing.expect(std.mem.endsWith(u8, report, removal));
 }
 
 test "CD-07: a publication that loses the rename adopts the published generation untouched" {
@@ -16544,16 +16656,82 @@ test "CD-07: the generation is resolved and leased once per process" {
 /// starting up does while a reclaimer holds the lease it needs.
 const EmbeddedZigLibLeaseWaiter = struct {
     dir: std.Io.Dir,
+    /// Set before `started`, on the waiter's own thread.
+    lock_wait_probe: EmbeddedZigLibLockWaitProbe = undefined,
     started: std.atomic.Value(bool) = .init(false),
     outcome: ?(EmbeddedZigLibError!?EmbeddedZigLibLease) = null,
 
     fn run(waiter: *EmbeddedZigLibLeaseWaiter) void {
+        waiter.lock_wait_probe = .ofCurrentThread();
         waiter.started.store(true, .release);
         waiter.outcome = acquireEmbeddedZigLibLease(testing.io, waiter.dir, "probe.lease", .{ .lock = .shared, .wait = true });
     }
 };
 
+/// Tells when a test thread is blocked in the kernel waiting for a file lock,
+/// so a test can act at that moment instead of after a guessed delay. Linux
+/// names the system call a blocked thread is in. Darwin takes the lock inside
+/// open() and reports only that the thread is waiting, which on the probed
+/// thread's path, once it has started, can only be that lock.
+const EmbeddedZigLibLockWaitProbe = struct {
+    thread: Thread,
+
+    const Thread = switch (builtin.os.tag) {
+        .linux => std.os.linux.pid_t,
+        else => if (builtin.os.tag.isDarwin()) std.c.thread_act_t else void,
+    };
+    const supported = Thread != void;
+
+    /// Darwin's `TH_STATE_WAITING` run state (`mach/thread_info.h`).
+    const darwin_waiting_run_state = 3;
+
+    extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) std.c.mach_port_t;
+
+    /// The probe for the calling thread. Only called where `supported`.
+    fn ofCurrentThread() EmbeddedZigLibLockWaitProbe {
+        return .{ .thread = switch (builtin.os.tag) {
+            .linux => std.os.linux.gettid(),
+            else => if (comptime supported) pthread_mach_thread_np(std.c.pthread_self()) else {},
+        } };
+    }
+
+    fn isBlockedOnLock(probe: EmbeddedZigLibLockWaitProbe, io: Io) !bool {
+        return switch (builtin.os.tag) {
+            .linux => probe.isBlockedInFlock(io),
+            else => if (comptime supported) probe.isWaiting() else error.SkipZigTest,
+        };
+    }
+
+    /// Linux: the thread is in the `flock` system call.
+    fn isBlockedInFlock(probe: EmbeddedZigLibLockWaitProbe, io: Io) !bool {
+        var path_buffer: [64]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, "/proc/self/task/{d}/syscall", .{probe.thread});
+        var syscall_buffer: [256]u8 = undefined;
+        // "<number> <arguments...>" while in a system call, "running"
+        // otherwise.
+        const syscall_text = try std.Io.Dir.cwd().readFile(io, path, &syscall_buffer);
+        const number_text = syscall_text[0 .. std.mem.indexOfAny(u8, syscall_text, " \n") orelse syscall_text.len];
+        const number = std.fmt.parseInt(usize, number_text, 10) catch return false;
+        return number == @intFromEnum(std.os.linux.SYS.flock);
+    }
+
+    /// Darwin: the thread is waiting in the kernel.
+    fn isWaiting(probe: EmbeddedZigLibLockWaitProbe) !bool {
+        var info: std.c.thread_basic_info = undefined;
+        var count: std.c.mach_msg_type_number_t = std.c.THREAD.BASIC.INFO_COUNT;
+        if (std.c.thread_info(probe.thread, std.c.THREAD.BASIC.INFO, @ptrCast(&info), &count) != 0) return error.Unexpected;
+        return info.run_state == darwin_waiting_run_state;
+    }
+};
+
+/// How often, and for at most how many polls (ten seconds), a test checks
+/// whether a thread has blocked on a lock.
+const embedded_zig_lib_lock_wait_poll_interval: std.Io.Duration = .fromMilliseconds(1);
+const embedded_zig_lib_lock_wait_max_polls = 10_000;
+
 test "CD-07: a lease retired while a holder waits on it is re-locked on the file now linked" {
+    if (comptime !EmbeddedZigLibLockWaitProbe.supported) return error.SkipZigTest;
+
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -16564,18 +16742,32 @@ test "CD-07: a lease retired while a holder waits on it is re-locked on the file
 
     var waiter: EmbeddedZigLibLeaseWaiter = .{ .dir = tmp_dir.dir };
     const waiter_thread = try std.Thread.spawn(.{}, EmbeddedZigLibLeaseWaiter.run, .{&waiter});
+    var waiter_joined = false;
+    // A failed wait below must not leave the waiter blocked on the lock.
+    defer if (!waiter_joined) {
+        if (reclaimer_open) reclaimer.close(global_io);
+        reclaimer_open = false;
+        waiter_thread.join();
+        const outcome = waiter.outcome orelse unreachable;
+        if (outcome) |acquired| {
+            if (acquired) |lease| lease.release(global_io);
+        } else |_| {}
+    };
     while (!waiter.started.load(.acquire)) std.atomic.spinLoopHint();
-    // Let the waiter block on the reclaimer's lock, so the file it ends up
-    // locking is the one about to be retired. A waiter that has not got that
-    // far finds the name free instead; it must end up on the linked file
-    // either way.
-    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    // Wait until the waiter is blocked on the reclaimer's lock, so the file
+    // it ends up locking is the one about to be retired.
+    const waiter_blocked = for (0..embedded_zig_lib_lock_wait_max_polls) |_| {
+        if (try waiter.lock_wait_probe.isBlockedOnLock(global_io)) break true;
+        try testing.io.sleep(embedded_zig_lib_lock_wait_poll_interval, .awake);
+    } else false;
+    try testing.expect(waiter_blocked);
 
     // Retire: unlink under the lock, then drop the lock.
     try tmp_dir.dir.deleteFile(global_io, "probe.lease");
     reclaimer.close(global_io);
     reclaimer_open = false;
     waiter_thread.join();
+    waiter_joined = true;
 
     const lease = (try waiter.outcome.?).?;
     defer lease.release(global_io);
@@ -16618,6 +16810,8 @@ const embedded_zig_lib_concurrent_child_label = "CD-07 child: extract into the s
 const embedded_zig_lib_concurrent_child_name = test_child_process.exactTestName(@This(), embedded_zig_lib_concurrent_child_label);
 const embedded_zig_lib_killed_child_label = "CD-07 child: extract until killed at the first flush";
 const embedded_zig_lib_killed_child_name = test_child_process.exactTestName(@This(), embedded_zig_lib_killed_child_label);
+const embedded_zig_lib_rerun_child_label = "CD-07 child: resolve over the store a killed run left";
+const embedded_zig_lib_rerun_child_name = test_child_process.exactTestName(@This(), embedded_zig_lib_rerun_child_label);
 const embedded_zig_lib_concurrent_child_count = 4;
 const embedded_zig_lib_child_timeout: std.Io.Duration = .fromSeconds(120);
 /// A parent polls for its children to reach a synchronization point every
@@ -16932,10 +17126,23 @@ test "CD-07: a zap process killed mid-extraction leaves a store the next run com
     try testing.expectEqual(@as(usize, 2), try countEmbeddedZigLibStagingEntries(store_dir));
 
     // The next run takes every lock the dead process held, reclaims its
-    // private tree, and publishes.
-    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    // private tree, and publishes. It runs as a child with a timeout, so a
+    // lock the dead process left held fails this test instead of hanging it.
+    try test_child_process.expectCompletedPass(
+        testing.allocator,
+        embedded_zig_lib_rerun_child_name,
+        .{ .timeout = embedded_zig_lib_child_timeout, .environ_map = &environment },
+    );
     try testing.expectEqual(EmbeddedZigLibGenerationState.complete, try classifyEmbeddedZigLibGeneration(global_io, store_dir, &digest_hex));
     try expectNoEmbeddedZigLibPrivateTrees(store_dir);
+}
+
+test "CD-07 child: resolve over the store a killed run left" {
+    try test_child_process.requireExactChild(embedded_zig_lib_rerun_child_name);
+
+    const cache_home = try embeddedZigLibChildCacheHome(testing.allocator);
+    defer testing.allocator.free(cache_home);
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
 }
 
 test "P4J2: output/cache preparation propagates backend cache mkdir failure" {
@@ -20853,9 +21060,29 @@ const EmbeddedZigLibCorruptGenerationReport = struct {
         try writer.print(
             \\Error: the embedded Zig lib cache at {s} is damaged: its {s} marker is missing or does not match the archive it was extracted from.
             \\zap never modifies or deletes a published Zig lib, and no zap can use this one, so remove it and run zap again:
-            \\  rm -rf '{s}'
+            \\  rm -rf {f}
             \\
-        , .{ report.generation_path, embedded_zig_lib_digest_marker_name, report.generation_path });
+        , .{ report.generation_path, embedded_zig_lib_digest_marker_name, ShellSingleQuotedWord{ .text = report.generation_path } });
+    }
+};
+
+/// `text` as one single-quoted POSIX shell word, which the shell reads back
+/// as exactly `text`. Nothing is special inside single quotes except the
+/// quote itself, so each `'` in `text` closes the quoted span, adds an
+/// escaped quote and reopens it: `'\''`.
+const ShellSingleQuotedWord = struct {
+    text: []const u8,
+
+    pub fn format(word: ShellSingleQuotedWord, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeByte('\'');
+        var remaining = word.text;
+        while (std.mem.indexOfScalar(u8, remaining, '\'')) |quote_index| {
+            try writer.writeAll(remaining[0..quote_index]);
+            try writer.writeAll("'\\''");
+            remaining = remaining[quote_index + 1 ..];
+        }
+        try writer.writeAll(remaining);
+        try writer.writeByte('\'');
     }
 };
 
@@ -21040,8 +21267,11 @@ const EmbeddedZigLibLeaseCreation = union(enum) {
 };
 
 /// Locks the existing lease file at `lease_path` under `store_dir`. The open
-/// is read-only: a lock needs no write access, so a lease file without write
-/// permission still works.
+/// grants the access the lock needs where `flock` is emulated with POSIX
+/// record locks (Linux on NFS and CIFS): read access for a shared lock, so a
+/// lease file without write permission still serves shared leases, and write
+/// access for an exclusive one, so such a file cannot be locked exclusively
+/// and its reclamation is skipped.
 fn openEmbeddedZigLibLease(
     io: Io,
     store_dir: std.Io.Dir,
@@ -21049,7 +21279,10 @@ fn openEmbeddedZigLibLease(
     request: EmbeddedZigLibLeaseRequest,
 ) EmbeddedZigLibError!EmbeddedZigLibLeaseOpening {
     const file = store_dir.openFile(io, lease_path, .{
-        .mode = .read_only,
+        .mode = switch (request.lock) {
+            .exclusive => .read_write,
+            .shared, .none => .read_only,
+        },
         .lock = request.lock,
         .lock_nonblocking = !request.wait,
     }) catch |err| switch (err) {
@@ -21062,7 +21295,9 @@ fn openEmbeddedZigLibLease(
 }
 
 /// Creates the lease file at `lease_path` under `store_dir`, which must not
-/// exist yet, and locks it.
+/// exist yet, and locks it. The file is opened for reading as well as
+/// writing, which an emulated `flock` (see `openEmbeddedZigLibLease`) needs
+/// for a shared lock.
 fn createEmbeddedZigLibLease(
     io: Io,
     store_dir: std.Io.Dir,
@@ -21070,6 +21305,7 @@ fn createEmbeddedZigLibLease(
     request: EmbeddedZigLibLeaseRequest,
 ) EmbeddedZigLibError!EmbeddedZigLibLeaseCreation {
     const file = store_dir.createFile(io, lease_path, .{
+        .read = true,
         .exclusive = true,
         .truncate = false,
         .lock = request.lock,
@@ -21500,36 +21736,70 @@ fn syncEmbeddedZigLibTreeContents(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var file_paths: std.ArrayListUnmanaged([]const u8) = .empty;
-    var directories: std.ArrayListUnmanaged(EmbeddedZigLibTreeDirectory) = .empty;
+    var inventory: EmbeddedZigLibTreeInventory = .{};
     {
-        var walker = try tree_dir.walk(allocator);
+        var walker = try tree_dir.walkSelectively(allocator);
         defer walker.deinit();
         while (walker.next(io) catch |err| {
             return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheAccessFailed);
-        }) |entry| switch (entry.kind) {
-            .file => try file_paths.append(arena, try arena.dupe(u8, entry.path)),
-            .directory => try directories.append(arena, .{ .path = try arena.dupe(u8, entry.path), .depth = entry.depth() }),
-            else => {},
-        };
+        }) |entry| try inventory.add(arena, io, &walker, entry);
     }
+    const directories = inventory.directories.items;
 
-    try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .file, file_paths.items);
+    try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .file, inventory.file_paths.items);
 
     // One depth at a time, deepest first: a directory is flushed only after
     // every directory beneath it.
-    std.mem.sort(EmbeddedZigLibTreeDirectory, directories.items, {}, EmbeddedZigLibTreeDirectory.deeperFirst);
-    const directory_paths = try arena.alloc([]const u8, directories.items.len);
-    for (directories.items, directory_paths) |directory, *directory_path| directory_path.* = directory.path;
+    std.mem.sort(EmbeddedZigLibTreeDirectory, directories, {}, EmbeddedZigLibTreeDirectory.deeperFirst);
+    const directory_paths = try arena.alloc([]const u8, directories.len);
+    for (directories, directory_paths) |directory, *directory_path| directory_path.* = directory.path;
     var level_start: usize = 0;
-    while (level_start < directories.items.len) {
-        const level_depth = directories.items[level_start].depth;
+    while (level_start < directories.len) {
+        const level_depth = directories[level_start].depth;
         var level_end = level_start + 1;
-        while (level_end < directories.items.len and directories.items[level_end].depth == level_depth) level_end += 1;
+        while (level_end < directories.len and directories[level_end].depth == level_depth) level_end += 1;
         try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .directory, directory_paths[level_start..level_end]);
         level_start = level_end;
     }
 }
+
+/// What publication flushes in a private tree: its regular files and its
+/// directories, each by its path under the tree root.
+const EmbeddedZigLibTreeInventory = struct {
+    file_paths: std.ArrayListUnmanaged([]const u8) = .empty,
+    directories: std.ArrayListUnmanaged(EmbeddedZigLibTreeDirectory) = .empty,
+
+    /// Records `entry`, which `walker` has just returned, copying its path
+    /// into `arena`, and has `walker` descend into it when it is a directory.
+    /// An entry the directory listing gives no type for (DT_UNKNOWN, which
+    /// some filesystems report for every entry) is typed by statting it
+    /// without following a symbolic link.
+    fn add(
+        inventory: *EmbeddedZigLibTreeInventory,
+        arena: std.mem.Allocator,
+        io: Io,
+        walker: *std.Io.Dir.SelectiveWalker,
+        entry: std.Io.Dir.Walker.Entry,
+    ) EmbeddedZigLibError!void {
+        var typed_entry = entry;
+        if (entry.kind == .unknown) {
+            const stat = entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false }) catch |err| {
+                return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheAccessFailed);
+            };
+            typed_entry.kind = stat.kind;
+        }
+        switch (typed_entry.kind) {
+            .file => try inventory.file_paths.append(arena, try arena.dupe(u8, typed_entry.path)),
+            .directory => {
+                try inventory.directories.append(arena, .{ .path = try arena.dupe(u8, typed_entry.path), .depth = typed_entry.depth() });
+                walker.enter(io, typed_entry) catch |err| {
+                    return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheAccessFailed);
+                };
+            },
+            else => {},
+        }
+    }
+};
 
 const EmbeddedZigLibTreeEntryKind = enum { file, directory };
 
