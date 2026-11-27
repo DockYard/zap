@@ -579,6 +579,24 @@ pub const Collector = struct {
     // ============================================================
 
     fn collectStruct(self: *Collector, mod: *const ast.StructDecl, parent_scope: scope.ScopeId) !void {
+        // A struct name segment may not end with `_`. The IR's injective
+        // symbol encoding escapes `_` to `__` and joins the struct prefix
+        // to the function name with `__`, so a trailing underscore runs
+        // into a function name's leading underscores: struct `A__` with
+        // function `b` and struct `A` with function `__b` would both
+        // encode as `A______b__N`.
+        for (mod.name.parts) |part| {
+            const segment = self.interner.get(part);
+            if (!std.mem.endsWith(u8, segment, "_")) continue;
+            const message = try std.fmt.allocPrint(
+                self.allocator,
+                "struct name segment '{s}' ends with an underscore: a trailing `_` makes the struct's compiled symbols ambiguous with a function name that starts with `_`; rename the struct",
+                .{segment},
+            );
+            errdefer self.allocator.free(message);
+            try self.addError(message, mod.meta.span);
+            return;
+        }
         // Transactional struct-name claim: the canonical struct name is
         // checked BEFORE any scope, type, or registry mutation, and it
         // fires for EVERY struct shape — an empty marker struct is a
@@ -4909,6 +4927,43 @@ test "RESIDUAL-07 N7: an anonymous nested struct is rejected and registers no ty
     try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct {", 0), diagnostic.span.start);
     try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
     try std.testing.expect(collector.graph.resolveTypeByName(0) == null);
+}
+
+test "zap-run critic 4: a struct name segment ending in an underscore is rejected" {
+    // The IR's injective symbol encoding escapes `_` to `__` and joins the
+    // struct prefix to the function name with `__`. A trailing `_` in a
+    // struct segment runs into a function name's leading underscores:
+    // struct `A__` + function `b` and struct `A` + function `__b` both
+    // encode as `A______b__N`. Rejecting the trailing underscore keeps the
+    // prefix/function boundary unambiguous.
+    const source =
+        \\pub struct Alpha_ {
+        \\  pub fn run() -> i64 {
+        \\    1
+        \\  }
+        \\}
+        \\pub struct Beta.Gamma__ {
+        \\  pub fn run() -> i64 {
+        \\    2
+        \\  }
+        \\}
+        \\pub struct Delta_Epsilon {
+        \\  pub fn run() -> i64 {
+        \\    3
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 2), collector.errors.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, collector.errors.items[0].message, "struct name segment 'Alpha_' ends with an underscore") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Alpha_", 0), collector.errors.items[0].span.start);
+    try std.testing.expect(std.mem.indexOf(u8, collector.errors.items[1].message, "struct name segment 'Gamma__' ends with an underscore") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Beta.Gamma__", 0), collector.errors.items[1].span.start);
+    // An inner underscore stays legal; only the rejected structs are absent.
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.structs.items.len);
 }
 
 test "P1-02-A residual 7: a nested struct with a dotted name is rejected and registers no type" {

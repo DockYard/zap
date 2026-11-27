@@ -510,7 +510,13 @@ pub const Desugarer = struct {
             try list.append(self.allocator, struct_value);
         }
 
-        // ----- 4. Build the four protocol-method bodies.
+        // ----- 4. Build the four protocol-method bodies. The generated
+        // impl is the container of these methods: a user override's body
+        // can lift `__for_N` helpers, and its bare `__for_N(...)` call
+        // resolves in the impl's scope, so the helpers become private
+        // functions of the impl.
+        const enclosing_struct_helpers = self.openHelperContainer();
+        defer self.closeHelperContainer(enclosing_struct_helpers);
         var impl_fns: std.ArrayList(*const ast.FunctionDecl) = .empty;
         try impl_fns.append(self.allocator, try self.buildErrorImplMethod(
             err_decl,
@@ -542,6 +548,7 @@ pub const Desugarer = struct {
             user_overrides[3],
             ErrorImplMethodKind{ .return_code_option = code_attr },
         ));
+        try impl_fns.appendSlice(self.allocator, self.pending_helpers.items);
 
         // ----- 5. Emit the generated impl declaration. The `Error`
         // protocol has no type-parameter header, so `protocol_type_args`
@@ -4194,6 +4201,49 @@ test "P1-02-A critic: a for comprehension in a pub error method keeps its lifted
     try std.testing.expectEqual(@as(usize, 1), program.structs.len);
     try std.testing.expectEqual(@as(usize, 1), try countLiftedForHelpersForTest(parser.interner, program.structs[0].items));
     try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, program.top_items));
+}
+
+test "zap-run critic 1: a for comprehension in a user override of an Error method keeps its lifted helper in the generated impl" {
+    // A user override of `message`/`kind`/`source`/`code` becomes a method
+    // of the generated `impl Error`; desugaring its body lifts a `__for_N`
+    // helper, which used to be dropped. The impl is the override's
+    // container: its bare `__for_N(...)` call resolves in the impl's scope
+    // (not the struct's), so the helper must be a private function of the
+    // impl. End to end, `Error.message(%E{})` then prints `1`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc,
+        \\pub error E {
+        \\  pub fn message(e :: E) -> String {
+        \\    String.join(for v <- [1] { Integer.to_string(v) }, ",")
+        \\  }
+        \\}
+    );
+    defer parser.deinit();
+    var program = try parser.parseProgram();
+
+    var desugarer = Desugarer.init(alloc, parser.interner, null);
+    try desugarer.desugarErrorDecls(&program);
+
+    try std.testing.expectEqual(@as(usize, 1), program.structs.len);
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, program.structs[0].items));
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, program.top_items));
+    var impl_helper_count: usize = 0;
+    var saw_impl = false;
+    for (program.top_items) |item| {
+        if (item != .impl_decl) continue;
+        saw_impl = true;
+        for (item.impl_decl.functions) |function| {
+            if (!std.mem.startsWith(u8, parser.interner.get(function.name), "__for_")) continue;
+            try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, function.origin);
+            try std.testing.expectEqual(ast.FunctionDecl.Visibility.private, function.visibility);
+            impl_helper_count += 1;
+        }
+    }
+    try std.testing.expect(saw_impl);
+    try std.testing.expectEqual(@as(usize, 1), impl_helper_count);
 }
 
 /// A one-clause compiler-generated anonymous-function expression for the

@@ -7880,6 +7880,7 @@ fn isUserDiagnosedCompileError(err: anyerror) bool {
         error.HirFailed,
         error.IrFailed,
         error.FrontendError,
+        error.RootEntryUnresolved,
         => true,
         else => false,
     };
@@ -8456,7 +8457,9 @@ fn compileAndLink(
     defer entry_node.deinit();
     if (config.root) |root| {
         entry_node.updateCurrentItem(root, "Entry: resolving {s}", .{root});
-        try resolveRootEntry(alloc, &result.ir_program, root);
+        const root_origin_path = try rootSpecOriginPath(alloc, project_root, inputs.source_units);
+        defer alloc.free(root_origin_path);
+        try resolveRootEntry(alloc, &result.ir_program, root, root_origin_path, config.kind);
     }
     entry_node.succeed();
 
@@ -8823,9 +8826,23 @@ fn spawnManagerRegistrationsEqual(
 
 /// Point `program.entry` at the IR function that a manifest or script root
 /// spec names (`Struct.Path.function/arity`, e.g. `App.main/1` or the script
-/// wrapper's `__ZapScriptMain.main/1`). `entry` stays unset when no IR
-/// function carries that symbol.
-fn resolveRootEntry(alloc: std.mem.Allocator, program: *zap.ir.Program, root_spec: []const u8) std.mem.Allocator.Error!void {
+/// wrapper's `__ZapScriptMain.main/1`).
+///
+/// An executable needs that entry, so for `.bin` a root that names no IR
+/// function fails closed: a diagnostic naming the root spec, the file that
+/// declared it (`root_origin_path`: the project's `build.zap`, or the script
+/// under `zap run`) and the symbol derived from it is rendered, and
+/// `error.RootEntryUnresolved` is returned — instead of leaving `entry`
+/// unset for the backend to report as a missing `main`. A library or object
+/// build emits no program entry, so there an unresolved root leaves `entry`
+/// unset (an exported function need not have one IR instance).
+fn resolveRootEntry(
+    alloc: std.mem.Allocator,
+    program: *zap.ir.Program,
+    root_spec: []const u8,
+    root_origin_path: []const u8,
+    kind: zap.builder.BuildConfig.Kind,
+) (std.mem.Allocator.Error || error{RootEntryUnresolved})!void {
     const entry_symbol = try rootEntryIrSymbol(alloc, root_spec);
     defer alloc.free(entry_symbol);
     for (program.functions) |function| {
@@ -8834,6 +8851,21 @@ fn resolveRootEntry(alloc: std.mem.Allocator, program: *zap.ir.Program, root_spe
             return;
         }
     }
+    if (kind != .bin) return;
+    try zap.diagnostics.emitStderrFmtChecked(
+        "error: root `{s}` (declared in {s}) names no function: no compiled function has its entry symbol `{s}`\n",
+        .{ root_spec, root_origin_path, entry_symbol },
+    );
+    return error.RootEntryUnresolved;
+}
+
+/// The file a build's root spec was declared in: the script under
+/// `zap run`, otherwise the project's `build.zap`.
+fn rootSpecOriginPath(alloc: std.mem.Allocator, project_root: []const u8, source_units: []const compiler.SourceUnit) std.mem.Allocator.Error![]const u8 {
+    for (source_units) |unit| {
+        if (unit.script_mode) return alloc.dupe(u8, unit.file_path);
+    }
+    return std.fs.path.join(alloc, &.{ project_root, "build.zap" });
 }
 
 /// The IR symbol of the function a root spec (`Struct.Path.function/arity`)
@@ -11280,7 +11312,14 @@ const IncrementalWatchState = struct {
 
         // Resolve entry point
         if (config.root) |root| {
-            try resolveRootEntry(alloc, &result.ir_program, root);
+            const root_origin_path = try rootSpecOriginPath(alloc, project_root, manifest_sources.source_units);
+            defer alloc.free(root_origin_path);
+            // The unresolved-root diagnostic is already on screen; a watch
+            // session reports it like any other front-end error.
+            resolveRootEntry(alloc, &result.ir_program, root, root_origin_path, config.kind) catch |err| switch (err) {
+                error.RootEntryUnresolved => return error.FrontendError,
+                error.OutOfMemory => return error.OutOfMemory,
+            };
         }
 
         var current_hashes = computeIncrementalHashes(alloc, result.ir_program) catch return error.OutOfMemory;
@@ -22034,7 +22073,7 @@ fn buildIrProgramForRootEntryTest(alloc: std.mem.Allocator, source: []const u8, 
 fn expectRootEntryResolvesToMainForTest(program: *zap.ir.Program, root_spec: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    try resolveRootEntry(arena.allocator(), program, root_spec);
+    try resolveRootEntry(arena.allocator(), program, root_spec, "build.zap", .bin);
     const entry_id = program.entry orelse {
         std.debug.print("root `{s}` derived the entry symbol `{s}`, which names no IR function\n", .{
             root_spec,
@@ -22080,6 +22119,52 @@ test "root entry: a dotted manifest root with an underscored segment resolves to
         \\
     , false);
     try expectRootEntryResolvesToMainForTest(&program, "Tool.Entry_Point.main/1");
+}
+
+/// Resolve `root_spec` for an executable against a one-struct program and
+/// return the rendered diagnostic, expecting the resolution to fail closed.
+fn expectUnresolvedRootEntryForTest(allocator: std.mem.Allocator, root_spec: []const u8) ![]const u8 {
+    var program = try buildIrProgramForRootEntryTest(allocator,
+        \\pub struct App {
+        \\  pub fn main(_args :: [String]) -> u8 {
+        \\    0
+        \\  }
+        \\}
+        \\
+    , false);
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{
+        .list = &captured,
+        .allocator = allocator,
+    });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    try std.testing.expectError(
+        error.RootEntryUnresolved,
+        resolveRootEntry(allocator, &program, root_spec, "/project/build.zap", .bin),
+    );
+    try std.testing.expect(program.entry == null);
+    return captured.items;
+}
+
+test "zap-run critic 2: an executable root naming an unknown function fails closed with a located diagnostic" {
+    // A root that names nothing used to leave `entry` unset and surface only
+    // as the backend's "root source file struct ... has no member named
+    // 'main'" -- which is how the script-mode regression stayed hidden.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rendered = try expectUnresolvedRootEntryForTest(arena.allocator(), "App.mian/1");
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "/project/build.zap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "App.mian/1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "App__mian__1") != null);
+}
+
+test "zap-run critic 2: an executable root naming an unknown struct fails closed with a located diagnostic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rendered = try expectUnresolvedRootEntryForTest(arena.allocator(), "Ghost.main/1");
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "/project/build.zap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Ghost.main/1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "Ghost__main__1") != null);
 }
 
 test "root entry: a single-segment manifest root resolves to the IR function the builder emits" {
