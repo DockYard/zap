@@ -10,6 +10,7 @@ const zir_backend = zap.zir_backend;
 const zir_builder = zap.zir_builder;
 const zig_lib_archive = @import("zig_lib_archive");
 const env = zap.env;
+const test_child_process = zap.test_child_process;
 
 /// Global Io instance for main thread operations.
 var global_io: Io = std.Options.debug_io;
@@ -15709,14 +15710,18 @@ test "P4J2: trusted Zig lib success preserves precedence over broken lower tiers
 }
 
 test "P4J2: empty embedded Zig lib archive is classified as absent" {
-    const resolved = try resolveEmbeddedZigLibGenerationFromArchive(testing.allocator, null, "");
+    var resolver: EmbeddedZigLibResolver = .{ .allocator = testing.allocator };
+    defer resolver.release(testing.io);
+    const resolved = try resolver.resolve(testing.allocator, testing.io, null, "", .stable_storage);
     try testing.expect(resolved == null);
 }
 
 test "P4J2: embedded Zig lib cache root failure is required infrastructure" {
+    var resolver: EmbeddedZigLibResolver = .{ .allocator = testing.allocator };
+    defer resolver.release(testing.io);
     try testing.expectError(
         error.EmbeddedZigLibCacheUnavailable,
-        resolveEmbeddedZigLibGenerationFromArchive(testing.allocator, null, "not empty"),
+        resolver.resolve(testing.allocator, testing.io, null, "not empty", .stable_storage),
     );
 }
 
@@ -15729,7 +15734,7 @@ test "P4J2: embedded Zig lib decompressor init failure frees caller buffer" {
 
     try testing.expectError(
         error.EmbeddedZigLibArchiveDecompressFailed,
-        extractEmbeddedZigLibFromArchive(testing.allocator, cache_home, "not an xz archive"),
+        extractEmbeddedZigLibFromArchive(testing.allocator, testing.io, cache_home, "not an xz archive", .stable_storage),
     );
 }
 
@@ -15744,6 +15749,13 @@ test "P4J2: embedded Zig lib decompressor init failure frees caller buffer" {
 ///   xz --compress --stdout -9 --check=crc64 fixture.tar
 const embedded_zig_lib_fixture_archive = @embedFile("testdata/embedded_zig_lib_fixture.tar.xz");
 const embedded_zig_lib_fixture_file_count = 384;
+
+/// A stand-in with nested directories, for checking that publication flushes
+/// directories bottom-up: `std/std.zig`, `nested/level_1/sibling.txt`,
+/// `nested/level_1/level_2/middle.txt` and
+/// `nested/level_1/level_2/level_3/leaf.txt`. Generated with the command on
+/// `embedded_zig_lib_fixture_archive`, archiving `std nested`.
+const embedded_zig_lib_nested_fixture_archive = @embedFile("testdata/embedded_zig_lib_nested_fixture.tar.xz");
 
 /// Reads every file the fixture archive holds, through `lib_dir`, and fails
 /// on the first one that is missing or has the wrong contents.
@@ -15764,13 +15776,176 @@ fn expectCompleteEmbeddedZigLibFixtureTree(lib_dir: []const u8) !void {
     }
 }
 
+/// A durability that flushes to stable storage, as production does, and
+/// records every flush publication asks for: the inode and kind flushed, and
+/// whether the generation was already published at that moment. Tests use it
+/// to check what was durable before the rename and after it, to count
+/// extractions (a run that reuses a generation flushes nothing), and to
+/// inject faults.
+const EmbeddedZigLibSyncRecorder = struct {
+    /// Absolute path of the generation the extraction publishes.
+    generation_path: []const u8,
+    fault: Fault = .none,
+    mutex: std.Io.Mutex = .init,
+    syncs: std.ArrayListUnmanaged(Sync) = .empty,
+    fault_injected: bool = false,
+    /// The first failure of the recorder itself. It fails the flush it was
+    /// recording, and tests check it is null.
+    recorder_failure: ?anyerror = null,
+
+    const Sync = struct {
+        inode: std.Io.File.INode,
+        kind: std.Io.File.Kind,
+        published: bool,
+    };
+
+    const Fault = enum {
+        none,
+        /// Fail the first flush, before anything is published.
+        fail_before_publication,
+        /// At the first flush after publication, make `.staging/` read-only,
+        /// so the private tree's lease cannot be retired, then fail the flush.
+        fail_after_publication,
+    };
+
+    fn deinit(recorder: *EmbeddedZigLibSyncRecorder) void {
+        recorder.syncs.deinit(testing.allocator);
+    }
+
+    fn durability(recorder: *EmbeddedZigLibSyncRecorder) EmbeddedZigLibDurability {
+        return .{ .context = recorder, .syncFn = record };
+    }
+
+    fn extracted(recorder: *const EmbeddedZigLibSyncRecorder) bool {
+        return recorder.syncs.items.len != 0;
+    }
+
+    fn record(context: ?*anyopaque, io: Io, file: std.Io.File) std.Io.File.SyncError!void {
+        const recorder: *EmbeddedZigLibSyncRecorder = @ptrCast(@alignCast(context.?));
+        recorder.mutex.lockUncancelable(io);
+        defer recorder.mutex.unlock(io);
+
+        const published = if (std.Io.Dir.cwd().access(io, recorder.generation_path, .{})) |_| true else |_| false;
+        const stat = file.stat(io) catch |err| return recorder.fail(err);
+        recorder.syncs.append(testing.allocator, .{
+            .inode = stat.inode,
+            .kind = stat.kind,
+            .published = published,
+        }) catch |err| return recorder.fail(err);
+
+        switch (recorder.fault) {
+            .none => {},
+            .fail_before_publication => if (!recorder.fault_injected) {
+                recorder.fault_injected = true;
+                return error.InputOutput;
+            },
+            .fail_after_publication => if (published and !recorder.fault_injected) {
+                recorder.fault_injected = true;
+                var staging_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const staging_path = std.fmt.bufPrint(&staging_path_buffer, "{s}/{s}", .{
+                    std.fs.path.dirname(recorder.generation_path).?,
+                    embedded_zig_lib_staging_dir_name,
+                }) catch |err| return recorder.fail(err);
+                std.Io.Dir.cwd().setFilePermissions(io, staging_path, .fromMode(0o555), .{}) catch |err| return recorder.fail(err);
+                return error.InputOutput;
+            },
+        }
+        return file.sync(io);
+    }
+
+    fn fail(recorder: *EmbeddedZigLibSyncRecorder, err: anyerror) std.Io.File.SyncError {
+        if (recorder.recorder_failure == null) recorder.recorder_failure = err;
+        return error.Unexpected;
+    }
+};
+
+/// Checks what `recorder` saw against the generation it published: every
+/// regular file, every directory, the marker and the root flushed before
+/// publication; regular files before directories; every entry before the
+/// directory holding it; the marker after everything else in the tree and
+/// before the root; and the store directory flushed last, after publication.
+fn expectEmbeddedZigLibTreeFlushedBeforePublication(recorder: *const EmbeddedZigLibSyncRecorder) !void {
+    try testing.expectEqual(@as(?anyerror, null), recorder.recorder_failure);
+
+    var flush_index_by_inode: std.AutoHashMapUnmanaged(std.Io.File.INode, usize) = .empty;
+    defer flush_index_by_inode.deinit(testing.allocator);
+    for (recorder.syncs.items, 0..) |sync, flush_index| {
+        if (sync.published) continue;
+        try flush_index_by_inode.put(testing.allocator, sync.inode, flush_index);
+    }
+
+    var generation_dir = try std.Io.Dir.cwd().openDir(global_io, recorder.generation_path, .{ .iterate = true });
+    defer generation_dir.close(global_io);
+    const root_flush_index = flush_index_by_inode.get((try generation_dir.stat(global_io)).inode) orelse {
+        std.debug.print("CD-07: the generation root was not flushed before publication\n", .{});
+        return error.TestUnexpectedResult;
+    };
+
+    var last_file_flush: ?usize = null;
+    var first_directory_flush: ?usize = null;
+    var last_entry_flush: ?usize = null;
+    var marker_flush: ?usize = null;
+    var walker = try generation_dir.walk(testing.allocator);
+    defer walker.deinit();
+    while (try walker.next(global_io)) |entry| {
+        const entry_stat = try entry.dir.statFile(global_io, entry.basename, .{ .follow_symlinks = false });
+        const flush_index = flush_index_by_inode.get(entry_stat.inode) orelse {
+            std.debug.print("CD-07: {s} was not flushed before publication\n", .{entry.path});
+            return error.TestUnexpectedResult;
+        };
+        const parent_flush_index = flush_index_by_inode.get((try entry.dir.stat(global_io)).inode) orelse {
+            std.debug.print("CD-07: the directory holding {s} was not flushed before publication\n", .{entry.path});
+            return error.TestUnexpectedResult;
+        };
+        if (parent_flush_index <= flush_index) {
+            std.debug.print("CD-07: {s} was flushed after the directory holding it\n", .{entry.path});
+            return error.TestUnexpectedResult;
+        }
+        if (std.mem.eql(u8, entry.path, embedded_zig_lib_digest_marker_name)) {
+            marker_flush = flush_index;
+            continue;
+        }
+        last_entry_flush = @max(last_entry_flush orelse 0, flush_index);
+        switch (entry_stat.kind) {
+            .file => last_file_flush = @max(last_file_flush orelse 0, flush_index),
+            .directory => first_directory_flush = @min(first_directory_flush orelse std.math.maxInt(usize), flush_index),
+            else => {},
+        }
+    }
+    try testing.expect(last_file_flush.? < first_directory_flush.?);
+    try testing.expect(last_entry_flush.? < marker_flush.?);
+    try testing.expect(marker_flush.? < root_flush_index);
+
+    const store_path = std.fs.path.dirname(recorder.generation_path).?;
+    const store_inode = (try std.Io.Dir.cwd().statFile(global_io, store_path, .{})).inode;
+    const last_flush = recorder.syncs.items[recorder.syncs.items.len - 1];
+    try testing.expect(last_flush.published);
+    try testing.expectEqual(store_inode, last_flush.inode);
+    for (recorder.syncs.items[0 .. recorder.syncs.items.len - 1]) |sync| try testing.expect(!sync.published);
+}
+
+/// Makes every directory under `dir` writable again, so a test that took
+/// write permission away can still be cleaned up.
+fn restoreEmbeddedZigLibTestTreeWritable(dir: std.Io.Dir) void {
+    var root = dir.openDir(global_io, ".", .{ .iterate = true }) catch return;
+    defer root.close(global_io);
+    var walker = root.walk(testing.allocator) catch return;
+    defer walker.deinit();
+    while (walker.next(global_io) catch return) |entry| {
+        if (entry.kind != .directory) continue;
+        entry.dir.setFilePermissions(global_io, entry.basename, .fromMode(0o755), .{}) catch {};
+    }
+}
+
 /// One concurrent extractor in the CD-07 race test. It waits on a shared
 /// start gate so every worker enters extraction together, then reads the
 /// whole tree it was handed while the other workers are still running.
 const EmbeddedZigLibRaceWorker = struct {
     cache_home: []const u8,
     start_gate: *std.atomic.Value(bool),
+    recorder: EmbeddedZigLibSyncRecorder,
     outcome: Outcome = .not_run,
+    generation_inode: std.Io.File.INode = 0,
 
     const Outcome = union(enum) {
         not_run,
@@ -15784,8 +15959,10 @@ const EmbeddedZigLibRaceWorker = struct {
 
         const generation = extractEmbeddedZigLibFromArchive(
             testing.allocator,
+            testing.io,
             worker.cache_home,
             embedded_zig_lib_fixture_archive,
+            worker.recorder.durability(),
         ) catch |err| {
             worker.outcome = .{ .extraction_failed = err };
             return;
@@ -15799,6 +15976,11 @@ const EmbeddedZigLibRaceWorker = struct {
             worker.outcome = .{ .torn_tree = err };
             return;
         };
+        const generation_stat = std.Io.Dir.cwd().statFile(global_io, generation.path, .{}) catch |err| {
+            worker.outcome = .{ .torn_tree = err };
+            return;
+        };
+        worker.generation_inode = generation_stat.inode;
         worker.outcome = .complete;
     }
 };
@@ -15809,13 +15991,23 @@ test "CD-07: concurrent embedded Zig lib extractions all observe one complete tr
 
     const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
     defer testing.allocator.free(cache_home);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    const generation_path = try embeddedZigLibGenerationPath(testing.allocator, cache_home, &digest_hex);
+    defer testing.allocator.free(generation_path);
 
     const worker_count = 8;
     var start_gate: std.atomic.Value(bool) = .init(false);
     var workers: [worker_count]EmbeddedZigLibRaceWorker = undefined;
     var threads: [worker_count]std.Thread = undefined;
+    for (&workers) |*worker| {
+        worker.* = .{
+            .cache_home = cache_home,
+            .start_gate = &start_gate,
+            .recorder = .{ .generation_path = generation_path },
+        };
+    }
+    defer for (&workers) |*worker| worker.recorder.deinit();
     for (&workers, &threads) |*worker, *thread| {
-        worker.* = .{ .cache_home = cache_home, .start_gate = &start_gate };
         thread.* = try std.Thread.spawn(.{}, EmbeddedZigLibRaceWorker.run, .{worker});
     }
     start_gate.store(true, .release);
@@ -15838,12 +16030,103 @@ test "CD-07: concurrent embedded Zig lib extractions all observe one complete tr
     }
     try testing.expectEqual(@as(usize, 0), failures);
 
-    // Every loser discarded its own copy: one generation, no private trees.
+    // The extraction lock let one worker extract; the others waited for it
+    // and adopted its generation instead of extracting their own copy.
+    var extractions: usize = 0;
+    for (workers) |worker| {
+        if (worker.recorder.extracted()) extractions += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), extractions);
+
+    // Every worker was handed the one published directory, never a copy.
     var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
     defer store_dir.close(global_io);
+    const published_inode = (try store_dir.statFile(global_io, &digest_hex, .{})).inode;
+    for (workers) |worker| try testing.expectEqual(published_inode, worker.generation_inode);
+
+    // Nothing was left behind: one generation, no private trees.
     try expectNoEmbeddedZigLibPrivateTrees(store_dir);
-    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
     try testing.expectEqual(EmbeddedZigLibGenerationState.complete, try classifyEmbeddedZigLibGeneration(global_io, store_dir, &digest_hex));
+}
+
+test "CD-07: publication flushes the whole tree before the rename and the store after it" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_nested_fixture_archive);
+    const generation_path = try embeddedZigLibGenerationPath(testing.allocator, cache_home, &digest_hex);
+    defer testing.allocator.free(generation_path);
+
+    var recorder: EmbeddedZigLibSyncRecorder = .{ .generation_path = generation_path };
+    defer recorder.deinit();
+    const generation = try extractEmbeddedZigLibFromArchive(
+        testing.allocator,
+        testing.io,
+        cache_home,
+        embedded_zig_lib_nested_fixture_archive,
+        recorder.durability(),
+    );
+    defer {
+        generation.lease.release(global_io);
+        testing.allocator.free(generation.path);
+    }
+
+    try expectEmbeddedZigLibTreeFlushedBeforePublication(&recorder);
+}
+
+test "CD-07: a failed flush publishes nothing and leaves no private tree" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    const generation_path = try embeddedZigLibGenerationPath(testing.allocator, cache_home, &digest_hex);
+    defer testing.allocator.free(generation_path);
+
+    var recorder: EmbeddedZigLibSyncRecorder = .{ .generation_path = generation_path, .fault = .fail_before_publication };
+    defer recorder.deinit();
+    try testing.expectError(
+        error.EmbeddedZigLibSyncFailed,
+        extractEmbeddedZigLibFromArchive(testing.allocator, testing.io, cache_home, embedded_zig_lib_fixture_archive, recorder.durability()),
+    );
+    try testing.expect(recorder.fault_injected);
+
+    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    try expectEmbeddedZigLibStoreEntry(store_dir, &digest_hex, false);
+    try expectNoEmbeddedZigLibPrivateTrees(store_dir);
+}
+
+test "CD-07: a failure after publication never fails the resolution" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    defer restoreEmbeddedZigLibTestTreeWritable(tmp_dir.dir);
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    const generation_path = try embeddedZigLibGenerationPath(testing.allocator, cache_home, &digest_hex);
+    defer testing.allocator.free(generation_path);
+
+    // After the rename: the store flush fails and the private tree's lease
+    // cannot be retired.
+    var recorder: EmbeddedZigLibSyncRecorder = .{ .generation_path = generation_path, .fault = .fail_after_publication };
+    defer recorder.deinit();
+    const generation = try extractEmbeddedZigLibFromArchive(
+        testing.allocator,
+        testing.io,
+        cache_home,
+        embedded_zig_lib_fixture_archive,
+        recorder.durability(),
+    );
+    defer {
+        generation.lease.release(global_io);
+        testing.allocator.free(generation.path);
+    }
+
+    try testing.expect(recorder.fault_injected);
+    try testing.expectEqual(@as(?anyerror, null), recorder.recorder_failure);
+    try expectCompleteEmbeddedZigLibFixtureTree(generation.path);
 }
 
 /// Opens the embedded Zig lib store that extraction creates under a test's
@@ -15852,14 +16135,37 @@ fn openEmbeddedZigLibTestStore(cache_home_dir: std.Io.Dir) !std.Io.Dir {
     return cache_home_dir.openDir(global_io, ".cache/zap/" ++ embedded_zig_lib_store_name, .{ .iterate = true });
 }
 
+/// Creates an empty store under a test's cache home, without `.staging/`,
+/// and opens it.
+fn createEmbeddedZigLibTestStore(cache_home_dir: std.Io.Dir) !std.Io.Dir {
+    try cache_home_dir.createDirPath(global_io, ".cache/zap/" ++ embedded_zig_lib_store_name);
+    return openEmbeddedZigLibTestStore(cache_home_dir);
+}
+
+/// Counts what `.staging/` holds. A store without `.staging/` holds nothing
+/// there, since the directory is created only when first needed.
+fn countEmbeddedZigLibStagingEntries(store_dir: std.Io.Dir) !usize {
+    var staging_dir = store_dir.openDir(global_io, embedded_zig_lib_staging_dir_name, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => return err,
+    };
+    defer staging_dir.close(global_io);
+    var entry_count: usize = 0;
+    var staging_entries = staging_dir.iterate();
+    while (try staging_entries.next(global_io)) |_| entry_count += 1;
+    return entry_count;
+}
+
 fn expectNoEmbeddedZigLibPrivateTrees(store_dir: std.Io.Dir) !void {
+    const entry_count = try countEmbeddedZigLibStagingEntries(store_dir);
+    if (entry_count == 0) return;
     var staging_dir = try store_dir.openDir(global_io, embedded_zig_lib_staging_dir_name, .{ .iterate = true });
     defer staging_dir.close(global_io);
     var staging_entries = staging_dir.iterate();
-    if (try staging_entries.next(global_io)) |entry| {
+    while (try staging_entries.next(global_io)) |entry| {
         std.debug.print("CD-07: unexpected private tree entry: {s}\n", .{entry.name});
-        return error.TestUnexpectedResult;
     }
+    return error.TestUnexpectedResult;
 }
 
 fn expectEmbeddedZigLibStoreEntry(store_dir: std.Io.Dir, sub_path: []const u8, expected_present: bool) !void {
@@ -15909,7 +16215,13 @@ fn writeEmbeddedZigLibTestPrivateTree(store_dir: std.Io.Dir, id: []const u8) !vo
 }
 
 fn extractEmbeddedZigLibFixtureForTest(cache_home: []const u8) !void {
-    const generation = try extractEmbeddedZigLibFromArchive(testing.allocator, cache_home, embedded_zig_lib_fixture_archive);
+    const generation = try extractEmbeddedZigLibFromArchive(
+        testing.allocator,
+        testing.io,
+        cache_home,
+        embedded_zig_lib_fixture_archive,
+        .stable_storage,
+    );
     defer {
         generation.lease.release(global_io);
         testing.allocator.free(generation.path);
@@ -15927,7 +16239,7 @@ test "CD-07: a failed extraction publishes nothing and leaves no private tree" {
     const truncated_archive = embedded_zig_lib_fixture_archive[0 .. embedded_zig_lib_fixture_archive.len / 2];
     try testing.expectError(
         error.EmbeddedZigLibArchiveExtractFailed,
-        extractEmbeddedZigLibFromArchive(testing.allocator, cache_home, truncated_archive),
+        extractEmbeddedZigLibFromArchive(testing.allocator, testing.io, cache_home, truncated_archive, .stable_storage),
     );
 
     var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
@@ -15943,8 +16255,7 @@ test "CD-07: reclamation removes abandoned private trees and spares live ones" {
     const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
     defer testing.allocator.free(cache_home);
 
-    try tmp_dir.dir.createDirPath(global_io, ".cache/zap/" ++ embedded_zig_lib_store_name ++ "/" ++ embedded_zig_lib_staging_dir_name);
-    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
     defer store_dir.close(global_io);
 
     const abandoned_id = "0123456789abcdef0123456789abcdef";
@@ -15976,36 +16287,112 @@ test "CD-07: reclamation removes superseded generations no process holds" {
     const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
     defer testing.allocator.free(cache_home);
 
-    try tmp_dir.dir.createDirPath(global_io, ".cache/zap/" ++ embedded_zig_lib_store_name ++ "/" ++ embedded_zig_lib_staging_dir_name);
-    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
     defer store_dir.close(global_io);
 
     const unheld_digest = "a" ** 64;
     const held_digest = "b" ** 64;
     const lease_only_digest = "c" ** 64;
     const leaseless_digest = "d" ** 64;
+    const extract_lock_only_digest = "e" ** 64;
     try writeEmbeddedZigLibTestGeneration(store_dir, unheld_digest);
+    try store_dir.writeFile(global_io, .{ .sub_path = unheld_digest ++ embedded_zig_lib_extract_lock_suffix, .data = "" });
     try writeEmbeddedZigLibTestGeneration(store_dir, held_digest);
-    try store_dir.writeFile(global_io, .{ .sub_path = lease_only_digest ++ ".lease", .data = "" });
+    try store_dir.writeFile(global_io, .{ .sub_path = held_digest ++ embedded_zig_lib_extract_lock_suffix, .data = "" });
+    try store_dir.writeFile(global_io, .{ .sub_path = lease_only_digest ++ embedded_zig_lib_lease_suffix, .data = "" });
     try writeEmbeddedZigLibTestGeneration(store_dir, leaseless_digest);
-    try store_dir.deleteFile(global_io, leaseless_digest ++ ".lease");
+    try store_dir.deleteFile(global_io, leaseless_digest ++ embedded_zig_lib_lease_suffix);
+    try store_dir.writeFile(global_io, .{ .sub_path = extract_lock_only_digest ++ embedded_zig_lib_extract_lock_suffix, .data = "" });
     try store_dir.createDirPath(global_io, "not-a-generation");
 
     // A process still compiling against `held_digest`.
-    const held_user = try store_dir.openFile(global_io, held_digest ++ ".lease", .{ .lock = .shared });
+    const held_user = try store_dir.openFile(global_io, held_digest ++ embedded_zig_lib_lease_suffix, .{ .lock = .shared });
     defer held_user.close(global_io);
 
     try extractEmbeddedZigLibFixtureForTest(cache_home);
 
     try expectEmbeddedZigLibStoreEntry(store_dir, unheld_digest, false);
-    try expectEmbeddedZigLibStoreEntry(store_dir, unheld_digest ++ ".lease", false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, unheld_digest ++ embedded_zig_lib_lease_suffix, false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, unheld_digest ++ embedded_zig_lib_extract_lock_suffix, false);
     try expectEmbeddedZigLibStoreEntry(store_dir, held_digest ++ "/std/std.zig", true);
-    try expectEmbeddedZigLibStoreEntry(store_dir, held_digest ++ ".lease", true);
-    try expectEmbeddedZigLibStoreEntry(store_dir, lease_only_digest ++ ".lease", false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, held_digest ++ embedded_zig_lib_lease_suffix, true);
+    try expectEmbeddedZigLibStoreEntry(store_dir, held_digest ++ embedded_zig_lib_extract_lock_suffix, true);
+    try expectEmbeddedZigLibStoreEntry(store_dir, lease_only_digest ++ embedded_zig_lib_lease_suffix, false);
     try expectEmbeddedZigLibStoreEntry(store_dir, leaseless_digest, false);
-    try expectEmbeddedZigLibStoreEntry(store_dir, leaseless_digest ++ ".lease", false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, leaseless_digest ++ embedded_zig_lib_lease_suffix, false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, extract_lock_only_digest ++ embedded_zig_lib_extract_lock_suffix, false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, extract_lock_only_digest ++ embedded_zig_lib_lease_suffix, false);
     try expectEmbeddedZigLibStoreEntry(store_dir, "not-a-generation", true);
     try expectNoEmbeddedZigLibPrivateTrees(store_dir);
+}
+
+test "CD-07: a superseded generation that cannot be deleted never fails the resolution" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    defer restoreEmbeddedZigLibTestTreeWritable(tmp_dir.dir);
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    const undeletable_digest = "f" ** 64;
+    try writeEmbeddedZigLibTestGeneration(store_dir, undeletable_digest);
+    // Its `std/` is read-only, so the file in it cannot be unlinked.
+    try store_dir.setFilePermissions(global_io, undeletable_digest ++ "/std", .fromMode(0o555), .{});
+
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    // It left its published name before the delete was tried, and what is
+    // left of it waits for a later run, which does not fail on it either.
+    try expectEmbeddedZigLibStoreEntry(store_dir, undeletable_digest, false);
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+}
+
+test "CD-07: existing lease files are locked through read-only opens" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    const own_lease_path = embeddedZigLibGenerationSiblingName(embedded_zig_lib_lease_suffix, &digest_hex);
+    try store_dir.writeFile(global_io, .{ .sub_path = &own_lease_path, .data = "" });
+    try store_dir.setFilePermissions(global_io, &own_lease_path, .fromMode(0o444), .{});
+    const superseded_digest = "a" ** 64;
+    try writeEmbeddedZigLibTestGeneration(store_dir, superseded_digest);
+    try store_dir.setFilePermissions(global_io, superseded_digest ++ embedded_zig_lib_lease_suffix, .fromMode(0o444), .{});
+
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    try expectEmbeddedZigLibStoreEntry(store_dir, superseded_digest, false);
+    try expectEmbeddedZigLibStoreEntry(store_dir, superseded_digest ++ embedded_zig_lib_lease_suffix, false);
+}
+
+test "CD-07: resolving a published generation creates no private tree directory" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    try store_dir.deleteTree(global_io, embedded_zig_lib_staging_dir_name);
+
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    try expectEmbeddedZigLibStoreEntry(store_dir, embedded_zig_lib_staging_dir_name, false);
+}
+
+test "CD-07: the store directory name carries its lease-protocol version" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try tmp_dir.dir.access(global_io, try std.fmt.bufPrint(&path_buffer, ".cache/zap/embedded-zig-lib-v1/{s}/std/std.zig", .{&digest_hex}), .{});
 }
 
 test "CD-07: a generation without its marker is reported corrupt and left in place" {
@@ -16015,8 +16402,7 @@ test "CD-07: a generation without its marker is reported corrupt and left in pla
     defer testing.allocator.free(cache_home);
 
     const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
-    try tmp_dir.dir.createDirPath(global_io, ".cache/zap/" ++ embedded_zig_lib_store_name ++ "/" ++ embedded_zig_lib_staging_dir_name);
-    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
     defer store_dir.close(global_io);
     try writeEmbeddedZigLibTestGeneration(store_dir, &digest_hex);
     var marker_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -16027,16 +16413,175 @@ test "CD-07: a generation without its marker is reported corrupt and left in pla
     try store_dir.deleteFile(global_io, marker_path);
     try testing.expectError(
         error.EmbeddedZigLibCacheCorrupt,
-        extractEmbeddedZigLibFromArchive(testing.allocator, cache_home, embedded_zig_lib_fixture_archive),
+        extractEmbeddedZigLibFromArchive(testing.allocator, testing.io, cache_home, embedded_zig_lib_fixture_archive, .stable_storage),
     );
     try expectEmbeddedZigLibStoreEntry(store_dir, std_path, true);
 
     try store_dir.writeFile(global_io, .{ .sub_path = marker_path, .data = "a" ** 64 });
     try testing.expectError(
         error.EmbeddedZigLibCacheCorrupt,
-        extractEmbeddedZigLibFromArchive(testing.allocator, cache_home, embedded_zig_lib_fixture_archive),
+        extractEmbeddedZigLibFromArchive(testing.allocator, testing.io, cache_home, embedded_zig_lib_fixture_archive, .stable_storage),
     );
     try expectEmbeddedZigLibStoreEntry(store_dir, std_path, true);
+}
+
+test "CD-07: the corrupt-generation report names the generation and how to clear it" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    try writeEmbeddedZigLibTestGeneration(store_dir, &digest_hex);
+    var marker_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try store_dir.deleteFile(global_io, try std.fmt.bufPrint(&marker_path_buffer, "{s}/" ++ embedded_zig_lib_digest_marker_name, .{&digest_hex}));
+    try testing.expectError(
+        error.EmbeddedZigLibCacheCorrupt,
+        extractEmbeddedZigLibFromArchive(testing.allocator, testing.io, cache_home, embedded_zig_lib_fixture_archive, .stable_storage),
+    );
+
+    const generation_path = try embeddedZigLibGenerationPath(testing.allocator, cache_home, &digest_hex);
+    defer testing.allocator.free(generation_path);
+    const report = try std.fmt.allocPrint(testing.allocator, "{f}", .{EmbeddedZigLibCorruptGenerationReport{ .generation_path = generation_path }});
+    defer testing.allocator.free(report);
+    // It names the directory that is actually there...
+    try std.Io.Dir.cwd().access(global_io, generation_path, .{});
+    try testing.expect(std.mem.indexOf(u8, report, generation_path) != null);
+    // ...and the command that clears it.
+    const removal = try std.fmt.allocPrint(testing.allocator, "rm -rf '{s}'", .{generation_path});
+    defer testing.allocator.free(removal);
+    try testing.expect(std.mem.indexOf(u8, report, removal) != null);
+}
+
+test "CD-07: a publication that loses the rename adopts the published generation untouched" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    const published_inode = (try store_dir.statFile(global_io, &digest_hex, .{})).inode;
+
+    // An extractor that saw the name absent publishes after another already did.
+    try extractAndPublishEmbeddedZigLibGeneration(testing.allocator, testing.io, store_dir, &digest_hex, embedded_zig_lib_fixture_archive, .stable_storage);
+
+    try testing.expectEqual(published_inode, (try store_dir.statFile(global_io, &digest_hex, .{})).inode);
+    try testing.expectEqual(EmbeddedZigLibGenerationState.complete, try classifyEmbeddedZigLibGeneration(global_io, store_dir, &digest_hex));
+    try expectNoEmbeddedZigLibPrivateTrees(store_dir);
+}
+
+test "CD-07: a publication that loses the rename to a corrupt generation reports it untouched" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    try writeEmbeddedZigLibTestGeneration(store_dir, &digest_hex);
+    var marker_path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const marker_path = try std.fmt.bufPrint(&marker_path_buffer, "{s}/" ++ embedded_zig_lib_digest_marker_name, .{&digest_hex});
+    try store_dir.writeFile(global_io, .{ .sub_path = marker_path, .data = "a" ** 64 });
+    const published_inode = (try store_dir.statFile(global_io, &digest_hex, .{})).inode;
+
+    try testing.expectError(
+        error.EmbeddedZigLibCacheCorrupt,
+        extractAndPublishEmbeddedZigLibGeneration(testing.allocator, testing.io, store_dir, &digest_hex, embedded_zig_lib_fixture_archive, .stable_storage),
+    );
+
+    try testing.expectEqual(published_inode, (try store_dir.statFile(global_io, &digest_hex, .{})).inode);
+    var marker_buffer: [128]u8 = undefined;
+    try testing.expectEqualStrings("a" ** 64, try store_dir.readFile(global_io, marker_path, &marker_buffer));
+    try expectNoEmbeddedZigLibPrivateTrees(store_dir);
+}
+
+test "CD-07: a private tree name already in use is skipped, not reused" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    var store_dir = try createEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    try store_dir.createDirPath(global_io, embedded_zig_lib_staging_dir_name);
+    const taken_id: EmbeddedZigLibPrivateTreeId = "00112233445566778899aabbccddeeff".*;
+    try store_dir.writeFile(global_io, .{ .sub_path = ".staging/" ++ taken_id ++ embedded_zig_lib_lease_suffix, .data = "" });
+
+    try testing.expect(try EmbeddedZigLibPrivateTree.claimNamed(testing.io, store_dir, &taken_id) == null);
+    // The existing lease was left unlocked for whoever owns that name.
+    const owner = try store_dir.openFile(global_io, ".staging/" ++ taken_id ++ embedded_zig_lib_lease_suffix, .{
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    owner.close(global_io);
+}
+
+test "CD-07: the generation is resolved and leased once per process" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    var resolver: EmbeddedZigLibResolver = .{ .allocator = testing.allocator };
+    defer resolver.release(testing.io);
+    const first_path = (try resolver.resolve(testing.allocator, testing.io, cache_home, embedded_zig_lib_fixture_archive, .stable_storage)).?;
+    defer testing.allocator.free(first_path);
+    const first_lease_handle = resolver.held.?.lease.file.handle;
+
+    // A resolution that went back to the store would recreate it.
+    try tmp_dir.dir.deleteTree(global_io, ".cache");
+    const second_path = (try resolver.resolve(testing.allocator, testing.io, cache_home, embedded_zig_lib_fixture_archive, .stable_storage)).?;
+    defer testing.allocator.free(second_path);
+
+    try testing.expectEqualStrings(first_path, second_path);
+    try testing.expectEqual(first_lease_handle, resolver.held.?.lease.file.handle);
+    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, ".cache", .{}));
+}
+
+/// Waits on a lease another holder has locked exclusively, as a process
+/// starting up does while a reclaimer holds the lease it needs.
+const EmbeddedZigLibLeaseWaiter = struct {
+    dir: std.Io.Dir,
+    started: std.atomic.Value(bool) = .init(false),
+    outcome: ?(EmbeddedZigLibError!?EmbeddedZigLibLease) = null,
+
+    fn run(waiter: *EmbeddedZigLibLeaseWaiter) void {
+        waiter.started.store(true, .release);
+        waiter.outcome = acquireEmbeddedZigLibLease(testing.io, waiter.dir, "probe.lease", .{ .lock = .shared, .wait = true });
+    }
+};
+
+test "CD-07: a lease retired while a holder waits on it is re-locked on the file now linked" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "" });
+    const reclaimer = try tmp_dir.dir.openFile(global_io, "probe.lease", .{ .lock = .exclusive });
+    var reclaimer_open = true;
+    defer if (reclaimer_open) reclaimer.close(global_io);
+
+    var waiter: EmbeddedZigLibLeaseWaiter = .{ .dir = tmp_dir.dir };
+    const waiter_thread = try std.Thread.spawn(.{}, EmbeddedZigLibLeaseWaiter.run, .{&waiter});
+    while (!waiter.started.load(.acquire)) std.atomic.spinLoopHint();
+    // Let the waiter block on the reclaimer's lock, so the file it ends up
+    // locking is the one about to be retired. A waiter that has not got that
+    // far finds the name free instead; it must end up on the linked file
+    // either way.
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+
+    // Retire: unlink under the lock, then drop the lock.
+    try tmp_dir.dir.deleteFile(global_io, "probe.lease");
+    reclaimer.close(global_io);
+    reclaimer_open = false;
+    waiter_thread.join();
+
+    const lease = (try waiter.outcome.?).?;
+    defer lease.release(global_io);
+    try testing.expect(try embeddedZigLibLeaseIsLinked(global_io, tmp_dir.dir, "probe.lease", lease.file));
+    // The held lock guards the linked file: a reclaimer cannot take it.
+    try testing.expect(try acquireEmbeddedZigLibLease(testing.io, tmp_dir.dir, "probe.lease", .{ .lock = .exclusive, .wait = false }) == null);
 }
 
 test "CD-07: a lease is trusted only while its file is still linked under its name" {
@@ -16055,6 +16600,342 @@ test "CD-07: a lease is trusted only while its file is still linked under its na
     // Retired and recreated by a later holder: the name is another file.
     try tmp_dir.dir.writeFile(global_io, .{ .sub_path = "probe.lease", .data = "" });
     try testing.expect(!try embeddedZigLibLeaseIsLinked(global_io, tmp_dir.dir, "probe.lease", held));
+}
+
+// ---------------------------------------------------------------------------
+// CD-07 process-level tests. Each parent test re-executes this test binary
+// for a companion `CD-07 child:` test (`test_child_process`), so the children
+// are real processes: their locks are released by process death, which the
+// in-process thread tests cannot model. A child test skips unless it was
+// launched by its parent.
+// ---------------------------------------------------------------------------
+
+/// The environment key a CD-07 parent test uses to hand its child processes
+/// the shared cache home.
+const embedded_zig_lib_child_cache_home_key = "ZAP_CD07_CHILD_CACHE_HOME";
+/// Each label must match its child test's name exactly.
+const embedded_zig_lib_concurrent_child_label = "CD-07 child: extract into the shared cache home and report";
+const embedded_zig_lib_concurrent_child_name = test_child_process.exactTestName(@This(), embedded_zig_lib_concurrent_child_label);
+const embedded_zig_lib_killed_child_label = "CD-07 child: extract until killed at the first flush";
+const embedded_zig_lib_killed_child_name = test_child_process.exactTestName(@This(), embedded_zig_lib_killed_child_label);
+const embedded_zig_lib_concurrent_child_count = 4;
+const embedded_zig_lib_child_timeout: std.Io.Duration = .fromSeconds(120);
+/// A parent polls for its children to reach a synchronization point every
+/// `embedded_zig_lib_child_poll_interval`, for at most as long as the
+/// children's own timeout: on a loaded machine, starting copies of this large
+/// test binary can take a while.
+const embedded_zig_lib_child_poll_interval: std.Io.Duration = .fromMilliseconds(5);
+const embedded_zig_lib_child_max_polls = 24_000;
+
+/// The cache home a CD-07 child was handed, owned by `allocator`.
+fn embeddedZigLibChildCacheHome(allocator: std.mem.Allocator) ![]u8 {
+    var environment = try std.testing.environ.createMap(allocator);
+    defer environment.deinit();
+    const cache_home = environment.get(embedded_zig_lib_child_cache_home_key) orelse return error.TestUnexpectedResult;
+    return allocator.dupe(u8, cache_home);
+}
+
+test "CD-07 child: extract into the shared cache home and report" {
+    try test_child_process.requireExactChild(embedded_zig_lib_concurrent_child_name);
+
+    const cache_home = try embeddedZigLibChildCacheHome(testing.allocator);
+    defer testing.allocator.free(cache_home);
+    var cache_home_dir = try std.Io.Dir.cwd().openDir(global_io, cache_home, .{});
+    defer cache_home_dir.close(global_io);
+    const pid = std.c.getpid();
+
+    // Report ready, then wait at the parent's gate, so every child enters
+    // extraction at the same moment.
+    var name_buffer: [64]u8 = undefined;
+    try cache_home_dir.writeFile(global_io, .{ .sub_path = try std.fmt.bufPrint(&name_buffer, "ready/{d}", .{pid}), .data = "" });
+    while (true) {
+        cache_home_dir.access(global_io, "go", .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
+
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    const generation_path = try embeddedZigLibGenerationPath(testing.allocator, cache_home, &digest_hex);
+    defer testing.allocator.free(generation_path);
+    var recorder: EmbeddedZigLibSyncRecorder = .{ .generation_path = generation_path };
+    defer recorder.deinit();
+    const generation = try extractEmbeddedZigLibFromArchive(
+        testing.allocator,
+        testing.io,
+        cache_home,
+        embedded_zig_lib_fixture_archive,
+        recorder.durability(),
+    );
+    defer {
+        generation.lease.release(global_io);
+        testing.allocator.free(generation.path);
+    }
+    try expectCompleteEmbeddedZigLibFixtureTree(generation.path);
+
+    // "<extracted 0|1> <generation inode>"
+    const generation_inode = (try std.Io.Dir.cwd().statFile(global_io, generation.path, .{})).inode;
+    var report_buffer: [64]u8 = undefined;
+    try cache_home_dir.writeFile(global_io, .{
+        .sub_path = try std.fmt.bufPrint(&name_buffer, "reports/{d}", .{pid}),
+        .data = try std.fmt.bufPrint(&report_buffer, "{d} {d}", .{ @intFromBool(recorder.extracted()), generation_inode }),
+    });
+}
+
+/// One CD-07 child process, run to completion on its own thread.
+const EmbeddedZigLibChildRun = struct {
+    environment: *const std.process.Environ.Map,
+    failure: ?anyerror = null,
+    finished: std.atomic.Value(bool) = .init(false),
+
+    fn run(child_run: *EmbeddedZigLibChildRun) void {
+        defer child_run.finished.store(true, .release);
+        test_child_process.expectCompletedPass(
+            testing.allocator,
+            embedded_zig_lib_concurrent_child_name,
+            .{ .timeout = embedded_zig_lib_child_timeout, .environ_map = child_run.environment },
+        ) catch |err| {
+            child_run.failure = err;
+        };
+    }
+};
+
+/// Waits until `directory_name` under `cache_home_dir` holds `expected_count`
+/// entries. Fails once every child run has ended without getting there, or
+/// when the children take too long.
+fn waitForEmbeddedZigLibChildEntries(
+    cache_home_dir: std.Io.Dir,
+    directory_name: []const u8,
+    expected_count: usize,
+    child_runs: []const EmbeddedZigLibChildRun,
+) !void {
+    for (0..embedded_zig_lib_child_max_polls) |_| {
+        var directory = try cache_home_dir.openDir(global_io, directory_name, .{ .iterate = true });
+        defer directory.close(global_io);
+        var entry_count: usize = 0;
+        var entries = directory.iterate();
+        while (try entries.next(global_io)) |_| entry_count += 1;
+        if (entry_count >= expected_count) return;
+
+        const all_finished = for (child_runs) |*child_run| {
+            if (!child_run.finished.load(.acquire)) break false;
+        } else true;
+        if (all_finished) {
+            std.debug.print("CD-07: the children ended with {d} of {d} entries in {s}\n", .{ entry_count, expected_count, directory_name });
+            return error.TestUnexpectedResult;
+        }
+        try testing.io.sleep(embedded_zig_lib_child_poll_interval, .awake);
+    }
+    std.debug.print("CD-07: timed out waiting for {d} entries in {s}\n", .{ expected_count, directory_name });
+    return error.TestUnexpectedResult;
+}
+
+test "CD-07: concurrent zap processes on one fresh cache home publish one generation from one extraction" {
+    if (comptime !test_child_process.supported) return error.SkipZigTest;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+    try tmp_dir.dir.createDirPath(global_io, "ready");
+    try tmp_dir.dir.createDirPath(global_io, "reports");
+
+    var environment = try std.testing.environ.createMap(testing.allocator);
+    defer environment.deinit();
+    try environment.put(embedded_zig_lib_child_cache_home_key, cache_home);
+
+    var child_runs: [embedded_zig_lib_concurrent_child_count]EmbeddedZigLibChildRun = undefined;
+    for (&child_runs) |*child_run| child_run.* = .{ .environment = &environment };
+    {
+        var threads: [embedded_zig_lib_concurrent_child_count]std.Thread = undefined;
+        var spawned_count: usize = 0;
+        defer {
+            // Open the gate whatever happened, so no child is left waiting
+            // on it, then reap every child.
+            tmp_dir.dir.writeFile(global_io, .{ .sub_path = "go", .data = "" }) catch {};
+            for (threads[0..spawned_count]) |thread| thread.join();
+        }
+        for (&child_runs, &threads) |*child_run, *thread| {
+            thread.* = try std.Thread.spawn(.{}, EmbeddedZigLibChildRun.run, .{child_run});
+            spawned_count += 1;
+        }
+        try waitForEmbeddedZigLibChildEntries(tmp_dir.dir, "ready", embedded_zig_lib_concurrent_child_count, &child_runs);
+    }
+    for (child_runs) |child_run| {
+        if (child_run.failure) |err| return err;
+    }
+
+    // One child extracted; every child was handed the same directory.
+    var reports_dir = try tmp_dir.dir.openDir(global_io, "reports", .{ .iterate = true });
+    defer reports_dir.close(global_io);
+    var report_count: usize = 0;
+    var extractions: usize = 0;
+    var reported_inode: ?std.Io.File.INode = null;
+    var reports = reports_dir.iterate();
+    while (try reports.next(global_io)) |entry| {
+        var report_buffer: [64]u8 = undefined;
+        const report = try reports_dir.readFile(global_io, entry.name, &report_buffer);
+        var fields = std.mem.splitScalar(u8, report, ' ');
+        extractions += try std.fmt.parseInt(usize, fields.next().?, 10);
+        const generation_inode = try std.fmt.parseInt(std.Io.File.INode, fields.next().?, 10);
+        if (reported_inode) |first_inode| try testing.expectEqual(first_inode, generation_inode);
+        reported_inode = generation_inode;
+        report_count += 1;
+    }
+    try testing.expectEqual(@as(usize, embedded_zig_lib_concurrent_child_count), report_count);
+    try testing.expectEqual(@as(usize, 1), extractions);
+
+    // Exactly one generation, complete, and nothing left in `.staging/`.
+    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    var generation_count: usize = 0;
+    var store_entries = store_dir.iterate();
+    while (try store_entries.next(global_io)) |entry| {
+        if (entry.kind != .directory) continue;
+        if (embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, "") != null) generation_count += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), generation_count);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    try testing.expectEqual(EmbeddedZigLibGenerationState.complete, try classifyEmbeddedZigLibGeneration(global_io, store_dir, &digest_hex));
+    try testing.expectEqual(reported_inode.?, (try store_dir.statFile(global_io, &digest_hex, .{})).inode);
+    try expectNoEmbeddedZigLibPrivateTrees(store_dir);
+}
+
+/// The durability of the child its parent kills. At the first flush the
+/// private tree is fully extracted and unpublished, and the child holds the
+/// generation's lease, its extraction lock and the private tree's lease. The
+/// child writes its pid where the parent waits for it, then blocks until it
+/// is killed.
+const EmbeddedZigLibKillPoint = struct {
+    cache_home_dir: std.Io.Dir,
+    announced: std.atomic.Value(bool) = .init(false),
+
+    fn durability(kill_point: *EmbeddedZigLibKillPoint) EmbeddedZigLibDurability {
+        return .{ .context = kill_point, .syncFn = blockUntilKilled };
+    }
+
+    fn blockUntilKilled(context: ?*anyopaque, io: Io, file: std.Io.File) std.Io.File.SyncError!void {
+        _ = file;
+        const kill_point: *EmbeddedZigLibKillPoint = @ptrCast(@alignCast(context.?));
+        if (!kill_point.announced.swap(true, .acq_rel)) {
+            var pid_buffer: [32]u8 = undefined;
+            const pid_text = std.fmt.bufPrint(&pid_buffer, "{d}", .{std.c.getpid()}) catch return error.Unexpected;
+            // Written under another name and renamed, so the parent never
+            // reads a partial pid.
+            kill_point.cache_home_dir.writeFile(io, .{ .sub_path = "killable.partial", .data = pid_text }) catch return error.Unexpected;
+            kill_point.cache_home_dir.rename("killable.partial", kill_point.cache_home_dir, "killable", io) catch return error.Unexpected;
+        }
+        while (true) io.sleep(.fromSeconds(1), .awake) catch {};
+    }
+};
+
+test "CD-07 child: extract until killed at the first flush" {
+    try test_child_process.requireExactChild(embedded_zig_lib_killed_child_name);
+
+    const cache_home = try embeddedZigLibChildCacheHome(testing.allocator);
+    defer testing.allocator.free(cache_home);
+    var cache_home_dir = try std.Io.Dir.cwd().openDir(global_io, cache_home, .{});
+    defer cache_home_dir.close(global_io);
+
+    var kill_point: EmbeddedZigLibKillPoint = .{ .cache_home_dir = cache_home_dir };
+    const generation = try extractEmbeddedZigLibFromArchive(
+        testing.allocator,
+        testing.io,
+        cache_home,
+        embedded_zig_lib_fixture_archive,
+        kill_point.durability(),
+    );
+    generation.lease.release(global_io);
+    testing.allocator.free(generation.path);
+    // Unreachable when publication flushes: the parent kills this process
+    // at the first flush.
+    return error.TestUnexpectedResult;
+}
+
+/// The child its parent kills, run on its own thread.
+const EmbeddedZigLibKilledChildRun = struct {
+    environment: *const std.process.Environ.Map,
+    result: ?(anyerror!test_child_process.Result) = null,
+    finished: std.atomic.Value(bool) = .init(false),
+
+    fn run(child_run: *EmbeddedZigLibKilledChildRun) void {
+        defer child_run.finished.store(true, .release);
+        child_run.result = test_child_process.runExact(
+            testing.allocator,
+            embedded_zig_lib_killed_child_name,
+            .{ .timeout = embedded_zig_lib_child_timeout, .environ_map = child_run.environment },
+        );
+    }
+};
+
+/// Waits for the killed child to reach its kill point and returns its pid.
+fn waitForEmbeddedZigLibKillPoint(cache_home_dir: std.Io.Dir, child_run: *const EmbeddedZigLibKilledChildRun) !std.posix.pid_t {
+    for (0..embedded_zig_lib_child_max_polls) |_| {
+        var pid_buffer: [32]u8 = undefined;
+        if (cache_home_dir.readFile(global_io, "killable", &pid_buffer)) |pid_text| {
+            return std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (child_run.finished.load(.acquire)) {
+            std.debug.print("CD-07: the child ended before reaching its kill point\n", .{});
+            return error.TestUnexpectedResult;
+        }
+        try testing.io.sleep(embedded_zig_lib_child_poll_interval, .awake);
+    }
+    std.debug.print("CD-07: timed out waiting for the child to reach its kill point\n", .{});
+    return error.TestUnexpectedResult;
+}
+
+test "CD-07: a zap process killed mid-extraction leaves a store the next run completes" {
+    if (comptime !test_child_process.supported) return error.SkipZigTest;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const cache_home = try tmp_dir.dir.realPathFileAlloc(global_io, ".", testing.allocator);
+    defer testing.allocator.free(cache_home);
+
+    var environment = try std.testing.environ.createMap(testing.allocator);
+    defer environment.deinit();
+    try environment.put(embedded_zig_lib_child_cache_home_key, cache_home);
+
+    var child_run: EmbeddedZigLibKilledChildRun = .{ .environment = &environment };
+    const child_thread = try std.Thread.spawn(.{}, EmbeddedZigLibKilledChildRun.run, .{&child_run});
+    const kill_outcome: anyerror!void = if (waitForEmbeddedZigLibKillPoint(tmp_dir.dir, &child_run)) |pid|
+        std.posix.kill(pid, .KILL)
+    else |err|
+        err;
+    child_thread.join();
+    var result = try child_run.result.?;
+    defer result.deinit(testing.allocator);
+    try kill_outcome;
+
+    switch (result.outcome) {
+        .abnormal => |abnormal| switch (abnormal) {
+            .terminated => |term| try testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, term),
+            else => return error.TestUnexpectedResult,
+        },
+        .completed => return error.TestUnexpectedResult,
+    }
+
+    // The kill landed inside extraction: a private tree and its lease, and
+    // nothing published.
+    var store_dir = try openEmbeddedZigLibTestStore(tmp_dir.dir);
+    defer store_dir.close(global_io);
+    const digest_hex = embeddedZigLibArchiveDigestHex(embedded_zig_lib_fixture_archive);
+    try expectEmbeddedZigLibStoreEntry(store_dir, &digest_hex, false);
+    try testing.expectEqual(@as(usize, 2), try countEmbeddedZigLibStagingEntries(store_dir));
+
+    // The next run takes every lock the dead process held, reclaims its
+    // private tree, and publishes.
+    try extractEmbeddedZigLibFixtureForTest(cache_home);
+    try testing.expectEqual(EmbeddedZigLibGenerationState.complete, try classifyEmbeddedZigLibGeneration(global_io, store_dir, &digest_hex));
+    try expectNoEmbeddedZigLibPrivateTrees(store_dir);
 }
 
 test "P4J2: output/cache preparation propagates backend cache mkdir failure" {
@@ -19833,6 +20714,7 @@ const EmbeddedZigLibError = error{
     EmbeddedZigLibArchiveDecompressFailed,
     EmbeddedZigLibArchiveExtractFailed,
     EmbeddedZigLibDigestWriteFailed,
+    EmbeddedZigLibSyncFailed,
     EmbeddedZigLibPublishFailed,
     OutOfMemory,
 };
@@ -19898,57 +20780,115 @@ fn resolveZigLibDir(allocator: std.mem.Allocator) ZigLibDirResolutionError![]con
 }
 
 fn resolveEmbeddedZigLibDir(allocator: std.mem.Allocator) EmbeddedZigLibError!?[]const u8 {
-    const generation = (try resolveEmbeddedZigLibGenerationFromArchive(
-        allocator,
-        env.getenv("HOME"),
-        zig_lib_archive.data,
-    )) orelse return null;
-    // Watch mode resolves again on every rebuild. The new lease is already
-    // held, so dropping the previous one never leaves the generation unleased.
-    if (held_embedded_zig_lib_lease) |previous_lease| previous_lease.release(global_io);
-    held_embedded_zig_lib_lease = generation.lease;
-    return generation.path;
+    const home = env.getenv("HOME");
+    return embedded_zig_lib_resolver.resolve(allocator, global_io, home, zig_lib_archive.data, .stable_storage) catch |err| {
+        if (err == error.EmbeddedZigLibCacheCorrupt) reportCorruptEmbeddedZigLibGeneration(home, zig_lib_archive.data);
+        return err;
+    };
 }
 
-/// The shared lease on the embedded Zig lib generation this process compiles
-/// against. It is held until the process exits, when the operating system
-/// drops the lock, so another `zap` reclaiming superseded generations can
-/// never delete the tree under a compile that is still reading it.
-var held_embedded_zig_lib_lease: ?EmbeddedZigLibLease = null;
+/// The embedded Zig lib generation this process compiles against. Its shared
+/// lease is held until the process exits, when the operating system drops the
+/// lock, so another `zap` reclaiming superseded generations can never delete
+/// the tree under a compile that is still reading it.
+var embedded_zig_lib_resolver: EmbeddedZigLibResolver = .{ .allocator = std.heap.smp_allocator };
 
-fn resolveEmbeddedZigLibGenerationFromArchive(
+/// Resolves this binary's embedded Zig lib to a published generation once per
+/// process. The first resolution takes the generation's shared lease and keeps
+/// it; later ones, such as each watch-mode rebuild, return the same path
+/// without touching the store. Taking the lease once is what keeps it held
+/// where advisory locks belong to the process rather than to the open file
+/// (NFS turns `flock` into POSIX record locks): there, closing a second
+/// descriptor on the lease file would drop the lock the first one holds.
+const EmbeddedZigLibResolver = struct {
+    /// Owns `held.path`.
     allocator: std.mem.Allocator,
-    home: ?[]const u8,
-    archive_data: []const u8,
-) EmbeddedZigLibError!?EmbeddedZigLibGeneration {
-    if (archive_data.len == 0) return null;
-    return try extractEmbeddedZigLibFromArchive(allocator, home, archive_data);
+    held: ?EmbeddedZigLibGeneration = null,
+
+    /// Returns the generation's path, owned by `allocator`, or null when this
+    /// binary embeds no Zig lib archive.
+    fn resolve(
+        resolver: *EmbeddedZigLibResolver,
+        allocator: std.mem.Allocator,
+        io: Io,
+        home: ?[]const u8,
+        archive_data: []const u8,
+        durability: EmbeddedZigLibDurability,
+    ) EmbeddedZigLibError!?[]const u8 {
+        if (archive_data.len == 0) return null;
+        const generation = resolver.held orelse first_resolution: {
+            const extracted = try extractEmbeddedZigLibFromArchive(resolver.allocator, io, home, archive_data, durability);
+            resolver.held = extracted;
+            break :first_resolution extracted;
+        };
+        return try allocator.dupe(u8, generation.path);
+    }
+
+    /// Drops the lease and forgets the generation.
+    fn release(resolver: *EmbeddedZigLibResolver, io: Io) void {
+        const generation = resolver.held orelse return;
+        generation.lease.release(io);
+        resolver.allocator.free(generation.path);
+        resolver.held = null;
+    }
+};
+
+/// Explains a corrupt generation on stderr: where it is and how to clear it,
+/// which the bare error name the caller prints next does not say.
+fn reportCorruptEmbeddedZigLibGeneration(home: ?[]const u8, archive_data: []const u8) void {
+    const cache_home = home orelse return;
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var path_allocator: std.heap.FixedBufferAllocator = .init(&path_buffer);
+    const digest_hex = embeddedZigLibArchiveDigestHex(archive_data);
+    // A path too long for the buffer could not have been opened either.
+    const generation_path = embeddedZigLibGenerationPath(path_allocator.allocator(), cache_home, &digest_hex) catch return;
+    std.debug.print("{f}", .{EmbeddedZigLibCorruptGenerationReport{ .generation_path = generation_path }});
 }
+
+/// The message for a generation whose digest marker is missing or wrong.
+const EmbeddedZigLibCorruptGenerationReport = struct {
+    generation_path: []const u8,
+
+    pub fn format(report: EmbeddedZigLibCorruptGenerationReport, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.print(
+            \\Error: the embedded Zig lib cache at {s} is damaged: its {s} marker is missing or does not match the archive it was extracted from.
+            \\zap never modifies or deletes a published Zig lib, and no zap can use this one, so remove it and run zap again:
+            \\  rm -rf '{s}'
+            \\
+        , .{ report.generation_path, embedded_zig_lib_digest_marker_name, report.generation_path });
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Embedded Zig lib store
 //
 // Every `zap` process on a machine shares one store:
 //
-//   <HOME>/.cache/zap/embedded-zig-lib/
+//   <HOME>/.cache/zap/embedded-zig-lib-v1/
 //     <digest>/                 a published generation: the archive with
 //                               SHA-256 <digest>, extracted in full, holding
 //                               `.zap_bundle_digest` = <digest>
 //     <digest>.lease            shared-locked by every process using <digest>
+//     <digest>.extract          exclusive-locked by the process extracting
+//                               <digest>; the others wait on it
 //     .staging/<id>/            a private tree being extracted or deleted
 //     .staging/<id>.lease       exclusive-locked by the private tree's owner
 //
 // A generation is written once and never modified. It is extracted into a
-// private tree, its digest marker is written inside that tree, and only then
-// is the tree renamed to <digest> in a single step. So a generation that
-// exists is complete by construction, and a crash at any point before the
-// rename leaves nothing under a published name.
+// private tree, flushed to stable storage together with its digest marker,
+// and only then renamed to <digest> in a single step. So a generation that
+// exists is complete by construction, a crash at any point before the rename
+// leaves nothing under a published name, and a power loss cannot bring a
+// generation back with truncated files.
 //
-// Concurrent extractors of one archive each fill their own private tree. The
-// first rename wins. Every later rename fails, because a directory cannot be
-// renamed over a non-empty one, and the loser finds a complete generation
-// under the name, discards its own tree and uses the winner's. No extractor
-// ever deletes or writes into a published generation.
+// Concurrent extractors of one archive queue on <digest>.extract, so one
+// extracts and the others adopt its generation. That lock is only an
+// optimisation: the rename is what keeps publication correct. Each extractor
+// fills its own private tree and the first rename wins. A later rename fails,
+// because a directory cannot be renamed over a non-empty one, and the loser
+// finds a complete generation under the name, discards its own tree and uses
+// the winner's. No extractor ever deletes or writes into a published
+// generation.
 //
 // Leases are advisory file locks, which the operating system releases when
 // the process holding them exits in any way. A lease file is created before
@@ -19960,19 +20900,24 @@ fn resolveEmbeddedZigLibGenerationFromArchive(
 //     exclusively is in use by no process and is reclaimed. It is first
 //     renamed into a private tree, so deleting it is never visible under its
 //     published name either.
+// Reclamation is best-effort: an entry that cannot be reclaimed now stays for
+// a later run, and only running out of memory fails a resolution over it.
 // ---------------------------------------------------------------------------
 
-/// Name of the store under `<HOME>/.cache/zap`. It is deliberately not
+/// Name of the store under `<HOME>/.cache/zap`. It is versioned: any change to
+/// the lease protocol above needs a new name, so binaries that follow
+/// different protocols never share a store, where one could reclaim a
+/// generation the other is still using. It is also deliberately not
 /// `zig-lib`: binaries built before CD-07 extract in place into `zig-lib` and
 /// `deleteTree` it whenever its marker is not theirs, which would destroy
 /// every generation stored beneath it.
-const embedded_zig_lib_store_name = "embedded-zig-lib";
+const embedded_zig_lib_store_name = "embedded-zig-lib-v1";
 const embedded_zig_lib_staging_dir_name = ".staging";
 const embedded_zig_lib_lease_suffix = ".lease";
+const embedded_zig_lib_extract_lock_suffix = ".extract";
 const embedded_zig_lib_digest_marker_name = ".zap_bundle_digest";
 
 const EmbeddedZigLibDigestHex = [std.crypto.hash.sha2.Sha256.digest_length * 2]u8;
-const EmbeddedZigLibGenerationLeasePath = [@sizeOf(EmbeddedZigLibDigestHex) + embedded_zig_lib_lease_suffix.len]u8;
 const EmbeddedZigLibMarkerPath = [@sizeOf(EmbeddedZigLibDigestHex) + std.fs.path.sep_str.len + embedded_zig_lib_digest_marker_name.len]u8;
 
 const embedded_zig_lib_private_tree_id_bytes = 16;
@@ -19982,11 +20927,56 @@ const EmbeddedZigLibPrivateTreePath = [embedded_zig_lib_staging_prefix.len + @si
 const EmbeddedZigLibPrivateTreeLeasePath = [@sizeOf(EmbeddedZigLibPrivateTreePath) + embedded_zig_lib_lease_suffix.len]u8;
 
 /// Upper bound on attempts to lock a lease file that is still linked under
-/// its name. An attempt is lost only when a reclaimer retires the file
-/// between this process opening and locking it, which takes an exact
-/// interleaving inside a few system calls; the bound keeps a pathological
+/// its name, and on the names `claim` draws for one private tree. An attempt
+/// is lost only when another process takes the name or retires the file
+/// within a few system calls of this one; the bound keeps a pathological
 /// filesystem from spinning forever.
 const max_embedded_zig_lib_lease_attempts = 16;
+
+/// Most flushes one batch keeps in flight at once. Flushing the ~19k entries
+/// of the real archive one at a time is a measurable share of a first run,
+/// and filesystems serve concurrent flushes together (ext4 and XFS fold them
+/// into shared journal commits).
+const max_embedded_zig_lib_concurrent_syncs = 16;
+
+/// How publication makes a private tree durable. Before the publishing rename
+/// the store flushes every regular file in the tree, then every directory
+/// bottom-up, then writes and flushes the digest marker, then flushes the
+/// tree root; after the rename it flushes the store directory. Without this, a
+/// power loss within writeback can persist the rename before the data and
+/// bring the generation back under its published name with truncated or empty
+/// files: an empty marker reports the generation corrupt on every run, and a
+/// marker that landed over truncated files is trusted as complete.
+const EmbeddedZigLibDurability = struct {
+    context: ?*anyopaque,
+    syncFn: *const fn (context: ?*anyopaque, io: Io, file: std.Io.File) std.Io.File.SyncError!void,
+
+    /// Flushes to stable storage. Every resolution uses it; tests substitute
+    /// a durability that also records or fails flushes.
+    const stable_storage: EmbeddedZigLibDurability = .{ .context = null, .syncFn = syncToStableStorage };
+
+    fn sync(durability: EmbeddedZigLibDurability, io: Io, file: std.Io.File) EmbeddedZigLibError!void {
+        durability.syncFn(durability.context, io, file) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibSyncFailed);
+        };
+    }
+
+    fn syncDirectory(durability: EmbeddedZigLibDurability, io: Io, directory: std.Io.Dir) EmbeddedZigLibError!void {
+        return durability.sync(io, embeddedZigLibDirectoryAsFile(directory));
+    }
+
+    fn syncToStableStorage(context: ?*anyopaque, io: Io, file: std.Io.File) std.Io.File.SyncError!void {
+        _ = context;
+        return file.sync(io);
+    }
+};
+
+/// `directory` viewed as a file, so it can be flushed: syncing a directory
+/// makes the entries in it durable. `std.Io.Threaded` stats a directory
+/// through the same view.
+fn embeddedZigLibDirectoryAsFile(directory: std.Io.Dir) std.Io.File {
+    return .{ .handle = directory.handle, .flags = .{ .nonblocking = false } };
+}
 
 /// A published embedded Zig lib generation and the shared lease that keeps it
 /// from being reclaimed while held.
@@ -20007,7 +20997,7 @@ const EmbeddedZigLibLease = struct {
 
     /// Unlinks the lease file while the lock is still held, then drops the
     /// lock. A process that opened the file before the unlink locks an
-    /// unlinked file afterwards, which `acquireEmbeddedZigLibLease` detects,
+    /// unlinked file afterwards, which `lockedEmbeddedZigLibLease` detects,
     /// so nobody ever relies on a retired lease.
     fn retire(lease: EmbeddedZigLibLease, io: Io, store_dir: std.Io.Dir, lease_path: []const u8) EmbeddedZigLibError!void {
         defer lease.file.close(io);
@@ -20017,24 +21007,105 @@ const EmbeddedZigLibLease = struct {
     }
 };
 
+/// A lock to take on a lease file.
 const EmbeddedZigLibLeaseRequest = struct {
     lock: std.Io.File.Lock,
     /// Wait for an incompatible holder to finish. When false, an incompatible
-    /// holder makes the acquisition return null.
+    /// holder makes the attempt report contention.
     wait: bool,
-    /// The lease file must not exist yet. Used for a freshly named private
-    /// tree, whose name no other process can know.
-    create_new: bool,
 };
 
-/// Opens or creates the lease file at `lease_path` under `store_dir` and
-/// locks it. Returns null only when `request.wait` is false and an
-/// incompatible lock is held.
-///
-/// A lock is trusted only once the file it was taken on is still the one
+/// What locking an existing lease file came to.
+const EmbeddedZigLibLeaseOpening = union(enum) {
+    held: EmbeddedZigLibLease,
+    /// An incompatible lock is held and the request does not wait.
+    contended,
+    /// No file is linked under the name.
+    missing,
+    /// The file was retired between the open and the lock.
+    retired,
+};
+
+/// What creating and locking a new lease file came to.
+const EmbeddedZigLibLeaseCreation = union(enum) {
+    held: EmbeddedZigLibLease,
+    /// An incompatible lock is held and the request does not wait. Only a
+    /// reclaimer that found the new file before it was locked, where locking
+    /// is a separate system call, can hold one.
+    contended,
+    /// A file is already linked under the name.
+    taken,
+    /// The file was retired between the open and the lock.
+    retired,
+};
+
+/// Locks the existing lease file at `lease_path` under `store_dir`. The open
+/// is read-only: a lock needs no write access, so a lease file without write
+/// permission still works.
+fn openEmbeddedZigLibLease(
+    io: Io,
+    store_dir: std.Io.Dir,
+    lease_path: []const u8,
+    request: EmbeddedZigLibLeaseRequest,
+) EmbeddedZigLibError!EmbeddedZigLibLeaseOpening {
+    const file = store_dir.openFile(io, lease_path, .{
+        .mode = .read_only,
+        .lock = request.lock,
+        .lock_nonblocking = !request.wait,
+    }) catch |err| switch (err) {
+        error.WouldBlock => return .contended,
+        error.FileNotFound => return .missing,
+        else => return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed),
+    };
+    const lease = (try lockedEmbeddedZigLibLease(io, store_dir, lease_path, file)) orelse return .retired;
+    return .{ .held = lease };
+}
+
+/// Creates the lease file at `lease_path` under `store_dir`, which must not
+/// exist yet, and locks it.
+fn createEmbeddedZigLibLease(
+    io: Io,
+    store_dir: std.Io.Dir,
+    lease_path: []const u8,
+    request: EmbeddedZigLibLeaseRequest,
+) EmbeddedZigLibError!EmbeddedZigLibLeaseCreation {
+    const file = store_dir.createFile(io, lease_path, .{
+        .exclusive = true,
+        .truncate = false,
+        .lock = request.lock,
+        .lock_nonblocking = !request.wait,
+    }) catch |err| switch (err) {
+        error.WouldBlock => return .contended,
+        error.PathAlreadyExists => return .taken,
+        else => return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed),
+    };
+    const lease = (try lockedEmbeddedZigLibLease(io, store_dir, lease_path, file)) orelse return .retired;
+    return .{ .held = lease };
+}
+
+/// Trusts the lock just taken on `file` only while `file` is still the one
 /// linked under `lease_path`: a reclaimer may retire the file between our
 /// open and our lock (on Linux and Windows the lock is a separate system
-/// call), and a lock on a retired file guards nothing.
+/// call), and a lock on a retired file guards nothing. Otherwise closes
+/// `file` and returns null.
+fn lockedEmbeddedZigLibLease(
+    io: Io,
+    store_dir: std.Io.Dir,
+    lease_path: []const u8,
+    file: std.Io.File,
+) EmbeddedZigLibError!?EmbeddedZigLibLease {
+    const linked = embeddedZigLibLeaseIsLinked(io, store_dir, lease_path, file) catch |err| {
+        file.close(io);
+        return err;
+    };
+    if (linked) return .{ .file = file };
+    file.close(io);
+    return null;
+}
+
+/// Locks the lease file at `lease_path` under `store_dir`, creating it only
+/// when it is missing. Returns null only when `request.wait` is false and an
+/// incompatible lock is held.
 fn acquireEmbeddedZigLibLease(
     io: Io,
     store_dir: std.Io.Dir,
@@ -20042,24 +21113,17 @@ fn acquireEmbeddedZigLibLease(
     request: EmbeddedZigLibLeaseRequest,
 ) EmbeddedZigLibError!?EmbeddedZigLibLease {
     for (0..max_embedded_zig_lib_lease_attempts) |_| {
-        const file = store_dir.createFile(io, lease_path, .{
-            .truncate = false,
-            .exclusive = request.create_new,
-            .lock = request.lock,
-            .lock_nonblocking = !request.wait,
-        }) catch |err| switch (err) {
-            error.WouldBlock => return null,
-            // Darwin reports ENOENT when threads or processes race to create
-            // one file without O_EXCL (see `std.Io.File.OpenError`); the next
-            // attempt opens the file the winner created.
-            error.FileNotFound => {
-                if (request.create_new) return error.EmbeddedZigLibLeaseFailed;
-                continue;
+        switch (try openEmbeddedZigLibLease(io, store_dir, lease_path, request)) {
+            .held => |lease| return lease,
+            .contended => return null,
+            .retired => continue,
+            .missing => switch (try createEmbeddedZigLibLease(io, store_dir, lease_path, request)) {
+                .held => |lease| return lease,
+                .contended => return null,
+                // A concurrent creator got there first: lock its file.
+                .taken, .retired => continue,
             },
-            else => return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibLeaseFailed),
-        };
-        if (try embeddedZigLibLeaseIsLinked(io, store_dir, lease_path, file)) return .{ .file = file };
-        file.close(io);
+        }
     }
     return error.EmbeddedZigLibLeaseFailed;
 }
@@ -20090,32 +21154,50 @@ const EmbeddedZigLibPrivateTree = struct {
     /// `.staging/<id>.lease`, relative to the store.
     lease_path: EmbeddedZigLibPrivateTreeLeasePath,
 
-    /// Claims a fresh, randomly named private tree. Only its lease exists
-    /// afterwards; the caller creates or renames in the tree itself.
+    /// Claims a fresh, randomly named private tree, creating `.staging/` on
+    /// first use. Only its lease exists afterwards; the caller creates or
+    /// renames in the tree itself.
     fn claim(io: Io, store_dir: std.Io.Dir) EmbeddedZigLibError!EmbeddedZigLibPrivateTree {
-        var id_bytes: [embedded_zig_lib_private_tree_id_bytes]u8 = undefined;
-        io.random(&id_bytes);
-        const id = std.fmt.bytesToHex(id_bytes, .lower);
-        var tree = paths(&id);
-        // Waiting cannot return null.
-        tree.lease = (try acquireEmbeddedZigLibLease(io, store_dir, &tree.lease_path, .{
-            .lock = .exclusive,
-            .wait = true,
-            .create_new = true,
-        })).?;
-        return tree;
+        store_dir.createDirPath(io, embedded_zig_lib_staging_dir_name) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheCreateFailed);
+        };
+        for (0..max_embedded_zig_lib_lease_attempts) |_| {
+            var id_bytes: [embedded_zig_lib_private_tree_id_bytes]u8 = undefined;
+            io.random(&id_bytes);
+            const id = std.fmt.bytesToHex(id_bytes, .lower);
+            if (try claimNamed(io, store_dir, &id)) |tree| return tree;
+        }
+        return error.EmbeddedZigLibLeaseFailed;
+    }
+
+    /// Claims the private tree `id`, or returns null when the name is not
+    /// free, so `claim` draws another name instead of reusing this one.
+    fn claimNamed(io: Io, store_dir: std.Io.Dir, id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibError!?EmbeddedZigLibPrivateTree {
+        var tree = paths(id);
+        switch (try createEmbeddedZigLibLease(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false })) {
+            .held => |lease| {
+                tree.lease = lease;
+                return tree;
+            },
+            // Another tree's lease has this name, or, where locking is a
+            // separate system call, a reclaimer took the new file for an
+            // abandoned tree before it was locked.
+            .taken, .contended, .retired => return null,
+        }
     }
 
     /// Takes over the private tree `id` when its owner is gone. Returns null
-    /// while the owner still holds its lease.
+    /// while the owner still holds its lease, or once another run has
+    /// reclaimed it.
     fn adoptAbandoned(io: Io, store_dir: std.Io.Dir, id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibError!?EmbeddedZigLibPrivateTree {
         var tree = paths(id);
-        tree.lease = (try acquireEmbeddedZigLibLease(io, store_dir, &tree.lease_path, .{
-            .lock = .exclusive,
-            .wait = false,
-            .create_new = false,
-        })) orelse return null;
-        return tree;
+        switch (try openEmbeddedZigLibLease(io, store_dir, &tree.lease_path, .{ .lock = .exclusive, .wait = false })) {
+            .held => |lease| {
+                tree.lease = lease;
+                return tree;
+            },
+            .contended, .missing, .retired => return null,
+        }
     }
 
     fn paths(id: *const EmbeddedZigLibPrivateTreeId) EmbeddedZigLibPrivateTree {
@@ -20136,11 +21218,11 @@ const EmbeddedZigLibPrivateTree = struct {
         try tree.lease.retire(io, store_dir, &tree.lease_path);
     }
 
-    /// Reclaims the tree on a path that is already failing. The failure being
-    /// returned is the one that matters; a tree this cannot delete is left as
-    /// an abandoned private tree with a released lease, which the next run
-    /// reclaims, so nothing is lost by not reporting it here.
-    fn reclaimAfterFailure(tree: *const EmbeddedZigLibPrivateTree, io: Io, store_dir: std.Io.Dir) void {
+    /// Reclaims the tree once the outcome no longer depends on it: the call is
+    /// already failing, or the generation is already published. A tree this
+    /// cannot delete stays an abandoned private tree with a released lease,
+    /// which a later run reclaims, so nothing is lost by not reporting it.
+    fn discard(tree: *const EmbeddedZigLibPrivateTree, io: Io, store_dir: std.Io.Dir) void {
         tree.reclaim(io, store_dir) catch {};
     }
 };
@@ -20151,10 +21233,23 @@ fn embeddedZigLibArchiveDigestHex(archive_data: []const u8) EmbeddedZigLibDigest
     return std.fmt.bytesToHex(digest, .lower);
 }
 
-fn embeddedZigLibGenerationLeasePath(digest_hex: *const EmbeddedZigLibDigestHex) EmbeddedZigLibGenerationLeasePath {
-    var lease_path: EmbeddedZigLibGenerationLeasePath = undefined;
-    _ = std.fmt.bufPrint(&lease_path, "{s}{s}", .{ digest_hex, embedded_zig_lib_lease_suffix }) catch unreachable;
-    return lease_path;
+/// `<digest><suffix>`: the name of a file beside the generation `digest_hex`
+/// in the store, such as its lease or its extraction lock.
+fn embeddedZigLibGenerationSiblingName(
+    comptime suffix: []const u8,
+    digest_hex: *const EmbeddedZigLibDigestHex,
+) [@sizeOf(EmbeddedZigLibDigestHex) + suffix.len]u8 {
+    return digest_hex.* ++ suffix[0..suffix.len].*;
+}
+
+/// Where the generation `digest_hex` is published in the store under
+/// `cache_home`.
+fn embeddedZigLibGenerationPath(
+    allocator: std.mem.Allocator,
+    cache_home: []const u8,
+    digest_hex: *const EmbeddedZigLibDigestHex,
+) error{OutOfMemory}![]u8 {
+    return std.fs.path.join(allocator, &.{ cache_home, ".cache", "zap", embedded_zig_lib_store_name, digest_hex });
 }
 
 const EmbeddedZigLibGenerationState = enum { absent, complete, corrupt };
@@ -20190,7 +21285,8 @@ fn classifyEmbeddedZigLibGeneration(
 /// Resolves this binary's embedded Zig lib to a published generation in the
 /// store under `home`, extracting and publishing it first when no process has
 /// yet, and returns it with a shared lease the caller must hold for as long as
-/// it reads the tree.
+/// it reads the tree. Once the generation is published, nothing fails the
+/// call.
 ///
 /// Content-addressed staleness: a generation is named by the SHA-256 of the
 /// archive it was extracted from, so a tree left by a binary whose archive
@@ -20199,20 +21295,22 @@ fn classifyEmbeddedZigLibGeneration(
 /// mistaken for this binary's.
 fn extractEmbeddedZigLibFromArchive(
     allocator: std.mem.Allocator,
+    io: Io,
     home: ?[]const u8,
     archive_data: []const u8,
+    durability: EmbeddedZigLibDurability,
 ) EmbeddedZigLibError!EmbeddedZigLibGeneration {
     if (archive_data.len == 0) return error.EmbeddedZigLibArchiveUnavailable;
     const cache_home = home orelse return error.EmbeddedZigLibCacheUnavailable;
-    const io = global_io;
 
     const digest_hex = embeddedZigLibArchiveDigestHex(archive_data);
+    // Allocated before anything can be published, so that nothing after the
+    // publication can fail.
+    const generation_path = try embeddedZigLibGenerationPath(allocator, cache_home, &digest_hex);
+    errdefer allocator.free(generation_path);
+    const store_path = std.fs.path.dirname(generation_path).?;
 
-    const store_path = try std.fs.path.join(allocator, &.{ cache_home, ".cache", "zap", embedded_zig_lib_store_name });
-    defer allocator.free(store_path);
-    const staging_path = try std.fs.path.join(allocator, &.{ store_path, embedded_zig_lib_staging_dir_name });
-    defer allocator.free(staging_path);
-    std.Io.Dir.cwd().createDirPath(io, staging_path) catch |err| {
+    std.Io.Dir.cwd().createDirPath(io, store_path) catch |err| {
         return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheCreateFailed);
     };
     var store_dir = std.Io.Dir.cwd().openDir(io, store_path, .{ .iterate = true }) catch |err| {
@@ -20222,43 +21320,65 @@ fn extractEmbeddedZigLibFromArchive(
 
     // Lease first: from here on no reclaimer can take this generation, so
     // what the classification below sees stays true.
-    const lease_path = embeddedZigLibGenerationLeasePath(&digest_hex);
+    const lease_path = embeddedZigLibGenerationSiblingName(embedded_zig_lib_lease_suffix, &digest_hex);
     // Waiting cannot return null.
-    const lease = (try acquireEmbeddedZigLibLease(io, store_dir, &lease_path, .{
-        .lock = .shared,
-        .wait = true,
-        .create_new = false,
-    })).?;
+    const lease = (try acquireEmbeddedZigLibLease(io, store_dir, &lease_path, .{ .lock = .shared, .wait = true })).?;
     errdefer lease.release(io);
 
     try reclaimEmbeddedZigLibStore(allocator, io, store_dir, &digest_hex);
+    try ensureEmbeddedZigLibGenerationPublished(allocator, io, store_dir, &digest_hex, archive_data, durability);
 
-    switch (try classifyEmbeddedZigLibGeneration(io, store_dir, &digest_hex)) {
-        .complete => {},
+    return .{ .path = generation_path, .lease = lease };
+}
+
+/// Makes sure the generation `digest_hex` is published, extracting it when it
+/// is absent. The caller holds the generation's lease.
+fn ensureEmbeddedZigLibGenerationPublished(
+    allocator: std.mem.Allocator,
+    io: Io,
+    store_dir: std.Io.Dir,
+    digest_hex: *const EmbeddedZigLibDigestHex,
+    archive_data: []const u8,
+    durability: EmbeddedZigLibDurability,
+) EmbeddedZigLibError!void {
+    switch (try classifyEmbeddedZigLibGeneration(io, store_dir, digest_hex)) {
+        .complete => return,
         .corrupt => return error.EmbeddedZigLibCacheCorrupt,
-        .absent => try extractAndPublishEmbeddedZigLibGeneration(allocator, io, store_dir, &digest_hex, archive_data),
+        .absent => {},
     }
 
-    return .{
-        .path = try std.fs.path.join(allocator, &.{ store_path, &digest_hex }),
-        .lease = lease,
-    };
+    // Queue behind a process already extracting this archive instead of
+    // extracting a redundant copy beside it. A holder that dies releases the
+    // lock with its process. Publication stays correct without this lock.
+    const extract_lock_path = embeddedZigLibGenerationSiblingName(embedded_zig_lib_extract_lock_suffix, digest_hex);
+    // Waiting cannot return null.
+    const extract_lock = (try acquireEmbeddedZigLibLease(io, store_dir, &extract_lock_path, .{ .lock = .exclusive, .wait = true })).?;
+    defer extract_lock.release(io);
+
+    switch (try classifyEmbeddedZigLibGeneration(io, store_dir, digest_hex)) {
+        // Published by the process this one waited for.
+        .complete => {},
+        .corrupt => return error.EmbeddedZigLibCacheCorrupt,
+        .absent => try extractAndPublishEmbeddedZigLibGeneration(allocator, io, store_dir, digest_hex, archive_data, durability),
+    }
 }
 
 /// Extracts the archive into a private tree and publishes it as the
 /// generation `digest_hex`, or adopts the generation a concurrent extractor
-/// published first.
+/// published first. Once the generation is published, nothing fails the
+/// call.
 fn extractAndPublishEmbeddedZigLibGeneration(
     allocator: std.mem.Allocator,
     io: Io,
     store_dir: std.Io.Dir,
     digest_hex: *const EmbeddedZigLibDigestHex,
     archive_data: []const u8,
+    durability: EmbeddedZigLibDurability,
 ) EmbeddedZigLibError!void {
     const staging = try EmbeddedZigLibPrivateTree.claim(io, store_dir);
 
-    extractEmbeddedZigLibIntoPrivateTree(allocator, io, store_dir, &staging.tree_path, digest_hex, archive_data) catch |err| {
-        staging.reclaimAfterFailure(io, store_dir);
+    extractEmbeddedZigLibIntoPrivateTree(allocator, io, store_dir, &staging.tree_path, digest_hex, archive_data, durability) catch |err| {
+        staging.discard(io, store_dir);
         return err;
     };
 
@@ -20266,27 +21386,24 @@ fn extractAndPublishEmbeddedZigLibGeneration(
         // A directory cannot be renamed over a non-empty one, so a rename
         // that fails while the name holds a complete generation lost the race
         // to a concurrent extractor of the same archive. Its generation is
-        // the one this process uses.
-        const state = classifyEmbeddedZigLibGeneration(io, store_dir, digest_hex) catch |err| {
-            staging.reclaimAfterFailure(io, store_dir);
-            return err;
-        };
-        switch (state) {
-            .complete => {},
-            .corrupt => {
-                staging.reclaimAfterFailure(io, store_dir);
-                return error.EmbeddedZigLibCacheCorrupt;
-            },
-            .absent => {
-                staging.reclaimAfterFailure(io, store_dir);
-                return embeddedZigLibErrorOrStatus(rename_err, error.EmbeddedZigLibPublishFailed);
-            },
+        // the one this process uses, and this process's copy is redundant.
+        defer staging.discard(io, store_dir);
+        switch (try classifyEmbeddedZigLibGeneration(io, store_dir, digest_hex)) {
+            .complete => return,
+            .corrupt => return error.EmbeddedZigLibCacheCorrupt,
+            .absent => return embeddedZigLibErrorOrStatus(rename_err, error.EmbeddedZigLibPublishFailed),
         }
     };
 
-    // A won rename left nothing at the tree path; a lost one left the
-    // redundant copy there. Either way the private tree is done.
-    try staging.reclaim(io, store_dir);
+    // Published. The tree was durable before the rename, so what remains
+    // only matters after a power loss, and failing now would report a failure
+    // for a generation that is in place. If the store flush fails, the rename
+    // may not survive a power loss; the private tree then comes back as an
+    // abandoned one and the next run extracts again, which is as consistent
+    // as the rename surviving.
+    durability.syncDirectory(io, store_dir) catch {};
+    // The rename left nothing at the tree path; this retires its lease.
+    staging.discard(io, store_dir);
 }
 
 fn extractEmbeddedZigLibIntoPrivateTree(
@@ -20296,11 +21413,12 @@ fn extractEmbeddedZigLibIntoPrivateTree(
     tree_path: []const u8,
     digest_hex: *const EmbeddedZigLibDigestHex,
     archive_data: []const u8,
+    durability: EmbeddedZigLibDurability,
 ) EmbeddedZigLibError!void {
     store_dir.createDir(io, tree_path, .default_dir) catch |err| {
         return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheCreateFailed);
     };
-    var tree_dir = store_dir.openDir(io, tree_path, .{}) catch |err| {
+    var tree_dir = store_dir.openDir(io, tree_path, .{ .iterate = true }) catch |err| {
         return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
     };
     defer tree_dir.close(io);
@@ -20333,66 +21451,243 @@ fn extractEmbeddedZigLibIntoPrivateTree(
         return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibArchiveExtractFailed);
     };
 
-    // The marker goes in before publication, so a published generation is
-    // complete by construction.
-    tree_dir.writeFile(io, .{ .sub_path = embedded_zig_lib_digest_marker_name, .data = digest_hex }) catch |err| {
+    // Durable before it can be published: everything the archive put in the
+    // tree, then the marker vouching for it, then the root naming them all.
+    try syncEmbeddedZigLibTreeContents(allocator, io, tree_dir, durability);
+    try writeEmbeddedZigLibDigestMarker(io, tree_dir, digest_hex, durability);
+    try durability.syncDirectory(io, tree_dir);
+}
+
+/// Writes the digest marker into the tree and flushes it. The marker goes in
+/// only after everything else, so a published generation is complete by
+/// construction.
+fn writeEmbeddedZigLibDigestMarker(
+    io: Io,
+    tree_dir: std.Io.Dir,
+    digest_hex: *const EmbeddedZigLibDigestHex,
+    durability: EmbeddedZigLibDurability,
+) EmbeddedZigLibError!void {
+    const marker = tree_dir.createFile(io, embedded_zig_lib_digest_marker_name, .{ .exclusive = true }) catch |err| {
         return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibDigestWriteFailed);
     };
+    defer marker.close(io);
+    marker.writeStreamingAll(io, digest_hex) catch |err| {
+        return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibDigestWriteFailed);
+    };
+    try durability.sync(io, marker);
 }
+
+/// A directory in a private tree and its depth below the tree root.
+const EmbeddedZigLibTreeDirectory = struct {
+    path: []const u8,
+    depth: usize,
+
+    fn deeperFirst(_: void, lhs: EmbeddedZigLibTreeDirectory, rhs: EmbeddedZigLibTreeDirectory) bool {
+        return lhs.depth > rhs.depth;
+    }
+};
+
+/// Flushes everything the archive put in the tree: every regular file, then
+/// every directory bottom-up. Symbolic links and other entries hold no data
+/// of their own; flushing the directory that holds them makes them durable.
+fn syncEmbeddedZigLibTreeContents(
+    allocator: std.mem.Allocator,
+    io: Io,
+    tree_dir: std.Io.Dir,
+    durability: EmbeddedZigLibDurability,
+) EmbeddedZigLibError!void {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var file_paths: std.ArrayListUnmanaged([]const u8) = .empty;
+    var directories: std.ArrayListUnmanaged(EmbeddedZigLibTreeDirectory) = .empty;
+    {
+        var walker = try tree_dir.walk(allocator);
+        defer walker.deinit();
+        while (walker.next(io) catch |err| {
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheAccessFailed);
+        }) |entry| switch (entry.kind) {
+            .file => try file_paths.append(arena, try arena.dupe(u8, entry.path)),
+            .directory => try directories.append(arena, .{ .path = try arena.dupe(u8, entry.path), .depth = entry.depth() }),
+            else => {},
+        };
+    }
+
+    try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .file, file_paths.items);
+
+    // One depth at a time, deepest first: a directory is flushed only after
+    // every directory beneath it.
+    std.mem.sort(EmbeddedZigLibTreeDirectory, directories.items, {}, EmbeddedZigLibTreeDirectory.deeperFirst);
+    const directory_paths = try arena.alloc([]const u8, directories.items.len);
+    for (directories.items, directory_paths) |directory, *directory_path| directory_path.* = directory.path;
+    var level_start: usize = 0;
+    while (level_start < directories.items.len) {
+        const level_depth = directories.items[level_start].depth;
+        var level_end = level_start + 1;
+        while (level_end < directories.items.len and directories.items[level_end].depth == level_depth) level_end += 1;
+        try syncEmbeddedZigLibTreeEntries(io, tree_dir, durability, .directory, directory_paths[level_start..level_end]);
+        level_start = level_end;
+    }
+}
+
+const EmbeddedZigLibTreeEntryKind = enum { file, directory };
+
+/// Flushes the entries of `kind` at `entry_paths` under `tree_dir`, with up
+/// to `max_embedded_zig_lib_concurrent_syncs` flushes in flight through
+/// `io`, and returns once every one is durable or with the first failure.
+fn syncEmbeddedZigLibTreeEntries(
+    io: Io,
+    tree_dir: std.Io.Dir,
+    durability: EmbeddedZigLibDurability,
+    kind: EmbeddedZigLibTreeEntryKind,
+    entry_paths: []const []const u8,
+) EmbeddedZigLibError!void {
+    var batch: EmbeddedZigLibSyncBatch = .{
+        .io = io,
+        .tree_dir = tree_dir,
+        .durability = durability,
+        .kind = kind,
+        .entry_paths = entry_paths,
+    };
+    var workers: [max_embedded_zig_lib_concurrent_syncs]EmbeddedZigLibSyncBatch.Worker = undefined;
+    const worker_count = @min(workers.len, entry_paths.len);
+    var group: std.Io.Group = .init;
+    for (workers[0..worker_count]) |*worker| {
+        worker.* = .{ .batch = &batch };
+        group.async(io, EmbeddedZigLibSyncBatch.Worker.run, .{worker});
+    }
+    group.await(io) catch return error.EmbeddedZigLibSyncFailed;
+    for (workers[0..worker_count]) |worker| {
+        if (worker.failure) |err| return err;
+    }
+}
+
+/// The shared state of one `syncEmbeddedZigLibTreeEntries` call. Each worker
+/// takes the next unflushed entry until none is left or a worker fails.
+const EmbeddedZigLibSyncBatch = struct {
+    io: Io,
+    tree_dir: std.Io.Dir,
+    durability: EmbeddedZigLibDurability,
+    kind: EmbeddedZigLibTreeEntryKind,
+    entry_paths: []const []const u8,
+    next_entry: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+
+    const Worker = struct {
+        batch: *EmbeddedZigLibSyncBatch,
+        failure: ?EmbeddedZigLibError = null,
+
+        fn run(worker: *Worker) void {
+            const batch = worker.batch;
+            while (!batch.failed.load(.acquire)) {
+                const entry_index = batch.next_entry.fetchAdd(1, .monotonic);
+                if (entry_index >= batch.entry_paths.len) return;
+                batch.syncEntry(batch.entry_paths[entry_index]) catch |err| {
+                    worker.failure = err;
+                    batch.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+
+    fn syncEntry(batch: *const EmbeddedZigLibSyncBatch, entry_path: []const u8) EmbeddedZigLibError!void {
+        switch (batch.kind) {
+            .file => {
+                const file = batch.tree_dir.openFile(batch.io, entry_path, .{}) catch |err| {
+                    return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
+                };
+                defer file.close(batch.io);
+                try batch.durability.sync(batch.io, file);
+            },
+            .directory => {
+                var directory = batch.tree_dir.openDir(batch.io, entry_path, .{}) catch |err| {
+                    return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
+                };
+                defer directory.close(batch.io);
+                try batch.durability.syncDirectory(batch.io, directory);
+            },
+        }
+    }
+};
 
 /// Reclaims what no live process owns: private trees abandoned by crashed
 /// runs, and generations other than `own_digest_hex` that no process holds a
-/// lease on.
+/// lease on. Reclamation is best-effort: whatever cannot be reclaimed now is
+/// left for a later run, so only running out of memory stops resolution.
 fn reclaimEmbeddedZigLibStore(
     allocator: std.mem.Allocator,
     io: Io,
     store_dir: std.Io.Dir,
     own_digest_hex: *const EmbeddedZigLibDigestHex,
-) EmbeddedZigLibError!void {
+) error{OutOfMemory}!void {
     // Names are collected before anything is deleted, because a directory
     // must not change while it is being iterated.
     var abandoned_tree_ids: std.ArrayListUnmanaged(EmbeddedZigLibPrivateTreeId) = .empty;
     defer abandoned_tree_ids.deinit(allocator);
-    {
-        var staging_dir = store_dir.openDir(io, embedded_zig_lib_staging_dir_name, .{ .iterate = true }) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheOpenFailed);
-        };
-        defer staging_dir.close(io);
-        var staging_entries = staging_dir.iterate();
-        while (staging_entries.next(io) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheAccessFailed);
-        }) |entry| {
-            // A private tree is known by its lease file, which outlives the
-            // tree. A directory without one is not a private tree and is
-            // never touched.
-            const id = embeddedZigLibStoreNameStem(EmbeddedZigLibPrivateTreeId, entry.name, embedded_zig_lib_lease_suffix) orelse continue;
-            try abandoned_tree_ids.append(allocator, id);
-        }
-    }
+    try collectEmbeddedZigLibPrivateTreeIds(allocator, io, store_dir, &abandoned_tree_ids);
 
     var superseded_digests: std.ArrayListUnmanaged(EmbeddedZigLibDigestHex) = .empty;
     defer superseded_digests.deinit(allocator);
-    {
-        var store_entries = store_dir.iterate();
-        while (store_entries.next(io) catch |err| {
-            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheAccessFailed);
-        }) |entry| {
-            const digest_hex = embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, embedded_zig_lib_lease_suffix) orelse
-                embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, "") orelse continue;
-            if (std.mem.eql(u8, &digest_hex, own_digest_hex)) continue;
-            const already_listed = for (superseded_digests.items) |listed| {
-                if (std.mem.eql(u8, &listed, &digest_hex)) break true;
-            } else false;
-            if (!already_listed) try superseded_digests.append(allocator, digest_hex);
-        }
-    }
+    try collectSupersededEmbeddedZigLibDigests(allocator, io, store_dir, own_digest_hex, &superseded_digests);
 
     for (abandoned_tree_ids.items) |*id| {
-        const tree = (try EmbeddedZigLibPrivateTree.adoptAbandoned(io, store_dir, id)) orelse continue;
-        try tree.reclaim(io, store_dir);
+        const adopted = EmbeddedZigLibPrivateTree.adoptAbandoned(io, store_dir, id) catch |err| {
+            try propagateOutOfMemoryOnly(err);
+            continue;
+        };
+        const tree = adopted orelse continue;
+        tree.reclaim(io, store_dir) catch |err| try propagateOutOfMemoryOnly(err);
     }
     for (superseded_digests.items) |*digest_hex| {
-        try reclaimSupersededEmbeddedZigLibGeneration(io, store_dir, digest_hex);
+        reclaimSupersededEmbeddedZigLibGeneration(io, store_dir, digest_hex) catch |err| try propagateOutOfMemoryOnly(err);
+    }
+}
+
+/// Lets only running out of memory out of a best-effort cleanup step.
+fn propagateOutOfMemoryOnly(err: EmbeddedZigLibError) error{OutOfMemory}!void {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+}
+
+/// Lists the private trees in `.staging/` by their lease files, which outlive
+/// the trees. A directory without one is not a private tree and is never
+/// touched. A store without `.staging/` has none.
+fn collectEmbeddedZigLibPrivateTreeIds(
+    allocator: std.mem.Allocator,
+    io: Io,
+    store_dir: std.Io.Dir,
+    tree_ids: *std.ArrayListUnmanaged(EmbeddedZigLibPrivateTreeId),
+) error{OutOfMemory}!void {
+    var staging_dir = store_dir.openDir(io, embedded_zig_lib_staging_dir_name, .{ .iterate = true }) catch return;
+    defer staging_dir.close(io);
+    var staging_entries = staging_dir.iterate();
+    while (staging_entries.next(io) catch return) |entry| {
+        const tree_id = embeddedZigLibStoreNameStem(EmbeddedZigLibPrivateTreeId, entry.name, embedded_zig_lib_lease_suffix) orelse continue;
+        try tree_ids.append(allocator, tree_id);
+    }
+}
+
+/// Lists every generation in the store other than `own_digest_hex`, whether
+/// its directory, its lease or its extraction lock is what is left of it.
+fn collectSupersededEmbeddedZigLibDigests(
+    allocator: std.mem.Allocator,
+    io: Io,
+    store_dir: std.Io.Dir,
+    own_digest_hex: *const EmbeddedZigLibDigestHex,
+    digests: *std.ArrayListUnmanaged(EmbeddedZigLibDigestHex),
+) error{OutOfMemory}!void {
+    var store_entries = store_dir.iterate();
+    while (store_entries.next(io) catch return) |entry| {
+        const digest_hex = embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, "") orelse
+            embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, embedded_zig_lib_lease_suffix) orelse
+            embeddedZigLibStoreNameStem(EmbeddedZigLibDigestHex, entry.name, embedded_zig_lib_extract_lock_suffix) orelse
+            continue;
+        if (std.mem.eql(u8, &digest_hex, own_digest_hex)) continue;
+        const already_listed = for (digests.items) |listed| {
+            if (std.mem.eql(u8, &listed, &digest_hex)) break true;
+        } else false;
+        if (!already_listed) try digests.append(allocator, digest_hex);
     }
 }
 
@@ -20402,11 +21697,10 @@ fn reclaimSupersededEmbeddedZigLibGeneration(
     store_dir: std.Io.Dir,
     digest_hex: *const EmbeddedZigLibDigestHex,
 ) EmbeddedZigLibError!void {
-    const lease_path = embeddedZigLibGenerationLeasePath(digest_hex);
+    const lease_path = embeddedZigLibGenerationSiblingName(embedded_zig_lib_lease_suffix, digest_hex);
     const generation_lease = (try acquireEmbeddedZigLibLease(io, store_dir, &lease_path, .{
         .lock = .exclusive,
         .wait = false,
-        .create_new = false,
     })) orelse return; // Some process still compiles against it.
 
     const trash = EmbeddedZigLibPrivateTree.claim(io, store_dir) catch |err| {
@@ -20416,15 +21710,26 @@ fn reclaimSupersededEmbeddedZigLibGeneration(
     // Leave the published name in one step, so a crash while deleting leaves
     // an abandoned private tree, never a partial tree under a published name.
     store_dir.rename(digest_hex, store_dir, &trash.tree_path, io) catch |err| switch (err) {
-        error.FileNotFound => {}, // Only the lease was left.
+        error.FileNotFound => {}, // Only the lease or the extraction lock was left.
         else => {
-            trash.reclaimAfterFailure(io, store_dir);
+            trash.discard(io, store_dir);
+            generation_lease.release(io);
+            return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
+        },
+    };
+    // Only a holder of the generation's lease takes its extraction lock, so
+    // with the lease held exclusively nobody holds or waits on that lock.
+    const extract_lock_path = embeddedZigLibGenerationSiblingName(embedded_zig_lib_extract_lock_suffix, digest_hex);
+    store_dir.deleteFile(io, &extract_lock_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => {
+            trash.discard(io, store_dir);
             generation_lease.release(io);
             return embeddedZigLibErrorOrStatus(err, error.EmbeddedZigLibCacheDeleteFailed);
         },
     };
     generation_lease.retire(io, store_dir, &lease_path) catch |err| {
-        trash.reclaimAfterFailure(io, store_dir);
+        trash.discard(io, store_dir);
         return err;
     };
     try trash.reclaim(io, store_dir);

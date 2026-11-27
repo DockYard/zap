@@ -64,6 +64,9 @@ pub const compiler = @import("compiler.zig");
 pub const builder = @import("builder.zig");
 pub const build_cache = @import("build_cache.zig");
 pub const atomic_publication = @import("atomic_publication.zig");
+/// Fresh-image child-process test runner. Exported so the CLI test target
+/// (`src/main.zig`, built as `main_tests`) can run process-level tests too.
+pub const test_child_process = @import("test_child_process.zig");
 pub const frontend_policy = @import("frontend_policy.zig");
 pub const incremental_graph = @import("incremental_graph.zig");
 pub const progress = @import("progress.zig");
