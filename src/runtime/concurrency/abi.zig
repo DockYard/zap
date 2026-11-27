@@ -9468,3 +9468,101 @@ test "abi: relocation — send_region OOM rolls back with no reclaim" {
     try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
 }
+
+/// K10 probe: one admitted sender's pre-check answers for three LIVE targets
+/// (same domain, other domain, unattested), plus the markers that release them.
+const RelocationAdmissibilityProbe = struct {
+    target_bits: [3]u64 = .{ 0, 0, 0 },
+    admissible: [3]?bool = .{ null, null, null },
+};
+
+fn relocationAdmissibilitySenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationAdmissibilityProbe = @ptrCast(@alignCast(argument.?));
+    for (probe.target_bits, &probe.admissible) |target_bits, *answer| {
+        answer.* = zap_proc_pid_is_refcounted(target_bits);
+    }
+    // Release the parked targets (each takes exactly one envelope and exits).
+    for (probe.target_bits) |target_bits| {
+        _ = zap_proc_send(process, target_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
+    }
+}
+
+test "abi: relocation — region_move_admissible admits only a live same-domain target" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(&RelocationCoreDomainAPrime.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(3, @ptrCast(&RelocationCoreDomainB.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(4, @ptrCast(&RelocationCoreWithoutAttestation.core)));
+
+    var target_probes = [_]RelocationSendProbe{ .{}, .{}, .{} };
+    var probe = RelocationAdmissibilityProbe{};
+    for (&target_probes, &probe.target_bits, 2..) |*target_probe, *target_bits, manager_index| {
+        target_bits.* = zap_proc_spawn_at(relocationMarkerOnlyReceiverEntry, target_probe, @intCast(manager_index));
+        try testing.expect(target_bits.* != concurrency.Pid.invalid.toBits());
+    }
+    const sender_bits = zap_proc_spawn_at(relocationAdmissibilitySenderEntry, &probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // All three targets are refcounted, so model bits cannot separate them;
+    // only the admitted domains can: A′ shares domain A, B does not, and an
+    // unattested manager's zero domain never matches.
+    try testing.expectEqual(@as(?bool, true), probe.admissible[0]);
+    try testing.expectEqual(@as(?bool, false), probe.admissible[1]);
+    try testing.expectEqual(@as(?bool, false), probe.admissible[2]);
+    for (target_probes) |target_probe| try testing.expect(target_probe.receiver_finished);
+}
+
+/// K11 receiver: take the region envelope and free it WITHOUT adopting it —
+/// the receive-side orphan (a receive that declined the payload).
+fn relocationFreeWithoutAdoptReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.first_envelope_was_marker = false;
+    zap_proc_envelope_free(envelope);
+    probe.receiver_finished = true;
+}
+
+/// K11 sender: publish one region.
+fn relocationRegionOnlySenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    probe.send_status = zap_proc_send_moved(
+        process,
+        probe.receiver_pid_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+        countingRelocationCallerHook,
+    );
+}
+
+test "abi: relocation — an unadopted region freed by its receiver is reclaimed through the witness" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(&RelocationCoreDomainAPrime.core)));
+    var probe = RelocationSendProbe{};
+    const receiver_bits = zap_proc_spawn_at(relocationFreeWithoutAdoptReceiverEntry, &probe, 2);
+    try testing.expect(receiver_bits != concurrency.Pid.invalid.toBits());
+    probe.receiver_pid_bits = receiver_bits;
+    const sender_bits = zap_proc_spawn_at(relocationRegionOnlySenderEntry, &probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // `zap_proc_envelope_free` reclaims the unadopted region exactly once,
+    // through the DETACHING manager's (A's) static free function stamped in
+    // the witness — never the receiver's (A′) and never a caller-chosen hook.
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.receiver_finished);
+    try testing.expectEqual(@as(usize, 1), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainAPrime.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+}
