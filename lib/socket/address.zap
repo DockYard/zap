@@ -233,9 +233,10 @@ pub struct Socket.Address {
   }
 
   @doc = """
-    Resolves the endpoint (`which` `0` = local/`getsockname`, `1` = peer/
-    `getpeername`) of a socket `handle_bits` into a `Socket.Address`,
-    transparently across ALL address families — the SINGLE decode point every
+    Resolves the endpoint (`which` `0` = local/`getsockname`; `1`, and every
+    other non-zero `which`, = peer/`getpeername`) of a socket `handle_bits` into
+    a `Socket.Address`, transparently across ALL address families — the SINGLE
+    decode point every
     `local_address`/`peer_address` routes through (both the stream `Socket` and
     the `Socket.Datagram`). The v4 fast path is BYTE-IDENTICAL to the packed
     decode (`endpoint` → `from_packed`, NO extra runtime call); a non-v4 endpoint
@@ -243,12 +244,15 @@ pub struct Socket.Address {
     reconstructs from the four 32-bit words (`endpoint_v6_word`, the first word
     `-1` = "not v6"), and a Unix endpoint surfaces its `sun_path`
     (`endpoint_unix_path` → a String → `unix_from_path`). An unnamed/unbound
-    endpoint (no v4, no v6, empty path) is `:unavailable`. Only a non-v4 endpoint
-    incurs the extra accessor reads.
+    endpoint (no v4, no v6, empty path) is `:unavailable`, and so is any
+    endpoint of a handle this program does not own (a closed socket, or a stale
+    handle whose slot was reused) — never a panic. Only a non-v4 endpoint incurs
+    the extra accessor reads.
 
     ## Examples
 
         Socket.Address.of_handle(handle, 0)   # the local endpoint
+        Socket.Address.of_handle(handle, 1)   # the peer endpoint
     """
 
   @available_on(:network)
@@ -277,10 +281,11 @@ pub struct Socket.Address {
   }
 
   @doc = """
-    Resolves a non-v4/non-v6 endpoint (`which` `0` local, `1` peer) of
-    `handle_bits` to a `:unix` `Socket.Address` carrying the socket `sun_path`, or
-    `:unavailable` when the endpoint has no path (an unnamed/unbound Unix socket,
-    or a genuinely unavailable endpoint). The `sun_path` crosses the ABI as bytes
+    Resolves a non-v4/non-v6 endpoint (`which` `0` local, any non-zero value
+    peer) of `handle_bits` to a `:unix` `Socket.Address` carrying the socket
+    `sun_path`, or `:unavailable` when the endpoint has no path (an
+    unnamed/unbound Unix socket, a genuinely unavailable endpoint, or a handle
+    this program does not own). The `sun_path` crosses the ABI as bytes
     → a Zap String (`endpoint_unix_path`) → `unix_from_path` — the stream/datagram
     twin of the datagram `recv_from` peer-path readback.
     """

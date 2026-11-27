@@ -4532,8 +4532,8 @@ const ZapConcurrencyKernel = struct {
         reuse_address: i32,
         reuse_port: i32,
     ) callconv(.c) u64;
-    extern fn zap_socket_set_option(process: *anyopaque, handle_bits: u64, option_code: i32, value: i64) callconv(.c) i64;
-    extern fn zap_socket_get_option(process: *anyopaque, handle_bits: u64, option_code: i32) callconv(.c) i64;
+    extern fn zap_socket_set_option(process: *anyopaque, handle_bits: u64, option_code: i64, value: i64) callconv(.c) i64;
+    extern fn zap_socket_get_option(process: *anyopaque, handle_bits: u64, option_code: i64) callconv(.c) i64;
     extern fn zap_socket_local_port(process: *anyopaque, handle_bits: u64) callconv(.c) i64;
     extern fn zap_socket_last_error(process: *anyopaque) callconv(.c) i32;
     extern fn zap_socket_close(process: *anyopaque, handle_bits: u64) callconv(.c) i32;
@@ -4562,7 +4562,7 @@ const ZapConcurrencyKernel = struct {
         all: i32,
         timeout_ms: i64,
     ) callconv(.c) i64;
-    extern fn zap_socket_shutdown(process: *anyopaque, handle_bits: u64, how: i32) callconv(.c) i64;
+    extern fn zap_socket_shutdown(process: *anyopaque, handle_bits: u64, how: i64) callconv(.c) i64;
     // Phase S4 — the TLS client handshake over an owned fd. `tls_handshake`
     // binds the session to the SAME handle (fresh-connect); `tls_upgrade`
     // consumes the plaintext handle and returns the TLS successor (STARTTLS).
@@ -8236,10 +8236,13 @@ pub const SocketRuntime = struct {
     /// own the handle (which `lib/socket.zap` turns into a typed `SocketError`,
     /// not a panic). Gate-OFF the fd is resolved WITHOUT panicking on a stale
     /// handle (`-1` instead), so a config op on a closed socket is a
-    /// recoverable error, not a crash.
+    /// recoverable error, not a crash. `option_code` is passed on unnarrowed in
+    /// both gates and judged once, over the whole `i64` domain, by
+    /// `socket_io.optionFromCode` (a code that names no option is
+    /// `invalid_argument`).
     pub fn set_option(handle_bits: u64, option_code: i64, value: i64) i64 {
         if (comptime runtime_concurrency_active) {
-            return ZapConcurrencyKernel.zap_socket_set_option(requireCurrentProcessHandle(), handle_bits, @intCast(option_code), value);
+            return ZapConcurrencyKernel.zap_socket_set_option(requireCurrentProcessHandle(), handle_bits, option_code, value);
         } else {
             const fd = gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits)) orelse return -1;
             const option = socket_io.optionFromCode(option_code) orelse
@@ -8265,9 +8268,11 @@ pub const SocketRuntime = struct {
     /// decoded value (the int for int/bool options; milliseconds for `linger`),
     /// or `-1` when this program does not own the handle, the code is out of
     /// range, or the `getsockopt` failed. Ownership-gated; a direct leaf syscall.
+    /// `option_code` is passed on unnarrowed in both gates and judged once,
+    /// over the whole `i64` domain, by `socket_io.optionFromCode`.
     pub fn get_option(handle_bits: u64, option_code: i64) i64 {
         if (comptime runtime_concurrency_active) {
-            return ZapConcurrencyKernel.zap_socket_get_option(requireCurrentProcessHandle(), handle_bits, @intCast(option_code));
+            return ZapConcurrencyKernel.zap_socket_get_option(requireCurrentProcessHandle(), handle_bits, option_code);
         } else {
             const fd = gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits)) orelse return -1;
             const option = socket_io.optionFromCode(option_code) orelse return -1;
@@ -8860,20 +8865,23 @@ pub const SocketRuntime = struct {
 
     /// `Socket.shutdown`: half-close (`how` `0` read / `1` write / `2` both).
     /// Returns `0` on success or a positive failure `Reason` code. Does NOT
-    /// close the handle — it stays valid after `shutdown(:write)`.
+    /// close the handle — it stays valid after `shutdown(:write)`. `how` is
+    /// passed on unnarrowed in both gates and judged once, over the whole `i64`
+    /// domain, by `socket_io.shutdownFd` (any value outside `0..2` is refused
+    /// with `invalid_argument` and shuts nothing down).
     pub fn shutdown(handle_bits: u64, how: i64) i64 {
         if (comptime runtime_concurrency_active) {
             const result = ZapConcurrencyKernel.zap_socket_shutdown(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                @intCast(how),
+                how,
             );
             if (result < 0) @panic(
                 "zap: Socket.shutdown on a socket this process does not own (a closed or stale Socket handle)",
             );
             return result;
         } else {
-            const reason = socket_io.shutdownFd(gateOffFd(handle_bits), @intCast(how));
+            const reason = socket_io.shutdownFd(gateOffFd(handle_bits), how);
             return if (reason == .ok) 0 else @intFromEnum(reason);
         }
     }
@@ -8923,12 +8931,26 @@ pub const SocketRuntime = struct {
         }
     }
 
+    /// The endpoint (`kind` judged by `socket_io.endpointOfKind`) of a socket
+    /// this program owns, or `null` when `handle_bits` names no open socket in
+    /// the gate-OFF domain (closed, or stale after its slot was reused) — the
+    /// gate-OFF twin of `abi.zig`'s `ownedEndpoint`. A handle this program does
+    /// not own is NOT a panic in the endpoint accessor family: each accessor
+    /// answers it with the same "unavailable" result the gate-ON ownership gate
+    /// gives (`-1`, or an empty path), so `Socket.Address.of_handle` reports
+    /// `:unavailable` in both gates.
+    fn gateOffOwnedEndpoint(handle_bits: u64, kind: i64) ?socket_io.SocketEndpoint {
+        const fd = gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits)) orelse
+            return null;
+        return socket_io.endpointOfKind(fd, kind);
+    }
+
     /// `Socket.endpoint`: the packed IPv4 endpoint of a socket this program
     /// owns — `kind == 0` local (`getsockname`), else peer (`getpeername`) — or
-    /// `-1` when unavailable. `lib/socket.zap` unpacks it into a
-    /// `SocketAddress`. In this accessor family `kind` is passed on unnarrowed
-    /// in both gates and judged once, over the whole `i64` domain, by
-    /// `socket_io.endpointOfKind`.
+    /// `-1` when unavailable or not owned (a closed or stale handle, in both
+    /// gates). `lib/socket.zap` unpacks it into a `SocketAddress`. In this
+    /// accessor family `kind` is passed on unnarrowed in both gates and judged
+    /// once, over the whole `i64` domain, by `socket_io.endpointOfKind`.
     pub fn endpoint(handle_bits: u64, kind: i64) i64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_endpoint(
@@ -8937,7 +8959,7 @@ pub const SocketRuntime = struct {
                 kind,
             );
         } else {
-            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
+            const address = gateOffOwnedEndpoint(handle_bits, kind) orelse return -1;
             return packEndpoint(address);
         }
     }
@@ -8963,7 +8985,7 @@ pub const SocketRuntime = struct {
                 word_index,
             );
         } else {
-            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
+            const address = gateOffOwnedEndpoint(handle_bits, kind) orelse return -1;
             return socket_io.endpointV6Word(address, word_index);
         }
     }
@@ -8971,8 +8993,7 @@ pub const SocketRuntime = struct {
     /// `Socket.endpoint_port`: the port of the endpoint (`kind == 0` local, else
     /// peer) of a socket this program owns, or `-1` when not owned — the v6
     /// decode's port source (the v4 path reads the port out of the packed
-    /// `endpoint` code). Panics on a closed/stale handle gate-OFF (the
-    /// single-owner discipline), like `endpoint`.
+    /// `endpoint` code). A closed or stale handle is not owned, in both gates.
     pub fn endpoint_port(handle_bits: u64, kind: i64) i64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_endpoint_port(
@@ -8981,14 +9002,14 @@ pub const SocketRuntime = struct {
                 kind,
             );
         } else {
-            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
+            const address = gateOffOwnedEndpoint(handle_bits, kind) orelse return -1;
             return socket_io.endpointPortValue(address);
         }
     }
 
     /// `Socket.endpoint_scope`: the IPv6 zone/scope id of the endpoint (`kind ==
     /// 0` local, else peer) of a socket this program owns (`0` = none), or `-1`
-    /// when not owned. Panics on a closed/stale handle gate-OFF, like `endpoint`.
+    /// when not owned (a closed or stale handle, in both gates).
     pub fn endpoint_scope(handle_bits: u64, kind: i64) i64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_endpoint_scope(
@@ -8997,7 +9018,7 @@ pub const SocketRuntime = struct {
                 kind,
             );
         } else {
-            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
+            const address = gateOffOwnedEndpoint(handle_bits, kind) orelse return -1;
             return socket_io.endpointScopeValue(address);
         }
     }
@@ -9007,8 +9028,8 @@ pub const SocketRuntime = struct {
     /// this program owns, as a fresh transient String — empty for a non-Unix or
     /// unnamed endpoint (→ `:unavailable`). A `sun_path` is a byte string, not a
     /// packable integer, so it rides the recv byte channel exactly as a datagram
-    /// chunk does (the same per-process/gate-OFF recv arena + lifetime). Panics
-    /// on a closed/stale handle gate-OFF (the single-owner discipline).
+    /// chunk does (the same per-process/gate-OFF recv arena + lifetime). A
+    /// closed or stale handle is not owned and reads as empty in both gates.
     pub fn endpoint_unix_path(handle_bits: u64, kind: i64) []const u8 {
         if (comptime runtime_concurrency_active) {
             var chunk_ptr: ?[*]const u8 = null;
@@ -9021,7 +9042,7 @@ pub const SocketRuntime = struct {
             if (len <= 0) return &.{};
             return chunk_ptr.?[0..@intCast(len)];
         } else {
-            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
+            const address = gateOffOwnedEndpoint(handle_bits, kind) orelse return &.{};
             return gateOffSurfaceUnixPath(socket_io.endpointUnixPath(&address));
         }
     }

@@ -3905,9 +3905,12 @@ export fn zap_socket_send(
 /// Half-close the socket (`Socket.shutdown`): `how` is `0` read / `1` write /
 /// `2` both. Runs inline (a fast leaf syscall, not a blocking wait). Returns
 /// `0` on success, `-1` when the caller does not own the handle, or a positive
-/// `Reason` code on failure. Does NOT recycle the domain slot — the handle
-/// stays valid after `shutdown(:write)` for the graceful handshake.
-export fn zap_socket_shutdown(process: *anyopaque, handle_bits: u64, how: i32) callconv(.c) i64 {
+/// `Reason` code on failure. `how` crosses the C ABI as the caller's
+/// unnarrowed Zap `i64`; `socket_io.shutdownFd` judges it over the whole
+/// domain (any value outside `0..2` is `invalid_argument`). Does NOT recycle
+/// the domain slot — the handle stays valid after `shutdown(:write)` for the
+/// graceful handshake.
+export fn zap_socket_shutdown(process: *anyopaque, handle_bits: u64, how: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return -1;
     const fd = runtime_state.socket_domain.fd(concurrency.SocketHandle.fromBits(handle_bits)) orelse
@@ -4397,7 +4400,10 @@ export fn zap_socket_tls_server_upgrade(
 /// unsupported option → `invalid_argument`), or `-1` when the caller does not
 /// own the handle — which `lib/socket.zap` turns into a typed `SocketError`
 /// (NOT a panic: configuring a stale handle is a recoverable caller error).
-export fn zap_socket_set_option(process: *anyopaque, handle_bits: u64, option_code: i32, value: i64) callconv(.c) i64 {
+/// `option_code` crosses the C ABI as the caller's unnarrowed Zap `i64`;
+/// `socket_io.optionFromCode` judges it over the whole domain (any code that
+/// names no option is `invalid_argument`).
+export fn zap_socket_set_option(process: *anyopaque, handle_bits: u64, option_code: i64, value: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return -1;
     const fd = runtime_state.socket_domain.fd(concurrency.SocketHandle.fromBits(handle_bits)) orelse
@@ -4414,8 +4420,10 @@ export fn zap_socket_set_option(process: *anyopaque, handle_bits: u64, option_co
 /// Returns the decoded option value on success (the int for the int/bool
 /// options; milliseconds for `linger`), or `-1` when the caller does not own
 /// the handle, the option code is out of range, or the `getsockopt` failed.
-/// Ownership-gated; inline (a fast leaf syscall).
-export fn zap_socket_get_option(process: *anyopaque, handle_bits: u64, option_code: i32) callconv(.c) i64 {
+/// Ownership-gated; inline (a fast leaf syscall). `option_code` crosses the C
+/// ABI as the caller's unnarrowed Zap `i64`, judged by
+/// `socket_io.optionFromCode` over the whole domain.
+export fn zap_socket_get_option(process: *anyopaque, handle_bits: u64, option_code: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return -1;
     const fd = runtime_state.socket_domain.fd(concurrency.SocketHandle.fromBits(handle_bits)) orelse

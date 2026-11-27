@@ -8,7 +8,9 @@
   generation-validated token into the runtime's socket domain, NOT a raw fd. A
   datagram socket travels between processes only by `Process.send_move`, and
   using a closed/stale handle **panics loudly** (the generation check makes it
-  memory-safe, never corrupting).
+  memory-safe, never corrupting). The endpoint reads (`local_address`,
+  `local_port`, `peer_address`) are the exception: they report a closed or
+  stale handle as `:unavailable`.
 
   Datagrams differ from streams in three ways the type surface makes explicit:
 
@@ -323,7 +325,7 @@ pub struct Socket.Datagram {
 
   @doc = """
     Returns the LOCAL (bound) `Socket.Address` of the datagram socket via
-    `getsockname`. Panics on a stale handle.
+    `getsockname`, or `:unavailable` for a closed or stale handle.
 
     ## Examples
 
@@ -342,7 +344,8 @@ pub struct Socket.Datagram {
     OS auto-assigned to a `connect`ed datagram socket (a thin read of
     `local_address(socket).port`, so it is correct for BOTH bound and connected
     sockets, unlike the domain-slot bound port which is `0` for a connected
-    socket). Panics on a stale handle. `0` for a Unix datagram socket (no port).
+    socket). `0` for a Unix datagram socket (no port) and for a closed or stale
+    handle.
 
     ## Examples
 
@@ -358,8 +361,8 @@ pub struct Socket.Datagram {
 
   @doc = """
     Returns the REMOTE (connected peer) `Socket.Address` of a CONNECTED datagram
-    socket via `getpeername`, or `:unavailable` for an unconnected socket. Panics
-    on a stale handle.
+    socket via `getpeername`, or `:unavailable` for an unconnected socket or a
+    closed or stale handle.
 
     ## Examples
 

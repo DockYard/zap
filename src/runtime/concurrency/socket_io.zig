@@ -1018,11 +1018,15 @@ pub const SocketOption = enum(i32) {
     linger = 7,
 };
 
-/// Validate a raw option code (from `lib/socket/options.zap`) into a
-/// `SocketOption`, returning `null` for an out-of-range code so the caller can
-/// surface `.invalid_argument` instead of an illegal `@enumFromInt`. The codes
-/// are compiler-trusted (emitted by the stdlib, never remote), but validating
-/// keeps a future ABI skew a typed failure rather than undefined behavior.
+/// Validate a raw option code into a `SocketOption`, returning `null` for a
+/// code that names no option so the caller can surface its refusal
+/// (`set_option` → `.invalid_argument`, `get_option` → `-1`) instead of an
+/// illegal `@enumFromInt`. The code is the caller's unnarrowed Zap `i64` (any
+/// value reaches it through the public `Socket.get_option`), and this is the
+/// ONE place it is judged, over the whole `i64` domain, for both gates
+/// (`abi.zig` `zap_socket_set_option`/`zap_socket_get_option` and the
+/// `runtime.zig` gate-OFF `set_option`/`get_option`). So no code can trap, and
+/// none can be truncated onto a real option.
 pub fn optionFromCode(code: i64) ?SocketOption {
     if (code < 0) return null;
     inline for (@typeInfo(SocketOption).@"enum".fields) |field| {
@@ -1533,16 +1537,22 @@ fn sendImplPosix(fd: Fd, bytes: []const u8, all: bool, timeout_ms: i64, kill_fla
 }
 
 /// Half-close (`Socket.shutdown`): `how` is `0` = read, `1` = write, `2` =
-/// both. Does NOT recycle the domain slot — the handle stays valid after
-/// `shutdown(:write)` so the graceful-close handshake (write EOF, keep
-/// reading the peer's remaining bytes to its EOF) works.
-pub fn shutdownFd(fd: Fd, how: i32) Reason {
+/// both. `how` is the caller's unnarrowed Zap `i64`, and this is the ONE place
+/// it is judged, over the whole `i64` domain, for both gates (`abi.zig`
+/// `zap_socket_shutdown` and the `runtime.zig` gate-OFF `shutdown`): every
+/// other value is refused with `.invalid_argument` and shuts nothing down, so
+/// no direction can trap or be truncated onto a real one. Does NOT recycle the
+/// domain slot — the handle stays valid after `shutdown(:write)` so the
+/// graceful-close handshake (write EOF, keep reading the peer's remaining
+/// bytes to its EOF) works.
+pub fn shutdownFd(fd: Fd, how: i64) Reason {
     const the_io = io();
     const handle = fdFromBits(fd);
     const how_enum: net.ShutdownHow = switch (how) {
         0 => .recv,
         1 => .send,
-        else => .both,
+        2 => .both,
+        else => return .invalid_argument,
     };
     the_io.vtable.netShutdown(the_io.userdata, handle, how_enum) catch |err|
         return mapShutdownError(err);
@@ -5740,10 +5750,14 @@ test "socket_io: shutdownFd takes the whole i64 direction domain, refusing every
         try testing.expectEqual(Reason.invalid_argument, shutdownFd(client.fd, refused_direction));
     }
 
-    // The documented directions still apply.
+    // The documented directions still apply, each on a fresh connection (a
+    // repeated half-close of one socket is the OS's business, not the domain's).
     var admitted_direction: i64 = 0;
     while (admitted_direction <= 2) : (admitted_direction += 1) {
-        try testing.expectEqual(Reason.ok, shutdownFd(client.fd, admitted_direction));
+        const admitted_client = connectIp4(.{ 127, 0, 0, 1 }, listener.bound_port, 5000, null);
+        try testing.expectEqual(Reason.ok, admitted_client.reason);
+        defer closeFd(admitted_client.fd);
+        try testing.expectEqual(Reason.ok, shutdownFd(admitted_client.fd, admitted_direction));
     }
 }
 

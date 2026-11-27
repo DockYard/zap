@@ -8,7 +8,9 @@
   processes reading one fd is a data race the model forbids, so a socket
   travels between processes only by `Process.send_move` (S1/S3) — never a
   plain copy — and using a closed or stale handle **panics loudly** (the
-  generation check makes it memory-safe, never corrupting).
+  generation check makes it memory-safe, never corrupting). The endpoint reads
+  (`local_address`, `peer_address`, `peer_port`) are the exception: they report
+  a closed or stale handle as `:unavailable`.
 
   Sockets work in BOTH concurrent (gate-ON) and plain-script (gate-OFF)
   programs: an HTTP-client script needs no `spawn`. Under the hood a blocking
@@ -698,8 +700,8 @@ pub struct Socket {
     source port of an outbound connection). An IPv4 connection yields an `:ip4`
     address; a connection that won over IPv6 (a `connect_host` Happy-Eyeballs
     race) yields a real `:ip6` address; a Unix-domain (`:unix`) connection yields
-    the bound socket `path`; `:unavailable` only when the socket is genuinely
-    unbound/unnamed. Panics on a stale handle.
+    the bound socket `path`; `:unavailable` when the socket is genuinely
+    unbound/unnamed, or when `socket` is a closed or stale handle.
 
     ## Examples
 
@@ -717,8 +719,8 @@ pub struct Socket {
     `getpeername` — an `:ip4` address for an IPv4 connection, a real `:ip6`
     address for one that won over IPv6 (a `connect_host` Happy-Eyeballs race),
     a Unix-domain (`:unix`) peer's socket `path` (e.g. the listener's bound path
-    a client connected to), or `:unavailable` only when genuinely unconnected/
-    unnamed. Panics on a stale handle.
+    a client connected to), or `:unavailable` when genuinely unconnected/
+    unnamed, or when `socket` is a closed or stale handle.
 
     ## Examples
 
@@ -732,9 +734,10 @@ pub struct Socket {
   }
 
   @doc = """
-    Resolves the endpoint (`which` `0` = local/`getsockname`, `1` = peer/
-    `getpeername`) of a socket handle into a `Socket.Address` — a thin delegate to
-    the shared `Socket.Address.of_handle` decoder (the single decode point stream
+    Resolves the endpoint (`which` `0` = local/`getsockname`; `1`, and every
+    other non-zero `which`, = peer/`getpeername`) of a socket handle into a
+    `Socket.Address` — a thin delegate to the shared `Socket.Address.of_handle`
+    decoder (the single decode point stream
     `Socket` and `Socket.Datagram` both route through). The v4 fast path is
     BYTE-IDENTICAL to the packed decode; a v6 endpoint reconstructs from the four
     32-bit address words; a `:unix` endpoint surfaces its `sun_path`
@@ -751,8 +754,8 @@ pub struct Socket {
   @doc = """
     Returns the REMOTE (peer) port of a connected data `Socket` — the port on
     the far end of the connection (the symmetric companion to `local_port`, a
-    thin read of `peer_address(socket).port`). Panics on a closed or stale
-    handle.
+    thin read of `peer_address(socket).port`). A closed or stale handle reads
+    as the `:unavailable` address's port, `0`.
 
     ## Examples
 
