@@ -25446,6 +25446,14 @@ fn enterStructScope(checker: *TypeChecker, owner: *const ast.StructDecl) void {
     ) orelse owner.meta.scope_id;
 }
 
+/// Mark the parsed function `name` as compiler-generated, as desugar does
+/// for the `__for_N` comprehension helpers it mints: a source declaration of
+/// a reserved name is rejected by the collector.
+fn markFunctionDeclCompilerGeneratedForTest(interner: *ast.StringInterner, program: *const ast.Program, name: []const u8) void {
+    const found = findStructFunction(interner, program, name).?;
+    @constCast(found.decl).origin = .compiler_generated;
+}
+
 fn markFunctionDeclSyntheticForTest(graph: *const scope_mod.ScopeGraph, decl: *const ast.FunctionDecl) void {
     const synthetic_span = testNodeMeta().span;
     const mutable_decl = @constCast(decl);
@@ -25482,6 +25490,7 @@ test "eager synthetic helper return resolution populates unknown return type" {
     var parser = try Parser.init(alloc, source);
     defer parser.deinit();
     const program = try parser.parseProgram();
+    markFunctionDeclCompilerGeneratedForTest(parser.interner, &program, "__for_0");
 
     var collector = try Collector.init(alloc, parser.interner, null);
     defer collector.deinit();
@@ -25527,6 +25536,7 @@ test "eager synthetic helper return resolution propagates checkFunctionDecl fail
     var parser = try Parser.init(alloc, source);
     defer parser.deinit();
     const program = try parser.parseProgram();
+    markFunctionDeclCompilerGeneratedForTest(parser.interner, &program, "__for_0");
 
     var collector = try Collector.init(alloc, parser.interner, null);
     defer collector.deinit();
