@@ -31633,6 +31633,12 @@ const Cd22TestTree = struct {
     right: ?*const Cd22TestTree,
 };
 
+/// A recursive struct holding a float, so a chain can carry NaN.
+const Cd22TestFloatLinkedNode = struct {
+    weight: f64,
+    next: ?*const Cd22TestFloatLinkedNode,
+};
+
 fn cd22TestLinkChain(nodes: []Cd22TestLinkedNode) void {
     for (nodes, 0..) |*node, index| {
         node.* = .{
@@ -31717,6 +31723,43 @@ test "CD-22 valuesEqual walks mutually recursive and branching boxes by contents
     try std.testing.expectEqual(valueHashSeeded(17, left_root), valueHashSeeded(17, right_root));
     right_left_leaf.value = 9;
     try std.testing.expect(!valuesEqual(left_root, right_root));
+}
+
+test "CD-22 valuesEqual of boxes holding NaN does not depend on box identity" {
+    // IEEE `==` makes NaN unequal to itself, so a struct holding NaN is
+    // unequal to every struct, itself included. A box address is
+    // representation, so the SAME box must answer what an independently
+    // built copy answers (Memory.Tracking clones on share where the default
+    // manager shares one box).
+    // The nodes live in mutable arrays so every node has its own address:
+    // identical comptime-known constants may be interned at one address.
+    const nan = std.math.nan(f64);
+    var left_nodes: [2]Cd22TestFloatLinkedNode = undefined;
+    var right_nodes: [2]Cd22TestFloatLinkedNode = undefined;
+    var shared_tail_heads: [1]Cd22TestFloatLinkedNode = undefined;
+    var ordinary_nodes: [2]Cd22TestFloatLinkedNode = undefined;
+    left_nodes[1] = .{ .weight = nan, .next = null };
+    left_nodes[0] = .{ .weight = 1.5, .next = &left_nodes[1] };
+    right_nodes[1] = .{ .weight = nan, .next = null };
+    right_nodes[0] = .{ .weight = 1.5, .next = &right_nodes[1] };
+    // A head of its own sharing the left chain's tail box, which holds NaN.
+    shared_tail_heads[0] = .{ .weight = 1.5, .next = &left_nodes[1] };
+    ordinary_nodes[1] = .{ .weight = 2.5, .next = null };
+    ordinary_nodes[0] = .{ .weight = 1.5, .next = &ordinary_nodes[1] };
+    const left: *const Cd22TestFloatLinkedNode = &left_nodes[0];
+    const right: *const Cd22TestFloatLinkedNode = &right_nodes[0];
+    const ordinary: *const Cd22TestFloatLinkedNode = &ordinary_nodes[0];
+
+    // An independently built copy: unequal by value and by box.
+    try std.testing.expect(!valuesEqual(left_nodes[0], right_nodes[0]));
+    try std.testing.expect(!valuesEqual(left, right));
+    // The same value: unequal by value, and so by box as well.
+    try std.testing.expect(!valuesEqual(left_nodes[0], left_nodes[0]));
+    try std.testing.expect(!valuesEqual(left, left));
+    // Two heads sharing one tail box that holds NaN.
+    try std.testing.expect(!valuesEqual(left, &shared_tail_heads[0]));
+
+    try std.testing.expect(valuesEqual(ordinary, ordinary));
 }
 
 test "CD-22 valuesEqual keeps identity for function and opaque pointers" {

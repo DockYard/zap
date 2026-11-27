@@ -23,6 +23,12 @@ pub struct LinkedNode {
   next :: LinkedNode | nil
 }
 
+## A recursive struct whose nodes hold a float, so a chain can carry NaN.
+pub struct FloatLinkedNode {
+  weight :: f64
+  next :: FloatLinkedNode | nil
+}
+
 ## Two structs that reach each other through a non-self field —
 ## the SCC-aware storage analyzer must give BOTH fields
 ## `FieldStorage.indirect` so neither lays out inline. Without
@@ -614,6 +620,59 @@ pub struct StructTest {
       assert(cycle_eq(build_cycle_ending_in(6), build_cycle_ending_in(6)) == :same)
       assert(cycle_eq(build_cycle_ending_in(6), build_cycle_ending_in(7)) == :different)
     }
+  }
+
+  ## `==` on floats is IEEE equality, so NaN is unequal to itself, and a
+  ## struct holding NaN is unequal to every struct, itself included. A
+  ## recursive struct's box address is representation, not value: sharing
+  ## a chain (`y = x`) must answer exactly what an independently built
+  ## copy answers, under every memory manager (Memory.Tracking clones on
+  ## share, the default manager shares the box).
+  describe("== on recursive structs holding NaN does not depend on box identity") {
+    test("a shared chain holding NaN is unequal to itself, like an independent copy") {
+      x = build_float_chain_ending_in(nan())
+      y = x
+      assert(float_chain_eq(x, y) == :different)
+      assert(float_chain_eq(x, build_float_chain_ending_in(nan())) == :different)
+    }
+
+    test("a shared chain holding NaN is not equal under !=") {
+      x = build_float_chain_ending_in(nan())
+      y = x
+      assert(float_chain_neq(x, y) == :different)
+    }
+
+    test("two chains sharing a tail that holds NaN are unequal") {
+      tail = %FloatLinkedNode{weight: nan(), next: nil}
+      left = %FloatLinkedNode{weight: 1.5, next: tail}
+      right = %FloatLinkedNode{weight: 1.5, next: tail}
+      assert(float_chain_eq(left, right) == :different)
+    }
+
+    test("a shared chain of ordinary floats is equal to itself") {
+      x = build_float_chain_ending_in(4.5)
+      y = x
+      assert(float_chain_eq(x, y) == :same)
+      assert(float_chain_eq(x, build_float_chain_ending_in(4.5)) == :same)
+    }
+  }
+
+  fn nan() -> f64 {
+    :zig.Float.parse("nan")
+  }
+
+  fn build_float_chain_ending_in(last_weight :: f64) -> FloatLinkedNode {
+    a = %FloatLinkedNode{weight: last_weight, next: nil}
+    b = %FloatLinkedNode{weight: 3.5, next: a}
+    %FloatLinkedNode{weight: 2.5, next: b}
+  }
+
+  fn float_chain_eq(left :: FloatLinkedNode, right :: FloatLinkedNode) -> Atom {
+    if left == right { :same } else { :different }
+  }
+
+  fn float_chain_neq(left :: FloatLinkedNode, right :: FloatLinkedNode) -> Atom {
+    if left != right { :different } else { :same }
   }
 
   fn build_chain_ending_in(last_value :: i64) -> LinkedNode {

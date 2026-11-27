@@ -5666,6 +5666,42 @@ test "socket_io: endpoint v6 word extractor packs an arbitrary address in networ
     try testing.expectEqual(@as(i64, -1), endpointV6Word(SocketEndpoint.none, 0));
 }
 
+test "socket_io: endpointOfKind reads the local endpoint for kind 0 and the peer for every other i64" {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const listener = listenIp4(.{ 127, 0, 0, 1 }, 0, 8);
+    try testing.expectEqual(Reason.ok, listener.reason);
+    defer closeFd(listener.fd);
+    const client = connectIp4(.{ 127, 0, 0, 1 }, listener.bound_port, 5000, null);
+    try testing.expectEqual(Reason.ok, client.reason);
+    defer closeFd(client.fd);
+
+    // The client's own port is ephemeral and its peer is the listener, so the
+    // two sides are distinguishable by port.
+    const local = localAddress(client.fd);
+    const peer = peerAddress(client.fd);
+    try testing.expectEqual(listener.bound_port, peer.port);
+    try testing.expect(local.port != peer.port);
+
+    try testing.expectEqual(local.port, endpointOfKind(client.fd, 0).port);
+
+    // Every non-zero kind is the peer, judged on its ORIGINAL i64 value: 2^32
+    // (which a 32-bit narrowing truncates to 0, the local side), the values
+    // just past the i32 range, and the i64 extremes. None may trap.
+    const peer_kinds = [_]i64{
+        1,
+        -1,
+        1 << 32,
+        @as(i64, std.math.maxInt(i32)) + 1,
+        @as(i64, std.math.minInt(i32)) - 1,
+        std.math.minInt(i64),
+        std.math.maxInt(i64),
+    };
+    for (peer_kinds) |peer_kind| {
+        try testing.expectEqual(peer.port, endpointOfKind(client.fd, peer_kind).port);
+    }
+}
+
 test "socket_io: endpointV6Word takes the whole i64 index domain, reading words 0..3 and refusing every other index with -1" {
     const endpoint = SocketEndpoint{
         .family = .ip6,
