@@ -11337,7 +11337,7 @@ fn dumpStream(stream: []const ir.Instruction, indent: usize) void {
             .tuple_init => |ti| std.debug.print(" dest={d}", .{ti.dest}),
             .list_init => |li| std.debug.print(" dest={d}", .{li.dest}),
             .list_cons => |lc| std.debug.print(" dest={d} head={d} tail={d}", .{ lc.dest, lc.head, lc.tail }),
-            .optional_dispatch => |od| std.debug.print(" scrutinee_param={d} payload_local={d}", .{ od.scrutinee_param, od.payload_local }),
+            .optional_dispatch => |od| std.debug.print(" scrutinee_param={d}", .{od.scrutinee_param}),
             .struct_init => |si| {
                 std.debug.print(" dest={d} type={s} fields=[", .{ si.dest, si.type_name });
                 for (si.fields, 0..) |f, fi| {

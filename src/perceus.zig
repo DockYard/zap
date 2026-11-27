@@ -175,6 +175,17 @@ fn deinitConstructionSiteList(
     construction_sites.deinit(allocator);
 }
 
+/// The local an `optional_dispatch`'s payload branch binds the unwrapped
+/// payload to: the dest of the branch's first `param_get` of the
+/// dispatched parameter (see `ir.OptionalDispatch`), or null when the
+/// branch never reads it.
+fn optionalDispatchPayloadLocal(od: ir.OptionalDispatch) ?ir.LocalId {
+    for (od.struct_instrs) |instr| {
+        if (instr == .param_get and instr.param_get.index == od.scrutinee_param) return instr.param_get.dest;
+    }
+    return null;
+}
+
 /// Complete results from the Perceus analysis pass.
 pub const AnalysisResult = struct {
     reuse_pairs: []const lattice.ReusePair,
@@ -526,7 +537,9 @@ pub const PerceusAnalyzer = struct {
                 // than the optional parameter itself: drop emission
                 // operates on the boxed pointer (`*const T`) inside
                 // the struct branch, where the value is live and the
-                // type is concrete.
+                // type is concrete. The struct branch's own `param_get`
+                // of the dispatched parameter defines that local.
+                const payload_local = optionalDispatchPayloadLocal(od) orelse return;
                 const type_info = TypeInfo{
                     .name = null,
                     .kind = .struct_type,
@@ -538,7 +551,7 @@ pub const PerceusAnalyzer = struct {
                     block_label,
                     path_snapshot,
                     instr_index,
-                    od.payload_local,
+                    payload_local,
                     type_info,
                     match_id,
                     .optional_dispatch,
@@ -1166,9 +1179,10 @@ pub const PerceusAnalyzer = struct {
             .optional_dispatch => |od| {
                 // Optional-dispatch struct branch: emit a single drop
                 // specialization whose field_drop targets the boxed
-                // payload local. With the recursive-type boxing ABI,
-                // payload_local holds `*const T` — the source-Arc
-                // pointer — so `releaseAny(alloc, payload_local)`
+                // payload local (the deconstruction site's scrutinee,
+                // `optionalDispatchPayloadLocal`). With the recursive-type
+                // boxing ABI, the payload local holds `*const T` — the
+                // source-Arc pointer — so `releaseAny(alloc, payload)`
                 // performs a real deep release of the entire
                 // substructure.
                 //
@@ -1180,14 +1194,14 @@ pub const PerceusAnalyzer = struct {
                 //     a value, not a `*const T` Arc pointer, and
                 //     `releaseAny` would reject it at comptime.
                 //   * The function returns the payload itself
-                //     (`struct_result == payload_local`): ownership
+                //     (`struct_result` is the payload local): ownership
                 //     transfers to the caller, and a release here
                 //     would free what the caller still owns.
                 if (od.scrutinee_param >= func.params.len) return;
                 const param_type = func.params[od.scrutinee_param].type_expr;
                 if (!self.paramTypeRequiresArcDrop(param_type)) return;
                 if (od.struct_result) |sr| {
-                    if (sr == od.payload_local) return;
+                    if (sr == decon.scrutinee) return;
                 }
                 const destructive = try self.isDestructiveOptionalDispatch(&od, func);
                 if (destructive) {
@@ -1199,7 +1213,7 @@ pub const PerceusAnalyzer = struct {
                     .field_name = "__optional_payload",
                     .field_index = 0,
                     .needs_recursive_drop = true,
-                    .local = od.payload_local,
+                    .local = decon.scrutinee,
                     .kind = if (destructive) .shallow else .deep,
                 };
                 const insertion_path = try self.allocator.dupe(lattice.StreamStep, decon.path);
@@ -2040,7 +2054,6 @@ const DestructiveOptionalDispatchFixture = struct {
         };
         self.optional_dispatch = .{
             .scrutinee_param = 0,
-            .payload_local = 1,
             .nil_instrs = &.{},
             .nil_result = null,
             .struct_instrs = &self.struct_instrs,
@@ -2066,7 +2079,7 @@ const DestructiveOptionalDispatchFixture = struct {
             .block = 0,
             .path = &.{},
             .instr_index = 0,
-            .scrutinee = self.optional_dispatch.payload_local,
+            .scrutinee = 1,
             .scrutinee_type = .{ .name = "Tree", .kind = .struct_type, .num_fields = 1 },
             .match_site_id = 0,
             .match_kind = .optional_dispatch,

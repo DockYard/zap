@@ -1872,7 +1872,6 @@ test "arc_verifier: recurses into optional_dispatch arms" {
     const instrs = [_]ir.Instruction{
         .{ .optional_dispatch = .{
             .scrutinee_param = 0,
-            .payload_local = 1,
             .nil_instrs = &.{},
             .nil_result = null,
             .struct_instrs = &arm_instrs,

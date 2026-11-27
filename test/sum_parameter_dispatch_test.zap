@@ -1,0 +1,330 @@
+@doc = """
+  A function whose clauses take `nil` or values of one type at a
+  parameter, or one struct type per clause, runs the first clause whose
+  patterns and guard accept the arguments -- every clause counts, a
+  pattern inside a clause is checked, and a clause's bindings see the
+  value at its own type. A `~>` step into such a function reaches the
+  catch basin when no clause matches.
+  """
+
+pub struct SumParameterDispatchTest {
+  use Zest.Case
+
+  # The arguments are `i64 | nil` values (`maybe_number`): a bare integer
+  # literal passed to an `i64 | nil` parameter fails to compile for a
+  # separate reason -- the backend lowers an optional parameter whose
+  # payload is not a struct to `anytype` -- recorded as its own repro.
+  describe("a parameter taking nil or values of one type") {
+    test("checks a literal clause beside the binding clause") {
+      assert(seven_or_other(nil) == "none")
+      assert(seven_or_other(maybe_number(7)) == "seven")
+      assert(seven_or_other(maybe_number(8)) == "other")
+    }
+
+    test("checks a guarded clause") {
+      assert(seven_or_positive(nil) == "none")
+      assert(seven_or_positive(maybe_number(7)) == "seven")
+      assert(seven_or_positive(maybe_number(8)) == "positive")
+    }
+
+    test("gives a binding clause the unwrapped value") {
+      assert(bumped(nil) == 0)
+      assert(bumped(maybe_number(41)) == 42)
+      assert(bumped(maybe_number(1)) == 2)
+    }
+
+    test("reaches the catch basin when no clause matches") {
+      assert(try_seven_or_positive(maybe_number(8)) == "positive")
+      assert(try_seven_or_positive(maybe_number(-1)) == "basin")
+      assert(try_seven_or_positive(nil) == "none")
+    }
+  }
+
+  describe("one struct type per clause") {
+    test("binds each clause's own fields") {
+      assert(tree_weight(%SumParameterDispatchTest.Leaf{weight: 3}) == 3)
+      assert(tree_weight(%SumParameterDispatchTest.Node{value: 5}) == 50)
+    }
+
+    test("checks a literal field inside a struct pattern") {
+      assert(zero_leaf_or_node(%SumParameterDispatchTest.Leaf{weight: 0}) == 1)
+      assert(zero_leaf_or_node(%SumParameterDispatchTest.Node{value: 0}) == 100)
+      assert(zero_leaf_or_node(%SumParameterDispatchTest.Node{value: 7}) == 107)
+    }
+
+    test("reaches the catch basin when no clause matches") {
+      assert(try_zero_leaf_or_node(%SumParameterDispatchTest.Leaf{weight: 0}) == 1)
+      assert(try_zero_leaf_or_node(%SumParameterDispatchTest.Leaf{weight: 5}) == -1)
+    }
+
+    test("checks a guard and several clauses of one struct type") {
+      assert(weight_class(%SumParameterDispatchTest.Leaf{weight: 0}) == "empty")
+      assert(weight_class(%SumParameterDispatchTest.Leaf{weight: 20}) == "heavy")
+      assert(weight_class(%SumParameterDispatchTest.Leaf{weight: 5}) == "light")
+      assert(weight_class(%SumParameterDispatchTest.Node{value: 1}) == "node")
+    }
+  }
+
+  describe("patterns beside the sum parameter") {
+    test("checks a pattern on another parameter") {
+      assert(scaled_or_none(nil, 3) == 0)
+      assert(scaled_or_none(maybe_number(5), 0) == 5)
+      assert(scaled_or_none(maybe_number(5), 3) == 15)
+    }
+
+    test("checks a guarded nil clause") {
+      assert(guarded_nil(nil, true) == "nil-on")
+      assert(guarded_nil(nil, false) == "nil-off")
+      assert(guarded_nil(maybe_number(3), false) == "value")
+    }
+
+    test("binds a nil-typed parameter to nil") {
+      assert(nil_label(nil, :plain) == nil)
+      assert(label_text(nil_label(nil, :bold)) == "styled")
+      assert(label_text(nil_label(maybe_number(1), :plain)) == "value")
+    }
+  }
+
+  describe("an owned payload is released on every exit") {
+    # `assert_no_leaks` observes the releases under `Memory.Tracking`; it is a
+    # documented no-op under the refcounted `Memory.ARC` corpus manager.
+    test("an optional payload, on a clause's return and on the catch basin") {
+      assert_no_leaks {
+        assert(item_count(maybe_items(3)) == 3)
+        assert(item_count(maybe_items(0)) == -100)
+        assert(item_count(nil) == 0)
+        assert(try_item_count(maybe_items(1)) == -1)
+        assert(try_item_count(maybe_items(2)) == 2)
+      }
+    }
+
+    test("an optional payload, through self-recursion") {
+      assert_no_leaks {
+        assert(link_count(make_links(3), 0) == 3)
+        assert(link_count(nil, 0) == 0)
+      }
+    }
+
+    test("an optional payload, borrowed by two calls") {
+      assert_no_leaks {
+        links = make_links(2)
+        assert(link_count(links, 0) == 2)
+        assert(link_count(links, 0) == 2)
+      }
+    }
+
+    test("a union payload, on a clause's return and on the catch basin") {
+      assert_no_leaks {
+        assert(stock(make_bag(3)) == 3)
+        assert(stock(make_bag(0)) == 0)
+        assert(stock(make_shelf()) == 2)
+        assert(try_stock(make_bag(1)) == -1)
+        assert(try_stock(make_bag(2)) == 2)
+      }
+    }
+  }
+
+  fn maybe_number(value :: i64) -> i64 | nil {
+    value
+  }
+
+  fn seven_or_other(nil) -> String {
+    "none"
+  }
+
+  fn seven_or_other(7 :: i64) -> String {
+    "seven"
+  }
+
+  fn seven_or_other(_other :: i64) -> String {
+    "other"
+  }
+
+  fn seven_or_positive(nil) -> String {
+    "none"
+  }
+
+  fn seven_or_positive(7 :: i64) -> String {
+    "seven"
+  }
+
+  fn seven_or_positive(value :: i64) -> String if value > 0 {
+    "positive"
+  }
+
+  fn try_seven_or_positive(value :: i64 | nil) -> String {
+    value
+    |> seven_or_positive()
+    ~> {
+      _ -> "basin"
+    }
+  }
+
+  fn bumped(nil) -> i64 {
+    0
+  }
+
+  fn bumped(value :: i64) -> i64 {
+    value + 1
+  }
+
+  fn tree_weight(%SumParameterDispatchTest.Leaf{weight: weight} :: SumParameterDispatchTest.Leaf) -> i64 {
+    weight
+  }
+
+  fn tree_weight(%SumParameterDispatchTest.Node{value: value} :: SumParameterDispatchTest.Node) -> i64 {
+    value * 10
+  }
+
+  fn zero_leaf_or_node(%SumParameterDispatchTest.Leaf{weight: 0} :: SumParameterDispatchTest.Leaf) -> i64 {
+    1
+  }
+
+  fn zero_leaf_or_node(%SumParameterDispatchTest.Node{value: value} :: SumParameterDispatchTest.Node) -> i64 {
+    value + 100
+  }
+
+  fn try_zero_leaf_or_node(leaf :: SumParameterDispatchTest.Leaf) -> i64 {
+    leaf
+    |> zero_leaf_or_node()
+    ~> {
+      _ -> -1
+    }
+  }
+
+  fn weight_class(%SumParameterDispatchTest.Leaf{weight: 0} :: SumParameterDispatchTest.Leaf) -> String {
+    "empty"
+  }
+
+  fn weight_class(leaf :: SumParameterDispatchTest.Leaf) -> String if leaf.weight > 10 {
+    "heavy"
+  }
+
+  fn weight_class(_leaf :: SumParameterDispatchTest.Leaf) -> String {
+    "light"
+  }
+
+  fn weight_class(_node :: SumParameterDispatchTest.Node) -> String {
+    "node"
+  }
+
+  fn scaled_or_none(nil, _factor :: i64) -> i64 {
+    0
+  }
+
+  fn scaled_or_none(value :: i64, 0 :: i64) -> i64 {
+    value
+  }
+
+  fn scaled_or_none(value :: i64, factor :: i64) -> i64 {
+    value * factor
+  }
+
+  fn guarded_nil(nil, flag :: Bool) -> String if flag {
+    "nil-on"
+  }
+
+  fn guarded_nil(nil, _flag :: Bool) -> String {
+    "nil-off"
+  }
+
+  fn guarded_nil(_value :: i64, _flag :: Bool) -> String {
+    "value"
+  }
+
+  fn nil_label(missing :: nil, :plain :: Atom) -> String | nil {
+    missing
+  }
+
+  fn nil_label(_missing :: nil, _style :: Atom) -> String | nil {
+    "styled"
+  }
+
+  fn label_text(nil) -> String {
+    "nil"
+  }
+
+  fn label_text(text :: String) -> String {
+    text
+  }
+
+  fn nil_label(_value :: i64, _style :: Atom) -> String | nil {
+    "value"
+  }
+
+  fn make_items(0 :: i64) -> [i64] {
+    []
+  }
+
+  fn make_items(count :: i64) -> [i64] {
+    [count | make_items(count - 1)]
+  }
+
+  fn maybe_items(count :: i64) -> [i64] | nil {
+    make_items(count)
+  }
+
+  fn item_count(nil) -> i64 {
+    0
+  }
+
+  fn item_count([] :: [i64]) -> i64 {
+    -100
+  }
+
+  fn item_count(items :: [i64]) -> i64 if List.length(items) > 1 {
+    List.length(items)
+  }
+
+  fn try_item_count(items :: [i64] | nil) -> i64 {
+    items
+    |> item_count()
+    ~> {
+      _ -> -1
+    }
+  }
+
+  fn make_links(0 :: i64) -> SumParameterDispatchTest.Link | nil {
+    nil
+  }
+
+  fn make_links(count :: i64) -> SumParameterDispatchTest.Link | nil {
+    %SumParameterDispatchTest.Link{value: count, next: make_links(count - 1)}
+  }
+
+  fn link_count(nil, count :: i64) -> i64 {
+    count
+  }
+
+  fn link_count(link :: SumParameterDispatchTest.Link, count :: i64) -> i64 {
+    link_count(link.next, count + 1)
+  }
+
+  fn make_bag(count :: i64) -> SumParameterDispatchTest.Bag {
+    %SumParameterDispatchTest.Bag{items: make_items(count)}
+  }
+
+  fn make_shelf() -> SumParameterDispatchTest.Shelf {
+    %SumParameterDispatchTest.Shelf{counts: %{apples: 3, pears: 4}}
+  }
+
+  fn stock(%SumParameterDispatchTest.Bag{items: []} :: SumParameterDispatchTest.Bag) -> i64 {
+    0
+  }
+
+  fn stock(bag :: SumParameterDispatchTest.Bag) -> i64 if List.length(bag.items) > 1 {
+    List.length(bag.items)
+  }
+
+  fn stock(shelf :: SumParameterDispatchTest.Shelf) -> i64 {
+    Map.size(shelf.counts)
+  }
+
+  fn try_stock(bag :: SumParameterDispatchTest.Bag) -> i64 {
+    bag
+    |> stock()
+    ~> {
+      _ -> -1
+    }
+  }
+}

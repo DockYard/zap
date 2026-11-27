@@ -545,14 +545,9 @@ const Walker = struct {
                     }
                 }
             },
-            .union_switch_return => |x| {
-                for (x.cases) |case| {
-                    for (case.field_bindings) |binding| {
-                        self.recordDef(binding.local_index, position, true);
-                    }
-                }
-            },
-            .optional_dispatch => |x| self.recordDef(x.payload_local, position, true),
+            // A `union_switch_return` case and an `optional_dispatch` branch
+            // define their narrowed parameter through a `param_get` inside
+            // the case, recorded above.
 
             // Everything else defers to the shared primary-dest helper and
             // is heap-possible (allocations, aggregate reads, merges,

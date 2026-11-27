@@ -549,7 +549,8 @@ const ParentLink = union(enum) {
     /// other return arm. (Phase D, Phase 6 redux plan §3.D.)
     optional_dispatch_nil: InstructionId,
     /// `optional_dispatch.struct_instrs` — body of the synthetic
-    /// `else { payload_local = param.?; ... }` branch. Same drop
+    /// payload branch, whose `param_get` of the dispatched parameter reads
+    /// the unwrapped payload. Same drop
     /// semantics as `optional_dispatch_nil`. (Phase D.)
     optional_dispatch_struct: InstructionId,
 };
@@ -5053,9 +5054,10 @@ pub fn collectUses(
         // interned `undef` value, not a Zap local.
         .typed_undef => {},
         .phi => |x| for (x.sources) |src| try buf.append(allocator, src.value),
-        // scrutinee_param is a param index (not a local); payload_local
-        // is a def; nested nil_instrs / struct_instrs are visited
-        // separately by the dataflow. The arm results (nil_result /
+        // scrutinee_param is a param index (not a local); each branch
+        // defines its own parameter local; nested nil_instrs /
+        // struct_instrs are visited separately by the dataflow. The arm
+        // results (nil_result /
         // struct_result) are appended by the shared `forEachArmResult`
         // walk above, so this opcode has no remaining direct-use local.
         .optional_dispatch => {},
@@ -5208,7 +5210,6 @@ pub fn collectDefs(instr: ir.Instruction) DefList {
         .typed_undef => |x| out.append(x.dest),
         .phi => |x| out.append(x.dest),
         .jump => |x| if (x.bind_dest) |d| out.append(d),
-        .optional_dispatch => |x| out.append(x.payload_local),
         else => {},
     }
     return out;

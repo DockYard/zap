@@ -2361,7 +2361,6 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
         },
         .optional_dispatch => |v| {
             hasher.update(std.mem.asBytes(&v.scrutinee_param));
-            hasher.update(std.mem.asBytes(&v.payload_local));
             for (v.nil_instrs) |nested| hashInstruction(hasher, nested);
             if (v.nil_result) |nr| hasher.update(std.mem.asBytes(&nr));
             for (v.struct_instrs) |nested| hashInstruction(hasher, nested);
@@ -4288,20 +4287,62 @@ pub const Interpreter = struct {
             else => false,
         };
 
-        const branch = if (is_nil) od.nil_instrs else od.struct_instrs;
-        const result_local = if (is_nil) od.nil_result else od.struct_result;
+        if (is_nil) return self.execDispatchBranch(od.nil_instrs, od.nil_result, frame);
 
-        if (!is_nil) {
-            // Bind the unwrapped payload so any read of the optional
-            // param via `param_get` resolves to the underlying value.
-            const payload = switch (scrutinee) {
-                .optional => |opt| if (opt.value) |p| p.* else CtValue.nil,
-                else => scrutinee,
-            };
-            frame.setLocal(od.payload_local, payload);
+        // The payload branch reads the parameter as the unwrapped payload.
+        const payload = switch (scrutinee) {
+            .optional => |opt| if (opt.value) |p| p.* else CtValue.nil,
+            else => scrutinee,
+        };
+        return self.execNarrowedDispatchBranch(od.scrutinee_param, payload, od.struct_instrs, od.struct_result, frame);
+    }
+
+    fn execUnionSwitchReturn(self: *Interpreter, usr: ir.UnionSwitchReturn, frame: *Frame) CtfeInterpretError!ExecResult {
+        const scrutinee = try self.readParam(frame, usr.scrutinee_param);
+        // A union value selects its case by variant; a bare struct (not
+        // wrapped in the union) by its type name. The case reads the
+        // parameter as the selected struct.
+        const selected: struct { tag: []const u8, payload: CtValue } = switch (scrutinee) {
+            .union_val => |uv| .{ .tag = uv.variant, .payload = uv.payload.* },
+            .struct_val => |sv| .{ .tag = sv.type_name, .payload = scrutinee },
+            else => {
+                try self.emitError(.type_error, "union_switch_return on non-union value");
+                return error.CtfeFailure;
+            },
+        };
+        for (usr.cases) |case| {
+            if (!std.mem.eql(u8, case.variant_name, selected.tag)) continue;
+            return self.execNarrowedDispatchBranch(usr.scrutinee_param, selected.payload, case.body_instrs, case.return_value, frame);
         }
+        try self.emitError(.match_failure, "no matching union variant");
+        return error.CtfeFailure;
+    }
 
-        for (branch, 0..) |instr, idx| {
+    /// Run one branch of a sum-parameter dispatch with parameter
+    /// `param_index` narrowed to `payload` (`Frame.narrowed_param`).
+    fn execNarrowedDispatchBranch(
+        self: *Interpreter,
+        param_index: u32,
+        payload: CtValue,
+        instrs: []const ir.Instruction,
+        result_local: ?ir.LocalId,
+        frame: *Frame,
+    ) CtfeInterpretError!ExecResult {
+        const saved_narrowed_param = frame.narrowed_param;
+        frame.narrowed_param = .{ .index = param_index, .value = payload };
+        defer frame.narrowed_param = saved_narrowed_param;
+        return self.execDispatchBranch(instrs, result_local, frame);
+    }
+
+    /// Run a dispatch branch's instructions; a branch that falls through
+    /// returns `result_local` (void when null).
+    fn execDispatchBranch(
+        self: *Interpreter,
+        instrs: []const ir.Instruction,
+        result_local: ?ir.LocalId,
+        frame: *Frame,
+    ) CtfeInterpretError!ExecResult {
+        for (instrs, 0..) |instr, idx| {
             self.setCurrentInstructionIndex(idx);
             const r = try self.execOneInstruction(instr, frame);
             switch (r) {
@@ -4312,79 +4353,6 @@ pub const Interpreter = struct {
             }
         }
         return .{ .returned = if (result_local) |rl| try self.readLocal(frame, rl) else .void };
-    }
-
-    fn execUnionSwitchReturn(self: *Interpreter, usr: ir.UnionSwitchReturn, frame: *Frame) CtfeInterpretError!ExecResult {
-        const scrutinee = try self.readParam(frame, usr.scrutinee_param);
-        switch (scrutinee) {
-            .union_val => |uv| {
-                for (usr.cases) |case| {
-                    if (std.mem.eql(u8, case.variant_name, uv.variant)) {
-                        // Bind fields to locals
-                        for (case.field_bindings) |binding| {
-                            const payload_struct = uv.payload.*;
-                            switch (payload_struct) {
-                                .struct_val => |sv| {
-                                    for (sv.fields) |field| {
-                                        if (std.mem.eql(u8, field.name, binding.field_name)) {
-                                            frame.setLocal(binding.local_index, field.value);
-                                            break;
-                                        }
-                                    }
-                                },
-                                else => frame.setLocal(binding.local_index, payload_struct),
-                            }
-                        }
-                        // Execute body
-                        for (case.body_instrs, 0..) |instr, idx| {
-                            self.setCurrentInstructionIndex(idx);
-                            const r = try self.execOneInstruction(instr, frame);
-                            switch (r) {
-                                .returned => |v| return .{ .returned = v },
-                                .continued => {},
-                                .broke => {},
-                                .jumped => |target| return .{ .jumped = target },
-                            }
-                        }
-                        return .{ .returned = if (case.return_value) |rv| try self.readLocal(frame, rv) else .void };
-                    }
-                }
-                try self.emitError(.match_failure, "no matching union variant");
-                return error.CtfeFailure;
-            },
-            .struct_val => |sv| {
-                // Direct struct dispatch (not a union wrapper)
-                for (usr.cases) |case| {
-                    if (std.mem.eql(u8, case.variant_name, sv.type_name)) {
-                        for (case.field_bindings) |binding| {
-                            for (sv.fields) |field| {
-                                if (std.mem.eql(u8, field.name, binding.field_name)) {
-                                    frame.setLocal(binding.local_index, field.value);
-                                    break;
-                                }
-                            }
-                        }
-                        for (case.body_instrs, 0..) |instr, idx| {
-                            self.setCurrentInstructionIndex(idx);
-                            const r = try self.execOneInstruction(instr, frame);
-                            switch (r) {
-                                .returned => |v| return .{ .returned = v },
-                                .continued => {},
-                                .broke => {},
-                                .jumped => |target| return .{ .jumped = target },
-                            }
-                        }
-                        return .{ .returned = if (case.return_value) |rv| try self.readLocal(frame, rv) else .void };
-                    }
-                }
-                try self.emitError(.match_failure, "no matching struct type");
-                return error.CtfeFailure;
-            },
-            else => {
-                try self.emitError(.type_error, "union_switch_return on non-union value");
-                return error.CtfeFailure;
-            },
-        }
     }
 
     fn execUnionSwitch(self: *Interpreter, us: ir.UnionSwitch, frame: *Frame) CtfeInterpretError!ExecResult {
@@ -6276,6 +6244,17 @@ pub const Frame = struct {
     captures: []const CtValue,
     current_block_label: ?ir.LabelId = null,
     predecessor_block_label: ?ir.LabelId = null,
+    /// The parameter a sum-parameter dispatch branch runs under, narrowed
+    /// to its payload: while an `optional_dispatch` payload branch or a
+    /// `union_switch_return` case runs, reading parameter `index` yields
+    /// `value` (the unwrapped `T` of `?T`, or the variant's struct), as the
+    /// compiled dispatch does (see `ir.OptionalDispatch`).
+    narrowed_param: ?NarrowedParam = null,
+
+    pub const NarrowedParam = struct {
+        index: u32,
+        value: CtValue,
+    };
 
     pub fn init(allocator: std.mem.Allocator, func: *const ir.Function, args: []const CtValue) !Frame {
         const local_count = if (func.local_count > 0) func.local_count else blk: {
@@ -6315,6 +6294,9 @@ pub const Frame = struct {
     }
 
     pub fn getParam(self: *const Frame, index: u32) CtValue {
+        if (self.narrowed_param) |narrowed| {
+            if (narrowed.index == index) return narrowed.value;
+        }
         if (index >= self.params.len) return .void;
         return self.params[index];
     }
@@ -6381,7 +6363,6 @@ fn scanMaxLocal(instrs: []const ir.Instruction) u32 {
                 max = @max(max, scanMaxLocal(tcn.success_instrs));
             },
             .optional_dispatch => |od| {
-                max = @max(max, od.payload_local);
                 max = @max(max, scanMaxLocal(od.nil_instrs));
                 max = @max(max, scanMaxLocal(od.struct_instrs));
             },

@@ -462,7 +462,7 @@ fn maxTryCallNamedLocal(tcn: ir.TryCallNamed) ir.LocalId {
 }
 
 fn maxOptionalDispatchLocal(od: ir.OptionalDispatch) ir.LocalId {
-    var max_local = od.payload_local;
+    var max_local: ir.LocalId = 0;
     for (od.nil_instrs) |instr| max_local = @max(max_local, maxLocalInInstruction(instr));
     if (od.nil_result) |value| max_local = @max(max_local, value);
     for (od.struct_instrs) |instr| max_local = @max(max_local, maxLocalInInstruction(instr));

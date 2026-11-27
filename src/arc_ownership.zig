@@ -4962,7 +4962,6 @@ test "arc_ownership: findRuntimeOwnedMutatingCallInStream preserves DFS early ex
     const stream = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
         .{ .optional_dispatch = .{
             .scrutinee_param = 0,
-            .payload_local = 4,
             .nil_instrs = nil_stream,
             .nil_result = null,
             .struct_instrs = struct_stream,
@@ -10815,46 +10814,6 @@ test "arc_ownership: elideBorrowedPassThroughShares refuses try_call_named paylo
         arena,
         caller_instrs,
         &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial, .trivial, .trivial, .trivial },
-    );
-
-    try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);
-
-    try expectBorrowedPassThroughUnchanged(&fixture.functions[1], 1);
-    try std.testing.expectEqual(ir.OwnershipClass.owned, fixture.functions[1].local_ownership[1]);
-}
-
-test "arc_ownership: elideBorrowedPassThroughShares refuses optional_dispatch payload_local reuse of share dest" {
-    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_obj.deinit();
-    const arena = arena_obj.allocator();
-
-    const call_args = try arena.dupe(ir.LocalId, &[_]ir.LocalId{1});
-    const call_arg_modes = try arena.dupe(ir.ValueMode, &[_]ir.ValueMode{.share});
-    const caller_instrs = try arena.dupe(ir.Instruction, &[_]ir.Instruction{
-        .{ .param_get = .{ .dest = 0, .index = 0 } },
-        .{ .share_value = .{ .dest = 1, .source = 0 } },
-        .{ .retain = .{ .value = 1, .kind = .normal } },
-        .{ .call_named = .{
-            .dest = 2,
-            .name = "Mod__target__1",
-            .args = call_args,
-            .arg_modes = call_arg_modes,
-        } },
-        .{ .release = .{ .value = 1 } },
-        .{ .optional_dispatch = .{
-            .scrutinee_param = 0,
-            .payload_local = 1,
-            .nil_instrs = &.{},
-            .nil_result = null,
-            .struct_instrs = &.{},
-            .struct_result = null,
-        } },
-        .{ .ret = .{ .value = null } },
-    });
-    var fixture = try buildBorrowedPassThroughTestFixture(
-        arena,
-        caller_instrs,
-        &[_]ir.OwnershipClass{ .borrowed, .owned, .trivial },
     );
 
     try elideBorrowedPassThroughShares(arena, &fixture.functions[1], &fixture.program);

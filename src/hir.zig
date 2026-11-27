@@ -6841,7 +6841,11 @@ pub const HirBuilder = struct {
                         },
                     });
                 }
-                const type_name = sp.struct_name.parts[0];
+                // The pattern names its struct by its full dotted name
+                // (`%Tree.Leaf{}` -> `Tree.Leaf`), the name a struct literal
+                // and the type checker use; its first segment alone names a
+                // different (namespace) type.
+                const type_name = try self.internDottedStructName(sp.struct_name);
                 var bindings: std.ArrayList(StructFieldBind) = .empty;
                 errdefer bindings.deinit(self.allocator);
                 for (sp.fields) |field| {

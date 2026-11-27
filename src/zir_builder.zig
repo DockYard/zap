@@ -817,6 +817,13 @@ fn instructionIsNoReturn(instruction: ir.Instruction) bool {
     };
 }
 
+/// A function parameter narrowed to its payload for one sum-parameter
+/// dispatch branch (`ZirDriver.narrowed_param`).
+const NarrowedParam = struct {
+    index: u32,
+    ref: u32,
+};
+
 pub const ZirDriver = struct {
     handle: *ZirBuilderHandle,
     local_refs: std.AutoHashMapUnmanaged(ir.LocalId, ValueRef),
@@ -1085,6 +1092,13 @@ pub const ZirDriver = struct {
     /// recursive fields skip the `retainAnyOpt` retain — under the
     /// destructive shape there's no second owner to balance against.
     destructive_scrutinee_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+    /// The parameter a sum-parameter dispatch branch is emitting under,
+    /// narrowed to its payload: while an `optional_dispatch` payload branch
+    /// or a `union_switch_return` case is emitted, a `param_get` of
+    /// `index` reads `ref` -- the unwrapped `T` of `?T`, or the variant's
+    /// struct -- instead of the parameter's own storage (see
+    /// `ir.OptionalDispatch` / `ir.UnionSwitchReturn`).
+    narrowed_param: ?NarrowedParam = null,
     type_store: ?*const @import("types.zig").TypeStore = null,
     /// Cached ZIR refs for List method functions, resolved once at function
     /// scope so they're available inside condbr bodies without re-importing.
@@ -6498,6 +6512,7 @@ pub const ZirDriver = struct {
         self.param_derived_closure_locals.clearRetainingCapacity();
         self.capture_param_refs.clearRetainingCapacity();
         self.destructive_scrutinee_locals.clearRetainingCapacity();
+        self.narrowed_param = null;
         // ARC-bookkeeping sets are keyed by per-function LocalId; clear
         // them here so a previous function's local id can never alias
         // into this function's release-emission filter.
@@ -8082,6 +8097,17 @@ pub const ZirDriver = struct {
                 }
             },
             .param_get => |pg| {
+                // Inside a sum-parameter dispatch branch the dispatched
+                // parameter reads the branch's narrowed payload -- also under
+                // loopification, whose slot holds the un-narrowed value.
+                if (self.narrowed_param) |narrowed| {
+                    if (narrowed.index == pg.index) {
+                        try self.setLocal(pg.dest, narrowed.ref);
+                        try self.markParamDerivedClosureLocal(pg.dest);
+                        try self.markDestructiveScrutineeIfApplicable(pg);
+                        return;
+                    }
+                }
                 // Loopification: load the param's per-iteration value
                 // from its stack slot. Each `param_get` emits a fresh
                 // `load`; LLVM's mem2reg merges them into a single
@@ -12538,7 +12564,10 @@ pub const ZirDriver = struct {
 
     /// Emit a union_switch_return as a chain of if-else-bodies.
     /// Each case checks the active tag via std.meta.activeTag, extracts the
-    /// variant payload, binds fields to locals, and returns the result.
+    /// variant payload, and emits the case body with the switched parameter
+    /// narrowed to that payload (`narrowed_param`): the case's `param_get`
+    /// of it reads the variant's struct. Each case body ends in a
+    /// terminator; a case naming a `return_value` returns it.
     fn emitUnionSwitchReturn(self: *ZirDriver, usr: ir.UnionSwitchReturn) BuildError!void {
         const scrutinee_ref = try self.refForParamIndex(usr.scrutinee_param);
         const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
@@ -12556,10 +12585,20 @@ pub const ZirDriver = struct {
         const tag_ref = zir_builder_emit_call_ref(self.handle, active_tag_fn, &tag_args, 1);
         if (tag_ref == error_ref) return error.EmitFailed;
 
-        // Build from the last case backwards. The innermost else is unreachable.
+        // Build from the last case backwards. The cases cover every variant
+        // of the synthesized union, so the innermost else is `unreachable`:
+        // every path through the chain ends in a case's terminator, and the
+        // function body needs no fall-through return after it.
         var current_else_insts = CurrentElseInsts.init(self.allocator);
         defer current_else_insts.deinit();
-        try current_else_insts.replaceWithEmpty();
+        try self.beginCapture();
+        var unreachable_capture_open = true;
+        errdefer if (unreachable_capture_open) self.discardCapture();
+        if (zir_builder_emit_unreachable(self.handle) != 0) return error.EmitFailed;
+        var unreachable_len: u32 = 0;
+        const unreachable_ptr = self.endCapture(&unreachable_len);
+        unreachable_capture_open = false;
+        try current_else_insts.replaceWithCopy(unreachable_ptr[0..unreachable_len]);
         var current_else_result: u32 = void_ref;
 
         var i = usr.cases.len;
@@ -12574,7 +12613,7 @@ pub const ZirDriver = struct {
             const cond_ref = zir_builder_emit_binop(self.handle, cmp_tag, tag_ref, variant_ref);
             if (cond_ref == error_ref) return error.EmitFailed;
 
-            // Capture case body (payload extraction + field bindings + body + return)
+            // Capture case body (payload extraction + body + return)
             try self.beginCapture();
             var case_capture_open = true;
             errdefer if (case_capture_open) self.discardCapture();
@@ -12583,46 +12622,20 @@ pub const ZirDriver = struct {
             const payload_ref = zir_builder_emit_field_val(self.handle, scrutinee_ref, case.variant_name.ptr, @intCast(case.variant_name.len));
             if (payload_ref == error_ref) return error.EmitFailed;
 
-            // Extract each field from the payload and bind to the correct local.
-            // For scalar payloads (e.g., u8 from binary pattern matching), field
-            // access is invalid — bind the payload directly instead.
-            // Detect scalar payloads by checking if field names are numeric indices
-            // ("0", "1", etc.), which indicate tuple-style extraction on a scalar.
-            const is_scalar_payload = blk: {
-                if (case.field_bindings.len == 0) break :blk false;
-                const first_name = case.field_bindings[0].field_name;
-                break :blk first_name.len > 0 and first_name[0] >= '0' and first_name[0] <= '9';
-            };
+            {
+                const saved_narrowed_param = self.narrowed_param;
+                self.narrowed_param = .{ .index = usr.scrutinee_param, .ref = payload_ref };
+                defer self.narrowed_param = saved_narrowed_param;
 
-            if (is_scalar_payload and case.field_bindings.len == 1) {
-                // Single scalar binding (e.g., <<a, _>> extracting one byte):
-                // the payload IS the value, no field extraction needed.
-                try self.setLocal(case.field_bindings[0].local_index, payload_ref);
-            } else if (is_scalar_payload) {
-                // Multiple bindings on a scalar payload — bind first to
-                // the payload directly, remaining are not extractable.
-                try self.setLocal(case.field_bindings[0].local_index, payload_ref);
-                for (case.field_bindings[1..]) |fb| {
-                    try self.setLocal(fb.local_index, payload_ref);
-                }
-            } else {
-                // Struct payload: extract fields normally.
-                for (case.field_bindings) |fb| {
-                    const field_ref = zir_builder_emit_field_val(self.handle, payload_ref, fb.field_name.ptr, @intCast(fb.field_name.len));
-                    if (field_ref == error_ref) return error.EmitFailed;
-                    try self.setLocal(fb.local_index, field_ref);
-                }
-            }
-
-            for (case.body_instrs) |bi| try self.emitInstruction(bi);
-            // A clause whose body already ends in a no-return terminator (e.g.
-            // a propagating `ret_raise` now that the function emits an error
-            // union) must NOT get a trailing `ret` after the hard exit.
-            if (case.return_value) |rv| {
-                if (!instructionsEndNoReturn(case.body_instrs)) {
-                    const ref = try self.refForLocal(rv);
-                    if (zir_builder_emit_ret(self.handle, ref) != 0) {
-                        return error.EmitFailed;
+                for (case.body_instrs) |bi| try self.emitInstruction(bi);
+                // A case whose body already ends in a no-return terminator
+                // must NOT get a trailing `ret` after the hard exit.
+                if (case.return_value) |rv| {
+                    if (!instructionsEndNoReturn(case.body_instrs)) {
+                        const ref = try self.refForLocal(rv);
+                        if (zir_builder_emit_ret(self.handle, ref) != 0) {
+                            return error.EmitFailed;
+                        }
                     }
                 }
             }
@@ -12665,10 +12678,12 @@ pub const ZirDriver = struct {
 
     /// Emit a `f(nil) / f(t :: T)` optional dispatcher as
     /// `if (param == null) { nil_body; ret nil } else { unwrap; struct_body; ret struct }`.
-    /// While emitting the struct branch the param-ref slot for the
-    /// optional parameter is replaced with the unwrapped payload ref so
-    /// any `param_get(scrutinee_param)` inside the struct body reads the
-    /// `T` value, not the `?T` storage.
+    /// While emitting the struct branch the optional parameter is narrowed
+    /// to the unwrapped payload (`narrowed_param`), so any
+    /// `param_get(scrutinee_param)` inside the struct body -- the branch's
+    /// own parameter local included -- reads the `T` value, not the `?T`
+    /// storage. Each branch's body ends in a terminator; a branch naming a
+    /// result returns it.
     fn emitOptionalDispatch(self: *ZirDriver, od: ir.OptionalDispatch) BuildError!void {
         if (od.scrutinee_param >= self.param_refs.items.len) return error.EmitFailed;
         // Loopification: scrutinise the per-iteration slot load, not
@@ -12681,33 +12696,26 @@ pub const ZirDriver = struct {
         const is_non_null = zir_builder_emit_is_non_null(self.handle, scrutinee_ref);
         if (is_non_null == error_ref) return error.EmitFailed;
 
-        // then-branch: unwrap, override param ref, emit struct body, ret.
+        // then-branch: unwrap, narrow the param, emit struct body, ret.
         try self.beginCapture();
         var then_capture_open = true;
         errdefer if (then_capture_open) self.discardCapture();
 
         const payload_ref = zir_builder_emit_optional_payload_unsafe(self.handle, scrutinee_ref);
         if (payload_ref == error_ref) return error.EmitFailed;
-        try self.setLocal(od.payload_local, payload_ref);
 
         {
-            const saved_param_ref = self.param_refs.items[od.scrutinee_param];
-            self.param_refs.items[od.scrutinee_param] = payload_ref;
-            defer self.param_refs.items[od.scrutinee_param] = saved_param_ref;
+            const saved_narrowed_param = self.narrowed_param;
+            self.narrowed_param = .{ .index = od.scrutinee_param, .ref = payload_ref };
+            defer self.narrowed_param = saved_narrowed_param;
 
             for (od.struct_instrs) |bi| try self.emitInstruction(bi);
-            // Perceus drop point for owned optional-dispatch payloads.
-            // Borrowed optional params are an unwrapped view of the
-            // caller-owned `?T`; dropping that payload would decrement the
-            // caller's Arc and poison any subsequent use after this
-            // function returns. Owned optional params, by contrast, have
-            // transferred their refcount unit into this function, so the
-            // payload must be released between the struct branch body and
-            // the ret unless the return-specialization suppresses it.
             if (od.struct_result) |sr| {
-                const ret_ref = try self.refForLocal(sr);
-                if (zir_builder_emit_ret(self.handle, ret_ref) != 0) {
-                    return error.EmitFailed;
+                if (!instructionsEndNoReturn(od.struct_instrs)) {
+                    const ret_ref = try self.refForLocal(sr);
+                    if (zir_builder_emit_ret(self.handle, ret_ref) != 0) {
+                        return error.EmitFailed;
+                    }
                 }
             }
         }
@@ -12725,9 +12733,11 @@ pub const ZirDriver = struct {
 
         for (od.nil_instrs) |bi| try self.emitInstruction(bi);
         if (od.nil_result) |nr| {
-            const ret_ref = try self.refForLocal(nr);
-            if (zir_builder_emit_ret(self.handle, ret_ref) != 0) {
-                return error.EmitFailed;
+            if (!instructionsEndNoReturn(od.nil_instrs)) {
+                const ret_ref = try self.refForLocal(nr);
+                if (zir_builder_emit_ret(self.handle, ret_ref) != 0) {
+                    return error.EmitFailed;
+                }
             }
         }
         var else_len: u32 = 0;
@@ -16326,7 +16336,7 @@ test "ZirDriver current else instruction ownership is guarded across nested emit
         .{
             .start_marker = "fn emitUnionSwitchReturn",
             .end_marker = "/// Emit a `f(nil) / f(t :: T)` optional dispatcher",
-            .initial_replace_marker = "try current_else_insts.replaceWithEmpty();",
+            .initial_replace_marker = "try current_else_insts.replaceWithCopy(unreachable_ptr[0..unreachable_len]);",
         },
     };
 
@@ -16555,7 +16565,7 @@ test "ZirDriver P4J2 remaining capture cleanup paths are balanced at source leve
         .{
             .start_marker = "fn emitUnionSwitchReturn",
             .end_marker = "/// Emit a `f(nil) / f(t :: T)` optional dispatcher",
-            .begin_count = 1,
+            .begin_count = 2,
         },
         .{
             .start_marker = "fn emitOptionalDispatch",

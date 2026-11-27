@@ -1290,27 +1290,16 @@ pub fn insertScopeExitDrops(
     // Fast path: when the ownership table records no live-before-ret
     // entries the pass cannot insert anything. The traversal below
     // still works but skipping it saves a pointless walk over every
-    // function in the program (most have no ARC locals today).
-    //
-    // Exception: when the function's body is dominated by an
-    // `optional_dispatch` whose scrutinee parameter convention is
-    // `.owned`, the rebuilder's optional_dispatch handler synthesizes
-    // an end-of-struct-arm `.release` of the payload local to balance
-    // the caller's `share_value(retain)` site. The synthesized release
-    // doesn't depend on `live_before_ret` / `owned_at_ret`, so the
-    // fast path's empty-tables check would otherwise skip it.
-    // Without this exception, the binarytrees-class leak persists:
-    // the tail-recursive `check(t.left)` shape produces a function
-    // whose only top-level instruction is `optional_dispatch`, the
-    // analyzer doesn't record any live-before-ret entries (the
-    // dispatch isn't a return-equivalent terminator), and the
-    // `.owned` param's required scope-exit release is silently
-    // omitted.
+    // function in the program (most have no ARC locals today). An
+    // `optional_dispatch` / `union_switch_return` branch reads its
+    // narrowed parameter through an ordinary `param_get` and ends in its
+    // own return-equivalent terminators, so an `.owned` payload appears in
+    // these tables like any owned parameter local.
     if (ownership.live_before_ret.count() == 0 and
         ownership.owned_at_ret.count() == 0 and
         ownership.owned_at_case_break.count() == 0)
     {
-        if (!functionNeedsOptionalDispatchPayloadRelease(function)) return;
+        return;
     }
 
     var rebuilder = StreamRebuilder{
@@ -1846,18 +1835,20 @@ const StreamRebuilder = struct {
     ) error{OutOfMemory}!ChildResult {
         switch (instr.*) {
             // switch_return / union_switch_return additionally append a
-            // per-arm `arm_retain`, and optional_dispatch appends a
-            // payload release — those three remain explicit below. Every
-            // other control-flow shape is a pure structural stream
+            // per-arm `arm_retain` — those two remain explicit below.
+            // Every other control-flow shape is a pure structural stream
             // rebuild handled by the canonical `ir.mapChildStreams`
             // transformer (which now rebuilds `union_switch.else_instrs`
-            // too, in lock-step with the analyzer's numbering).
+            // too, in lock-step with the analyzer's numbering). An
+            // `optional_dispatch` branch's owned payload is an ordinary
+            // parameter local released at the branch's own exits.
             .if_expr,
             .case_block,
             .switch_literal,
             .union_switch,
             .try_call_named,
             .guard_block,
+            .optional_dispatch,
             => {
                 const rebuilt = try ir.mapChildStreams(self.allocator, instr, self, rebuildPlainChildStream);
                 return .{ .rebuilt = rebuilt };
@@ -1939,61 +1930,13 @@ const StreamRebuilder = struct {
                 if (new_cases) |cases| copy.cases = cases;
                 return .{ .rebuilt = ir.Instruction{ .union_switch_return = copy } };
             },
-            .optional_dispatch => |od| {
-                // The traversal order MUST match the analyzer's
-                // `flattenChildren` exactly: nil_instrs first, then
-                // struct_instrs. Any deviation here would shift the
-                // InstructionId numbering and break the `live_before_ret`
-                // lookup for instructions following the optional_dispatch
-                // in the parent stream.
-                const new_nil = try self.rebuildStream(od.nil_instrs);
-                const new_struct = try self.rebuildStream(od.struct_instrs);
-
-                // Phase 1 follow-up (binarytrees): each optional_dispatch
-                // arm's body ends with a synthetic ret-equivalent (per
-                // arc_liveness:1190-1214). When the function's `?T`
-                // parameter is `.owned`, the callee inherited a +1
-                // refcount from the caller's `share_value` site and
-                // must release it at scope-exit on every path. Drop
-                // insertion's standard machinery emits this release at
-                // ret-equivalent terminators, but `optional_dispatch`
-                // is not in `isReturnEquivalentTerminator` and the arm
-                // bodies don't contain `.ret` themselves — so the
-                // release was being missed, leaking the underlying
-                // ARC cell on every dispatch.
-                //
-                // Strategy: append a `.release { value: payload_local }`
-                // to the struct branch's body when (a) the dispatched
-                // parameter slot's convention is `.owned`, and (b) the
-                // payload's underlying type is ARC-managed. The
-                // payload_local is the unwrapped `T` from `?T`; on the
-                // struct branch we know it's non-nil, so releasing the
-                // payload pointer decrements the same cell the caller's
-                // `share_value(retain)` retained. The nil branch
-                // doesn't need a release (nothing was retained — the
-                // optional was empty).
-                const arm_release_struct: ?ir.Instruction = optionalDispatchPayloadRelease(self.function, od);
-
-                if (new_nil == null and new_struct == null and arm_release_struct == null) {
-                    return .{ .rebuilt = null };
-                }
-                var copy = od;
-                if (new_nil) |s| copy.nil_instrs = s;
-                const struct_base: []const ir.Instruction = new_struct orelse od.struct_instrs;
-                if (arm_release_struct) |rel_instr| {
-                    copy.struct_instrs = try self.appendInstruction(struct_base, rel_instr);
-                } else if (new_struct) |s| {
-                    copy.struct_instrs = s;
-                }
-                return .{ .rebuilt = ir.Instruction{ .optional_dispatch = copy } };
-            },
             else => return .{ .rebuilt = null },
         }
     }
 
     /// `ir.mapChildStreams` callback for the pure structural-rebuild
     /// variants: just recursively rebuild the child stream. (The
-    /// arm-retain and payload-release shapes are handled by their own
+    /// arm-retain shapes are handled by their own
     /// explicit arms in `rebuildChildren`.)
     fn rebuildPlainChildStream(
         self: *StreamRebuilder,
@@ -2275,22 +2218,6 @@ const StreamRebuilder = struct {
         if (self.ownership.return_source_locals.contains(return_value)) return false;
         return true;
     }
-
-    /// Allocate a fresh slice that is `base ++ [extra]`. Used to
-    /// append a per-arm retain to a switch arm's body. The base
-    /// slice's contents are copied by-value (IR instructions are
-    /// tagged unions of small payload structs); the original slice's
-    /// allocation is left to its owner (the IR builder's arena).
-    fn appendInstruction(
-        self: *StreamRebuilder,
-        base: []const ir.Instruction,
-        extra: ir.Instruction,
-    ) error{OutOfMemory}![]const ir.Instruction {
-        const buf = try self.allocator.alloc(ir.Instruction, base.len + 1);
-        for (base, 0..) |item, idx| buf[idx] = item;
-        buf[base.len] = extra;
-        return buf;
-    }
 };
 
 /// Helper view over a tail-call's argument slice for `containsLocal`
@@ -2311,60 +2238,6 @@ const InstructionOutcome = struct {
     drops_before: []ir.Instruction,
     retains_before: []ir.Instruction,
 };
-
-/// Synthesize the end-of-struct-arm release for an `optional_dispatch`
-/// whose scrutinee parameter has `.owned` convention. Returns `null`
-/// when the dispatch doesn't fit that shape.
-///
-/// See the parallel comment in `rebuildChildren` and in
-/// `insertScopeExitDrops` for the full reasoning.
-fn optionalDispatchPayloadRelease(
-    function: *const ir.Function,
-    od: ir.OptionalDispatch,
-) ?ir.Instruction {
-    if (od.scrutinee_param >= function.param_conventions.len) return null;
-    if (function.param_conventions[od.scrutinee_param] != .owned) return null;
-    if (od.payload_local >= function.local_ownership.len) return null;
-    if (function.local_ownership[od.payload_local] == .trivial) return null;
-    return ir.Instruction{ .release = .{ .value = od.payload_local } };
-}
-
-/// Walk the function body looking for an `optional_dispatch` whose
-/// scrutinee param is `.owned` and whose payload local is ARC-managed.
-/// Used by the entry-point fast path to decide whether to take the
-/// "no live-before-ret entries" early return.
-fn functionNeedsOptionalDispatchPayloadRelease(function: *const ir.Function) bool {
-    for (function.body) |block| {
-        if (instructionsContainOwnedOptionalDispatch(function, block.instructions)) return true;
-    }
-    return false;
-}
-
-fn instructionsContainOwnedOptionalDispatch(
-    function: *const ir.Function,
-    stream: []const ir.Instruction,
-) bool {
-    for (stream) |*instr| {
-        if (instr.* == .optional_dispatch) {
-            if (optionalDispatchPayloadRelease(function, instr.optional_dispatch) != null) return true;
-        }
-        // Recurse into every nested sub-stream via the canonical
-        // enumerator (covers union_switch.else_instrs that the old
-        // hand-rolled switch skipped).
-        const Finder = struct {
-            function: *const ir.Function,
-            found: bool = false,
-            fn onStream(self: *@This(), child: ir.ChildStream) void {
-                if (self.found) return;
-                if (instructionsContainOwnedOptionalDispatch(self.function, child.stream)) self.found = true;
-            }
-        };
-        var finder = Finder{ .function = function };
-        ir.forEachChildStream(instr, &finder, Finder.onStream);
-        if (finder.found) return true;
-    }
-    return false;
-}
 
 /// Returns true when `local_id` names a formal parameter local of
 /// `function` whose declared calling convention is `.borrowed`.

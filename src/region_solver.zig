@@ -760,7 +760,6 @@ pub const UseDefInfo = struct {
                 }
             },
             .optional_dispatch => |od| {
-                try info.recordDef(od.payload_local, block);
                 try scanInstructionsForUseDef(info, block, od.nil_instrs);
                 if (od.nil_result) |nr| try info.recordUse(nr, block);
                 try scanInstructionsForUseDef(info, block, od.struct_instrs);
@@ -1217,7 +1216,6 @@ fn instructionUsesLocal(local: ir.LocalId, instr: ir.Instruction) bool {
             return containsLocalUse(local, tcn.handler_instrs) or containsLocalUse(local, tcn.success_instrs);
         },
         .optional_dispatch => |od| {
-            if (od.payload_local == local) return true;
             if (od.nil_result != null and od.nil_result.? == local) return true;
             if (od.struct_result != null and od.struct_result.? == local) return true;
             return containsLocalUse(local, od.nil_instrs) or containsLocalUse(local, od.struct_instrs);
