@@ -5387,7 +5387,7 @@ const Pipeline = struct {
         next_try_id: *u32,
         known_name_program: ?*const zap.hir.Program,
         requested_try_variants: ?*const std.StringHashMap(void),
-        program_union_dispatches: ?*const std.AutoHashMap(zap.ir.FunctionId, zap.ir.IrBuilder.UnionDispatchInfo),
+        program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
     ) CompileError!IrLoweringResult {
         self.progress("IR");
         var ir_builder = zap.ir.IrBuilder.init(self.alloc, self.ctx.interner);
@@ -5724,7 +5724,7 @@ fn compileHirToIr(
     next_try_id: *u32,
     known_name_program: ?*const zap.hir.Program,
     requested_try_variants: ?*const std.StringHashMap(void),
-    program_union_dispatches: ?*const std.AutoHashMap(zap.ir.FunctionId, zap.ir.IrBuilder.UnionDispatchInfo),
+    program_union_dispatches: ?*const zap.ir.IrBuilder.UnionDispatchRegistry,
     boxed_impl_specs: []const zap.hir.BoxedImplSpec,
 ) CompileError!Pipeline.IrLoweringResult {
     var pipeline = Pipeline.init(alloc, ctx, options, 0, 0);
@@ -7175,7 +7175,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = &.{},
         };
         per_struct_timer.reset();
-        const mod_lower = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatch_map, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_lower = compileHirToIr(alloc, ctx, mod_name_str, &single_mod_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.IrFailed => {
                 any_struct_failed_lowering = true;
                 continue;
@@ -7205,7 +7205,7 @@ fn compileStructsToPreFinalIr(
             .top_functions = combined_hir.top_functions,
             .impls = combined_hir.impls,
         };
-        const mod_lower = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatch_map, pipeline.boxed_impl_specs) catch |err| switch (err) {
+        const mod_lower = compileHirToIr(alloc, ctx, "top", &top_hir, shared_store, options, &next_try_id, &combined_hir, &try_variant_scan.try_variant_names, &try_variant_scan.union_dispatches, pipeline.boxed_impl_specs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.IrFailed => return error.IrFailed,
             else => return err,

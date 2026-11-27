@@ -6123,17 +6123,17 @@ pub const IrBuilder = struct {
     /// emits; its own pre-scan sees only this struct's steps.
     requested_try_variants: ?*const std.StringHashMap(void) = null,
     synthesized_type_defs: std.ArrayList(TypeDef),
-    /// Union dispatch info for call-site wrapping, by the union-dispatched
-    /// function's group id (`registerUnionDispatch`): every group of the
-    /// program this builder registers (`registerProgramUnionDispatches`),
-    /// and the local groups it builds. Read through `unionDispatchInfo`.
-    union_dispatch_map: std.AutoHashMap(FunctionId, UnionDispatchInfo),
+    /// Union dispatch info for call-site wrapping (`registerUnionDispatch`):
+    /// every group of the program this builder registers
+    /// (`registerProgramUnionDispatches`), and the local groups it builds.
+    /// Read through `unionDispatchInfo` / `unionDispatchInfoByTypeName`.
+    union_dispatches: UnionDispatchRegistry,
     /// Per-struct builds: the union dispatch of every group of the whole
     /// program (`registerProgramUnionDispatches` run once, by the caller,
     /// over the whole program), so each struct's build neither classifies
     /// the program's groups again nor misses a callee another struct emits.
-    /// Read through `unionDispatchInfo`.
-    program_union_dispatches: ?*const std.AutoHashMap(FunctionId, UnionDispatchInfo) = null,
+    /// Read through `unionDispatchInfo` / `unionDispatchInfoByTypeName`.
+    program_union_dispatches: ?*const UnionDispatchRegistry = null,
     /// True while lowering a `__try` variant for the `~>` catch basin: the
     /// variant's clause dispatch ends in `match_error_return` (null) instead
     /// of `match_fail` (`clauseNoMatchInstruction`). Scoped to that one
@@ -6277,6 +6277,53 @@ pub const IrBuilder = struct {
         arc_managed: bool,
     };
 
+    /// The union dispatches a build registers (`registerUnionDispatch`), by
+    /// the union-dispatched function's group id, with an index by the
+    /// synthesized union's name: classifying a local by its tracked union
+    /// type (`localIsArcManagedDispatchUnion`, run for every struct-typed
+    /// local) is a lookup, not a scan of every registered group.
+    pub const UnionDispatchRegistry = struct {
+        by_group: std.AutoHashMap(FunctionId, UnionDispatchInfo),
+        group_by_union_type_name: std.StringHashMap(FunctionId),
+
+        pub fn init(allocator: std.mem.Allocator) UnionDispatchRegistry {
+            return .{
+                .by_group = std.AutoHashMap(FunctionId, UnionDispatchInfo).init(allocator),
+                .group_by_union_type_name = std.StringHashMap(FunctionId).init(allocator),
+            };
+        }
+
+        /// Frees each dispatch's variant set. A union name stays: the
+        /// `union_init`s call sites emit borrow it, like every other string
+        /// the program's instructions reference.
+        pub fn deinit(self: *UnionDispatchRegistry) void {
+            var dispatches = self.by_group.valueIterator();
+            while (dispatches.next()) |info| info.variants.deinit();
+            self.by_group.deinit();
+            self.group_by_union_type_name.deinit();
+        }
+
+        /// How many union-dispatched groups are registered.
+        pub fn count(self: *const UnionDispatchRegistry) u32 {
+            return self.by_group.count();
+        }
+
+        fn get(self: *const UnionDispatchRegistry, group_id: FunctionId) ?UnionDispatchInfo {
+            return self.by_group.get(group_id);
+        }
+
+        fn getByUnionTypeName(self: *const UnionDispatchRegistry, union_type_name: []const u8) ?UnionDispatchInfo {
+            const group_id = self.group_by_union_type_name.get(union_type_name) orelse return null;
+            return self.by_group.get(group_id);
+        }
+
+        fn put(self: *UnionDispatchRegistry, group_id: FunctionId, info: UnionDispatchInfo) !void {
+            try self.by_group.put(group_id, info);
+            errdefer _ = self.by_group.remove(group_id);
+            try self.group_by_union_type_name.put(info.union_type_name, group_id);
+        }
+    };
+
     const TypedClauseResolution = struct {
         declared_arity: u32,
         clause_index: u32,
@@ -6310,7 +6357,7 @@ pub const IrBuilder = struct {
             .current_struct_prefix = null,
             .known_function_names = std.StringHashMap(?FunctionId).init(allocator),
             .synthesized_type_defs = .empty,
-            .union_dispatch_map = std.AutoHashMap(FunctionId, UnionDispatchInfo).init(allocator),
+            .union_dispatches = UnionDispatchRegistry.init(allocator),
             .try_variant_names = std.StringHashMap(void).init(allocator),
             .applied_specializations = .empty,
             .applied_id_to_spec = std.AutoHashMap(types_mod.TypeId, usize).init(allocator),
@@ -6335,11 +6382,7 @@ pub const IrBuilder = struct {
         self.term_tuple_locals.deinit();
         self.current_param_locals.deinit();
         self.synthesized_type_defs.deinit(self.allocator);
-        // A union name stays: the `union_init`s call sites emit borrow it,
-        // like every other string the program's instructions reference.
-        var union_dispatch_entries = self.union_dispatch_map.valueIterator();
-        while (union_dispatch_entries.next()) |info| info.variants.deinit();
-        self.union_dispatch_map.deinit();
+        self.union_dispatches.deinit();
         self.known_function_names.deinit();
         self.function_groups_by_id.deinit(self.allocator);
         self.try_variant_names.deinit();
@@ -21695,7 +21738,7 @@ pub const IrBuilder = struct {
     /// or in the program's registry -- or null when it does not dispatch
     /// on a union.
     fn unionDispatchInfo(self: *const IrBuilder, group_id: FunctionId) ?UnionDispatchInfo {
-        if (self.union_dispatch_map.get(group_id)) |info| return info;
+        if (self.union_dispatches.get(group_id)) |info| return info;
         const program_dispatches = self.program_union_dispatches orelse return null;
         return program_dispatches.get(group_id);
     }
@@ -21704,21 +21747,14 @@ pub const IrBuilder = struct {
     /// registered by this build, or in the program's registry -- or null
     /// when no union-dispatched function synthesizes a union by that name.
     fn unionDispatchInfoByTypeName(self: *const IrBuilder, type_name: []const u8) ?UnionDispatchInfo {
-        var own_dispatches = self.union_dispatch_map.valueIterator();
-        while (own_dispatches.next()) |dispatch| {
-            if (std.mem.eql(u8, dispatch.union_type_name, type_name)) return dispatch.*;
-        }
+        if (self.union_dispatches.getByUnionTypeName(type_name)) |info| return info;
         const program_dispatches = self.program_union_dispatches orelse return null;
-        var registered_dispatches = program_dispatches.valueIterator();
-        while (registered_dispatches.next()) |dispatch| {
-            if (std.mem.eql(u8, dispatch.union_type_name, type_name)) return dispatch.*;
-        }
-        return null;
+        return program_dispatches.getByUnionTypeName(type_name);
     }
 
     /// When `groupDispatch` switches `group` -- declared in the struct named
     /// by `struct_prefix` (null: top level) -- on a union at one of its
-    /// parameters, record it in `union_dispatch_map` under the group's id:
+    /// parameters, record it in `union_dispatches` under the group's id:
     /// the dispatch parameter, the synthesized union's name, its variants,
     /// and whether its values are ARC-managed, so every call into the group
     /// wraps its dispatch argument (`wrapUnionDispatchArgument`) into a
@@ -21743,7 +21779,7 @@ pub const IrBuilder = struct {
         }
         const union_type_name = try self.unionDispatchTypeName(group, struct_prefix);
         errdefer self.allocator.free(union_type_name);
-        try self.union_dispatch_map.put(group.id, .{
+        try self.union_dispatches.put(group.id, .{
             .param_idx = param_index,
             .union_type_name = union_type_name,
             .variants = variants,
@@ -30133,8 +30169,8 @@ test "a step into a union-dispatched function wraps its piped argument into the 
     );
     // `f` can fail to match (a literal field), so its step calls `f__try`;
     // `h` cannot, so its step is a plain call. Both wrap the piped value.
-    try std.testing.expect(try stepArgumentIsUnionWrappedForTest(try irFunctionByLocalNameForTest(program, "g__1"), .try_call_named));
-    try std.testing.expect(try stepArgumentIsUnionWrappedForTest(try irFunctionByLocalNameForTest(program, "k__1"), .call_named));
+    try std.testing.expect((try unionDispatchArgumentForTest(try irFunctionByLocalNameForTest(program, "g__1"), .try_call_named)).union_local != null);
+    try std.testing.expect((try unionDispatchArgumentForTest(try irFunctionByLocalNameForTest(program, "k__1"), .call_named)).union_local != null);
 }
 
 test "a call placed ahead of a union-dispatched function wraps its argument into the union" {
@@ -30152,7 +30188,7 @@ test "a call placed ahead of a union-dispatched function wraps its argument into
         \\  pub fn f(%Beta{weight: weight} :: Beta) -> i64 { weight }
         \\}
     );
-    try std.testing.expect(try stepArgumentIsUnionWrappedForTest(try irFunctionByLocalNameForTest(program, "caller__1"), .call_direct));
+    try std.testing.expect((try unionDispatchArgumentForTest(try irFunctionByLocalNameForTest(program, "caller__1"), .call_direct)).union_local != null);
 }
 
 test "the union a union-dispatched argument is wrapped into owns its payload" {
@@ -30282,12 +30318,6 @@ fn unionDispatchArgumentForTest(function: *const Function, call_tag: std.meta.Ta
         };
     }
     return .{ .union_local = null, .union_is_shared = false, .payload_is_shared = false };
-}
-
-/// Whether the first argument of `function`'s one step call (an instruction
-/// with tag `call_tag`) is a value `function` wraps into a union.
-fn stepArgumentIsUnionWrappedForTest(function: *const Function, call_tag: std.meta.Tag(Instruction)) !bool {
-    return (try unionDispatchArgumentForTest(function, call_tag)).union_local != null;
 }
 
 /// How many calls `stream` holds, at any depth: named, direct and `__try`
@@ -30433,7 +30463,7 @@ test "a per-struct build wraps union dispatch arguments from the program's regis
     registry_builder.type_store = &type_store;
     _ = try registry_builder.registerProgramFunctionNames(&hir_program);
     try registry_builder.registerProgramUnionDispatches();
-    try std.testing.expectEqual(@as(u32, 1), registry_builder.union_dispatch_map.count());
+    try std.testing.expectEqual(@as(u32, 1), registry_builder.union_dispatches.count());
 
     const caller_struct = for (hir_program.structs) |struct_info| {
         if (std.mem.eql(u8, parser.interner.get(struct_info.name.parts[0]), "Caller")) break struct_info;
@@ -30445,10 +30475,10 @@ test "a per-struct build wraps union dispatch arguments from the program's regis
     var caller_builder = IrBuilder.init(alloc, parser.interner);
     caller_builder.type_store = &type_store;
     caller_builder.known_name_program = &hir_program;
-    caller_builder.program_union_dispatches = &registry_builder.union_dispatch_map;
+    caller_builder.program_union_dispatches = &registry_builder.union_dispatches;
     const caller_ir = try caller_builder.buildProgram(&caller_program);
     // The caller's build classifies no group of the program again ...
-    try std.testing.expectEqual(@as(u32, 0), caller_builder.union_dispatch_map.count());
+    try std.testing.expectEqual(@as(u32, 0), caller_builder.union_dispatches.count());
     // ... and still wraps the cross-struct call's argument into the union,
     // which the registry -- not a union this build synthesized -- classifies
     // as the ARC-managed value its `Beta` variant makes it.
