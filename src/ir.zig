@@ -3262,6 +3262,30 @@ const TypeWalkError = types_mod.TypeMangleError || types_mod.TypeGraphError || e
     InvalidTypeId,
 };
 
+/// How `buildFunctionGroup` lowers the choice among a function group's
+/// clauses (`IrBuilder.groupDispatch`).
+const GroupDispatch = union(enum) {
+    /// A type-only overload group: one entrypoint per clause, each call
+    /// running the clause its argument types select.
+    clause_entrypoints,
+    /// One clause, lowered inline; only a binary parameter's frame can
+    /// reject an argument.
+    single_clause,
+    /// A switch on the integer parameter at this index, the last clause its
+    /// fallback.
+    integer_switch: u32,
+    /// A switch on the variant of the union synthesized over the struct
+    /// types the clauses take at this parameter index.
+    union_variant: u32,
+    /// A branch on whether the optional parameter at this index is nil.
+    optional_variant: u32,
+    /// The decision tree over every clause's patterns and guards.
+    decision_tree,
+};
+
+/// Failures of the pre-scan registering the `__try` variants `~>` steps call.
+const TryVariantScanError = TypeWalkError || error{UnknownFunctionGroup};
+
 const TypeWalkBudget = struct {
     max_depth: usize = max_ir_type_walk_depth,
     remaining_nodes: usize = max_ir_type_walk_nodes,
@@ -6063,21 +6087,30 @@ pub const IrBuilder = struct {
     /// `Term.toCoerced` to recover the declared concrete component type.
     term_tuple_locals: std.AutoHashMap(LocalId, ZigType),
     current_struct_prefix: ?[]const u8,
-    known_function_names: std.StringHashMap(void),
+    /// Every function symbol a name-resolved call can reach, with the id of
+    /// the HIR group it is emitted from (null: a symbol registered only as
+    /// its function was built, such as a local type-only group's clause
+    /// entrypoint).
+    known_function_names: std.StringHashMap(?FunctionId),
     /// Every HIR function group this build can call by group id -- struct,
     /// top-level and local (nested) groups -- with the struct it is emitted
     /// in, so a call naming a group by id finds its symbol name
     /// (`groupSymbolName`). Local groups are recorded by the pre-build scan.
     function_groups_by_id: std.AutoHashMapUnmanaged(FunctionId, EmittedFunctionGroup) = .empty,
+    /// Per-struct builds: the `__try` variants `~>` steps anywhere in the
+    /// program call (`scanProgramForTryVariants` run once over the whole
+    /// program). A step in another struct may call a function this build
+    /// emits; its own pre-scan sees only this struct's steps.
+    requested_try_variants: ?*const std.StringHashMap(void) = null,
     synthesized_type_defs: std.ArrayList(TypeDef),
     /// Maps function name → union dispatch info for call-site wrapping
     union_dispatch_map: std.StringHashMap(UnionDispatchInfo),
-    /// When true, decision tree failure nodes emit match_error_return instead of match_fail.
-    /// Used when generating __try function variants for the ~> catch basin operator.
+    /// True while lowering a `__try` variant for the `~>` catch basin: the
+    /// variant's clause dispatch ends in `match_error_return` (null) instead
+    /// of `match_fail` (`clauseNoMatchInstruction`). Scoped to that one
+    /// function -- a nested function built from its bodies lowers with its
+    /// own mode (`buildNestedFunctionGroup`).
     try_mode: bool = false,
-    /// The original function's arity (number of params excluding the handler).
-    /// The handler param is at index current_try_arity in the __try variant.
-    current_try_arity: u32 = 0,
     /// Set of function names that need __try variants (populated by error pipe analysis).
     /// Only functions in this set will get __try variants generated.
     try_variant_names: std.StringHashMap(void),
@@ -6241,7 +6274,7 @@ pub const IrBuilder = struct {
             .term_tuple_locals = std.AutoHashMap(LocalId, ZigType).init(allocator),
             .current_param_locals = std.AutoHashMap(u32, LocalId).init(allocator),
             .current_struct_prefix = null,
-            .known_function_names = std.StringHashMap(void).init(allocator),
+            .known_function_names = std.StringHashMap(?FunctionId).init(allocator),
             .synthesized_type_defs = .empty,
             .union_dispatch_map = std.StringHashMap(UnionDispatchInfo).init(allocator),
             .try_variant_names = std.StringHashMap(void).init(allocator),
@@ -6484,7 +6517,9 @@ pub const IrBuilder = struct {
 
         self.functions.appendAssumeCapacity(owned_function);
         if (register_known_name) {
-            self.known_function_names.putAssumeCapacity(owned_function.name, {});
+            // A group's symbol keeps naming its group.
+            const entry = self.known_function_names.getOrPutAssumeCapacity(owned_function.name);
+            if (!entry.found_existing) entry.value_ptr.* = null;
         }
     }
 
@@ -7767,21 +7802,7 @@ pub const IrBuilder = struct {
         // so call sites and declarations see the same string. Also compute the upper
         // bound on HIR group IDs so `__try` variant IDs can be assigned past the
         // largest existing group without collision (regardless of program size).
-        var max_group_id: FunctionId = 0;
-        const name_program = self.known_name_program orelse hir_program;
-        for (name_program.structs) |mod| {
-            const struct_prefix = try self.structNameToPrefix(mod.name);
-            for (mod.functions) |*func_group| {
-                if (func_group.id > max_group_id) max_group_id = func_group.id;
-                try self.registerKnownFunctionName(func_group, struct_prefix);
-                try self.function_groups_by_id.put(self.allocator, func_group.id, .{ .group = func_group, .struct_prefix = struct_prefix });
-            }
-        }
-        for (name_program.top_functions) |*func_group| {
-            if (func_group.id > max_group_id) max_group_id = func_group.id;
-            try self.registerKnownFunctionName(func_group, null);
-            try self.function_groups_by_id.put(self.allocator, func_group.id, .{ .group = func_group, .struct_prefix = null });
-        }
+        const max_group_id = try self.registerProgramFunctionNames(self.known_name_program orelse hir_program);
         // The per-struct IR build path computes `max_group_id` from
         // *this struct's* HIR only. To prevent `__try` IDs from
         // colliding with regular HIR IDs in *other* structs (the IR
@@ -7796,23 +7817,7 @@ pub const IrBuilder = struct {
         // Second pass: pre-scan for ~> error pipe chains to identify functions
         // that need __try variants. This must happen before building function bodies
         // so that __try variants are generated during buildFunctionGroup.
-        // Each struct's steps resolve in that struct, as its bodies will.
-        const struct_prefix_before_scan = self.current_struct_prefix;
-        for (hir_program.structs) |mod| {
-            self.current_struct_prefix = try self.structNameToPrefix(mod.name);
-            for (mod.functions) |func_group| {
-                for (func_group.clauses) |clause| {
-                    try self.scanForTryVariantNames(clause.body);
-                }
-            }
-        }
-        self.current_struct_prefix = null;
-        for (hir_program.top_functions) |func_group| {
-            for (func_group.clauses) |clause| {
-                try self.scanForTryVariantNames(clause.body);
-            }
-        }
-        self.current_struct_prefix = struct_prefix_before_scan;
+        try self.scanProgramForTryVariants(hir_program);
 
         // Fourth pass: build function bodies
         for (hir_program.structs) |mod| {
@@ -8601,6 +8606,10 @@ pub const IrBuilder = struct {
         // independent of where the nested closure appears in the body.
         const saved_current_function_raises = self.current_function_raises;
         const saved_in_try_body = self.in_try_body;
+        // A closure or local function built from a `__try` variant's bodies
+        // is an ordinary function: its own no-match aborts.
+        const saved_try_mode = self.try_mode;
+        self.try_mode = false;
         const saved_known_local_types = self.known_local_types;
         const saved_local_hir_types = self.local_hir_types;
         const saved_materialized_closure_locals = self.materialized_closure_locals;
@@ -8660,6 +8669,7 @@ pub const IrBuilder = struct {
             // cannot leave the outer context corrupted.
             self.current_function_raises = saved_current_function_raises;
             self.in_try_body = saved_in_try_body;
+            self.try_mode = saved_try_mode;
         }
         try self.buildFunctionGroup(group);
         self.current_instrs = saved_instrs;
@@ -8668,6 +8678,7 @@ pub const IrBuilder = struct {
 
     fn buildFunctionGroup(self: *IrBuilder, group: *const hir_mod.FunctionGroup) !void {
         if (group.clauses.len == 0) return;
+        const dispatch = try self.groupDispatch(group);
 
         // Skip generic (unmonomorphized) clauses — they contain type variables
         // that can't be lowered to concrete IR types. Only the monomorphized
@@ -8681,7 +8692,7 @@ pub const IrBuilder = struct {
         // dispatch) groups share one signature across clauses, so the
         // first-clause group check remains exact for them.
         if (self.type_store) |ts| {
-            if (hir_mod.isTypeOnlyOverloadGroup(ts, group)) {
+            if (dispatch == .clause_entrypoints) {
                 var any_concrete = false;
                 for (group.clauses) |*clause| {
                     if (!(try isGenericHirClause(ts, clause))) any_concrete = true;
@@ -8694,13 +8705,6 @@ pub const IrBuilder = struct {
                 return;
             }
             if (try isGenericHirGroup(ts, group)) return;
-        }
-
-        if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, group)) {
-            for (group.clauses, 0..) |*clause, clause_index| {
-                try self.buildTypedClauseEntrypoint(group, clause, @intCast(clause_index));
-            }
-            return;
         }
 
         const func_id: FunctionId = group.id;
@@ -8753,8 +8757,6 @@ pub const IrBuilder = struct {
         try self.current_param_types.ensureUnusedCapacity(self.allocator, first_clause.params.len);
         try self.current_param_hir_types.ensureUnusedCapacity(self.allocator, first_clause.params.len);
         try self.current_param_unique_owners.ensureUnusedCapacity(self.allocator, first_clause.params.len);
-        var union_param_idx: ?u32 = null;
-        var optional_param_idx: ?u32 = null;
         var optional_payload_type: ?ZigType = null;
         var optional_payload_type_id: ?types_mod.TypeId = null;
         var captures: std.ArrayList(Capture) = .empty;
@@ -8777,46 +8779,29 @@ pub const IrBuilder = struct {
             var resolved_type_owned = true;
             errdefer if (resolved_type_owned) deinitConstructedZigType(self.allocator, resolved_type);
             var resolved_type_id: ?types_mod.TypeId = param.type_id;
-            if (group.clauses.len > 1) {
-                for (group.clauses[1..]) |clause| {
-                    if (i < clause.params.len) {
-                        const other_type = try typeIdToZigTypeWithStore(clause.params[i].type_id, self.type_store);
-                        defer deinitConstructedZigType(self.allocator, other_type);
-                        const tags_differ = std.meta.activeTag(other_type) != std.meta.activeTag(resolved_type);
-                        // Also check if both are struct_ref but with different names
-                        const struct_names_differ = if (resolved_type == .struct_ref and other_type == .struct_ref)
-                            !std.mem.eql(u8, resolved_type.struct_ref, other_type.struct_ref)
-                        else
-                            false;
-                        if (tags_differ or struct_names_differ) {
-                            // Check if this is a union synthesis candidate
-                            if (try self.canUnionDispatch(group, @intCast(i))) |union_type_name| {
-                                deinitConstructedZigType(self.allocator, resolved_type);
-                                resolved_type = .{ .struct_ref = union_type_name };
-                                resolved_type_id = null;
-                                union_param_idx = @intCast(i);
-                            } else if (try self.canOptionalDispatch(group, @intCast(i))) |optional_candidate| {
-                                // f(nil) / f(t :: T) shape — unify the
-                                // param to `?T` and route via
-                                // optional_dispatch IR.
-                                const inner_ptr = try self.allocator.create(ZigType);
-                                errdefer self.allocator.destroy(inner_ptr);
-                                inner_ptr.* = try cloneZigType(self.allocator, optional_candidate.payload_type);
-                                deinitConstructedZigType(self.allocator, resolved_type);
-                                resolved_type = .{ .optional = inner_ptr };
-                                resolved_type_id = optional_candidate.optional_type_id;
-                                optional_param_idx = @intCast(i);
-                                optional_payload_type = optional_candidate.payload_type;
-                                optional_payload_type_id = optional_candidate.payload_type_id;
-                            } else {
-                                deinitConstructedZigType(self.allocator, resolved_type);
-                                resolved_type = .any;
-                                resolved_type_id = null;
-                            }
-                            break;
-                        }
-                    }
-                }
+            if (dispatch == .union_variant and dispatch.union_variant == i) {
+                // The parameter takes the union synthesized over the
+                // clauses' struct types.
+                const union_type_name = (try self.canUnionDispatch(group, @intCast(i))).?;
+                deinitConstructedZigType(self.allocator, resolved_type);
+                resolved_type = .{ .struct_ref = union_type_name };
+                resolved_type_id = null;
+            } else if (dispatch == .optional_variant and dispatch.optional_variant == i) {
+                // f(nil) / f(t :: T) shape — unify the param to `?T` and
+                // route via optional_dispatch IR.
+                const optional_candidate = (try self.canOptionalDispatch(group, @intCast(i))).?;
+                const inner_ptr = try self.allocator.create(ZigType);
+                errdefer self.allocator.destroy(inner_ptr);
+                inner_ptr.* = try cloneZigType(self.allocator, optional_candidate.payload_type);
+                deinitConstructedZigType(self.allocator, resolved_type);
+                resolved_type = .{ .optional = inner_ptr };
+                resolved_type_id = optional_candidate.optional_type_id;
+                optional_payload_type = optional_candidate.payload_type;
+                optional_payload_type_id = optional_candidate.payload_type_id;
+            } else if (try self.clauseParamTypesDiffer(group, i)) {
+                deinitConstructedZigType(self.allocator, resolved_type);
+                resolved_type = .any;
+                resolved_type_id = null;
             }
             const ir_param = Param{
                 .name = name,
@@ -8838,288 +8823,7 @@ pub const IrBuilder = struct {
             resolved_type_owned = false;
         }
 
-        // Reserve local indices used by destructure bindings across all clauses.
-        // These locals are defined inside guard_blocks (separate Zig scopes),
-        // so top-level code must start allocating ABOVE this range.
-        self.next_local = try self.computeMaxBindingLocalForClauses(group.clauses, patternMatrixSpanForFunctionGroup(group));
-        try self.emitCanonicalParamLocals(params.items, optional_param_idx);
-
-        var uses_decision_tree = false;
-
-        if (group.clauses.len == 1 and try self.singleClauseMatchesEveryArgument(first_clause)) {
-            // A single clause every argument matches — no dispatch needed.
-            // Emit tuple/struct/binary/map bindings and the body; a binary
-            // pattern's length/prefix checks gate the body via a guard +
-            // match_fail (audit ir-1--02). A single clause that can fail to
-            // match lowers through the decision tree below.
-            try self.emitClauseBindingsAndBody(first_clause);
-        } else if (try self.canSwitchDispatch(group)) |switch_param| {
-            // Emit switch_return for integer literal dispatch
-            var return_cases: std.ArrayList(ReturnCase) = .empty;
-            var default_instrs_result: []const Instruction = &.{};
-            var default_result: ?LocalId = null;
-
-            for (group.clauses, 0..) |clause, clause_idx| {
-                const is_last = clause_idx == group.clauses.len - 1;
-
-                if (is_last) {
-                    // Default clause — lower body into default_instrs
-                    const saved = self.current_instrs;
-                    self.current_instrs = .empty;
-                    try self.emitTupleBindings(&clause);
-                    try self.emitStructBindings(&clause);
-                    const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                    default_instrs_result = try self.current_instrs.toOwnedSlice(self.allocator);
-                    default_result = result_local;
-                    self.current_instrs = saved;
-                } else {
-                    // Literal case
-                    const pat = clause.params[switch_param].pattern.?;
-                    const lit_value: LiteralValue = switch (pat.literal) {
-                        .int => |v| .{ .int = v },
-                        else => unreachable,
-                    };
-
-                    const saved = self.current_instrs;
-                    self.current_instrs = .empty;
-                    const body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                    const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
-                    self.current_instrs = saved;
-
-                    try return_cases.append(self.allocator, .{
-                        .value = lit_value,
-                        .body_instrs = body_instrs,
-                        .return_value = body_result,
-                    });
-                }
-            }
-
-            try self.current_instrs.append(self.allocator, .{
-                .switch_return = .{
-                    .scrutinee_param = switch_param,
-                    .cases = try return_cases.toOwnedSlice(self.allocator),
-                    .default_instrs = default_instrs_result,
-                    .default_result = default_result,
-                },
-            });
-        } else if (union_param_idx) |u_param_idx| {
-            // Union switch dispatch for struct type patterns
-            var union_cases: std.ArrayList(UnionCase) = .empty;
-
-            for (group.clauses) |clause| {
-                const param = clause.params[u_param_idx];
-                const variant_name = blk: {
-                    if (param.pattern) |pat| {
-                        if (pat.* == .struct_match) {
-                            break :blk self.interner.get(pat.struct_match.type_name);
-                        }
-                    }
-                    break :blk self.resolveTypeName(param.type_id);
-                };
-
-                // Build field bindings from struct_bindings on the clause
-                var field_bindings: std.ArrayList(FieldBinding) = .empty;
-                for (clause.struct_bindings) |sb| {
-                    if (sb.param_index == u_param_idx) {
-                        try field_bindings.append(self.allocator, .{
-                            .field_name = self.interner.get(sb.field_name),
-                            .local_name = try std.fmt.allocPrint(self.allocator, "__local_{d}", .{sb.local_index}),
-                            .local_index = sb.local_index,
-                        });
-                    }
-                }
-
-                // Lower body
-                const saved = self.current_instrs;
-                self.current_instrs = .empty;
-                const body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
-                self.current_instrs = saved;
-
-                try union_cases.append(self.allocator, .{
-                    .variant_name = variant_name,
-                    .field_bindings = try field_bindings.toOwnedSlice(self.allocator),
-                    .body_instrs = body_instrs,
-                    .return_value = body_result,
-                });
-            }
-
-            try self.current_instrs.append(self.allocator, .{
-                .union_switch_return = .{
-                    .scrutinee_param = u_param_idx,
-                    .cases = try union_cases.toOwnedSlice(self.allocator),
-                },
-            });
-        } else if (optional_param_idx) |o_param_idx| {
-            // f(nil) / f(t :: T) optional dispatch. Lower each clause's
-            // body separately. The struct clause's body must observe the
-            // param as `T`, not `?T` — track `payload_local` so the ZIR
-            // emitter can redirect `param_get(o_param_idx)` reads to it
-            // while emitting the struct branch.
-            //
-            // `payload_local` is allocated AFTER the bodies are lowered.
-            // HIR resets its own `next_local` to 0 per clause, so any
-            // body bindings (`one = 1 :: i64`, etc.) get IDs starting at
-            // 0 and march upward. Allocating payload_local up front
-            // would collide with that range — `setLocal(payload_local,
-            // payload_ref)` and the body's `local_set dest=0 value=...`
-            // would write the same slot, and the ZIR drop emitted for
-            // the payload would read whichever value happened to land
-            // there last (a `comptime_int` from the body's literal,
-            // tripping `arcPtrChild`'s pointer assertion). Lowering
-            // first lets `next_local` advance past every body binding,
-            // so payload_local lands in a unique slot.
-            var nil_instrs_result: []const Instruction = &.{};
-            var nil_result: ?LocalId = null;
-            var struct_instrs_result: []const Instruction = &.{};
-            var struct_result: ?LocalId = null;
-
-            for (group.clauses) |clause| {
-                const param = clause.params[o_param_idx];
-                const is_nil_clause = blk: {
-                    if (param.pattern) |pat| {
-                        if (pat.* == .literal and pat.literal == .nil) break :blk true;
-                    }
-                    break :blk param.type_id == types_mod.TypeStore.NIL;
-                };
-
-                const saved = self.current_instrs;
-                self.current_instrs = .empty;
-
-                // The struct clause might destructure other params via
-                // tuple/struct/binary/map patterns. When it carries a binary
-                // pattern, its length/prefix checks gate the branch body
-                // through a guard + match_fail so a non-matching binary
-                // argument fails the match rather than binding zeros (audit
-                // ir-1--02); in that case the guarded body emits its own
-                // `ret`, so the dispatch's trailing ret is suppressed
-                // (`result = null`).
-                var binary_plan: BinaryMatchPlan = .{};
-                defer binary_plan.deinit(self.allocator);
-                const frame_condition: ?LocalId = if (is_nil_clause)
-                    null
-                else
-                    try self.emitBinaryMatchConditions(&clause, &binary_plan);
-
-                var body_result: ?LocalId = null;
-                if (frame_condition) |frame_gate| {
-                    // Authorization model (see emitClauseBindingsAndBody): the
-                    // frame predicate gates an outer guard whose body holds every
-                    // read; a nested value guard wraps the clause body; match_fail
-                    // stays outside.
-                    const clause_top = self.current_instrs;
-                    self.current_instrs = .empty;
-                    var value_conditions = try self.emitBinaryValueConditions(&clause, &binary_plan);
-                    defer value_conditions.deinit(self.allocator);
-                    const dominated_prefix = self.current_instrs;
-                    self.current_instrs = .empty;
-                    // Extractions materialize decoded values: inside the nested
-                    // value guard (which carries the UTF-8 validity proof).
-                    try self.emitTupleBindings(&clause);
-                    try self.emitStructBindings(&clause);
-                    try self.emitBinaryExtractions(&clause, &binary_plan);
-                    try self.emitMapBindings(&clause);
-                    const inner_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                    if (!self.currentInstrsEndInTerminator()) {
-                        try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = inner_result } });
-                    }
-                    const matched_body = try self.current_instrs.toOwnedSlice(self.allocator);
-                    self.current_instrs = dominated_prefix;
-                    const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, matched_body);
-                    self.current_instrs = clause_top;
-                    try self.current_instrs.append(self.allocator, outer_guard);
-                    try self.current_instrs.append(self.allocator, .{
-                        .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
-                    });
-                } else {
-                    // No binary parameter (or the nil clause): no frame to
-                    // authorize and no value constraint.
-                    if (!is_nil_clause) {
-                        try self.emitTupleBindings(&clause);
-                        try self.emitStructBindings(&clause);
-                        try self.emitBinaryExtractions(&clause, &binary_plan);
-                        try self.emitMapBindings(&clause);
-                    }
-                    body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
-                }
-                const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
-                self.current_instrs = saved;
-
-                if (is_nil_clause) {
-                    nil_instrs_result = body_instrs;
-                    nil_result = body_result;
-                } else {
-                    struct_instrs_result = body_instrs;
-                    struct_result = body_result;
-                }
-            }
-
-            const payload_local = self.next_local;
-            self.next_local += 1;
-            if (optional_payload_type) |payload_type| {
-                try self.known_local_types.put(payload_local, payload_type);
-            }
-            // Populate the HIR type so `local_ownership` and type-driven
-            // lowering are computed correctly for the payload local. Without
-            // this, the ownership table tags optional struct payloads as
-            // `.trivial`, and primitive payloads are re-read as the original
-            // `?T` parameter instead of the unwrapped `T` value.
-            if (optional_payload_type_id) |type_id| {
-                try self.local_hir_types.put(payload_local, type_id);
-            }
-
-            try self.current_instrs.append(self.allocator, .{
-                .optional_dispatch = .{
-                    .scrutinee_param = o_param_idx,
-                    .payload_local = payload_local,
-                    .nil_instrs = nil_instrs_result,
-                    .nil_result = nil_result,
-                    .struct_instrs = struct_instrs_result,
-                    .struct_result = struct_result,
-                },
-            });
-        } else {
-            uses_decision_tree = true;
-            // General multi-clause dispatch via decision tree
-            // Build PatternMatrix from clause params
-            var pattern_rows: std.ArrayList(hir_mod.PatternRow) = .empty;
-            for (group.clauses, 0..) |clause, clause_idx| {
-                var pats: std.ArrayList(?*const hir_mod.MatchPattern) = .empty;
-                for (clause.params) |param| {
-                    try pats.append(self.allocator, param.pattern);
-                }
-                try pattern_rows.append(self.allocator, .{
-                    .patterns = try pats.toOwnedSlice(self.allocator),
-                    .body_index = @intCast(clause_idx),
-                    .guard = clause.refinement,
-                    .pending_bindings = &.{},
-                });
-            }
-
-            // Set up scrutinee_map: param indices as scrutinee IDs
-            var scrutinee_ids: std.ArrayList(u32) = .empty;
-            for (0..group.arity) |i| {
-                try scrutinee_ids.append(self.allocator, @intCast(i));
-            }
-
-            var next_scrutinee_id: u32 = group.arity;
-            const decision = try self.compilePatternMatrixForIr(
-                .function_clauses,
-                .{
-                    .rows = try pattern_rows.toOwnedSlice(self.allocator),
-                    .column_count = group.arity,
-                    .span = patternMatrixSpanForFunctionGroup(group),
-                },
-                try scrutinee_ids.toOwnedSlice(self.allocator),
-                &next_scrutinee_id,
-                .{},
-            );
-
-            var scrutinee_map = try self.parameterScrutineeMap(group.arity);
-            defer scrutinee_map.deinit();
-
-            try self.lowerDecisionTreeForDispatchWithSpan(decision, group.clauses, &scrutinee_map, patternMatrixSpanForFunctionGroup(group));
-        }
+        try self.lowerGroupDispatch(group, dispatch, params.items, optional_payload_type, optional_payload_type_id);
 
         try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
         var entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
@@ -9142,7 +8846,8 @@ pub const IrBuilder = struct {
         // Register union dispatch info for call-site wrapping
         var pending_union_dispatch_info: ?UnionDispatchInfo = null;
         errdefer if (pending_union_dispatch_info) |*info| info.variants.deinit();
-        if (union_param_idx) |u_idx| {
+        if (dispatch == .union_variant) {
+            const u_idx = dispatch.union_variant;
             for (params.items) |p| {
                 if (p.type_expr == .struct_ref) {
                     var variants = std.StringHashMap(void).init(self.allocator);
@@ -9283,30 +8988,12 @@ pub const IrBuilder = struct {
             pending_union_dispatch_info = null;
         }
 
-        // Generate a `__try` variant whenever the catch-basin pipeline asked
-        // for one (i.e. the original function name is in `try_variant_names`).
-        //
-        // For multi-clause functions we go through the decision-tree dispatch
-        // path. Single-clause functions are regularly emitted without
-        // dispatch — but if the single clause has a non-trivial pattern
-        // (literal, struct, tuple, refinement, etc.) the call can still fail
-        // to match, and `~>` callers need a `__try` variant to detect that.
-        // We synthesise one here using the same decision-tree machinery used
-        // for multi-clause functions.
-        const single_clause_has_dispatch = blk: {
-            if (group.clauses.len != 1) break :blk false;
-            const c = group.clauses[0];
-            if (c.refinement != null) break :blk true;
-            for (c.params) |p| {
-                if (p.pattern) |pat| {
-                    if (!isTotalMatchPattern(pat)) break :blk true;
-                }
-            }
-            break :blk false;
-        };
-        const want_try_variant =
-            self.try_variant_names.contains(name_str) and
-            ((uses_decision_tree and group.clauses.len > 1) or single_clause_has_dispatch);
+        // Generate a `__try` variant whenever a `~>` step calls this group
+        // and the call can fail to match (`errorPipeStepCallCanFail`
+        // registered its name). The variant lowers the function's own
+        // dispatch (`lowerGroupDispatch`) with every no-match returning null.
+        const want_try_variant = self.try_variant_names.contains(name_str) or
+            (if (self.requested_try_variants) |requested| requested.contains(name_str) else false);
         if (want_try_variant) {
             // Use a high ID offset for __try variants to avoid colliding with
             // normal function group IDs (which come from HIR and are sequential).
@@ -9326,55 +9013,12 @@ pub const IrBuilder = struct {
             // `current_param_types` / `_hir_types` / `_unique_owners` still
             // describe this function's parameters, which the variant shares.
 
-            // Reserve binding locals (same as normal function)
-            self.next_local = try self.computeMaxBindingLocalForClauses(group.clauses, patternMatrixSpanForFunctionGroup(group));
-
-            // Re-build the decision tree with try_mode enabled
+            // The variant lowers the function's own dispatch with every
+            // no-match returning null.
+            const try_mode_before_variant = self.try_mode;
             self.try_mode = true;
-            self.current_try_arity = group.arity;
-            defer self.try_mode = false;
-
-            var try_pattern_rows: std.ArrayList(hir_mod.PatternRow) = .empty;
-            for (group.clauses, 0..) |clause, clause_idx| {
-                var pats: std.ArrayList(?*const hir_mod.MatchPattern) = .empty;
-                for (clause.params) |param| {
-                    try pats.append(self.allocator, param.pattern);
-                }
-                try try_pattern_rows.append(self.allocator, .{
-                    .patterns = try pats.toOwnedSlice(self.allocator),
-                    .body_index = @intCast(clause_idx),
-                    .guard = clause.refinement,
-                    .pending_bindings = &.{},
-                });
-            }
-
-            var try_scrutinee_ids: std.ArrayList(u32) = .empty;
-            for (0..group.arity) |i| {
-                try try_scrutinee_ids.append(self.allocator, @intCast(i));
-            }
-
-            var try_next_scrutinee_id: u32 = group.arity;
-            const try_decision = try self.compilePatternMatrixForIr(
-                .function_clauses,
-                .{
-                    .rows = try try_pattern_rows.toOwnedSlice(self.allocator),
-                    .column_count = group.arity,
-                    .span = patternMatrixSpanForFunctionGroup(group),
-                },
-                try try_scrutinee_ids.toOwnedSlice(self.allocator),
-                &try_next_scrutinee_id,
-                .{},
-            );
-
-            // Every parameter gets its entry-local: a variant is built only
-            // for decision-tree dispatch, never for the union / optional
-            // dispatch that addresses one parameter by index instead.
-            std.debug.assert(union_param_idx == null and optional_param_idx == null);
-            try self.emitCanonicalParamLocals(final_params, null);
-            var try_scrutinee_map = try self.parameterScrutineeMap(group.arity);
-            defer try_scrutinee_map.deinit();
-
-            try self.lowerDecisionTreeForDispatchWithSpan(try_decision, group.clauses, &try_scrutinee_map, patternMatrixSpanForFunctionGroup(group));
+            defer self.try_mode = try_mode_before_variant;
+            try self.lowerGroupDispatch(group, dispatch, final_params, optional_payload_type, optional_payload_type_id);
 
             try self.propagateOwnedTransfersThroughLocalGets(self.current_instrs.items);
             var try_entry_instrs_owner: ?[]const Instruction = try self.current_instrs.toOwnedSlice(self.allocator);
@@ -9446,6 +9090,10 @@ pub const IrBuilder = struct {
             errdefer if (try_protocol_box_locals_owner) |*owned_try_protocol_box_locals| deinitConstructedProtocolBoxLocals(self.allocator, owned_try_protocol_box_locals);
             var try_deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
             errdefer if (try_deep_release_owned_locals_owner) |*owned_try_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_try_deep_release_locals);
+            // The variant takes the function's parameters, so a call leaving
+            // trailing defaulted arguments out gets the same defaults.
+            var try_defaults_owner: ?[]const DefaultValue = try clonePlainSlice(DefaultValue, self.allocator, function.defaults);
+            errdefer if (try_defaults_owner) |owned_try_defaults| self.allocator.free(owned_try_defaults);
 
             const try_function = Function{
                 .id = try_func_id,
@@ -9466,6 +9114,7 @@ pub const IrBuilder = struct {
                 .is_closure = group.captures.len > 0,
                 .captures = try_captures_owner.?,
                 .local_count = self.next_local,
+                .defaults = try_defaults_owner.?,
                 .param_conventions = try_param_conventions_owner.?,
                 .local_ownership = try_local_ownership_owner.?,
                 .result_convention = try_result_convention,
@@ -9478,6 +9127,7 @@ pub const IrBuilder = struct {
             try_return_type_owner = null;
             try_body_owner = null;
             try_captures_owner = null;
+            try_defaults_owner = null;
             try_param_conventions_owner = null;
             try_local_ownership_owner = null;
             try_protocol_box_locals_owner = null;
@@ -10619,6 +10269,366 @@ pub const IrBuilder = struct {
         return try new_body.toOwnedSlice(self.allocator);
     }
 
+    /// Lower a call into `group` from its entry by `dispatch` (its
+    /// `groupDispatch`): the canonical parameter locals, then the choice
+    /// among its clauses with every clause's body. The same lowering builds
+    /// the function and, under `try_mode`, its `__try` variant, whose
+    /// no-match returns null (`clauseNoMatchInstruction`). `params` are the
+    /// function's unified parameters; `optional_payload_type` and
+    /// `optional_payload_type_id` describe an optional dispatch's payload.
+    fn lowerGroupDispatch(
+        self: *IrBuilder,
+        group: *const hir_mod.FunctionGroup,
+        dispatch: GroupDispatch,
+        params: []const Param,
+        optional_payload_type: ?ZigType,
+        optional_payload_type_id: ?types_mod.TypeId,
+    ) !void {
+        const first_clause = &group.clauses[0];
+        // Reserve local indices used by destructure bindings across all clauses.
+        // These locals are defined inside guard_blocks (separate Zig scopes),
+        // so top-level code must start allocating ABOVE this range.
+        self.next_local = try self.computeMaxBindingLocalForClauses(group.clauses, patternMatrixSpanForFunctionGroup(group));
+        try self.emitCanonicalParamLocals(params, if (dispatch == .optional_variant) dispatch.optional_variant else null);
+
+        if (dispatch == .single_clause) {
+            // A single clause every argument matches — no dispatch needed.
+            // Emit tuple/struct/binary/map bindings and the body; a binary
+            // pattern's length/prefix checks gate the body via a guard + the
+            // clause no-match (audit ir-1--02). A single clause that can fail
+            // to match lowers through the decision tree below.
+            try self.emitClauseBindingsAndBody(first_clause);
+        } else if (dispatch == .integer_switch) {
+            const switch_param = dispatch.integer_switch;
+            // Emit switch_return for integer literal dispatch
+            var return_cases: std.ArrayList(ReturnCase) = .empty;
+            var default_instrs_result: []const Instruction = &.{};
+            var default_result: ?LocalId = null;
+
+            for (group.clauses, 0..) |clause, clause_idx| {
+                const is_last = clause_idx == group.clauses.len - 1;
+
+                if (is_last) {
+                    // Default clause — lower body into default_instrs
+                    const saved = self.current_instrs;
+                    self.current_instrs = .empty;
+                    try self.emitTupleBindings(&clause);
+                    try self.emitStructBindings(&clause);
+                    const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
+                    default_instrs_result = try self.current_instrs.toOwnedSlice(self.allocator);
+                    default_result = result_local;
+                    self.current_instrs = saved;
+                } else {
+                    // Literal case
+                    const pat = clause.params[switch_param].pattern.?;
+                    const lit_value: LiteralValue = switch (pat.literal) {
+                        .int => |v| .{ .int = v },
+                        else => unreachable,
+                    };
+
+                    const saved = self.current_instrs;
+                    self.current_instrs = .empty;
+                    const body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
+                    const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
+                    self.current_instrs = saved;
+
+                    try return_cases.append(self.allocator, .{
+                        .value = lit_value,
+                        .body_instrs = body_instrs,
+                        .return_value = body_result,
+                    });
+                }
+            }
+
+            try self.current_instrs.append(self.allocator, .{
+                .switch_return = .{
+                    .scrutinee_param = switch_param,
+                    .cases = try return_cases.toOwnedSlice(self.allocator),
+                    .default_instrs = default_instrs_result,
+                    .default_result = default_result,
+                },
+            });
+        } else if (dispatch == .union_variant) {
+            const u_param_idx = dispatch.union_variant;
+            // Union switch dispatch for struct type patterns
+            var union_cases: std.ArrayList(UnionCase) = .empty;
+
+            for (group.clauses) |clause| {
+                const param = clause.params[u_param_idx];
+                const variant_name = blk: {
+                    if (param.pattern) |pat| {
+                        if (pat.* == .struct_match) {
+                            break :blk self.interner.get(pat.struct_match.type_name);
+                        }
+                    }
+                    break :blk self.resolveTypeName(param.type_id);
+                };
+
+                // Build field bindings from struct_bindings on the clause
+                var field_bindings: std.ArrayList(FieldBinding) = .empty;
+                for (clause.struct_bindings) |sb| {
+                    if (sb.param_index == u_param_idx) {
+                        try field_bindings.append(self.allocator, .{
+                            .field_name = self.interner.get(sb.field_name),
+                            .local_name = try std.fmt.allocPrint(self.allocator, "__local_{d}", .{sb.local_index}),
+                            .local_index = sb.local_index,
+                        });
+                    }
+                }
+
+                // Lower body
+                const saved = self.current_instrs;
+                self.current_instrs = .empty;
+                const body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
+                const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
+                self.current_instrs = saved;
+
+                try union_cases.append(self.allocator, .{
+                    .variant_name = variant_name,
+                    .field_bindings = try field_bindings.toOwnedSlice(self.allocator),
+                    .body_instrs = body_instrs,
+                    .return_value = body_result,
+                });
+            }
+
+            try self.current_instrs.append(self.allocator, .{
+                .union_switch_return = .{
+                    .scrutinee_param = u_param_idx,
+                    .cases = try union_cases.toOwnedSlice(self.allocator),
+                },
+            });
+        } else if (dispatch == .optional_variant) {
+            const o_param_idx = dispatch.optional_variant;
+            // f(nil) / f(t :: T) optional dispatch. Lower each clause's
+            // body separately. The struct clause's body must observe the
+            // param as `T`, not `?T` — track `payload_local` so the ZIR
+            // emitter can redirect `param_get(o_param_idx)` reads to it
+            // while emitting the struct branch.
+            //
+            // `payload_local` is allocated AFTER the bodies are lowered.
+            // HIR resets its own `next_local` to 0 per clause, so any
+            // body bindings (`one = 1 :: i64`, etc.) get IDs starting at
+            // 0 and march upward. Allocating payload_local up front
+            // would collide with that range — `setLocal(payload_local,
+            // payload_ref)` and the body's `local_set dest=0 value=...`
+            // would write the same slot, and the ZIR drop emitted for
+            // the payload would read whichever value happened to land
+            // there last (a `comptime_int` from the body's literal,
+            // tripping `arcPtrChild`'s pointer assertion). Lowering
+            // first lets `next_local` advance past every body binding,
+            // so payload_local lands in a unique slot.
+            var nil_instrs_result: []const Instruction = &.{};
+            var nil_result: ?LocalId = null;
+            var struct_instrs_result: []const Instruction = &.{};
+            var struct_result: ?LocalId = null;
+
+            for (group.clauses) |clause| {
+                const is_nil_clause = isOptionalDispatchNilParam(clause.params[o_param_idx]);
+
+                const saved = self.current_instrs;
+                self.current_instrs = .empty;
+
+                // The struct clause might destructure other params via
+                // tuple/struct/binary/map patterns. When it carries a binary
+                // pattern, its length/prefix checks gate the branch body
+                // through a guard + match_fail so a non-matching binary
+                // argument fails the match rather than binding zeros (audit
+                // ir-1--02); in that case the guarded body emits its own
+                // `ret`, so the dispatch's trailing ret is suppressed
+                // (`result = null`).
+                var binary_plan: BinaryMatchPlan = .{};
+                defer binary_plan.deinit(self.allocator);
+                const frame_condition: ?LocalId = if (is_nil_clause)
+                    null
+                else
+                    try self.emitBinaryMatchConditions(&clause, &binary_plan);
+
+                var body_result: ?LocalId = null;
+                if (frame_condition) |frame_gate| {
+                    // Authorization model (see emitClauseBindingsAndBody): the
+                    // frame predicate gates an outer guard whose body holds every
+                    // read; a nested value guard wraps the clause body; match_fail
+                    // stays outside.
+                    const clause_top = self.current_instrs;
+                    self.current_instrs = .empty;
+                    var value_conditions = try self.emitBinaryValueConditions(&clause, &binary_plan);
+                    defer value_conditions.deinit(self.allocator);
+                    const dominated_prefix = self.current_instrs;
+                    self.current_instrs = .empty;
+                    // Extractions materialize decoded values: inside the nested
+                    // value guard (which carries the UTF-8 validity proof).
+                    try self.emitTupleBindings(&clause);
+                    try self.emitStructBindings(&clause);
+                    try self.emitBinaryExtractions(&clause, &binary_plan);
+                    try self.emitMapBindings(&clause);
+                    const inner_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
+                    if (!self.currentInstrsEndInTerminator()) {
+                        try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = inner_result } });
+                    }
+                    const matched_body = try self.current_instrs.toOwnedSlice(self.allocator);
+                    self.current_instrs = dominated_prefix;
+                    const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, matched_body);
+                    self.current_instrs = clause_top;
+                    try self.current_instrs.append(self.allocator, outer_guard);
+                    try self.current_instrs.append(self.allocator, self.clauseNoMatchInstruction());
+                } else {
+                    // No binary parameter (or the nil clause): no frame to
+                    // authorize and no value constraint.
+                    if (!is_nil_clause) {
+                        try self.emitTupleBindings(&clause);
+                        try self.emitStructBindings(&clause);
+                        try self.emitBinaryExtractions(&clause, &binary_plan);
+                        try self.emitMapBindings(&clause);
+                    }
+                    body_result = try self.lowerBlockExpecting(clause.body, clause.return_type);
+                }
+                const body_instrs = try self.current_instrs.toOwnedSlice(self.allocator);
+                self.current_instrs = saved;
+
+                if (is_nil_clause) {
+                    nil_instrs_result = body_instrs;
+                    nil_result = body_result;
+                } else {
+                    struct_instrs_result = body_instrs;
+                    struct_result = body_result;
+                }
+            }
+
+            const payload_local = self.next_local;
+            self.next_local += 1;
+            if (optional_payload_type) |payload_type| {
+                try self.known_local_types.put(payload_local, payload_type);
+            }
+            // Populate the HIR type so `local_ownership` and type-driven
+            // lowering are computed correctly for the payload local. Without
+            // this, the ownership table tags optional struct payloads as
+            // `.trivial`, and primitive payloads are re-read as the original
+            // `?T` parameter instead of the unwrapped `T` value.
+            if (optional_payload_type_id) |type_id| {
+                try self.local_hir_types.put(payload_local, type_id);
+            }
+
+            try self.current_instrs.append(self.allocator, .{
+                .optional_dispatch = .{
+                    .scrutinee_param = o_param_idx,
+                    .payload_local = payload_local,
+                    .nil_instrs = nil_instrs_result,
+                    .nil_result = nil_result,
+                    .struct_instrs = struct_instrs_result,
+                    .struct_result = struct_result,
+                },
+            });
+        } else {
+            // General multi-clause dispatch via decision tree
+            // Build PatternMatrix from clause params
+            var pattern_rows: std.ArrayList(hir_mod.PatternRow) = .empty;
+            for (group.clauses, 0..) |clause, clause_idx| {
+                var pats: std.ArrayList(?*const hir_mod.MatchPattern) = .empty;
+                for (clause.params) |param| {
+                    try pats.append(self.allocator, param.pattern);
+                }
+                try pattern_rows.append(self.allocator, .{
+                    .patterns = try pats.toOwnedSlice(self.allocator),
+                    .body_index = @intCast(clause_idx),
+                    .guard = clause.refinement,
+                    .pending_bindings = &.{},
+                });
+            }
+
+            // Set up scrutinee_map: param indices as scrutinee IDs
+            var scrutinee_ids: std.ArrayList(u32) = .empty;
+            for (0..group.arity) |i| {
+                try scrutinee_ids.append(self.allocator, @intCast(i));
+            }
+
+            var next_scrutinee_id: u32 = group.arity;
+            const decision = try self.compilePatternMatrixForIr(
+                .function_clauses,
+                .{
+                    .rows = try pattern_rows.toOwnedSlice(self.allocator),
+                    .column_count = group.arity,
+                    .span = patternMatrixSpanForFunctionGroup(group),
+                },
+                try scrutinee_ids.toOwnedSlice(self.allocator),
+                &next_scrutinee_id,
+                .{},
+            );
+
+            var scrutinee_map = try self.parameterScrutineeMap(group.arity);
+            defer scrutinee_map.deinit();
+
+            try self.lowerDecisionTreeForDispatchWithSpan(decision, group.clauses, &scrutinee_map, patternMatrixSpanForFunctionGroup(group));
+        }
+    }
+
+    /// How `buildFunctionGroup` lowers the choice among `group`'s clauses.
+    /// Union and optional dispatch each require every other parameter to be
+    /// a bare binding, so at most one parameter qualifies: two would leave
+    /// only bindings, a type-only overload group.
+    fn groupDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup) TypeWalkError!GroupDispatch {
+        if (self.type_store) |ts| {
+            if (hir_mod.isTypeOnlyOverloadGroup(ts, group)) return .clause_entrypoints;
+        }
+        if (group.clauses.len == 1) {
+            return if (try self.singleClauseMatchesEveryArgument(&group.clauses[0])) .single_clause else .decision_tree;
+        }
+        if (try self.canSwitchDispatch(group)) |param_index| return .{ .integer_switch = param_index };
+        for (0..group.arity) |param_index| {
+            if (!(try self.clauseParamTypesDiffer(group, param_index))) continue;
+            if (try self.unionDispatchTypeNames(group, @intCast(param_index))) |type_names| {
+                self.allocator.free(type_names);
+                return .{ .union_variant = @intCast(param_index) };
+            }
+            if (try self.canOptionalDispatch(group, @intCast(param_index))) |candidate| {
+                deinitConstructedZigType(self.allocator, candidate.payload_type);
+                return .{ .optional_variant = @intCast(param_index) };
+            }
+        }
+        return .decision_tree;
+    }
+
+    /// Whether a call into `group` can fail to match its arguments, by the
+    /// dispatch `groupDispatch` gives it. A `~>` step calling a group that
+    /// can fail calls its `__try` variant, so a no-match reaches the catch
+    /// basin.
+    fn groupCallCanFailToMatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup) TypeWalkError!bool {
+        return switch (try self.groupDispatch(group)) {
+            // Only a binary parameter's frame can reject the argument.
+            .single_clause => clauseCanFailToMatch(self.allocator, &group.clauses[0]),
+            .integer_switch, .union_variant => false,
+            // The nil clause always runs; the payload clause rejects a value
+            // only through a binary frame check, counted here as any payload
+            // pattern that can fail.
+            .optional_variant => |param_index| for (group.clauses) |*clause| {
+                if (isOptionalDispatchNilParam(clause.params[param_index])) continue;
+                if (try clauseCanFailToMatch(self.allocator, clause)) break true;
+            } else false,
+            .decision_tree => true,
+            // Each call runs the clause its argument types select, which
+            // rejects an argument only through an atom-literal parameter.
+            .clause_entrypoints => for (group.clauses) |*clause| {
+                if (try clauseCanFailToMatch(self.allocator, clause)) break true;
+            } else false,
+        };
+    }
+
+    /// Whether `group`'s clauses declare parameter `param_index` at different
+    /// types, so the parameter unifies to a union, an optional, or `any`.
+    fn clauseParamTypesDiffer(self: *IrBuilder, group: *const hir_mod.FunctionGroup, param_index: usize) TypeWalkError!bool {
+        if (group.clauses.len < 2 or param_index >= group.clauses[0].params.len) return false;
+        const first_type = try typeIdToZigTypeWithStore(group.clauses[0].params[param_index].type_id, self.type_store);
+        defer deinitConstructedZigType(self.allocator, first_type);
+        for (group.clauses[1..]) |clause| {
+            if (param_index >= clause.params.len) continue;
+            const other_type = try typeIdToZigTypeWithStore(clause.params[param_index].type_id, self.type_store);
+            defer deinitConstructedZigType(self.allocator, other_type);
+            if (std.meta.activeTag(other_type) != std.meta.activeTag(first_type)) return true;
+            if (first_type == .struct_ref and other_type == .struct_ref and
+                !std.mem.eql(u8, first_type.struct_ref, other_type.struct_ref)) return true;
+        }
+        return false;
+    }
+
     /// Check if multi-clause function can emit switch_return for integer literals.
     /// Returns the param index to switch on if eligible.
     fn canSwitchDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup) TypeWalkError!?u32 {
@@ -10719,10 +10729,8 @@ pub const IrBuilder = struct {
         if (group.clauses.len < 2) return null;
         const ts = self.type_store orelse return null;
 
-        var payload_type: ?ZigType = null;
         var payload_type_id: ?types_mod.TypeId = null;
         var saw_nil = false;
-        var saw_payload = false;
 
         for (group.clauses) |clause| {
             if (param_idx >= clause.params.len) return null;
@@ -10746,18 +10754,7 @@ pub const IrBuilder = struct {
                 }
             }
 
-            // Match nil either by type or by literal pattern. Source
-            // code like `pub fn count(nil)` parses with a `literal nil`
-            // pattern and a still-unresolved param type_id; the
-            // pattern is the authoritative signal.
-            const is_nil_pattern = blk: {
-                if (param.pattern) |pat| {
-                    if (pat.* == .literal and pat.literal == .nil) break :blk true;
-                }
-                break :blk false;
-            };
-
-            if (is_nil_pattern or tid == types_mod.TypeStore.NIL) {
+            if (isOptionalDispatchNilParam(param)) {
                 saw_nil = true;
                 continue;
             }
@@ -10766,25 +10763,71 @@ pub const IrBuilder = struct {
             if (payload_type_id) |existing| {
                 if (!ts.typeEquals(existing, tid)) return null;
             } else {
-                payload_type = try typeIdToZigTypeWithStore(tid, ts);
                 payload_type_id = tid;
             }
-            saw_payload = true;
         }
 
-        if (!saw_nil or !saw_payload) return null;
+        if (!saw_nil) return null;
+        const payload_id = payload_type_id orelse return null;
         return .{
-            .payload_type = payload_type.?,
-            .payload_type_id = payload_type_id.?,
-            .optional_type_id = findOptionalUnionTypeId(ts, payload_type_id.?),
+            .payload_type = try typeIdToZigTypeWithStore(payload_id, ts),
+            .payload_type_id = payload_id,
+            .optional_type_id = findOptionalUnionTypeId(ts, payload_id),
         };
     }
 
     fn canUnionDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup, param_idx: u32) !?[]const u8 {
+        const type_names = (try self.unionDispatchTypeNames(group, param_idx)) orelse return null;
+        defer self.allocator.free(type_names);
+
+        // Build the union name from the function group name
+        const raw_name = if (group.name < self.interner.strings.items.len)
+            self.interner.get(group.name)
+        else
+            "anonymous";
+        const func_name = if (self.current_struct_prefix) |prefix|
+            try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ prefix, raw_name })
+        else
+            raw_name;
+        const union_name = try std.fmt.allocPrint(self.allocator, "{s}_Union", .{func_name});
+
+        // Synthesize the union type definition. The variant NAME stays
+        // the bare struct name (it doubles as the dispatch tag); the
+        // payload is the nominal struct itself, which the typed ZIR
+        // emission resolves inside the union's own synthetic module via
+        // an `@import` instruction (P0-08 — payloads are structured
+        // types, never rendered source strings; every payload here is a
+        // struct, guarded by `unionDispatchTypeNames`' `.struct_type`
+        // checks).
+        var variants: std.ArrayList(UnionVariant) = .empty;
+        for (type_names) |tn| {
+            try variants.append(self.allocator, .{
+                .name = tn,
+                .payload_type = .{ .struct_ref = tn },
+            });
+        }
+
+        try self.synthesized_type_defs.append(self.allocator, .{
+            .name = union_name,
+            .kind = .{ .union_def = .{
+                .variants = try variants.toOwnedSlice(self.allocator),
+            } },
+        });
+
+        return union_name;
+    }
+
+    /// The struct type names `group`'s clauses take at parameter
+    /// `param_idx` when they dispatch by type union -- each clause a
+    /// distinct struct type, with no guard and no pattern on another
+    /// parameter -- else null. Pure: `canUnionDispatch` synthesizes the
+    /// union type from it.
+    fn unionDispatchTypeNames(self: *IrBuilder, group: *const hir_mod.FunctionGroup, param_idx: u32) !?[]const []const u8 {
         if (group.clauses.len < 2) return null;
         const ts = self.type_store orelse return null;
 
         var type_names: std.ArrayList([]const u8) = .empty;
+        defer type_names.deinit(self.allocator);
 
         for (group.clauses) |clause| {
             if (param_idx >= clause.params.len) return null;
@@ -10848,41 +10891,7 @@ pub const IrBuilder = struct {
         }
 
         if (type_names.items.len < 2) return null;
-
-        // Build the union name from the function group name
-        const raw_name = if (group.name < self.interner.strings.items.len)
-            self.interner.get(group.name)
-        else
-            "anonymous";
-        const func_name = if (self.current_struct_prefix) |prefix|
-            try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ prefix, raw_name })
-        else
-            raw_name;
-        const union_name = try std.fmt.allocPrint(self.allocator, "{s}_Union", .{func_name});
-
-        // Synthesize the union type definition. The variant NAME stays
-        // the bare struct name (it doubles as the dispatch tag); the
-        // payload is the nominal struct itself, which the typed ZIR
-        // emission resolves inside the union's own synthetic module via
-        // an `@import` instruction (P0-08 — payloads are structured
-        // types, never rendered source strings; every payload here is a
-        // struct, guarded by the `.struct_type` checks above).
-        var variants: std.ArrayList(UnionVariant) = .empty;
-        for (type_names.items) |tn| {
-            try variants.append(self.allocator, .{
-                .name = tn,
-                .payload_type = .{ .struct_ref = tn },
-            });
-        }
-
-        try self.synthesized_type_defs.append(self.allocator, .{
-            .name = union_name,
-            .kind = .{ .union_def = .{
-                .variants = try variants.toOwnedSlice(self.allocator),
-            } },
-        });
-
-        return union_name;
+        return try type_names.toOwnedSlice(self.allocator);
     }
 
     const BinarySegmentSite = struct {
@@ -11449,16 +11458,28 @@ pub const IrBuilder = struct {
         return true;
     }
 
+    /// The instruction a function's clause dispatch ends in when no clause
+    /// matches its arguments: the no-matching-clause abort, or -- lowering a
+    /// `__try` variant (`try_mode`) -- the null return that hands a `~>`
+    /// step's value to its catch basin.
+    fn clauseNoMatchInstruction(self: *const IrBuilder) Instruction {
+        return if (self.try_mode)
+            .{ .match_error_return = .{} }
+        else
+            .{ .match_fail = .{ .message = "no matching clause", .kind = .match_clause } };
+    }
+
     /// Emit all of a single-clause function's parameter bindings
     /// (tuple/struct/binary/map), its body, and the trailing `ret`.
     ///
     /// With a binary-pattern parameter that has a fixed frame, the lowering is
     /// the authorization model: the frame/prefix predicate gates an outer
     /// `guard_block` whose body holds every read, and a nested guard on the
-    /// value constraints wraps the body; a `match_fail{.match_clause}` follows
-    /// so a non-matching argument raises the no-matching-clause error instead
-    /// of binding zeroed garbage (audit ir-1--02). Without binary params it is
-    /// the plain inline sequence.
+    /// value constraints wraps the body; the clause no-match
+    /// (`clauseNoMatchInstruction`) follows so a non-matching argument raises
+    /// the no-matching-clause error -- or, in a `__try` variant, returns null
+    /// -- instead of binding zeroed garbage (audit ir-1--02). Without binary
+    /// params it is the plain inline sequence.
     fn emitClauseBindingsAndBody(self: *IrBuilder, clause: *const hir_mod.Clause) !void {
         var binary_plan: BinaryMatchPlan = .{};
         defer binary_plan.deinit(self.allocator);
@@ -11471,8 +11492,8 @@ pub const IrBuilder = struct {
             // guard's condition, and every read -- the value comparisons and the
             // extractions -- runs inside its body, authorized by it. A nested
             // guard on the value constraints wraps the clause body. The trailing
-            // match_fail stays outside so a non-matching argument raises rather
-            // than binding zeroed garbage (audit ir-1--02).
+            // clause no-match stays outside so a non-matching argument fails
+            // rather than binding zeroed garbage (audit ir-1--02).
             const saved = self.current_instrs;
             self.current_instrs = .empty;
             var value_conditions = try self.emitBinaryValueConditions(clause, &binary_plan);
@@ -11495,9 +11516,7 @@ pub const IrBuilder = struct {
             const outer_guard = try self.buildFrameAuthorizedBinaryMatch(frame_gate, &value_conditions, matched_body);
             self.current_instrs = saved;
             try self.current_instrs.append(self.allocator, outer_guard);
-            try self.current_instrs.append(self.allocator, .{
-                .match_fail = .{ .message = "no matching clause", .kind = .match_clause },
-            });
+            try self.current_instrs.append(self.allocator, self.clauseNoMatchInstruction());
             return;
         }
 
@@ -15377,18 +15396,7 @@ pub const IrBuilder = struct {
                 const result_local = try self.lowerBlockExpecting(clause.body, clause.return_type);
                 try self.current_instrs.append(self.allocator, .{ .ret = .{ .value = result_local } });
             },
-            .failure => {
-                if (self.try_mode) {
-                    // Return sentinel empty string — caller checks and substitutes handler
-                    try self.current_instrs.append(self.allocator, .{
-                        .match_error_return = .{},
-                    });
-                } else {
-                    try self.current_instrs.append(self.allocator, .{
-                        .match_fail = .{ .message = "no matching clause" },
-                    });
-                }
-            },
+            .failure => try self.current_instrs.append(self.allocator, self.clauseNoMatchInstruction()),
             .pin_load => |load| {
                 // Same contract as the case walker: ordinary lowering for
                 // the storage value, registered under the synthetic
@@ -18758,21 +18766,22 @@ pub const IrBuilder = struct {
         });
     }
 
-    /// Pre-scan HIR block to find error_pipe expressions with
-    /// is_dispatched steps, registering their function names in try_variant_names.
-    /// This runs before function bodies are built so __try variants are generated.
-    fn scanForTryVariantNames(self: *IrBuilder, block: *const hir_mod.Block) error{ OutOfMemory, IrStructuralBudgetExceeded, UnknownFunctionGroup }!void {
+    /// Pre-scan HIR block to find error_pipe expressions whose steps call a
+    /// function that can fail to match, registering the function names in
+    /// try_variant_names. This runs before function bodies are built so
+    /// __try variants are generated.
+    fn scanForTryVariantNames(self: *IrBuilder, block: *const hir_mod.Block) TryVariantScanError!void {
         try self.scanTryVariantFrames(.{ .block = block });
     }
 
-    fn scanExprForTryVariants(self: *IrBuilder, expr: *const hir_mod.Expr) error{ OutOfMemory, IrStructuralBudgetExceeded, UnknownFunctionGroup }!void {
+    fn scanExprForTryVariants(self: *IrBuilder, expr: *const hir_mod.Expr) TryVariantScanError!void {
         try self.scanTryVariantFrames(.{ .expr = expr });
     }
 
     fn scanTryVariantFrames(
         self: *IrBuilder,
         root: TryVariantScanFrame,
-    ) error{ OutOfMemory, IrStructuralBudgetExceeded, UnknownFunctionGroup }!void {
+    ) TryVariantScanError!void {
         var stack: std.ArrayList(TryVariantScanFrame) = .empty;
         defer stack.deinit(self.allocator);
         try stack.append(self.allocator, root);
@@ -18825,7 +18834,8 @@ pub const IrBuilder = struct {
                         while (step_index != 0) {
                             step_index -= 1;
                             const step = ep.steps[step_index];
-                            if (step.is_dispatched and step.expr.kind == .call) {
+                            // Step 0 is the piped base value, not a call.
+                            if (step_index != 0 and try self.errorPipeStepCallCanFail(step)) {
                                 try self.registerTryVariantForErrorPipeStep(step);
                             }
                             try stack.append(self.allocator, .{ .expr = step.expr });
@@ -19040,10 +19050,6 @@ pub const IrBuilder = struct {
         step: hir_mod.ErrorPipeStep,
     ) error{ OutOfMemory, UnknownFunctionGroup }!void {
         const call = step.expr.kind.call;
-        switch (call.target) {
-            .named, .direct => {},
-            else => return,
-        }
         // +1 for the piped value which becomes the first argument.
         var call_name = try self.resolveErrorPipeStepCallName(call, call.args.len + 1);
         errdefer call_name.deinit(self.allocator);
@@ -19055,6 +19061,31 @@ pub const IrBuilder = struct {
             entry.key_ptr.* = call_name.transfer();
             entry.value_ptr.* = {};
         }
+    }
+
+    /// Whether an error-pipe step (after the base value) calls a function
+    /// that can fail to match its arguments (`groupCallCanFailToMatch`): it
+    /// then calls the function's `__try` variant, and a no-match hands the
+    /// piped value to the catch basin -- a *dispatched* step. A step calling
+    /// a closure, or a function whose dispatch always selects a clause, is an
+    /// ordinary call.
+    fn errorPipeStepCallCanFail(self: *IrBuilder, step: hir_mod.ErrorPipeStep) TryVariantScanError!bool {
+        if (step.expr.kind != .call) return false;
+        const call = step.expr.kind.call;
+        const group_id = switch (call.target) {
+            .direct => |direct| direct.function_group_id,
+            .named => blk: {
+                // +1 for the piped value which becomes the first argument.
+                var call_name = try self.resolveErrorPipeStepCallName(call, call.args.len + 1);
+                defer call_name.deinit(self.allocator);
+                // An unknown name fails to compile as a call either way.
+                const known_group = self.known_function_names.get(call_name.value) orelse return false;
+                break :blk known_group orelse return false;
+            },
+            else => return false,
+        };
+        const emitted = self.function_groups_by_id.get(group_id) orelse return error.UnknownFunctionGroup;
+        return self.groupCallCanFailToMatch(emitted.group);
     }
 
     /// The IR name an error-pipe step calls at its piped `arity`: the symbol
@@ -19148,9 +19179,9 @@ pub const IrBuilder = struct {
         return null;
     }
 
-    /// Lower a non-dispatched call step inside an error pipe (a
-    /// single-clause total function). The call is emitted inline at the
-    /// current `current_instrs` position. Returns the local that holds the
+    /// Lower an error-pipe call step whose callee cannot fail to match
+    /// (`errorPipeStepCallCanFail`) as an ordinary call. The call is emitted
+    /// inline at the current `current_instrs` position. Returns the local that holds the
     /// call's result so it can be threaded into the next pipe step.
     fn lowerSingleErrorPipeCall(self: *IrBuilder, step: hir_mod.ErrorPipeStep, pipe_val: LocalId) anyerror!LocalId {
         const call = step.expr.kind.call;
@@ -19265,7 +19296,7 @@ pub const IrBuilder = struct {
         while (rem_idx < remaining.len) : (rem_idx += 1) {
             const next_step = remaining[rem_idx];
             if (next_step.expr.kind != .call) continue;
-            if (!next_step.is_dispatched) {
+            if (!(try self.errorPipeStepCallCanFail(next_step))) {
                 const lowered = try self.lowerSingleErrorPipeCall(next_step, success_pipe_val);
                 success_pipe_val = lowered;
                 continue;
@@ -21090,9 +21121,10 @@ pub const IrBuilder = struct {
                 while (idx < remaining_steps.len) : (idx += 1) {
                     const step = remaining_steps[idx];
                     if (step.expr.kind != .call) continue;
-                    if (!step.is_dispatched) {
-                        // Single-clause total step: emit a regular call
-                        // inline, then continue with the next step.
+                    if (!(try self.errorPipeStepCallCanFail(step))) {
+                        // A step whose call cannot fail to match: emit a
+                        // regular call inline, then continue with the next
+                        // step.
                         const lowered = try self.lowerSingleErrorPipeCall(step, pipe_val);
                         pipe_val = lowered;
                         continue;
@@ -21527,6 +21559,50 @@ pub const IrBuilder = struct {
         return "UnknownType";
     }
 
+    /// Register every function group of `name_program` -- its symbol names
+    /// (`registerKnownFunctionName`) and its group (`function_groups_by_id`)
+    /// -- so calls and `~>` steps resolve against the whole program. Returns
+    /// the largest group id, the floor for `__try` variant ids.
+    pub fn registerProgramFunctionNames(self: *IrBuilder, name_program: *const hir_mod.Program) error{OutOfMemory}!FunctionId {
+        var max_group_id: FunctionId = 0;
+        for (name_program.structs) |mod| {
+            const struct_prefix = try self.structNameToPrefix(mod.name);
+            for (mod.functions) |*func_group| {
+                if (func_group.id > max_group_id) max_group_id = func_group.id;
+                try self.registerKnownFunctionName(func_group, struct_prefix);
+                try self.function_groups_by_id.put(self.allocator, func_group.id, .{ .group = func_group, .struct_prefix = struct_prefix });
+            }
+        }
+        for (name_program.top_functions) |*func_group| {
+            if (func_group.id > max_group_id) max_group_id = func_group.id;
+            try self.registerKnownFunctionName(func_group, null);
+            try self.function_groups_by_id.put(self.allocator, func_group.id, .{ .group = func_group, .struct_prefix = null });
+        }
+        return max_group_id;
+    }
+
+    /// Register in `try_variant_names` the function every dispatched `~>`
+    /// step of `program` calls, each struct's steps resolved in that struct
+    /// as its bodies will be. Needs `registerProgramFunctionNames` first.
+    pub fn scanProgramForTryVariants(self: *IrBuilder, program: *const hir_mod.Program) TryVariantScanError!void {
+        const struct_prefix_before_scan = self.current_struct_prefix;
+        defer self.current_struct_prefix = struct_prefix_before_scan;
+        for (program.structs) |mod| {
+            self.current_struct_prefix = try self.structNameToPrefix(mod.name);
+            for (mod.functions) |func_group| {
+                for (func_group.clauses) |clause| {
+                    try self.scanForTryVariantNames(clause.body);
+                }
+            }
+        }
+        self.current_struct_prefix = null;
+        for (program.top_functions) |func_group| {
+            for (func_group.clauses) |clause| {
+                try self.scanForTryVariantNames(clause.body);
+            }
+        }
+    }
+
     /// Register the IR symbol names `group` is emitted under, in the struct
     /// named by `struct_prefix` (null: top level) -- one `__clause_N`
     /// entrypoint per clause of a type-only overload group, else
@@ -21534,10 +21610,10 @@ pub const IrBuilder = struct {
     fn registerKnownFunctionName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, struct_prefix: ?[]const u8) !void {
         if (self.type_store != null and hir_mod.isTypeOnlyOverloadGroup(self.type_store.?, group)) {
             for (group.clauses, 0..) |_, clause_index| {
-                try self.known_function_names.put(try self.groupSymbolName(group, clause_index, struct_prefix), {});
+                try self.known_function_names.put(try self.groupSymbolName(group, clause_index, struct_prefix), group.id);
             }
         } else {
-            try self.known_function_names.put(try self.groupSymbolName(group, null, struct_prefix), {});
+            try self.known_function_names.put(try self.groupSymbolName(group, null, struct_prefix), group.id);
         }
     }
 
@@ -21877,23 +21953,27 @@ fn zigTypeToEncodedName(zig_type: ZigType) ?[]const u8 {
     };
 }
 
-/// Whether a HIR `MatchPattern` is total — guaranteed to match any value of
-/// its declared parameter type without runtime inspection. Fresh bindings and
-/// wildcards qualify; repeated bindings and lexical pins are runtime equality
-/// constraints, and literals, tuples, lists, struct patterns, maps, list-cons,
-/// and binary patterns all perform some structural check and so can fail to
-/// match. Used by `__try`-variant generation to decide whether a
-/// single-clause function needs a dispatch wrapper for catch-basin callers;
-/// it mirrors the HIR's `isTotalParamPattern`, which marks the pipe steps
-/// that call the `__try` variant, so the two must stay in step. Whether a
-/// pattern can actually reject an argument of its type is
-/// `patternCanFailToMatch`.
-fn isTotalMatchPattern(pattern: *const hir_mod.MatchPattern) bool {
-    return switch (pattern.*) {
-        .wildcard, .fresh_bind => true,
-        .repeated_bind, .lexical_pin => false,
-        else => false,
-    };
+/// Whether an optional-dispatch clause takes `nil` at its dispatch
+/// parameter: by the `nil` literal pattern -- source like `fn count(nil)`
+/// parses with the pattern and a still-unresolved parameter type, so the
+/// pattern is the authoritative signal -- or by a `nil`-typed binding.
+fn isOptionalDispatchNilParam(param: hir_mod.TypedParam) bool {
+    if (param.pattern) |pattern| {
+        if (pattern.* == .literal and pattern.literal == .nil) return true;
+    }
+    return param.type_id == types_mod.TypeStore.NIL;
+}
+
+/// Whether `clause` can reject arguments of its parameters' declared types:
+/// it has a guard, or a parameter pattern that can fail to match
+/// (`patternCanFailToMatch`).
+fn clauseCanFailToMatch(allocator: std.mem.Allocator, clause: *const hir_mod.Clause) error{OutOfMemory}!bool {
+    if (clause.refinement != null) return true;
+    for (clause.params) |param| {
+        const pattern = param.pattern orelse continue;
+        if (try patternCanFailToMatch(allocator, pattern)) return true;
+    }
+    return false;
 }
 
 /// Whether matching `pattern` can fail for an argument of its parameter's
@@ -26586,8 +26666,8 @@ test "P4J2 error-pipe try variant registration frees duplicate formatted names" 
         .type_id = types_mod.TypeStore.I64,
         .span = p4j2Span(),
     };
-    const step = hir_mod.ErrorPipeStep{ .expr = &call_expr, .is_dispatched = true };
-    try builder.known_function_names.put("step__1", {});
+    const step = hir_mod.ErrorPipeStep{ .expr = &call_expr };
+    try builder.known_function_names.put("step__1", null);
 
     try builder.registerTryVariantForErrorPipeStep(step);
     try builder.registerTryVariantForErrorPipeStep(step);
@@ -26614,7 +26694,7 @@ test "P4J2 error-pipe try variant registration owns a step name that resolves to
         .type_id = types_mod.TypeStore.I64,
         .span = p4j2Span(),
     };
-    const step = hir_mod.ErrorPipeStep{ .expr = &call_expr, .is_dispatched = true };
+    const step = hir_mod.ErrorPipeStep{ .expr = &call_expr };
 
     // Resolution keeps the bare name, as an ordinary call would; the
     // registry still owns its key (the call's name is borrowed).
@@ -26639,7 +26719,7 @@ test "P4J2 lowerSingleErrorPipeCall rolls back owned call payloads on allocation
         .type_id = types_mod.TypeStore.I64,
         .span = p4j2Span(),
     };
-    const step = hir_mod.ErrorPipeStep{ .expr = &call_expr, .is_dispatched = false };
+    const step = hir_mod.ErrorPipeStep{ .expr = &call_expr };
 
     for (0..16) |failure_offset| {
         var interner = ast.StringInterner.init(std.testing.allocator);
@@ -29423,6 +29503,180 @@ test "canUnionDispatch bails when a clause carries a refinement guard" {
     try std.testing.expect((try builder.canUnionDispatch(group, 0)) == null);
 }
 
+/// How a call into `func_name`, declared in struct `Test` of `source`,
+/// dispatches once the program is type-checked -- the checker resolves the
+/// struct-typed parameters union and optional dispatch read -- and whether
+/// it can fail to match.
+const GroupDispatchFactsForTest = struct {
+    dispatch: GroupDispatch,
+    can_fail: bool,
+};
+
+fn groupDispatchFactsForTest(source: []const u8, func_name: []const u8) !GroupDispatchFactsForTest {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    var type_store = try types_mod.TypeStore.init(alloc, parser.interner);
+    var checker = types_mod.TypeChecker.initWithSharedStore(alloc, &type_store, parser.interner, &collector.graph);
+    try checker.checkProgram(&program);
+    var hir_builder = hir_mod.HirBuilder.init(alloc, parser.interner, &collector.graph, &type_store);
+    const hir_program = try hir_builder.buildProgram(&program);
+
+    var builder = IrBuilder.init(alloc, parser.interner);
+    builder.type_store = &type_store;
+    for (hir_program.structs) |struct_info| {
+        if (!std.mem.eql(u8, parser.interner.get(struct_info.name.parts[0]), "Test")) continue;
+        for (struct_info.functions) |*group| {
+            if (std.mem.eql(u8, parser.interner.get(group.name), func_name)) {
+                return .{
+                    .dispatch = try builder.groupDispatch(group),
+                    .can_fail = try builder.groupCallCanFailToMatch(group),
+                };
+            }
+        }
+    }
+    return error.FunctionGroupNotFound;
+}
+
+fn groupCallCanFailToMatchForTest(source: []const u8, func_name: []const u8) !bool {
+    return (try groupDispatchFactsForTest(source, func_name)).can_fail;
+}
+
+test "a call into a nil clause beside a binary payload clause can fail to match" {
+    const facts = try groupDispatchFactsForTest(
+        \\pub struct Test {
+        \\  fn f(nil) -> i64 { 0 }
+        \\  fn f(<<"GET ", _rest::String>> :: String) -> i64 { 1 }
+        \\}
+    , "f");
+    try std.testing.expectEqual(GroupDispatch{ .optional_variant = 0 }, facts.dispatch);
+    try std.testing.expect(facts.can_fail);
+}
+
+test "a nil clause beside one binding payload clause dispatches on the optional" {
+    const facts = try groupDispatchFactsForTest(
+        \\pub struct Test {
+        \\  fn f(nil) -> i64 { 0 }
+        \\  fn f(value :: i64) -> i64 { value }
+        \\}
+    , "f");
+    try std.testing.expectEqual(GroupDispatch{ .optional_variant = 0 }, facts.dispatch);
+    try std.testing.expect(!facts.can_fail);
+}
+
+test "clauses told apart only by parameter type are one entrypoint per clause" {
+    const facts = try groupDispatchFactsForTest(
+        \\pub struct Alpha { value :: i64 }
+        \\pub struct Beta { value :: i64 }
+        \\pub struct Test {
+        \\  fn f(alpha :: Alpha) -> i64 { alpha.value }
+        \\  fn f(beta :: Beta) -> i64 { beta.value }
+        \\}
+    , "f");
+    try std.testing.expect(facts.dispatch == .clause_entrypoints);
+    try std.testing.expect(!facts.can_fail);
+}
+
+test "a call into integer-literal clauses ending in a fallback clause cannot fail to match" {
+    try std.testing.expect(!(try groupCallCanFailToMatchForTest(
+        \\pub struct Test {
+        \\  fn f(0 :: i64) -> i64 { 1 }
+        \\  fn f(_ :: i64) -> i64 { 2 }
+        \\}
+    , "f")));
+}
+
+test "a call into integer-literal clauses without a fallback clause can fail to match" {
+    try std.testing.expect(try groupCallCanFailToMatchForTest(
+        \\pub struct Test {
+        \\  fn f(0 :: i64) -> i64 { 1 }
+        \\  fn f(1 :: i64) -> i64 { 2 }
+        \\}
+    , "f"));
+}
+
+test "a call into a nil clause beside a struct clause cannot fail to match" {
+    try std.testing.expect(!(try groupCallCanFailToMatchForTest(
+        \\pub struct Box { value :: i64 }
+        \\pub struct Test {
+        \\  fn f(nil) -> i64 { 0 }
+        \\  fn f(b :: Box) -> i64 { 1 }
+        \\}
+    , "f")));
+}
+
+test "a call into a nil clause beside a guarded struct clause can fail to match" {
+    try std.testing.expect(try groupCallCanFailToMatchForTest(
+        \\pub struct Box { value :: i64 }
+        \\pub struct Test {
+        \\  fn f(nil) -> i64 { 0 }
+        \\  fn f(b :: Box) -> i64 if b.value > 10 { 1 }
+        \\}
+    , "f"));
+}
+
+test "a call into one struct-pattern clause per struct type cannot fail to match" {
+    try std.testing.expectEqual(GroupDispatch{ .union_variant = 0 }, (try groupDispatchFactsForTest(
+        \\pub struct Alpha { value :: i64 }
+        \\pub struct Beta { value :: i64 }
+        \\pub struct Test {
+        \\  fn f(%Alpha{value: value} :: Alpha) -> i64 { value }
+        \\  fn f(%Beta{value: value} :: Beta) -> i64 { value }
+        \\}
+    , "f")).dispatch);
+    try std.testing.expect(!(try groupCallCanFailToMatchForTest(
+        \\pub struct Alpha { value :: i64 }
+        \\pub struct Beta { value :: i64 }
+        \\pub struct Test {
+        \\  fn f(%Alpha{value: value} :: Alpha) -> i64 { value }
+        \\  fn f(%Beta{value: value} :: Beta) -> i64 { value }
+        \\}
+    , "f")));
+}
+
+test "a call into atom-literal clauses can fail to match" {
+    try std.testing.expect(try groupCallCanFailToMatchForTest(
+        \\pub struct Test {
+        \\  fn f(:go :: Atom) -> i64 { 1 }
+        \\  fn f(:stop :: Atom) -> i64 { 2 }
+        \\}
+    , "f"));
+}
+
+test "a call into one clause destructuring a tuple cannot fail to match" {
+    try std.testing.expect(!(try groupCallCanFailToMatchForTest(
+        \\pub struct Test {
+        \\  fn f({first, second} :: {i64, i64}) -> i64 { first + second }
+        \\}
+    , "f")));
+}
+
+test "a call into one clause with a literal pattern or a guard can fail to match" {
+    try std.testing.expect(try groupCallCanFailToMatchForTest(
+        \\pub struct Test {
+        \\  fn f(0 :: i64) -> i64 { 1 }
+        \\}
+    , "f"));
+    try std.testing.expect(try groupCallCanFailToMatchForTest(
+        \\pub struct Test {
+        \\  fn f(value :: i64) -> i64 if value > 0 { value }
+        \\}
+    , "f"));
+}
+
+test "a call into one clause binding its argument cannot fail to match" {
+    try std.testing.expect(!(try groupCallCanFailToMatchForTest(
+        \\pub struct Test {
+        \\  fn f(value :: i64) -> i64 { value }
+        \\}
+    , "f")));
+}
+
 // ============================================================
 // audit ir-3--02 (closed by GAP-P1-09) — local-index reservation walker
 //
@@ -29518,6 +29772,37 @@ test "maxLocalSetIndexInDecision walks bind and success-leaf bindings" {
     const match_expr: hir_mod.Expr = .{ .kind = .{ .match = .{ .scrutinee = match_scrutinee, .decision = decision_ptr } }, .type_id = types_mod.TypeStore.I64, .span = span };
 
     try std.testing.expectEqual(@as(LocalId, 51), try maxLocalSetIndexInExpr(alloc, &match_expr));
+}
+
+/// Registers `step/1` with `builder` as a one-clause function whose guard can
+/// reject its argument, so a `~>` step calling it calls its `__try` variant.
+fn registerGuardedStepGroupForTest(alloc: std.mem.Allocator, builder: *IrBuilder, interner: *ast.StringInterner) !void {
+    const decision = try alloc.create(hir_mod.Decision);
+    decision.* = .{ .success = .{ .bindings = &.{}, .body_index = 0 } };
+    const body = try alloc.create(hir_mod.Block);
+    body.* = .{ .stmts = &.{}, .result_type = types_mod.TypeStore.I64 };
+    const params = try alloc.alloc(hir_mod.TypedParam, 1);
+    params[0] = .{ .binding_id = null, .name = null, .type_id = types_mod.TypeStore.I64, .pattern = null };
+    const clauses = try alloc.alloc(hir_mod.Clause, 1);
+    clauses[0] = .{
+        .params = params,
+        .return_type = types_mod.TypeStore.I64,
+        .decision = decision,
+        .body = body,
+        .refinement = try testExpr(alloc, .{ .bool_lit = true }),
+        .tuple_bindings = &.{},
+    };
+    const group = try alloc.create(hir_mod.FunctionGroup);
+    group.* = .{
+        .id = 7,
+        .scope_id = 0,
+        .name = try interner.intern("step"),
+        .arity = 1,
+        .clauses = clauses,
+        .fallback_parent = null,
+    };
+    try builder.function_groups_by_id.put(builder.allocator, group.id, .{ .group = group, .struct_prefix = null });
+    try builder.known_function_names.put("step__1", group.id);
 }
 
 fn testExpr(alloc: std.mem.Allocator, kind: hir_mod.ExprKind) !*hir_mod.Expr {
@@ -34402,8 +34687,9 @@ test "scanExprForTryVariants handles deep expression chains without native recur
         .target = .{ .named = .{ .struct_name = null, .name = "step" } },
         .args = &.{},
     } });
-    const steps = try alloc.alloc(hir_mod.ErrorPipeStep, 1);
-    steps[0] = .{ .expr = dispatched_call, .is_dispatched = true };
+    const steps = try alloc.alloc(hir_mod.ErrorPipeStep, 2);
+    steps[0] = .{ .expr = try testExpr(alloc, .nil_lit) };
+    steps[1] = .{ .expr = dispatched_call };
     var current = try testExpr(alloc, .{ .error_pipe = .{
         .steps = steps,
         .handler = handler,
@@ -34419,7 +34705,7 @@ test "scanExprForTryVariants handles deep expression chains without native recur
         } });
     }
 
-    try builder.known_function_names.put("step__1", {});
+    try registerGuardedStepGroupForTest(alloc, &builder, &interner);
     try builder.scanExprForTryVariants(current);
     try std.testing.expect(builder.try_variant_names.contains("step__1"));
 }
@@ -34442,10 +34728,10 @@ test "lowerErrorPipeTryStep reports structural budget for deep dispatched chains
                 .target = .{ .named = .{ .struct_name = null, .name = "step" } },
                 .args = &.{},
             } }),
-            .is_dispatched = true,
         };
     }
     const handler = try testExpr(alloc, .nil_lit);
+    try registerGuardedStepGroupForTest(alloc, &builder, &interner);
 
     try std.testing.expectError(
         error.IrStructuralBudgetExceeded,

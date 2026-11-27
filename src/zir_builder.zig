@@ -8446,17 +8446,20 @@ pub const ZirDriver = struct {
             },
 
             .try_call_named => |tcn| {
+                // Resolve name for per-struct emission
+                const try_target = self.findFunctionByName(tcn.name) orelse
+                    self.findFunctionByLocalName(tcn.name);
+
                 var args: std.ArrayListUnmanaged(u32) = .empty;
                 defer args.deinit(self.allocator);
                 for (tcn.args) |arg| {
                     const ref = try self.refForValueLocal(arg);
                     try args.append(self.allocator, ref);
                 }
+                // A step leaving trailing defaulted arguments out gets them
+                // here, as an ordinary `call_named` does.
+                if (try_target) |*target| try self.appendDefaultArguments(target, &args);
                 zir_builder_set_call_modifier(self.handle, 3); // no_optimizations
-
-                // Resolve name for per-struct emission
-                const try_target = self.findFunctionByName(tcn.name) orelse
-                    self.findFunctionByLocalName(tcn.name);
                 const try_target_struct = if (try_target) |tf| tf.struct_name else null;
                 const try_is_cross = blk: {
                     if (try_target_struct == null and self.current_emit_struct == null) break :blk false;

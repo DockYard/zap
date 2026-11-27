@@ -643,11 +643,10 @@ pub const ErrorPipeHir = struct {
 pub const ErrorPipeStep = struct {
     /// The HIR expression for this step. For step 0, it's the base call.
     /// For step N > 0, it's a call expression where the first arg should be
-    /// substituted with the previous step's result piped as first arg.
+    /// substituted with the previous step's result piped as first arg. The IR
+    /// decides whether a step's call can fail to match -- so a no-match
+    /// reaches the catch basin -- from the dispatch its callee lowers through.
     expr: *const Expr,
-    /// Whether this step calls a multi-clause function (has __try variant).
-    /// When true, the ~> catch basin can intercept unmatched values.
-    is_dispatched: bool = false,
 };
 
 pub const BinaryExpr = struct {
@@ -4670,61 +4669,6 @@ pub const HirBuilder = struct {
             return sig.return_type;
         }
         return types_mod.TypeStore.UNKNOWN;
-    }
-
-    /// Check if a function (by name and arity) is dispatched: i.e., one of its
-    /// clauses can fail to match at runtime, so the call may produce a "no
-    /// matching clause" outcome that a `~>` catch basin should be able to catch.
-    ///
-    /// A function is dispatched when EITHER:
-    ///   * it has multiple clauses (the dispatcher must select one), OR
-    ///   * its single clause has a non-trivial parameter pattern or a
-    ///     refinement guard, so calling it with an unmatched argument is a
-    ///     dispatch failure rather than a sure-match.
-    ///
-    /// Pure variable-binding / wildcard clauses with no guard are always
-    /// total — they don't need a `__try` variant and would not benefit from
-    /// catch-basin handling.
-    fn isFunctionMultiClause(self: *HirBuilder, name: ast.StringId, arity: u32) !bool {
-        const scope_id = self.current_clause_scope orelse self.current_struct_scope orelse self.graph.prelude_scope;
-        if (self.graph.resolveFamily(scope_id, name, arity)) |fam_id| {
-            const family = self.graph.getFamily(fam_id);
-            if (family.clauses.items.len > 1) return true;
-            if (family.clauses.items.len == 1) {
-                const clause_ref = family.clauses.items[0];
-                const clause = clause_ref.decl.clauses[clause_ref.clause_index];
-                if (clause.refinement != null) return true;
-                for (clause.params) |param| {
-                    if (!(try self.isTotalParamPattern(param.pattern))) return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    /// A parameter pattern is "total" when it is guaranteed to match any
-    /// runtime value of its declared type without inspecting the value.
-    /// Bare bindings, wildcards, and parenthesised total patterns qualify.
-    /// Anything that does runtime structural inspection (literals, tuples,
-    /// lists, maps, struct patterns, binaries, pins) is non-total.
-    fn isTotalParamPattern(self: *HirBuilder, pattern: *const ast.Pattern) !bool {
-        var budget = HirPatternLoweringBudget{};
-        return try self.isTotalParamPatternBudgeted(pattern, &budget);
-    }
-
-    fn isTotalParamPatternBudgeted(
-        self: *HirBuilder,
-        pattern: *const ast.Pattern,
-        budget: *HirPatternLoweringBudget,
-    ) !bool {
-        try self.enterPatternLoweringBudget(budget, pattern.getMeta().span);
-        defer budget.leave();
-
-        return switch (pattern.*) {
-            .wildcard, .bind => true,
-            .paren => |p| try self.isTotalParamPatternBudgeted(p.inner, budget),
-            else => false,
-        };
     }
 
     fn applyCallArgModes(self: *const HirBuilder, args: []CallArg, callee_type_id: types_mod.TypeId) void {
@@ -9800,25 +9744,7 @@ pub const HirBuilder = struct {
         for (ast_steps.items, 0..) |step, step_index| {
             const built_expr = try self.buildExpr(step);
             const hir_expr = if (step_index == 0) built_expr else try self.pipeStepAtPipedArity(built_expr, step);
-            // Check if this step calls a multi-clause function (needs __try
-            // variant). Step 0 is the piped base value, not a step.
-            const is_dispatched = blk: {
-                if (step_index == 0) break :blk false;
-                if (step.* == .call) {
-                    const callee = step.call.callee;
-                    const arity: u32 = @intCast(step.call.args.len + 1);
-                    if (callee.* == .var_ref) {
-                        break :blk try self.isFunctionMultiClause(callee.var_ref.name, arity);
-                    } else if (callee.* == .field_access) {
-                        break :blk try self.isFunctionMultiClause(callee.field_access.field, arity);
-                    }
-                }
-                break :blk false;
-            };
-            try hir_steps.append(self.allocator, .{
-                .expr = hir_expr,
-                .is_dispatched = is_dispatched,
-            });
+            try hir_steps.append(self.allocator, .{ .expr = hir_expr });
         }
 
         // Build the error handler expression

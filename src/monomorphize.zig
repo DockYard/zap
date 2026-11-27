@@ -3851,7 +3851,6 @@ const MonomorphContext = struct {
                 for (ep.steps, 0..) |step, i| {
                     new_steps[i] = .{
                         .expr = try self.cloneExprBudgeted(step.expr, budget, depth + 1),
-                        .is_dispatched = step.is_dispatched,
                     };
                 }
                 break :blk .{ .error_pipe = .{

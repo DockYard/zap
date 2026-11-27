@@ -78,6 +78,24 @@ pub struct CatchBasinTest {
       assert(List.length(try_listed("one")) == 1)
       assert(List.length(try_listed("nope")) == 3)
     }
+
+    test("a guarded step leaving a defaulted argument out takes its default or reaches the basin") {
+      assert(try_scaled_positive(3) == 6)
+      assert(try_scaled_positive(-1) == 0)
+    }
+
+    test("a step into a function holding a closure with a binary head keeps the closure's own match failure") {
+      assert(List.length(path_list(["GET /a", "GET /b"])) == 2)
+      assert(List.length(try_path_list(["GET /a", "GET /b"])) == 2)
+      assert(List.length(try_path_list([])) == 1)
+    }
+
+    test("a step into a nil clause and a binary clause reaches the basin when the frame does not match") {
+      assert(route(present_line("GET /index")) == "/index")
+      assert(try_route(present_line("GET /home")) == "/home")
+      assert(try_route(nil) == "none")
+      assert(try_route(present_line("POST /")) == "not found")
+    }
   }
 
   # Multi-clause function — only matches specific strings
@@ -276,5 +294,49 @@ pub struct CatchBasinTest {
 
   fn validate_number(_value :: i64) -> i64 if false {
     0
+  }
+
+  fn scaled_positive(value :: i64, factor :: i64 = 2) -> i64 if value > 0 {
+    value * factor
+  }
+
+  fn try_scaled_positive(value :: i64) -> i64 {
+    value
+    |> scaled_positive()
+    ~> {
+      _ -> 0
+    }
+  }
+
+  fn route(nil) -> String {
+    "none"
+  }
+
+  fn route(<<"GET ", path::String>> :: String) -> String {
+    path
+  }
+
+  fn present_line(line :: String) -> String | nil {
+    line
+  }
+
+  fn try_route(line :: String | nil) -> String {
+    line
+    |> route()
+    ~> {
+      _ -> "not found"
+    }
+  }
+
+  fn path_list(lines :: [String]) -> [String] if List.length(lines) > 0 {
+    Enum.map(lines, fn(<<"GET ", path::String>> :: String) -> String { path })
+  }
+
+  fn try_path_list(lines :: [String]) -> [String] {
+    lines
+    |> path_list()
+    ~> {
+      _ -> ["none"]
+    }
   }
 }
