@@ -8450,52 +8450,13 @@ fn compileAndLink(
     };
     frontend_node.succeed();
 
-    // Resolve the manifest root to an IR function ID.
-    // so the ZIR backend knows which function is the entry point.
-    // IR naming: struct parts joined by "_", then "__" before function name, then "__" arity.
-    // For example, &Test.TestHelper.main/1 maps to Test_TestHelper__main__1.
+    // Resolve the manifest root to an IR function ID so the ZIR backend
+    // knows which function is the entry point.
     var entry_node = ScopedProgressNode.start(progress, compile_parent_node, "Entry resolution");
     defer entry_node.deinit();
     if (config.root) |root| {
         entry_node.updateCurrentItem(root, "Entry: resolving {s}", .{root});
-        // Extract the arity suffix from the canonical root name.
-        const arity_str = if (std.mem.findScalarLast(u8, root, '/')) |slash|
-            root[slash + 1 ..]
-        else
-            "0";
-        const without_arity = if (std.mem.findScalarLast(u8, root, '/')) |slash|
-            root[0..slash]
-        else
-            root;
-        // Split on last dot: struct prefix vs function name
-        // "Test.TestHelper.main" -> struct="Test.TestHelper", func="main"
-        var mangled: std.ArrayListUnmanaged(u8) = .empty;
-        if (std.mem.findScalarLast(u8, without_arity, '.')) |last_dot| {
-            const struct_part = without_arity[0..last_dot];
-            const func_part = without_arity[last_dot + 1 ..];
-            // Struct parts: dots become single underscores
-            for (struct_part) |c| {
-                try mangled.append(alloc, if (c == '.') '_' else c);
-            }
-            // Double underscore separator between struct and function
-            try mangled.appendSlice(alloc, "__");
-            try mangled.appendSlice(alloc, func_part);
-            // Arity suffix
-            try mangled.appendSlice(alloc, "__");
-            try mangled.appendSlice(alloc, arity_str);
-        } else {
-            // No dot — bare function name with arity
-            try mangled.appendSlice(alloc, without_arity);
-            try mangled.appendSlice(alloc, "__");
-            try mangled.appendSlice(alloc, arity_str);
-        }
-        const mangled_name = mangled.items;
-        for (result.ir_program.functions) |func| {
-            if (std.mem.eql(u8, func.name, mangled_name)) {
-                result.ir_program.entry = func.id;
-                break;
-            }
-        }
+        try resolveRootEntry(alloc, &result.ir_program, root);
     }
     entry_node.succeed();
 
@@ -8858,6 +8819,44 @@ fn spawnManagerRegistrationsEqual(
         if (!std.mem.eql(u8, left.backend_source_path, right.backend_source_path)) return false;
     }
     return true;
+}
+
+/// Point `program.entry` at the IR function that a manifest or script root
+/// spec names (`Struct.Path.function/arity`, e.g. `App.main/1` or the script
+/// wrapper's `__ZapScriptMain.main/1`). `entry` stays unset when no IR
+/// function carries that symbol.
+fn resolveRootEntry(alloc: std.mem.Allocator, program: *zap.ir.Program, root_spec: []const u8) std.mem.Allocator.Error!void {
+    const entry_symbol = try rootEntryIrSymbol(alloc, root_spec);
+    defer alloc.free(entry_symbol);
+    for (program.functions) |function| {
+        if (std.mem.eql(u8, function.name, entry_symbol)) {
+            program.entry = function.id;
+            return;
+        }
+    }
+}
+
+/// The IR symbol of the function a root spec (`Struct.Path.function/arity`)
+/// names, in the IR builder's injective encoding:
+/// `{ast.structSymbolPrefix(struct segments)}__{ir.mangleSymbolForZig(function)}__{arity}`.
+/// A spec without `/arity` names arity 0; a spec without a struct path names
+/// a top-level function (`{mangled function}__{arity}`).
+fn rootEntryIrSymbol(alloc: std.mem.Allocator, root_spec: []const u8) std.mem.Allocator.Error![]const u8 {
+    const arity_text = if (std.mem.findScalarLast(u8, root_spec, '/')) |slash| root_spec[slash + 1 ..] else "0";
+    const qualified_name = if (std.mem.findScalarLast(u8, root_spec, '/')) |slash| root_spec[0..slash] else root_spec;
+    const last_dot = std.mem.findScalarLast(u8, qualified_name, '.');
+    const function_name = if (last_dot) |dot_index| qualified_name[dot_index + 1 ..] else qualified_name;
+    const mangled_function_name = try zap.ir.mangleSymbolForZig(alloc, function_name);
+    defer if (mangled_function_name.ptr != function_name.ptr) alloc.free(mangled_function_name);
+
+    const struct_path_end = last_dot orelse return std.fmt.allocPrint(alloc, "{s}__{s}", .{ mangled_function_name, arity_text });
+    var struct_segments: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer struct_segments.deinit(alloc);
+    var segment_iterator = std.mem.splitScalar(u8, qualified_name[0..struct_path_end], '.');
+    while (segment_iterator.next()) |segment| try struct_segments.append(alloc, segment);
+    const struct_prefix = try zap.ast.structSymbolPrefix(alloc, struct_segments.items);
+    defer alloc.free(struct_prefix);
+    return std.fmt.allocPrint(alloc, "{s}__{s}__{s}", .{ struct_prefix, mangled_function_name, arity_text });
 }
 
 fn compileProjectFrontend(
@@ -11281,30 +11280,7 @@ const IncrementalWatchState = struct {
 
         // Resolve entry point
         if (config.root) |root| {
-            const arity_str = if (std.mem.findScalarLast(u8, root, '/')) |slash| root[slash + 1 ..] else "0";
-            const without_arity = if (std.mem.findScalarLast(u8, root, '/')) |slash| root[0..slash] else root;
-            var mangled: std.ArrayListUnmanaged(u8) = .empty;
-            if (std.mem.findScalarLast(u8, without_arity, '.')) |last_dot| {
-                const struct_part = without_arity[0..last_dot];
-                const func_part = without_arity[last_dot + 1 ..];
-                for (struct_part) |c| {
-                    try mangled.append(alloc, if (c == '.') '_' else c);
-                }
-                try mangled.appendSlice(alloc, "__");
-                try mangled.appendSlice(alloc, func_part);
-                try mangled.appendSlice(alloc, "__");
-                try mangled.appendSlice(alloc, arity_str);
-            } else {
-                try mangled.appendSlice(alloc, without_arity);
-                try mangled.appendSlice(alloc, "__");
-                try mangled.appendSlice(alloc, arity_str);
-            }
-            for (result.ir_program.functions) |func| {
-                if (std.mem.eql(u8, func.name, mangled.items)) {
-                    result.ir_program.entry = func.id;
-                    break;
-                }
-            }
+            try resolveRootEntry(alloc, &result.ir_program, root);
         }
 
         var current_hashes = computeIncrementalHashes(alloc, result.ir_program) catch return error.OutOfMemory;
@@ -22029,4 +22005,93 @@ fn writeFile(path: []const u8, content: []const u8) !void {
         std.debug.print("Error writing {s}: {}\n", .{ path, err });
         return err;
     };
+}
+
+/// Lower `source` through parse, collect, type check, HIR and IR -- the IR
+/// builder's real symbol naming -- so the root-entry tests check the symbol
+/// `resolveRootEntry` derives against the symbol the builder actually emits.
+/// `script_mode` parses with the `zap run <script>` carve-out, which hoists a
+/// top-level `main/1` into the script wrapper struct.
+fn buildIrProgramForRootEntryTest(alloc: std.mem.Allocator, source: []const u8, script_mode: bool) !zap.ir.Program {
+    var parser = if (script_mode) try zap.Parser.initScript(alloc, source) else try zap.Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+
+    var collector = try zap.Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+
+    var type_store = try zap.types.TypeStore.init(alloc, parser.interner);
+    var checker = zap.types.TypeChecker.initWithSharedStore(alloc, &type_store, parser.interner, &collector.graph);
+    try checker.checkProgram(&program);
+
+    var hir_builder = zap.hir.HirBuilder.init(alloc, parser.interner, &collector.graph, &type_store);
+    const hir_program = try hir_builder.buildProgram(&program);
+
+    var ir_builder = zap.ir.IrBuilder.init(alloc, parser.interner);
+    ir_builder.type_store = &type_store;
+    return try ir_builder.buildProgram(&hir_program);
+}
+
+fn expectRootEntryResolvesToMainForTest(program: *zap.ir.Program, root_spec: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try resolveRootEntry(arena.allocator(), program, root_spec);
+    const entry_id = program.entry orelse {
+        std.debug.print("root `{s}` derived the entry symbol `{s}`, which names no IR function\n", .{
+            root_spec,
+            try rootEntryIrSymbol(arena.allocator(), root_spec),
+        });
+        return error.TestExpectedEqual;
+    };
+    for (program.functions) |function| {
+        if (function.id != entry_id) continue;
+        try std.testing.expectEqualStrings("main__1", function.local_name);
+        return;
+    }
+    return error.TestExpectedEqual;
+}
+
+test "root entry: the script wrapper's main/1 resolves to the IR function the builder emits" {
+    // `zap run <script>` roots the build at `__ZapScriptMain.main/1`. The
+    // wrapper's name carries underscores, which the IR's injective symbol
+    // encoding escapes; an entry symbol derived any other way names no IR
+    // function, the backend emits no `main`, and every script fails to link.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program = try buildIrProgramForRootEntryTest(arena.allocator(),
+        \\fn main(_args :: [String]) -> u8 {
+        \\  0
+        \\}
+        \\
+    , true);
+    try expectRootEntryResolvesToMainForTest(&program, zap.Parser.SCRIPT_WRAPPER_STRUCT_NAME ++ ".main/1");
+}
+
+test "root entry: a dotted manifest root with an underscored segment resolves to the IR function the builder emits" {
+    // Manifest roots such as `Zap.Doc.Runner.main/1` name dotted structs; the
+    // IR joins the escaped segments with `.`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program = try buildIrProgramForRootEntryTest(arena.allocator(),
+        \\pub struct Tool.Entry_Point {
+        \\  pub fn main(_args :: [String]) -> u8 {
+        \\    0
+        \\  }
+        \\}
+        \\
+    , false);
+    try expectRootEntryResolvesToMainForTest(&program, "Tool.Entry_Point.main/1");
+}
+
+test "root entry: a single-segment manifest root resolves to the IR function the builder emits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var program = try buildIrProgramForRootEntryTest(arena.allocator(),
+        \\pub struct App {
+        \\  pub fn main(_args :: [String]) -> u8 {
+        \\    0
+        \\  }
+        \\}
+        \\
+    , false);
+    try expectRootEntryResolvesToMainForTest(&program, "App.main/1");
 }

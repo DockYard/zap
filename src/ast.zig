@@ -2020,3 +2020,44 @@ pub fn escapeUnderscoresForSymbol(allocator: std.mem.Allocator, text: []const u8
     }
     return try buf.toOwnedSlice(allocator);
 }
+
+/// The packed native symbol prefix of the struct whose name segments are
+/// `segments` (`Zap.Doc.Runner` is `.{ "Zap", "Doc", "Runner" }`): each
+/// segment's underscores escape through `escapeUnderscoresForSymbol` and the
+/// escaped segments join with `.`, so `__ZapScriptMain` is `____ZapScriptMain`
+/// and `Tool.Entry_Point` is `Tool.Entry__Point`. A struct function's native
+/// symbol is `{prefix}__{mangled function name}__{arity}`. This is the struct
+/// encoding of the P1-02-A injective symbol scheme; anything that derives a
+/// struct function's symbol from the struct's name must go through it.
+/// The caller owns the returned slice.
+pub fn structSymbolPrefix(allocator: std.mem.Allocator, segments: []const []const u8) std.mem.Allocator.Error![]const u8 {
+    var prefix: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer prefix.deinit(allocator);
+    for (segments, 0..) |segment, index| {
+        if (index > 0) try prefix.append(allocator, '.');
+        const escaped_segment = try escapeUnderscoresForSymbol(allocator, segment);
+        defer if (escaped_segment.ptr != segment.ptr) allocator.free(escaped_segment);
+        try prefix.appendSlice(allocator, escaped_segment);
+    }
+    return try prefix.toOwnedSlice(allocator);
+}
+
+test "P1-02-A: structSymbolPrefix escapes every segment's underscores and joins the segments with dots" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { segments: []const []const u8, prefix: []const u8 }{
+        .{ .segments = &.{"App"}, .prefix = "App" },
+        .{ .segments = &.{"__ZapScriptMain"}, .prefix = "____ZapScriptMain" },
+        .{ .segments = &.{ "Zap", "Doc", "Runner" }, .prefix = "Zap.Doc.Runner" },
+        .{ .segments = &.{ "Tool", "Entry_Point" }, .prefix = "Tool.Entry__Point" },
+        // Injective across the segment boundary: a dotted name and the
+        // underscored single segment that spells it differently never share
+        // a prefix.
+        .{ .segments = &.{"Foo_Bar"}, .prefix = "Foo__Bar" },
+        .{ .segments = &.{ "Foo", "Bar" }, .prefix = "Foo.Bar" },
+    };
+    for (cases) |case| {
+        const prefix = try structSymbolPrefix(allocator, case.segments);
+        defer allocator.free(prefix);
+        try std.testing.expectEqualStrings(case.prefix, prefix);
+    }
+}

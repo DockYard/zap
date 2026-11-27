@@ -200,8 +200,10 @@ pub const ManifestEval = struct {
 /// hoisted top-level `main/1`) compiled against the stdlib only. The
 /// root is the canonical `"<SyntheticStruct>.main/1"` string in the
 /// exact same `"{s}.{s}/{d}"` shape `parseManifestRootFunction`
-/// produces, so the existing root→IR-entry mangler in `buildTarget`
-/// (`X.main/1` -> `X__main__1`) resolves the entry point unchanged.
+/// produces, so the one root→IR-entry resolver (`resolveRootEntry` in
+/// `src/main.zig`, which encodes the struct through
+/// `ast.structSymbolPrefix`) resolves the entry point exactly as it does
+/// for a manifest root.
 ///
 /// This produces the script-mode BASE config: the synthetic defaults
 /// (Debug optimize, `Memory.ARC`, native target/cpu) that stand in for

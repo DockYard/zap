@@ -58,11 +58,11 @@ pub const Parser = struct {
     ///     `__`-prefixed name is unreachable from user source.
     ///   * It follows the existing `__`-prefixed synthetic convention
     ///     already used by the parser (e.g. `__anon_fn_N`).
-    ///   * As a single-segment struct name it lowers through
-    ///     `structNameToPrefix` to the literal `__ZapScriptMain`, so
-    ///     `main/1` becomes the IR symbol `__ZapScriptMain__main__1`,
-    ///     exactly matching the manifest root-name mangler
-    ///     (`X.main/1` -> `X__main__1`) with no collision risk.
+    ///   * Its underscores escape in the injective symbol encoding
+    ///     (`ast.structSymbolPrefix`), so `main/1` becomes the IR symbol
+    ///     `____ZapScriptMain__main__1`; the script's root
+    ///     `__ZapScriptMain.main/1` resolves to it through the same
+    ///     root-entry resolver every manifest root uses.
     pub const SCRIPT_WRAPPER_STRUCT_NAME = "__ZapScriptMain";
 
     pub const Error = struct {
