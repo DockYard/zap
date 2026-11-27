@@ -38,6 +38,13 @@ const AST_DATA_KIND_META_KEY = "$ast_data_kind";
 const BINARY_PAYLOAD_FORM = "$binary_payload";
 const BINARY_SEGMENT_FORM = "$binary_segment";
 const INTERPOLATION_LITERAL_FORM = "$interpolation_literal";
+/// Prefix of the name the decoder mints for every anonymous function it
+/// reconstructs from macro data. It sits inside the compiler's
+/// anonymous-function namespace (`__anon_fn_`, which desugar uniquifies
+/// and the type checker recognises) but in a sub-namespace the parser's
+/// `__anon_fn_{N}` never produces, so a decoded name cannot coincide with
+/// a parsed one either.
+const decoded_anonymous_function_name_prefix = "__anon_fn_quoted_";
 
 const CtValueAstDataKind = enum {
     binary_expression,
@@ -268,6 +275,8 @@ pub fn exprToCtValue(
         },
 
         .anonymous_function => |v| blk: {
+            // The name atom keeps the form's shape; decoding never trusts
+            // it and mints a fresh compiler-owned name instead.
             const name = interner.get(v.decl.name);
             var arg_vals = TemporaryCtValueList.init(alloc, store);
             defer arg_vals.deinit();
@@ -4343,7 +4352,13 @@ fn ctValueToExprBudgeted(
     if (std.mem.eql(u8, form_name, "fn") and arg_elems.len >= 3 and arg_elems.len <= 5 and arg_elems[0] == .atom) {
         {
             const interner_mut: *ast.StringInterner = @constCast(interner);
-            const fn_name = try interner_mut.intern(arg_elems[0].atom);
+            // The name atom only identifies the form; an anonymous
+            // function's name is the compiler's. Trusting it let macro data
+            // mint a function under any reserved helper name — e.g.
+            // `{:fn, [], [:__for_0, ...]}` beside a comprehension shadowed
+            // desugar's `__for_0` helper (P1-02-A RESIDUAL-05). Mint a
+            // fresh name in the anonymous-function namespace instead.
+            const fn_name = try interner_mut.internFresh(decoded_anonymous_function_name_prefix);
 
             // Reconstruct params from the CtValue list
             var params = DecodedParamList.init(alloc);
@@ -4446,6 +4461,7 @@ fn ctValueToExprBudgeted(
                 .name = fn_name,
                 .clauses = clauses,
                 .visibility = .private,
+                .origin = .compiler_generated,
             };
             clauses_owned = false;
             decl_meta_owned = false;
@@ -10414,6 +10430,70 @@ test "RESIDUAL-05: macro data cannot carry compiler provenance — decoded funct
     try std.testing.expect(decoded == .priv_function);
     try std.testing.expectEqualStrings("__for_0", interner.get(decoded.priv_function.name));
     try std.testing.expectEqual(ast.FunctionDecl.Origin.source, decoded.priv_function.origin);
+}
+
+test "RESIDUAL-05: decoding an anonymous function mints a fresh compiler-owned name and ignores the data atom" {
+    // The anonymous-function form `{:fn, meta, [name, params, body, ...]}`
+    // carries a name atom, but the name of an anonymous function is the
+    // compiler's: a macro returning `{:fn, [], [:__for_0, [:state], body]}`
+    // must not mint a function in desugar's `__for_N` helper namespace
+    // (the collector admits anonymous functions by provenance, and the
+    // family would shadow the comprehension helper in the enclosing clause
+    // scope). Decoding mints a fresh `__anon_fn_` name instead.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = AllocationStore{};
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+
+    const state_name = try interner.intern("state");
+    const state_pattern = try alloc.create(ast.Pattern);
+    state_pattern.* = .{ .bind = .{ .meta = meta, .name = state_name } };
+    const state_reference = try alloc.create(ast.Expr);
+    state_reference.* = .{ .var_ref = .{ .meta = meta, .name = state_name } };
+    const params = try alloc.alloc(ast.Param, 1);
+    params[0] = .{ .meta = meta, .pattern = state_pattern, .type_annotation = null };
+    const body = try alloc.alloc(ast.Stmt, 1);
+    body[0] = .{ .expr = state_reference };
+    const clauses = try alloc.alloc(ast.FunctionClause, 1);
+    clauses[0] = .{
+        .meta = meta,
+        .params = params,
+        .return_type = null,
+        .refinement = null,
+        .type_bounds = &.{},
+        .body = body,
+    };
+    const forged_decl = try alloc.create(ast.FunctionDecl);
+    forged_decl.* = .{
+        .meta = meta,
+        .name = try interner.intern("__for_0"),
+        .visibility = .private,
+        .clauses = clauses,
+    };
+    const anonymous = try alloc.create(ast.Expr);
+    anonymous.* = .{ .anonymous_function = .{ .meta = meta, .decl = forged_decl } };
+
+    // The critic's data: `{:fn, [], [:__for_0, [:state], state]}`.
+    const forged_data = try exprToCtValue(alloc, &interner, &store, anonymous);
+    try std.testing.expectEqualStrings("__for_0", forged_data.tuple.elems[2].list.elems[0].atom);
+
+    const first = try ctValueToExpr(alloc, &interner, forged_data);
+    const second = try ctValueToExpr(alloc, &interner, forged_data);
+    try std.testing.expect(first.* == .anonymous_function);
+    try std.testing.expect(second.* == .anonymous_function);
+    const first_name = interner.get(first.anonymous_function.decl.name);
+    const second_name = interner.get(second.anonymous_function.decl.name);
+    try std.testing.expect(std.mem.startsWith(u8, first_name, "__anon_fn_"));
+    try std.testing.expect(std.mem.startsWith(u8, second_name, "__anon_fn_"));
+    // Fresh per decode: two expansions of one quote never share a name.
+    try std.testing.expect(first.anonymous_function.decl.name != second.anonymous_function.decl.name);
+    // The decoder minted the name, so the declaration is compiler-owned.
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, first.anonymous_function.decl.origin);
+    // The rest of the function survives decoding unchanged.
+    try std.testing.expectEqual(@as(usize, 1), first.anonymous_function.decl.clauses[0].params.len);
 }
 
 test "round-trip: where bounds survive a function declaration round trip" {

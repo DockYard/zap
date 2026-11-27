@@ -172,6 +172,8 @@ pub const StringInterner = struct {
     strings: std.ArrayList([]u8),
     map: std.StringHashMap(StringId),
     mutex: std.atomic.Mutex = .unlocked,
+    /// Suffix source for `internFresh`. Only ever advances.
+    fresh_name_counter: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) StringInterner {
         return .{
@@ -197,9 +199,36 @@ pub const StringInterner = struct {
         if (self.map.get(str)) |id| {
             return id;
         }
-        const id: StringId = @intCast(self.strings.items.len);
         const owned = try self.allocator.dupe(u8, str);
         errdefer self.allocator.free(owned);
+        return self.appendOwnedAssumeLocked(owned);
+    }
+
+    /// Intern a name that has never been interned before (a gensym):
+    /// `prefix` followed by a decimal counter, stepping past any spelling
+    /// already present. For compiler-minted names that must coincide with
+    /// no name written in source and no name minted earlier in this
+    /// compilation.
+    pub fn internFresh(self: *StringInterner, prefix: []const u8) !StringId {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        while (true) {
+            const candidate = try std.fmt.allocPrint(self.allocator, "{s}{d}", .{ prefix, self.fresh_name_counter });
+            self.fresh_name_counter += 1;
+            if (self.map.contains(candidate)) {
+                self.allocator.free(candidate);
+                continue;
+            }
+            errdefer self.allocator.free(candidate);
+            return self.appendOwnedAssumeLocked(candidate);
+        }
+    }
+
+    /// Record `owned` (not yet present, owned by the interner from here
+    /// on) as the next entry. The caller holds `mutex`. On failure nothing
+    /// is recorded and `owned` remains the caller's to free.
+    fn appendOwnedAssumeLocked(self: *StringInterner, owned: []u8) !StringId {
+        const id: StringId = @intCast(self.strings.items.len);
         try self.strings.append(self.allocator, owned);
         errdefer _ = self.strings.pop();
         try self.map.put(owned, id);
@@ -601,9 +630,11 @@ pub const FunctionDecl = struct {
     /// whether a declaration may occupy a reserved compiler helper
     /// namespace (`__for_*`, `__anon_fn_*`, ...): the collector rejects
     /// a `.source` claim on one. The macro data codec has no
-    /// representation for this field, so a quoted or macro-built
+    /// representation for this field, so a quoted or macro-built named
     /// function always decodes as `.source` and can never forge
-    /// compiler ownership.
+    /// compiler ownership. A decoded anonymous function is
+    /// `.compiler_generated` because the decoder mints its name and
+    /// never takes the one the data carries.
     origin: Origin = .source,
 
     pub const Visibility = enum { public, private };
@@ -612,7 +643,8 @@ pub const FunctionDecl = struct {
         /// Written in a program or produced by macro expansion.
         source,
         /// Minted by a compiler pass (for example desugar's
-        /// for-comprehension helper `__for_N`).
+        /// for-comprehension helper `__for_N`, its function-reference eta
+        /// wrappers, or an anonymous function decoded from macro data).
         compiler_generated,
     };
 };
@@ -1945,6 +1977,26 @@ test "string interner" {
     try std.testing.expect(id1 != id2);
     try std.testing.expectEqualStrings("hello", interner.get(id1));
     try std.testing.expectEqualStrings("world", interner.get(id2));
+}
+
+test "RESIDUAL-05: string interner mints fresh names that were never interned before" {
+    var interner = StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+
+    // A spelling the counter would produce next is already present (as any
+    // interned text can be): the fresh name must step past it.
+    const occupied = try interner.intern("__fresh_test_0");
+
+    const first = try interner.internFresh("__fresh_test_");
+    const second = try interner.internFresh("__fresh_test_");
+
+    try std.testing.expect(first != occupied);
+    try std.testing.expect(second != occupied);
+    try std.testing.expect(first != second);
+    try std.testing.expect(std.mem.startsWith(u8, interner.get(first), "__fresh_test_"));
+    try std.testing.expect(std.mem.startsWith(u8, interner.get(second), "__fresh_test_"));
+    // A fresh name is an ordinary interned name afterwards.
+    try std.testing.expectEqual(first, try interner.intern(interner.get(first)));
 }
 
 /// Escape a name component's underscores for the packed native symbol

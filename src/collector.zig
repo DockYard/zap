@@ -274,11 +274,13 @@ pub const Collector = struct {
     /// class, demonstrated live: a source `main__1__clause_0` broke a
     /// legitimate multi-clause `main/1`'s compilation). `__for_` is the
     /// for-comprehension helper desugar mints (`__for_{N}`, a private
-    /// struct function called by name); desugar marks that declaration
-    /// `.compiler_generated`, which is what admits it.
+    /// struct function called by name) and `__fnref_eta_` its
+    /// function-reference eta wrapper (`__fnref_eta_{N}_{fn}`); desugar
+    /// marks both declarations `.compiler_generated`, which is what admits
+    /// them.
     fn isGeneratedNamespaceName(text: []const u8) bool {
         if (std.mem.indexOf(u8, text, "__clause_") != null) return true;
-        const generated_prefixes = [_][]const u8{ "__anon_fn_", "__eta_", "__closure_", "__for_" };
+        const generated_prefixes = [_][]const u8{ anonymous_function_name_prefix, "__fnref_eta_", "__closure_", "__for_" };
         for (generated_prefixes) |prefix| {
             if (std.mem.startsWith(u8, text, prefix)) return true;
         }
@@ -290,29 +292,72 @@ pub const Collector = struct {
         if (!isGeneratedNamespaceName(text)) return false;
         const message = try std.fmt.allocPrint(
             self.allocator,
-            "{s} `{s}` uses a compiler-generated helper namespace — names containing `__clause_` or starting with `__anon_fn_`, `__eta_`, `__closure_`, or `__for_` are reserved for entities the compiler mints; rename the {s}",
+            "{s} `{s}` uses a compiler-generated helper namespace — names containing `__clause_` or starting with `__anon_fn_`, `__fnref_eta_`, `__closure_`, or `__for_` are reserved for entities the compiler mints; rename the {s}",
             .{ kind, text, kind },
         );
         try self.addError(message, span);
         return true;
     }
 
-    /// Transactional type-name claim: exactly one admitted owner per
-    /// canonical type name. `ScopeGraph.registerType` overwrites
-    /// `type_name_to_id`, so without this check a later union would
-    /// silently replace a data struct's (or another union's) identity and
-    /// a later data struct a union's. Records a located diagnostic and
-    /// returns true when `name` is already owned; callers then register
-    /// nothing.
-    fn rejectDuplicateTypeName(self: *Collector, name: ast.StringId, span: ast.SourceSpan) !bool {
-        if (self.graph.resolveTypeByName(name) == null) return false;
+    /// Prefix of every anonymous-function name the compiler mints: the
+    /// parser's `__anon_fn_{N}`, desugar's per-expansion rename of it, and
+    /// the macro-data decoder's `__anon_fn_quoted_{N}`.
+    const anonymous_function_name_prefix = "__anon_fn_";
+
+    /// Provenance of an anonymous function's declaration. Its name is
+    /// compiler-owned: the parser and the macro-data decoder both mint it
+    /// into the anonymous-function namespace and never take a
+    /// caller-supplied name, and desugar's rewrites carry provenance (the
+    /// per-expansion rename) or set it (the function-reference eta
+    /// wrapper). Syntactic position alone admits nothing: an anonymous
+    /// declaration under any other name that is not marked
+    /// compiler-generated is judged as a source claim, so it cannot occupy
+    /// another reserved namespace such as desugar's `__for_N`.
+    fn anonymousFunctionOrigin(self: *const Collector, decl: *const ast.FunctionDecl) ast.FunctionDecl.Origin {
+        if (decl.origin == .compiler_generated) return .compiler_generated;
+        if (std.mem.startsWith(u8, self.interner.get(decl.name), anonymous_function_name_prefix)) return .compiler_generated;
+        return .source;
+    }
+
+    /// Claim `name` for one type declaration through the scope graph's
+    /// single claim point (`ScopeGraph.registerType`): exactly one admitted
+    /// owner per canonical type name, so a later union, struct, alias or
+    /// opaque can never silently replace an earlier declaration's
+    /// identity. Returns the new TypeId, or null when the name is already
+    /// owned — then nothing was registered and a located diagnostic that
+    /// points back at the admitted owner is recorded.
+    fn claimTypeName(
+        self: *Collector,
+        name: ast.StringId,
+        scope_id: scope.ScopeId,
+        kind: scope.TypeKind,
+        params: []const ast.TypeParam,
+        declaration_span: ast.SourceSpan,
+    ) !?scope.TypeId {
+        const owner_id = switch (try self.graph.registerType(name, scope_id, kind, params, declaration_span)) {
+            .registered => |type_id| return type_id,
+            .already_defined => |admitted_owner| admitted_owner,
+        };
         const message = try std.fmt.allocPrint(
             self.allocator,
             "type '{s}' is already defined",
             .{self.interner.get(name)},
         );
-        try self.addError(message, span);
-        return true;
+        errdefer self.allocator.free(message);
+        const related_spans = try self.allocator.alloc(diagnostics.RelatedSpan, 1);
+        errdefer self.allocator.free(related_spans);
+        related_spans[0] = .{
+            .span = self.graph.types.items[owner_id].declaration_span,
+            .message = "first defined here",
+        };
+        try self.errors.append(self.allocator, .{
+            .severity = .@"error",
+            .domain = .name,
+            .message = message,
+            .span = declaration_span,
+            .related_spans = related_spans,
+        });
+        return null;
     }
 
     // ============================================================
@@ -395,16 +440,18 @@ pub const Collector = struct {
                     pending_top_attrs.clearRetainingCapacity();
                 },
                 .type_decl => |td| {
-                    const type_id = try self.collectType(td, self.graph.prelude_scope);
-                    for (pending_top_attrs.items) |top_attr| {
-                        try self.graph.types.items[type_id].attributes.append(self.allocator, top_attr);
+                    if (try self.collectType(td, self.graph.prelude_scope)) |type_id| {
+                        for (pending_top_attrs.items) |top_attr| {
+                            try self.graph.types.items[type_id].attributes.append(self.allocator, top_attr);
+                        }
                     }
                     pending_top_attrs.clearRetainingCapacity();
                 },
                 .opaque_decl => |od| {
-                    const type_id = try self.collectOpaque(od, self.graph.prelude_scope);
-                    for (pending_top_attrs.items) |top_attr| {
-                        try self.graph.types.items[type_id].attributes.append(self.allocator, top_attr);
+                    if (try self.collectOpaque(od, self.graph.prelude_scope)) |type_id| {
+                        for (pending_top_attrs.items) |top_attr| {
+                            try self.graph.types.items[type_id].attributes.append(self.allocator, top_attr);
+                        }
                     }
                     pending_top_attrs.clearRetainingCapacity();
                 },
@@ -550,8 +597,7 @@ pub const Collector = struct {
         // Function-only structs remain module-like namespaces and are not
         // registered as value types (which is what lets `pub union Option`
         // and the function-only `pub struct Option` compose under one
-        // name). A nominal struct's type-name claim is checked here, with
-        // the struct-name claim above, BEFORE any registry mutation.
+        // name).
         const nominal_type_name: ?ast.StringId = if ((mod.fields.len > 0 or mod.items.len == 0) and mod.name.parts.len > 0) blk: {
             // Build the full qualified name (e.g., "Zap.Env") for type
             // registration. The scratch buffer is freed unconditionally —
@@ -568,22 +614,17 @@ pub const Collector = struct {
             const interner_mut = @constCast(self.interner);
             break :blk try interner_mut.intern(name_buf.items);
         } else null;
-        if (nominal_type_name) |type_name_id| {
-            if (try self.rejectDuplicateTypeName(type_name_id, mod.meta.span)) return;
-        }
-
+        // A nominal struct claims its type name (the single claim point,
+        // `registerType`) before the struct is mapped or registered: a
+        // refused claim leaves only an unreferenced scope behind and no
+        // struct-registry entry.
         const mod_scope = try self.graph.createScope(parent_scope, .struct_scope);
+        if (nominal_type_name) |type_name_id| {
+            const claimed = try self.claimTypeName(type_name_id, mod_scope, .{ .struct_type = mod }, &.{}, mod.meta.span);
+            if (claimed == null) return;
+        }
         try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(mod.meta.span), mod_scope);
         try self.graph.registerStruct(mod.name, mod_scope, mod);
-
-        if (nominal_type_name) |type_name_id| {
-            _ = try self.graph.registerType(
-                type_name_id,
-                mod_scope,
-                .{ .struct_type = mod },
-                &.{},
-            );
-        }
 
         // Auto-import Kernel into every struct (Elixir-style).
         // Skip if: (a) this IS Kernel, or (b) struct has an explicit Kernel import.
@@ -647,16 +688,18 @@ pub const Collector = struct {
                     // this they stayed pending and mis-attached to the next
                     // FUNCTION as a duplicate @doc (surfaced by the Server
                     // verdict aliases, docs/server-design.md).
-                    const type_id = try self.collectType(td, mod_scope);
-                    for (pending_attrs.items) |pending_attr| {
-                        try self.graph.types.items[type_id].attributes.append(self.allocator, pending_attr);
+                    if (try self.collectType(td, mod_scope)) |type_id| {
+                        for (pending_attrs.items) |pending_attr| {
+                            try self.graph.types.items[type_id].attributes.append(self.allocator, pending_attr);
+                        }
                     }
                     pending_attrs = .empty;
                 },
                 .opaque_decl => |od| {
-                    const type_id = try self.collectOpaque(od, mod_scope);
-                    for (pending_attrs.items) |pending_attr| {
-                        try self.graph.types.items[type_id].attributes.append(self.allocator, pending_attr);
+                    if (try self.collectOpaque(od, mod_scope)) |type_id| {
+                        for (pending_attrs.items) |pending_attr| {
+                            try self.graph.types.items[type_id].attributes.append(self.allocator, pending_attr);
+                        }
                     }
                     pending_attrs = .empty;
                 },
@@ -1218,9 +1261,9 @@ pub const Collector = struct {
         /// `.source` — declared by a program or a macro (source claims on
         /// the generated helper namespaces are rejected).
         /// `.compiler_generated` — minted by the compiler: a declaration
-        /// whose own `origin` says so (desugar's `__for_N` helper), or an
-        /// anonymous-function decl, whose name the compiler assigns by
-        /// syntactic position.
+        /// whose own `origin` says so (desugar's `__for_N` helper and
+        /// eta wrappers), or an anonymous-function decl under a
+        /// compiler-minted name (`anonymousFunctionOrigin`).
         origin: ast.FunctionDecl.Origin,
     ) !void {
         const diagnostic_span = if (func.clauses.len > 0)
@@ -1237,7 +1280,7 @@ pub const Collector = struct {
             if (try self.rejectUnderscoreFunctionName(func.name, func.clauses[0].meta.span, "function")) return;
             // Reject SOURCE claims on the compiler-generated helper
             // namespaces: clause entrypoints (`*__clause_*`), anonymous
-            // functions (`__anon_fn_*`), eta wrappers (`__eta_*`),
+            // functions (`__anon_fn_*`), eta wrappers (`__fnref_eta_*`),
             // closure structs (`__closure_*`), and for-comprehension
             // helpers (`__for_*`) are minted by the compiler from
             // predictable source-derived material — a source claim breaks
@@ -1402,35 +1445,38 @@ pub const Collector = struct {
     // Type/opaque/struct collection
     // ============================================================
 
-    fn collectType(self: *Collector, td: *const ast.TypeDecl, parent_scope: scope.ScopeId) !scope.TypeId {
-        return try self.graph.registerType(td.name, parent_scope, .{ .type_alias = td.body }, td.params);
+    /// Register a type alias. Returns null when the name is already owned
+    /// (see `claimTypeName`).
+    fn collectType(self: *Collector, td: *const ast.TypeDecl, parent_scope: scope.ScopeId) !?scope.TypeId {
+        return try self.claimTypeName(td.name, parent_scope, .{ .type_alias = td.body }, td.params, td.meta.span);
     }
 
-    fn collectOpaque(self: *Collector, od: *const ast.OpaqueDecl, parent_scope: scope.ScopeId) !scope.TypeId {
-        return try self.graph.registerType(od.name, parent_scope, .{ .opaque_type = od.body }, od.params);
+    /// Register an opaque type. Returns null when the name is already
+    /// owned (see `claimTypeName`).
+    fn collectOpaque(self: *Collector, od: *const ast.OpaqueDecl, parent_scope: scope.ScopeId) !?scope.TypeId {
+        return try self.claimTypeName(od.name, parent_scope, .{ .opaque_type = od.body }, od.params, od.meta.span);
     }
 
+    /// Register a nested struct's type under its name, through the same
+    /// claim point as every other type. An anonymous nested struct is
+    /// rejected: no constructor, type annotation, pattern or `extends`
+    /// can name it, so it declares no type identity — and registering it
+    /// under StringId 0 aliased whatever name the interner held first.
     fn collectNestedStruct(self: *Collector, sd: *const ast.StructDecl, parent_scope: scope.ScopeId) !void {
-        const name = if (sd.name.parts.len > 0) sd.name.parts[0] else 0; // Named structs use their own name; struct-scoped use sentinel
-        _ = try self.graph.registerType(
-            name,
-            parent_scope,
-            .{ .struct_type = sd },
-            &.{},
-        );
+        if (sd.name.parts.len == 0) {
+            try self.addError(
+                "nested struct declaration needs a name: an anonymous nested struct cannot be constructed, annotated, matched or extended, so it declares no type",
+                sd.meta.span,
+            );
+            return;
+        }
+        _ = try self.claimTypeName(sd.name.parts[0], parent_scope, .{ .struct_type = sd }, &.{}, sd.meta.span);
     }
 
     /// Register a union's type. Returns null when the name is already
-    /// owned by another type (the located diagnostic is recorded and
-    /// nothing is registered).
+    /// owned (see `claimTypeName`).
     fn collectUnion(self: *Collector, ed: *const ast.UnionDecl, parent_scope: scope.ScopeId) !?scope.TypeId {
-        if (try self.rejectDuplicateTypeName(ed.name, ed.meta.span)) return null;
-        return try self.graph.registerType(
-            ed.name,
-            parent_scope,
-            .{ .union_type = ed },
-            &.{},
-        );
+        return try self.claimTypeName(ed.name, parent_scope, .{ .union_type = ed }, &.{}, ed.meta.span);
     }
 
     // ============================================================
@@ -2195,7 +2241,7 @@ pub const Collector = struct {
                 try self.collectBlockBudgeted(blk.stmts, blk_scope, budget);
             },
             .anonymous_function => |anon| {
-                try self.collectFunctionBudgeted(anon.decl, parent_scope, budget, .compiler_generated);
+                try self.collectFunctionBudgeted(anon.decl, parent_scope, budget, self.anonymousFunctionOrigin(anon.decl));
             },
             .call => |c| {
                 // Recurse into call arguments to find anonymous functions
@@ -4329,7 +4375,7 @@ test "P1-02-A: an empty marker struct cannot shadow an existing declaration of t
     try std.testing.expect(std.mem.indexOf(u8, err_msg, "already defined") != null);
 }
 
-test "P1-02-A RESIDUAL-05: source cannot claim generated helper namespaces (clause entrypoints, anon-fn, eta, closure, for-comprehension)" {
+test "P1-02-A RESIDUAL-05: source cannot claim generated helper namespaces (clause entrypoints, anon-fn, fnref eta, closure, for-comprehension)" {
     // The audit's helper-prediction class: clause entrypoints are named
     // `{fn}__{arity}__clause_{i}` and closure/anon helpers `__anon_fn_*`,
     // `__closure_*` — counter/name-derived and predictable. A source
@@ -4340,7 +4386,8 @@ test "P1-02-A RESIDUAL-05: source cannot claim generated helper namespaces (clau
     const reserved_patterns = [_][]const u8{
         "pub fn main__1__clause_0(x :: i64) -> i64 { x }",
         "pub fn __anon_fn_0(x :: i64) -> i64 { x }",
-        "pub fn __eta_0(x :: i64) -> i64 { x }",
+        // Desugar's function-reference eta wrappers (`__fnref_eta_{N}_{fn}`).
+        "pub fn __fnref_eta_0_double(x :: i64) -> i64 { x }",
         "pub fn __closure_helper(x :: i64) -> i64 { x }",
         // The for-comprehension helper desugar mints and calls by name
         // (`__for_{N}`, a private struct function) — RESIDUAL-05.
@@ -4521,4 +4568,267 @@ test "RESIDUAL-07: a union and a function-only struct still compose under one na
     const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
 
     try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+}
+
+test "RESIDUAL-07: a nested struct cannot replace a union's type identity" {
+    // A nested struct registers its type under its bare name, exactly like
+    // a nested union; it must claim that name through the same single
+    // claim point. Without it, `Gamma`'s nested `Kind` silently overwrote
+    // the union `Kind` nested in `Alpha`.
+    const source =
+        \\pub struct Alpha {
+        \\  pub union Kind {
+        \\    First
+        \\    Second
+        \\  }
+        \\}
+        \\pub struct Gamma {
+        \\  pub struct Kind {
+        \\    x :: i64
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Kind' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Kind", 0), diagnostic.span.start);
+    // N5: the diagnostic points back at the admitted owner.
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqualStrings("first defined here", diagnostic.related_spans[0].message);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub union Kind", 0), diagnostic.related_spans[0].span.start);
+
+    const kind_id = collector.interner.lookupExisting("Kind").?;
+    const type_id = collector.graph.resolveTypeByName(kind_id).?;
+    try std.testing.expect(collector.graph.types.items[type_id].kind == .union_type);
+    // The rejected nested struct appended no second registry entry.
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.types.items.len);
+}
+
+test "RESIDUAL-07 N7: an anonymous nested struct is rejected and registers no type" {
+    // An unnamed nested struct can be named by no constructor, type
+    // annotation, pattern or `extends`, so it has no type identity to
+    // register. It used to be registered under StringId 0 — which the
+    // interner does not reserve, so it aliased whatever name was interned
+    // first.
+    const source =
+        \\pub struct Alpha {
+        \\  pub struct {
+        \\    x :: i64
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "nested struct declaration needs a name") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct {", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
+    try std.testing.expect(collector.graph.resolveTypeByName(0) == null);
+}
+
+test "RESIDUAL-07 N3: a type alias cannot replace another type alias's identity" {
+    const source =
+        \\pub struct Alpha {
+        \\  type Next = i64
+        \\}
+        \\pub struct Gamma {
+        \\  type Next = String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Next' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "type Next", 1), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "type Next", 0), diagnostic.related_spans[0].span.start);
+
+    const next_id = collector.interner.lookupExisting("Next").?;
+    const type_id = collector.graph.resolveTypeByName(next_id).?;
+    const entry = collector.graph.types.items[type_id];
+    try std.testing.expect(entry.kind == .type_alias);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "type Next", 0), entry.declaration_span.start);
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.types.items.len);
+}
+
+test "RESIDUAL-07 N3: an opaque type cannot replace a union's type identity" {
+    const source =
+        \\pub union Handle {
+        \\  Open
+        \\}
+        \\pub struct Gamma {
+        \\  opaque Handle = i64
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // One program collects its structs before its top-level unions; split
+    // it so the union is admitted first (the per-struct-program shape).
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    var union_items: std.ArrayListUnmanaged(ast.TopItem) = .empty;
+    for (program.top_items) |item| {
+        if (item == .union_decl) try union_items.append(alloc, item);
+    }
+    const union_program = ast.Program{ .structs = &.{}, .top_items = union_items.items };
+    const struct_program = ast.Program{ .structs = program.structs, .top_items = &.{} };
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgramSurface(&union_program);
+    try collector.collectProgramSurface(&struct_program);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Handle' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "opaque Handle", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub union Handle", 0), diagnostic.related_spans[0].span.start);
+    const handle_id = collector.interner.lookupExisting("Handle").?;
+    const type_id = collector.graph.resolveTypeByName(handle_id).?;
+    try std.testing.expect(collector.graph.types.items[type_id].kind == .union_type);
+}
+
+test "RESIDUAL-05: an anonymous function is admitted only under a compiler-minted name" {
+    // Syntactic position alone does not make a name compiler-owned. The
+    // parser mints `__anon_fn_N` (admitted); an anonymous declaration that
+    // carries a name from another reserved namespace — the critic's
+    // `__for_0` — is judged as a source claim and rejected.
+    const source =
+        \\pub struct Evil {
+        \\  pub fn run(xs) {
+        \\    fn(state) { state }
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    const run_decl = program.structs[0].items[0].function;
+    const anonymous_decl = run_decl.clauses[0].body.?[0].expr.anonymous_function.decl;
+    try std.testing.expect(std.mem.startsWith(u8, parser.interner.get(anonymous_decl.name), "__anon_fn_"));
+
+    var minted_collector = try Collector.init(alloc, parser.interner, null);
+    try minted_collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), minted_collector.errors.items.len);
+
+    @constCast(anonymous_decl).name = try parser.interner.intern("__for_0");
+    var forged_collector = try Collector.init(alloc, parser.interner, null);
+    forged_collector.collectProgram(&program) catch {};
+    try std.testing.expectEqual(@as(usize, 1), forged_collector.errors.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, forged_collector.errors.items[0].message, "compiler-generated") != null);
+}
+
+test "RESIDUAL-05: macro data {:fn, [], [:__for_0, [:state], body]} beside a comprehension cannot claim the helper's family" {
+    // The critic's B2 redirect: a dependency macro returns an anonymous
+    // function named `__for_0` next to a `for`. The anonymous family lands
+    // in the enclosing clause scope, which `resolveFamily` checks before
+    // the struct scope, so the desugared `__for_0(xs)` call would resolve
+    // to the macro's function instead of the comprehension helper. The
+    // decoder mints the anonymous function's name, so after desugar the
+    // only `__for_0` family is the compiler-minted helper.
+    const ast_data = @import("ast_data.zig");
+    const Desugarer = @import("desugar.zig").Desugarer;
+    const source =
+        \\pub struct Test {
+        \\  pub fn run(xs :: List(i64)) -> List(i64) {
+        \\    for x <- xs { x + 1 }
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    const parsed = try parser.parseProgram();
+    const interner = parser.interner;
+
+    // Build the macro's data value `{:fn, [], [:__for_0, [:state], state]}`
+    // and decode it the way macro expansion does.
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    const state_name = try interner.intern("state");
+    const state_pattern = try alloc.create(ast.Pattern);
+    state_pattern.* = .{ .bind = .{ .meta = meta, .name = state_name } };
+    const state_reference = try alloc.create(ast.Expr);
+    state_reference.* = .{ .var_ref = .{ .meta = meta, .name = state_name } };
+    const forged_params = try alloc.alloc(ast.Param, 1);
+    forged_params[0] = .{ .meta = meta, .pattern = state_pattern, .type_annotation = null };
+    const forged_body = try alloc.alloc(ast.Stmt, 1);
+    forged_body[0] = .{ .expr = state_reference };
+    const forged_clauses = try alloc.alloc(ast.FunctionClause, 1);
+    forged_clauses[0] = .{
+        .meta = meta,
+        .params = forged_params,
+        .return_type = null,
+        .refinement = null,
+        .type_bounds = &.{},
+        .body = forged_body,
+    };
+    const forged_decl = try alloc.create(ast.FunctionDecl);
+    forged_decl.* = .{
+        .meta = meta,
+        .name = try interner.intern("__for_0"),
+        .visibility = .private,
+        .clauses = forged_clauses,
+    };
+    const forged_expr = try alloc.create(ast.Expr);
+    forged_expr.* = .{ .anonymous_function = .{ .meta = meta, .decl = forged_decl } };
+    var store = @import("ctfe.zig").AllocationStore{};
+    const forged_data = try ast_data.exprToCtValue(alloc, interner, &store, forged_expr);
+    const decoded = try ast_data.ctValueToExpr(alloc, interner, forged_data);
+
+    // Splice the decoded expression in front of the comprehension.
+    const run_decl = parsed.structs[0].items[0].function;
+    const run_clause = run_decl.clauses[0];
+    const spliced_body = try alloc.alloc(ast.Stmt, run_clause.body.?.len + 1);
+    spliced_body[0] = .{ .expr = decoded };
+    @memcpy(spliced_body[1..], run_clause.body.?);
+    const spliced_clauses = try alloc.alloc(ast.FunctionClause, 1);
+    spliced_clauses[0] = run_clause;
+    spliced_clauses[0].body = spliced_body;
+    const spliced_run = try alloc.create(ast.FunctionDecl);
+    spliced_run.* = run_decl.*;
+    spliced_run.clauses = spliced_clauses;
+    const spliced_items = try alloc.alloc(ast.StructItem, 1);
+    spliced_items[0] = .{ .function = spliced_run };
+    const spliced_structs = try alloc.alloc(ast.StructDecl, 1);
+    spliced_structs[0] = parsed.structs[0];
+    spliced_structs[0].items = spliced_items;
+    const program = ast.Program{ .structs = spliced_structs, .top_items = parsed.top_items };
+
+    var first_collector = try Collector.init(alloc, interner, null);
+    try first_collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), first_collector.errors.items.len);
+
+    var desugarer = Desugarer.init(alloc, interner, &first_collector.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    var final_collector = try Collector.init(alloc, interner, null);
+    final_collector.collectProgram(&desugared) catch {};
+    try std.testing.expectEqual(@as(usize, 0), final_collector.errors.items.len);
+
+    const helper_name = interner.lookupExisting("__for_0").?;
+    var helper_family_count: usize = 0;
+    for (final_collector.graph.families.items) |family| {
+        if (family.name != helper_name) continue;
+        helper_family_count += 1;
+        try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, family.clauses.items[0].decl.origin);
+        try std.testing.expectEqual(ast.FunctionDecl.Visibility.private, family.visibility);
+    }
+    try std.testing.expectEqual(@as(usize, 1), helper_family_count);
 }

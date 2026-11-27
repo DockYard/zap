@@ -2703,13 +2703,11 @@ pub const Desugarer = struct {
                     .raises = inner.raises,
                 };
                 for (anon.decl.clauses[1..], 1..) |c, idx| new_clauses[idx] = c;
-                const new_decl = try self.create(ast.FunctionDecl, .{
-                    .meta = anon.decl.meta,
-                    .name = anon.decl.name,
-                    .name_expr = anon.decl.name_expr,
-                    .clauses = new_clauses,
-                    .visibility = anon.decl.visibility,
-                });
+                // Copy the whole declaration so every field this rewrite
+                // does not touch — provenance included — survives.
+                var rewritten_decl = anon.decl.*;
+                rewritten_decl.clauses = new_clauses;
+                const new_decl = try self.create(ast.FunctionDecl, rewritten_decl);
                 return try self.create(ast.Expr, .{
                     .anonymous_function = .{ .meta = anon.meta, .decl = new_decl },
                 });
@@ -3710,6 +3708,10 @@ pub const Desugarer = struct {
             .name = try self.interner.intern(wrapper_name_text),
             .clauses = try self.allocSlice(ast.FunctionClause, &.{synthetic_clause}),
             .visibility = .private,
+            // `__fnref_eta_` is a reserved compiler namespace; this
+            // provenance is what admits the wrapper in every later
+            // collection of the desugared items.
+            .origin = .compiler_generated,
         });
 
         // The forwarding body still needs its own desugaring (e.g. bare-call
@@ -3746,13 +3748,11 @@ pub const Desugarer = struct {
         );
         defer self.allocator.free(unique_name_text);
         self.anon_fn_unique_counter += 1;
-        return try self.create(ast.FunctionDecl, .{
-            .meta = decl.meta,
-            .name = try self.interner.intern(unique_name_text),
-            .name_expr = decl.name_expr,
-            .clauses = decl.clauses,
-            .visibility = decl.visibility,
-        });
+        // Copy the whole declaration so every field the rename does not
+        // touch — provenance included — survives.
+        var renamed_decl = decl.*;
+        renamed_decl.name = try self.interner.intern(unique_name_text);
+        return try self.create(ast.FunctionDecl, renamed_decl);
     }
 
     fn create(self: *Desugarer, comptime T: type, value: T) !*const T {
@@ -4054,6 +4054,109 @@ test "RESIDUAL-05: the compiler-minted __for_N helper is admitted by refresh and
 
     try first_collector.refreshStructFunctionDeclarations(&desugared);
     try std.testing.expectEqual(@as(usize, 0), first_collector.errors.items.len);
+
+    var final_collector = try Collector.init(alloc, parser.interner, null);
+    try final_collector.collectProgram(&desugared);
+    try std.testing.expectEqual(@as(usize, 0), final_collector.errors.items.len);
+}
+
+/// A one-clause compiler-generated anonymous-function expression for the
+/// provenance-preservation tests: `fn(value) { value }` under `name`.
+fn compilerGeneratedAnonymousFunctionForTest(
+    alloc: std.mem.Allocator,
+    interner: *ast.StringInterner,
+    name: []const u8,
+) !*const ast.Expr {
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+    const value_name = try interner.intern("value");
+    const value_pattern = try alloc.create(ast.Pattern);
+    value_pattern.* = .{ .bind = .{ .meta = meta, .name = value_name } };
+    const value_reference = try alloc.create(ast.Expr);
+    value_reference.* = .{ .var_ref = .{ .meta = meta, .name = value_name } };
+    const params = try alloc.alloc(ast.Param, 1);
+    params[0] = .{ .meta = meta, .pattern = value_pattern, .type_annotation = null };
+    const body = try alloc.alloc(ast.Stmt, 1);
+    body[0] = .{ .expr = value_reference };
+    const clauses = try alloc.alloc(ast.FunctionClause, 1);
+    clauses[0] = .{
+        .meta = meta,
+        .params = params,
+        .return_type = null,
+        .refinement = null,
+        .type_bounds = &.{},
+        .body = body,
+    };
+    const decl = try alloc.create(ast.FunctionDecl);
+    decl.* = .{
+        .meta = meta,
+        .name = try interner.intern(name),
+        .visibility = .private,
+        .clauses = clauses,
+        .origin = .compiler_generated,
+    };
+    const expr = try alloc.create(ast.Expr);
+    expr.* = .{ .anonymous_function = .{ .meta = meta, .decl = decl } };
+    return expr;
+}
+
+test "RESIDUAL-05 N1: rebuilding an anonymous function declaration keeps its provenance" {
+    // The per-expansion rename and the closure capture rewrite rebuild the
+    // declaration; provenance must ride along like every other field.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var interner = ast.StringInterner.init(alloc);
+    var desugarer = Desugarer.init(alloc, &interner, null);
+
+    const anonymous = try compilerGeneratedAnonymousFunctionForTest(alloc, &interner, "__anon_fn_0");
+
+    const uniquified = try desugarer.uniquifyAnonymousFunctionDecl(anonymous.anonymous_function.decl);
+    try std.testing.expect(uniquified != anonymous.anonymous_function.decl);
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, uniquified.origin);
+
+    var capture_set = std.AutoHashMap(ast.StringId, void).init(alloc);
+    const rewritten = try desugarer.rewriteCaptureExpr(anonymous, try interner.intern("self"), &capture_set);
+    try std.testing.expect(rewritten.anonymous_function.decl != anonymous.anonymous_function.decl);
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, rewritten.anonymous_function.decl.origin);
+}
+
+test "RESIDUAL-05 N6: the function-reference eta wrapper is compiler-generated and admitted by the final collection" {
+    // `__fnref_eta_` is a reserved compiler namespace; the wrapper desugar
+    // mints for `&Struct.fn/arity` in argument position must carry the
+    // provenance that admits it.
+    const Collector = @import("collector.zig").Collector;
+    const source =
+        \\pub struct Test {
+        \\  pub fn double(x :: i64) -> i64 { x * 2 }
+        \\  pub fn apply(f, x :: i64) -> i64 { f(x) }
+        \\  pub fn run() -> i64 { apply(&Test.double/1, 3) }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var first_collector = try Collector.init(alloc, parser.interner, null);
+    try first_collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), first_collector.errors.items.len);
+
+    var desugarer = Desugarer.init(alloc, parser.interner, &first_collector.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    var wrapper: ?*const ast.FunctionDecl = null;
+    for (desugared.structs[0].items) |item| {
+        if (item != .function) continue;
+        if (!std.mem.eql(u8, parser.interner.get(item.function.name), "run")) continue;
+        const call = item.function.clauses[0].body.?[0].expr.call;
+        wrapper = call.args[0].anonymous_function.decl;
+    }
+    try std.testing.expect(wrapper != null);
+    try std.testing.expect(std.mem.startsWith(u8, parser.interner.get(wrapper.?.name), "__fnref_eta_"));
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, wrapper.?.origin);
 
     var final_collector = try Collector.init(alloc, parser.interner, null);
     try final_collector.collectProgram(&desugared);
@@ -4596,9 +4699,9 @@ test "collectAllStructFields includes inherited fields in parent-first order" {
 
     var graph = try scope_mod.ScopeGraph.init(allocator);
     defer graph.deinit();
-    _ = try graph.registerType(root_name, graph.prelude_scope, .{ .struct_type = &root_decl }, &.{});
-    _ = try graph.registerType(parent_name, graph.prelude_scope, .{ .struct_type = &parent_decl }, &.{});
-    _ = try graph.registerType(child_name, graph.prelude_scope, .{ .struct_type = &child_decl }, &.{});
+    _ = try graph.registerType(root_name, graph.prelude_scope, .{ .struct_type = &root_decl }, &.{}, .{ .start = 0, .end = 0 });
+    _ = try graph.registerType(parent_name, graph.prelude_scope, .{ .struct_type = &parent_decl }, &.{}, .{ .start = 0, .end = 0 });
+    _ = try graph.registerType(child_name, graph.prelude_scope, .{ .struct_type = &child_decl }, &.{}, .{ .start = 0, .end = 0 });
 
     var desugarer = Desugarer.init(allocator, &interner, &graph);
     const collected = try desugarer.collectAllStructFields(&child_decl);
@@ -4653,8 +4756,8 @@ test "struct update propagates OOM while collecting inherited fields" {
 
     var graph = try scope_mod.ScopeGraph.init(setup_allocator);
     defer graph.deinit();
-    _ = try graph.registerType(parent_name, graph.prelude_scope, .{ .struct_type = &parent_decl }, &.{});
-    _ = try graph.registerType(child_name, graph.prelude_scope, .{ .struct_type = &child_decl }, &.{});
+    _ = try graph.registerType(parent_name, graph.prelude_scope, .{ .struct_type = &parent_decl }, &.{}, .{ .start = 0, .end = 0 });
+    _ = try graph.registerType(child_name, graph.prelude_scope, .{ .struct_type = &child_decl }, &.{}, .{ .start = 0, .end = 0 });
 
     const source_expr = ast.Expr{ .var_ref = .{ .meta = meta, .name = source_name } };
     const original = ast.StructExpr{

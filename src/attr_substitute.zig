@@ -313,13 +313,10 @@ fn substituteInFunctionDepth(
 
     const new_func = try owner.createFunction();
     const owned_clauses = try new_clauses.toOwnedSlice(alloc);
-    new_func.* = .{
-        .meta = func.meta,
-        .name = func.name,
-        .name_expr = func.name_expr,
-        .clauses = try owner.adoptFunctionClauseSlice(owned_clauses),
-        .visibility = func.visibility,
-    };
+    // Copy the whole declaration so every field substitution does not
+    // rewrite — provenance included — survives.
+    new_func.* = func.*;
+    new_func.clauses = try owner.adoptFunctionClauseSlice(owned_clauses);
     return new_func;
 }
 
@@ -1150,6 +1147,49 @@ test "substituteAttributes borrows scope attribute lists without scratch leaks" 
     try std.testing.expectEqual(@as(usize, 0), errors.items.len);
     try std.testing.expectEqual(@as(usize, 1), substituted.structs.len);
     try std.testing.expectEqual(@as(usize, 1), substituted.structs[0].items.len);
+}
+
+test "RESIDUAL-05 N1: attribute substitution rebuilds a function declaration without dropping its provenance" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    const attribute_name = try interner.intern("limit");
+    const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
+
+    const attribute_reference = try alloc.create(ast.Expr);
+    attribute_reference.* = .{ .attr_ref = .{ .meta = meta, .name = attribute_name } };
+    const attribute_value = try alloc.create(ast.Expr);
+    attribute_value.* = .{ .int_literal = .{ .meta = meta, .value = 7 } };
+    const body = try alloc.alloc(ast.Stmt, 1);
+    body[0] = .{ .expr = attribute_reference };
+    const clauses = try alloc.alloc(ast.FunctionClause, 1);
+    clauses[0] = .{
+        .meta = meta,
+        .params = &.{},
+        .return_type = null,
+        .refinement = null,
+        .type_bounds = &.{},
+        .body = body,
+    };
+    const function_decl = try alloc.create(ast.FunctionDecl);
+    function_decl.* = .{
+        .meta = meta,
+        .name = try interner.intern("__for_0"),
+        .clauses = clauses,
+        .visibility = .private,
+        .origin = .compiler_generated,
+    };
+    const struct_attributes = [_]scope.Attribute{.{ .name = attribute_name, .value = attribute_value }};
+
+    var errors: std.ArrayListUnmanaged(SubstitutionError) = .empty;
+    const substituted = try substituteInFunction(alloc, function_decl, &.{}, struct_attributes[0..], &interner, &errors);
+
+    try std.testing.expectEqual(@as(usize, 0), errors.items.len);
+    try std.testing.expect(substituted != function_decl);
+    try std.testing.expect(substituted.clauses[0].body.?[0].expr == attribute_value);
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, substituted.origin);
 }
 
 test "replacement AST owner frees partial call replacement on allocation failure" {

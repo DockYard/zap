@@ -488,12 +488,24 @@ pub const TypeEntry = struct {
     scope_id: ScopeId,
     kind: TypeKind,
     params: []const ast.TypeParam,
+    /// Where the admitted declaration was written: the "first defined
+    /// here" location a refused duplicate claim points back at.
+    declaration_span: ast.SourceSpan,
     /// Type-level attributes (@doc, @deprecated, etc.)
     attributes: std.ArrayListUnmanaged(Attribute) = .empty,
 
     pub fn deinit(self: *TypeEntry, allocator: std.mem.Allocator) void {
         deinitAttributes(allocator, &self.attributes);
     }
+};
+
+/// Outcome of `ScopeGraph.registerType`, the single type-name claim point.
+pub const TypeClaim = union(enum) {
+    /// The name was free; the declaration now owns it.
+    registered: TypeId,
+    /// Another declaration already owns the name. Nothing was registered;
+    /// the payload is the admitted owner.
+    already_defined: TypeId,
 };
 
 pub const TypeKind = union(enum) {
@@ -1081,7 +1093,22 @@ pub const ScopeGraph = struct {
         return id;
     }
 
-    pub fn registerType(self: *ScopeGraph, name: ast.StringId, scope_id: ScopeId, kind: TypeKind, params: []const ast.TypeParam) !TypeId {
+    /// Claim `name` for one type declaration. This is the single claim
+    /// point for every kind of type (data and nested structs, unions,
+    /// aliases, opaques): exactly one declaration owns a canonical type
+    /// name, the first one admitted. A later claim is refused with the
+    /// owner's id and mutates nothing, so a declaration can never silently
+    /// replace another's identity in `type_name_to_id`.
+    pub fn registerType(
+        self: *ScopeGraph,
+        name: ast.StringId,
+        scope_id: ScopeId,
+        kind: TypeKind,
+        params: []const ast.TypeParam,
+        declaration_span: ast.SourceSpan,
+    ) !TypeClaim {
+        if (self.type_name_to_id.get(name)) |owner_id| return .{ .already_defined = owner_id };
+        try self.type_name_to_id.ensureUnusedCapacity(1);
         const id: TypeId = @intCast(self.types.items.len);
         try self.types.append(self.allocator, .{
             .id = id,
@@ -1089,10 +1116,11 @@ pub const ScopeGraph = struct {
             .scope_id = scope_id,
             .kind = kind,
             .params = params,
+            .declaration_span = declaration_span,
             .attributes = .empty,
         });
-        try self.type_name_to_id.put(name, id);
-        return id;
+        self.type_name_to_id.putAssumeCapacityNoClobber(name, id);
+        return .{ .registered = id };
     }
 
     /// Look up a type by its interned name string ID.
@@ -1812,6 +1840,29 @@ test "scope graph basic operations" {
     // Create a function scope
     const fn_scope = try graph.createScope(mod_scope, .function);
     try std.testing.expectEqual(@as(ScopeId, 2), fn_scope);
+}
+
+test "RESIDUAL-07 N3: registerType is the single type-name claim point: a second owner is refused" {
+    var graph = try ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const name: ast.StringId = 7;
+    const first_span = ast.SourceSpan{ .start = 10, .end = 20 };
+    const second_span = ast.SourceSpan{ .start = 30, .end = 40 };
+    const alias_body = ast.TypeExpr{ .never = .{ .meta = .{ .span = first_span } } };
+    const other_body = ast.TypeExpr{ .never = .{ .meta = .{ .span = second_span } } };
+
+    const first = try graph.registerType(name, graph.prelude_scope, .{ .type_alias = &alias_body }, &.{}, first_span);
+    try std.testing.expect(first == .registered);
+    try std.testing.expectEqual(first_span.start, graph.types.items[first.registered].declaration_span.start);
+
+    const second = try graph.registerType(name, graph.prelude_scope, .{ .opaque_type = &other_body }, &.{}, second_span);
+    try std.testing.expect(second == .already_defined);
+    // The refusal names the admitted owner and mutates nothing.
+    try std.testing.expectEqual(first.registered, second.already_defined);
+    try std.testing.expectEqual(@as(usize, 1), graph.types.items.len);
+    try std.testing.expectEqual(@as(?TypeId, first.registered), graph.resolveTypeByName(name));
+    try std.testing.expect(graph.types.items[first.registered].kind == .type_alias);
 }
 
 test "scope graph binding resolution" {

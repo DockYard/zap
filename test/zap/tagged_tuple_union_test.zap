@@ -10,7 +10,7 @@
 pub struct Zap.TaggedTupleUnionTest {
   use Zest.Case
 
-  type Next(state) = {:continue, state} | {:close, Atom, state}
+  type TickVerdict(state) = {:continue, state} | {:close, Atom, state}
 
   describe("inline mixed-arity union") {
     test("both arms construct and dispatch") {
@@ -67,7 +67,7 @@ pub struct Zap.TaggedTupleUnionTest {
     Returns through the parametric alias instantiated at i64.
     """
 
-  pub fn tick(n :: i64) -> Next(i64) {
+  pub fn tick(n :: i64) -> TickVerdict(i64) {
     case n < 10 {
       true -> {:continue, n + 1}
       false -> {:close, :done, n}

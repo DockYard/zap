@@ -1025,12 +1025,11 @@ pub const MacroEngine = struct {
 
         if (!changed) return .{ .decl = func, .changed = false };
 
-        const new_func = try self.create(ast.FunctionDecl, .{
-            .meta = func.meta,
-            .name = func.name,
-            .clauses = try new_clauses.toOwnedSlice(self.allocator),
-            .visibility = func.visibility,
-        });
+        // Copy the whole declaration so every field expansion does not
+        // rewrite — provenance included — survives.
+        var expanded_func = func.*;
+        expanded_func.clauses = try new_clauses.toOwnedSlice(self.allocator);
+        const new_func = try self.create(ast.FunctionDecl, expanded_func);
         return .{ .decl = new_func, .changed = true };
     }
 
@@ -6045,6 +6044,40 @@ test "macro engine expands simple macro" {
     try std.testing.expectEqual(@as(usize, 1), expanded.structs.len);
     // No errors
     try std.testing.expectEqual(@as(usize, 0), engine.errors.items.len);
+}
+
+test "RESIDUAL-05 N1: macro expansion rebuilds a function declaration without dropping its provenance" {
+    // `expandFunctionDecl` rebuilds a declaration whose body changed; every
+    // field it does not rewrite — provenance included — must survive.
+    const source =
+        \\pub struct Test {
+        \\  fn helper(x :: i64) -> i64 {
+        \\    if x > 0 { 1 } else { 2 }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    const helper_decl = program.structs[0].items[0].priv_function;
+    @constCast(helper_decl).origin = .compiler_generated;
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var engine = MacroEngine.init(alloc, parser.interner, &collector.graph);
+    defer engine.deinit();
+    const expanded = try engine.expandFunctionDecl(helper_decl);
+
+    try std.testing.expect(expanded.changed);
+    try std.testing.expect(expanded.decl != helper_decl);
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, expanded.decl.origin);
 }
 
 test "macro engine expands qualified Struct.macro calls" {

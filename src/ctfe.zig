@@ -8148,7 +8148,7 @@ test "P4J2: isKnownTypeReference frees dotted name on registered type match and 
     defer graph.deinit();
     const type_scope = try graph.createScope(0, .struct_scope);
     const dummy_type_expr = ast.TypeExpr{ .never = .{ .meta = .{ .span = span } } };
-    _ = try graph.registerType(dotted_id, type_scope, .{ .type_alias = &dummy_type_expr }, &.{});
+    _ = try graph.registerType(dotted_id, type_scope, .{ .type_alias = &dummy_type_expr }, &.{}, .{ .start = 0, .end = 0 });
 
     try testing.expect(try isKnownTypeReference(alloc, &graph, struct_name, &interner));
 
@@ -10857,7 +10857,7 @@ test "P4J2: Struct.types frees result list on allocation failure" {
     };
     for (type_names) |type_name| {
         const type_id = try interner.intern(type_name);
-        _ = try graph.registerType(type_id, app_scope, .{ .type_alias = dummy_type_expr }, &.{});
+        _ = try graph.registerType(type_id, app_scope, .{ .type_alias = dummy_type_expr }, &.{}, .{ .start = 0, .end = 0 });
     }
 
     try testing.checkAllAllocationFailures(
