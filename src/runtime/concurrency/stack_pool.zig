@@ -2581,7 +2581,7 @@ test "P0-14: narrowing the decommit to the commit prefix is not worth the prefix
             judgement.round_count,
             usable_size,
             shallow_commit,
-            judgement.round_count / 2 + 1,
+            judgement.majority,
             judgement.rounds_with_real_calls,
             judgement.rounds_narrowing_paid,
             NARROWING_DISCOVERY_MARGIN,
@@ -2699,6 +2699,56 @@ test "P0-14: the commit-prefix narrowing verdict still fires when most rounds sa
     );
 }
 
+/// Fill `rounds` with `first_count` copies of `first` followed by the rest
+/// as copies of `second`.
+fn fillTwoKinds(
+    rounds: []NarrowingCostRound,
+    first_count: usize,
+    first: NarrowingCostRound,
+    second: NarrowingCostRound,
+) void {
+    for (rounds, 0..) |*round, index| round.* = if (index < first_count) first else second;
+}
+
+test "P0-14: the commit-prefix narrowing verdict flips exactly at a majority of 200 rounds" {
+    // CD-13 critic: nothing pinned the majority threshold, so
+    // `rounds.len / 2 + 1` could weaken to `/ 10 + 1` unnoticed. Each
+    // pair below sits on either side of the 101-round majority.
+    var rounds: [200]NarrowingCostRound = undefined;
+    const holding: NarrowingCostRound = .{ .full_range_ns = 2000, .commit_prefix_ns = 1000, .prefix_discovery_ns = 25000 };
+    const eroded: NarrowingCostRound = .{ .full_range_ns = 2000, .commit_prefix_ns = 1000, .prefix_discovery_ns = 3000 };
+    const paying: NarrowingCostRound = .{ .full_range_ns = 5000, .commit_prefix_ns = 1000, .prefix_discovery_ns = 1500 };
+    const zeroed: NarrowingCostRound = .{ .full_range_ns = 0, .commit_prefix_ns = 0, .prefix_discovery_ns = 0 };
+    const Verdict = NarrowingCostJudgement.Verdict;
+
+    fillTwoKinds(&rounds, 101, holding, eroded);
+    try testing.expectEqual(@as(usize, 101), judgeNarrowingCost(&rounds).majority);
+    try testing.expectEqual(Verdict.narrowing_not_worth_it, judgeNarrowingCost(&rounds).verdict);
+    fillTwoKinds(&rounds, 100, holding, eroded);
+    try testing.expectEqual(Verdict.margin_eroded, judgeNarrowingCost(&rounds).verdict);
+
+    fillTwoKinds(&rounds, 101, paying, holding);
+    try testing.expectEqual(Verdict.narrowing_worth_it, judgeNarrowingCost(&rounds).verdict);
+    fillTwoKinds(&rounds, 100, paying, holding);
+    try testing.expectEqual(Verdict.margin_eroded, judgeNarrowingCost(&rounds).verdict);
+
+    fillTwoKinds(&rounds, 101, holding, zeroed);
+    try testing.expectEqual(Verdict.narrowing_not_worth_it, judgeNarrowingCost(&rounds).verdict);
+    fillTwoKinds(&rounds, 100, holding, zeroed);
+    try testing.expectEqual(Verdict.calls_below_floor, judgeNarrowingCost(&rounds).verdict);
+}
+
+test "P0-14: the commit-prefix narrowing verdict flips exactly at the discovery margin" {
+    // Discovery must exceed NARROWING_DISCOVERY_MARGIN (4) times the
+    // 1000 ns saving: 4000 ns is on the margin and does not count, 4001
+    // does. Lowering the margin to 3 moves the first case.
+    var rounds: [200]NarrowingCostRound = undefined;
+    @memset(&rounds, .{ .full_range_ns = 2000, .commit_prefix_ns = 1000, .prefix_discovery_ns = 4000 });
+    try testing.expectEqual(NarrowingCostJudgement.Verdict.margin_eroded, judgeNarrowingCost(&rounds).verdict);
+    @memset(&rounds, .{ .full_range_ns = 2000, .commit_prefix_ns = 1000, .prefix_discovery_ns = 4001 });
+    try testing.expectEqual(NarrowingCostJudgement.Verdict.narrowing_not_worth_it, judgeNarrowingCost(&rounds).verdict);
+}
+
 /// How many times over the prefix discovery must out-cost the narrowing's
 /// saving, within one round, for that round to say the narrowing is not
 /// worth it.
@@ -2749,6 +2799,8 @@ const NarrowingCostRound = struct {
 const NarrowingCostJudgement = struct {
     verdict: Verdict,
     round_count: usize,
+    /// How many rounds a verdict needs: more than half of `round_count`.
+    majority: usize,
     /// Rounds in which every call cleared its floor.
     rounds_with_real_calls: usize,
     /// Rounds with real calls in which the saving exceeded the discovery.
@@ -2799,6 +2851,7 @@ fn judgeNarrowingCost(rounds: []const NarrowingCostRound) NarrowingCostJudgement
     var judgement: NarrowingCostJudgement = .{
         .verdict = undefined,
         .round_count = rounds.len,
+        .majority = rounds.len / 2 + 1,
         .rounds_with_real_calls = 0,
         .rounds_narrowing_paid = 0,
         .rounds_margin_held = 0,
@@ -2824,12 +2877,11 @@ fn judgeNarrowingCost(rounds: []const NarrowingCostRound) NarrowingCostJudgement
         }
     }
 
-    const majority = rounds.len / 2 + 1;
-    judgement.verdict = if (judgement.rounds_with_real_calls < majority)
+    judgement.verdict = if (judgement.rounds_with_real_calls < judgement.majority)
         .calls_below_floor
-    else if (judgement.rounds_narrowing_paid >= majority)
+    else if (judgement.rounds_narrowing_paid >= judgement.majority)
         .narrowing_worth_it
-    else if (judgement.rounds_margin_held < majority)
+    else if (judgement.rounds_margin_held < judgement.majority)
         .margin_eroded
     else
         .narrowing_not_worth_it;
