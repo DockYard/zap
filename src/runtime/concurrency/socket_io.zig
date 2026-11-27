@@ -1759,6 +1759,16 @@ pub fn peerAddress(fd: Fd) SocketEndpoint {
     return nameAddress(fd, .peer);
 }
 
+/// The endpoint of `fd` that a Zap endpoint accessor's `kind` selects: the
+/// local endpoint for `kind == 0`, the peer for every other value. `kind` is
+/// the caller's unnarrowed Zap `i64`, and this is the ONE place it is judged,
+/// over the whole `i64` domain, for both gates (`abi.zig` `ownedEndpoint` and
+/// the `runtime.zig` gate-OFF accessors). So no `kind` can trap, and none can
+/// be truncated onto `0` and read the wrong side.
+pub fn endpointOfKind(fd: Fd, kind: i64) SocketEndpoint {
+    return if (kind == 0) localAddress(fd) else peerAddress(fd);
+}
+
 // ---------------------------------------------------------------------------
 // Endpoint → ABI accessors (the IPv6-aware `local_address`/`peer_address` seam)
 //

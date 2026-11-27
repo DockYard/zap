@@ -1450,7 +1450,9 @@ fn isByteSliceType(comptime Value: type) bool {
 ///     backend gives a recursive struct's values and indirect fields)
 ///     compares the structs it points at, never the box addresses: two
 ///     independently built chains holding equal values are equal. Equal
-///     addresses short-circuit to equal. The walk follows the recursive
+///     addresses do NOT short-circuit: a box holding NaN is unequal to
+///     itself, exactly like an independent copy, whatever the memory
+///     manager shares or clones. The walk follows the recursive
 ///     chain iteratively (see `RecursiveStructBoxWalk`), so its stack use
 ///     does not grow with the chain's length.
 ///   * Values from different members of an erased general union compare
@@ -1684,8 +1686,14 @@ fn RecursiveStructBoxWalk(comptime Struct: type) type {
             return spine_field_index != null and spine_field_index.? == field_index;
         }
 
+        /// There is deliberately no equal-address shortcut. A box address is
+        /// representation, so the verdict must be the one an independently
+        /// built copy gets: a struct holding a NaN float is unequal even to
+        /// itself, and Memory.Tracking clones on share where the default
+        /// manager shares one box, so a shortcut would make `==` depend on
+        /// the memory manager. The `List` / `Map` cell `equals` has no such
+        /// shortcut either.
         fn beginComparison(left: *const Struct, right: *const Struct) RecursiveStructBoxComparisonStep {
-            if (left == right) return .{ .verdict = true };
             return .{ .pending = .{ .left = left, .right = right, .compare = compareNode } };
         }
 
@@ -4474,17 +4482,17 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_socket_tls_server_upgrade(process: *anyopaque, handle_bits: u64, cert_ptr: [*]const u8, cert_len: usize, key_ptr: [*]const u8, key_len: usize, alpn_ptr: [*]const u8, alpn_len: usize, timeout_ms: i64) callconv(.c) u64;
     extern fn zap_socket_accept(process: *anyopaque, listener_bits: u64) callconv(.c) u64;
     extern fn zap_socket_accept_timeout(process: *anyopaque, listener_bits: u64, timeout_ms: i64) callconv(.c) u64;
-    extern fn zap_socket_endpoint(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64;
+    extern fn zap_socket_endpoint(process: *anyopaque, handle_bits: u64, kind: i64) callconv(.c) i64;
     // The IPv6-aware endpoint accessors: a 16-byte v6 address cannot fit the
     // single packed `zap_socket_endpoint` i64, so a v6 endpoint is surfaced as
     // four 32-bit words + port + scope, reconstructed in `lib/socket/address.zap`.
-    extern fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i32, word_index: i64) callconv(.c) i64;
-    extern fn zap_socket_endpoint_port(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64;
-    extern fn zap_socket_endpoint_scope(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64;
+    extern fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i64, word_index: i64) callconv(.c) i64;
+    extern fn zap_socket_endpoint_port(process: *anyopaque, handle_bits: u64, kind: i64) callconv(.c) i64;
+    extern fn zap_socket_endpoint_scope(process: *anyopaque, handle_bits: u64, kind: i64) callconv(.c) i64;
     // The Unix-domain path readback (Phase S2 follow-up b): a `sun_path` is a
     // byte string, not a packable integer, so it crosses through the recv byte
     // channel as bytes → a Zap String → `SocketAddress.unix`.
-    extern fn zap_socket_endpoint_unix_path(process: *anyopaque, handle_bits: u64, kind: i32, out_chunk_ptr: *?[*]const u8) callconv(.c) i64;
+    extern fn zap_socket_endpoint_unix_path(process: *anyopaque, handle_bits: u64, kind: i64, out_chunk_ptr: *?[*]const u8) callconv(.c) i64;
     // Phase S2 — datagram (UDP) + Unix-domain.
     extern fn zap_socket_bind_udp(process: *anyopaque, ip0: u8, ip1: u8, ip2: u8, ip3: u8, port: u16) callconv(.c) u64;
     extern fn zap_socket_bind_udp6(process: *anyopaque, h0: u16, h1: u16, h2: u16, h3: u16, h4: u16, h5: u16, h6: u16, h7: u16, scope_id: u32, port: u16) callconv(.c) u64;
@@ -8675,17 +8683,18 @@ pub const SocketRuntime = struct {
     /// `Socket.endpoint`: the packed IPv4 endpoint of a socket this program
     /// owns — `kind == 0` local (`getsockname`), else peer (`getpeername`) — or
     /// `-1` when unavailable. `lib/socket.zap` unpacks it into a
-    /// `SocketAddress`.
+    /// `SocketAddress`. In this accessor family `kind` is passed on unnarrowed
+    /// in both gates and judged once, over the whole `i64` domain, by
+    /// `socket_io.endpointOfKind`.
     pub fn endpoint(handle_bits: u64, kind: i64) i64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_endpoint(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                @intCast(kind),
+                kind,
             );
         } else {
-            const fd = gateOffFd(handle_bits);
-            const address = if (kind == 0) socket_io.localAddress(fd) else socket_io.peerAddress(fd);
+            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
             return packEndpoint(address);
         }
     }
@@ -8707,12 +8716,11 @@ pub const SocketRuntime = struct {
             return ZapConcurrencyKernel.zap_socket_endpoint_v6_word(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                @intCast(kind),
+                kind,
                 word_index,
             );
         } else {
-            const fd = gateOffFd(handle_bits);
-            const address = if (kind == 0) socket_io.localAddress(fd) else socket_io.peerAddress(fd);
+            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
             return socket_io.endpointV6Word(address, word_index);
         }
     }
@@ -8727,11 +8735,10 @@ pub const SocketRuntime = struct {
             return ZapConcurrencyKernel.zap_socket_endpoint_port(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                @intCast(kind),
+                kind,
             );
         } else {
-            const fd = gateOffFd(handle_bits);
-            const address = if (kind == 0) socket_io.localAddress(fd) else socket_io.peerAddress(fd);
+            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
             return socket_io.endpointPortValue(address);
         }
     }
@@ -8744,11 +8751,10 @@ pub const SocketRuntime = struct {
             return ZapConcurrencyKernel.zap_socket_endpoint_scope(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                @intCast(kind),
+                kind,
             );
         } else {
-            const fd = gateOffFd(handle_bits);
-            const address = if (kind == 0) socket_io.localAddress(fd) else socket_io.peerAddress(fd);
+            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
             return socket_io.endpointScopeValue(address);
         }
     }
@@ -8766,14 +8772,13 @@ pub const SocketRuntime = struct {
             const len = ZapConcurrencyKernel.zap_socket_endpoint_unix_path(
                 requireCurrentProcessHandle(),
                 handle_bits,
-                @intCast(kind),
+                kind,
                 &chunk_ptr,
             );
             if (len <= 0) return &.{};
             return chunk_ptr.?[0..@intCast(len)];
         } else {
-            const fd = gateOffFd(handle_bits);
-            const address = if (kind == 0) socket_io.localAddress(fd) else socket_io.peerAddress(fd);
+            const address = socket_io.endpointOfKind(gateOffFd(handle_bits), kind);
             return gateOffSurfaceUnixPath(socket_io.endpointUnixPath(&address));
         }
     }

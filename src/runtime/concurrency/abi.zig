@@ -4320,7 +4320,7 @@ export fn zap_socket_accept_timeout(process: *anyopaque, listener_bits: u64, tim
 /// i64-safe ≤ 2^48 value), or `-1` when unavailable (unbound/unconnected,
 /// non-IPv4, or a handle the caller does not own). The runtime unpacks it into
 /// a `SocketAddress` with plain integer division (no bitwise ops in Zap).
-export fn zap_socket_endpoint(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64 {
+export fn zap_socket_endpoint(process: *anyopaque, handle_bits: u64, kind: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     const address = ownedEndpoint(context, handle_bits, kind) orelse return -1;
     return packEndpoint(address);
@@ -4334,7 +4334,7 @@ export fn zap_socket_endpoint(process: *anyopaque, handle_bits: u64, kind: i32) 
 /// The v4 packed path on `zap_socket_endpoint` is untouched and byte-identical.
 /// `word_index` crosses as the caller's unnarrowed Zap `i64`; `endpointV6Word`
 /// validates it over the whole `i64` domain (any index outside `0..3` is `-1`).
-export fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i32, word_index: i64) callconv(.c) i64 {
+export fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i64, word_index: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     const address = ownedEndpoint(context, handle_bits, kind) orelse return -1;
     return concurrency.socket_io.endpointV6Word(address, word_index);
@@ -4343,7 +4343,7 @@ export fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kin
 /// The port of the endpoint (`kind == 0` local, else peer) of a socket the
 /// caller OWNS, or `-1` when not owned — the v6 decode's port source (the v4
 /// path reads the port out of the packed `zap_socket_endpoint` code instead).
-export fn zap_socket_endpoint_port(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64 {
+export fn zap_socket_endpoint_port(process: *anyopaque, handle_bits: u64, kind: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     const address = ownedEndpoint(context, handle_bits, kind) orelse return -1;
     return concurrency.socket_io.endpointPortValue(address);
@@ -4351,7 +4351,7 @@ export fn zap_socket_endpoint_port(process: *anyopaque, handle_bits: u64, kind: 
 
 /// The IPv6 zone/scope id of the endpoint (`kind == 0` local, else peer) of a
 /// socket the caller OWNS, or `-1` when not owned (`0` = no scope).
-export fn zap_socket_endpoint_scope(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64 {
+export fn zap_socket_endpoint_scope(process: *anyopaque, handle_bits: u64, kind: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     const address = ownedEndpoint(context, handle_bits, kind) orelse return -1;
     return concurrency.socket_io.endpointScopeValue(address);
@@ -4364,15 +4364,13 @@ export fn zap_socket_endpoint_scope(process: *anyopaque, handle_bits: u64, kind:
 /// per call). An owned-but-unbound socket resolves to `SocketEndpoint.none`
 /// (family `unavailable`), NOT `null`, so the accessors report `:unavailable`
 /// rather than a not-owned `-1` — the ownership gate and the availability state
-/// stay distinct.
-fn ownedEndpoint(context: *concurrency.ProcessContext, handle_bits: u64, kind: i32) ?concurrency.socket_io.SocketEndpoint {
+/// stay distinct. `kind` crosses the C ABI as the caller's unnarrowed Zap
+/// `i64`; `socket_io.endpointOfKind` judges it over the whole domain.
+fn ownedEndpoint(context: *concurrency.ProcessContext, handle_bits: u64, kind: i64) ?concurrency.socket_io.SocketEndpoint {
     if (!context.socketLedger().contains(handle_bits)) return null;
     const fd = runtime_state.socket_domain.fd(concurrency.SocketHandle.fromBits(handle_bits)) orelse
         return null;
-    return if (kind == 0)
-        concurrency.socket_io.localAddress(fd)
-    else
-        concurrency.socket_io.peerAddress(fd);
+    return concurrency.socket_io.endpointOfKind(fd, kind);
 }
 
 /// Pack a `SocketEndpoint` as `((((a*256+b)*256+c)*256+d)*65536)+port` or `-1`.
@@ -4412,7 +4410,7 @@ fn surfaceUnixPath(context: *concurrency.ProcessContext, path: []const u8, out_c
 /// `:unavailable`). The Unix twin of `zap_socket_endpoint`'s v4/v6 accessors —
 /// a `sun_path` is a byte string, not a packable integer, so it crosses as
 /// bytes → a Zap String → `SocketAddress.unix`.
-export fn zap_socket_endpoint_unix_path(process: *anyopaque, handle_bits: u64, kind: i32, out_chunk_ptr: *?[*]const u8) callconv(.c) i64 {
+export fn zap_socket_endpoint_unix_path(process: *anyopaque, handle_bits: u64, kind: i64, out_chunk_ptr: *?[*]const u8) callconv(.c) i64 {
     const context = contextFromHandle(process);
     out_chunk_ptr.* = null;
     const address = ownedEndpoint(context, handle_bits, kind) orelse return -1;
