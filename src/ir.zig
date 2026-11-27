@@ -6270,6 +6270,11 @@ pub const IrBuilder = struct {
         union_type_name: []const u8,
         /// Maps variant type name → variant name in the union
         variants: std.StringHashMap(void),
+        /// Whether a value of the union is ARC-managed: some variant's
+        /// struct type is. The union has no TypeStore entry, so this is
+        /// what classifies its values (`isArcManagedZigType`,
+        /// `isArcManagedLocal`) in every build of the program.
+        arc_managed: bool,
     };
 
     const TypedClauseResolution = struct {
@@ -8025,10 +8030,38 @@ pub const IrBuilder = struct {
     }
 
     /// Prepare the lowered `arg_local` as argument `arg_index` of a call to
-    /// `target` with `arity` arguments and append it to `lowered`: a moved
-    /// ARC value is passed by `move_value`, a shared one by a retained
-    /// `share_value` released after the call, a borrowed one as is.
+    /// `target` with `arity` arguments and append it to `lowered`
+    /// (`prepareCallArgumentLocal`). The argument a union-dispatched callee
+    /// (`callee_dispatch`) switches on is wrapped into the callee's union
+    /// first (`wrapUnionDispatchArgument`), and the union -- a value of
+    /// its own, owning the wrapped payload -- is what is prepared.
     fn prepareCallArgument(
+        self: *IrBuilder,
+        target: hir_mod.CallTarget,
+        callee_dispatch: ?UnionDispatchInfo,
+        arity: usize,
+        arg_index: usize,
+        arg_local: LocalId,
+        facts: CallArgumentFacts,
+        lowered: *LoweredCallArguments,
+    ) !void {
+        const wrapped_local = (try self.wrapUnionDispatchArgument(callee_dispatch, arg_index, arg_local, facts)) orelse
+            return self.prepareCallArgumentLocal(target, arity, arg_index, arg_local, facts, lowered);
+        // The union has no HIR expression or type of its own: its tracked
+        // Zig type classifies it (`isArcManagedLocal`).
+        return self.prepareCallArgumentLocal(target, arity, arg_index, wrapped_local, .{
+            .mode = facts.mode,
+            .expr = null,
+            .expected_type = types_mod.TypeStore.UNKNOWN,
+            .ownership_type = types_mod.TypeStore.UNKNOWN,
+        }, lowered);
+    }
+
+    /// Append the local `arg_local` to `lowered` as argument `arg_index` of
+    /// a call to `target` with `arity` arguments: a moved ARC value is
+    /// passed by `move_value`, a shared one by a retained `share_value`
+    /// released after the call, a borrowed one as is.
+    fn prepareCallArgumentLocal(
         self: *IrBuilder,
         target: hir_mod.CallTarget,
         arity: usize,
@@ -8140,7 +8173,7 @@ pub const IrBuilder = struct {
                 else if (self.isArcManagedType(arg_expr_type))
                     true
                 else
-                    arg_local_hir_is_arc;
+                    arg_local_hir_is_arc or self.localIsArcManagedDispatchUnion(arg_local);
                 if (should_share_arc) {
                     const shared_local = self.next_local;
                     self.next_local += 1;
@@ -8317,51 +8350,49 @@ pub const IrBuilder = struct {
         }
     }
 
-    /// The HIR types of a call's arguments, by argument position: a `~>`
-    /// step passes its piped value first, then the call's own arguments.
-    const CallArgumentTypes = struct {
-        piped_value: ?types_mod.TypeId = null,
-        call_args: []const hir_mod.CallArg,
-
-        fn typeAt(self: CallArgumentTypes, index: usize) ?types_mod.TypeId {
-            const call_arg_index = if (self.piped_value) |piped_type| blk: {
-                if (index == 0) return piped_type;
-                break :blk index - 1;
-            } else index;
-            if (call_arg_index >= self.call_args.len) return null;
-            return self.call_args[call_arg_index].expr.type_id;
-        }
-    };
-
-    /// Wrap the argument a union-dispatched callee (group `callee_group`,
-    /// `unionDispatchInfo`) switches on into the callee's synthesized union,
-    /// as every call into it -- a direct or named call, or a `~>` step --
-    /// must: the argument's struct type, from its local's tracked type or
-    /// else its HIR type in `argument_types`, names the variant. Replaces
-    /// that entry of `args` with the wrapped local; leaves `args` unchanged
-    /// for any other callee.
+    /// The argument a union-dispatched callee (`callee_dispatch`,
+    /// `unionDispatchInfo`) switches on, wrapped into the callee's
+    /// synthesized union, as every call into it -- a direct or named call,
+    /// or a `~>` step -- must pass it; null for any other argument or
+    /// callee. `arg_local`'s struct type, from its tracked type or else the
+    /// argument's HIR type in `facts`, names the variant.
+    ///
+    /// The union stores the argument's value, so it owns its payload like
+    /// any aggregate owns what it is built from, and the caller prepares it
+    /// as an ordinary argument: shared and released after the call, or
+    /// moved -- a self tail call hands the payload to the next iteration.
+    /// The value of a freshly lowered argument is stored as is. A local
+    /// that is read elsewhere too -- an argument lowered for borrowing, or
+    /// a `~>` step's piped value, which the catch basin receives -- is
+    /// stored through a `local_get`: a copy, or a move at its last use.
     fn wrapUnionDispatchArgument(
         self: *IrBuilder,
-        callee_group: ?FunctionId,
-        args: []LocalId,
-        argument_types: CallArgumentTypes,
-    ) !void {
-        const info = self.unionDispatchInfo(callee_group orelse return) orelse return;
-        if (info.param_idx >= args.len) return;
-        const arg_local = args[info.param_idx];
+        callee_dispatch: ?UnionDispatchInfo,
+        arg_index: usize,
+        arg_local: LocalId,
+        facts: CallArgumentFacts,
+    ) !?LocalId {
+        const info = callee_dispatch orelse return null;
+        if (info.param_idx != arg_index) return null;
         const variant_name = blk: {
             if (self.known_local_types.get(arg_local)) |local_type| {
                 if (local_type == .struct_ref and info.variants.contains(local_type.struct_ref)) {
                     break :blk local_type.struct_ref;
                 }
             }
-            const arg_type_id = argument_types.typeAt(info.param_idx) orelse return;
+            const arg_type_id = if (facts.expr) |arg_expr| arg_expr.type_id else facts.ownership_type;
             const arg_type = try typeIdToZigTypeWithStore(arg_type_id, self.type_store);
             if (arg_type == .struct_ref and info.variants.contains(arg_type.struct_ref)) {
                 break :blk arg_type.struct_ref;
             }
-            return;
+            return null;
         };
+        const payload_local = if (facts.expr == null or facts.mode == .borrow) blk: {
+            const read_local = self.next_local;
+            self.next_local += 1;
+            try self.emitLocalGet(read_local, arg_local);
+            break :blk read_local;
+        } else arg_local;
         const wrapped = self.next_local;
         self.next_local += 1;
         try self.current_instrs.append(self.allocator, .{
@@ -8369,21 +8400,28 @@ pub const IrBuilder = struct {
                 .dest = wrapped,
                 .union_type = info.union_type_name,
                 .variant_name = variant_name,
-                .value = arg_local,
+                .value = payload_local,
             },
         });
         try self.known_local_types.put(wrapped, .{ .struct_ref = info.union_type_name });
-        args[info.param_idx] = wrapped;
+        return wrapped;
     }
 
     /// Lower an error-pipe step's arguments exactly as an ordinary call's:
     /// the piped value first -- shared, since the catch basin receives it
     /// when no clause matches -- then the step's own arguments.
-    fn lowerErrorPipeStepArguments(self: *IrBuilder, call: hir_mod.CallExpr, pipe_val: LocalId) !LoweredCallArguments {
+    /// `callee_dispatch` is the union dispatch of the function the step
+    /// calls (`calleeUnionDispatch`), if it has one.
+    fn lowerErrorPipeStepArguments(
+        self: *IrBuilder,
+        call: hir_mod.CallExpr,
+        callee_dispatch: ?UnionDispatchInfo,
+        pipe_val: LocalId,
+    ) !LoweredCallArguments {
         const arity = call.args.len + 1;
         var lowered: LoweredCallArguments = .{};
         errdefer lowered.deinit(self.allocator);
-        try self.prepareCallArgument(call.target, arity, 0, pipe_val, .{
+        try self.prepareCallArgument(call.target, callee_dispatch, arity, 0, pipe_val, .{
             .mode = .share,
             .expr = null,
             .expected_type = types_mod.TypeStore.UNKNOWN,
@@ -8392,7 +8430,7 @@ pub const IrBuilder = struct {
         for (call.args, 0..) |arg, step_arg_index| {
             const arg_index = step_arg_index + 1;
             const arg_local = try self.lowerCallArgumentExpr(call.target, arity, arg_index, arg);
-            try self.prepareCallArgument(call.target, arity, arg_index, arg_local, self.callArgumentFacts(arg), &lowered);
+            try self.prepareCallArgument(call.target, callee_dispatch, arity, arg_index, arg_local, self.callArgumentFacts(arg), &lowered);
         }
         try self.finishCallArguments(call.target, arity, &lowered);
         return lowered;
@@ -9750,16 +9788,27 @@ pub const IrBuilder = struct {
                     // ending in its `ret`, so a self-call in tail position
                     // there is the function's. Its back-edge re-enters the
                     // function head, which re-runs the dispatch on the next
-                    // iteration's argument. (A `union_switch_return` case's
-                    // self-call stays a call: the union its argument is
-                    // wrapped into (`wrapUnionDispatchArgument`) does not own
-                    // its payload, whose owners are released after the call;
-                    // ahead of a tail jump those releases would free the
-                    // payload the next iteration reads.)
+                    // iteration's argument.
                     var rewritten = dispatch;
                     rewritten.nil_instrs = try self.rewriteTailCalls(dispatch.nil_instrs, func_name, enclosing_function_id, params, return_type);
                     rewritten.struct_instrs = try self.rewriteTailCalls(dispatch.struct_instrs, func_name, enclosing_function_id, params, return_type);
                     try result.append(self.allocator, .{ .optional_dispatch = rewritten });
+                },
+                .union_switch_return => |dispatch| {
+                    // Likewise each case of a union dispatch: a decision
+                    // tree over the variant's clauses. The union a self
+                    // tail call passes owns its payload
+                    // (`wrapUnionDispatchArgument`), so the jump hands the
+                    // payload to the next iteration.
+                    const rewritten_cases = try self.allocator.alloc(UnionCase, dispatch.cases.len);
+                    for (dispatch.cases, rewritten_cases) |case, *rewritten_case| {
+                        rewritten_case.* = case;
+                        rewritten_case.body_instrs = try self.rewriteTailCalls(case.body_instrs, func_name, enclosing_function_id, params, return_type);
+                    }
+                    try result.append(self.allocator, .{ .union_switch_return = .{
+                        .scrutinee_param = dispatch.scrutinee_param,
+                        .cases = rewritten_cases,
+                    } });
                 },
                 else => try result.append(self.allocator, instr),
             }
@@ -16316,6 +16365,9 @@ pub const IrBuilder = struct {
         if (self.localIsParamBackedBoxedCallable(local)) {
             return true;
         }
+        if (self.localIsArcManagedDispatchUnion(local)) {
+            return true;
+        }
         const hir_type = self.local_hir_types.get(local) orelse return false;
         return self.isArcManagedType(hir_type);
     }
@@ -16568,30 +16620,26 @@ pub const IrBuilder = struct {
                 if (self.resolveNominalTypeId(type_name)) |type_id| break :blk self.isArcManagedType(type_id);
                 // The union synthesized over a union-dispatched function's
                 // struct types (`canUnionDispatch`) has no TypeStore entry:
-                // it is ARC-managed when any variant's payload is.
-                const variants = self.synthesizedUnionVariants(type_name) orelse break :blk false;
-                for (variants) |variant| {
-                    const payload_type = variant.payload_type orelse continue;
-                    if (self.isArcManagedZigType(payload_type)) break :blk true;
-                }
-                break :blk false;
+                // its registration says whether it is ARC-managed, in the
+                // build that emits the function and in every build that
+                // calls it.
+                const dispatch = self.unionDispatchInfoByTypeName(type_name) orelse break :blk false;
+                break :blk dispatch.arc_managed;
             },
             else => false,
         };
     }
 
-    /// The variants of the union this builder synthesized under
-    /// `type_name` (`synthesized_type_defs`), or null when it synthesized
-    /// no union by that name.
-    fn synthesizedUnionVariants(self: *const IrBuilder, type_name: []const u8) ?[]const UnionVariant {
-        for (self.synthesized_type_defs.items) |type_def| {
-            if (!std.mem.eql(u8, type_def.name, type_name)) continue;
-            return switch (type_def.kind) {
-                .union_def => |union_def| union_def.variants,
-                else => null,
-            };
-        }
-        return null;
+    /// Whether `local` holds a value of an ARC-managed union synthesized
+    /// for a union-dispatched function (`UnionDispatchInfo.arc_managed`):
+    /// an argument wrapped for a call into it (`wrapUnionDispatchArgument`)
+    /// or an alias of one. The union has no HIR type, so the local's
+    /// tracked Zig type is what identifies it.
+    fn localIsArcManagedDispatchUnion(self: *const IrBuilder, local: LocalId) bool {
+        const zig_type = self.known_local_types.get(local) orelse return false;
+        if (zig_type != .struct_ref) return false;
+        const dispatch = self.unionDispatchInfoByTypeName(zig_type.struct_ref) orelse return false;
+        return dispatch.arc_managed;
     }
 
     /// Walk the TypeStore once and populate `applied_specializations`
@@ -19192,6 +19240,13 @@ pub const IrBuilder = struct {
         };
     }
 
+    /// The union dispatch of the function group a call resolves to
+    /// (`calleeGroupId`, `unionDispatchInfo`), or null when the callee does
+    /// not dispatch on a union.
+    fn calleeUnionDispatch(self: *const IrBuilder, target: hir_mod.CallTarget, resolved_name: []const u8) ?UnionDispatchInfo {
+        return self.unionDispatchInfo(self.calleeGroupId(target, resolved_name) orelse return null);
+    }
+
     /// The IR name an error-pipe step calls at its piped `arity`: the symbol
     /// of the group a `.direct` step names (HIR resolved it at the piped
     /// arity in the step's scope), else resolved exactly as an ordinary named
@@ -19289,21 +19344,18 @@ pub const IrBuilder = struct {
     /// call's result so it can be threaded into the next pipe step.
     fn lowerSingleErrorPipeCall(self: *IrBuilder, step: hir_mod.ErrorPipeStep, pipe_val: LocalId) anyerror!LocalId {
         const call = step.expr.kind.call;
-        var lowered = try self.lowerErrorPipeStepArguments(call, pipe_val);
-        defer lowered.deinit(self.allocator);
-        const call_dest = self.next_local;
-        self.next_local += 1;
         const ep_call_arity = call.args.len + 1;
 
         var call_name = try self.resolveErrorPipeStepCallName(call, ep_call_arity);
         errdefer call_name.deinit(self.allocator);
 
+        var lowered = try self.lowerErrorPipeStepArguments(call, self.calleeUnionDispatch(call.target, call_name.value), pipe_val);
+        defer lowered.deinit(self.allocator);
+        const call_dest = self.next_local;
+        self.next_local += 1;
+
         var final_args_owner: ?[]LocalId = try lowered.args.toOwnedSlice(self.allocator);
         errdefer if (final_args_owner) |final_args| self.allocator.free(final_args);
-        try self.wrapUnionDispatchArgument(self.calleeGroupId(call.target, call_name.value), final_args_owner.?, .{
-            .piped_value = self.local_hir_types.get(pipe_val),
-            .call_args = call.args,
-        });
 
         var modes_owner: ?[]ValueMode = try lowered.arg_modes.toOwnedSlice(self.allocator);
         errdefer if (modes_owner) |modes| self.allocator.free(modes);
@@ -19363,13 +19415,13 @@ pub const IrBuilder = struct {
         defer self.leaveErrorPipeTryLowering();
 
         const call = step.expr.kind.call;
-        var step_arguments = try self.lowerErrorPipeStepArguments(call, pipe_val);
-        defer step_arguments.deinit(self.allocator);
-        const call_dest = self.next_local;
-        self.next_local += 1;
         const ep_call_arity = call.args.len + 1;
         var call_name = try self.resolveErrorPipeStepCallName(call, ep_call_arity);
         errdefer call_name.deinit(self.allocator);
+        var step_arguments = try self.lowerErrorPipeStepArguments(call, self.calleeUnionDispatch(call.target, call_name.value), pipe_val);
+        defer step_arguments.deinit(self.allocator);
+        const call_dest = self.next_local;
+        self.next_local += 1;
 
         var try_name_owner: ?[]const u8 = try std.fmt.allocPrint(self.allocator, "{s}__try", .{call_name.value});
         errdefer if (try_name_owner) |try_name| self.allocator.free(try_name);
@@ -19429,10 +19481,6 @@ pub const IrBuilder = struct {
 
         var final_args_owner: ?[]LocalId = try step_arguments.args.toOwnedSlice(self.allocator);
         errdefer if (final_args_owner) |final_args| self.allocator.free(final_args);
-        try self.wrapUnionDispatchArgument(self.calleeGroupId(call.target, call_name.value), final_args_owner.?, .{
-            .piped_value = self.local_hir_types.get(pipe_val),
-            .call_args = call.args,
-        });
 
         var modes_owner: ?[]ValueMode = try step_arguments.arg_modes.toOwnedSlice(self.allocator);
         errdefer if (modes_owner) |modes| self.allocator.free(modes);
@@ -20404,10 +20452,18 @@ pub const IrBuilder = struct {
                 }
             },
             .call => |call| {
+                // A named call's symbol is resolved ahead of its arguments:
+                // the function it names decides how they are prepared (a
+                // union-dispatched callee's argument is wrapped first).
+                const named_call_symbol: ?[]const u8 = switch (call.target) {
+                    .named => |named_call| try self.resolveNamedCallSymbol(named_call, call.args),
+                    else => null,
+                };
+                const callee_dispatch = self.calleeUnionDispatch(call.target, named_call_symbol orelse "");
                 var lowered_arguments: LoweredCallArguments = .{};
                 for (call.args, 0..) |arg, arg_index| {
                     const arg_local = try self.lowerCallArgumentExpr(call.target, call.args.len, arg_index, arg);
-                    try self.prepareCallArgument(call.target, call.args.len, arg_index, arg_local, self.callArgumentFacts(arg), &lowered_arguments);
+                    try self.prepareCallArgument(call.target, callee_dispatch, call.args.len, arg_index, arg_local, self.callArgumentFacts(arg), &lowered_arguments);
                 }
                 try self.finishCallArguments(call.target, call.args.len, &lowered_arguments);
                 lowered_arguments.slot_facts.deinit(self.allocator);
@@ -20419,7 +20475,6 @@ pub const IrBuilder = struct {
                     .direct => |dc| {
                         try self.reportCallToUnjudgedBounds(dc.function_group_id, dc.clause_index, expr.span);
                         const lowered_args = try args.toOwnedSlice(self.allocator);
-                        try self.wrapUnionDispatchArgument(dc.function_group_id, lowered_args, .{ .call_args = call.args });
                         const lowered_modes = try arg_modes.toOwnedSlice(self.allocator);
                         try self.current_instrs.append(self.allocator, .{
                             .call_direct = .{ .dest = dest, .function = dc.function_group_id, .clause_index = dc.clause_index, .args = lowered_args, .arg_modes = lowered_modes },
@@ -20427,8 +20482,6 @@ pub const IrBuilder = struct {
                         try self.trackCallResultType(dest, tracked_hir_type);
                     },
                     .named => |nc| {
-                        const call_arity = call.args.len;
-
                         // Phase 1.2.5.d consumption-site dispatch. When the
                         // user writes `Protocol.method(receiver, ...)` and
                         // `receiver`'s static Zig type is
@@ -20555,31 +20608,11 @@ pub const IrBuilder = struct {
                             return dest;
                         }
 
-                        // For struct-qualified calls, try exact arity first, then higher
-                        // arities for functions with default parameters. The function
-                        // name is mangled so operator-named functions match the
-                        // declarations registered in known_function_names.
-                        const resolved_name = if (nc.struct_name) |mod| blk: {
-                            const mangled_call_name = try mangleSymbolForZig(self.allocator, nc.name);
-                            if (try self.selectTypeOnlyNamedClause(mod, nc.name, call_arity, call.args, nc.clause_index)) |selected_clause| {
-                                const candidate = try std.fmt.allocPrint(
-                                    self.allocator,
-                                    "{s}__{s}__{d}__clause_{d}",
-                                    .{ mod, mangled_call_name, selected_clause.declared_arity, selected_clause.clause_index },
-                                );
-                                if (self.known_function_names.contains(candidate)) break :blk candidate;
-                            }
-                            if (nc.clause_index) |clause_index| {
-                                const candidate = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}__clause_{d}", .{ mod, mangled_call_name, call_arity, clause_index });
-                                if (self.known_function_names.contains(candidate)) break :blk candidate;
-                            }
-                            break :blk try self.resolveQualifiedCall(mod, nc.name, call_arity);
-                        } else try self.resolveBareCall(nc.name, @intCast(call_arity));
+                        const resolved_name = named_call_symbol.?;
 
                         // Default params handled at ZIR call site (see zir_builder.zig call_named handler)
 
                         const lowered_args = try args.toOwnedSlice(self.allocator);
-                        try self.wrapUnionDispatchArgument(self.calleeGroupId(call.target, resolved_name), lowered_args, .{ .call_args = call.args });
                         const lowered_modes = try arg_modes.toOwnedSlice(self.allocator);
                         try self.current_instrs.append(self.allocator, .{
                             .call_named = .{ .dest = dest, .name = resolved_name, .args = lowered_args, .arg_modes = lowered_modes },
@@ -21667,12 +21700,29 @@ pub const IrBuilder = struct {
         return program_dispatches.get(group_id);
     }
 
+    /// The union dispatch whose synthesized union is named `type_name` --
+    /// registered by this build, or in the program's registry -- or null
+    /// when no union-dispatched function synthesizes a union by that name.
+    fn unionDispatchInfoByTypeName(self: *const IrBuilder, type_name: []const u8) ?UnionDispatchInfo {
+        var own_dispatches = self.union_dispatch_map.valueIterator();
+        while (own_dispatches.next()) |dispatch| {
+            if (std.mem.eql(u8, dispatch.union_type_name, type_name)) return dispatch.*;
+        }
+        const program_dispatches = self.program_union_dispatches orelse return null;
+        var registered_dispatches = program_dispatches.valueIterator();
+        while (registered_dispatches.next()) |dispatch| {
+            if (std.mem.eql(u8, dispatch.union_type_name, type_name)) return dispatch.*;
+        }
+        return null;
+    }
+
     /// When `groupDispatch` switches `group` -- declared in the struct named
     /// by `struct_prefix` (null: top level) -- on a union at one of its
     /// parameters, record it in `union_dispatch_map` under the group's id:
-    /// the dispatch parameter, the synthesized union's name, and its
-    /// variants, so every call into the group wraps its dispatch argument
-    /// (`wrapUnionDispatchArgument`). Idempotent, and a no-op for a group
+    /// the dispatch parameter, the synthesized union's name, its variants,
+    /// and whether its values are ARC-managed, so every call into the group
+    /// wraps its dispatch argument (`wrapUnionDispatchArgument`) into a
+    /// union the caller owns. Idempotent, and a no-op for a group
     /// the program's registry already holds.
     fn registerUnionDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup, struct_prefix: ?[]const u8) !void {
         // Union dispatch needs two clauses (`unionDispatchTypeNames`); the
@@ -21686,13 +21736,18 @@ pub const IrBuilder = struct {
         defer self.allocator.free(variant_names);
         var variants = std.StringHashMap(void).init(self.allocator);
         errdefer variants.deinit();
-        for (variant_names) |variant_name| try variants.put(variant_name, {});
+        var arc_managed = false;
+        for (variant_names) |variant_name| {
+            try variants.put(variant_name, {});
+            if (self.isArcManagedZigType(.{ .struct_ref = variant_name })) arc_managed = true;
+        }
         const union_type_name = try self.unionDispatchTypeName(group, struct_prefix);
         errdefer self.allocator.free(union_type_name);
         try self.union_dispatch_map.put(group.id, .{
             .param_idx = param_index,
             .union_type_name = union_type_name,
             .variants = variants,
+            .arc_managed = arc_managed,
         });
     }
 
@@ -21782,6 +21837,33 @@ pub const IrBuilder = struct {
             self.allocator.free(candidate);
         }
         return try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ struct_name, mangled_name, arity });
+    }
+
+    /// The symbol a named call with arguments `args` calls. A
+    /// struct-qualified call tries the clause entrypoint of a type-only
+    /// overload group its argument types select, then the clause HIR
+    /// resolved, then the exact arity and higher arities for functions with
+    /// default parameters (`resolveQualifiedCall`); a bare call resolves in
+    /// the current struct (`resolveBareCall`). The function name is mangled
+    /// so operator-named functions match the declarations registered in
+    /// `known_function_names`.
+    fn resolveNamedCallSymbol(self: *IrBuilder, named_call: hir_mod.NamedCall, args: []const hir_mod.CallArg) ![]const u8 {
+        const call_arity = args.len;
+        const struct_name = named_call.struct_name orelse return self.resolveBareCall(named_call.name, @intCast(call_arity));
+        const mangled_call_name = try mangleSymbolForZig(self.allocator, named_call.name);
+        if (try self.selectTypeOnlyNamedClause(struct_name, named_call.name, call_arity, args, named_call.clause_index)) |selected_clause| {
+            const candidate = try std.fmt.allocPrint(
+                self.allocator,
+                "{s}__{s}__{d}__clause_{d}",
+                .{ struct_name, mangled_call_name, selected_clause.declared_arity, selected_clause.clause_index },
+            );
+            if (self.known_function_names.contains(candidate)) return candidate;
+        }
+        if (named_call.clause_index) |clause_index| {
+            const candidate = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}__clause_{d}", .{ struct_name, mangled_call_name, call_arity, clause_index });
+            if (self.known_function_names.contains(candidate)) return candidate;
+        }
+        return self.resolveQualifiedCall(struct_name, named_call.name, call_arity);
     }
 
     /// Resolve a bare function call to a qualified name with arity.
@@ -30073,20 +30155,99 @@ test "a call placed ahead of a union-dispatched function wraps its argument into
     try std.testing.expect(try stepArgumentIsUnionWrappedForTest(try irFunctionByLocalNameForTest(program, "caller__1"), .call_direct));
 }
 
-/// Whether the first argument of `function`'s one step call (an instruction
-/// with tag `call_tag`) is a value `function` wraps into a union.
-fn stepArgumentIsUnionWrappedForTest(function: *const Function, call_tag: std.meta.Tag(Instruction)) !bool {
+test "the union a union-dispatched argument is wrapped into owns its payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try buildIrProgramFromSourceForTest(arena.allocator(),
+        \\pub struct Bag { items :: [i64] }
+        \\pub struct Leaf { weight :: i64 }
+        \\pub struct Test {
+        \\  pub fn stow(bag :: Bag) -> i64 { f(bag) }
+        \\  pub fn weigh(leaf :: Leaf) -> i64 { f(leaf) }
+        \\
+        \\  pub fn f(%Leaf{weight: 0} :: Leaf) -> i64 { 0 }
+        \\  pub fn f(leaf :: Leaf) -> i64 { leaf.weight }
+        \\  pub fn f(_bag :: Bag) -> i64 { 1 }
+        \\}
+    );
+    // A union with an ARC-managed variant is ARC-managed whichever variant a
+    // value holds: the callee borrows its parameter, and each caller owns
+    // the union it wraps -- which stores the argument itself, not a share of
+    // it -- and shares it for the call like any other owned value.
+    const callee = try irFunctionByLocalNameForTest(program, "f__1");
+    try std.testing.expectEqual(ParamConvention.borrowed, callee.param_conventions[0]);
+    for ([_][]const u8{ "stow__1", "weigh__1" }) |caller_name| {
+        const caller = try irFunctionByLocalNameForTest(program, caller_name);
+        const argument = try unionDispatchArgumentForTest(caller, .call_direct);
+        const union_local = argument.union_local orelse return error.TestArgumentNotWrapped;
+        try std.testing.expectEqual(OwnershipClass.owned, caller.local_ownership[union_local]);
+        try std.testing.expect(!argument.payload_is_shared);
+        try std.testing.expect(argument.union_is_shared);
+    }
+}
+
+test "a union of unmanaged struct types is passed as the plain value it is" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try buildIrProgramFromSourceForTest(arena.allocator(),
+        \\pub struct Alpha { value :: i64 }
+        \\pub struct Beta { weight :: i64 }
+        \\pub struct Test {
+        \\  pub fn caller(alpha :: Alpha) -> i64 { f(alpha) }
+        \\
+        \\  pub fn f(%Alpha{value: 0} :: Alpha) -> i64 { 0 }
+        \\  pub fn f(alpha :: Alpha) -> i64 { alpha.value }
+        \\  pub fn f(beta :: Beta) -> i64 { beta.weight }
+        \\}
+    );
+    const callee = try irFunctionByLocalNameForTest(program, "f__1");
+    try std.testing.expectEqual(ParamConvention.trivial, callee.param_conventions[0]);
+    const caller = try irFunctionByLocalNameForTest(program, "caller__1");
+    const argument = try unionDispatchArgumentForTest(caller, .call_direct);
+    const union_local = argument.union_local orelse return error.TestArgumentNotWrapped;
+    try std.testing.expectEqual(OwnershipClass.trivial, caller.local_ownership[union_local]);
+    try std.testing.expect(!argument.union_is_shared);
+}
+
+/// How `function` passes the first argument of its one step call (see
+/// `unionDispatchArgumentForTest`).
+const UnionDispatchArgumentForTest = struct {
+    /// The union the argument is wrapped into -- the argument itself, or
+    /// what the argument shares or moves -- or null when the argument is
+    /// not a wrapped value.
+    union_local: ?LocalId,
+    /// Whether the argument is a `share_value` of the union.
+    union_is_shared: bool,
+    /// Whether the value the union stores is a `share_value` dest.
+    payload_is_shared: bool,
+};
+
+/// How `function` passes the first argument of its one step call (an
+/// instruction with tag `call_tag`): the union it wraps the argument into,
+/// if any, and where shares sit.
+fn unionDispatchArgumentForTest(function: *const Function, call_tag: std.meta.Tag(Instruction)) !UnionDispatchArgumentForTest {
     const Finder = struct {
         call_tag: std.meta.Tag(Instruction),
-        wrapped_locals: [8]LocalId = undefined,
-        wrapped_count: usize = 0,
+        wraps: [8]UnionInit = undefined,
+        wrap_count: usize = 0,
+        aliases: [16]ShareValue = undefined,
+        alias_is_share: [16]bool = undefined,
+        alias_count: usize = 0,
         step_argument: ?LocalId = null,
+        fn recordAlias(finder: *@This(), dest: LocalId, source: LocalId, is_share: bool) void {
+            if (finder.alias_count >= finder.aliases.len) return;
+            finder.aliases[finder.alias_count] = .{ .dest = dest, .source = source };
+            finder.alias_is_share[finder.alias_count] = is_share;
+            finder.alias_count += 1;
+        }
         fn visit(finder: *@This(), instruction: *const Instruction) void {
             switch (instruction.*) {
-                .union_init => |union_init| if (finder.wrapped_count < finder.wrapped_locals.len) {
-                    finder.wrapped_locals[finder.wrapped_count] = union_init.dest;
-                    finder.wrapped_count += 1;
+                .union_init => |union_init| if (finder.wrap_count < finder.wraps.len) {
+                    finder.wraps[finder.wrap_count] = union_init;
+                    finder.wrap_count += 1;
                 },
+                .share_value => |share| finder.recordAlias(share.dest, share.source, true),
+                .move_value => |move| finder.recordAlias(move.dest, move.source, false),
                 .try_call_named => |try_call| if (finder.call_tag == .try_call_named) {
                     finder.step_argument = try_call.args[0];
                 },
@@ -30099,13 +30260,34 @@ fn stepArgumentIsUnionWrappedForTest(function: *const Function, call_tag: std.me
                 else => {},
             }
         }
+        fn aliasOf(finder: *const @This(), local: LocalId) ?usize {
+            for (finder.aliases[0..finder.alias_count], 0..) |alias, alias_index| {
+                if (alias.dest == local) return alias_index;
+            }
+            return null;
+        }
     };
     var finder = Finder{ .call_tag = call_tag };
     for (function.body) |block| try forEachInstructionInStream(std.testing.allocator, block.instructions, &finder, Finder.visit);
     const step_argument = finder.step_argument orelse return error.TestStepNotLowered;
-    return for (finder.wrapped_locals[0..finder.wrapped_count]) |local| {
-        if (local == step_argument) break true;
-    } else false;
+    const argument_alias = finder.aliasOf(step_argument);
+    const union_candidate = if (argument_alias) |alias_index| finder.aliases[alias_index].source else step_argument;
+    for (finder.wraps[0..finder.wrap_count]) |wrap| {
+        if (wrap.dest != union_candidate) continue;
+        const payload_alias = finder.aliasOf(wrap.value);
+        return .{
+            .union_local = wrap.dest,
+            .union_is_shared = if (argument_alias) |alias_index| finder.alias_is_share[alias_index] else false,
+            .payload_is_shared = if (payload_alias) |alias_index| finder.alias_is_share[alias_index] else false,
+        };
+    }
+    return .{ .union_local = null, .union_is_shared = false, .payload_is_shared = false };
+}
+
+/// Whether the first argument of `function`'s one step call (an instruction
+/// with tag `call_tag`) is a value `function` wraps into a union.
+fn stepArgumentIsUnionWrappedForTest(function: *const Function, call_tag: std.meta.Tag(Instruction)) !bool {
+    return (try unionDispatchArgumentForTest(function, call_tag)).union_local != null;
 }
 
 /// How many calls `stream` holds, at any depth: named, direct and `__try`
@@ -30135,6 +30317,29 @@ test "a self tail call in either branch of an optional dispatch becomes a tail c
     try std.testing.expectEqual(@as(usize, 0), try callCountForTest(dispatch.struct_instrs));
     try std.testing.expectEqual(@as(usize, 1), try instructionTagCountForTest(dispatch.nil_instrs, .tail_call));
     try std.testing.expectEqual(@as(usize, 0), try callCountForTest(dispatch.nil_instrs));
+}
+
+test "a self tail call in a union dispatch case becomes a tail call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try buildIrProgramFromSourceForTest(arena.allocator(),
+        \\pub struct Counter { n :: i64 }
+        \\pub struct Done { steps :: i64 }
+        \\pub struct Test {
+        \\  pub fn run(counter :: Counter, steps :: i64) -> i64 if counter.n > 0 { run(%Counter{n: counter.n - 1}, steps + 1) }
+        \\  pub fn run(_counter :: Counter, steps :: i64) -> i64 { run(%Done{steps: steps}, steps) }
+        \\  pub fn run(done :: Done, _steps :: i64) -> i64 { done.steps }
+        \\}
+    );
+    const function = try irFunctionByLocalNameForTest(program, "run__2");
+    const dispatch = (try topLevelInstructionForTest(function, .union_switch_return)).union_switch_return;
+    try std.testing.expectEqual(@as(usize, 2), dispatch.cases.len);
+    const counter_case = dispatch.cases[0];
+    try std.testing.expectEqualStrings("Counter", counter_case.variant_name);
+    try std.testing.expectEqual(@as(usize, 2), try instructionTagCountForTest(counter_case.body_instrs, .tail_call));
+    try std.testing.expectEqual(@as(usize, 0), try callCountForTest(counter_case.body_instrs));
+    const done_case = dispatch.cases[1];
+    try std.testing.expectEqual(@as(usize, 0), try instructionTagCountForTest(done_case.body_instrs, .tail_call));
 }
 
 test "a self-call outside tail position in a union dispatch case stays a call" {
@@ -30203,11 +30408,11 @@ test "a per-struct build wraps union dispatch arguments from the program's regis
 
     var parser = try Parser.init(alloc,
         \\pub struct Alpha { value :: i64 }
-        \\pub struct Beta { weight :: i64 }
+        \\pub struct Beta { weights :: [i64] }
         \\pub struct Callee {
         \\  pub fn f(%Alpha{value: 0} :: Alpha) -> i64 { 0 }
         \\  pub fn f(alpha :: Alpha) -> i64 { alpha.value }
-        \\  pub fn f(beta :: Beta) -> i64 { beta.weight }
+        \\  pub fn f(_beta :: Beta) -> i64 { 1 }
         \\}
         \\pub struct Caller {
         \\  pub fn g(alpha :: Alpha) -> i64 { Callee.f(alpha) }
@@ -30244,8 +30449,14 @@ test "a per-struct build wraps union dispatch arguments from the program's regis
     const caller_ir = try caller_builder.buildProgram(&caller_program);
     // The caller's build classifies no group of the program again ...
     try std.testing.expectEqual(@as(u32, 0), caller_builder.union_dispatch_map.count());
-    // ... and still wraps the cross-struct call's argument into the union.
-    try std.testing.expect(try stepArgumentIsUnionWrappedForTest(try irFunctionByLocalNameForTest(caller_ir, "g__1"), .call_named));
+    // ... and still wraps the cross-struct call's argument into the union,
+    // which the registry -- not a union this build synthesized -- classifies
+    // as the ARC-managed value its `Beta` variant makes it.
+    const caller = try irFunctionByLocalNameForTest(caller_ir, "g__1");
+    const argument = try unionDispatchArgumentForTest(caller, .call_named);
+    const union_local = argument.union_local orelse return error.TestArgumentNotWrapped;
+    try std.testing.expectEqual(OwnershipClass.owned, caller.local_ownership[union_local]);
+    try std.testing.expect(argument.union_is_shared);
 }
 
 // ============================================================

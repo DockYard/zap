@@ -158,6 +158,41 @@ pub struct SumParameterDispatchTest {
     }
   }
 
+  describe("a self-recursive function over a union parameter runs in constant stack") {
+    test("a guarded union-dispatched loop recurses a million deep") {
+      assert_no_leaks {
+        assert(run(%SumParameterDispatchTest.Counter{n: 1000000}, 0) == 1000000)
+      }
+    }
+
+    test("a union-dispatched loop over state owning a list recurses a million deep") {
+      assert_no_leaks {
+        assert(tally_steps(%SumParameterDispatchTest.Tally{n: 1000000, items: make_items(2)}, 0) == 1000002)
+        tally = %SumParameterDispatchTest.Tally{n: 1000, items: make_items(2)}
+        assert(tally_steps(tally, 0) == 1002)
+        assert(tally_steps(tally, 0) == 1002)
+      }
+    }
+
+    test("a union-dispatched loop passing a struct that owns a fresh list") {
+      assert_no_leaks {
+        assert(churn(%SumParameterDispatchTest.Tally{n: 1000, items: [100, 200]}, 0) == 2002)
+        tally = %SumParameterDispatchTest.Tally{n: 50, items: [100, 200]}
+        assert(churn(tally, 0) == 102)
+        assert(churn(tally, 0) == 102)
+      }
+    }
+
+    test("a union-dispatched loop whose clause never reads the payload it was handed") {
+      assert_no_leaks {
+        assert(skim(%SumParameterDispatchTest.Tally{n: 0, items: [1, 2]}, 0) == 4)
+        tally = %SumParameterDispatchTest.Tally{n: 0, items: [1, 2]}
+        assert(skim(tally, 0) == 4)
+        assert(skim(tally, 0) == 4)
+      }
+    }
+  }
+
   describe("a union-dispatched argument is wrapped without leaking") {
     test("a self-call passing a field of the borrowed payload") {
       assert_no_leaks {
@@ -212,6 +247,33 @@ pub struct SumParameterDispatchTest {
         bag = make_bag(2)
         assert(heft(bag) == 2)
         assert(heft(bag) == 2)
+      }
+    }
+
+    test("an argument moved into the function") {
+      assert_no_leaks {
+        assert(devour(make_bag(3)) == 3)
+        assert(devour(make_bag(0)) == 0)
+        assert(devour(make_shelf()) == 2)
+        bag = make_bag(4)
+        assert(devour(bag) == 4)
+      }
+    }
+
+    test("an argument lent to the function") {
+      assert_no_leaks {
+        assert(peek(make_bag(3)) == 3)
+        assert(peek(make_shelf()) == 2)
+        bag = make_bag(4)
+        assert(peek(bag) == 4)
+        assert(peek(bag) == 4)
+      }
+    }
+
+    test("a moved argument threaded through a self tail call") {
+      assert_no_leaks {
+        assert(drain_bag(make_bag(3), 0) == 3)
+        assert(drain_bag(make_shelf(), 0) == 2)
       }
     }
 
@@ -489,6 +551,54 @@ pub struct SumParameterDispatchTest {
     steps + List.length(tally.items)
   }
 
+  fn run(counter :: SumParameterDispatchTest.Counter, steps :: i64) -> i64 if counter.n > 0 {
+    run(%SumParameterDispatchTest.Counter{n: counter.n - 1}, steps + 1)
+  }
+
+  fn run(_counter :: SumParameterDispatchTest.Counter, steps :: i64) -> i64 {
+    run(%SumParameterDispatchTest.Done{steps: steps}, steps)
+  }
+
+  fn run(done :: SumParameterDispatchTest.Done, _steps :: i64) -> i64 {
+    done.steps
+  }
+
+  fn tally_steps(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 if tally.n > 0 {
+    tally_steps(%SumParameterDispatchTest.Tally{n: tally.n - 1, items: tally.items}, steps + 1)
+  }
+
+  fn tally_steps(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 {
+    tally_steps(%SumParameterDispatchTest.Done{steps: steps + List.length(tally.items)}, steps)
+  }
+
+  fn tally_steps(done :: SumParameterDispatchTest.Done, _steps :: i64) -> i64 {
+    done.steps
+  }
+
+  fn churn(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 if tally.n > 0 {
+    churn(%SumParameterDispatchTest.Tally{n: tally.n - 1, items: [tally.n | tally.items]}, steps + 1)
+  }
+
+  fn churn(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 {
+    churn(%SumParameterDispatchTest.Done{steps: steps + List.length(tally.items)}, steps)
+  }
+
+  fn churn(done :: SumParameterDispatchTest.Done, _steps :: i64) -> i64 {
+    done.steps
+  }
+
+  fn skim(_tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 if steps < 3 {
+    skim(%SumParameterDispatchTest.Tally{n: steps, items: [steps]}, steps + 1)
+  }
+
+  fn skim(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 {
+    skim(%SumParameterDispatchTest.Done{steps: steps + List.length(tally.items)}, steps)
+  }
+
+  fn skim(done :: SumParameterDispatchTest.Done, _steps :: i64) -> i64 {
+    done.steps
+  }
+
   fn make_twig(count :: i64) -> SumParameterDispatchTest.Twig {
     %SumParameterDispatchTest.Twig{items: make_items(count)}
   }
@@ -535,6 +645,42 @@ pub struct SumParameterDispatchTest {
 
   fn heft(bag :: SumParameterDispatchTest.Bag) -> i64 {
     List.length(bag.items)
+  }
+
+  fn devour(%SumParameterDispatchTest.Bag{items: []} :: unique SumParameterDispatchTest.Bag) -> i64 {
+    0
+  }
+
+  fn devour(bag :: unique SumParameterDispatchTest.Bag) -> i64 {
+    List.length(bag.items)
+  }
+
+  fn devour(shelf :: unique SumParameterDispatchTest.Shelf) -> i64 {
+    Map.size(shelf.counts)
+  }
+
+  fn peek(%SumParameterDispatchTest.Bag{items: []} :: borrowed SumParameterDispatchTest.Bag) -> i64 {
+    0
+  }
+
+  fn peek(bag :: borrowed SumParameterDispatchTest.Bag) -> i64 {
+    List.length(bag.items)
+  }
+
+  fn peek(shelf :: borrowed SumParameterDispatchTest.Shelf) -> i64 {
+    Map.size(shelf.counts)
+  }
+
+  fn drain_bag(%SumParameterDispatchTest.Bag{items: []} :: unique SumParameterDispatchTest.Bag, total :: i64) -> i64 {
+    total
+  }
+
+  fn drain_bag(bag :: unique SumParameterDispatchTest.Bag, total :: i64) -> i64 {
+    drain_bag(%SumParameterDispatchTest.Bag{items: List.tail(bag.items)}, total + 1)
+  }
+
+  fn drain_bag(shelf :: unique SumParameterDispatchTest.Shelf, total :: i64) -> i64 {
+    total + Map.size(shelf.counts)
   }
 
   fn apply_to_leaf(weigh :: fn(SumParameterDispatchTest.Leaf) -> i64, leaf :: SumParameterDispatchTest.Leaf) -> i64 {
