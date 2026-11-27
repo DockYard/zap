@@ -1948,30 +1948,55 @@ fn singleFileTestInfo(
     };
 }
 
+/// The `zap test <file.zap>` command line parsed by the shared
+/// `parseTargetArgs`, or a static diagnostic naming the first option the
+/// single-file test mode rejects. `ok.run_args` holds exactly the
+/// arguments forwarded to the test binary.
+const SingleFileTestArgs = union(enum) {
+    ok: ParsedArgs,
+    err: []const u8,
+};
+
+/// Parse the `zap test <file.zap>` command line and apply the single-file
+/// test contract: there is no manifest, so `--build-file`, `--watch` and
+/// `--no-deps` are rejected. Filesystem-free.
+fn parseSingleFileTestArgs(allocator: std.mem.Allocator, args: []const []const u8) !SingleFileTestArgs {
+    const test_arg_index = firstPositionalIndex(args) orelse
+        return .{ .err = "single-file zap test requires a test file path" };
+    var parsed = try parseTargetArgs(allocator, args[0..test_arg_index]);
+    parsed.run_args = args[test_arg_index + 1 ..];
+    const rejection: ?[]const u8 = if (parsed.build_file != null)
+        "--build-file is not valid with single-file zap test"
+    else if (parsed.watch)
+        "--watch is not supported with single-file zap test"
+    else if (parsed.no_deps)
+        "--no-deps is not valid with single-file zap test"
+    else
+        null;
+    if (rejection) |message| {
+        parsed.deinit(allocator);
+        return .{ .err = message };
+    }
+    return .{ .ok = parsed };
+}
+
 fn cmdTestScript(
     allocator: std.mem.Allocator,
     args: []const []const u8,
     test_path: []const u8,
-    test_arg_index: usize,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    var parsed = try parseTargetArgs(alloc, args[0..test_arg_index]);
+    var parsed = switch (try parseSingleFileTestArgs(alloc, args)) {
+        .ok => |parsed_args| parsed_args,
+        .err => |message| {
+            std.debug.print("Error: {s}\n", .{message});
+            std.process.exit(1);
+        },
+    };
     defer parsed.deinit(alloc);
-    if (parsed.build_file != null) {
-        std.debug.print("Error: --build-file is not valid with single-file zap test\n", .{});
-        std.process.exit(1);
-    }
-    if (parsed.watch) {
-        std.debug.print("Error: --watch is not supported with single-file zap test\n", .{});
-        std.process.exit(1);
-    }
-    if (parsed.no_deps) {
-        std.debug.print("Error: --no-deps is not valid with single-file zap test\n", .{});
-        std.process.exit(1);
-    }
 
     applyIncrementalTraceFlag(parsed.trace_incremental);
     defer clearIncrementalTraceFlag(parsed.trace_incremental);
@@ -1994,7 +2019,7 @@ fn cmdTestScript(
         parsed.seed,
         parsed.timings,
         parsed.slowest,
-        args[test_arg_index + 1 ..],
+        parsed.run_args,
     );
 
     const test_source = std.Io.Dir.cwd().readFileAlloc(global_io, test_path, alloc, .limited(10 * 1024 * 1024)) catch |err| {
@@ -2561,7 +2586,7 @@ test "Phase B: ShardTally.accumulate folds END counts and SUMMARY fields" {
 
 fn cmdTest(allocator: std.mem.Allocator, args: []const []const u8) !void {
     switch (try classifyRunPositional(allocator, args)) {
-        .script => |s| return cmdTestScript(allocator, args, s.path, s.arg_index),
+        .script => |s| return cmdTestScript(allocator, args, s.path),
         .manifest, .manifest_path => {},
     }
 
@@ -18682,6 +18707,96 @@ test "parseTargetArgs captures incremental trace flag" {
 
     try testing.expect(parsed.trace_incremental);
     try testing.expectEqualStrings("app", parsed.target.?);
+}
+
+/// Unwrap a `parseSingleFileTestArgs` result that the test expects to be
+/// accepted, failing the test with the diagnostic otherwise.
+fn expectSingleFileTestArgsAccepted(result: SingleFileTestArgs) !ParsedArgs {
+    return switch (result) {
+        .ok => |parsed| parsed,
+        .err => |message| {
+            std.debug.print("unexpected single-file test argument rejection: {s}\n", .{message});
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+test "parseSingleFileTestArgs: -D build flags after the test path are build overrides" {
+    // CD-21: `zap test test/x.zap -Doptimize=ReleaseSmall` used to forward
+    // every post-path token to the test binary, which ignores unknown
+    // arguments, so the build silently ran in Debug with the default
+    // manager and concurrency gate.
+    var parsed = try expectSingleFileTestArgsAccepted(try parseSingleFileTestArgs(testing.allocator, &.{
+        "test/x.zap",
+        "-Doptimize=ReleaseSmall",
+        "-Dmemory=Memory.Tracking",
+        "-Druntime-concurrency=off",
+        "-Dgreeting=hello",
+    }));
+    defer parsed.deinit(testing.allocator);
+
+    try testing.expectEqualDeep(@as(?[]const u8, "test/x.zap"), parsed.target);
+    try testing.expectEqual(@as(?zap.builder.BuildConfig.Optimize, .release_small), parsed.build_overrides.optimize);
+    try testing.expectEqualDeep(@as(?[]const u8, "Memory.Tracking"), parsed.build_overrides.memory);
+    try testing.expectEqual(@as(?bool, false), parsed.build_overrides.runtime_concurrency);
+    try testing.expectEqualDeep(@as(?[]const u8, "hello"), parsed.build_opts.get("greeting"));
+    try testing.expectEqual(@as(usize, 0), parsed.run_args.len);
+}
+
+test "parseSingleFileTestArgs: flags before and after the test path parse identically" {
+    var before = try expectSingleFileTestArgsAccepted(try parseSingleFileTestArgs(testing.allocator, &.{
+        "-Doptimize=ReleaseFast", "--seed", "7", "--timings", "test/x.zap",
+    }));
+    defer before.deinit(testing.allocator);
+    var after = try expectSingleFileTestArgsAccepted(try parseSingleFileTestArgs(testing.allocator, &.{
+        "test/x.zap", "-Doptimize=ReleaseFast", "--seed", "7", "--timings",
+    }));
+    defer after.deinit(testing.allocator);
+
+    for ([_]*const ParsedArgs{ &before, &after }) |parsed| {
+        try testing.expectEqualDeep(@as(?[]const u8, "test/x.zap"), parsed.target);
+        try testing.expectEqual(@as(?zap.builder.BuildConfig.Optimize, .release_fast), parsed.build_overrides.optimize);
+        try testing.expectEqualDeep(@as(?[]const u8, "7"), parsed.seed);
+        try testing.expect(parsed.timings);
+        try testing.expectEqual(@as(usize, 0), parsed.run_args.len);
+    }
+}
+
+test "parseSingleFileTestArgs: only tokens after `--` reach the test binary" {
+    var parsed = try expectSingleFileTestArgsAccepted(try parseSingleFileTestArgs(testing.allocator, &.{
+        "test/x.zap", "-Doptimize=ReleaseSafe", "--", "--timeout", "500", "-Doptimize=Debug",
+    }));
+    defer parsed.deinit(testing.allocator);
+
+    // A `-D`-looking token after `--` is a test-binary argument, never a
+    // build flag.
+    try testing.expectEqual(@as(?zap.builder.BuildConfig.Optimize, .release_safe), parsed.build_overrides.optimize);
+    try testing.expectEqualDeep(@as(?[]const u8, "ReleaseSafe"), parsed.build_opts.get("optimize"));
+    try testing.expectEqual(@as(usize, 3), parsed.run_args.len);
+    try testing.expectEqualStrings("--timeout", parsed.run_args[0]);
+    try testing.expectEqualStrings("500", parsed.run_args[1]);
+    try testing.expectEqualStrings("-Doptimize=Debug", parsed.run_args[2]);
+}
+
+test "parseSingleFileTestArgs: manifest-only options are rejected on either side of the test path" {
+    const rejected_command_lines = [_][]const []const u8{
+        &.{ "--watch", "test/x.zap" },
+        &.{ "test/x.zap", "--watch" },
+        &.{ "test/x.zap", "-w" },
+        &.{ "test/x.zap", "--no-deps" },
+        &.{ "test/x.zap", "--build-file", "build.zap" },
+    };
+    for (rejected_command_lines) |command_line| {
+        switch (try parseSingleFileTestArgs(testing.allocator, command_line)) {
+            .ok => |accepted| {
+                var parsed = accepted;
+                parsed.deinit(testing.allocator);
+                std.debug.print("single-file test accepted a manifest-only option: {s}\n", .{command_line[command_line.len - 1]});
+                return error.TestUnexpectedResult;
+            },
+            .err => |message| try testing.expect(std.mem.indexOf(u8, message, "single-file zap test") != null),
+        }
+    }
 }
 
 test "buildPipelineRunArgs appends forwarded runtime args when requested" {
