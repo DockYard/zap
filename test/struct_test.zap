@@ -570,6 +570,92 @@ pub struct StructTest {
     }
   }
 
+  ## A recursive struct is stored behind a hidden pointer (`?*const T`
+  ## for an indirect field, `*const T` for a boxed value), so `==` must
+  ## compare what the pointers hold, never the pointers themselves. Two
+  ## chains built independently have distinct boxes at every node; an
+  ## address comparison answered `==` false and `!=` true for equal
+  ## values, which fails OPEN for any `!=` denylist over recursive data.
+  describe("== on recursive structs compares contents, not box identity") {
+    test("two independently built equal chains are equal") {
+      assert(chain_eq(build_chain_ending_in(4), build_chain_ending_in(4)) == :same)
+    }
+
+    test("two independently built equal chains are not unequal") {
+      assert(chain_neq(build_chain_ending_in(4), build_chain_ending_in(4)) == :same)
+    }
+
+    test("chains differing only in the deepest node are not equal") {
+      assert(chain_eq(build_chain_ending_in(4), build_chain_ending_in(5)) == :different)
+      assert(chain_neq(build_chain_ending_in(4), build_chain_ending_in(5)) == :different)
+    }
+
+    test("chains differing in length are not equal") {
+      assert(chain_eq(build_two_node_list(), build_chain_ending_in(4)) == :different)
+      assert(chain_eq(build_chain_ending_in(4), build_two_node_list()) == :different)
+    }
+
+    test("a chain equals itself") {
+      chain = build_chain_ending_in(4)
+      assert(chain_eq(chain, chain) == :same)
+    }
+
+    test("a guard compares chains by contents") {
+      assert(chain_guard_eq(build_chain_ending_in(4), build_chain_ending_in(4)) == :same)
+      assert(chain_guard_eq(build_chain_ending_in(4), build_chain_ending_in(5)) == :different)
+    }
+
+    test("a pin compares chains by contents") {
+      assert(chain_pin_eq(build_chain_ending_in(4), build_chain_ending_in(4)) == :same)
+      assert(chain_pin_eq(build_chain_ending_in(4), build_chain_ending_in(5)) == :different)
+    }
+
+    test("mutually recursive structs compare by contents") {
+      assert(cycle_eq(build_cycle_ending_in(6), build_cycle_ending_in(6)) == :same)
+      assert(cycle_eq(build_cycle_ending_in(6), build_cycle_ending_in(7)) == :different)
+    }
+  }
+
+  fn build_chain_ending_in(last_value :: i64) -> LinkedNode {
+    a = %LinkedNode{value: last_value, next: nil}
+    b = %LinkedNode{value: 3, next: a}
+    c = %LinkedNode{value: 2, next: b}
+    %LinkedNode{value: 1, next: c}
+  }
+
+  fn build_cycle_ending_in(last_tag :: i64) -> CycleA {
+    innermost = %CycleA{tag: last_tag, partner: nil}
+    middle = %CycleB{weight: 11, back: innermost}
+    %CycleA{tag: 5, partner: middle}
+  }
+
+  fn chain_eq(left :: LinkedNode, right :: LinkedNode) -> Atom {
+    if left == right { :same } else { :different }
+  }
+
+  fn chain_neq(left :: LinkedNode, right :: LinkedNode) -> Atom {
+    if left != right { :different } else { :same }
+  }
+
+  fn chain_guard_eq(left :: LinkedNode, right :: LinkedNode) -> Atom if left == right {
+    :same
+  }
+
+  fn chain_guard_eq(_left :: LinkedNode, _right :: LinkedNode) -> Atom {
+    :different
+  }
+
+  fn chain_pin_eq(expected :: LinkedNode, supplied :: LinkedNode) -> Atom {
+    case supplied {
+      ^expected -> :same
+      _ -> :different
+    }
+  }
+
+  fn cycle_eq(left :: CycleA, right :: CycleA) -> Atom {
+    if left == right { :same } else { :different }
+  }
+
   fn build_two_node_list() -> LinkedNode {
     tail = %LinkedNode{value: 2, next: nil}
     %LinkedNode{value: 1, next: tail}

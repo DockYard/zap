@@ -1446,6 +1446,13 @@ fn isByteSliceType(comptime Value: type) bool {
 ///     any depth.
 ///   * A tagged union compares active tags, then the active payloads.
 ///   * An optional compares null-ness, then the payloads.
+///   * A recursive-struct box (`*const T`, the hidden indirection the
+///     backend gives a recursive struct's values and indirect fields)
+///     compares the structs it points at, never the box addresses: two
+///     independently built chains holding equal values are equal. Equal
+///     addresses short-circuit to equal. The walk follows the recursive
+///     chain iteratively (see `RecursiveStructBoxWalk`), so its stack use
+///     does not grow with the chain's length.
 ///   * Values from different members of an erased general union compare
 ///     unequal before any member-specific operation is instantiated. Anonymous
 ///     tuple types remain shape-compatible because Zig encodes comptime tuple
@@ -1456,9 +1463,10 @@ fn isByteSliceType(comptime Value: type) bool {
 ///     Zig's `==` — the same identity/value semantics they already carry
 ///     elsewhere.
 ///
-/// The structural recursion terminates because Zap collections are
-/// immutable — `push`/`put` return a fresh cell rather than mutating a
-/// shared one — so no cell can reach itself.
+/// The structural recursion terminates because Zap values are immutable —
+/// `push`/`put` return a fresh cell and a struct is built from values that
+/// already exist, rather than mutating a shared one — so no cell or box can
+/// reach itself.
 ///
 /// The two independent `anytype` parameters let the ZIR backend emit
 /// a single `@import("zap_runtime").valuesEqual(lhs, rhs)` call for a
@@ -1565,9 +1573,197 @@ pub fn valuesEqual(a: anytype, b: anytype) bool {
             },
             else => false,
         },
+        .pointer => if (comptime recursiveStructBoxTarget(A)) |LeftStruct| boxed: {
+            // Like every arm above, a value never equals an optional on the
+            // other side: only a box can equal a box.
+            if (comptime @typeInfo(B) != .pointer) break :boxed false;
+            const RightStruct = recursiveStructBoxTarget(B) orelse break :boxed false;
+            // Separately-written nominal structs are distinct values, exactly
+            // as in the by-value struct arm above.
+            if (comptime LeftStruct != RightStruct) break :boxed false;
+            break :boxed recursiveStructBoxesEqual(LeftStruct, a, b);
+        } else if (comptime A == B) a == b else false,
         .void => B == void,
         else => if (comptime A == B) a == b else false,
     };
+}
+
+/// The struct a recursive-struct BOX points at, or null when `Value` is not
+/// one. Zap has no source-level pointer type: the backend inserts a
+/// single-item pointer to a struct only to box a recursive struct, `*const T`
+/// for a value of the struct and `?*const T` for an indirect-storage field
+/// (src/zir_builder.zig `boxRecursiveZigType` / `indirectFieldType`). The
+/// address is representation and never part of the value. An optional box
+/// reports its payload's struct so that a recursive field is classified in
+/// one step.
+///
+/// Inline-header collection cells (`List`, `Map`) are also single-item
+/// pointers to structs, but they own their equality and hashing, so they are
+/// never boxes. Function and opaque pointers (a Zap `fn` value, or an erased
+/// existential or closure-environment handle) do not point at a struct, so
+/// they keep identity semantics.
+fn recursiveStructBoxTarget(comptime Value: type) ?type {
+    const Pointer = switch (@typeInfo(Value)) {
+        .optional => |optional_info| optional_info.child,
+        else => Value,
+    };
+    const pointer_info = switch (@typeInfo(Pointer)) {
+        .pointer => |info| info,
+        else => return null,
+    };
+    if (pointer_info.size != .one) return null;
+    if (@typeInfo(pointer_info.child) != .@"struct") return null;
+    if (ArcRuntime.valuePointsToInlineHeaderCell(Pointer)) return null;
+    return pointer_info.child;
+}
+
+/// One step of an iterative recursive-struct box comparison: the final
+/// verdict, or the next pair of boxes to compare.
+const RecursiveStructBoxComparisonStep = union(enum) {
+    verdict: bool,
+    pending: PendingRecursiveStructBoxComparison,
+};
+
+/// A pair of boxes still to be compared. The pair is type-erased because the
+/// chain of a mutually recursive struct crosses struct types (`CycleA` to
+/// `CycleB` and back). `compare` is the node comparison instantiated for the
+/// pair's concrete struct, so the erased pointers are only ever cast back to
+/// the type they were erased from.
+const PendingRecursiveStructBoxComparison = struct {
+    left: *const anyopaque,
+    right: *const anyopaque,
+    compare: *const fn (left: *const anyopaque, right: *const anyopaque) RecursiveStructBoxComparisonStep,
+};
+
+/// One step of an iterative recursive-struct box hash: the digest of one
+/// node, and the next box on the chain to hash (null at the end of the chain).
+const RecursiveStructBoxHashStep = struct {
+    digest: u64,
+    next: ?PendingRecursiveStructBoxHash,
+};
+
+/// A box still to be hashed, type-erased for the same reason as
+/// `PendingRecursiveStructBoxComparison`. `seed` is the seed the by-value
+/// struct hash would give the field that holds this box.
+const PendingRecursiveStructBoxHash = struct {
+    node: *const anyopaque,
+    seed: u64,
+    hash: *const fn (node: *const anyopaque, seed: u64) RecursiveStructBoxHashStep,
+};
+
+/// Iterative structural walk over the boxes of a recursive struct, shared by
+/// `valuesEqual` and `valueHashSeeded` so equality and hashing visit the same
+/// fields in the same way.
+///
+/// Recursing once per node would use stack in proportion to the length of the
+/// chain, and a long linked list would overflow it. So both operations follow
+/// one recursive field, the struct's LAST box field (its spine), in a loop.
+/// Every other field, including any other box field such as a tree's left
+/// child, goes through `valuesEqual` / `valueHashSeeded`, which start their
+/// own iterative walk when they meet a box. A linked list therefore takes
+/// constant stack, and a tree takes stack in proportion to the number of
+/// non-spine turns on its deepest path.
+///
+/// Zap values are immutable, so a graph of boxes has no cycles and every walk
+/// ends.
+fn RecursiveStructBoxWalk(comptime Struct: type) type {
+    return struct {
+        const fields = @typeInfo(Struct).@"struct".fields;
+
+        /// Index of the last field that holds a box, or null when the struct
+        /// has none.
+        const spine_field_index: ?usize = index: {
+            var last_box_field_index: ?usize = null;
+            for (fields, 0..) |field, field_index| {
+                if (recursiveStructBoxTarget(field.type) != null) last_box_field_index = field_index;
+            }
+            break :index last_box_field_index;
+        };
+
+        fn isSpineField(comptime field_index: usize) bool {
+            return spine_field_index != null and spine_field_index.? == field_index;
+        }
+
+        fn beginComparison(left: *const Struct, right: *const Struct) RecursiveStructBoxComparisonStep {
+            if (left == right) return .{ .verdict = true };
+            return .{ .pending = .{ .left = left, .right = right, .compare = compareNode } };
+        }
+
+        fn compareNode(left_erased: *const anyopaque, right_erased: *const anyopaque) RecursiveStructBoxComparisonStep {
+            const left: *const Struct = @ptrCast(@alignCast(left_erased));
+            const right: *const Struct = @ptrCast(@alignCast(right_erased));
+            inline for (fields, 0..) |field, field_index| {
+                if (comptime isSpineField(field_index)) continue;
+                if (!valuesEqual(@field(left.*, field.name), @field(right.*, field.name))) {
+                    return .{ .verdict = false };
+                }
+            }
+            const spine_index = spine_field_index orelse return .{ .verdict = true };
+            const spine_field = fields[spine_index];
+            const SpineStruct = comptime recursiveStructBoxTarget(spine_field.type).?;
+            const left_spine: ?*const SpineStruct = @field(left.*, spine_field.name);
+            const right_spine: ?*const SpineStruct = @field(right.*, spine_field.name);
+            if (left_spine == null or right_spine == null) {
+                return .{ .verdict = left_spine == null and right_spine == null };
+            }
+            return RecursiveStructBoxWalk(SpineStruct).beginComparison(left_spine.?, right_spine.?);
+        }
+
+        fn beginHash(node: *const Struct, seed: u64) PendingRecursiveStructBoxHash {
+            return .{ .node = node, .seed = seed, .hash = hashNode };
+        }
+
+        /// Digest of one node: the by-value struct hash, except that the
+        /// spine contributes only whether it is present. The box it holds is
+        /// returned as the next node instead.
+        fn hashNode(node_erased: *const anyopaque, seed: u64) RecursiveStructBoxHashStep {
+            const node: *const Struct = @ptrCast(@alignCast(node_erased));
+            var digest = Wyhash.hashU64(seed ^ STRUCT_HASH_DOMAIN, fields.len);
+            inline for (fields, 0..) |field, field_index| {
+                if (comptime isSpineField(field_index)) continue;
+                const field_seed = Wyhash.hashU64(seed ^ STRUCT_FIELD_HASH_DOMAIN, field_index);
+                digest = Wyhash.hashU64(digest, valueHashSeeded(field_seed, @field(node.*, field.name)));
+            }
+            const spine_index = spine_field_index orelse return .{ .digest = digest, .next = null };
+            const spine_field = fields[spine_index];
+            const SpineStruct = comptime recursiveStructBoxTarget(spine_field.type).?;
+            const spine: ?*const SpineStruct = @field(node.*, spine_field.name);
+            digest = Wyhash.hashU64(digest, @intFromBool(spine != null));
+            const spine_box = spine orelse return .{ .digest = digest, .next = null };
+            const spine_seed = Wyhash.hashU64(seed ^ STRUCT_FIELD_HASH_DOMAIN, spine_index);
+            return .{
+                .digest = digest,
+                .next = RecursiveStructBoxWalk(SpineStruct).beginHash(spine_box, spine_seed),
+            };
+        }
+    };
+}
+
+/// Structural equality of two boxes of `Struct`, walked iteratively along the
+/// spine (see `RecursiveStructBoxWalk`).
+fn recursiveStructBoxesEqual(comptime Struct: type, left: *const Struct, right: *const Struct) bool {
+    var step = RecursiveStructBoxWalk(Struct).beginComparison(left, right);
+    while (true) {
+        switch (step) {
+            .verdict => |equal| return equal,
+            .pending => |pair| step = pair.compare(pair.left, pair.right),
+        }
+    }
+}
+
+/// Semantic hash of a box of `Struct`, walked iteratively along the spine and
+/// folding each node's digest in chain order. It depends only on the boxed
+/// values, never on an address, so `recursiveStructBoxesEqual` implies equal
+/// hashes.
+fn recursiveStructBoxHashSeeded(comptime Struct: type, seed: u64, box: *const Struct) u64 {
+    var state = Wyhash.hashU64(seed ^ RECURSIVE_STRUCT_BOX_HASH_DOMAIN, 0);
+    var pending: ?PendingRecursiveStructBoxHash = RecursiveStructBoxWalk(Struct).beginHash(box, seed);
+    while (pending) |current| {
+        const step = current.hash(current.node, current.seed);
+        state = Wyhash.hashU64(state, step.digest);
+        pending = step.next;
+    }
+    return state;
 }
 
 /// Thread-local raise side-channel (Phase 3.a). `Kernel.recoverable_raise`
@@ -22838,6 +23034,7 @@ const OPTIONAL_HASH_DOMAIN: u64 = 0x4f50_5449_4f4e_414c;
 const SEQUENCE_HASH_DOMAIN: u64 = 0x5345_5155_454e_4345;
 const SEQUENCE_ELEMENT_HASH_DOMAIN: u64 = 0x1d76_a9e3_c850_42bf;
 const POINTER_HASH_DOMAIN: u64 = 0x504f_494e_5445_5201;
+const RECURSIVE_STRUCT_BOX_HASH_DOMAIN: u64 = 0x5245_4342_4f58_0001;
 
 fn floatHashSeeded(seed: u64, value: anytype) u64 {
     const FloatType = @TypeOf(value);
@@ -22862,7 +23059,8 @@ fn floatHashSeeded(seed: u64, value: anytype) u64 {
 /// Hash a value with the exact recursive semantics of `valuesEqual`.
 /// Collection pointers delegate to their view-based semantic hash before the
 /// generic optional/pointer cases, so sentinel-empty and allocated-empty
-/// cells agree just as they do under equality.
+/// cells agree just as they do under equality. Recursive-struct boxes hash
+/// the structs they hold through the same iterative walk equality uses.
 fn valueHashSeeded(seed: u64, value: anytype) u64 {
     const Value = @TypeOf(value);
     if (comptime isByteSliceType(Value)) return Wyhash.hashBytes(seed, value);
@@ -22879,6 +23077,12 @@ fn valueHashSeeded(seed: u64, value: anytype) u64 {
         .@"enum" => valueHashSeeded(seed, @intFromEnum(value)),
         .error_set => Wyhash.hash(seed, @intFromError(value)),
         .pointer => |pointer_info| pointer: {
+            // A recursive-struct box is a value, so it hashes by the structs
+            // it holds, exactly as `valuesEqual` compares it. Only identity
+            // pointers (functions, opaque handles) hash by address.
+            if (comptime recursiveStructBoxTarget(Value)) |Struct| {
+                break :pointer recursiveStructBoxHashSeeded(Struct, seed, value);
+            }
             var state = Wyhash.hashU64(seed ^ POINTER_HASH_DOMAIN, @intFromEnum(pointer_info.size));
             if (pointer_info.size == .slice) {
                 state = Wyhash.hashU64(state, value.len);
@@ -31387,6 +31591,180 @@ test "P0-07 valuesEqual keeps nil distinct from empty collections" {
     try std.testing.expect(!valuesEqual(empty_map, empty_list));
     try std.testing.expect(valuesEqual(empty_list, empty_list));
     try std.testing.expect(valuesEqual(empty_map, empty_map));
+}
+
+/// Mirrors the backend's lowering of a Zap recursive struct
+/// `LinkedNode { value :: i64, next :: LinkedNode | nil }`: the recursive
+/// field is stored as `?*const LinkedNode` and a value of the struct is the
+/// box `*const LinkedNode` (src/zir_builder.zig `indirectFieldType` /
+/// `boxRecursiveZigType`).
+const Cd22TestLinkedNode = struct {
+    value: i64,
+    next: ?*const Cd22TestLinkedNode,
+};
+
+/// Same field layout as `Cd22TestLinkedNode` under a different nominal name.
+const Cd22TestOtherLinkedNode = struct {
+    value: i64,
+    next: ?*const Cd22TestOtherLinkedNode,
+};
+
+/// Mirrors Zap's mutually recursive `CycleA` / `CycleB` (test/struct_test.zap).
+const Cd22TestCycleA = struct {
+    tag: i64,
+    partner: ?*const Cd22TestCycleB,
+};
+
+const Cd22TestCycleB = struct {
+    weight: i64,
+    back: ?*const Cd22TestCycleA,
+};
+
+/// A recursive struct with two recursive fields, so one of them is compared
+/// away from the chain the comparison walks.
+const Cd22TestTree = struct {
+    left: ?*const Cd22TestTree,
+    value: i64,
+    right: ?*const Cd22TestTree,
+};
+
+fn cd22TestLinkChain(nodes: []Cd22TestLinkedNode) void {
+    for (nodes, 0..) |*node, index| {
+        node.* = .{
+            .value = @intCast(index),
+            .next = if (index + 1 < nodes.len) &nodes[index + 1] else null,
+        };
+    }
+}
+
+fn cd22TestFirstFunction() i64 {
+    return 1;
+}
+
+fn cd22TestSecondFunction() i64 {
+    return 1;
+}
+
+test "CD-22 valuesEqual compares independently boxed recursive structs by contents" {
+    var left_nodes: [4]Cd22TestLinkedNode = undefined;
+    var right_nodes: [4]Cd22TestLinkedNode = undefined;
+    cd22TestLinkChain(&left_nodes);
+    cd22TestLinkChain(&right_nodes);
+    const left: *const Cd22TestLinkedNode = &left_nodes[0];
+    const right: *const Cd22TestLinkedNode = &right_nodes[0];
+
+    try std.testing.expect(valuesEqual(left, right));
+    try std.testing.expect(valuesEqual(right, left));
+    try std.testing.expect(valuesEqual(left, left));
+    try std.testing.expect(valuesEqual(left.next, right.next));
+    try std.testing.expect(valuesEqual(left_nodes[0], right_nodes[0]));
+
+    // A mutable box (a freshly heap-promoted `*T`) compares with a const one.
+    const mutable_right: *Cd22TestLinkedNode = &right_nodes[0];
+    try std.testing.expect(valuesEqual(left, mutable_right));
+
+    right_nodes[3].value = 99;
+    try std.testing.expect(!valuesEqual(left, right));
+    try std.testing.expect(!valuesEqual(left.next, right.next));
+    right_nodes[3].value = left_nodes[3].value;
+
+    right_nodes[2].next = null;
+    try std.testing.expect(!valuesEqual(left, right));
+    try std.testing.expect(!valuesEqual(right, left));
+    right_nodes[2].next = &right_nodes[3];
+    try std.testing.expect(valuesEqual(left, right));
+
+    var other_nodes: [4]Cd22TestOtherLinkedNode = undefined;
+    for (&other_nodes, 0..) |*node, index| {
+        node.* = .{
+            .value = @intCast(index),
+            .next = if (index + 1 < other_nodes.len) &other_nodes[index + 1] else null,
+        };
+    }
+    const other: *const Cd22TestOtherLinkedNode = &other_nodes[0];
+    try std.testing.expect(!valuesEqual(left, other));
+}
+
+test "CD-22 valuesEqual walks mutually recursive and branching boxes by contents" {
+    const left_inner: Cd22TestCycleA = .{ .tag = 6, .partner = null };
+    const left_middle: Cd22TestCycleB = .{ .weight = 11, .back = &left_inner };
+    const left_outer: Cd22TestCycleA = .{ .tag = 5, .partner = &left_middle };
+    var right_inner: Cd22TestCycleA = .{ .tag = 6, .partner = null };
+    const right_middle: Cd22TestCycleB = .{ .weight = 11, .back = &right_inner };
+    const right_outer: Cd22TestCycleA = .{ .tag = 5, .partner = &right_middle };
+    const left_cycle: *const Cd22TestCycleA = &left_outer;
+    const right_cycle: *const Cd22TestCycleA = &right_outer;
+
+    try std.testing.expect(valuesEqual(left_cycle, right_cycle));
+    try std.testing.expectEqual(valueHashSeeded(17, left_cycle), valueHashSeeded(17, right_cycle));
+    right_inner.tag = 7;
+    try std.testing.expect(!valuesEqual(left_cycle, right_cycle));
+
+    const left_leaf: Cd22TestTree = .{ .left = null, .value = 1, .right = null };
+    const left_tree: Cd22TestTree = .{ .left = &left_leaf, .value = 2, .right = &left_leaf };
+    var right_left_leaf: Cd22TestTree = .{ .left = null, .value = 1, .right = null };
+    const right_right_leaf: Cd22TestTree = .{ .left = null, .value = 1, .right = null };
+    const right_tree: Cd22TestTree = .{ .left = &right_left_leaf, .value = 2, .right = &right_right_leaf };
+    const left_root: *const Cd22TestTree = &left_tree;
+    const right_root: *const Cd22TestTree = &right_tree;
+
+    try std.testing.expect(valuesEqual(left_root, right_root));
+    try std.testing.expectEqual(valueHashSeeded(17, left_root), valueHashSeeded(17, right_root));
+    right_left_leaf.value = 9;
+    try std.testing.expect(!valuesEqual(left_root, right_root));
+}
+
+test "CD-22 valuesEqual keeps identity for function and opaque pointers" {
+    const first_function: *const fn () i64 = &cd22TestFirstFunction;
+    const second_function: *const fn () i64 = &cd22TestSecondFunction;
+    try std.testing.expect(valuesEqual(first_function, first_function));
+    try std.testing.expect(!valuesEqual(first_function, second_function));
+
+    var first_cell: i64 = 5;
+    var second_cell: i64 = 5;
+    const first_handle: *anyopaque = @ptrCast(&first_cell);
+    const second_handle: *anyopaque = @ptrCast(&second_cell);
+    try std.testing.expect(valuesEqual(first_handle, first_handle));
+    try std.testing.expect(!valuesEqual(first_handle, second_handle));
+}
+
+test "CD-22 valueHashSeeded hashes boxed recursive structs by contents" {
+    var left_nodes: [4]Cd22TestLinkedNode = undefined;
+    var right_nodes: [4]Cd22TestLinkedNode = undefined;
+    cd22TestLinkChain(&left_nodes);
+    cd22TestLinkChain(&right_nodes);
+    const left: *const Cd22TestLinkedNode = &left_nodes[0];
+    const right: *const Cd22TestLinkedNode = &right_nodes[0];
+
+    try std.testing.expectEqual(valueHashSeeded(17, left), valueHashSeeded(17, right));
+    try std.testing.expectEqual(valueHashSeeded(17, left.next), valueHashSeeded(17, right.next));
+
+    right_nodes[3].value = 99;
+    try std.testing.expect(valueHashSeeded(17, left) != valueHashSeeded(17, right));
+    right_nodes[3].value = left_nodes[3].value;
+    right_nodes[2].next = null;
+    try std.testing.expect(valueHashSeeded(17, left) != valueHashSeeded(17, right));
+}
+
+test "CD-22 valuesEqual and valueHashSeeded walk long recursive chains in bounded stack" {
+    // A chain this long overflows the stack of any comparison that recurses
+    // once per node; the walk must follow the chain iteratively.
+    const chain_length = 1_000_000;
+    const left_nodes = try std.testing.allocator.alloc(Cd22TestLinkedNode, chain_length);
+    defer std.testing.allocator.free(left_nodes);
+    const right_nodes = try std.testing.allocator.alloc(Cd22TestLinkedNode, chain_length);
+    defer std.testing.allocator.free(right_nodes);
+    cd22TestLinkChain(left_nodes);
+    cd22TestLinkChain(right_nodes);
+    const left: *const Cd22TestLinkedNode = &left_nodes[0];
+    const right: *const Cd22TestLinkedNode = &right_nodes[0];
+
+    try std.testing.expect(valuesEqual(left, right));
+    try std.testing.expectEqual(valueHashSeeded(17, left), valueHashSeeded(17, right));
+
+    right_nodes[chain_length - 1].value = -1;
+    try std.testing.expect(!valuesEqual(left, right));
+    try std.testing.expect(valueHashSeeded(17, left) != valueHashSeeded(17, right));
 }
 
 test "P0-07 boxed Term lists compare and hash by contents" {
