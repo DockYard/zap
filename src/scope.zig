@@ -11,6 +11,8 @@ pub const BindingId = u32;
 pub const FunctionFamilyId = u32;
 pub const MacroFamilyId = u32;
 pub const TypeId = u32;
+/// Index of a protocol in `ScopeGraph.protocols`.
+pub const ProtocolId = u32;
 
 pub const HygienicResolution = union(enum) {
     resolved: BindingId,
@@ -501,14 +503,32 @@ pub const TypeEntry = struct {
     }
 };
 
-/// Outcome of `ScopeGraph.registerType`, the single type-name claim point.
-pub const TypeClaim = union(enum) {
-    /// The name was free; the declaration now owns it.
-    registered: TypeId,
-    /// Another declaration already owns the name. Nothing was registered;
-    /// the payload is the admitted owner.
-    already_defined: TypeId,
+/// The declaration that owns a name in the type-level namespace. Types
+/// (data and nested structs, unions, aliases, opaques) and protocols share
+/// that namespace: a `:: Name` annotation must denote exactly one of them.
+pub const TypeLevelNameOwner = union(enum) {
+    type: TypeId,
+    protocol: ProtocolId,
 };
+
+/// Outcome of a type-level name claim (`ScopeGraph.registerType` or
+/// `ScopeGraph.registerProtocol`), parameterized by the id the admitted
+/// declaration receives.
+pub fn TypeLevelNameClaim(comptime RegisteredId: type) type {
+    return union(enum) {
+        /// The name was free; the declaration now owns it.
+        registered: RegisteredId,
+        /// Another declaration already owns the name. Nothing was
+        /// registered; the payload is the admitted owner.
+        already_defined: TypeLevelNameOwner,
+    };
+}
+
+/// Outcome of `ScopeGraph.registerType`.
+pub const TypeClaim = TypeLevelNameClaim(TypeId);
+
+/// Outcome of `ScopeGraph.registerProtocol`.
+pub const ProtocolClaim = TypeLevelNameClaim(ProtocolId);
 
 pub const TypeKind = union(enum) {
     type_alias: *const ast.TypeExpr,
@@ -727,8 +747,14 @@ pub const ScopeGraph = struct {
     /// the AST. Uses a composite key to prevent collisions between
     /// AST nodes at the same byte offset in different source files.
     node_scope_map: std.AutoHashMap(u64, ScopeId),
-    /// Maps type name (StringId) → TypeId for global type resolution
+    /// Maps type name (StringId) → TypeId for global type resolution.
+    /// Written only by `registerType`; disjoint from
+    /// `protocol_name_to_id` (see `typeLevelNameOwner`).
     type_name_to_id: std.AutoHashMap(ast.StringId, TypeId),
+    /// Maps a protocol's canonical dotted name (StringId) → ProtocolId.
+    /// Written only by `registerProtocol`; disjoint from
+    /// `type_name_to_id` (see `typeLevelNameOwner`).
+    protocol_name_to_id: std.AutoHashMap(ast.StringId, ProtocolId),
     /// Records the canonical semantic provenance of each pattern node in
     /// this exact AST generation. Pattern pointers are never serialized or
     /// reused across recollection because BindingId values are graph-local.
@@ -778,6 +804,7 @@ pub const ScopeGraph = struct {
             .prelude_scope = 0,
             .node_scope_map = std.AutoHashMap(u64, ScopeId).init(allocator),
             .type_name_to_id = std.AutoHashMap(ast.StringId, TypeId).init(allocator),
+            .protocol_name_to_id = std.AutoHashMap(ast.StringId, ProtocolId).init(allocator),
             .pattern_occurrences = std.AutoHashMap(*const ast.Pattern, PatternOccurrence).init(allocator),
             .reference_occurrences = std.AutoHashMap(*const ast.Expr, BindingId).init(allocator),
             .binary_size_occurrences = std.AutoHashMap(*const ast.BinarySegment, BindingId).init(allocator),
@@ -863,6 +890,7 @@ pub const ScopeGraph = struct {
         self.impls.deinit(self.allocator);
         self.node_scope_map.deinit();
         self.type_name_to_id.deinit();
+        self.protocol_name_to_id.deinit();
         self.pattern_occurrences.deinit();
         self.reference_occurrences.deinit();
         self.binary_size_occurrences.deinit();
@@ -1095,12 +1123,35 @@ pub const ScopeGraph = struct {
         return id;
     }
 
-    /// Claim `name` for one type declaration. This is the single claim
-    /// point for every kind of type (data and nested structs, unions,
-    /// aliases, opaques): exactly one declaration owns a canonical type
-    /// name, the first one admitted. A later claim is refused with the
-    /// owner's id and mutates nothing, so a declaration can never silently
-    /// replace another's identity in `type_name_to_id`.
+    /// The declaration that owns `name` in the type-level namespace, or
+    /// null when the name is free. This is the single ownership authority
+    /// every type-level claim consults: types (data and nested structs,
+    /// unions, aliases, opaques) and protocols share one namespace, so a
+    /// `:: Name` annotation denotes exactly one declaration. The two
+    /// indices it reads are disjoint by construction — `registerType` and
+    /// `registerProtocol`, their only writers, both refuse a name this
+    /// reports as owned.
+    pub fn typeLevelNameOwner(self: *const ScopeGraph, name: ast.StringId) ?TypeLevelNameOwner {
+        if (self.type_name_to_id.get(name)) |type_id| return .{ .type = type_id };
+        if (self.protocol_name_to_id.get(name)) |protocol_id| return .{ .protocol = protocol_id };
+        return null;
+    }
+
+    /// Where the admitted owner of a type-level name was declared: the
+    /// "first defined here" location a refused claim points back at.
+    pub fn typeLevelNameOwnerSpan(self: *const ScopeGraph, owner: TypeLevelNameOwner) ast.SourceSpan {
+        return switch (owner) {
+            .type => |type_id| self.types.items[type_id].declaration_span,
+            .protocol => |protocol_id| self.protocols.items[protocol_id].decl.meta.span,
+        };
+    }
+
+    /// Claim `name` for one type declaration (data and nested structs,
+    /// unions, aliases, opaques). Exactly one declaration owns a
+    /// type-level name, the first one admitted (`typeLevelNameOwner`): a
+    /// later claim — by another type or against a protocol that owns the
+    /// name — is refused with the owner and mutates nothing, so a
+    /// declaration can never silently replace another's identity.
     pub fn registerType(
         self: *ScopeGraph,
         name: ast.StringId,
@@ -1109,7 +1160,7 @@ pub const ScopeGraph = struct {
         params: []const ast.TypeParam,
         declaration_span: ast.SourceSpan,
     ) !TypeClaim {
-        if (self.type_name_to_id.get(name)) |owner_id| return .{ .already_defined = owner_id };
+        if (self.typeLevelNameOwner(name)) |owner| return .{ .already_defined = owner };
         try self.type_name_to_id.ensureUnusedCapacity(1);
         const id: TypeId = @intCast(self.types.items.len);
         try self.types.append(self.allocator, .{
@@ -1122,6 +1173,19 @@ pub const ScopeGraph = struct {
             .attributes = .empty,
         });
         self.type_name_to_id.putAssumeCapacityNoClobber(name, id);
+        return .{ .registered = id };
+    }
+
+    /// Claim `name` — the protocol's canonical dotted name — for one
+    /// protocol declaration, in the same type-level namespace as
+    /// `registerType`. A name already owned by a type or another protocol
+    /// is refused with the owner and nothing is registered.
+    pub fn registerProtocol(self: *ScopeGraph, name: ast.StringId, entry: ProtocolEntry) !ProtocolClaim {
+        if (self.typeLevelNameOwner(name)) |owner| return .{ .already_defined = owner };
+        try self.protocol_name_to_id.ensureUnusedCapacity(1);
+        const id: ProtocolId = @intCast(self.protocols.items.len);
+        try self.protocols.append(self.allocator, entry);
+        self.protocol_name_to_id.putAssumeCapacityNoClobber(name, id);
         return .{ .registered = id };
     }
 
@@ -1861,10 +1925,81 @@ test "RESIDUAL-07 N3: registerType is the single type-name claim point: a second
     const second = try graph.registerType(name, graph.prelude_scope, .{ .opaque_type = &other_body }, &.{}, second_span);
     try std.testing.expect(second == .already_defined);
     // The refusal names the admitted owner and mutates nothing.
-    try std.testing.expectEqual(first.registered, second.already_defined);
+    try std.testing.expectEqual(TypeLevelNameOwner{ .type = first.registered }, second.already_defined);
     try std.testing.expectEqual(@as(usize, 1), graph.types.items.len);
     try std.testing.expectEqual(@as(?TypeId, first.registered), graph.resolveTypeByName(name));
     try std.testing.expect(graph.types.items[first.registered].kind == .type_alias);
+}
+
+/// A bare protocol declaration at `span`. `registerProtocol` takes the
+/// canonical name separately, so the declaration's own parts stay empty.
+fn protocolDeclForTest(span: ast.SourceSpan) ast.ProtocolDecl {
+    return .{
+        .meta = .{ .span = span },
+        .name = .{ .parts = &.{}, .span = span },
+        .functions = &.{},
+    };
+}
+
+test "P1-02-A N8: a protocol and a type share one type-level name claim (protocol first)" {
+    var graph = try ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const name: ast.StringId = 7;
+    const protocol_span = ast.SourceSpan{ .start = 10, .end = 20 };
+    const union_span = ast.SourceSpan{ .start = 30, .end = 40 };
+    const protocol_decl = protocolDeclForTest(protocol_span);
+    const protocol_claim = try graph.registerProtocol(name, .{
+        .name = protocol_decl.name,
+        .scope_id = graph.prelude_scope,
+        .decl = &protocol_decl,
+    });
+    try std.testing.expect(protocol_claim == .registered);
+    try std.testing.expectEqual(@as(?TypeLevelNameOwner, .{ .protocol = protocol_claim.registered }), graph.typeLevelNameOwner(name));
+
+    const alias_body = ast.TypeExpr{ .never = .{ .meta = .{ .span = union_span } } };
+    const type_claim = try graph.registerType(name, graph.prelude_scope, .{ .type_alias = &alias_body }, &.{}, union_span);
+    try std.testing.expect(type_claim == .already_defined);
+    try std.testing.expectEqual(TypeLevelNameOwner{ .protocol = protocol_claim.registered }, type_claim.already_defined);
+    try std.testing.expectEqual(protocol_span.start, graph.typeLevelNameOwnerSpan(type_claim.already_defined).start);
+    // The refused type claim mutated nothing.
+    try std.testing.expectEqual(@as(usize, 0), graph.types.items.len);
+    try std.testing.expectEqual(@as(?TypeId, null), graph.resolveTypeByName(name));
+}
+
+test "P1-02-A N8: a protocol and a type share one type-level name claim (type first)" {
+    var graph = try ScopeGraph.init(std.testing.allocator);
+    defer graph.deinit();
+
+    const name: ast.StringId = 7;
+    const type_span = ast.SourceSpan{ .start = 10, .end = 20 };
+    const protocol_span = ast.SourceSpan{ .start = 30, .end = 40 };
+    const alias_body = ast.TypeExpr{ .never = .{ .meta = .{ .span = type_span } } };
+    const type_claim = try graph.registerType(name, graph.prelude_scope, .{ .type_alias = &alias_body }, &.{}, type_span);
+    try std.testing.expect(type_claim == .registered);
+
+    const protocol_decl = protocolDeclForTest(protocol_span);
+    const protocol_claim = try graph.registerProtocol(name, .{
+        .name = protocol_decl.name,
+        .scope_id = graph.prelude_scope,
+        .decl = &protocol_decl,
+    });
+    try std.testing.expect(protocol_claim == .already_defined);
+    try std.testing.expectEqual(TypeLevelNameOwner{ .type = type_claim.registered }, protocol_claim.already_defined);
+    try std.testing.expectEqual(type_span.start, graph.typeLevelNameOwnerSpan(protocol_claim.already_defined).start);
+    // The refused protocol claim mutated nothing.
+    try std.testing.expectEqual(@as(usize, 0), graph.protocols.items.len);
+    try std.testing.expectEqual(@as(?TypeLevelNameOwner, .{ .type = type_claim.registered }), graph.typeLevelNameOwner(name));
+
+    // A second protocol under a free name is admitted.
+    const other_decl = protocolDeclForTest(protocol_span);
+    const other_claim = try graph.registerProtocol(8, .{
+        .name = other_decl.name,
+        .scope_id = graph.prelude_scope,
+        .decl = &other_decl,
+    });
+    try std.testing.expect(other_claim == .registered);
+    try std.testing.expectEqual(@as(usize, 1), graph.protocols.items.len);
 }
 
 test "scope graph binding resolution" {

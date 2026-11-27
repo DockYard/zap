@@ -280,7 +280,7 @@ pub const Collector = struct {
     /// them.
     fn isGeneratedNamespaceName(text: []const u8) bool {
         if (std.mem.indexOf(u8, text, "__clause_") != null) return true;
-        const generated_prefixes = [_][]const u8{ anonymous_function_name_prefix, "__fnref_eta_", "__closure_", "__for_" };
+        const generated_prefixes = [_][]const u8{ ast.anonymous_function_name_prefix, "__fnref_eta_", "__closure_", "__for_" };
         for (generated_prefixes) |prefix| {
             if (std.mem.startsWith(u8, text, prefix)) return true;
         }
@@ -299,11 +299,6 @@ pub const Collector = struct {
         return true;
     }
 
-    /// Prefix of every anonymous-function name the compiler mints: the
-    /// parser's `__anon_fn_{N}`, desugar's per-expansion rename of it, and
-    /// the macro-data decoder's `__anon_fn_quoted_{N}`.
-    const anonymous_function_name_prefix = "__anon_fn_";
-
     /// Provenance of an anonymous function's declaration. Its name is
     /// compiler-owned: the parser and the macro-data decoder both mint it
     /// into the anonymous-function namespace and never take a
@@ -315,17 +310,18 @@ pub const Collector = struct {
     /// another reserved namespace such as desugar's `__for_N`.
     fn anonymousFunctionOrigin(self: *const Collector, decl: *const ast.FunctionDecl) ast.FunctionDecl.Origin {
         if (decl.origin == .compiler_generated) return .compiler_generated;
-        if (std.mem.startsWith(u8, self.interner.get(decl.name), anonymous_function_name_prefix)) return .compiler_generated;
+        if (std.mem.startsWith(u8, self.interner.get(decl.name), ast.anonymous_function_name_prefix)) return .compiler_generated;
         return .source;
     }
 
     /// Claim `name` for one type declaration through the scope graph's
-    /// single claim point (`ScopeGraph.registerType`): exactly one admitted
-    /// owner per canonical type name, so a later union, struct, alias or
-    /// opaque can never silently replace an earlier declaration's
-    /// identity. Returns the new TypeId, or null when the name is already
-    /// owned — then nothing was registered and a located diagnostic that
-    /// points back at the admitted owner is recorded.
+    /// type-level name claim (`ScopeGraph.registerType`): exactly one
+    /// admitted owner per type-level name, shared with protocols, so a
+    /// later union, struct, alias or opaque can never silently replace an
+    /// earlier type's or protocol's identity. Returns the new TypeId, or
+    /// null when the name is already owned — then nothing was registered
+    /// and a located diagnostic that points back at the admitted owner is
+    /// recorded.
     fn claimTypeName(
         self: *Collector,
         name: ast.StringId,
@@ -334,30 +330,50 @@ pub const Collector = struct {
         params: []const ast.TypeParam,
         declaration_span: ast.SourceSpan,
     ) !?scope.TypeId {
-        const owner_id = switch (try self.graph.registerType(name, scope_id, kind, params, declaration_span)) {
+        switch (try self.graph.registerType(name, scope_id, kind, params, declaration_span)) {
             .registered => |type_id| return type_id,
-            .already_defined => |admitted_owner| admitted_owner,
-        };
-        const message = try std.fmt.allocPrint(
-            self.allocator,
-            "type '{s}' is already defined",
-            .{self.interner.get(name)},
-        );
+            .already_defined => |admitted_owner| {
+                try self.reportTypeLevelNameConflict(.type, name, declaration_span, admitted_owner);
+                return null;
+            },
+        }
+    }
+
+    /// Record that a `claimant` declaration at `declaration_span` was
+    /// refused `name` because `admitted_owner` already owns it in the
+    /// type-level namespace, pointing back at the owner's declaration.
+    fn reportTypeLevelNameConflict(
+        self: *Collector,
+        claimant: std.meta.Tag(scope.TypeLevelNameOwner),
+        name: ast.StringId,
+        declaration_span: ast.SourceSpan,
+        admitted_owner: scope.TypeLevelNameOwner,
+    ) !void {
+        const owner_kind: std.meta.Tag(scope.TypeLevelNameOwner) = admitted_owner;
+        const message = if (owner_kind == claimant)
+            try std.fmt.allocPrint(self.allocator, "{s} '{s}' is already defined", .{ @tagName(claimant), self.interner.get(name) })
+        else
+            try std.fmt.allocPrint(self.allocator, "{s} '{s}' is already defined as a {s}", .{ @tagName(claimant), self.interner.get(name), @tagName(owner_kind) });
         errdefer self.allocator.free(message);
+        try self.addErrorWithFirstDefinition(message, declaration_span, self.graph.typeLevelNameOwnerSpan(admitted_owner));
+    }
+
+    /// Record a name-domain error at `span` whose secondary span points
+    /// back at the declaration that first claimed the name.
+    fn addErrorWithFirstDefinition(self: *Collector, message: []const u8, span: ast.SourceSpan, first_definition_span: ast.SourceSpan) !void {
         const related_spans = try self.allocator.alloc(diagnostics.RelatedSpan, 1);
         errdefer self.allocator.free(related_spans);
         related_spans[0] = .{
-            .span = self.graph.types.items[owner_id].declaration_span,
+            .span = first_definition_span,
             .message = "first defined here",
         };
         try self.errors.append(self.allocator, .{
             .severity = .@"error",
             .domain = .name,
             .message = message,
-            .span = declaration_span,
+            .span = span,
             .related_spans = related_spans,
         });
-        return null;
     }
 
     // ============================================================
@@ -563,11 +579,13 @@ pub const Collector = struct {
     // ============================================================
 
     fn collectStruct(self: *Collector, mod: *const ast.StructDecl, parent_scope: scope.ScopeId) !void {
-        // Transactional claim: the canonical name is checked BEFORE any
-        // scope, type, or registry mutation, and it fires for EVERY
-        // struct shape — an empty marker struct is a nominal type with
-        // the same claim weight as an item-bearing declaration, so a
-        // marker cannot shadow an admitted owner by shape.
+        // Transactional struct-name claim: the canonical struct name is
+        // checked BEFORE any scope, type, or registry mutation, and it
+        // fires for EVERY struct shape — an empty marker struct is a
+        // nominal type with the same claim weight as an item-bearing
+        // declaration, so a marker cannot shadow an admitted owner by
+        // shape. (The type-level name claim below runs after the struct's
+        // scope exists; see there.)
         for (self.graph.structs.items) |existing| {
             if (existing.name.parts.len == mod.name.parts.len) {
                 var all_equal = true;
@@ -587,7 +605,32 @@ pub const Collector = struct {
                     }
                     const full_name = name_parts.items;
                     const msg = try std.fmt.allocPrint(self.allocator, "struct '{s}' is already defined", .{full_name});
-                    try self.addError(msg, mod.meta.span);
+                    errdefer self.allocator.free(msg);
+                    try self.addErrorWithFirstDefinition(msg, mod.meta.span, existing.decl.meta.span);
+                    return;
+                }
+            }
+        }
+
+        // The full qualified name (e.g., "Zap.Env"). Any OOM during
+        // composition propagates as a hard error so a truncated name never
+        // reaches a registry.
+        const qualified_name: ?ast.StringId = if (mod.name.parts.len > 0)
+            try mod.name.internDotted(self.allocator, @constCast(self.interner))
+        else
+            null;
+
+        // A protocol owns its name's `Name.function(...)` call namespace —
+        // every call through the name is protocol dispatch — so a struct
+        // of ANY shape cannot share it: even a function-only struct's
+        // functions would be silently unreachable. Checked, like the
+        // struct-name claim, before any mutation.
+        if (qualified_name) |name_id| {
+            if (self.graph.typeLevelNameOwner(name_id)) |owner| {
+                if (owner == .protocol) {
+                    const message = try std.fmt.allocPrint(self.allocator, "struct '{s}' is already defined as a protocol", .{self.interner.get(name_id)});
+                    errdefer self.allocator.free(message);
+                    try self.addErrorWithFirstDefinition(message, mod.meta.span, self.graph.typeLevelNameOwnerSpan(owner));
                     return;
                 }
             }
@@ -598,26 +641,15 @@ pub const Collector = struct {
         // registered as value types (which is what lets `pub union Option`
         // and the function-only `pub struct Option` compose under one
         // name).
-        const nominal_type_name: ?ast.StringId = if ((mod.fields.len > 0 or mod.items.len == 0) and mod.name.parts.len > 0) blk: {
-            // Build the full qualified name (e.g., "Zap.Env") for type
-            // registration. The scratch buffer is freed unconditionally —
-            // `intern` copies its input — and any OOM during composition
-            // propagates as a hard error so a truncated name never reaches
-            // the type-name registry.
-            if (mod.name.parts.len == 1) break :blk mod.name.parts[0];
-            var name_buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer name_buf.deinit(self.allocator);
-            for (mod.name.parts, 0..) |part, i| {
-                if (i > 0) try name_buf.appendSlice(self.allocator, ".");
-                try name_buf.appendSlice(self.allocator, self.interner.get(part));
-            }
-            const interner_mut = @constCast(self.interner);
-            break :blk try interner_mut.intern(name_buf.items);
-        } else null;
-        // A nominal struct claims its type name (the single claim point,
-        // `registerType`) before the struct is mapped or registered: a
-        // refused claim leaves only an unreferenced scope behind and no
-        // struct-registry entry.
+        const nominal_type_name: ?ast.StringId = if (mod.fields.len > 0 or mod.items.len == 0) qualified_name else null;
+        // A nominal struct claims its type-level name (`registerType`,
+        // shared with protocols) before the struct is mapped or
+        // registered. The claim cannot run before the struct's scope is
+        // created: the type entry records that scope as its own, and a
+        // scope id exists only once the scope is appended. A refused claim
+        // therefore leaves one inert scope behind — no node-scope mapping,
+        // no struct-registry entry, no type entry, nothing that resolves
+        // into it — and registers nothing else.
         const mod_scope = try self.graph.createScope(parent_scope, .struct_scope);
         if (nominal_type_name) |type_name_id| {
             const claimed = try self.claimTypeName(type_name_id, mod_scope, .{ .struct_type = mod }, &.{}, mod.meta.span);
@@ -972,25 +1004,39 @@ pub const Collector = struct {
     }
 
     fn collectProtocol(self: *Collector, proto: *const ast.ProtocolDecl) !void {
-        // Transactional claim, like `collectStruct`: exactly one admitted
-        // owner per canonical protocol name, checked BEFORE any scope or
-        // registry mutation. A second declaration would otherwise append a
-        // second registry entry that name lookups resolve ambiguously.
-        for (self.graph.protocols.items) |existing| {
+        // A protocol claims its canonical dotted name in the type-level
+        // namespace it shares with every type (`registerProtocol`):
+        // exactly one admitted owner per name, so a second protocol cannot
+        // append a registry entry that name lookups resolve ambiguously,
+        // and a protocol and a union, alias, opaque or data struct cannot
+        // both answer `:: Name`. As in `collectStruct`, the protocol entry
+        // records its own scope, so the scope is created first; a refused
+        // claim leaves that scope inert (no node-scope mapping, no registry
+        // entry).
+        const protocol_name_id = try proto.name.internDotted(self.allocator, @constCast(self.interner));
+        // The protocol also owns its name's `Name.function(...)` call
+        // namespace, which a struct of any shape already claims (see
+        // `collectStruct`); refuse it before any mutation.
+        for (self.graph.structs.items) |existing| {
             if (!sameStructName(existing.name, proto.name)) continue;
-            const full_name = try self.formatStructName(proto.name);
-            defer self.allocator.free(full_name);
-            const message = try std.fmt.allocPrint(self.allocator, "protocol '{s}' is already defined", .{full_name});
-            try self.addError(message, proto.meta.span);
+            const message = try std.fmt.allocPrint(self.allocator, "protocol '{s}' is already defined as a struct", .{self.interner.get(protocol_name_id)});
+            errdefer self.allocator.free(message);
+            try self.addErrorWithFirstDefinition(message, proto.meta.span, existing.decl.meta.span);
             return;
         }
         const proto_scope = try self.graph.createScope(self.graph.prelude_scope, .struct_scope);
-        try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(proto.meta.span), proto_scope);
-        try self.graph.protocols.append(self.allocator, .{
+        switch (try self.graph.registerProtocol(protocol_name_id, .{
             .name = proto.name,
             .scope_id = proto_scope,
             .decl = proto,
-        });
+        })) {
+            .registered => {},
+            .already_defined => |admitted_owner| {
+                try self.reportTypeLevelNameConflict(.protocol, protocol_name_id, proto.meta.span, admitted_owner);
+                return;
+            },
+        }
+        try self.graph.node_scope_map.put(scope.ScopeGraph.spanKey(proto.meta.span), proto_scope);
     }
 
     fn collectImpl(self: *Collector, impl_d: *const ast.ImplDecl) !void {
@@ -1457,17 +1503,33 @@ pub const Collector = struct {
         return try self.claimTypeName(od.name, parent_scope, .{ .opaque_type = od.body }, od.params, od.meta.span);
     }
 
-    /// Register a nested struct's type under its name, through the same
-    /// claim point as every other type. An anonymous nested struct is
-    /// rejected: no constructor, type annotation, pattern or `extends`
-    /// can name it, so it declares no type identity — and registering it
-    /// under StringId 0 aliased whatever name the interner held first.
+    /// Register a nested struct's type under its bare name, through the
+    /// same type-level name claim as every other type and protocol. An
+    /// anonymous nested struct is rejected: no constructor, type
+    /// annotation, pattern or `extends` can name it, so it declares no type
+    /// identity — and registering it under StringId 0 aliased whatever name
+    /// the interner held first. A dotted nested name is rejected too.
     fn collectNestedStruct(self: *Collector, sd: *const ast.StructDecl, parent_scope: scope.ScopeId) !void {
         if (sd.name.parts.len == 0) {
             try self.addError(
                 "nested struct declaration needs a name: an anonymous nested struct cannot be constructed, annotated, matched or extended, so it declares no type",
                 sd.meta.span,
             );
+            return;
+        }
+        // A nested struct registers its type under one bare name; a dotted
+        // nested name has no single segment to register, and registering
+        // its first segment made `struct Foo.Bar` claim `Foo`.
+        if (sd.name.parts.len > 1) {
+            const full_name = try self.formatStructName(sd.name);
+            defer self.allocator.free(full_name);
+            const message = try std.fmt.allocPrint(
+                self.allocator,
+                "nested struct '{s}' cannot have a dotted name: a nested struct is named by a single identifier inside its enclosing struct",
+                .{full_name},
+            );
+            errdefer self.allocator.free(message);
+            try self.addError(message, sd.meta.span);
             return;
         }
         _ = try self.claimTypeName(sd.name.parts[0], parent_scope, .{ .struct_type = sd }, &.{}, sd.meta.span);
@@ -3329,8 +3391,13 @@ test "duplicate dotted struct declaration reports full diagnostic name" {
     collector.collectProgram(&program) catch {};
 
     try std.testing.expect(collector.errors.items.len > 0);
-    const err_msg = collector.errors.items[0].message;
-    try std.testing.expect(std.mem.indexOf(u8, err_msg, "struct 'Foo.Bar' is already defined") != null);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "struct 'Foo.Bar' is already defined") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Foo.Bar", 1), diagnostic.span.start);
+    // The diagnostic points back at the admitted struct.
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqualStrings("first defined here", diagnostic.related_spans[0].message);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Foo.Bar", 0), diagnostic.related_spans[0].span.start);
 }
 
 test "duplicate dotted struct diagnostic name assembly propagates OutOfMemory" {
@@ -4458,6 +4525,9 @@ test "RESIDUAL-07: duplicate protocol declaration is a located diagnostic and is
     const diagnostic = collector.errors.items[0];
     try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "protocol 'Gamma' is already defined") != null);
     try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Gamma", 1), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqualStrings("first defined here", diagnostic.related_spans[0].message);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Gamma", 0), diagnostic.related_spans[0].span.start);
     try std.testing.expectEqual(@as(usize, 1), collector.graph.protocols.items.len);
     try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Gamma", 0), collector.graph.protocols.items[0].decl.meta.span.start);
 }
@@ -4573,6 +4643,211 @@ test "RESIDUAL-07: a union and a function-only struct still compose under one na
     try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
 }
 
+/// Split one parse into a program holding only its protocols and a
+/// program holding everything else, so a protocol is admitted before a
+/// declaration that one program would otherwise collect first (structs
+/// are collected before every top-level item).
+fn collectProtocolsFirstForTest(alloc: std.mem.Allocator, source: []const u8) !Collector {
+    var parser = try Parser.init(alloc, source);
+    const program = try parser.parseProgram();
+    var protocol_items: std.ArrayListUnmanaged(ast.TopItem) = .empty;
+    var other_items: std.ArrayListUnmanaged(ast.TopItem) = .empty;
+    for (program.top_items) |item| {
+        switch (item) {
+            .protocol, .priv_protocol => try protocol_items.append(alloc, item),
+            else => try other_items.append(alloc, item),
+        }
+    }
+    const protocol_program = try alloc.create(ast.Program);
+    protocol_program.* = .{ .structs = &.{}, .top_items = protocol_items.items };
+    const other_program = try alloc.create(ast.Program);
+    other_program.* = .{ .structs = program.structs, .top_items = other_items.items };
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgramSurface(protocol_program);
+    try collector.collectProgramSurface(other_program);
+    return collector;
+}
+
+test "P1-02-A N8: a protocol cannot claim a union's type-level name" {
+    // A protocol and a type share one type-level namespace: `:: Beta`
+    // must name exactly one declaration. Before the shared claim the
+    // protocol was admitted silently and every annotation still resolved
+    // to the union, so the protocol was unreachable from any annotation.
+    const source =
+        \\pub union Beta {
+        \\  First
+        \\}
+        \\pub protocol Beta {
+        \\  fn describe(value) -> String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "protocol 'Beta' is already defined as a type") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Beta", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqualStrings("first defined here", diagnostic.related_spans[0].message);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub union Beta", 0), diagnostic.related_spans[0].span.start);
+    // The refused protocol registered nothing.
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.protocols.items.len);
+    const beta_id = collector.interner.lookupExisting("Beta").?;
+    try std.testing.expect(collector.graph.types.items[collector.graph.resolveTypeByName(beta_id).?].kind == .union_type);
+}
+
+test "P1-02-A N8: a data struct cannot claim a protocol's type-level name" {
+    const source =
+        \\pub struct Beta {
+        \\  value :: i64
+        \\}
+        \\pub protocol Beta {
+        \\  fn describe(value) -> String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectProtocolsFirstForTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "struct 'Beta' is already defined as a protocol") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Beta", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqualStrings("first defined here", diagnostic.related_spans[0].message);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Beta", 0), diagnostic.related_spans[0].span.start);
+    // The refused struct claimed nothing: no type, no struct registry entry.
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.structs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.protocols.items.len);
+}
+
+test "P1-02-A N8: a union cannot claim a protocol's type-level name" {
+    const source =
+        \\pub protocol Beta {
+        \\  fn describe(value) -> String
+        \\}
+        \\pub union Beta {
+        \\  First
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Beta' is already defined as a protocol") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub union Beta", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Beta", 0), diagnostic.related_spans[0].span.start);
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.protocols.items.len);
+}
+
+test "P1-02-A N8: a type alias and a nested opaque cannot claim a protocol's type-level name" {
+    const source =
+        \\pub protocol Beta {
+        \\  fn describe(value) -> String
+        \\}
+        \\type Beta = i64
+        \\pub struct Alpha {
+        \\  opaque Beta = String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectProtocolsFirstForTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 2), collector.errors.items.len);
+    const protocol_offset = nthOccurrenceOffset(source, "pub protocol Beta", 0);
+    for (collector.errors.items) |diagnostic| {
+        try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "type 'Beta' is already defined as a protocol") != null);
+        try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+        try std.testing.expectEqual(protocol_offset, diagnostic.related_spans[0].span.start);
+    }
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
+}
+
+test "P1-02-A N8: a dotted protocol name is claimed as one type-level name" {
+    const source =
+        \\pub struct Alpha.Beta {
+        \\  value :: i64
+        \\}
+        \\pub protocol Alpha.Beta {
+        \\  fn describe(value) -> String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectProtocolsFirstForTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "struct 'Alpha.Beta' is already defined as a protocol") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Alpha.Beta", 0), diagnostic.related_spans[0].span.start);
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
+}
+
+test "P1-02-A N8: a protocol cannot share its name with a function-only struct" {
+    // A function-only struct registers no type, but a protocol also owns
+    // the `Name.function(...)` call namespace: every call through the name
+    // is protocol dispatch, so the struct's functions would be silently
+    // unreachable (`Describe.shout("x")` reported "first argument to
+    // protocol `Describe` does not satisfy `Describe`"). Unlike a union,
+    // which owns no call namespace, a protocol cannot compose with a
+    // same-named struct of any shape.
+    const source =
+        \\pub struct Beta {
+        \\  pub fn shout(text :: String) -> String {
+        \\    text
+        \\  }
+        \\}
+        \\pub protocol Beta {
+        \\  fn describe(value) -> String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "protocol 'Beta' is already defined as a struct") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Beta", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqualStrings("first defined here", diagnostic.related_spans[0].message);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Beta", 0), diagnostic.related_spans[0].span.start);
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.protocols.items.len);
+}
+
+test "P1-02-A N8: a function-only struct cannot share its name with a protocol" {
+    const source =
+        \\pub struct Beta {
+        \\  pub fn shout(text :: String) -> String {
+        \\    text
+        \\  }
+        \\}
+        \\pub protocol Beta {
+        \\  fn describe(value) -> String
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectProtocolsFirstForTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "struct 'Beta' is already defined as a protocol") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Beta", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 1), diagnostic.related_spans.len);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub protocol Beta", 0), diagnostic.related_spans[0].span.start);
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.structs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), collector.graph.protocols.items.len);
+}
+
 test "RESIDUAL-07: a nested struct cannot replace a union's type identity" {
     // A nested struct registers its type under its bare name, exactly like
     // a nested union; it must claim that name through the same single
@@ -4634,6 +4909,30 @@ test "RESIDUAL-07 N7: an anonymous nested struct is rejected and registers no ty
     try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct {", 0), diagnostic.span.start);
     try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
     try std.testing.expect(collector.graph.resolveTypeByName(0) == null);
+}
+
+test "P1-02-A residual 7: a nested struct with a dotted name is rejected and registers no type" {
+    // A nested struct registers its type under one bare name. A dotted
+    // nested name used to register only its first segment, so
+    // `struct Foo.Bar` claimed `Foo` and a later `Foo` got a misleading
+    // "type 'Foo' already defined".
+    const source =
+        \\pub struct Alpha {
+        \\  pub struct Foo.Bar {
+        \\    x :: i64
+        \\  }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const collector = try collectForDuplicateDeclarationTest(arena.allocator(), source);
+
+    try std.testing.expectEqual(@as(usize, 1), collector.errors.items.len);
+    const diagnostic = collector.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, diagnostic.message, "nested struct 'Foo.Bar' cannot have a dotted name") != null);
+    try std.testing.expectEqual(nthOccurrenceOffset(source, "pub struct Foo.Bar", 0), diagnostic.span.start);
+    try std.testing.expectEqual(@as(usize, 0), collector.graph.types.items.len);
+    try std.testing.expect(collector.graph.resolveTypeByName(collector.interner.lookupExisting("Foo").?) == null);
 }
 
 test "RESIDUAL-07 N3: a type alias cannot replace another type alias's identity" {

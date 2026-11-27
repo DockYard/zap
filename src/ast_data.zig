@@ -44,7 +44,7 @@ const INTERPOLATION_LITERAL_FORM = "$interpolation_literal";
 /// and the type checker recognises) but in a sub-namespace the parser's
 /// `__anon_fn_{N}` never produces, so a decoded name cannot coincide with
 /// a parsed one either.
-const decoded_anonymous_function_name_prefix = "__anon_fn_quoted_";
+const decoded_anonymous_function_name_prefix = ast.anonymous_function_name_prefix ++ "quoted_";
 
 const CtValueAstDataKind = enum {
     binary_expression,

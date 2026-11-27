@@ -614,6 +614,12 @@ pub const ErrorDecl = struct {
 // Function declarations
 // ============================================================
 
+/// Prefix of every anonymous-function name the compiler mints: the
+/// parser's `__anon_fn_{N}`, desugar's per-expansion rename of it, and the
+/// macro-data decoder's `__anon_fn_quoted_{N}`. The one spelling of the
+/// compiler's anonymous-function namespace.
+pub const anonymous_function_name_prefix = "__anon_fn_";
+
 pub const FunctionDecl = struct {
     meta: NodeMeta,
     name: StringId,

@@ -1158,13 +1158,12 @@ pub const Desugarer = struct {
                 .raises = clause.raises,
             });
         }
-        return try self.create(ast.FunctionDecl, .{
-            .meta = func.meta,
-            .name = func.name,
-            .clauses = try new_clauses.toOwnedSlice(self.allocator),
-            .visibility = func.visibility,
-            .origin = func.origin,
-        });
+        // Copy the whole declaration so every field desugar does not
+        // rewrite — the macro-time name expression and provenance
+        // included — survives.
+        var desugared_decl = func.*;
+        desugared_decl.clauses = try new_clauses.toOwnedSlice(self.allocator);
+        return try self.create(ast.FunctionDecl, desugared_decl);
     }
 
     /// Desugar a function clause body, marking the tail (result)
@@ -3779,7 +3778,7 @@ pub const Desugarer = struct {
     /// fn) passes through untouched.
     fn uniquifyAnonymousFunctionDecl(self: *Desugarer, decl: *const ast.FunctionDecl) !*const ast.FunctionDecl {
         const original_name = self.interner.get(decl.name);
-        if (!std.mem.startsWith(u8, original_name, "__anon_fn_")) return decl;
+        if (!std.mem.startsWith(u8, original_name, ast.anonymous_function_name_prefix)) return decl;
         const unique_name_text = try std.fmt.allocPrint(
             self.allocator,
             "{s}__x{d}",
@@ -4255,6 +4254,30 @@ test "RESIDUAL-05 N1: rebuilding an anonymous function declaration keeps its pro
     const rewritten = try desugarer.rewriteCaptureExpr(anonymous, try interner.intern("self"), &capture_set);
     try std.testing.expect(rewritten.anonymous_function.decl != anonymous.anonymous_function.decl);
     try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, rewritten.anonymous_function.decl.origin);
+}
+
+test "P1-02-A residual 3: desugaring a function declaration keeps every field it does not rewrite" {
+    // `desugarFunctionDecl` rebuilds the declaration around its desugared
+    // clauses; the macro-time name expression must ride along like
+    // provenance does, not be dropped by a field-by-field rebuild.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var interner = ast.StringInterner.init(alloc);
+    var desugarer = Desugarer.init(alloc, &interner, null);
+
+    const anonymous = try compilerGeneratedAnonymousFunctionForTest(alloc, &interner, "__anon_fn_0");
+    const name_expression = try alloc.create(ast.Expr);
+    name_expression.* = .{ .atom_literal = .{ .meta = .{ .span = .{ .start = 0, .end = 0 } }, .value = try interner.intern("generated") } };
+    var declaration = anonymous.anonymous_function.decl.*;
+    declaration.name_expr = name_expression;
+
+    const desugared = try desugarer.desugarFunctionDecl(&declaration);
+    try std.testing.expect(desugared != &declaration);
+    try std.testing.expectEqual(@as(?*const ast.Expr, name_expression), desugared.name_expr);
+    try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, desugared.origin);
+    try std.testing.expectEqual(declaration.name, desugared.name);
+    try std.testing.expectEqual(declaration.visibility, desugared.visibility);
 }
 
 test "RESIDUAL-05 N6: the function-reference eta wrapper is compiler-generated and admitted by the final collection" {
