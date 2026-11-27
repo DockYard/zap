@@ -3068,12 +3068,15 @@ test "collect local def hoisting" {
 }
 
 test "collect struct declaration" {
+    // A data struct declares its fields directly. (The legacy anonymous
+    // nested `struct { ... }` form registered under StringId 0, which only
+    // coincided with the enclosing struct's name when that name happened
+    // to be interned first; it is now rejected — see the RESIDUAL-07 N7
+    // test.)
     const source =
         \\pub struct User {
-        \\  struct {
-        \\    name :: String
-        \\    age :: i64
-        \\  }
+        \\  name :: String
+        \\  age :: i64
         \\}
     ;
 

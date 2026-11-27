@@ -490,7 +490,9 @@ pub const TypeEntry = struct {
     params: []const ast.TypeParam,
     /// Where the admitted declaration was written: the "first defined
     /// here" location a refused duplicate claim points back at.
-    declaration_span: ast.SourceSpan,
+    /// `registerType` always records it; the zero span is the "no known
+    /// location" value for entries built directly (unit-test fixtures).
+    declaration_span: ast.SourceSpan = .{ .start = 0, .end = 0 },
     /// Type-level attributes (@doc, @deprecated, etc.)
     attributes: std.ArrayListUnmanaged(Attribute) = .empty,
 
@@ -2012,6 +2014,7 @@ test "P4J2: ScopeGraph.deinit frees owned computed values in every attribute con
         .scope_id = struct_scope,
         .kind = .{ .type_alias = &type_expr },
         .params = &.{},
+        .declaration_span = span,
     });
     try appendOwnedComputedStringAttributeForTest(allocator, &graph.types.items[0].attributes, type_attr_id, "type");
 
