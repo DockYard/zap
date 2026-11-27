@@ -124,6 +124,115 @@ pub struct SumParameterDispatchTest {
     }
   }
 
+  describe("a self-recursive function over an optional parameter runs in constant stack") {
+    test("an optional-dispatched loop recurses a million deep") {
+      assert_no_leaks {
+        assert(count_down_to_nil(maybe_number(1000000), 0) == 1000001)
+      }
+    }
+
+    test("an optional-dispatched loop over state owning a list recurses a million deep") {
+      assert_no_leaks {
+        assert(drain_tally(maybe_tally(1000000), 0) == 2000002)
+        tally = maybe_tally(1000)
+        assert(drain_tally(tally, 0) == 2002)
+        assert(drain_tally(tally, 0) == 2002)
+      }
+    }
+
+    test("an optional-dispatched loop passing a struct that owns a fresh list") {
+      assert_no_leaks {
+        assert(grow_tally(%SumParameterDispatchTest.Tally{n: 1000, items: [100, 200]}, 0) == 2002)
+        tally = %SumParameterDispatchTest.Tally{n: 50, items: [100, 200]}
+        assert(grow_tally(tally, 0) == 102)
+        assert(grow_tally(tally, 0) == 102)
+      }
+    }
+
+    test("a tail call passing a field of the borrowed payload") {
+      assert_no_leaks {
+        links = make_links(20)
+        assert(link_count(links, 0) == 20)
+        assert(link_count(links, 0) == 20)
+      }
+    }
+  }
+
+  describe("a union-dispatched argument is wrapped without leaking") {
+    test("a self-call passing a field of the borrowed payload") {
+      assert_no_leaks {
+        assert(last_twig(make_fork()) == 2)
+        fork = make_fork()
+        assert(last_twig(fork) == 2)
+        assert(last_twig(fork) == 2)
+      }
+    }
+
+    test("the same value passed to repeated calls") {
+      assert_no_leaks {
+        bag = make_bag(3)
+        assert(stock(bag) == 3)
+        assert(stock(bag) == 3)
+        assert(stock(bag) == 3)
+      }
+    }
+
+    test("a value forwarded by a function that borrows it") {
+      assert_no_leaks {
+        assert(forward_stock(make_bag(2)) == 2)
+        bag = make_bag(3)
+        assert(forward_stock(bag) == 3)
+        assert(forward_stock(bag) == 3)
+      }
+    }
+
+    test("a value passed to a function of another struct") {
+      assert_no_leaks {
+        assert(SumParameterDispatchTest.Pantry.stock(make_bag(2)) == 2)
+        assert(SumParameterDispatchTest.Pantry.stock(make_shelf()) == 20)
+        bag = make_bag(4)
+        assert(SumParameterDispatchTest.Pantry.stock(bag) == 4)
+        assert(SumParameterDispatchTest.Pantry.restock(bag) == 5)
+      }
+    }
+
+    test("a self-recursive tree walk") {
+      assert_no_leaks {
+        assert(tree_items(make_fork()) == 6)
+        fork = make_fork()
+        assert(tree_items(fork) == 6)
+        assert(tree_items(fork) == 6)
+      }
+    }
+
+    test("a trivial variant beside a managed one") {
+      assert_no_leaks {
+        assert(heft(%SumParameterDispatchTest.Leaf{weight: 4}) == 4)
+        assert(heft(make_bag(3)) == 3)
+        bag = make_bag(2)
+        assert(heft(bag) == 2)
+        assert(heft(bag) == 2)
+      }
+    }
+
+    test("a function reference") {
+      assert_no_leaks {
+        assert(&heft/1(%SumParameterDispatchTest.Leaf{weight: 4}) == 4)
+        assert(&heft/1(make_bag(3)) == 3)
+        assert(apply_to_leaf(&heft/1, %SumParameterDispatchTest.Leaf{weight: 5}) == 5)
+      }
+    }
+  }
+
+  describe("groups of one name at different arities") {
+    test("each dispatches over its own union") {
+      assert(measure(%SumParameterDispatchTest.Leaf{weight: 2}) == 2)
+      assert(measure(%SumParameterDispatchTest.Node{value: 3}) == 30)
+      assert(measure(%SumParameterDispatchTest.Leaf{weight: 2}, 5) == 10)
+      assert(measure(make_bag(3), 5) == 15)
+    }
+  }
+
   fn maybe_number(value :: i64) -> i64 | nil {
     value
   }
@@ -326,5 +435,133 @@ pub struct SumParameterDispatchTest {
     ~> {
       _ -> -1
     }
+  }
+
+  fn forward_stock(bag :: SumParameterDispatchTest.Bag) -> i64 {
+    stock(bag)
+  }
+
+  fn predecessor(0 :: i64) -> i64 | nil {
+    nil
+  }
+
+  fn predecessor(value :: i64) -> i64 | nil {
+    value - 1
+  }
+
+  fn count_down_to_nil(nil, steps :: i64) -> i64 {
+    steps
+  }
+
+  fn count_down_to_nil(value :: i64, steps :: i64) -> i64 {
+    count_down_to_nil(predecessor(value), steps + 1)
+  }
+
+  fn maybe_tally(count :: i64) -> SumParameterDispatchTest.Tally | nil {
+    %SumParameterDispatchTest.Tally{n: count, items: make_items(2)}
+  }
+
+  fn shrink_tally(tally :: SumParameterDispatchTest.Tally) -> SumParameterDispatchTest.Tally | nil if tally.n > 0 {
+    %SumParameterDispatchTest.Tally{n: tally.n - 1, items: tally.items}
+  }
+
+  fn shrink_tally(_tally :: SumParameterDispatchTest.Tally) -> SumParameterDispatchTest.Tally | nil {
+    nil
+  }
+
+  fn drain_tally(nil, steps :: i64) -> i64 {
+    steps
+  }
+
+  fn drain_tally(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 {
+    drain_tally(shrink_tally(tally), steps + List.length(tally.items))
+  }
+
+  fn grow_tally(nil, steps :: i64) -> i64 {
+    steps
+  }
+
+  fn grow_tally(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 if tally.n > 0 {
+    grow_tally(%SumParameterDispatchTest.Tally{n: tally.n - 1, items: [tally.n | tally.items]}, steps + 1)
+  }
+
+  fn grow_tally(tally :: SumParameterDispatchTest.Tally, steps :: i64) -> i64 {
+    steps + List.length(tally.items)
+  }
+
+  fn make_twig(count :: i64) -> SumParameterDispatchTest.Twig {
+    %SumParameterDispatchTest.Twig{items: make_items(count)}
+  }
+
+  fn make_fork() -> SumParameterDispatchTest.Fork {
+    %SumParameterDispatchTest.Fork{left: make_twig(1), right: make_twig(2), items: make_items(3)}
+  }
+
+  # Each union-dispatched group below has a guarded or patterned clause: a
+  # group whose clauses differ only in their parameter types resolves each
+  # call to one clause statically and never dispatches on a union.
+
+  fn last_twig(fork :: SumParameterDispatchTest.Fork) -> i64 if List.length(fork.items) > 0 {
+    last_twig(fork.right)
+  }
+
+  fn last_twig(fork :: SumParameterDispatchTest.Fork) -> i64 {
+    last_twig(fork.left)
+  }
+
+  fn last_twig(twig :: SumParameterDispatchTest.Twig) -> i64 {
+    List.length(twig.items)
+  }
+
+  fn tree_items(fork :: SumParameterDispatchTest.Fork) -> i64 {
+    tree_items(fork.left) + tree_items(fork.right) + List.length(fork.items)
+  }
+
+  fn tree_items(%SumParameterDispatchTest.Twig{items: []} :: SumParameterDispatchTest.Twig) -> i64 {
+    0
+  }
+
+  fn tree_items(twig :: SumParameterDispatchTest.Twig) -> i64 {
+    List.length(twig.items)
+  }
+
+  fn heft(%SumParameterDispatchTest.Leaf{weight: 0} :: SumParameterDispatchTest.Leaf) -> i64 {
+    0
+  }
+
+  fn heft(leaf :: SumParameterDispatchTest.Leaf) -> i64 {
+    leaf.weight
+  }
+
+  fn heft(bag :: SumParameterDispatchTest.Bag) -> i64 {
+    List.length(bag.items)
+  }
+
+  fn apply_to_leaf(weigh :: fn(SumParameterDispatchTest.Leaf) -> i64, leaf :: SumParameterDispatchTest.Leaf) -> i64 {
+    weigh(leaf)
+  }
+
+  fn measure(%SumParameterDispatchTest.Leaf{weight: 0} :: SumParameterDispatchTest.Leaf) -> i64 {
+    -1
+  }
+
+  fn measure(leaf :: SumParameterDispatchTest.Leaf) -> i64 {
+    leaf.weight
+  }
+
+  fn measure(node :: SumParameterDispatchTest.Node) -> i64 {
+    node.value * 10
+  }
+
+  fn measure(%SumParameterDispatchTest.Leaf{weight: 0} :: SumParameterDispatchTest.Leaf, _scale :: i64) -> i64 {
+    -1
+  }
+
+  fn measure(leaf :: SumParameterDispatchTest.Leaf, scale :: i64) -> i64 {
+    leaf.weight * scale
+  }
+
+  fn measure(bag :: SumParameterDispatchTest.Bag, scale :: i64) -> i64 {
+    List.length(bag.items) * scale
   }
 }

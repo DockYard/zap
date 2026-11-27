@@ -432,7 +432,6 @@ fn maxUnionSwitchLocal(us: ir.UnionSwitch) ir.LocalId {
     var max_local = @max(us.dest, us.scrutinee);
     for (us.cases) |case| {
         for (case.body_instrs) |instr| max_local = @max(max_local, maxLocalInInstruction(instr));
-        if (case.return_value) |value| max_local = @max(max_local, value);
     }
     if (us.has_else) {
         for (us.else_instrs) |instr| max_local = @max(max_local, maxLocalInInstruction(instr));
@@ -445,7 +444,6 @@ fn maxUnionSwitchReturnLocal(usr: ir.UnionSwitchReturn) ir.LocalId {
     var max_local: ir.LocalId = 0;
     for (usr.cases) |case| {
         for (case.body_instrs) |instr| max_local = @max(max_local, maxLocalInInstruction(instr));
-        if (case.return_value) |value| max_local = @max(max_local, value);
     }
     return max_local;
 }
@@ -464,9 +462,7 @@ fn maxTryCallNamedLocal(tcn: ir.TryCallNamed) ir.LocalId {
 fn maxOptionalDispatchLocal(od: ir.OptionalDispatch) ir.LocalId {
     var max_local: ir.LocalId = 0;
     for (od.nil_instrs) |instr| max_local = @max(max_local, maxLocalInInstruction(instr));
-    if (od.nil_result) |value| max_local = @max(max_local, value);
     for (od.struct_instrs) |instr| max_local = @max(max_local, maxLocalInInstruction(instr));
-    if (od.struct_result) |value| max_local = @max(max_local, value);
     return max_local;
 }
 

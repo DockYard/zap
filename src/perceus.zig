@@ -1193,16 +1193,9 @@ pub const PerceusAnalyzer = struct {
                 //     non-recursive struct optionals the payload is
                 //     a value, not a `*const T` Arc pointer, and
                 //     `releaseAny` would reject it at comptime.
-                //   * The function returns the payload itself
-                //     (`struct_result` is the payload local): ownership
-                //     transfers to the caller, and a release here
-                //     would free what the caller still owns.
                 if (od.scrutinee_param >= func.params.len) return;
                 const param_type = func.params[od.scrutinee_param].type_expr;
                 if (!self.paramTypeRequiresArcDrop(param_type)) return;
-                if (od.struct_result) |sr| {
-                    if (sr == decon.scrutinee) return;
-                }
                 const destructive = try self.isDestructiveOptionalDispatch(&od, func);
                 if (destructive) {
                     try self.destructive_funcs.put(self.allocator, func.id, od.scrutinee_param);
@@ -2020,7 +2013,7 @@ const DestructiveOptionalDispatchFixture = struct {
     params: [1]ir.Param,
     tree_fields: [1]ir.StructFieldDef,
     type_defs: [1]ir.TypeDef,
-    struct_instrs: [3]ir.Instruction,
+    struct_instrs: [4]ir.Instruction,
     optional_dispatch: ir.OptionalDispatch,
     block_instrs: [1]ir.Instruction,
     blocks: [1]ir.Block,
@@ -2051,13 +2044,12 @@ const DestructiveOptionalDispatchFixture = struct {
             .{ .param_get = .{ .dest = 1, .index = 0 } },
             .{ .field_get = .{ .dest = 2, .object = 1, .field = "left" } },
             .{ .call_named = .{ .dest = 3, .name = "consume_tree", .args = &.{2}, .arg_modes = &.{} } },
+            .{ .ret = .{ .value = 3 } },
         };
         self.optional_dispatch = .{
             .scrutinee_param = 0,
             .nil_instrs = &.{},
-            .nil_result = null,
             .struct_instrs = &self.struct_instrs,
-            .struct_result = 3,
         };
         self.block_instrs = .{
             .{ .optional_dispatch = self.optional_dispatch },

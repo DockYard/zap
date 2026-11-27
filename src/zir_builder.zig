@@ -12567,7 +12567,7 @@ pub const ZirDriver = struct {
     /// variant payload, and emits the case body with the switched parameter
     /// narrowed to that payload (`narrowed_param`): the case's `param_get`
     /// of it reads the variant's struct. Each case body ends in a
-    /// terminator; a case naming a `return_value` returns it.
+    /// terminator.
     fn emitUnionSwitchReturn(self: *ZirDriver, usr: ir.UnionSwitchReturn) BuildError!void {
         const scrutinee_ref = try self.refForParamIndex(usr.scrutinee_param);
         const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
@@ -12628,16 +12628,6 @@ pub const ZirDriver = struct {
                 defer self.narrowed_param = saved_narrowed_param;
 
                 for (case.body_instrs) |bi| try self.emitInstruction(bi);
-                // A case whose body already ends in a no-return terminator
-                // must NOT get a trailing `ret` after the hard exit.
-                if (case.return_value) |rv| {
-                    if (!instructionsEndNoReturn(case.body_instrs)) {
-                        const ref = try self.refForLocal(rv);
-                        if (zir_builder_emit_ret(self.handle, ref) != 0) {
-                            return error.EmitFailed;
-                        }
-                    }
-                }
             }
             var case_len: u32 = 0;
             const case_ptr = self.endCapture(&case_len);
@@ -12677,13 +12667,12 @@ pub const ZirDriver = struct {
     }
 
     /// Emit a `f(nil) / f(t :: T)` optional dispatcher as
-    /// `if (param == null) { nil_body; ret nil } else { unwrap; struct_body; ret struct }`.
+    /// `if (param == null) { nil_body } else { unwrap; struct_body }`.
     /// While emitting the struct branch the optional parameter is narrowed
     /// to the unwrapped payload (`narrowed_param`), so any
     /// `param_get(scrutinee_param)` inside the struct body -- the branch's
     /// own parameter local included -- reads the `T` value, not the `?T`
-    /// storage. Each branch's body ends in a terminator; a branch naming a
-    /// result returns it.
+    /// storage. Each branch's body ends in a terminator.
     fn emitOptionalDispatch(self: *ZirDriver, od: ir.OptionalDispatch) BuildError!void {
         if (od.scrutinee_param >= self.param_refs.items.len) return error.EmitFailed;
         // Loopification: scrutinise the per-iteration slot load, not
@@ -12696,7 +12685,7 @@ pub const ZirDriver = struct {
         const is_non_null = zir_builder_emit_is_non_null(self.handle, scrutinee_ref);
         if (is_non_null == error_ref) return error.EmitFailed;
 
-        // then-branch: unwrap, narrow the param, emit struct body, ret.
+        // then-branch: unwrap, narrow the param, emit struct body.
         try self.beginCapture();
         var then_capture_open = true;
         errdefer if (then_capture_open) self.discardCapture();
@@ -12710,14 +12699,6 @@ pub const ZirDriver = struct {
             defer self.narrowed_param = saved_narrowed_param;
 
             for (od.struct_instrs) |bi| try self.emitInstruction(bi);
-            if (od.struct_result) |sr| {
-                if (!instructionsEndNoReturn(od.struct_instrs)) {
-                    const ret_ref = try self.refForLocal(sr);
-                    if (zir_builder_emit_ret(self.handle, ret_ref) != 0) {
-                        return error.EmitFailed;
-                    }
-                }
-            }
         }
         var then_len: u32 = 0;
         const then_ptr = self.endCapture(&then_len);
@@ -12726,20 +12707,12 @@ pub const ZirDriver = struct {
         defer self.allocator.free(then_insts);
         @memcpy(then_insts, then_ptr[0..then_len]);
 
-        // else-branch: emit nil body, ret.
+        // else-branch: emit nil body.
         try self.beginCapture();
         var else_capture_open = true;
         errdefer if (else_capture_open) self.discardCapture();
 
         for (od.nil_instrs) |bi| try self.emitInstruction(bi);
-        if (od.nil_result) |nr| {
-            if (!instructionsEndNoReturn(od.nil_instrs)) {
-                const ret_ref = try self.refForLocal(nr);
-                if (zir_builder_emit_ret(self.handle, ret_ref) != 0) {
-                    return error.EmitFailed;
-                }
-            }
-        }
         var else_len: u32 = 0;
         const else_ptr = self.endCapture(&else_len);
         else_capture_open = false;
@@ -12831,7 +12804,7 @@ pub const ZirDriver = struct {
 
             const prong = try self.emitSwitchProngBody(
                 case.body_instrs,
-                case.return_value,
+                null,
                 &all_body_insts,
             );
             try body_lens.append(self.allocator, prong.body_len);

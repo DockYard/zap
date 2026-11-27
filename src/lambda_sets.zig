@@ -730,27 +730,8 @@ pub const LambdaSetAnalyzer = struct {
                     }
                 }
             },
-            .union_switch_return => |usr| {
-                for (usr.cases) |c| {
-                    if (c.return_value) |rv| {
-                        if (rv == changed_local) {
-                            try self.propagateReturn(func_id, rv);
-                        }
-                    }
-                }
-            },
-            .optional_dispatch => |od| {
-                if (od.nil_result) |nr| {
-                    if (nr == changed_local) {
-                        try self.propagateReturn(func_id, nr);
-                    }
-                }
-                if (od.struct_result) |sr| {
-                    if (sr == changed_local) {
-                        try self.propagateReturn(func_id, sr);
-                    }
-                }
-            },
+            // A `union_switch_return` case or `optional_dispatch` branch
+            // returns through its own `ret`s, propagated where they stand.
 
             // escape--01: value-aliasing opcodes forward a closure value to a
             // new local. A closure flowing through any of these must carry its

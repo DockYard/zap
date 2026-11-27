@@ -2336,7 +2336,6 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
                     hasher.update(std.mem.asBytes(&binding.local_index));
                 }
                 for (case.body_instrs) |nested| hashInstruction(hasher, nested);
-                if (case.return_value) |rv| hasher.update(std.mem.asBytes(&rv));
             }
         },
         .union_switch => |v| {
@@ -2349,7 +2348,6 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
                     hasher.update(std.mem.asBytes(&binding.local_index));
                 }
                 for (case.body_instrs) |nested| hashInstruction(hasher, nested);
-                if (case.return_value) |rv| hasher.update(std.mem.asBytes(&rv));
             }
             // The catch-all `_` prong is part of the instruction's identity:
             // two union_switches differing only in `else_instrs`/`else_result`
@@ -2362,9 +2360,7 @@ fn hashInstruction(hasher: *std.hash.Wyhash, instr: ir.Instruction) void {
         .optional_dispatch => |v| {
             hasher.update(std.mem.asBytes(&v.scrutinee_param));
             for (v.nil_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.nil_result) |nr| hasher.update(std.mem.asBytes(&nr));
             for (v.struct_instrs) |nested| hashInstruction(hasher, nested);
-            if (v.struct_result) |sr| hasher.update(std.mem.asBytes(&sr));
         },
         .match_atom => |v| {
             hasher.update(std.mem.asBytes(&v.dest));
@@ -4287,14 +4283,14 @@ pub const Interpreter = struct {
             else => false,
         };
 
-        if (is_nil) return self.execDispatchBranch(od.nil_instrs, od.nil_result, frame);
+        if (is_nil) return self.execDispatchBranch(od.nil_instrs, frame);
 
         // The payload branch reads the parameter as the unwrapped payload.
         const payload = switch (scrutinee) {
             .optional => |opt| if (opt.value) |p| p.* else CtValue.nil,
             else => scrutinee,
         };
-        return self.execNarrowedDispatchBranch(od.scrutinee_param, payload, od.struct_instrs, od.struct_result, frame);
+        return self.execNarrowedDispatchBranch(od.scrutinee_param, payload, od.struct_instrs, frame);
     }
 
     fn execUnionSwitchReturn(self: *Interpreter, usr: ir.UnionSwitchReturn, frame: *Frame) CtfeInterpretError!ExecResult {
@@ -4312,7 +4308,7 @@ pub const Interpreter = struct {
         };
         for (usr.cases) |case| {
             if (!std.mem.eql(u8, case.variant_name, selected.tag)) continue;
-            return self.execNarrowedDispatchBranch(usr.scrutinee_param, selected.payload, case.body_instrs, case.return_value, frame);
+            return self.execNarrowedDispatchBranch(usr.scrutinee_param, selected.payload, case.body_instrs, frame);
         }
         try self.emitError(.match_failure, "no matching union variant");
         return error.CtfeFailure;
@@ -4325,21 +4321,20 @@ pub const Interpreter = struct {
         param_index: u32,
         payload: CtValue,
         instrs: []const ir.Instruction,
-        result_local: ?ir.LocalId,
         frame: *Frame,
     ) CtfeInterpretError!ExecResult {
         const saved_narrowed_param = frame.narrowed_param;
         frame.narrowed_param = .{ .index = param_index, .value = payload };
         defer frame.narrowed_param = saved_narrowed_param;
-        return self.execDispatchBranch(instrs, result_local, frame);
+        return self.execDispatchBranch(instrs, frame);
     }
 
-    /// Run a dispatch branch's instructions; a branch that falls through
-    /// returns `result_local` (void when null).
+    /// Run a dispatch branch's instructions. A branch ends in a terminator
+    /// -- a clause's `ret` or `tail_call`, or the clause no-match -- so
+    /// one that runs off its end is malformed IR.
     fn execDispatchBranch(
         self: *Interpreter,
         instrs: []const ir.Instruction,
-        result_local: ?ir.LocalId,
         frame: *Frame,
     ) CtfeInterpretError!ExecResult {
         for (instrs, 0..) |instr, idx| {
@@ -4352,7 +4347,31 @@ pub const Interpreter = struct {
                 .jumped => |target| return .{ .jumped = target },
             }
         }
-        return .{ .returned = if (result_local) |rl| try self.readLocal(frame, rl) else .void };
+        try self.emitError(.type_error, "sum-parameter dispatch branch ends without a terminator");
+        return error.CtfeFailure;
+    }
+
+    /// How a `union_switch` prong ended: with the value its terminal
+    /// `case_break` yields to the switch's `dest`, or by leaving the
+    /// function (a `ret` or a jump) with `exit`.
+    const UnionSwitchProngOutcome = union(enum) {
+        value: CtValue,
+        exit: ExecResult,
+    };
+
+    /// Run one `union_switch` prong's body.
+    fn execUnionSwitchProng(self: *Interpreter, instrs: []const ir.Instruction, frame: *Frame) CtfeInterpretError!UnionSwitchProngOutcome {
+        for (instrs, 0..) |instr, idx| {
+            self.setCurrentInstructionIndex(idx);
+            const r = try self.execOneInstruction(instr, frame);
+            switch (r) {
+                .returned => |v| return .{ .exit = .{ .returned = v } },
+                .continued => {},
+                .broke => |v| return .{ .value = v orelse .void },
+                .jumped => |target| return .{ .exit = .{ .jumped = target } },
+            }
+        }
+        return .{ .value = .void };
     }
 
     fn execUnionSwitch(self: *Interpreter, us: ir.UnionSwitch, frame: *Frame) CtfeInterpretError!ExecResult {
@@ -4376,19 +4395,12 @@ pub const Interpreter = struct {
                                 else => frame.setLocal(binding.local_index, payload_struct),
                             }
                         }
-                        // Execute body
-                        for (case.body_instrs, 0..) |instr, idx| {
-                            self.setCurrentInstructionIndex(idx);
-                            const r = try self.execOneInstruction(instr, frame);
-                            switch (r) {
-                                .returned => |v| return .{ .returned = v },
-                                .continued => {},
-                                .broke => {},
-                                .jumped => |target| return .{ .jumped = target },
-                            }
-                        }
-                        const result = if (case.return_value) |rv| try self.readLocal(frame, rv) else .void;
-                        frame.setLocal(us.dest, result);
+                        // Execute body; its terminal `case_break` carries
+                        // the prong's value.
+                        frame.setLocal(us.dest, switch (try self.execUnionSwitchProng(case.body_instrs, frame)) {
+                            .value => |value| value,
+                            .exit => |exit| return exit,
+                        });
                         return .continued;
                     }
                 }
@@ -4415,18 +4427,10 @@ pub const Interpreter = struct {
                                 }
                             }
                         }
-                        for (case.body_instrs, 0..) |instr, idx| {
-                            self.setCurrentInstructionIndex(idx);
-                            const r = try self.execOneInstruction(instr, frame);
-                            switch (r) {
-                                .returned => |v| return .{ .returned = v },
-                                .continued => {},
-                                .broke => {},
-                                .jumped => |target| return .{ .jumped = target },
-                            }
-                        }
-                        const result = if (case.return_value) |rv| try self.readLocal(frame, rv) else .void;
-                        frame.setLocal(us.dest, result);
+                        frame.setLocal(us.dest, switch (try self.execUnionSwitchProng(case.body_instrs, frame)) {
+                            .value => |value| value,
+                            .exit => |exit| return exit,
+                        });
                         return .continued;
                     }
                 }
@@ -15555,12 +15559,12 @@ test "GAP-P1-05: comptime union_switch falls into else_instrs on no match" {
     //   ret %2
     const case_body = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 3, .value = 1 } },
+        .{ .case_break = .{ .value = 3 } },
     };
     const cases = [_]ir.UnionCase{.{
         .variant_name = "VariantA",
         .field_bindings = &.{},
         .body_instrs = &case_body,
-        .return_value = 3,
     }};
     const else_instrs = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 4, .value = 999 } },
@@ -15605,6 +15609,66 @@ test "GAP-P1-05: comptime union_switch falls into else_instrs on no match" {
 
     const result = try interp.evalFunction(0, &.{});
     try testing.expectEqual(@as(i64, 999), result.int);
+}
+
+test "comptime union_switch yields the matched prong's case_break value" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // fn pick():
+    //   %0 = const_int 7
+    //   %1 = union_init MyUnion.VariantA(%0)
+    //   union_switch %1 {
+    //     case VariantA -> { %3 = const_int 1; case_break %3 }
+    //   } -> %2
+    //   ret %2
+    const case_body = [_]ir.Instruction{
+        .{ .const_int = .{ .dest = 3, .value = 1 } },
+        .{ .case_break = .{ .value = 3 } },
+    };
+    const cases = [_]ir.UnionCase{.{
+        .variant_name = "VariantA",
+        .field_bindings = &.{},
+        .body_instrs = &case_body,
+    }};
+
+    const func = ir.Function{
+        .id = 0,
+        .name = "pick",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .i64,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .const_int = .{ .dest = 0, .value = 7 } },
+                .{ .union_init = .{
+                    .dest = 1,
+                    .union_type = "MyUnion",
+                    .variant_name = "VariantA",
+                    .value = 0,
+                } },
+                .{ .union_switch = .{
+                    .dest = 2,
+                    .scrutinee = 1,
+                    .cases = &cases,
+                } },
+                .{ .ret = .{ .value = 2 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 4,
+    };
+    const functions = [_]ir.Function{func};
+    const program = makeTestProgram(&functions);
+    var interp = try Interpreter.init(alloc, &program);
+    defer interp.deinit();
+
+    const result = try interp.evalFunction(0, &.{});
+    try testing.expectEqual(@as(i64, 1), result.int);
 }
 
 fn makeBinaryIntegerReadFunctionForTest(
@@ -19695,8 +19759,7 @@ test "GAP-P1-06: union_switch hash distinguishes else_instrs" {
     const shared_case = [_]ir.UnionCase{.{
         .variant_name = "SomeVariant",
         .field_bindings = &.{},
-        .body_instrs = &.{.{ .const_int = .{ .dest = 5, .value = 1 } }},
-        .return_value = 5,
+        .body_instrs = &.{ .{ .const_int = .{ .dest = 5, .value = 1 } }, .{ .case_break = .{ .value = 5 } } },
     }};
 
     const else_a = [_]ir.Instruction{.{ .const_int = .{ .dest = 6, .value = 100 } }};

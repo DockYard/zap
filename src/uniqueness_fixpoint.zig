@@ -974,10 +974,9 @@ const FlowWalker = struct {
                 }
             },
             // -----------------------------------------------------
-            // Phase 2.6.1 — `switch_return` / `union_switch_return` /
-            // `optional_dispatch` are return-equivalent: every arm's
-            // `return_value` (or `default_result` / arm-result) lowers
-            // to an implicit `ret` at codegen. Trigger the existing
+            // Phase 2.6.1 — `switch_return` is return-equivalent: every
+            // arm's `return_value` (or `default_result`) lowers to an
+            // implicit `ret` at codegen. Trigger the existing
             // `classifyReturnValue` on each so the per-arm tuple_init
             // contributions roll up into the function's
             // `return_components` table. Without this hop, multi-clause
@@ -1011,18 +1010,16 @@ const FlowWalker = struct {
                 var case_index = us.cases.len;
                 while (case_index > 0) {
                     case_index -= 1;
-                    const case = us.cases[case_index];
-                    try self.pushMergeArmResultFrame(stack, us.dest, case.return_value);
-                    try self.pushStreamFrame(stack, case.body_instrs);
+                    try self.pushStreamFrame(stack, us.cases[case_index].body_instrs);
                 }
             },
+            // A `union_switch_return` case or `optional_dispatch` branch
+            // returns through its own `ret`s, classified where they stand.
             .union_switch_return => |usr| {
                 var case_index = usr.cases.len;
                 while (case_index > 0) {
                     case_index -= 1;
-                    const case = usr.cases[case_index];
-                    try self.pushClassifyReturnFrame(stack, case.return_value);
-                    try self.pushStreamFrame(stack, case.body_instrs);
+                    try self.pushStreamFrame(stack, usr.cases[case_index].body_instrs);
                 }
             },
             .try_call_named => |tcn| {
@@ -1035,9 +1032,7 @@ const FlowWalker = struct {
                 try self.pushStreamFrame(stack, gb.body);
             },
             .optional_dispatch => |od| {
-                try self.pushClassifyReturnFrame(stack, od.struct_result);
                 try self.pushStreamFrame(stack, od.struct_instrs);
-                try self.pushClassifyReturnFrame(stack, od.nil_result);
                 try self.pushStreamFrame(stack, od.nil_instrs);
             },
             else => {},

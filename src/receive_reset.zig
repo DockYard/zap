@@ -1365,7 +1365,6 @@ const Rebuilder = struct {
                 .variant_name = case.variant_name,
                 .field_bindings = case.field_bindings,
                 .body_instrs = try self.rebuildStream(case.body_instrs),
-                .return_value = case.return_value,
             };
         }
         return rebuilt;
@@ -1850,7 +1849,6 @@ test "a receive inside a union_switch else prong is proven and instrumented with
         .variant_name = "Ping",
         .field_bindings = &.{},
         .body_instrs = &.{},
-        .return_value = null,
     };
     const server_instructions = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 0, .value = 0 } },

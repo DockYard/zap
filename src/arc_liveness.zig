@@ -261,10 +261,13 @@ pub const ArcOwnership = struct {
     ///      caller, so the tail_call instruction is functionally a
     ///      return; the live-before set captures locals that need
     ///      to be released before the tail jump)
-    ///   - `.switch_return` and `.union_switch_return` (each arm body
-    ///     ends with an implicit return; the live-before set at the
-    ///     parent terminator's id captures the union of arm uses
-    ///     plus anything else still live at the switch)
+    ///   - `.switch_return` (each arm body may end with an implicit
+    ///     return; the live-before set at the parent terminator's id
+    ///     captures the union of arm uses plus anything else still
+    ///     live at the switch)
+    ///   - `.union_switch_return` (every case ends in its own
+    ///     terminator, recorded where it stands; the parent's set is
+    ///     the union of the cases' uses)
     ///
     /// Pure side-table: this map is read by future passes; the
     /// dataflow that populates it does not mutate the IR.
@@ -303,9 +306,8 @@ pub const ArcOwnership = struct {
     owned_at_ret: std.AutoHashMapUnmanaged(InstructionId, ArcLocalSet) = .empty,
 
     /// Owned locals at an implicit return edge inside a multi-arm
-    /// return terminator. `switch_return` and `union_switch_return`
-    /// arm bodies do not contain a real `.ret`; the parent terminator
-    /// records the return value. A parent-level `owned_at_ret`
+    /// return terminator. A `switch_return` arm body need not contain
+    /// a real `.ret`; the parent terminator records the return value. A parent-level `owned_at_ret`
     /// snapshot is therefore only a fallback seed and must not be
     /// released before the selected arm executes. This table gives
     /// drop insertion the arm-local state after the arm body has run
@@ -541,12 +543,12 @@ const ParentLink = union(enum) {
     try_success: InstructionId,
     guard_body: InstructionId,
     /// `optional_dispatch.nil_instrs` — body of the synthetic
-    /// `if (param == null) { ... }` branch. Each instruction inside
-    /// is followed by a synthetic `ret nil_result` at ZIR emission;
-    /// any explicit IR terminator inside the body (tail_call,
-    /// switch_return, cond_return, ...) is a return-equivalent site
-    /// that needs scope-exit drops just like terminators in any
-    /// other return arm. (Phase D, Phase 6 redux plan §3.D.)
+    /// `if (param == null) { ... }` branch, a decision tree over the
+    /// nil clauses ending in a terminator. Every IR terminator inside
+    /// the body (ret, tail_call, match_error_return, ...) is a
+    /// return-equivalent site that needs scope-exit drops just like
+    /// terminators in any other return arm. (Phase D, Phase 6 redux
+    /// plan §3.D.)
     optional_dispatch_nil: InstructionId,
     /// `optional_dispatch.struct_instrs` — body of the synthetic
     /// payload branch, whose `param_get` of the dispatched parameter reads
@@ -1414,24 +1416,13 @@ const Analyzer = struct {
                 defer body_in.deinit(self.allocator);
             },
             .optional_dispatch => |od| {
-                // Phase D (Phase 6 redux plan §3.D): each arm body is
-                // followed by a synthetic `ret nil_result` /
-                // `ret struct_result` constructed at ZIR emission, so
-                // control leaves the function at the end of each arm
-                // body — exactly the same shape as `switch_return`
-                // arms. The enclosing `live_after` for both arm bodies
-                // is therefore the empty set: nothing is live past the
-                // implicit return.
-                //
-                // Note that this preserves the parent-level `applyUses`
-                // accounting for `nil_result` / `struct_result` (see
-                // `collectUses` for `optional_dispatch`): those locals
-                // are defined inside the arm bodies and consumed by
-                // the parent instruction, but the synthetic return is
-                // structurally outside the arm body's instruction
-                // stream — so the arm's own live-after at the body's
-                // last instruction is empty, matching the
-                // ret-equivalent shape.
+                // Each branch is a decision tree over its clauses that
+                // ends in a terminator -- a clause's `ret` or
+                // `tail_call`, or the clause no-match -- so control
+                // leaves the function from inside the branch, exactly
+                // as from a `union_switch_return` case. The enclosing
+                // `live_after` for both branches is therefore the empty
+                // set: nothing is live past the dispatch.
                 var empty = try LiveSet.init(self.allocator, @intCast(self.arc_locals.items.len));
                 defer empty.deinit(self.allocator);
                 var nil_in = try self.processStream(od.nil_instrs, &empty);
@@ -1916,19 +1907,6 @@ const Analyzer = struct {
                     }
                 }
             },
-            .union_switch_return => |usr| {
-                // Same discipline as `.switch_return` above — per-arm
-                // return values are arm-local and transfer directly
-                // to the caller's return slot. `union_switch_return`
-                // has no default arm in the IR shape.
-                for (usr.cases) |case| {
-                    if (case.return_value) |v| {
-                        if (v == last_use_local and self.canElideReturnSource(v)) {
-                            try ownership.return_source_locals.put(self.allocator, last_use_local, {});
-                        }
-                    }
-                }
-            },
             else => {},
         }
     }
@@ -2001,8 +1979,8 @@ const Analyzer = struct {
 
     /// Phase-5 prep: when a `ret v` returns a local that is itself
     /// the dest of an aggregating control-flow construct (if_expr,
-    /// case_block, switch_literal, switch_return, union_switch,
-    /// union_switch_return), the *underlying* arm-result locals are
+    /// case_block, switch_literal, switch_return, union_switch), the
+    /// *underlying* arm-result locals are
     /// also return sources. The drop-list filter at function
     /// epilogue must exclude them, otherwise it would release a
     /// value whose ownership has flowed to the caller's return slot.
@@ -2114,12 +2092,11 @@ const Analyzer = struct {
             // Snapshot at ret-equivalent terminators. Note that for
             // multi-arm terminators (switch_return, union_switch_return)
             // each arm is recursed into via `forwardOwnsChildren` and
-            // their per-terminator snapshots are taken inside the arm's
-            // body's terminator (the implicit ret at the arm's tail).
-            // The parent terminator's snapshot still records the
-            // `owns` at the join point, which `arc_drop_insertion`
-            // uses as a fallback when an arm has no explicit
-            // terminator.
+            // the snapshots for an arm's own terminators are taken
+            // inside it. The parent terminator's snapshot still records
+            // the `owns` at the join point, which `arc_drop_insertion`
+            // uses as a fallback when a `switch_return` arm has no
+            // explicit terminator (its implicit ret at the arm's tail).
             if (isReturnEquivalentTerminator(instr.*)) {
                 try self.snapshotOwnedAtRet(ownership, id, owns);
             }
@@ -2256,7 +2233,6 @@ const Analyzer = struct {
                     var arm_consumed = try consumed_owned_param_slots.clone(self.allocator);
                     defer arm_consumed.deinit(self.allocator);
                     try self.forwardOwnsStream(case.body_instrs, &arm_owns, &arm_consumed, ownership);
-                    self.applyAggregateResultTransfer(case.return_value, us.dest, &arm_owns);
                     self.normalizeAggregateExitOwns(&arm_owns, &entry_owns, us.dest);
                     if (!has_join) {
                         join.copyFrom(&arm_owns);
@@ -2298,21 +2274,14 @@ const Analyzer = struct {
                 }
             },
             .union_switch_return => |usr| {
-                for (usr.cases, 0..) |case, arm_index| {
+                // Every case ends in its own terminator, which snapshots
+                // the case's `owns` where it stands.
+                for (usr.cases) |case| {
                     var arm_owns = try owns.clone(self.allocator);
                     defer arm_owns.deinit(self.allocator);
                     var arm_consumed = try consumed_owned_param_slots.clone(self.allocator);
                     defer arm_consumed.deinit(self.allocator);
                     try self.forwardOwnsStream(case.body_instrs, &arm_owns, &arm_consumed, ownership);
-                    if (streamFallsThrough(case.body_instrs)) {
-                        try self.snapshotOwnedAtReturnArm(
-                            ownership,
-                            id,
-                            @intCast(arm_index),
-                            false,
-                            &arm_owns,
-                        );
-                    }
                 }
             },
             .try_call_named => |tc| {
@@ -4722,11 +4691,10 @@ pub fn isTerminator(instr: ir.Instruction) bool {
 /// still live at the tail_call must be released before the jump.
 ///
 /// `switch_return` and `union_switch_return` are aggregating
-/// terminators: each arm body ends with an implicit return whose
-/// value is the arm's `return_value`. The dataflow records the
-/// live-before set at the parent terminator id; per-arm refinement
-/// (if needed by a future drop-insertion pass) is computable from
-/// each arm's `return_value` plus the parent's set.
+/// terminators: a `switch_return` arm body may end with an implicit
+/// return whose value is the arm's `return_value`, and every
+/// `union_switch_return` case ends in its own terminator. The dataflow
+/// records the live-before set at the parent terminator id.
 ///
 /// `match_error_return` is a `__try` variant's no-match exit: it
 /// returns null to the catch basin, so every local the variant still
@@ -4785,7 +4753,7 @@ pub const UseList = struct {
 /// This includes the catch-all / default prong's result for every
 /// variant that has one (`if_expr.else_result`, `case_block`/
 /// `switch_literal`/`switch_return` `default_result`,
-/// `union_switch.else_result`, `optional_dispatch.nil_result`). It
+/// `union_switch.else_result`). It
 /// exists because the catch-all result was historically enumerated
 /// independently in `collectUses` and the aggregate-propagation passes, and those
 /// hand-rolled lists drifted apart — `collectUses` silently dropped
@@ -4820,13 +4788,10 @@ fn forEachArmResult(
             for (x.cases) |c| if (c.return_value) |l| visitFn(context, l);
             if (x.default_result) |l| visitFn(context, l);
         },
-        .union_switch_return => |x| {
-            for (x.cases) |c| if (c.return_value) |l| visitFn(context, l);
-        },
         .union_switch => |x| {
-            for (x.cases) |c| if (c.return_value) |l| visitFn(context, l);
-            // The catch-all prong's result participates in the
-            // aggregate exactly like a case-arm result; yield it so
+            // A case prong's value flows to `dest` through its terminal
+            // `case_break`. The catch-all prong's result participates in
+            // the aggregate exactly like a case-arm result; yield it so
             // every consumer (last-use / ownership classification,
             // return-source / ARC-managed propagation) sees an
             // else-only result. Omitting it here was GAP-P1R2-01.
@@ -4834,10 +4799,8 @@ fn forEachArmResult(
                 if (x.else_result) |l| visitFn(context, l);
             }
         },
-        .optional_dispatch => |x| {
-            if (x.nil_result) |l| visitFn(context, l);
-            if (x.struct_result) |l| visitFn(context, l);
-        },
+        // `union_switch_return` cases and `optional_dispatch` branches end
+        // in their own terminators: no arm result reaches the parent.
         else => {},
     }
 }
@@ -4970,8 +4933,8 @@ pub fn collectUses(
         // Case/default results appended by `forEachArmResult` above; the
         // scrutinee of a `switch_return` is a param index, not a local.
         .switch_return => {},
-        // Case results appended by `forEachArmResult` above; scrutinee is
-        // a param index, not a local.
+        // The scrutinee is a param index, not a local; each case defines
+        // its own parameter local and ends in its own terminator.
         .union_switch_return => {},
         // Scrutinee is a use; case + catch-all (`else_result`) results
         // via `forEachArmResult` above (GAP-P1R2-01).
@@ -5055,11 +5018,9 @@ pub fn collectUses(
         .typed_undef => {},
         .phi => |x| for (x.sources) |src| try buf.append(allocator, src.value),
         // scrutinee_param is a param index (not a local); each branch
-        // defines its own parameter local; nested nil_instrs /
-        // struct_instrs are visited separately by the dataflow. The arm
-        // results (nil_result /
-        // struct_result) are appended by the shared `forEachArmResult`
-        // walk above, so this opcode has no remaining direct-use local.
+        // defines its own parameter local and ends in its own
+        // terminator; nested nil_instrs / struct_instrs are visited
+        // separately by the dataflow, so this opcode reads no local.
         .optional_dispatch => {},
         // `.dbg_var` references the named local as a debug-info use; the
         // liveness analysis must treat it as a real use so the local
@@ -5242,7 +5203,6 @@ test "arc_liveness: collectUses collects union_switch.else_result of a passthrou
     // does not depend on whether the front-end ever lowers a
     // passthrough catch-all to this exact IR shape.
     const scrutinee_local: ir.LocalId = 1;
-    const case_result_local: ir.LocalId = 2;
     const else_result_local: ir.LocalId = 3;
     const dest_local: ir.LocalId = 4;
 
@@ -5250,7 +5210,6 @@ test "arc_liveness: collectUses collects union_switch.else_result of a passthrou
         .variant_name = "Some",
         .field_bindings = &.{},
         .body_instrs = &.{},
-        .return_value = case_result_local,
     }};
 
     const instr = ir.Instruction{ .union_switch = .{
@@ -5269,15 +5228,12 @@ test "arc_liveness: collectUses collects union_switch.else_result of a passthrou
     const found = uses.slice();
     var saw_else_result = false;
     var saw_scrutinee = false;
-    var saw_case_result = false;
     for (found) |local| {
         if (local == else_result_local) saw_else_result = true;
         if (local == scrutinee_local) saw_scrutinee = true;
-        if (local == case_result_local) saw_case_result = true;
     }
-    // Siblings that were already collected (sanity that the arm runs).
+    // A sibling that was already collected (sanity that the arm runs).
     try std.testing.expect(saw_scrutinee);
-    try std.testing.expect(saw_case_result);
     // The load-bearing assertion: the catch-all result is a use.
     try std.testing.expect(saw_else_result);
 }
@@ -7714,13 +7670,12 @@ test "arc_liveness: switch_return arm-local struct_init return value enters retu
     try std.testing.expect(ownership.return_source_locals.contains(4));
 }
 
-test "arc_liveness: union_switch_return arm-local struct_init return value enters return_source_locals" {
+test "arc_liveness: union_switch_return case-local struct_init returned by the case's ret enters return_source_locals" {
     // Mirror of the `switch_return` test above for the union-shaped
     // multi-arm return terminator. `union_switch_return` has no
     // default arm in the IR shape — every variant is enumerated as
-    // a case. `applySpecialization` (commit `1e73e66`) walks each
-    // case's `return_value` and applies the same elision discipline
-    // as the single-`.ret` case.
+    // a case — and every case ends in its own terminator, so each
+    // case's `ret` gets the single-`.ret` elision discipline.
     var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_obj.deinit();
     const arena = arena_obj.allocator();
@@ -7735,6 +7690,7 @@ test "arc_liveness: union_switch_return arm-local struct_init return value enter
             .type_name = "Leaf",
             .fields = case0_fields,
         } },
+        .{ .ret = .{ .value = 2 } },
     });
 
     // Case 1: build %4 via struct_init, return %4.
@@ -7747,6 +7703,7 @@ test "arc_liveness: union_switch_return arm-local struct_init return value enter
             .type_name = "Leaf",
             .fields = case1_fields,
         } },
+        .{ .ret = .{ .value = 4 } },
     });
 
     const cases = try arena.alloc(ir.UnionCase, 2);
@@ -7754,13 +7711,11 @@ test "arc_liveness: union_switch_return arm-local struct_init return value enter
         .variant_name = "VariantA",
         .field_bindings = &.{},
         .body_instrs = case0_body,
-        .return_value = 2,
     };
     cases[1] = .{
         .variant_name = "VariantB",
         .field_bindings = &.{},
         .body_instrs = case1_body,
-        .return_value = 4,
     };
 
     const stream = try arena.alloc(ir.Instruction, 1);

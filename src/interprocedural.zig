@@ -1111,26 +1111,21 @@ pub const InterproceduralAnalyzer = struct {
                     }
                 },
 
+                // Every case returns through its own `ret`s, recorded where
+                // they stand.
                 .union_switch_return => |usr| {
                     for (usr.cases) |c| {
                         try self.analyzeInstructions(c.body_instrs, num_params, param_set_allocator, param_summaries, aliases, fresh_locals, return_sources);
-                        if (c.return_value) |rv| {
-                            try self.recordReturnValue(rv, param_summaries, aliases, fresh_locals, return_sources);
-                        }
                     }
                 },
 
                 .union_switch => |us| {
                     for (us.cases) |c| {
                         try self.analyzeInstructions(c.body_instrs, num_params, param_set_allocator, param_summaries, aliases, fresh_locals, return_sources);
-                        if (c.return_value) |rv| {
-                            try self.recordReturnValue(rv, param_summaries, aliases, fresh_locals, return_sources);
-                        }
                     }
-                    // Catch-all `_` prong: analyze its body and treat its
-                    // result identically to an explicit case's
-                    // `return_value`, so nested calls/returns inside the
-                    // else arm contribute to the summary.
+                    // Catch-all `_` prong: analyze its body and record its
+                    // result, so nested calls/returns inside the else arm
+                    // contribute to the summary.
                     if (us.has_else) {
                         try self.analyzeInstructions(us.else_instrs, num_params, param_set_allocator, param_summaries, aliases, fresh_locals, return_sources);
                         if (us.else_result) |er| {
@@ -1139,15 +1134,11 @@ pub const InterproceduralAnalyzer = struct {
                     }
                 },
 
+                // Each branch returns through its own `ret`s, recorded
+                // where they stand.
                 .optional_dispatch => |od| {
                     try self.analyzeInstructions(od.nil_instrs, num_params, param_set_allocator, param_summaries, aliases, fresh_locals, return_sources);
-                    if (od.nil_result) |nr| {
-                        try self.recordReturnValue(nr, param_summaries, aliases, fresh_locals, return_sources);
-                    }
                     try self.analyzeInstructions(od.struct_instrs, num_params, param_set_allocator, param_summaries, aliases, fresh_locals, return_sources);
-                    if (od.struct_result) |sr| {
-                        try self.recordReturnValue(sr, param_summaries, aliases, fresh_locals, return_sources);
-                    }
                 },
 
                 // Value movement — propagate aliases

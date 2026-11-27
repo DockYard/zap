@@ -4747,9 +4747,8 @@ const ReturnedLocalProbe = struct {
                 for (sr.cases) |case| self.checkReturnedLocal(case.return_value);
                 self.checkReturnedLocal(sr.default_result);
             },
-            .union_switch_return => |usr| {
-                for (usr.cases) |case| self.checkReturnedLocal(case.return_value);
-            },
+            // A `union_switch_return` case returns through its own
+            // `ret`s, visited where they stand.
             else => {},
         }
     }

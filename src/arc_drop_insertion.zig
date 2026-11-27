@@ -25,14 +25,16 @@ const elision = @import("memory/elision.zig");
 //      the retain — net zero refcount ops, ownership transfers
 //      directly to the caller's return slot.
 //
-// For multi-arm terminators (`switch_return`, `union_switch_return`)
-// retain/drop insertion is per-arm. A
-// `.retain{value=case.return_value}` is appended at the end of each
-// fallthrough arm when the arm's return value is ARC-managed and not
-// a return source; releases are appended from the analyzer's
-// arm-local implicit-return owner snapshot. The parent terminator
-// receives no pre-switch drops because such drops would execute
-// before the selected arm can move or return the same owner.
+// For the multi-arm `switch_return` terminator retain/drop insertion
+// is per-arm. A `.retain{value=case.return_value}` is appended at the
+// end of each fallthrough arm when the arm's return value is
+// ARC-managed and not a return source; releases are appended from the
+// analyzer's arm-local implicit-return owner snapshot. The parent
+// terminator receives no pre-switch drops because such drops would
+// execute before the selected arm can move or return the same owner.
+// A `union_switch_return` case (like an `optional_dispatch` branch)
+// ends in its own terminators, which receive their drops where they
+// stand.
 //
 // Tail calls receive no retain — there is no return value at the IR
 // site (the callee returns directly to the caller's caller).
@@ -1834,14 +1836,15 @@ const StreamRebuilder = struct {
         parent_id: arc_liveness.InstructionId,
     ) error{OutOfMemory}!ChildResult {
         switch (instr.*) {
-            // switch_return / union_switch_return additionally append a
-            // per-arm `arm_retain` — those two remain explicit below.
+            // switch_return additionally appends a per-arm `arm_retain`
+            // and implicit-return drops — it remains explicit below.
             // Every other control-flow shape is a pure structural stream
             // rebuild handled by the canonical `ir.mapChildStreams`
             // transformer (which now rebuilds `union_switch.else_instrs`
             // too, in lock-step with the analyzer's numbering). An
-            // `optional_dispatch` branch's owned payload is an ordinary
-            // parameter local released at the branch's own exits.
+            // `optional_dispatch` branch's or `union_switch_return`
+            // case's owned payload is an ordinary parameter local
+            // released at the branch's own exits.
             .if_expr,
             .case_block,
             .switch_literal,
@@ -1849,6 +1852,7 @@ const StreamRebuilder = struct {
             .try_call_named,
             .guard_block,
             .optional_dispatch,
+            .union_switch_return,
             => {
                 const rebuilt = try ir.mapChildStreams(self.allocator, instr, self, rebuildPlainChildStream);
                 return .{ .rebuilt = rebuilt };
@@ -1900,35 +1904,6 @@ const StreamRebuilder = struct {
                     default_drops,
                 );
                 return .{ .rebuilt = ir.Instruction{ .switch_return = copy } };
-            },
-            .union_switch_return => |usr| {
-                var any_case_changed = false;
-                var new_cases: ?[]ir.UnionCase = null;
-                for (usr.cases, 0..) |case, idx| {
-                    const new_body_opt = try self.rebuildStream(case.body_instrs);
-                    const arm_retain = try self.armRetainForReturnValue(parent_id, case.return_value);
-                    const arm_drops = try self.implicitReturnArmDrops(
-                        parent_id,
-                        @intCast(idx),
-                        false,
-                    );
-                    if (new_body_opt == null and arm_retain == null and arm_drops.len == 0) continue;
-                    if (new_cases == null) {
-                        const buf = try self.allocator.alloc(ir.UnionCase, usr.cases.len);
-                        for (usr.cases, 0..) |orig, j| buf[j] = orig;
-                        new_cases = buf;
-                    }
-                    const base_body: []const ir.Instruction = new_body_opt orelse case.body_instrs;
-                    const final_body = try self.appendImplicitReturnOps(base_body, arm_retain, arm_drops);
-                    var case_copy = case;
-                    case_copy.body_instrs = final_body;
-                    new_cases.?[idx] = case_copy;
-                    any_case_changed = true;
-                }
-                if (!any_case_changed) return .{ .rebuilt = null };
-                var copy = usr;
-                if (new_cases) |cases| copy.cases = cases;
-                return .{ .rebuilt = ir.Instruction{ .union_switch_return = copy } };
             },
             else => return .{ .rebuilt = null },
         }
@@ -2122,11 +2097,12 @@ const StreamRebuilder = struct {
     ///     site — the callee returns directly to the caller's caller).
     ///
     ///   * An empty slice for `.switch_return` and
-    ///     `.union_switch_return` at the parent level — those
-    ///     terminators have per-arm return values, not a single
-    ///     return value. Per-arm retains are appended INSIDE each
+    ///     `.union_switch_return` at the parent level — a
+    ///     `switch_return` has per-arm return values, not a single
+    ///     return value (per-arm retains are appended INSIDE each
     ///     arm's body by `armRetainForReturnValue`, called from
-    ///     `rebuildChildren`.
+    ///     `rebuildChildren`), and every `union_switch_return` case
+    ///     returns through its own terminators.
     ///
     ///   * An empty slice for non-ret-equivalent terminators or
     ///     terminators whose return value is not ARC-managed or is
@@ -2147,7 +2123,7 @@ const StreamRebuilder = struct {
         return buf;
     }
 
-    /// Per-arm retain helper for `switch_return` / `union_switch_return`.
+    /// Per-arm retain helper for `switch_return`.
     /// Returns a single-instruction `.retain{value=L}` when the arm's
     /// `return_value` is ARC-managed (present in
     /// `live_before_ret[parent_id]`) and not in `return_source_locals`,

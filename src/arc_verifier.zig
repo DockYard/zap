@@ -1057,11 +1057,8 @@ fn verifyInstruction(
             }
             if (sr.default_result) |v| try checkReturnValue(function, v, "switch_return");
         },
-        .union_switch_return => |usr| {
-            for (usr.cases) |c| {
-                if (c.return_value) |v| try checkReturnValue(function, v, "union_switch_return");
-            }
-        },
+        // A `union_switch_return` case returns through its own `ret`s,
+        // each checked where it stands.
 
         else => {},
     }
@@ -1873,9 +1870,7 @@ test "arc_verifier: recurses into optional_dispatch arms" {
         .{ .optional_dispatch = .{
             .scrutinee_param = 0,
             .nil_instrs = &.{},
-            .nil_result = null,
             .struct_instrs = &arm_instrs,
-            .struct_result = null,
         } },
     };
     var function = try buildTestFunction(
@@ -3445,11 +3440,11 @@ fn v8VerifyInstruction(
             }
         },
         .union_switch_return => |usr| {
+            // Every case ends in its own terminators, checked in-stream.
             for (usr.cases) |c| {
                 var arm = try state.copy();
                 defer arm.deinit();
                 try v8VerifyStream(function, &arm, c.body_instrs);
-                v8CheckTerminator(function, &arm, "union_switch_return", c.return_value);
                 try state.mergeMax(&arm);
             }
         },
@@ -3524,14 +3519,13 @@ fn v8VerifyInstruction(
             try v8VerifyStream(function, state, gb.body);
         },
         .optional_dispatch => |od| {
+            // Each branch ends in its own terminators, checked in-stream.
             var nil_state = try state.copy();
             defer nil_state.deinit();
             try v8VerifyStream(function, &nil_state, od.nil_instrs);
-            v8CheckTerminator(function, &nil_state, "optional_dispatch.nil", od.nil_result);
             var struct_state = try state.copy();
             defer struct_state.deinit();
             try v8VerifyStream(function, &struct_state, od.struct_instrs);
-            v8CheckTerminator(function, &struct_state, "optional_dispatch.struct", od.struct_result);
             try state.mergeMax(&nil_state);
             try state.mergeMax(&struct_state);
         },

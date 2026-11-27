@@ -744,7 +744,6 @@ pub const UseDefInfo = struct {
             .union_switch_return => |usr| {
                 for (usr.cases) |case| {
                     try scanInstructionsForUseDef(info, block, case.body_instrs);
-                    if (case.return_value) |rv| try info.recordUse(rv, block);
                 }
             },
             .union_switch => |us| {
@@ -752,7 +751,6 @@ pub const UseDefInfo = struct {
                 try info.recordUse(us.scrutinee, block);
                 for (us.cases) |case| {
                     try scanInstructionsForUseDef(info, block, case.body_instrs);
-                    if (case.return_value) |rv| try info.recordUse(rv, block);
                 }
                 if (us.has_else) {
                     try scanInstructionsForUseDef(info, block, us.else_instrs);
@@ -761,9 +759,7 @@ pub const UseDefInfo = struct {
             },
             .optional_dispatch => |od| {
                 try scanInstructionsForUseDef(info, block, od.nil_instrs);
-                if (od.nil_result) |nr| try info.recordUse(nr, block);
                 try scanInstructionsForUseDef(info, block, od.struct_instrs);
-                if (od.struct_result) |sr| try info.recordUse(sr, block);
             },
 
             .ret => |ret_instr| {
@@ -1191,7 +1187,6 @@ fn instructionUsesLocal(local: ir.LocalId, instr: ir.Instruction) bool {
         },
         .union_switch_return => |usr| {
             for (usr.cases) |case| {
-                if (case.return_value != null and case.return_value.? == local) return true;
                 if (containsLocalUse(local, case.body_instrs)) return true;
             }
             return false;
@@ -1199,7 +1194,6 @@ fn instructionUsesLocal(local: ir.LocalId, instr: ir.Instruction) bool {
         .union_switch => |us| {
             if (us.dest == local or us.scrutinee == local) return true;
             for (us.cases) |case| {
-                if (case.return_value != null and case.return_value.? == local) return true;
                 if (containsLocalUse(local, case.body_instrs)) return true;
             }
             if (us.has_else) {
@@ -1216,8 +1210,6 @@ fn instructionUsesLocal(local: ir.LocalId, instr: ir.Instruction) bool {
             return containsLocalUse(local, tcn.handler_instrs) or containsLocalUse(local, tcn.success_instrs);
         },
         .optional_dispatch => |od| {
-            if (od.nil_result != null and od.nil_result.? == local) return true;
-            if (od.struct_result != null and od.struct_result.? == local) return true;
             return containsLocalUse(local, od.nil_instrs) or containsLocalUse(local, od.struct_instrs);
         },
         .ret => |ret_instr| return ret_instr.value != null and ret_instr.value.? == local,
@@ -1489,18 +1481,14 @@ pub const ConstraintGenerator = struct {
                 try self.generateForInstructions(0, sr.default_instrs);
             },
             .union_switch_return => |usr| {
+                // Every case returns through its own `ret`s, constrained
+                // where they stand.
                 for (usr.cases) |case| {
-                    if (case.return_value) |rv| {
-                        try self.addConstraint(self.regionOf(rv), .heap, .return_value);
-                    }
                     try self.generateForInstructions(0, case.body_instrs);
                 }
             },
             .union_switch => |us| {
                 for (us.cases) |case| {
-                    if (case.return_value) |rv| {
-                        try self.addConstraint(self.regionOf(rv), self.regionOf(us.dest), .assignment);
-                    }
                     try self.generateForInstructions(0, case.body_instrs);
                 }
                 if (us.has_else) {
@@ -1524,13 +1512,8 @@ pub const ConstraintGenerator = struct {
                 try self.generateForInstructions(0, tcn.success_instrs);
             },
             .optional_dispatch => |od| {
-                // Both prongs yield the function's return value.
-                if (od.nil_result) |nr| {
-                    try self.addConstraint(self.regionOf(nr), .heap, .return_value);
-                }
-                if (od.struct_result) |sr| {
-                    try self.addConstraint(self.regionOf(sr), .heap, .return_value);
-                }
+                // Both prongs return through their own `ret`s, constrained
+                // where they stand.
                 try self.generateForInstructions(0, od.nil_instrs);
                 try self.generateForInstructions(0, od.struct_instrs);
             },

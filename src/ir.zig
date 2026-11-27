@@ -1759,9 +1759,7 @@ fn cloneInstruction(allocator: std.mem.Allocator, instruction: Instruction) Clon
         .optional_dispatch => |value| .{ .optional_dispatch = .{
             .scrutinee_param = value.scrutinee_param,
             .nil_instrs = try cloneInstructions(allocator, value.nil_instrs),
-            .nil_result = value.nil_result,
             .struct_instrs = try cloneInstructions(allocator, value.struct_instrs),
-            .struct_result = value.struct_result,
         } },
         .match_atom => |value| .{ .match_atom = .{
             .dest = value.dest,
@@ -2921,7 +2919,7 @@ fn cloneReturnCases(allocator: std.mem.Allocator, cases: []const ReturnCase) Clo
 /// builder emits as the parameter's local for the case -- defines the
 /// payload local every ARC pass sees as an ordinary parameter local.
 /// Every case ends in a terminator (a clause's `ret`, or the clause
-/// no-match), so cases carry no `field_bindings` and no `return_value`.
+/// no-match), and a case carries no `field_bindings`.
 /// The synthesized union has a variant for every case and a case for
 /// every variant, so the switch is exhaustive.
 pub const UnionSwitchReturn = struct {
@@ -2943,15 +2941,17 @@ pub const UnionSwitchReturn = struct {
 /// (`lowerDecisionTreeForCase` / `lowerDecisionTreeForDispatch`
 /// `.switch_variant`) builds it directly.
 ///
-/// Each prong is a `UnionCase`: `body_instrs` + `return_value` carry the
-/// prong body and its value; `field_bindings` carries the payload binding.
+/// Each prong is a `UnionCase`: `body_instrs` carries the prong body,
+/// whose value flows to `dest` through its terminal `case_break` (or
+/// leaves the function through its `ret`); `field_bindings` carries the
+/// payload binding.
 /// For a payload-bearing variant, the prong has exactly one `FieldBinding`
 /// whose `field_name` is the empty string (a whole-payload bind) and whose
 /// `local_index` is the local the prong body reads the captured payload
 /// through. Nullary variants have no field bindings. Reusing `UnionCase`
 /// (rather than a bespoke case type) lets every ARC analysis pass that
-/// already walks `union_switch.cases[].body_instrs` / `.return_value` /
-/// `.field_bindings` keep working without change.
+/// already walks `union_switch.cases[].body_instrs` / `.field_bindings`
+/// keep working without change.
 pub const UnionSwitch = struct {
     dest: LocalId,
     scrutinee: LocalId,
@@ -2968,8 +2968,7 @@ pub const UnionSwitch = struct {
 /// value of one type `T` (`groupDispatch`'s `optional_variant`; the
 /// parameter is `?T`). The ZIR emitter expands this into:
 ///
-///   if (param == null) { nil_instrs; ret nil_result }
-///   else { struct_instrs; ret struct_result }
+///   if (param == null) { nil_instrs } else { struct_instrs }
 ///
 /// While `struct_instrs` runs, a `param_get` of `scrutinee_param` reads
 /// the unwrapped payload `T`, not the `?T` storage. The function builder
@@ -2978,26 +2977,26 @@ pub const UnionSwitch = struct {
 /// parameter local to every ARC pass (owned or borrowed by the
 /// parameter's convention, released at the branch's exits when owned).
 /// Each branch is a decision tree over that branch's clauses ending in a
-/// terminator, so the function builder leaves both results null; a
-/// result names a value the emitter returns after the branch.
+/// terminator -- a clause's `ret` or `tail_call`, or the clause no-match
+/// -- so control never leaves a branch except through one.
 pub const OptionalDispatch = struct {
     scrutinee_param: u32,
     nil_instrs: []const Instruction,
-    nil_result: ?LocalId,
     struct_instrs: []const Instruction,
-    struct_result: ?LocalId,
 };
 
-/// One variant's prong of a `union_switch` or `union_switch_return`.
-/// `field_bindings` binds a `union_switch` prong's whole payload (see
-/// `UnionSwitch`); a `union_switch_return` case binds none, reading its
-/// payload through a `param_get` of the switched parameter instead (see
+/// One variant's prong of a `union_switch` or `union_switch_return`. Its
+/// body ends in a terminator -- a `union_switch` prong's `case_break` or
+/// `ret`, a `union_switch_return` case's clause `ret` or no-match -- so a
+/// case carries no value of its own. `field_bindings`
+/// binds a `union_switch` prong's whole payload (see `UnionSwitch`); a
+/// `union_switch_return` case binds none, reading its payload through a
+/// `param_get` of the switched parameter instead (see
 /// `UnionSwitchReturn`).
 pub const UnionCase = struct {
     variant_name: []const u8,
     field_bindings: []const FieldBinding,
     body_instrs: []const Instruction,
-    return_value: ?LocalId,
 };
 
 pub const FieldBinding = struct {
@@ -3027,7 +3026,6 @@ fn cloneUnionCases(allocator: std.mem.Allocator, cases: []const UnionCase) Clone
             .variant_name = try cloneBytes(allocator, case.variant_name),
             .field_bindings = try cloneFieldBindings(allocator, case.field_bindings),
             .body_instrs = try cloneInstructions(allocator, case.body_instrs),
-            .return_value = case.return_value,
         };
     }
     return cloned;
@@ -5373,10 +5371,11 @@ fn streamEndsNoReturnForLoopShape(stream: []const Instruction) bool {
 
 /// Nested-stream probe: does `stream` (or anything nested under it)
 /// carry a `tail_call`? Used to classify a RETURNING-construct arm
-/// (`switch_return`/`union_switch_return`/`optional_dispatch`, whose arms
-/// return their `return_value` without an explicit `.ret` instruction):
-/// an arm with no reachable `tail_call` leaves the function, so its
-/// allocations are exit-path.
+/// (`switch_return`, whose arms may return their `return_value` without
+/// an explicit `.ret` instruction, and `union_switch_return` /
+/// `optional_dispatch`, whose arms end in their own terminators): an arm
+/// with no reachable `tail_call` leaves the function, so its allocations
+/// are exit-path.
 const TailCallProbe = struct {
     found: bool = false,
 
@@ -6125,8 +6124,16 @@ pub const IrBuilder = struct {
     requested_try_variants: ?*const std.StringHashMap(void) = null,
     synthesized_type_defs: std.ArrayList(TypeDef),
     /// Union dispatch info for call-site wrapping, by the union-dispatched
-    /// function's group id (`registerUnionDispatch`).
+    /// function's group id (`registerUnionDispatch`): every group of the
+    /// program this builder registers (`registerProgramUnionDispatches`),
+    /// and the local groups it builds. Read through `unionDispatchInfo`.
     union_dispatch_map: std.AutoHashMap(FunctionId, UnionDispatchInfo),
+    /// Per-struct builds: the union dispatch of every group of the whole
+    /// program (`registerProgramUnionDispatches` run once, by the caller,
+    /// over the whole program), so each struct's build neither classifies
+    /// the program's groups again nor misses a callee another struct emits.
+    /// Read through `unionDispatchInfo`.
+    program_union_dispatches: ?*const std.AutoHashMap(FunctionId, UnionDispatchInfo) = null,
     /// True while lowering a `__try` variant for the `~>` catch basin: the
     /// variant's clause dispatch ends in `match_error_return` (null) instead
     /// of `match_fail` (`clauseNoMatchInstruction`). Scoped to that one
@@ -7842,8 +7849,9 @@ pub const IrBuilder = struct {
 
         // Register every union-dispatched function before any body is built,
         // so a call placed ahead of its callee, in another struct, or in the
-        // callee's own body wraps its dispatch argument into the union.
-        try self.registerProgramUnionDispatches(self.known_name_program orelse hir_program);
+        // callee's own body wraps its dispatch argument into the union. A
+        // per-struct build is handed the program's registry instead.
+        if (self.program_union_dispatches == null) try self.registerProgramUnionDispatches();
 
         // Second pass: pre-scan for ~> error pipe chains to identify functions
         // that need __try variants. This must happen before building function bodies
@@ -8325,8 +8333,8 @@ pub const IrBuilder = struct {
         }
     };
 
-    /// Wrap the argument a union-dispatched callee (group `callee_group` in
-    /// `union_dispatch_map`) switches on into the callee's synthesized union,
+    /// Wrap the argument a union-dispatched callee (group `callee_group`,
+    /// `unionDispatchInfo`) switches on into the callee's synthesized union,
     /// as every call into it -- a direct or named call, or a `~>` step --
     /// must: the argument's struct type, from its local's tracked type or
     /// else its HIR type in `argument_types`, names the variant. Replaces
@@ -8338,7 +8346,7 @@ pub const IrBuilder = struct {
         args: []LocalId,
         argument_types: CallArgumentTypes,
     ) !void {
-        const info = self.union_dispatch_map.get(callee_group orelse return) orelse return;
+        const info = self.unionDispatchInfo(callee_group orelse return) orelse return;
         if (info.param_idx >= args.len) return;
         const arg_local = args[info.param_idx];
         const variant_name = blk: {
@@ -9736,6 +9744,23 @@ pub const IrBuilder = struct {
                         .body = try self.rewriteTailCalls(guard.body, func_name, enclosing_function_id, params, return_type),
                     } });
                 },
+                .optional_dispatch => |dispatch| {
+                    // Each branch of an optional dispatch is a decision
+                    // tree over the branch's clauses, every clause body
+                    // ending in its `ret`, so a self-call in tail position
+                    // there is the function's. Its back-edge re-enters the
+                    // function head, which re-runs the dispatch on the next
+                    // iteration's argument. (A `union_switch_return` case's
+                    // self-call stays a call: the union its argument is
+                    // wrapped into (`wrapUnionDispatchArgument`) does not own
+                    // its payload, whose owners are released after the call;
+                    // ahead of a tail jump those releases would free the
+                    // payload the next iteration reads.)
+                    var rewritten = dispatch;
+                    rewritten.nil_instrs = try self.rewriteTailCalls(dispatch.nil_instrs, func_name, enclosing_function_id, params, return_type);
+                    rewritten.struct_instrs = try self.rewriteTailCalls(dispatch.struct_instrs, func_name, enclosing_function_id, params, return_type);
+                    try result.append(self.allocator, .{ .optional_dispatch = rewritten });
+                },
                 else => try result.append(self.allocator, instr),
             }
         }
@@ -10435,7 +10460,6 @@ pub const IrBuilder = struct {
                     .variant_name = variant_name,
                     .field_bindings = &.{},
                     .body_instrs = case_body,
-                    .return_value = null,
                 });
             }
             try self.current_instrs.append(self.allocator, .{
@@ -10462,9 +10486,7 @@ pub const IrBuilder = struct {
                 .optional_dispatch = .{
                     .scrutinee_param = param_index,
                     .nil_instrs = nil_instrs,
-                    .nil_result = null,
                     .struct_instrs = payload_instrs,
-                    .struct_result = null,
                 },
             });
         } else {
@@ -10899,16 +10921,15 @@ pub const IrBuilder = struct {
 
     /// The name of the union synthesized over the struct types a
     /// union-dispatched `group`, declared in the struct named by
-    /// `struct_prefix` (null: top level), takes at its dispatch parameter.
+    /// `struct_prefix` (null: top level), takes at its dispatch parameter:
+    /// the group's own symbol (`groupSymbolName`) with `_Union` appended.
+    /// The symbol is unique per group -- it carries the arity, and a local
+    /// group's id -- so two union-dispatched groups of one name never share
+    /// a union.
     fn unionDispatchTypeName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, struct_prefix: ?[]const u8) ![]const u8 {
-        const raw_name = if (group.name < self.interner.strings.items.len)
-            self.interner.get(group.name)
-        else
-            "anonymous";
-        return if (struct_prefix) |prefix|
-            try std.fmt.allocPrint(self.allocator, "{s}__{s}_Union", .{ prefix, raw_name })
-        else
-            try std.fmt.allocPrint(self.allocator, "{s}_Union", .{raw_name});
+        const symbol_name = try self.groupSymbolName(group, null, struct_prefix);
+        defer self.allocator.free(symbol_name);
+        return try std.fmt.allocPrint(self.allocator, "{s}_Union", .{symbol_name});
     }
 
     /// The struct type names `group`'s clauses take at parameter
@@ -14571,7 +14592,7 @@ pub const IrBuilder = struct {
     /// `FieldBinding` (empty `field_name`) so the ZIR backend wires the
     /// bound local to the switch's payload capture. The result of each
     /// prong flows through the shared `dest` local via the body's terminal
-    /// `case_break` / `ret`, so `return_value` is left `null`.
+    /// `case_break` / `ret`.
     fn buildUnionSwitchFromVariantNode(
         self: *IrBuilder,
         sw: hir_mod.SwitchVariantNode,
@@ -14628,7 +14649,6 @@ pub const IrBuilder = struct {
                 .variant_name = variant_name,
                 .field_bindings = try field_bindings.toOwnedSlice(self.allocator),
                 .body_instrs = body_instrs,
-                .return_value = null,
             });
         }
 
@@ -21628,14 +21648,23 @@ pub const IrBuilder = struct {
         return max_group_id;
     }
 
-    /// Register the union dispatch of every function group of `name_program`
-    /// (`registerUnionDispatch`), each in its own struct.
-    fn registerProgramUnionDispatches(self: *IrBuilder, name_program: *const hir_mod.Program) !void {
-        for (name_program.structs) |mod| {
-            const struct_prefix = try self.structNameToPrefix(mod.name);
-            for (mod.functions) |*func_group| try self.registerUnionDispatch(func_group, struct_prefix);
-        }
-        for (name_program.top_functions) |*func_group| try self.registerUnionDispatch(func_group, null);
+    /// Register the union dispatch of every function group
+    /// `registerProgramFunctionNames` recorded (`registerUnionDispatch`),
+    /// each in the struct it is emitted in. Needs
+    /// `registerProgramFunctionNames` first. Run once per program: a
+    /// per-struct build reads the result through `program_union_dispatches`.
+    pub fn registerProgramUnionDispatches(self: *IrBuilder) !void {
+        var groups = self.function_groups_by_id.valueIterator();
+        while (groups.next()) |emitted| try self.registerUnionDispatch(emitted.group, emitted.struct_prefix);
+    }
+
+    /// The union dispatch `group_id` was registered with -- by this build,
+    /// or in the program's registry -- or null when it does not dispatch
+    /// on a union.
+    fn unionDispatchInfo(self: *const IrBuilder, group_id: FunctionId) ?UnionDispatchInfo {
+        if (self.union_dispatch_map.get(group_id)) |info| return info;
+        const program_dispatches = self.program_union_dispatches orelse return null;
+        return program_dispatches.get(group_id);
     }
 
     /// When `groupDispatch` switches `group` -- declared in the struct named
@@ -21643,11 +21672,12 @@ pub const IrBuilder = struct {
     /// parameters, record it in `union_dispatch_map` under the group's id:
     /// the dispatch parameter, the synthesized union's name, and its
     /// variants, so every call into the group wraps its dispatch argument
-    /// (`wrapUnionDispatchArgument`). Idempotent.
+    /// (`wrapUnionDispatchArgument`). Idempotent, and a no-op for a group
+    /// the program's registry already holds.
     fn registerUnionDispatch(self: *IrBuilder, group: *const hir_mod.FunctionGroup, struct_prefix: ?[]const u8) !void {
         // Union dispatch needs two clauses (`unionDispatchTypeNames`); the
         // cheap test keeps the program-wide pre-pass off single-clause groups.
-        if (group.clauses.len < 2 or self.union_dispatch_map.contains(group.id)) return;
+        if (group.clauses.len < 2 or self.unionDispatchInfo(group.id) != null) return;
         const param_index = switch (try self.groupDispatch(group)) {
             .union_variant => |index| index,
             else => return,
@@ -28879,8 +28909,8 @@ test "forEachChildStream yields union_switch.else_instrs after the cases when ha
     const else_body = [_]Instruction{.{ .const_nil = 13 }};
 
     const cases = [_]UnionCase{
-        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body, .return_value = null },
-        .{ .variant_name = "B", .field_bindings = &.{}, .body_instrs = &case1_body, .return_value = null },
+        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
+        .{ .variant_name = "B", .field_bindings = &.{}, .body_instrs = &case1_body },
     };
 
     const instr = Instruction{ .union_switch = .{
@@ -28920,7 +28950,7 @@ test "forEachChildStream yields union_switch.else_instrs after the cases when ha
 test "forEachChildStream omits union_switch.else_instrs when has_else is false" {
     const case0_body = [_]Instruction{.{ .const_nil = 10 }};
     const cases = [_]UnionCase{
-        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body, .return_value = null },
+        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
     };
     const instr = Instruction{ .union_switch = .{
         .dest = 0,
@@ -28953,8 +28983,8 @@ test "countInstructionRecords counts every instruction including the union_switc
     const case1_body = [_]Instruction{ .{ .const_nil = 11 }, .{ .const_nil = 12 } };
     const else_body = [_]Instruction{.{ .const_nil = 13 }};
     const cases = [_]UnionCase{
-        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body, .return_value = null },
-        .{ .variant_name = "B", .field_bindings = &.{}, .body_instrs = &case1_body, .return_value = null },
+        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
+        .{ .variant_name = "B", .field_bindings = &.{}, .body_instrs = &case1_body },
     };
     const block_instrs = [_]Instruction{
         .{ .const_nil = 1 },
@@ -29155,7 +29185,7 @@ test "childStreamAtSlot resolves union_switch.else_instrs only when has_else" {
     const case0_body = [_]Instruction{.{ .const_nil = 10 }};
     const else_body = [_]Instruction{ .{ .const_nil = 11 }, .{ .const_nil = 12 } };
     const cases = [_]UnionCase{
-        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body, .return_value = null },
+        .{ .variant_name = "A", .field_bindings = &.{}, .body_instrs = &case0_body },
     };
     const with_else = Instruction{ .union_switch = .{
         .dest = 0,
@@ -29438,16 +29468,19 @@ test "binary size resolver selects exact BindingId and never fabricates local 0"
 // ============================================================
 // audit ir-1--05 — multi-clause dispatch fast-path eligibility
 //
-// The integer-literal `switch_return`, union `union_switch_return`, and
-// `optional_dispatch` fast paths must NOT accept a clause whose selection
-// depends on a refinement guard or on a pattern over a non-dispatch
-// parameter — those checks are not represented by the fast path, so the
-// clause would be silently mis-selected. Eligibility must bail (return
-// null) to the general decision-tree lowering for such groups. The
-// guard-drop end-to-end manifestation is a `match_error` ABORT (not a
-// catchable raise), so it is asserted deterministically here at the
-// predicate level; the silent wrong-clause manifestation (multi-literal)
-// is additionally witnessed end-to-end in test/guard_test.zap.
+// The integer-literal `switch_return` fast path must NOT accept a clause
+// whose selection depends on a refinement guard or on a pattern over a
+// non-dispatch parameter — those checks are not represented by the fast
+// path, so the clause would be silently mis-selected. Eligibility must
+// bail (return null) to the general decision-tree lowering for such
+// groups. The sum-parameter dispatches (`union_switch_return`,
+// `optional_dispatch`) select only the branch and then decide among the
+// branch's clauses with the decision tree, which checks every guard and
+// pattern (the P0-07 CS-55 section below). The guard-drop end-to-end
+// manifestation is a `match_error` ABORT (not a catchable raise), so it is
+// asserted deterministically here at the predicate level; the silent
+// wrong-clause manifestation (multi-literal) is additionally witnessed
+// end-to-end in test/guard_test.zap.
 // ============================================================
 
 /// Parse `source`, lower to HIR, and return the named struct's first
@@ -29973,7 +30006,6 @@ test "union dispatch binds the variant payload and checks a struct sub-pattern" 
         // local and returns from its own clauses.
         _ = try branchParameterLocalForTest(case.body_instrs, 0);
         try std.testing.expectEqual(@as(usize, 0), case.field_bindings.len);
-        try std.testing.expectEqual(@as(?LocalId, null), case.return_value);
     }
     // The Alpha case checks its literal field and falls through to the
     // no-match; the Beta case binds its own field and always returns.
@@ -30074,6 +30106,146 @@ fn stepArgumentIsUnionWrappedForTest(function: *const Function, call_tag: std.me
     return for (finder.wrapped_locals[0..finder.wrapped_count]) |local| {
         if (local == step_argument) break true;
     } else false;
+}
+
+/// How many calls `stream` holds, at any depth: named, direct and `__try`
+/// calls alike.
+fn callCountForTest(stream: []const Instruction) !usize {
+    return try instructionTagCountForTest(stream, .call_named) +
+        try instructionTagCountForTest(stream, .call_direct) +
+        try instructionTagCountForTest(stream, .try_call_named);
+}
+
+test "a self tail call in either branch of an optional dispatch becomes a tail call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try buildIrProgramFromSourceForTest(arena.allocator(),
+        \\pub struct Test {
+        \\  pub fn count(nil, steps :: i64) -> i64 if steps < 0 { count(nil, steps + 1) }
+        \\  pub fn count(nil, steps :: i64) -> i64 { steps }
+        \\  pub fn count(value :: i64, steps :: i64) -> i64 if value > 0 { count(value - 1, steps + 1) }
+        \\  pub fn count(_value :: i64, steps :: i64) -> i64 { count(nil, steps) }
+        \\}
+    );
+    const function = try irFunctionByLocalNameForTest(program, "count__2");
+    const dispatch = (try topLevelInstructionForTest(function, .optional_dispatch)).optional_dispatch;
+    // Every self-call is in tail position: the loop head re-runs the
+    // dispatch, so each becomes the function's back-edge.
+    try std.testing.expectEqual(@as(usize, 2), try instructionTagCountForTest(dispatch.struct_instrs, .tail_call));
+    try std.testing.expectEqual(@as(usize, 0), try callCountForTest(dispatch.struct_instrs));
+    try std.testing.expectEqual(@as(usize, 1), try instructionTagCountForTest(dispatch.nil_instrs, .tail_call));
+    try std.testing.expectEqual(@as(usize, 0), try callCountForTest(dispatch.nil_instrs));
+}
+
+test "a self-call outside tail position in a union dispatch case stays a call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try buildIrProgramFromSourceForTest(arena.allocator(),
+        \\pub struct Twig { size :: i64 }
+        \\pub struct Fork {
+        \\  left :: Twig
+        \\  right :: Twig
+        \\}
+        \\pub struct Test {
+        \\  pub fn total(fork :: Fork) -> i64 { total(fork.left) + total(fork.right) }
+        \\  pub fn total(%Twig{size: 0} :: Twig) -> i64 { 0 }
+        \\  pub fn total(twig :: Twig) -> i64 { twig.size }
+        \\}
+    );
+    const function = try irFunctionByLocalNameForTest(program, "total__1");
+    const dispatch = (try topLevelInstructionForTest(function, .union_switch_return)).union_switch_return;
+    try std.testing.expectEqual(@as(usize, 0), try instructionTagCountForTest(dispatch.cases[0].body_instrs, .tail_call));
+    try std.testing.expectEqual(@as(usize, 2), try callCountForTest(dispatch.cases[0].body_instrs));
+}
+
+test "union-dispatched groups of one name at different arities each get their own union" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try buildIrProgramFromSourceForTest(arena.allocator(),
+        \\pub struct Alpha { value :: i64 }
+        \\pub struct Beta { weight :: i64 }
+        \\pub struct Gamma { mass :: i64 }
+        \\pub struct Test {
+        \\  pub fn f(%Alpha{value: 0} :: Alpha) -> i64 { 0 }
+        \\  pub fn f(alpha :: Alpha) -> i64 { alpha.value }
+        \\  pub fn f(beta :: Beta) -> i64 { beta.weight }
+        \\  pub fn f(%Alpha{value: 0} :: Alpha, _scale :: i64) -> i64 { 0 }
+        \\  pub fn f(alpha :: Alpha, scale :: i64) -> i64 { alpha.value * scale }
+        \\  pub fn f(gamma :: Gamma, scale :: i64) -> i64 { gamma.mass * scale }
+        \\}
+    );
+    const unary_union = (try irFunctionByLocalNameForTest(program, "f__1")).params[0].type_expr;
+    const binary_union = (try irFunctionByLocalNameForTest(program, "f__2")).params[0].type_expr;
+    try std.testing.expect(unary_union == .struct_ref);
+    try std.testing.expect(binary_union == .struct_ref);
+    try std.testing.expect(!std.mem.eql(u8, unary_union.struct_ref, binary_union.struct_ref));
+    // Each union is defined exactly once, over its own group's variants.
+    var unary_definitions: usize = 0;
+    var binary_definitions: usize = 0;
+    for (program.type_defs) |type_def| {
+        if (std.mem.eql(u8, type_def.name, unary_union.struct_ref)) {
+            unary_definitions += 1;
+            try std.testing.expectEqualStrings("Beta", type_def.kind.union_def.variants[1].name);
+        }
+        if (std.mem.eql(u8, type_def.name, binary_union.struct_ref)) {
+            binary_definitions += 1;
+            try std.testing.expectEqualStrings("Gamma", type_def.kind.union_def.variants[1].name);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), unary_definitions);
+    try std.testing.expectEqual(@as(usize, 1), binary_definitions);
+}
+
+test "a per-struct build wraps union dispatch arguments from the program's registry without building its own" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc,
+        \\pub struct Alpha { value :: i64 }
+        \\pub struct Beta { weight :: i64 }
+        \\pub struct Callee {
+        \\  pub fn f(%Alpha{value: 0} :: Alpha) -> i64 { 0 }
+        \\  pub fn f(alpha :: Alpha) -> i64 { alpha.value }
+        \\  pub fn f(beta :: Beta) -> i64 { beta.weight }
+        \\}
+        \\pub struct Caller {
+        \\  pub fn g(alpha :: Alpha) -> i64 { Callee.f(alpha) }
+        \\}
+    );
+    const program = try parser.parseProgram();
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    var type_store = try types_mod.TypeStore.init(alloc, parser.interner);
+    var checker = types_mod.TypeChecker.initWithSharedStore(alloc, &type_store, parser.interner, &collector.graph);
+    try checker.checkProgram(&program);
+    var hir_builder = hir_mod.HirBuilder.init(alloc, parser.interner, &collector.graph, &type_store);
+    const hir_program = try hir_builder.buildProgram(&program);
+
+    // The registry: every union-dispatched group of the whole program,
+    // classified once.
+    var registry_builder = IrBuilder.init(alloc, parser.interner);
+    registry_builder.type_store = &type_store;
+    _ = try registry_builder.registerProgramFunctionNames(&hir_program);
+    try registry_builder.registerProgramUnionDispatches();
+    try std.testing.expectEqual(@as(u32, 1), registry_builder.union_dispatch_map.count());
+
+    const caller_struct = for (hir_program.structs) |struct_info| {
+        if (std.mem.eql(u8, parser.interner.get(struct_info.name.parts[0]), "Caller")) break struct_info;
+    } else return error.TestStructNotFound;
+    const caller_program = hir_mod.Program{
+        .structs = try alloc.dupe(hir_mod.Struct, &.{caller_struct}),
+        .top_functions = &.{},
+    };
+    var caller_builder = IrBuilder.init(alloc, parser.interner);
+    caller_builder.type_store = &type_store;
+    caller_builder.known_name_program = &hir_program;
+    caller_builder.program_union_dispatches = &registry_builder.union_dispatch_map;
+    const caller_ir = try caller_builder.buildProgram(&caller_program);
+    // The caller's build classifies no group of the program again ...
+    try std.testing.expectEqual(@as(u32, 0), caller_builder.union_dispatch_map.count());
+    // ... and still wraps the cross-struct call's argument into the union.
+    try std.testing.expect(try stepArgumentIsUnionWrappedForTest(try irFunctionByLocalNameForTest(caller_ir, "g__1"), .call_named));
 }
 
 // ============================================================

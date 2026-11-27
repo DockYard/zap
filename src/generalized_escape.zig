@@ -579,28 +579,24 @@ pub const GeneralizedEscapeAnalyzer = struct {
                 }
             },
 
-            // Union switch return.
+            // Union switch return: every case returns through its own
+            // `ret`s, seeded with the case body.
             .union_switch_return => |usr| {
                 for (usr.cases) |c| {
                     try self.seedInstructions(func_id, c.body_instrs);
-                    if (c.return_value) |rv| {
-                        try self.raiseEscape(func_id, rv, .global_escape);
-                    }
                 }
             },
 
-            // Union switch (non-return).
+            // Union switch (non-return): a case prong's value flows to
+            // `dest` through its terminal `case_break`, seeded with the
+            // prong body.
             .union_switch => |us| {
                 for (us.cases) |c| {
                     try self.seedInstructions(func_id, c.body_instrs);
-                    if (c.return_value) |rv| {
-                        try self.raiseEscape(func_id, rv, .global_escape);
-                    }
                 }
                 // The catch-all `_` prong (`else_instrs` / `else_result`,
                 // present only when `has_else`) is a full case arm: its body
-                // must be seeded and its result raised exactly like an
-                // explicit case's `return_value`. Skipping it left a value
+                // must be seeded and its result raised. Skipping it left a value
                 // allocated/escaping inside the `_` arm defaulted to
                 // `.bottom` (stack-eligible) → `shouldSkipArc` would
                 // stack-allocate an escaping value → use-after-free.
@@ -613,16 +609,10 @@ pub const GeneralizedEscapeAnalyzer = struct {
             },
 
             // Optional dispatch (`f(nil) / f(t :: T)`): both branches
-            // return their result, so the result locals escape globally.
+            // return through their own `ret`s, seeded with the branches.
             .optional_dispatch => |od| {
                 try self.seedInstructions(func_id, od.nil_instrs);
-                if (od.nil_result) |nr| {
-                    try self.raiseEscape(func_id, nr, .global_escape);
-                }
                 try self.seedInstructions(func_id, od.struct_instrs);
-                if (od.struct_result) |sr| {
-                    try self.raiseEscape(func_id, sr, .global_escape);
-                }
             },
 
             // Conditional return: value escapes globally.
@@ -2733,8 +2723,7 @@ test "make_closure has per-capture tracking" {
 
 // GAP-P1-01: a value allocated inside the catch-all `_` arm of a
 // `union_switch` (`else_instrs`) whose `else_result` is the arm's value
-// must be seeded and treated as escaping exactly like an explicit case
-// arm's `return_value`. Pre-fix the `else_instrs` were never seeded, so
+// must be seeded and treated as escaping. Pre-fix the `else_instrs` were never seeded, so
 // the local defaulted to `.bottom` (stack-eligible) → `shouldSkipArc`
 // would stack-allocate a value that genuinely escapes → use-after-free.
 test "value allocated in union_switch else_instrs escapes globally" {
@@ -2747,8 +2736,8 @@ test "value allocated in union_switch else_instrs escapes globally" {
     //   } -> %0
     //
     // The `_` arm builds a struct and yields it as the switch result;
-    // the result of a `union_switch` arm is treated as globally escaping
-    // by this pass (mirroring the explicit-case `return_value` handling).
+    // the catch-all result of a `union_switch` is treated as globally
+    // escaping by this pass.
     const else_const = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 3, .value = 7 } },
         .{ .struct_init = .{
@@ -2762,13 +2751,13 @@ test "value allocated in union_switch else_instrs escapes globally" {
 
     const case_body = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 4, .value = 0 } },
+        .{ .case_break = .{ .value = 4 } },
     };
     const cases = [_]ir.UnionCase{
         .{
             .variant_name = "SomeVariant",
             .field_bindings = &.{},
             .body_instrs = &case_body,
-            .return_value = 4,
         },
     };
 
