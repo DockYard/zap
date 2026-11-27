@@ -29491,6 +29491,27 @@ test "Phase 4 ABI: test-only ARC core vtable shape matches spec" {
     try std.testing.expect(core.get_capability_desc(ctx, unknown_tag) == null);
 }
 
+test "P1-PROG-03a: the region domain-mismatch fault names both domains and the receive type" {
+    // RED until CP4 lands the located-fault renderer; gated so the file
+    // compiles at every commit and the presence check is the failing assertion.
+    const declarations = @This();
+    const declared = comptime @hasDecl(declarations, "renderRegionDomainMismatch") and
+        @hasDecl(declarations, "regionReceiveTypeName") and
+        @hasDecl(declarations, "region_fault_message_capacity");
+    try std.testing.expect(declared);
+    if (comptime declared) {
+        var buffer: [declarations.region_fault_message_capacity]u8 = undefined;
+        const foreign_domain = AbiV1.ZapRelocationDomainIdV1{ .high = 0xb6590404a99bdb43, .low = 0xe59c685351c5e1f8 };
+        const page_block_domain = AbiV1.ZapRelocationDomainIdV1{ .high = 0xfe91067948d2f9b3, .low = 0x2e980592b314a47e };
+        const list_message = declarations.renderRegionDomainMismatch(&buffer, comptime declarations.regionReceiveTypeName(List(i64)), foreign_domain, page_block_domain);
+        for ([_][]const u8{ "relocation domain mismatch", "b6590404a99bdb43", "e59c685351c5e1f8", "fe91067948d2f9b3", "2e980592b314a47e", "[i64]" }) |needle| {
+            try std.testing.expect(std.mem.indexOf(u8, list_message, needle) != null);
+        }
+        const map_message = declarations.renderRegionDomainMismatch(&buffer, comptime declarations.regionReceiveTypeName(Map(i64, f64)), foreign_domain, page_block_domain);
+        try std.testing.expect(std.mem.indexOf(u8, map_message, "%{i64 => f64}") != null);
+    }
+}
+
 test "P1-PROG-03a: test-only ARC manager attests its own relocation domain through RLOC" {
     // The test-only manager's standalone large format is not the PageBlock
     // format, so it attests a distinct, non-zero test domain (spec §8.9).

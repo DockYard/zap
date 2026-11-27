@@ -9585,3 +9585,40 @@ test "abi: relocation — an unadopted region freed by its receiver is reclaimed
     try testing.expectEqual(@as(usize, 0), RelocationCoreDomainAPrime.free_detached_region_count.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
 }
+
+/// K12 receiver: a FLIGHT take (the Blob/String/Socket arm) applied to a
+/// region envelope, then the ordinary free.
+fn relocationFlightTakeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.taken_root = zap_proc_envelope_take_moved(envelope);
+    zap_proc_envelope_free(envelope);
+    probe.receiver_finished = true;
+}
+
+test "abi: relocation — flight take refuses a region and keeps its reclaim obligation" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(&RelocationCoreDomainAPrime.core)));
+    var probe = RelocationSendProbe{};
+    const receiver_bits = zap_proc_spawn_at(relocationFlightTakeReceiverEntry, &probe, 2);
+    try testing.expect(receiver_bits != concurrency.Pid.invalid.toBits());
+    probe.receiver_pid_bits = receiver_bits;
+    const sender_bits = zap_proc_spawn_at(relocationRegionOnlySenderEntry, &probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // A region is never a flight: the flight take hands nothing out and leaves
+    // the obligation, so the free reclaims through the witness exactly once.
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.receiver_finished);
+    try testing.expectEqual(@as(?[*]const u8, null), probe.taken_root);
+    try testing.expectEqual(@as(usize, 1), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+}
