@@ -8678,3 +8678,748 @@ test "abi: a hibernated process is torn down cleanly at runtime deinit (no wake 
     zap_proc_runtime_deinit();
     try testing.expect(!probe.completed);
 }
+
+// ---------------------------------------------------------------------------
+// P1-PROG-03a — relocation-domain and manager-binding authority (CP1 reds).
+//
+// A region (a manager-allocated container block moved between processes by
+// pointer) is interchangeable only between managers that write the SAME block
+// format — a relocation domain. These cells pin the kernel half of that
+// contract (P1-PROG-03a spec §3, §4.1):
+//
+//   * the per-process binding mints a relocation admission only from REFC
+//     v1.2 plus an `RLOC` attestation with a non-zero domain (K1);
+//   * the authoritative enqueue refuses a region whose sender domain differs
+//     from the receiver's, and a zero domain never matches (K2, K3, K8);
+//   * a same-domain region still delivers and the receive-side commit clears
+//     the obligation (K4, guard);
+//   * the region receive refuses a flight fragment or a foreign-domain witness
+//     and KEEPS the reclaim obligation (K5, K6);
+//   * an orphan is reclaimed by the DETACHING manager's static free function,
+//     never by a caller-chosen (manifest) hook (K7);
+//   * the publish OOM path still rolls back with no reclaim (K9, guard).
+//
+// Each red is written against TODAY's exports (`zap_proc_send_moved`,
+// `zap_proc_pid_is_refcounted`, `zap_proc_envelope_take_moved`) and fails by
+// assertion, so the file builds at every commit. The `RLOC` tag, domain id
+// and capability shape, and the REFC v1.2 vtable image, are TEST-LOCAL
+// mirrors; CP2 replaces them with the canonical kernel declarations, and
+// CP3/CP4 swap each call for its renamed export (`zap_proc_send_region`,
+// `zap_proc_region_move_admissible`, `zap_proc_envelope_begin_region_adopt`)
+// without renaming the test.
+// ---------------------------------------------------------------------------
+
+/// Test-local `RLOC` capability tag (spec §3.1), read at the target's native
+/// endianness like `ARSR_TAG`/`STAT_TAG`. CP2 lands the canonical tag.
+const test_relocation_capability_tag: u32 = std.mem.readInt(u32, "RLOC", builtin.target.cpu.arch.endian());
+
+/// Test-local `REFC` capability tag (the kernel itself never reads REFC
+/// before CP2, so it has no mirror yet).
+const test_refcount_capability_tag: u32 = std.mem.readInt(u32, "REFC", builtin.target.cpu.arch.endian());
+
+/// Test-local mirror of `ZapRelocationDomainIdV1` (spec §3.1): a 128-bit
+/// author-chosen constant; all-zero means "not relocation-admitted".
+const TestRelocationDomainId = extern struct {
+    high: u64,
+    low: u64,
+};
+
+/// Test-local mirror of `ZapRelocationCapabilityV1` (spec §3.1): the
+/// descriptor-only `RLOC` vtable, `desc.version = 1`, `desc.size = 16`.
+const TestRelocationCapability = extern struct {
+    domain: TestRelocationDomainId,
+};
+
+/// Test-local mirror of the REFCOUNT_V1 v1.2 vtable image (nine pointer
+/// slots; `src/memory/abi.zig` `ZapRefcountCapabilityV1`). The kernel reads
+/// only `free_detached_region` (CP3's witness reclaim); every other slot is a
+/// trap stub because no kernel path dispatches it.
+const TestRefcountCapabilityV1_2 = extern struct {
+    retain: *const fn (context: *anyopaque, object: *anyopaque) callconv(.c) void,
+    release: *const fn (context: *anyopaque, object: *anyopaque, deep_walk: ?*const anyopaque) callconv(.c) void,
+    retain_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void,
+    release_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32, deep_walk: ?*const anyopaque) callconv(.c) void,
+    allocate_refcounted: *const fn (context: *anyopaque, size: usize, alignment: u32) callconv(.c) ?[*]u8,
+    refcount_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) u32,
+    detach_region: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) bool,
+    adopt_region: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void,
+    free_detached_region: *const fn (object: *anyopaque) callconv(.c) void,
+};
+
+/// REFC descriptor size of a v1.1 manager (six slots, no relocate slots).
+const test_refcount_v1_1_size: u16 = @intCast(6 * @sizeOf(usize));
+/// REFC descriptor size of a v1.2 manager (all nine slots).
+const test_refcount_v1_2_size: u16 = @intCast(@sizeOf(TestRefcountCapabilityV1_2));
+
+/// Status code CP3 adds for a region refused at enqueue (spec §3.3:
+/// `relocation_domain_mismatch`, new non-negative code 3).
+const test_relocation_domain_mismatch_status: i32 = 3;
+
+const test_relocation_domain_a = TestRelocationDomainId{ .high = 0x6a1f_3c58_d0e2_4b97, .low = 0x91c4_7e05_b38d_2fa6 };
+const test_relocation_domain_b = TestRelocationDomainId{ .high = 0x2d84_b9e1_57ca_06f3, .low = 0xe46b_0f92_ad35_c718 };
+
+/// What a relocation test core advertises through `get_capability_desc`.
+const RelocationTestCoreShape = struct {
+    /// Distinguishes two cores with otherwise identical shapes, so each
+    /// instantiation owns its own counters (K7's A versus A′).
+    label: []const u8,
+    declared_caps: u64,
+    /// REFC descriptor size to advertise, or null for "no REFC descriptor".
+    refcount_descriptor_size: ?u16,
+    /// RLOC domain to attest, or null for "no RLOC descriptor".
+    relocation_domain: ?TestRelocationDomainId,
+};
+
+/// A per-instance factory core (reusing `TestManagerCore`'s heap thunks)
+/// whose capability lookup answers REFC and/or RLOC per `shape`, and whose
+/// static `free_detached_region` counts its invocations — the detaching
+/// manager's reclaim authority K7 observes.
+fn RelocationTestCore(comptime shape: RelocationTestCoreShape) type {
+    return struct {
+        var free_detached_region_count: std.atomic.Value(usize) = .init(0);
+
+        fn resetCounters() void {
+            free_detached_region_count.store(0, .monotonic);
+        }
+
+        fn countingFreeDetachedRegion(object: *anyopaque) callconv(.c) void {
+            _ = object;
+            _ = free_detached_region_count.fetchAdd(1, .monotonic);
+        }
+
+        fn trapRetain(context: *anyopaque, object: *anyopaque) callconv(.c) void {
+            _ = context;
+            _ = object;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches retain");
+        }
+
+        fn trapRelease(context: *anyopaque, object: *anyopaque, deep_walk: ?*const anyopaque) callconv(.c) void {
+            _ = context;
+            _ = object;
+            _ = deep_walk;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches release");
+        }
+
+        fn trapRetainSized(context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void {
+            _ = context;
+            _ = object;
+            _ = size;
+            _ = alignment;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches retain_sized");
+        }
+
+        fn trapReleaseSized(context: *anyopaque, object: *anyopaque, size: usize, alignment: u32, deep_walk: ?*const anyopaque) callconv(.c) void {
+            _ = context;
+            _ = object;
+            _ = size;
+            _ = alignment;
+            _ = deep_walk;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches release_sized");
+        }
+
+        fn trapAllocateRefcounted(context: *anyopaque, size: usize, alignment: u32) callconv(.c) ?[*]u8 {
+            _ = context;
+            _ = size;
+            _ = alignment;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches allocate_refcounted");
+        }
+
+        fn trapRefcountSized(context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) u32 {
+            _ = context;
+            _ = object;
+            _ = size;
+            _ = alignment;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches refcount_sized");
+        }
+
+        fn trapDetachRegion(context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) bool {
+            _ = context;
+            _ = object;
+            _ = size;
+            _ = alignment;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches detach_region");
+        }
+
+        fn trapAdoptRegion(context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void {
+            _ = context;
+            _ = object;
+            _ = size;
+            _ = alignment;
+            @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches adopt_region");
+        }
+
+        const refcount_vtable = TestRefcountCapabilityV1_2{
+            .retain = trapRetain,
+            .release = trapRelease,
+            .retain_sized = trapRetainSized,
+            .release_sized = trapReleaseSized,
+            .allocate_refcounted = trapAllocateRefcounted,
+            .refcount_sized = trapRefcountSized,
+            .detach_region = trapDetachRegion,
+            .adopt_region = trapAdoptRegion,
+            .free_detached_region = countingFreeDetachedRegion,
+        };
+
+        const refcount_descriptor = ZapCapabilityDescV1{
+            .id = test_refcount_capability_tag,
+            .version = 1,
+            .size = shape.refcount_descriptor_size orelse 0,
+            .flags = 0,
+            .vtable = @ptrCast(&refcount_vtable),
+        };
+
+        const relocation_vtable = TestRelocationCapability{
+            .domain = shape.relocation_domain orelse .{ .high = 0, .low = 0 },
+        };
+
+        const relocation_descriptor = ZapCapabilityDescV1{
+            .id = test_relocation_capability_tag,
+            .version = 1,
+            .size = @sizeOf(TestRelocationCapability),
+            .flags = 0,
+            .vtable = @ptrCast(&relocation_vtable),
+        };
+
+        fn capabilityLookup(context: *anyopaque, id: u32) callconv(.c) ?*const ZapCapabilityDescV1 {
+            _ = context;
+            if (shape.refcount_descriptor_size != null and id == test_refcount_capability_tag) return &refcount_descriptor;
+            if (shape.relocation_domain != null and id == test_relocation_capability_tag) return &relocation_descriptor;
+            return null;
+        }
+
+        const core = ZapMemoryManagerCoreV1{
+            .abi_major = 1,
+            .abi_minor = 0,
+            .size = @sizeOf(ZapMemoryManagerCoreV1),
+            .declared_caps = shape.declared_caps,
+            .init = TestManagerCore.initThunk,
+            .deinit = TestManagerCore.deinitThunk,
+            .allocate = TestManagerCore.allocateThunk,
+            .deallocate = TestManagerCore.deallocateThunk,
+            .get_capability_desc = capabilityLookup,
+        };
+    };
+}
+
+/// REFC v1.2 + RLOC domain A: the only shape K1 expects to be admitted.
+const RelocationCoreDomainA = RelocationTestCore(.{
+    .label = "domain A",
+    .declared_caps = 0x1,
+    .refcount_descriptor_size = test_refcount_v1_2_size,
+    .relocation_domain = test_relocation_domain_a,
+});
+/// A second, distinct manager attesting the SAME domain A (K7's A′).
+const RelocationCoreDomainAPrime = RelocationTestCore(.{
+    .label = "domain A prime",
+    .declared_caps = 0x1,
+    .refcount_descriptor_size = test_refcount_v1_2_size,
+    .relocation_domain = test_relocation_domain_a,
+});
+/// REFC v1.2 + RLOC domain B.
+const RelocationCoreDomainB = RelocationTestCore(.{
+    .label = "domain B",
+    .declared_caps = 0x1,
+    .refcount_descriptor_size = test_refcount_v1_2_size,
+    .relocation_domain = test_relocation_domain_b,
+});
+/// REFC v1.2 with NO RLOC attestation: refcounted, not relocation-admitted.
+const RelocationCoreWithoutAttestation = RelocationTestCore(.{
+    .label = "no RLOC",
+    .declared_caps = 0x1,
+    .refcount_descriptor_size = test_refcount_v1_2_size,
+    .relocation_domain = null,
+});
+/// REFC v1.1 (no relocate slots) that nevertheless attests RLOC domain A.
+const RelocationCoreRefcountV1_1 = RelocationTestCore(.{
+    .label = "REFC v1.1",
+    .declared_caps = 0x1,
+    .refcount_descriptor_size = test_refcount_v1_1_size,
+    .relocation_domain = test_relocation_domain_a,
+});
+/// Arena-like (bulk, no REFC) that attests RLOC domain A: RLOC alone must
+/// never admit relocation.
+const RelocationCoreWithoutRefcount = RelocationTestCore(.{
+    .label = "no REFC",
+    .declared_caps = 0x0,
+    .refcount_descriptor_size = null,
+    .relocation_domain = test_relocation_domain_a,
+});
+
+fn resetRelocationCounters() void {
+    RelocationCoreDomainA.resetCounters();
+    RelocationCoreDomainAPrime.resetCounters();
+    RelocationCoreDomainB.resetCounters();
+    RelocationCoreWithoutAttestation.resetCounters();
+    RelocationCoreRefcountV1_1.resetCounters();
+    RelocationCoreWithoutRefcount.resetCounters();
+    relocation_caller_hook_count.store(0, .monotonic);
+}
+
+/// Test-local view of the per-process admission CP2 mints in
+/// `createProcessBinding` (spec §3.1 `ManagerAdmission`).
+const TestManagerAdmission = struct {
+    model: pid_table.ReclamationModel,
+    relocation_domain: ?TestRelocationDomainId,
+};
+
+/// CP1 shim: the admission the kernel minted into a spawned process's manager
+/// binding. At HEAD the binding carries no admission at all — the pid model
+/// bits and the binding are minted at two different points and nothing
+/// records a relocation identity (spec §1.1) — so the shim reports none. CP2
+/// replaces this body with a read of the binding's `ManagerAdmission`.
+fn testReadManagerAdmission(manager: process_module.ManagerContext) ?TestManagerAdmission {
+    _ = manager;
+    return null;
+}
+
+/// The payload a relocation test "detaches". The kernel never interprets a
+/// moved payload, so a static buffer stands in for the region.
+var relocation_payload_storage: [64]u8 = [_]u8{0xC3} ** 64;
+
+/// Counts the caller-supplied reclaim hook — today's `movedOrphanReclaim`
+/// shape, which dispatches through the MANIFEST manager rather than the
+/// detaching one (spec §1.1 G2).
+var relocation_caller_hook_count: std.atomic.Value(usize) = .init(0);
+
+fn countingRelocationCallerHook(payload_pointer: [*]const u8) callconv(.c) void {
+    _ = payload_pointer;
+    _ = relocation_caller_hook_count.fetchAdd(1, .monotonic);
+}
+
+const relocation_marker_payload = "relocation-marker";
+
+/// Shared probe for the K2–K7 two-process cells.
+const RelocationSendProbe = struct {
+    receiver_pid_bits: u64 = 0,
+    send_status: i32 = std.math.minInt(i32),
+    /// Whether the FIRST envelope the receiver took was the plain marker
+    /// (true) or the region (false). Null until the receiver ran.
+    first_envelope_was_marker: ?bool = null,
+    /// The root the receiver's region take returned, if any.
+    taken_root: ?[*]const u8 = null,
+    receiver_finished: bool = false,
+};
+
+/// Sender for K2/K3/K4: publish the region, THEN a plain marker (pairwise
+/// FIFO), so the receiver's first envelope tells whether the region was
+/// enqueued at all.
+fn relocationRegionThenMarkerSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    // CP3: zap_proc_send_region(process, target, root, len).
+    probe.send_status = zap_proc_send_moved(
+        process,
+        probe.receiver_pid_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+        countingRelocationCallerHook,
+    );
+    _ = zap_proc_send(process, probe.receiver_pid_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
+}
+
+/// Receiver for K2/K3/K4: take exactly one envelope, record whether it was
+/// the marker or the region (taking the region when it is one), free it, and
+/// exit — anything still queued is drained by teardown.
+fn relocationFirstEnvelopeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    const is_region = payload_pointer != null and
+        @intFromPtr(payload_pointer.?) == @intFromPtr(&relocation_payload_storage);
+    probe.first_envelope_was_marker = !is_region and payload_len == relocation_marker_payload.len and
+        std.mem.eql(u8, payload_pointer.?[0..payload_len], relocation_marker_payload);
+    // CP4: zap_proc_envelope_begin_region_adopt + commit.
+    if (is_region) probe.taken_root = zap_proc_envelope_take_moved(envelope);
+    zap_proc_envelope_free(envelope);
+    probe.receiver_finished = true;
+}
+
+/// Register `sender_core` in slot 1 and `receiver_core` in slot 2 over the
+/// default manifest, spawn the receiver then the sender, and run to quiescence.
+fn runRelocationRegionSend(
+    sender_core: *const ZapMemoryManagerCoreV1,
+    receiver_core: *const ZapMemoryManagerCoreV1,
+    probe: *RelocationSendProbe,
+) !void {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(sender_core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(receiver_core)));
+    const receiver_bits = zap_proc_spawn_at(relocationFirstEnvelopeReceiverEntry, probe, 2);
+    try testing.expect(receiver_bits != concurrency.Pid.invalid.toBits());
+    probe.receiver_pid_bits = receiver_bits;
+    const sender_bits = zap_proc_spawn_at(relocationRegionThenMarkerSenderEntry, probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    try testing.expect(probe.receiver_finished);
+}
+
+/// K1 probe: what one spawned process observes about its own binding.
+const RelocationAdmissionProbe = struct {
+    observed: bool = false,
+    admission: ?TestManagerAdmission = null,
+    pid_model: pid_table.ReclamationModel = .bulk_or_never,
+};
+
+fn relocationAdmissionObserverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationAdmissionProbe = @ptrCast(@alignCast(argument.?));
+    probe.admission = testReadManagerAdmission(contextFromHandle(process).record.pcb.manager);
+    probe.pid_model = concurrency.Pid.fromBits(zap_proc_self(process)).model;
+    probe.observed = true;
+}
+
+test "abi: relocation — spawn mints a relocation admission only from REFC v1.2 + RLOC" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(&RelocationCoreWithoutAttestation.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(3, @ptrCast(&RelocationCoreRefcountV1_1.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(4, @ptrCast(&RelocationCoreWithoutRefcount.core)));
+
+    var probes = [_]RelocationAdmissionProbe{ .{}, .{}, .{}, .{} };
+    for (&probes, 1..) |*probe, manager_index| {
+        const pid_bits = zap_proc_spawn_at(relocationAdmissionObserverEntry, probe, @intCast(manager_index));
+        try testing.expect(pid_bits != concurrency.Pid.invalid.toBits());
+    }
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    for (probes) |probe| {
+        try testing.expect(probe.observed);
+        // Every binding carries an admission, and the pid model bits come
+        // from it (one mint point for the per-process manager facts).
+        const admission = probe.admission orelse return error.BindingCarriesNoManagerAdmission;
+        try testing.expectEqual(probe.pid_model, admission.model);
+    }
+    // Only REFC v1.2 + a non-zero RLOC domain is relocation-admitted.
+    try testing.expectEqual(@as(?TestRelocationDomainId, test_relocation_domain_a), probes[0].admission.?.relocation_domain);
+    try testing.expectEqual(@as(?TestRelocationDomainId, null), probes[1].admission.?.relocation_domain);
+    try testing.expectEqual(@as(?TestRelocationDomainId, null), probes[2].admission.?.relocation_domain);
+    try testing.expectEqual(@as(?TestRelocationDomainId, null), probes[3].admission.?.relocation_domain);
+    try testing.expectEqual(pid_table.ReclamationModel.refcounted, probes[2].pid_model);
+    try testing.expectEqual(pid_table.ReclamationModel.bulk_or_never, probes[3].pid_model);
+}
+
+test "abi: relocation — a region is never delivered across domains" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    var probe = RelocationSendProbe{};
+    try runRelocationRegionSend(&RelocationCoreDomainA.core, &RelocationCoreDomainB.core, &probe);
+
+    // The authoritative enqueue refuses the cross-domain region with nothing
+    // allocated: the receiver's first (and only) envelope is the marker, and
+    // no reclaim ran anywhere (the sender still owns the region).
+    try testing.expectEqual(test_relocation_domain_mismatch_status, probe.send_status);
+    try testing.expectEqual(@as(?bool, true), probe.first_envelope_was_marker);
+    try testing.expectEqual(@as(?[*]const u8, null), probe.taken_root);
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+}
+
+test "abi: relocation — a sender without relocation admission cannot publish a region" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    // Both ends are refcounted v1.2 managers WITHOUT an RLOC attestation:
+    // both domains are zero, and a zero domain never matches (I6), not even
+    // another zero domain.
+    var probe = RelocationSendProbe{};
+    try runRelocationRegionSend(&RelocationCoreWithoutAttestation.core, &RelocationCoreWithoutAttestation.core, &probe);
+
+    try testing.expectEqual(test_relocation_domain_mismatch_status, probe.send_status);
+    try testing.expectEqual(@as(?bool, true), probe.first_envelope_was_marker);
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreWithoutAttestation.free_detached_region_count.load(.monotonic));
+}
+
+test "abi: relocation — same-domain region delivers and adopt-commit clears the witness" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    var probe = RelocationSendProbe{};
+    try runRelocationRegionSend(&RelocationCoreDomainA.core, &RelocationCoreDomainAPrime.core, &probe);
+
+    // Regression guard: two distinct managers attesting the same domain trade
+    // the region by pointer, and the committed take leaves nothing for
+    // `zap_proc_envelope_free` to reclaim.
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expectEqual(@as(?bool, false), probe.first_envelope_was_marker);
+    try testing.expectEqual(@intFromPtr(&relocation_payload_storage), @intFromPtr(probe.taken_root.?));
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainAPrime.free_detached_region_count.load(.monotonic));
+}
+
+/// K5 sender: publish a FLIGHT (a Blob/Socket-style moved reference, not a
+/// manager region) with its own reclaim hook.
+fn relocationFlightSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    // CP3: zap_proc_send_flight(process, target, root, len, reclaim).
+    probe.send_status = zap_proc_send_moved(
+        process,
+        probe.receiver_pid_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+        countingRelocationCallerHook,
+    );
+}
+
+/// K5 receiver: a REGION receive (a `receive [i64]`-shaped arm) applied to
+/// whatever arrives, then the ordinary envelope free.
+fn relocationRegionTakeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    // CP4: zap_proc_envelope_begin_region_adopt (must answer not_a_region).
+    probe.taken_root = zap_proc_envelope_take_moved(envelope);
+    zap_proc_envelope_free(envelope);
+    probe.receiver_finished = true;
+}
+
+test "abi: relocation — region take refuses a flight fragment and keeps its reclaim obligation" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    var probe = RelocationSendProbe{};
+    const receiver_bits = zap_proc_spawn(relocationRegionTakeReceiverEntry, &probe);
+    try testing.expect(receiver_bits != concurrency.Pid.invalid.toBits());
+    probe.receiver_pid_bits = receiver_bits;
+    const sender_bits = zap_proc_spawn(relocationFlightSenderEntry, &probe);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // The region take must refuse a flight (a Blob payload is not a manager
+    // region) WITHOUT clearing the fragment, so the envelope free still runs
+    // the flight's own reclaim exactly once.
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.receiver_finished);
+    try testing.expectEqual(@as(?[*]const u8, null), probe.taken_root);
+    try testing.expectEqual(@as(usize, 1), relocation_caller_hook_count.load(.monotonic));
+}
+
+/// K6 receiver (domain A): build a region envelope in this process's own
+/// envelope page — bypassing the enqueue check, which is the only way a
+/// foreign-domain witness can reach a receive — then run the region take.
+fn relocationForeignWitnessReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    const envelope = context.record.envelope_handle.allocate() catch {
+        probe.receiver_finished = true;
+        return;
+    };
+    // CP3 stamps `.transfer = .region{ domain B, RelocationCoreDomainB's free_detached_region }`
+    // here; at HEAD a moved fragment carries no witness at all (spec §1.1 G3).
+    envelope.fragment = .{
+        .payload_pointer = &relocation_payload_storage,
+        .payload_byte_length = relocation_payload_storage.len,
+        .payload_origin_page = null,
+        .moved_reclaim = countingRelocationCallerHook,
+    };
+    // CP4: zap_proc_envelope_begin_region_adopt (must answer
+    // relocation_domain_mismatch and leave the fragment intact).
+    probe.taken_root = zap_proc_envelope_take_moved(@ptrCast(envelope));
+    zap_proc_envelope_free(@ptrCast(envelope));
+    probe.receiver_finished = true;
+}
+
+test "abi: relocation — receive-side domain mismatch keeps the obligation" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    var probe = RelocationSendProbe{};
+    const receiver_bits = zap_proc_spawn_at(relocationForeignWitnessReceiverEntry, &probe, 1);
+    try testing.expect(receiver_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // A domain-B witness reaching a domain-A receive is refused before the
+    // obligation is touched, and the free reclaims exactly once.
+    try testing.expect(probe.receiver_finished);
+    try testing.expectEqual(@as(?[*]const u8, null), probe.taken_root);
+    try testing.expectEqual(@as(usize, 1), relocation_caller_hook_count.load(.monotonic));
+}
+
+/// K7 receiver: take exactly one envelope (the marker sent FIRST), then exit
+/// with the region still queued — the receiver-dies-first orphan.
+fn relocationMarkerOnlyReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.first_envelope_was_marker = payload_pointer != null and payload_len == relocation_marker_payload.len and
+        std.mem.eql(u8, payload_pointer.?[0..payload_len], relocation_marker_payload);
+    zap_proc_envelope_free(envelope);
+    probe.receiver_finished = true;
+}
+
+/// K7 sender: marker first, then the region with today's caller-chosen
+/// (manifest-style) reclaim hook.
+fn relocationMarkerThenRegionSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    _ = zap_proc_send(process, probe.receiver_pid_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
+    // CP3: zap_proc_send_region(process, target, root, len) — no hook; the
+    // kernel stamps the sender admission's free_detached_region.
+    probe.send_status = zap_proc_send_moved(
+        process,
+        probe.receiver_pid_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+        countingRelocationCallerHook,
+    );
+}
+
+test "abi: relocation — an orphan is reclaimed by the detaching manager" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(&RelocationCoreDomainAPrime.core)));
+    var probe = RelocationSendProbe{};
+    const receiver_bits = zap_proc_spawn_at(relocationMarkerOnlyReceiverEntry, &probe, 2);
+    try testing.expect(receiver_bits != concurrency.Pid.invalid.toBits());
+    probe.receiver_pid_bits = receiver_bits;
+    const sender_bits = zap_proc_spawn_at(relocationMarkerThenRegionSenderEntry, &probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // The region was delivered, the receiver died holding it, and the
+    // teardown drain reclaimed it through the DETACHING manager (A) — not the
+    // adopting-side manager (A′), and not a caller-chosen manifest hook.
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expectEqual(@as(?bool, true), probe.first_envelope_was_marker);
+    try testing.expectEqual(@as(usize, 1), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainAPrime.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+}
+
+/// K8 probe: the sender's view of a stale target whose slot was recycled.
+const RelocationStaleTargetProbe = struct {
+    stale_target_bits: u64 = 0,
+    move_admissible: ?bool = null,
+    send_status: i32 = std.math.minInt(i32),
+};
+
+fn relocationStaleTargetSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationStaleTargetProbe = @ptrCast(@alignCast(argument.?));
+    // CP3: zap_proc_region_move_admissible(process, stale_target_bits).
+    probe.move_admissible = zap_proc_pid_is_refcounted(probe.stale_target_bits);
+    // CP3: zap_proc_send_region(process, stale_target_bits, root, len).
+    probe.send_status = zap_proc_send_moved(
+        process,
+        probe.stale_target_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+        countingRelocationCallerHook,
+    );
+}
+
+test "abi: relocation — region_move_admissible tracks the target generation" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    TestManagerCore.resetAccounting();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(&RelocationCoreDomainB.core)));
+
+    // A domain-A target runs to exit, releasing its slot...
+    var alloc_probe = PerProcessAllocProbe{ .byte_length = 8 };
+    const stale_bits = zap_proc_spawn_at(perProcessAllocatingEntry, &alloc_probe, 1);
+    try testing.expect(stale_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // ...and a domain-B process recycles it. Both are refcounted, so the pid
+    // model bits alone cannot tell the two generations apart.
+    const recycled_bits = zap_proc_spawn_at(perProcessAllocatingEntry, &alloc_probe, 2);
+    try testing.expect(recycled_bits != concurrency.Pid.invalid.toBits());
+    const stale_pid = concurrency.Pid.fromBits(stale_bits);
+    const recycled_pid = concurrency.Pid.fromBits(recycled_bits);
+    try testing.expectEqual(stale_pid.slot, recycled_pid.slot);
+    try testing.expect(stale_pid.generation != recycled_pid.generation);
+    try testing.expectEqual(stale_pid.model, recycled_pid.model);
+
+    var probe = RelocationStaleTargetProbe{ .stale_target_bits = stale_bits };
+    const sender_bits = zap_proc_spawn_at(relocationStaleTargetSenderEntry, &probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // The admissibility pre-check resolves the generation (a stale pid is not
+    // admissible) instead of trusting the claimed model bits, and the
+    // authoritative enqueue dead-letters with nothing reclaimed.
+    try testing.expectEqual(@as(?bool, false), probe.move_admissible);
+    try testing.expectEqual(ZapProcStatus.dead_lettered, probe.send_status);
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+}
+
+/// K9 probe.
+const RelocationPublishOomProbe = struct {
+    send_status: i32 = std.math.minInt(i32),
+    filled_page: bool = false,
+};
+
+/// K9 sender: fill this process's envelope page with self-addressed messages
+/// (nobody frees them, so no slot recycles), make the reservoir unable to
+/// grow, then publish a region to itself. The publish must fail with
+/// `out_of_memory` and run no reclaim; the caller still owns the region.
+fn relocationPublishOomSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationPublishOomProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    const self_bits = zap_proc_self(process);
+    while (true) {
+        if (context.record.envelope_handle.owned_pages) |head_page| {
+            if (head_page.bump_cursor == head_page.capacity and head_page.recycled_slots.load(.acquire) == null) break;
+        }
+        if (zap_proc_send(process, self_bits, null, 0) != ZapProcStatus.ok) return;
+    }
+    probe.filled_page = true;
+
+    const pool = &runtime_state.envelope_pool;
+    const backing = pool.backing_allocator;
+    pool.trim();
+    pool.backing_allocator = std.testing.failing_allocator;
+    defer pool.backing_allocator = backing;
+    // CP3: zap_proc_send_region(process, self_bits, root, len).
+    probe.send_status = zap_proc_send_moved(
+        process,
+        self_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+        countingRelocationCallerHook,
+    );
+}
+
+test "abi: relocation — send_region OOM rolls back with no reclaim" {
+    // Single-core seeded backend: the reservoir fault injection above must not
+    // race another core's page traffic.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x03A_0009, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    var probe = RelocationPublishOomProbe{};
+    const sender_bits = zap_proc_spawn_at(relocationPublishOomSenderEntry, &probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.filled_page);
+    try testing.expectEqual(ZapProcStatus.out_of_memory, probe.send_status);
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+}

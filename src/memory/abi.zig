@@ -752,3 +752,35 @@ test "capability-axis declared_caps values" {
         (CAPS_INDIVIDUAL_NO_REFCOUNT >> RECLAMATION_MODEL_SHIFT) & RECLAMATION_MODEL_MASK,
     );
 }
+
+test "RLOC relocation capability: tag round-trips, 16-byte layout, zero domain reserved (P1-PROG-03a A2)" {
+    // RED until P1-PROG-03a CP2 lands the canonical relocation-domain
+    // declarations (spec §3.1). The body is gated on their presence so this
+    // file compiles at every commit; the presence check is today's failing
+    // assertion.
+    const declarations = @This();
+    const relocation_capability_declared = comptime @hasDecl(declarations, "RLOC_TAG") and
+        @hasDecl(declarations, "ZapRelocationDomainIdV1") and
+        @hasDecl(declarations, "ZapRelocationCapabilityV1") and
+        @hasDecl(declarations, "ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1");
+    try std.testing.expect(relocation_capability_declared);
+    if (comptime relocation_capability_declared) {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf, declarations.RLOC_TAG, builtin.target.cpu.arch.endian());
+        try std.testing.expectEqualStrings("RLOC", &buf);
+
+        // The domain id is two u64 halves (128 bits), and the descriptor-only
+        // RLOC vtable is exactly that id (`desc.size = 16`).
+        const DomainId = declarations.ZapRelocationDomainIdV1;
+        try std.testing.expectEqual(@as(usize, 16), @sizeOf(DomainId));
+        try std.testing.expectEqual(@as(usize, 0), @offsetOf(DomainId, "high"));
+        try std.testing.expectEqual(@as(usize, 8), @offsetOf(DomainId, "low"));
+        try std.testing.expectEqual(@as(usize, 16), @sizeOf(declarations.ZapRelocationCapabilityV1));
+        try std.testing.expectEqual(@as(usize, 0), @offsetOf(declarations.ZapRelocationCapabilityV1, "domain"));
+
+        // The all-zero id is reserved for "not relocation-admitted", so the
+        // first-party PageBlock domain must never be it.
+        const page_block = declarations.ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1;
+        try std.testing.expect(page_block.high != 0 or page_block.low != 0);
+    }
+}
