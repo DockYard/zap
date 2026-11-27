@@ -4351,27 +4351,34 @@ pub const Interpreter = struct {
         return error.CtfeFailure;
     }
 
-    /// How a `union_switch` prong ended: with the value its terminal
-    /// `case_break` yields to the switch's `dest`, or by leaving the
-    /// function (a `ret` or a jump) with `exit`.
-    const UnionSwitchProngOutcome = union(enum) {
-        value: CtValue,
-        exit: ExecResult,
-    };
-
-    /// Run one `union_switch` prong's body.
-    fn execUnionSwitchProng(self: *Interpreter, instrs: []const ir.Instruction, frame: *Frame) CtfeInterpretError!UnionSwitchProngOutcome {
+    /// Run the body of one prong of `union_switch`: a variant's
+    /// `body_instrs`, or the catch-all's `else_instrs`. A prong body is a
+    /// decision stream nested in a `case_block` (see `ir.UnionSwitch`), so
+    /// like a `guard_block`'s body it hands every exit to the enclosing
+    /// stream: a leaf's `case_break` leaves that `case_block`, which takes
+    /// the value, and a `ret` or a jump leaves the function. A prong that
+    /// completes -- a refutable sub-pattern in it fell through -- yields
+    /// `completed_result`, or void, to the switch's `dest`, and the
+    /// enclosing stream goes on to its next test.
+    fn execUnionSwitchProngBody(
+        self: *Interpreter,
+        union_switch: ir.UnionSwitch,
+        instrs: []const ir.Instruction,
+        completed_result: ?ir.LocalId,
+        frame: *Frame,
+    ) CtfeInterpretError!ExecResult {
         for (instrs, 0..) |instr, idx| {
             self.setCurrentInstructionIndex(idx);
             const r = try self.execOneInstruction(instr, frame);
             switch (r) {
-                .returned => |v| return .{ .exit = .{ .returned = v } },
                 .continued => {},
-                .broke => |v| return .{ .value = v orelse .void },
-                .jumped => |target| return .{ .exit = .{ .jumped = target } },
+                .returned => |v| return .{ .returned = v },
+                .broke => |v| return .{ .broke = v },
+                .jumped => |target| return .{ .jumped = target },
             }
         }
-        return .{ .value = .void };
+        frame.setLocal(union_switch.dest, if (completed_result) |result_local| try self.readLocal(frame, result_local) else .void);
+        return .continued;
     }
 
     fn execUnionSwitch(self: *Interpreter, us: ir.UnionSwitch, frame: *Frame) CtfeInterpretError!ExecResult {
@@ -4395,24 +4402,14 @@ pub const Interpreter = struct {
                                 else => frame.setLocal(binding.local_index, payload_struct),
                             }
                         }
-                        // Execute body; its terminal `case_break` carries
-                        // the prong's value.
-                        frame.setLocal(us.dest, switch (try self.execUnionSwitchProng(case.body_instrs, frame)) {
-                            .value => |value| value,
-                            .exit => |exit| return exit,
-                        });
-                        return .continued;
+                        return self.execUnionSwitchProngBody(us, case.body_instrs, null, frame);
                     }
                 }
                 // No explicit variant matched: fall into the catch-all `_`
                 // prong (`else_instrs` / `else_result`) when present, exactly
                 // like the runtime `union_switch` lowering. Only when there
                 // is no catch-all is this a genuine match failure.
-                if (us.has_else) {
-                    const result = try self.execBranch(us.else_instrs, us.else_result, frame);
-                    frame.setLocal(us.dest, result);
-                    return .continued;
-                }
+                if (us.has_else) return self.execUnionSwitchProngBody(us, us.else_instrs, us.else_result, frame);
                 try self.emitError(.match_failure, "no matching union variant");
                 return error.CtfeFailure;
             },
@@ -4427,19 +4424,11 @@ pub const Interpreter = struct {
                                 }
                             }
                         }
-                        frame.setLocal(us.dest, switch (try self.execUnionSwitchProng(case.body_instrs, frame)) {
-                            .value => |value| value,
-                            .exit => |exit| return exit,
-                        });
-                        return .continued;
+                        return self.execUnionSwitchProngBody(us, case.body_instrs, null, frame);
                     }
                 }
                 // Catch-all `_` prong, as on the union_val path above.
-                if (us.has_else) {
-                    const result = try self.execBranch(us.else_instrs, us.else_result, frame);
-                    frame.setLocal(us.dest, result);
-                    return .continued;
-                }
+                if (us.has_else) return self.execUnionSwitchProngBody(us, us.else_instrs, us.else_result, frame);
                 try self.emitError(.match_failure, "no matching struct type");
                 return error.CtfeFailure;
             },
@@ -15539,11 +15528,64 @@ test "capability: runtime-only builtins fail at compile time" {
     try testing.expectEqual(CtfeErrorKind.capability_violation, interp.errors.items[0].kind);
 }
 
+/// A function for the comptime `case`-over-a-union tests: `prelude`, then
+/// the `case_block` (dest `case_dest`) whose decision stream is
+/// `decision_stream`, then `ret case_dest`. This is the shape decision-tree
+/// lowering emits: a `union_switch` only ever sits in a `case_block`'s
+/// `pre_instrs` (or a prong / `guard_block` nested in them), shares the
+/// `case_block`'s dest, and yields through `case_break` leaves that leave
+/// that `case_block`.
+fn makeUnionCaseFunctionForTest(
+    allocator: std.mem.Allocator,
+    prelude: []const ir.Instruction,
+    case_dest: ir.LocalId,
+    decision_stream: []const ir.Instruction,
+    local_count: u32,
+) !ir.Function {
+    const instructions = try allocator.alloc(ir.Instruction, prelude.len + 2);
+    @memcpy(instructions[0..prelude.len], prelude);
+    instructions[prelude.len] = .{ .case_block = .{
+        .dest = case_dest,
+        .pre_instrs = decision_stream,
+        .arms = &.{},
+        .default_instrs = &.{},
+        .default_result = null,
+    } };
+    instructions[prelude.len + 1] = .{ .ret = .{ .value = case_dest } };
+    const blocks = try allocator.alloc(ir.Block, 1);
+    blocks[0] = .{ .label = 0, .instructions = instructions };
+    return .{
+        .id = 0,
+        .name = "pick",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .i64,
+        .body = blocks,
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = local_count,
+    };
+}
+
+/// Evaluate `function` (id 0, no arguments) at comptime and expect the
+/// integer `expected`.
+fn expectComptimeIntegerForTest(allocator: std.mem.Allocator, function: ir.Function, expected: i64) !void {
+    const functions = [_]ir.Function{function};
+    const program = makeTestProgram(&functions);
+    var interp = try Interpreter.init(allocator, &program);
+    defer interp.deinit();
+
+    const result = try interp.evalFunction(0, &.{});
+    try testing.expect(result == .int);
+    try testing.expectEqual(expected, result.int);
+}
+
 // GAP-P1-05: a comptime-evaluated `case` over a union whose runtime value
 // matches none of the explicit variants must fall into the catch-all `_`
-// prong (`else_instrs` / `else_result`) instead of raising a spurious
-// "no matching union variant" compile error. Pre-fix `execUnionSwitch`
-// ignored `else_instrs`, so this errored on valid code.
+// prong (`else_instrs`) instead of raising a spurious "no matching union
+// variant" compile error. Pre-fix `execUnionSwitch` ignored `else_instrs`,
+// so this errored on valid code.
 test "GAP-P1-05: comptime union_switch falls into else_instrs on no match" {
     var arena = testArena();
     defer arena.deinit();
@@ -15552,10 +15594,12 @@ test "GAP-P1-05: comptime union_switch falls into else_instrs on no match" {
     // fn pick():
     //   %0 = const_int 7
     //   %1 = union_init MyUnion.VariantB(%0)   // not in explicit cases
-    //   union_switch %1 {
-    //     case VariantA -> { %3 = const_int 1; result %3 }
-    //     _ -> { %4 = const_int 999; result %4 }
-    //   } -> %2
+    //   case_block -> %2 {
+    //     union_switch %1 -> %2 {
+    //       case VariantA -> { %3 = const_int 1; case_break %3 }
+    //       _ -> { %4 = const_int 999; case_break %4 }
+    //     }
+    //   }
     //   ret %2
     const case_body = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 3, .value = 1 } },
@@ -15568,50 +15612,25 @@ test "GAP-P1-05: comptime union_switch falls into else_instrs on no match" {
     }};
     const else_instrs = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 4, .value = 999 } },
+        .{ .case_break = .{ .value = 4 } },
     };
 
-    const func = ir.Function{
-        .id = 0,
-        .name = "pick",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .const_int = .{ .dest = 0, .value = 7 } },
-                .{ .union_init = .{
-                    .dest = 1,
-                    .union_type = "MyUnion",
-                    .variant_name = "VariantB",
-                    .value = 0,
-                } },
-                .{ .union_switch = .{
-                    .dest = 2,
-                    .scrutinee = 1,
-                    .cases = &cases,
-                    .else_instrs = &else_instrs,
-                    .else_result = 4,
-                    .has_else = true,
-                } },
-                .{ .ret = .{ .value = 2 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 5,
-    };
-    const functions = [_]ir.Function{func};
-    const program = makeTestProgram(&functions);
-    var interp = try Interpreter.init(alloc, &program);
-    defer interp.deinit();
-
-    const result = try interp.evalFunction(0, &.{});
-    try testing.expectEqual(@as(i64, 999), result.int);
+    const function = try makeUnionCaseFunctionForTest(alloc, &.{
+        .{ .const_int = .{ .dest = 0, .value = 7 } },
+        .{ .union_init = .{ .dest = 1, .union_type = "MyUnion", .variant_name = "VariantB", .value = 0 } },
+    }, 2, &.{
+        .{ .union_switch = .{
+            .dest = 2,
+            .scrutinee = 1,
+            .cases = &cases,
+            .else_instrs = &else_instrs,
+            .has_else = true,
+        } },
+    }, 5);
+    try expectComptimeIntegerForTest(alloc, function, 999);
 }
 
-test "comptime union_switch yields the matched prong's case_break value" {
+test "comptime case over a union yields the matched prong's case_break value" {
     var arena = testArena();
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -15619,9 +15638,11 @@ test "comptime union_switch yields the matched prong's case_break value" {
     // fn pick():
     //   %0 = const_int 7
     //   %1 = union_init MyUnion.VariantA(%0)
-    //   union_switch %1 {
-    //     case VariantA -> { %3 = const_int 1; case_break %3 }
-    //   } -> %2
+    //   case_block -> %2 {
+    //     union_switch %1 -> %2 {
+    //       case VariantA -> { %3 = const_int 1; case_break %3 }
+    //     }
+    //   }
     //   ret %2
     const case_body = [_]ir.Instruction{
         .{ .const_int = .{ .dest = 3, .value = 1 } },
@@ -15633,42 +15654,147 @@ test "comptime union_switch yields the matched prong's case_break value" {
         .body_instrs = &case_body,
     }};
 
-    const func = ir.Function{
-        .id = 0,
-        .name = "pick",
-        .scope_id = 0,
-        .arity = 0,
-        .params = &.{},
-        .return_type = .i64,
-        .body = &.{ir.Block{
-            .label = 0,
-            .instructions = &.{
-                .{ .const_int = .{ .dest = 0, .value = 7 } },
-                .{ .union_init = .{
-                    .dest = 1,
-                    .union_type = "MyUnion",
-                    .variant_name = "VariantA",
-                    .value = 0,
-                } },
-                .{ .union_switch = .{
-                    .dest = 2,
-                    .scrutinee = 1,
-                    .cases = &cases,
-                } },
-                .{ .ret = .{ .value = 2 } },
-            },
-        }},
-        .is_closure = false,
-        .captures = &.{},
-        .local_count = 4,
-    };
-    const functions = [_]ir.Function{func};
-    const program = makeTestProgram(&functions);
-    var interp = try Interpreter.init(alloc, &program);
-    defer interp.deinit();
+    const function = try makeUnionCaseFunctionForTest(alloc, &.{
+        .{ .const_int = .{ .dest = 0, .value = 7 } },
+        .{ .union_init = .{ .dest = 1, .union_type = "MyUnion", .variant_name = "VariantA", .value = 0 } },
+    }, 2, &.{
+        .{ .union_switch = .{ .dest = 2, .scrutinee = 1, .cases = &cases } },
+    }, 4);
+    try expectComptimeIntegerForTest(alloc, function, 1);
+}
 
-    const result = try interp.evalFunction(0, &.{});
-    try testing.expectEqual(@as(i64, 1), result.int);
+test "comptime union_switch in a guard_block leaves the case on a match, skipping the sibling test" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // fn pick():
+    //   %0 = const_int 7
+    //   %1 = union_init MyUnion.VariantA(%0)
+    //   %5 = const_bool true
+    //   case_block -> %2 {
+    //     guard_block %5 {
+    //       union_switch %1 -> %2 {
+    //         case VariantA -> { %3 = const_int 1; case_break %3 }
+    //       }
+    //     }
+    //     %4 = const_int 2; case_break %4      // the next arm's test
+    //   }
+    //   ret %2
+    const case_body = [_]ir.Instruction{
+        .{ .const_int = .{ .dest = 3, .value = 1 } },
+        .{ .case_break = .{ .value = 3 } },
+    };
+    const cases = [_]ir.UnionCase{.{
+        .variant_name = "VariantA",
+        .field_bindings = &.{},
+        .body_instrs = &case_body,
+    }};
+    const guarded = [_]ir.Instruction{
+        .{ .union_switch = .{ .dest = 2, .scrutinee = 1, .cases = &cases } },
+    };
+
+    const function = try makeUnionCaseFunctionForTest(alloc, &.{
+        .{ .const_int = .{ .dest = 0, .value = 7 } },
+        .{ .union_init = .{ .dest = 1, .union_type = "MyUnion", .variant_name = "VariantA", .value = 0 } },
+        .{ .const_bool = .{ .dest = 5, .value = true } },
+    }, 2, &.{
+        .{ .guard_block = .{ .condition = 5, .body = &guarded } },
+        .{ .const_int = .{ .dest = 4, .value = 2 } },
+        .{ .case_break = .{ .value = 4 } },
+    }, 6);
+    try expectComptimeIntegerForTest(alloc, function, 1);
+}
+
+test "comptime nested union_switch leaves the case from the inner prong, skipping the outer prong's next test" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // fn pick():
+    //   %0 = const_int 7
+    //   %1 = union_init Inner.Leaf(%0)
+    //   %2 = union_init Outer.Wrapped(%1)
+    //   case_block -> %3 {
+    //     union_switch %2 -> %3 {
+    //       case Wrapped(%4) -> {
+    //         union_switch %4 -> %3 {
+    //           case Leaf -> { %5 = const_int 1; case_break %5 }
+    //         }
+    //         %6 = const_int 2; case_break %6    // the outer prong's next test
+    //       }
+    //     }
+    //   }
+    //   ret %3
+    const inner_body = [_]ir.Instruction{
+        .{ .const_int = .{ .dest = 5, .value = 1 } },
+        .{ .case_break = .{ .value = 5 } },
+    };
+    const inner_cases = [_]ir.UnionCase{.{
+        .variant_name = "Leaf",
+        .field_bindings = &.{},
+        .body_instrs = &inner_body,
+    }};
+    const outer_body = [_]ir.Instruction{
+        .{ .union_switch = .{ .dest = 3, .scrutinee = 4, .cases = &inner_cases } },
+        .{ .const_int = .{ .dest = 6, .value = 2 } },
+        .{ .case_break = .{ .value = 6 } },
+    };
+    const outer_cases = [_]ir.UnionCase{.{
+        .variant_name = "Wrapped",
+        .field_bindings = &.{.{ .field_name = "", .local_name = "", .local_index = 4 }},
+        .body_instrs = &outer_body,
+    }};
+
+    const function = try makeUnionCaseFunctionForTest(alloc, &.{
+        .{ .const_int = .{ .dest = 0, .value = 7 } },
+        .{ .union_init = .{ .dest = 1, .union_type = "Inner", .variant_name = "Leaf", .value = 0 } },
+        .{ .union_init = .{ .dest = 2, .union_type = "Outer", .variant_name = "Wrapped", .value = 1 } },
+    }, 3, &.{
+        .{ .union_switch = .{ .dest = 3, .scrutinee = 2, .cases = &outer_cases } },
+    }, 7);
+    try expectComptimeIntegerForTest(alloc, function, 1);
+}
+
+test "comptime union_switch prong that completes falls through to the case's next test" {
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // fn pick():
+    //   %0 = const_int 7
+    //   %1 = union_init MyUnion.VariantA(%0)
+    //   %5 = const_bool false
+    //   case_block -> %2 {
+    //     union_switch %1 -> %2 {
+    //       case VariantA -> { guard_block %5 { %3 = const_int 1; case_break %3 } }
+    //     }
+    //     %4 = const_int 2; case_break %4      // the next arm's test
+    //   }
+    //   ret %2
+    const refuted = [_]ir.Instruction{
+        .{ .const_int = .{ .dest = 3, .value = 1 } },
+        .{ .case_break = .{ .value = 3 } },
+    };
+    const case_body = [_]ir.Instruction{
+        .{ .guard_block = .{ .condition = 5, .body = &refuted } },
+    };
+    const cases = [_]ir.UnionCase{.{
+        .variant_name = "VariantA",
+        .field_bindings = &.{},
+        .body_instrs = &case_body,
+    }};
+
+    const function = try makeUnionCaseFunctionForTest(alloc, &.{
+        .{ .const_int = .{ .dest = 0, .value = 7 } },
+        .{ .union_init = .{ .dest = 1, .union_type = "MyUnion", .variant_name = "VariantA", .value = 0 } },
+        .{ .const_bool = .{ .dest = 5, .value = false } },
+    }, 2, &.{
+        .{ .union_switch = .{ .dest = 2, .scrutinee = 1, .cases = &cases } },
+        .{ .const_int = .{ .dest = 4, .value = 2 } },
+        .{ .case_break = .{ .value = 4 } },
+    }, 6);
+    try expectComptimeIntegerForTest(alloc, function, 2);
 }
 
 fn makeBinaryIntegerReadFunctionForTest(
@@ -19751,10 +19877,10 @@ test "P0-07 R4-F3 CTFE call_builtin hash distinguishes runtime bridge origin" {
 }
 
 // GAP-P1-06: two `union_switch` instructions that differ ONLY in their
-// catch-all `_` prong (`else_instrs` / `else_result`) must hash to
-// distinct values, or a CTFE memoization cache keyed on this hash returns
-// the wrong cached comptime result. Pre-fix `hashInstruction` omitted the
-// else prong entirely, so these collided.
+// catch-all `_` prong (`else_instrs`) must hash to distinct values, or a
+// CTFE memoization cache keyed on this hash returns the wrong cached
+// comptime result. Pre-fix `hashInstruction` omitted the else prong
+// entirely, so these collided.
 test "GAP-P1-06: union_switch hash distinguishes else_instrs" {
     const shared_case = [_]ir.UnionCase{.{
         .variant_name = "SomeVariant",
@@ -19762,15 +19888,14 @@ test "GAP-P1-06: union_switch hash distinguishes else_instrs" {
         .body_instrs = &.{ .{ .const_int = .{ .dest = 5, .value = 1 } }, .{ .case_break = .{ .value = 5 } } },
     }};
 
-    const else_a = [_]ir.Instruction{.{ .const_int = .{ .dest = 6, .value = 100 } }};
-    const else_b = [_]ir.Instruction{.{ .const_int = .{ .dest = 6, .value = 200 } }};
+    const else_a = [_]ir.Instruction{ .{ .const_int = .{ .dest = 6, .value = 100 } }, .{ .case_break = .{ .value = 6 } } };
+    const else_b = [_]ir.Instruction{ .{ .const_int = .{ .dest = 6, .value = 200 } }, .{ .case_break = .{ .value = 6 } } };
 
     const switch_a = ir.Instruction{ .union_switch = .{
         .dest = 0,
         .scrutinee = 1,
         .cases = &shared_case,
         .else_instrs = &else_a,
-        .else_result = 6,
         .has_else = true,
     } };
     const switch_b = ir.Instruction{ .union_switch = .{
@@ -19778,7 +19903,6 @@ test "GAP-P1-06: union_switch hash distinguishes else_instrs" {
         .scrutinee = 1,
         .cases = &shared_case,
         .else_instrs = &else_b,
-        .else_result = 6,
         .has_else = true,
     } };
 
