@@ -1789,6 +1789,15 @@ pub fn endpointFamilyCode(endpoint: SocketEndpoint) i64 {
 /// 16-byte address, returned as a NON-NEGATIVE `i64` in `[0, 2^32)` — four
 /// network-order address bytes packed `b0*2^24 + b1*2^16 + b2*2^8 + b3`.
 ///
+/// `word_index` is the caller's ORIGINAL Zap `i64`, unnarrowed: this is the
+/// ONE place the index is validated, and every accessor leaf (the gate-ON
+/// `abi.zig` exports and the gate-OFF `runtime.zig` wrappers) passes the value
+/// it received straight through. The whole `i64` domain is handled here,
+/// exhaustively, before anything is narrowed: the four words `0..3` read the
+/// address, and every other index (negative, past the last word, or wide
+/// enough that a narrowing cast would trap, read past the address, or truncate
+/// onto a valid word) names no word and returns `-1`.
+///
 /// The 128-bit address is surfaced as four 32-bit words (never the two 64-bit
 /// halves) precisely so every value fits a non-negative `i64`: a 64-bit half
 /// whose top bit is set would bitcast to a NEGATIVE `i64`, and Zap — which has
@@ -1801,9 +1810,10 @@ pub fn endpointFamilyCode(endpoint: SocketEndpoint) i64 {
 /// sentinel the Zap decoder relies on to distinguish a genuine v6 endpoint —
 /// whose words are always `>= 0`, even `::1` whose first three words are `0` —
 /// from a truly `:unavailable` one, WITHOUT a separate family round-trip.
-pub fn endpointV6Word(endpoint: SocketEndpoint, word_index: usize) i64 {
+pub fn endpointV6Word(endpoint: SocketEndpoint, word_index: i64) i64 {
+    const word: u2 = std.math.cast(u2, word_index) orelse return -1;
     if (endpoint.family != .ip6) return -1;
-    const base = word_index * 4;
+    const base = @as(usize, word) * 4;
     const b0: i64 = endpoint.v6[base];
     const b1: i64 = endpoint.v6[base + 1];
     const b2: i64 = endpoint.v6[base + 2];

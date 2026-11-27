@@ -4332,10 +4332,12 @@ export fn zap_socket_endpoint(process: *anyopaque, handle_bits: u64, kind: i32) 
 /// `zap_socket_endpoint`: a 16-byte v6 address cannot fit one `i64`, so the Zap
 /// `SocketAddress` reconstructs it from the four words (see `endpointV6Word`).
 /// The v4 packed path on `zap_socket_endpoint` is untouched and byte-identical.
-export fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i32, word_index: i32) callconv(.c) i64 {
+/// `word_index` crosses as the caller's unnarrowed Zap `i64`; `endpointV6Word`
+/// validates it over the whole `i64` domain (any index outside `0..3` is `-1`).
+export fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i32, word_index: i64) callconv(.c) i64 {
     const context = contextFromHandle(process);
     const address = ownedEndpoint(context, handle_bits, kind) orelse return -1;
-    return concurrency.socket_io.endpointV6Word(address, @intCast(word_index));
+    return concurrency.socket_io.endpointV6Word(address, word_index);
 }
 
 /// The port of the endpoint (`kind == 0` local, else peer) of a socket the
@@ -4783,9 +4785,10 @@ export fn zap_socket_recv_peer(process: *anyopaque) callconv(.c) i64 {
 }
 
 /// The 32-bit big-endian word (`word_index` `0..3`) of the IPv6 sender endpoint
-/// of the caller's most recent `recv_from`, or `-1` when the peer is not IPv6.
-export fn zap_socket_recv_peer_v6_word(process: *anyopaque, word_index: i32) callconv(.c) i64 {
-    return concurrency.socket_io.endpointV6Word(contextFromHandle(process).socketLastRecvPeer().*, @intCast(word_index));
+/// of the caller's most recent `recv_from`, or `-1` when the peer is not IPv6 or
+/// `word_index` (the caller's unnarrowed Zap `i64`) is outside `0..3`.
+export fn zap_socket_recv_peer_v6_word(process: *anyopaque, word_index: i64) callconv(.c) i64 {
+    return concurrency.socket_io.endpointV6Word(contextFromHandle(process).socketLastRecvPeer().*, word_index);
 }
 
 /// The port of the sender endpoint of the caller's most recent `recv_from`.

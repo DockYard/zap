@@ -4478,7 +4478,7 @@ const ZapConcurrencyKernel = struct {
     // The IPv6-aware endpoint accessors: a 16-byte v6 address cannot fit the
     // single packed `zap_socket_endpoint` i64, so a v6 endpoint is surfaced as
     // four 32-bit words + port + scope, reconstructed in `lib/socket/address.zap`.
-    extern fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i32, word_index: i32) callconv(.c) i64;
+    extern fn zap_socket_endpoint_v6_word(process: *anyopaque, handle_bits: u64, kind: i32, word_index: i64) callconv(.c) i64;
     extern fn zap_socket_endpoint_port(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64;
     extern fn zap_socket_endpoint_scope(process: *anyopaque, handle_bits: u64, kind: i32) callconv(.c) i64;
     // The Unix-domain path readback (Phase S2 follow-up b): a `sun_path` is a
@@ -4500,7 +4500,7 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_socket_recv_truncated(process: *anyopaque) callconv(.c) i32;
     extern fn zap_socket_recv_datagram_len(process: *anyopaque) callconv(.c) i64;
     extern fn zap_socket_recv_peer(process: *anyopaque) callconv(.c) i64;
-    extern fn zap_socket_recv_peer_v6_word(process: *anyopaque, word_index: i32) callconv(.c) i64;
+    extern fn zap_socket_recv_peer_v6_word(process: *anyopaque, word_index: i64) callconv(.c) i64;
     extern fn zap_socket_recv_peer_port(process: *anyopaque) callconv(.c) i64;
     extern fn zap_socket_recv_peer_scope(process: *anyopaque) callconv(.c) i64;
     extern fn zap_socket_recv_peer_path(process: *anyopaque, out_chunk_ptr: *?[*]const u8) callconv(.c) i64;
@@ -8698,19 +8698,22 @@ pub const SocketRuntime = struct {
     /// takes this accessor path ONLY when `endpoint` already returned `-1` (a
     /// non-v4 endpoint), so the v4 path stays byte-identical. The `-1` return
     /// also doubles as the "not v6" sentinel the Zap decoder uses to tell a real
-    /// v6 endpoint (words always `>= 0`) from a truly `:unavailable` one.
+    /// v6 endpoint (words always `>= 0`) from a truly `:unavailable` one. Any
+    /// `word_index` outside `0..3` names no word and is also `-1`: the index is
+    /// passed on unnarrowed in both gates and validated once, over the whole
+    /// `i64` domain, by `socket_io.endpointV6Word`.
     pub fn endpoint_v6_word(handle_bits: u64, kind: i64, word_index: i64) i64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_endpoint_v6_word(
                 requireCurrentProcessHandle(),
                 handle_bits,
                 @intCast(kind),
-                @intCast(word_index),
+                word_index,
             );
         } else {
             const fd = gateOffFd(handle_bits);
             const address = if (kind == 0) socket_io.localAddress(fd) else socket_io.peerAddress(fd);
-            return socket_io.endpointV6Word(address, @intCast(word_index));
+            return socket_io.endpointV6Word(address, word_index);
         }
     }
 
@@ -9048,12 +9051,14 @@ pub const SocketRuntime = struct {
     }
 
     /// The 32-bit big-endian word (`word_index` `0..3`) of the IPv6 sender
-    /// endpoint of the most recent `recv_from`, or `-1` when not IPv6.
+    /// endpoint of the most recent `recv_from`, or `-1` when not IPv6 or when
+    /// `word_index` is outside `0..3` (passed on unnarrowed in both gates and
+    /// validated once by `socket_io.endpointV6Word`).
     pub fn recv_peer_v6_word(word_index: i64) i64 {
         if (comptime runtime_concurrency_active) {
-            return ZapConcurrencyKernel.zap_socket_recv_peer_v6_word(requireCurrentProcessHandle(), @intCast(word_index));
+            return ZapConcurrencyKernel.zap_socket_recv_peer_v6_word(requireCurrentProcessHandle(), word_index);
         } else {
-            return socket_io.endpointV6Word(gate_off_last_recv_peer, @intCast(word_index));
+            return socket_io.endpointV6Word(gate_off_last_recv_peer, word_index);
         }
     }
 
