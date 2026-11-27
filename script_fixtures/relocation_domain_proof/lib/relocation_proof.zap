@@ -11,7 +11,8 @@ own relocation domain) and `Custom.LegacyRc` (the same, attesting no domain),
 and `send_move` large flat lists between them.
 
 A region may only relocate within one relocation domain; every other
-`send_move` must deliver an identical copy. Each program prints one result
+`send_move` must deliver an identical copy. `s6` instead sends a Blob to a
+`[i64]` receive and expects the located wrong-kind fault at the receive line. Each program prints one result
 line (`S<n> ...`) with the data verdict and the `region_move_send_count`
 delta, and the fixture managers print their cumulative sentinel counters at
 every context teardown.
@@ -56,7 +57,7 @@ pub struct RelocationProof {
   }
 
   pub fn run_case("s6") -> u8 {
-    RelocationProof.CrossDomainReceive.run()
+    RelocationProof.WrongKindReceive.run()
   }
 
   pub fn run_case(case_name :: String) -> u8 {

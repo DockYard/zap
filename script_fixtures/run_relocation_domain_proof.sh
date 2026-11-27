@@ -25,10 +25,16 @@
 #                                  reclaimed by ForeignRc, never the manifest
 #   S5  LegacyRc -> LegacyRc and   copy (no domain is never admitted)
 #       ARC -> LegacyRc
-#   S6  ForeignRc region at an     located fault: "relocation domain
-#       ARC receive                mismatch", the ForeignRc (sender) and
-#                                  PageBlock (receiver) domain ids, the
-#                                  receive type, and the receive site
+#   S6  a Blob send_moved to a     located kind fault at the receive line
+#       `receive [i64]` through    ("got a moved Blob/Socket FLIGHT for a
+#       a Pid.of re-typed pid      `[i64]` receive"), nothing adopted, never
+#                                  the ARC magic panic
+#
+# The receive-side relocation-DOMAIN refusal is not reachable from a program
+# once the enqueue check exists (a foreign-domain region is copied, never
+# delivered), and every way to inject one would ship a check bypass. It is
+# defense in depth, covered by the kernel cell K6 and the runtime renderer test
+# ("the region domain-mismatch fault names both domains and the receive type").
 #
 # Usage: script_fixtures/run_relocation_domain_proof.sh [extra `zap build` flags]
 #   e.g. ... -Doptimize=ReleaseFast
@@ -39,12 +45,7 @@ cd "$(dirname "$0")/.."
 
 ZAP=${ZAP:-$(pwd)/zig-out/bin/zap}
 PROOF_DIR=$(pwd)/script_fixtures/relocation_domain_proof
-S6_SOURCE=lib/relocation_proof/cross_domain_receive.zap
-FOREIGN_DOMAIN_HIGH=b6590404a99bdb43
-FOREIGN_DOMAIN_LOW=e59c685351c5e1f8
-# ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1 (src/memory/abi.zig): ARC's and ORC's domain.
-PAGE_BLOCK_DOMAIN_HIGH=fe91067948d2f9b3
-PAGE_BLOCK_DOMAIN_LOW=2e980592b314a47e
+S6_SOURCE=lib/relocation_proof/wrong_kind_receive.zap
 
 fail=0
 check() { # check "<desc>" "<haystack>" "<needle>"
@@ -131,18 +132,16 @@ check  "S5 ARC -> LegacyRc copied, data verified" "$OUT" "S5 verified=true moves
 refute "S5 LegacyRc never saw a foreign region" "$OUT" "relocation-sentinel: foreign region"
 
 echo
-echo "== S6: a ForeignRc region at an ARC receive (located fault) =="
+echo "== S6: a Blob at a \`receive [i64]\` (located kind fault) =="
 run_case s6
 S6_LINE=$(grep -n 'relocation-proof: S6 receive site' "$PROOF_DIR/$S6_SOURCE" | cut -d: -f1)
 S6_LINE=$((S6_LINE + 1))
 if [ "$RC" -eq 0 ]; then echo "  FAIL: S6 must fault, but exited 0"; fail=1; else echo "  PASS: S6 faulted (exit $RC)"; fi
-check  "S6 names the failure" "$OUT" "relocation domain mismatch"
-check  "S6 names the sender's domain (high half)" "$OUT" "$FOREIGN_DOMAIN_HIGH"
-check  "S6 names the sender's domain (low half)" "$OUT" "$FOREIGN_DOMAIN_LOW"
-check  "S6 names the receiver's PageBlock domain (high half)" "$OUT" "$PAGE_BLOCK_DOMAIN_HIGH"
-check  "S6 names the receiver's PageBlock domain (low half)" "$OUT" "$PAGE_BLOCK_DOMAIN_LOW"
-check  "S6 names the receive type" "$OUT" "[i64]"
-check  "S6 points at the receive site" "$OUT" "cross_domain_receive.zap:$S6_LINE"
+check  "S6 names the wrong kind that arrived" "$OUT" "Process.receive got a moved Blob/Socket FLIGHT"
+check  "S6 names the receive type" "$OUT" '`[i64]` receive'
+check  "S6 says nothing was adopted" "$OUT" "nothing was adopted"
+check  "S6 points at the receive site" "$OUT" "wrong_kind_receive.zap:$S6_LINE"
+refute "S6 never fabricated a list from the Blob" "$OUT" "S6 received="
 refute "S6 is not the bare ARC magic panic" "$OUT" "corrupt LargeHeader magic"
 
 ( cd "$PROOF_DIR" && rm -rf zap-out .zap-cache zap.lock )
