@@ -5246,6 +5246,13 @@ fn regionReceiveTypeName(comptime Cell: type) []const u8 {
     return "[" ++ regionScalarName(Cell.Element) ++ "]";
 }
 
+/// The receive type as a located fault names it: the Zap surface spelling for a
+/// move-eligible container (`[i64]`, `%{K => V}`), else the Zap type name.
+fn receiveTypeDisplayName(comptime MessageType: type) []const u8 {
+    if (comptime movableContainerCell(MessageType)) |Cell| return regionReceiveTypeName(Cell);
+    return zapTypeDisplayName(MessageType);
+}
+
 /// A walker scalar's Zap spelling (`Bool` for `bool`; the numeric types keep
 /// their names).
 fn regionScalarName(comptime Scalar: type) []const u8 {
@@ -7437,7 +7444,7 @@ pub const ProcessRuntime = struct {
             &buffer,
             "zap: Process.receive got {s} for a `{s}` receive (protocol violation — the sender " ++
                 "and receiver message types disagree; nothing was adopted)",
-            .{ what, comptime zapTypeDisplayName(MessageType) },
+            .{ what, comptime receiveTypeDisplayName(MessageType) },
         ) catch "zap: Process.receive got a moved payload of the wrong kind for the receive type (protocol violation)";
         @panic(message);
     }

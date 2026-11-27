@@ -1816,6 +1816,22 @@ every region.
    runtime's symbolized trace to the receive site. Either way the envelope free
    still reclaims through the witness.
 
+**What reaches a receive, and what is defense in depth.** A program can still
+send a payload of the wrong KIND to a receive (for example a `Blob`
+`send_move`d through a `Pid.of` re-typed pid to a `receive [i64]`): the
+transfer kind routes it to a located fault at the receive line — "got a moved
+Blob/Socket FLIGHT for a `[i64]` receive ... nothing was adopted" — and it is
+never handed to a manager as a region. The relocation proof's S6 case pins that
+end to end. The receive-side DOMAIN refusal, by contrast, is unreachable by
+construction once step 3 exists: a region from another domain is refused at
+the enqueue (and copied), and both the witness and the receiver's admission
+are immutable per pid generation, so no kernel path can put one in front of a
+receive. It stays as defense in depth, covered by the kernel cell K6 (the
+refusal keeps the obligation and reports both domains) and the runtime
+renderer test (the message names both domain ids and the receive type). No
+injection hook exists to drive it from a program: any such path would ship a
+bypass of the check it tests.
+
 Flights are taken with `zap_proc_envelope_take_flight(envelope)`, which hands
 out a flight and refuses (returns null, obligation intact) anything else, so a
 region can never be mistaken for a Blob, String or Socket reference, and a

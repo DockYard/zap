@@ -8907,7 +8907,10 @@ test "abi: a hibernated process is torn down cleanly at runtime deinit (no wake 
 //   * a same-domain region still delivers and the receive-side commit clears
 //     the obligation (K4, guard);
 //   * the region receive refuses a flight fragment or a foreign-domain witness
-//     and KEEPS the reclaim obligation (K5, K6);
+//     and KEEPS the reclaim obligation (K5, K6). K6 builds the foreign-domain
+//     envelope by hand because no program can deliver one once the enqueue
+//     check exists: it (with the runtime renderer test) is the only coverage
+//     of that defense-in-depth refusal;
 //   * an orphan is reclaimed by the DETACHING manager's static free function,
 //     never by a caller-chosen (manifest) hook (K7);
 //   * the publish OOM path still rolls back with no reclaim (K9, guard).
