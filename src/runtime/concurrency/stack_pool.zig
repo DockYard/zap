@@ -2426,7 +2426,7 @@ test "P0-14: narrowing the decommit to the commit prefix is not worth the prefix
     // conclusion was an artefact of a bug in the harness, not a
     // measurement.
     //
-    // `measureMadviseNanoseconds` commits the TOP `commit_bytes` of the
+    // The round-5 harness committed the TOP `commit_bytes` of the
     // mapping — correct, since a stack grows downward and the tenant's
     // committed prefix is at the top. It then timed
     // `decommitRange(mapping.ptr, madvise_length)`, from the mapping
@@ -2439,7 +2439,10 @@ test "P0-14: narrowing the decommit to the commit prefix is not worth the prefix
     //
     // RE-MEASURED with the timed range anchored at the same end the
     // tenant commits (1 MiB mapping, 200 iterations, aarch64 macOS,
-    // 16 KiB pages, three independent runs):
+    // 16 KiB pages, three independent runs). Every figure in this table
+    // and the next two is the MEAN of 200 samples read off a clock that
+    // ticks in whole microseconds, which is why each is a multiple of
+    // 5 ns (1 us / 200) — see CD-13 below:
     //
     //   committed   full-range   commit-prefix   ratio
     //     1 page     760-990 ns     385-935 ns   0.94-2.05x
@@ -2474,149 +2477,403 @@ test "P0-14: narrowing the decommit to the commit prefix is not worth the prefix
     //
     // ~16 microseconds to save at most ~0.5. The narrowing is ~30x
     // net-negative. The reserve is kept because the prefix cannot be
-    // discovered cheaply — which is what the assertion below pins, and
+    // discovered cheaply — which is what the judgement below pins, and
     // why it is the right thing to pin: it is the half of the argument
     // that actually decides the design, and it survives either reading
     // of the range term.
+    //
+    // CD-13: WHAT THE CELL DECIDES ON, AND WITH WHAT CONFIDENCE.
+    //
+    // The round-6 version of this cell failed on unchanged trees, as
+    // "failed without output" in the full suite. Reproduced with 12
+    // parallel copies of it: 4 failures in 480 runs, and every failing
+    // run had ONE full-range call of 1.18-1.91 ms (a preemption) against
+    // an arm median of 2000 ns. Three defects compounded:
+    //
+    //   1. The statistic was the arithmetic MEAN of each arm,
+    //      `total / rounds`, although both helpers were documented as
+    //      returning the median and the round-13 record repeated that.
+    //      One 1.27 ms sample lifts a 200-sample mean by ~6.3 us, past
+    //      the ~6.25 us (discovery / 4) the margin allowed. A mean
+    //      tolerates no bad sample at all.
+    //   2. The mean was forced by the CLOCK. `CLOCK_MONOTONIC` on macOS
+    //      ticks in whole microseconds and the decommits take 1-2 us, so
+    //      one sample read 0, 1000 or 2000 ns. Only an average could
+    //      recover the magnitudes in the tables above.
+    //   3. The three arms ran in separate phases of 200 calls, so a load
+    //      burst or a core change (this host has 4 performance and 6
+    //      efficiency cores) during one phase moved that arm alone.
+    //
+    // The failure was SILENT because the margin check was a bare
+    // `testing.expect`, which prints nothing, and the ReleaseFast kernel
+    // artifact wired into `zig build test` has no error return trace for
+    // the test runner to dump in its place.
+    //
+    // The claim and the 4x margin are unchanged. What changed is the
+    // quantity the cell decides on:
+    //
+    //   * a nanosecond clock (`Io.Clock.awake`, `CLOCK_UPTIME_RAW` on
+    //     macOS), so one call is one measurement;
+    //   * PAIRED rounds, the three calls back to back over one mapping,
+    //     so a uniform slowdown scales both sides of a round's
+    //     comparison and cannot change its answer;
+    //   * a verdict per round, with the cell's verdict being the answer
+    //     of more than half the rounds. A preemption corrupts only the
+    //     round it lands in.
+    //
+    // TOLERANCE: up to 99 of the 200 rounds may be corrupted, in either
+    // direction, without changing the verdict. The rule still fires on
+    // a real change; the two cells after this one prove both halves.
+    //
+    // CONFIDENCE, measured on this host (aarch64 macOS, ReleaseFast):
+    //
+    //   load                  runs   failed   worst run, rounds
+    //                                         against the margin
+    //   ambient                 60        0       3 of 200
+    //   12 parallel copies     480        0       5 of 200
+    //
+    // Under the 12-way load that failed the round-6 cell 4 times in
+    // 480, 262 of 96000 rounds went against the margin: 0.27% per round.
+    // A false failure needs 100 in one run. Taking rounds as independent
+    // (a stall lands inside one round's timed window, and at that rate
+    // stalls are milliseconds apart while a round lasts tens of
+    // microseconds), the binomial tail P(X >= 100 of 200) is ~3e-198 at
+    // 0.27%, and ~3e-14 even at 25%, ninety times the measured rate.
+    //
+    // RE-MEASURED with the paired harness: the range, over 60 runs at
+    // ambient load, of each run's median per arm (1 page committed):
+    //
+    //   full-range decommit       1500-2292 ns
+    //   commit-prefix decommit    1000-1416 ns
+    //   saving, per round          458-1000 ns
+    //   mincore over the range   23625-27667 ns
+    //
+    // The discovery reads higher on this host and OS than round 6's
+    // ~16 us, and the saving is about what round 6 said, so the
+    // narrowing still loses, by more than 20x.
     if (builtin.os.tag != .macos) return error.SkipZigTest;
 
     const usable_size: usize = 1024 * 1024;
-    const page = std.heap.pageSize();
-    const shallow_commit = page;
-    const rounds: usize = 200;
+    const shallow_commit = std.heap.pageSize();
 
-    const full_range =
-        try measureMadviseNanoseconds(usable_size, shallow_commit, usable_size, rounds);
-    const commit_prefix =
-        try measureMadviseNanoseconds(usable_size, shallow_commit, shallow_commit, rounds);
-    const prefix_discovery = try measureMincoreNanoseconds(usable_size, shallow_commit, rounds);
+    var rounds: [200]NarrowingCostRound = undefined;
+    try measureNarrowingCostRounds(usable_size, shallow_commit, &rounds);
+    const judgement = judgeNarrowingCost(&rounds);
+    if (judgement.verdict == .narrowing_not_worth_it) return;
 
-    if (full_range == 0 or commit_prefix == 0 or prefix_discovery == 0) return error.SkipZigTest;
-
-    // THE PROPERTY. The saving from narrowing is at most
-    // `full_range - commit_prefix`; the price of knowing where to narrow
-    // to is `prefix_discovery`. The narrowing is only worth doing if the
-    // saving exceeds the price.
-    const saving = full_range -| commit_prefix;
-    if (saving > prefix_discovery) {
-        std.debug.print(
-            "\n=== P0-14 THE COMMIT-PREFIX NARROWING IS NOW WORTH IT ===\n" ++
-                "full-range madvise over {d} B: {d} ns\n" ++
-                "commit-prefix madvise ({d} B):  {d} ns  (saving {d} ns)\n" ++
-                "mincore to discover the prefix: {d} ns\n" ++
+    // Every other verdict FAILS, and every failure says what it saw.
+    // Round 6 ended on a bare `testing.expect`, which prints nothing,
+    // and the ReleaseFast kernel artifact has no error return trace to
+    // dump in its place — which is why CD-13's failures read "failed
+    // without output".
+    std.debug.print(
+        "\n=== P0-14 COMMIT-PREFIX NARROWING COST: {t} ===\n" ++
+            "{d} paired rounds over a {d} B mapping, {d} B committed at the top.\n" ++
+            "A verdict needs {d} rounds.\n" ++
+            "  rounds with every call over its floor:       {d}\n" ++
+            "  rounds where the saving beat the discovery:  {d}\n" ++
+            "  rounds where discovery > {d}x the saving:     {d}\n" ++
+            "  full-range decommit:     fastest {d} ns, slowest {d} ns\n" ++
+            "  commit-prefix decommit:  fastest {d} ns, slowest {d} ns\n" ++
+            "  mincore over the range:  fastest {d} ns, slowest {d} ns\n",
+        .{
+            judgement.verdict,
+            judgement.round_count,
+            usable_size,
+            shallow_commit,
+            judgement.round_count / 2 + 1,
+            judgement.rounds_with_real_calls,
+            judgement.rounds_narrowing_paid,
+            NARROWING_DISCOVERY_MARGIN,
+            judgement.rounds_margin_held,
+            judgement.full_range.fastest_ns,
+            judgement.full_range.slowest_ns,
+            judgement.commit_prefix.fastest_ns,
+            judgement.commit_prefix.slowest_ns,
+            judgement.prefix_discovery.fastest_ns,
+            judgement.prefix_discovery.slowest_ns,
+        },
+    );
+    switch (judgement.verdict) {
+        .narrowing_not_worth_it => unreachable,
+        .narrowing_worth_it => {
+            std.debug.print(
                 "The round-4 refutation that kept the hot reserve rested on the\n" ++
-                "discovery costing more than the saving. It no longer does, so\n" ++
-                "`decommitCachedStack` should narrow the call and the reserve\n" ++
-                "should be re-adjudicated.\n",
-            .{ usable_size, full_range, shallow_commit, commit_prefix, saving, prefix_discovery },
-        );
-        return error.CommitPrefixNarrowingIsWorthIt;
+                    "discovery costing more than the saving. It no longer does, so\n" ++
+                    "`decommitCachedStack` should narrow the call and the reserve\n" ++
+                    "should be re-adjudicated.\n",
+                .{},
+            );
+            return error.CommitPrefixNarrowingIsWorthIt;
+        },
+        .margin_eroded => {
+            std.debug.print(
+                "The narrowing still loses, but in too few rounds by the stated\n" ++
+                    "margin. The argument that kept the hot reserve has weakened\n" ++
+                    "and must be re-measured.\n",
+                .{},
+            );
+            return error.CommitPrefixNarrowingMarginEroded;
+        },
+        .calls_below_floor => {
+            std.debug.print(
+                "Most rounds timed a call under its floor, so they did not time\n" ++
+                    "the syscalls the argument is about. Nothing was measured.\n",
+                .{},
+            );
+            return error.CommitPrefixNarrowingCallsBelowFloor;
+        },
     }
-
-    // NON-VACUITY. All three must be real syscalls. A zero or
-    // near-zero `prefix_discovery` would satisfy the comparison above
-    // for a reason that has nothing to do with the property, and a
-    // near-zero `full_range` would make `saving` trivially small.
-    try testing.expect(full_range >= 100);
-    try testing.expect(commit_prefix >= 50);
-    try testing.expect(prefix_discovery >= 1000);
-
-    // AND THE SAVING IS BOUNDED, executably. Round 5 asserted
-    // `full_range > commit_prefix * 2` here — a claim that the range
-    // term DOMINATES, which the corrected measurement does not support
-    // (0.78x-2.05x across three runs, straddling 1.0 at 64 pages). It is
-    // replaced by the claim the design actually rests on and which every
-    // run of the corrected harness satisfies by a factor of ~30: the
-    // saving is small against the discovery.
-    //
-    // A margin rather than a bare inequality, so a run where the two
-    // happened to land close together would fail here rather than
-    // quietly weaken the argument.
-    try testing.expect(prefix_discovery > saving * 4);
 }
 
-/// Median nanoseconds for one `decommitRange` call of `madvise_length`
-/// bytes over a mapping of `usable_size` whose top `commit_bytes` have
-/// been faulted in.
+test "P0-14: one preempted round cannot flip the commit-prefix narrowing verdict" {
+    // CD-13. The exact shape of the observed failures: a run whose
+    // rounds all say "not worth it" by ~25x, except that ONE full-range
+    // call absorbed a scheduler preemption. 1265000 ns is the outlier
+    // recorded in a failing run of the round-6 cell under parallel load
+    // (full-range median 2000 ns, commit-prefix median 1000 ns,
+    // discovery median 25000 ns, all at the 1 us clock that cell used).
+    var rounds: [200]NarrowingCostRound = undefined;
+    @memset(&rounds, .{
+        .full_range_ns = 2000,
+        .commit_prefix_ns = 1000,
+        .prefix_discovery_ns = 25000,
+    });
+    rounds[117].full_range_ns = 1265000;
+
+    const judgement = judgeNarrowingCost(&rounds);
+    try testing.expectEqual(NarrowingCostJudgement.Verdict.narrowing_not_worth_it, judgement.verdict);
+}
+
+test "P0-14: the commit-prefix narrowing verdict still fires when most rounds say so" {
+    // The counterpart to the preemption cell: a rule that shrugs off one
+    // corrupted round must not also shrug off a REAL change. Each case
+    // holds in most rounds and is diluted by interference rounds pulling
+    // the other way, so a verdict that tracked the outliers instead of
+    // the rounds would miss it.
+    var rounds: [200]NarrowingCostRound = undefined;
+
+    // The discovery became cheaper than the saving — the case the cell
+    // is the tripwire for — while every call is still over its floor.
+    // One stalled discovery call in every tenth round pulls the other
+    // way.
+    @memset(&rounds, .{
+        .full_range_ns = 5000,
+        .commit_prefix_ns = 1000,
+        .prefix_discovery_ns = 1500,
+    });
+    for (0..rounds.len / 10) |stalled| rounds[stalled * 10].prefix_discovery_ns = 2_000_000;
+    try testing.expectEqual(
+        NarrowingCostJudgement.Verdict.narrowing_worth_it,
+        judgeNarrowingCost(&rounds).verdict,
+    );
+
+    // The discovery still costs more than the saving, but by less than
+    // the stated margin.
+    @memset(&rounds, .{
+        .full_range_ns = 2000,
+        .commit_prefix_ns = 1000,
+        .prefix_discovery_ns = 3000,
+    });
+    for (0..rounds.len / 10) |stalled| rounds[stalled * 10].prefix_discovery_ns = 2_000_000;
+    try testing.expectEqual(
+        NarrowingCostJudgement.Verdict.margin_eroded,
+        judgeNarrowingCost(&rounds).verdict,
+    );
+
+    // The timed calls are not real syscalls (a stubbed decommit, a
+    // broken clock): every comparison would hold vacuously.
+    @memset(&rounds, .{
+        .full_range_ns = 0,
+        .commit_prefix_ns = 0,
+        .prefix_discovery_ns = 0,
+    });
+    for (0..rounds.len / 10) |stalled| rounds[stalled * 10] = .{
+        .full_range_ns = 2000,
+        .commit_prefix_ns = 1000,
+        .prefix_discovery_ns = 25000,
+    };
+    try testing.expectEqual(
+        NarrowingCostJudgement.Verdict.calls_below_floor,
+        judgeNarrowingCost(&rounds).verdict,
+    );
+}
+
+/// How many times over the prefix discovery must out-cost the narrowing's
+/// saving, within one round, for that round to say the narrowing is not
+/// worth it.
+///
+/// Round 6's figure, unchanged by CD-13: the fix changed the statistic,
+/// not the bar. A margin rather than a bare inequality, so a round where
+/// the two land close together counts AGAINST the design instead of
+/// quietly weakening the argument.
+const NARROWING_DISCOVERY_MARGIN: u64 = 4;
+
+/// Per-call floors, in nanoseconds, below which a timed call cannot have
+/// been the syscall it is named for. A stubbed decommit or a stopped clock
+/// would make every comparison hold vacuously — a zero saving is smaller
+/// than any discovery — so a round with a call under its floor cannot
+/// vote that the design holds.
+const NARROWING_FULL_RANGE_FLOOR_NS: u64 = 100;
+const NARROWING_COMMIT_PREFIX_FLOOR_NS: u64 = 50;
+const NARROWING_DISCOVERY_FLOOR_NS: u64 = 1000;
+
+/// One PAIRED round of the commit-prefix narrowing cost cell: the three
+/// calls the narrowing argument compares, timed back to back over one
+/// mapping in the same state.
+///
+/// Back to back is the point. A round spans a few tens of microseconds,
+/// so its three calls run on the same core, at the same clock speed,
+/// inside the same scheduling slice. Whatever slows a whole round down
+/// scales both sides of its comparison alike, and a preemption corrupts
+/// only the round it lands in.
+const NarrowingCostRound = struct {
+    /// The shipped decommit: `decommitRange` over the full usable range.
+    full_range_ns: u64,
+    /// The proposed narrowed decommit: `decommitRange` over the committed
+    /// prefix alone, at the top of the mapping where the tenant committed.
+    commit_prefix_ns: u64,
+    /// The price of narrowing: one `mincore` over the full range, which a
+    /// narrowed decommit would have to pay first to learn where the
+    /// prefix ends.
+    prefix_discovery_ns: u64,
+
+    /// The most the narrowing could save in this round.
+    fn saving(round: NarrowingCostRound) u64 {
+        return round.full_range_ns -| round.commit_prefix_ns;
+    }
+};
+
+/// The verdict `judgeNarrowingCost` reached, and the round counts it was
+/// reached from, so a failing cell can print what it saw.
+const NarrowingCostJudgement = struct {
+    verdict: Verdict,
+    round_count: usize,
+    /// Rounds in which every call cleared its floor.
+    rounds_with_real_calls: usize,
+    /// Rounds with real calls in which the saving exceeded the discovery.
+    rounds_narrowing_paid: usize,
+    /// Rounds with real calls in which the discovery exceeded
+    /// `NARROWING_DISCOVERY_MARGIN` times the saving.
+    rounds_margin_held: usize,
+    full_range: Spread,
+    commit_prefix: Spread,
+    prefix_discovery: Spread,
+
+    const Verdict = enum {
+        /// In most rounds the discovery costs more than
+        /// `NARROWING_DISCOVERY_MARGIN` times the saving: the design holds.
+        narrowing_not_worth_it,
+        /// In most rounds the saving exceeds the discovery: narrowing
+        /// pays, and the hot reserve must be re-adjudicated.
+        narrowing_worth_it,
+        /// Neither: the margin holds in too few rounds to call it.
+        margin_eroded,
+        /// Most rounds have a call under its floor, so nothing real was
+        /// measured.
+        calls_below_floor,
+    };
+
+    /// The fastest and slowest sample of one arm. Reported, never judged:
+    /// the fastest is the uncontended cost, and the slowest is the worst
+    /// interference the run absorbed.
+    const Spread = struct {
+        fastest_ns: u64 = std.math.maxInt(u64),
+        slowest_ns: u64 = 0,
+
+        fn include(spread: *Spread, sample_ns: u64) void {
+            spread.fastest_ns = @min(spread.fastest_ns, sample_ns);
+            spread.slowest_ns = @max(spread.slowest_ns, sample_ns);
+        }
+    };
+};
+
+/// Decide the commit-prefix narrowing question from paired rounds.
+///
+/// Each round answers on its own, and a verdict needs MORE THAN HALF of
+/// them: it is the median round's answer, not the answer of the mean
+/// round. See the cost cell for why, and for the tolerance and
+/// confidence that gives.
+fn judgeNarrowingCost(rounds: []const NarrowingCostRound) NarrowingCostJudgement {
+    std.debug.assert(rounds.len > 0);
+    var judgement: NarrowingCostJudgement = .{
+        .verdict = undefined,
+        .round_count = rounds.len,
+        .rounds_with_real_calls = 0,
+        .rounds_narrowing_paid = 0,
+        .rounds_margin_held = 0,
+        .full_range = .{},
+        .commit_prefix = .{},
+        .prefix_discovery = .{},
+    };
+    for (rounds) |round| {
+        judgement.full_range.include(round.full_range_ns);
+        judgement.commit_prefix.include(round.commit_prefix_ns);
+        judgement.prefix_discovery.include(round.prefix_discovery_ns);
+
+        const calls_are_real = round.full_range_ns >= NARROWING_FULL_RANGE_FLOOR_NS and
+            round.commit_prefix_ns >= NARROWING_COMMIT_PREFIX_FLOOR_NS and
+            round.prefix_discovery_ns >= NARROWING_DISCOVERY_FLOOR_NS;
+        if (!calls_are_real) continue;
+        judgement.rounds_with_real_calls += 1;
+
+        const saving = round.saving();
+        if (saving > round.prefix_discovery_ns) judgement.rounds_narrowing_paid += 1;
+        if (round.prefix_discovery_ns > saving *| NARROWING_DISCOVERY_MARGIN) {
+            judgement.rounds_margin_held += 1;
+        }
+    }
+
+    const majority = rounds.len / 2 + 1;
+    judgement.verdict = if (judgement.rounds_with_real_calls < majority)
+        .calls_below_floor
+    else if (judgement.rounds_narrowing_paid >= majority)
+        .narrowing_worth_it
+    else if (judgement.rounds_margin_held < majority)
+        .margin_eroded
+    else
+        .narrowing_not_worth_it;
+    return judgement;
+}
+
+/// Fill `rounds` with paired timings over ONE fresh mapping of
+/// `usable_size` bytes. The top `commit_bytes` are faulted in before
+/// every timed call, so each call starts from the same state: only the
+/// tenant's committed prefix resident. A decommitted range is cheap to
+/// decommit again, so without the re-fault every call after the first
+/// would price the second call rather than the first.
 ///
 /// Deliberately calls `decommitRange` — the pool's own decommit — rather
 /// than `madvise` directly, so the cell measures the code path that
 /// ships, including its macOS `FREE_REUSABLE`-then-`FREE` fallback.
 ///
-/// ## Which END of the mapping, and why round 5 got it wrong
+/// ## Which END of the mapping (round 6)
 ///
 /// A stack grows DOWNWARD, so a tenant's committed prefix is the TOP
-/// `commit_bytes` of the usable range — which is where the commit loop
-/// below writes. The round-5 version then timed
-/// `decommitRange(mapping.ptr, madvise_length)`, always from the mapping
-/// BASE, so the "commit-prefix" arm decommitted the BOTTOM
-/// `madvise_length` bytes: a range with nothing resident in it, at the
-/// opposite end of the mapping from the pages the tenant touched.
+/// `commit_bytes` of the usable range, and the narrowed decommit is timed
+/// over exactly those bytes. Round 5 timed it from the mapping BASE: an
+/// untouched range at the opposite end, so it measured the syscall's
+/// empty-range floor and reported it as the cost of narrowing. That is
+/// where its retracted 7-8x came from.
 ///
-/// That is not a narrower version of the same call, it is a different
-/// call. A decommit over an untouched range has no resident pages to
-/// unmap, so it measured the syscall's empty-range floor and reported it
-/// as the cost of narrowing — which is why the arm read 170-200 ns and
-/// the ratio came out at 7-8x. The round-4 premise ("madvise is dominated
-/// by a fixed syscall floor, not by range length") was recorded as
-/// REFUTED on the strength of that number, and the refutation was an
-/// artefact of the bug.
+/// ## Which CLOCK (CD-13)
 ///
-/// The timed range now starts at the same end the tenant committed:
-/// `mapping.ptr + (len - madvise_length)`, the TOP `madvise_length`
-/// bytes. See the cost cell for the re-measured table.
-fn measureMadviseNanoseconds(
+/// `Io.Clock.awake`, which is `CLOCK_UPTIME_RAW` on macOS. The round-6
+/// helpers read `CLOCK_MONOTONIC`, which macOS reports in whole
+/// microseconds, coarser than the calls being timed. A single sample was
+/// 0, 1000 or 2000 ns, so only a mean over many could say anything, and
+/// the mean is what one preemption could move.
+fn measureNarrowingCostRounds(
     usable_size: usize,
     commit_bytes: usize,
-    madvise_length: usize,
-    rounds: usize,
-) !u64 {
+    rounds: []NarrowingCostRound,
+) !void {
     const page = std.heap.pageSize();
-    const mapping = posix.mmap(
-        null,
-        usable_size,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
-        -1,
-        0,
-    ) catch return error.SkipZigTest;
-    defer posix.munmap(mapping);
-
-    // The range the timed call covers, anchored at the TOP of the
-    // mapping — the end a downward-growing stack commits from, and the
-    // end `commit_bytes` below faults in.
-    std.debug.assert(madvise_length <= mapping.len);
-    const decommit_start = @intFromPtr(mapping.ptr) + (mapping.len - madvise_length);
-
-    var total: u64 = 0;
-    var round: usize = 0;
-    while (round < rounds) : (round += 1) {
-        // Re-commit before each timed call: a decommitted range is cheap
-        // to decommit again, so measuring without re-faulting would
-        // price the second call rather than the first.
-        var offset: usize = 0;
-        while (offset < commit_bytes) : (offset += page) {
-            mapping[mapping.len - 1 - offset] = 0xA5;
-        }
-        const started = testMonotonicNanoseconds();
-        decommitRange(decommit_start, madvise_length);
-        total += testMonotonicNanoseconds() - started;
-    }
-    return total / rounds;
-}
-
-/// Median nanoseconds for ONE `mincore` over `usable_size` bytes — the
-/// price of DISCOVERING a tenant's committed prefix, which is what any
-/// narrowed decommit would have to pay before it could narrow.
-///
-/// The residency vector is sized for a 1 MiB range at the smallest page
-/// size the pool supports; a larger range would need a heap buffer, and
-/// the cell only ever asks about the production stack size.
-fn measureMincoreNanoseconds(usable_size: usize, commit_bytes: usize, rounds: usize) !u64 {
-    const page = std.heap.pageSize();
-    const page_count = usable_size / page;
+    // Sized for a 1 MiB range at the smallest page size the pool
+    // supports; a larger range would need a heap buffer, and the cell
+    // only ever asks about the production stack size.
     var residency: [1024]u8 = undefined;
-    if (page_count > residency.len) return error.SkipZigTest;
+    if (usable_size / page > residency.len) return error.SkipZigTest;
 
     const mapping = posix.mmap(
         null,
@@ -2628,28 +2885,42 @@ fn measureMincoreNanoseconds(usable_size: usize, commit_bytes: usize, rounds: us
     ) catch return error.SkipZigTest;
     defer posix.munmap(mapping);
 
-    var total: u64 = 0;
-    var round: usize = 0;
-    while (round < rounds) : (round += 1) {
-        var offset: usize = 0;
-        while (offset < commit_bytes) : (offset += page) {
-            mapping[mapping.len - 1 - offset] = 0xA5;
-        }
-        const started = testMonotonicNanoseconds();
-        _ = std.c.mincore(@ptrCast(mapping.ptr), usable_size, &residency);
-        total += testMonotonicNanoseconds() - started;
-        // Return the range so the next round's commit re-faults, keeping
-        // every timed call in the same state.
-        decommitRange(@intFromPtr(mapping.ptr), usable_size);
+    std.debug.assert(commit_bytes <= mapping.len);
+    const mapping_start = @intFromPtr(mapping.ptr);
+    const commit_prefix_start = mapping_start + (mapping.len - commit_bytes);
+
+    for (rounds) |*round| {
+        faultInTopBytes(mapping, commit_bytes);
+        var started = std.Io.Clock.now(.awake, testing.io);
+        decommitRange(mapping_start, mapping.len);
+        round.full_range_ns = nanosecondsSince(started);
+
+        faultInTopBytes(mapping, commit_bytes);
+        started = std.Io.Clock.now(.awake, testing.io);
+        decommitRange(commit_prefix_start, commit_bytes);
+        round.commit_prefix_ns = nanosecondsSince(started);
+
+        faultInTopBytes(mapping, commit_bytes);
+        started = std.Io.Clock.now(.awake, testing.io);
+        _ = std.c.mincore(@ptrCast(mapping.ptr), mapping.len, &residency);
+        round.prefix_discovery_ns = nanosecondsSince(started);
+        // Return the range so the next round's first commit re-faults,
+        // keeping every timed call in the same state.
+        decommitRange(mapping_start, mapping.len);
     }
-    return total / rounds;
 }
 
-/// Monotonic nanoseconds for the cost-shaped cell. Matches the kernel's
-/// existing test-side clock helpers (`blocking_pool.zig`,
-/// `resolver_pool.zig`) rather than introducing a second idiom.
-fn testMonotonicNanoseconds() u64 {
-    var now: std.c.timespec = undefined;
-    std.debug.assert(std.c.clock_gettime(.MONOTONIC, &now) == 0);
-    return @as(u64, @intCast(now.sec)) * std.time.ns_per_s + @as(u64, @intCast(now.nsec));
+/// Write one byte into each page of the top `commit_bytes` of `mapping`,
+/// the end a downward-growing stack commits from.
+fn faultInTopBytes(mapping: []u8, commit_bytes: usize) void {
+    var offset: usize = 0;
+    while (offset < commit_bytes) : (offset += std.heap.pageSize()) {
+        mapping[mapping.len - 1 - offset] = 0xA5;
+    }
+}
+
+/// Nanoseconds elapsed on the `awake` clock since `started`.
+fn nanosecondsSince(started: std.Io.Timestamp) u64 {
+    const ended = std.Io.Clock.now(.awake, testing.io);
+    return @intCast(@max(0, ended.nanoseconds - started.nanoseconds));
 }
