@@ -214,6 +214,7 @@ fn printUsage() void {
         \\  run [target]      Build and run the specified bin target (defaults to :default)
         \\  run <file.zap>    Compile and run a single-file script (top-level main/1)
         \\  test [options]    Run the test suite
+        \\  test <file.zap>   Run one Zest test file without a build.zap
         \\  init              Scaffold a new project in the current directory
         \\  doc [options]     Generate documentation from @doc attributes
         \\  deps update       Re-resolve all dependencies and rewrite zap.lock
@@ -257,6 +258,10 @@ fn printUsage() void {
         \\and are consumed there; every token after the path forwards to
         \\main/1 verbatim (including -D-looking tokens and a literal --).
         \\
+        \\Single-file test mode (zap test <file.zap>): flags and options may
+        \\precede or follow the test path; only the tokens after -- reach the
+        \\test binary.
+        \\
         \\Examples:
         \\  zap build
         \\  zap run
@@ -268,6 +273,7 @@ fn printUsage() void {
         \\  zap test --watch --trace-incremental
         \\  zap test --watch
         \\  zap test -- --list
+        \\  zap test test/math_test.zap -Doptimize=ReleaseSmall -- --timeout 5000
         \\  zap doc
         \\  zap doc --no-deps
         \\  zap init
@@ -1958,13 +1964,16 @@ const SingleFileTestArgs = union(enum) {
 };
 
 /// Parse the `zap test <file.zap>` command line and apply the single-file
-/// test contract: there is no manifest, so `--build-file`, `--watch` and
-/// `--no-deps` are rejected. Filesystem-free.
+/// test contract. Single-file test mode takes its arguments exactly like
+/// every other `zap test`: the test path is the one positional, build
+/// flags and test options are recognized on either side of it, and only
+/// the tokens after `--` reach the test binary. A stray token after the
+/// path is therefore an "unexpected argument" usage error from
+/// `parseTargetArgs`, never forwarded to a test binary that would ignore
+/// it. There is no manifest, so `--build-file`, `--watch` and `--no-deps`
+/// are rejected. Filesystem-free.
 fn parseSingleFileTestArgs(allocator: std.mem.Allocator, args: []const []const u8) !SingleFileTestArgs {
-    const test_arg_index = firstPositionalIndex(args) orelse
-        return .{ .err = "single-file zap test requires a test file path" };
-    var parsed = try parseTargetArgs(allocator, args[0..test_arg_index]);
-    parsed.run_args = args[test_arg_index + 1 ..];
+    var parsed = try parseTargetArgs(allocator, args);
     const rejection: ?[]const u8 = if (parsed.build_file != null)
         "--build-file is not valid with single-file zap test"
     else if (parsed.watch)
@@ -18460,6 +18469,22 @@ test "parseBuildOverrides: unknown -D key is rejected with a keys list" {
     }
 }
 
+test "parseBuildOverrides: a malformed recognized flag is reported even after a custom option" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The custom option must not end the scan: the malformed recognized
+    // flag after it is the error, and the diagnostic names it.
+    switch (try parseBuildOverrides(a, &.{ "-Dfeature=on", "-Ddebug-info=bogus" }, 2)) {
+        .err => |msg| {
+            try testing.expect(std.mem.indexOf(u8, msg, "debug-info") != null);
+            try testing.expect(std.mem.indexOf(u8, msg, "bogus") != null);
+        },
+        else => return error.TestExpectedError,
+    }
+}
+
 test "parseBuildOverrides: -D with no '=' (missing value) is rejected" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -18796,6 +18821,26 @@ test "parseSingleFileTestArgs: manifest-only options are rejected on either side
             },
             .err => |message| try testing.expect(std.mem.indexOf(u8, message, "single-file zap test") != null),
         }
+    }
+}
+
+test "parseTargetArgs: a custom -D build option never discards the recognized build flags" {
+    // CD-21: a custom `-D<key>=<value>` (read by the manifest through
+    // `System.get_build_opt`) used to stop the shared `-D` parser, and the
+    // manifest path then dropped every recognized override — so
+    // `zap build -Dfeature=on -Doptimize=ReleaseSmall` silently built Debug.
+    const command_lines = [_][]const []const u8{
+        &.{ "-Dfeature=on", "-Doptimize=ReleaseSmall", "-Dmemory=Memory.Arena", "app" },
+        &.{ "app", "-Doptimize=ReleaseSmall", "-Dmemory=Memory.Arena", "-Dfeature=on" },
+    };
+    for (command_lines) |command_line| {
+        var parsed = try parseTargetArgs(testing.allocator, command_line);
+        defer parsed.deinit(testing.allocator);
+
+        try testing.expectEqualDeep(@as(?[]const u8, "app"), parsed.target);
+        try testing.expectEqual(@as(?zap.builder.BuildConfig.Optimize, .release_small), parsed.build_overrides.optimize);
+        try testing.expectEqualDeep(@as(?[]const u8, "Memory.Arena"), parsed.build_overrides.memory);
+        try testing.expectEqualDeep(@as(?[]const u8, "on"), parsed.build_opts.get("feature"));
     }
 }
 
