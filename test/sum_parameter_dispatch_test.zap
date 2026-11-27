@@ -286,6 +286,21 @@ pub struct SumParameterDispatchTest {
     }
   }
 
+  # A borrowed parameter's callee never releases it, and a tail call has no
+  # position after it, so a self tail call into a borrowed parameter must
+  # hand over a borrow of a value an ancestor frame owns: here a field of
+  # the borrowed payload, wrapped into the dispatch union.
+  describe("a self tail call into a borrowed parameter") {
+    test("a field of the borrowed payload handed to a borrowed union-dispatched parameter") {
+      assert_no_leaks {
+        assert(borrowed_last_twig(make_fork()) == 2)
+        fork = make_fork()
+        assert(borrowed_last_twig(fork) == 2)
+        assert(borrowed_last_twig(fork) == 2)
+      }
+    }
+  }
+
   describe("groups of one name at different arities") {
     test("each dispatches over its own union") {
       assert(measure(%SumParameterDispatchTest.Leaf{weight: 2}) == 2)
@@ -681,6 +696,18 @@ pub struct SumParameterDispatchTest {
 
   fn drain_bag(shelf :: unique SumParameterDispatchTest.Shelf, total :: i64) -> i64 {
     total + Map.size(shelf.counts)
+  }
+
+  fn borrowed_last_twig(fork :: borrowed SumParameterDispatchTest.Fork) -> i64 if List.length(fork.items) > 0 {
+    borrowed_last_twig(fork.right)
+  }
+
+  fn borrowed_last_twig(fork :: borrowed SumParameterDispatchTest.Fork) -> i64 {
+    borrowed_last_twig(fork.left)
+  }
+
+  fn borrowed_last_twig(twig :: borrowed SumParameterDispatchTest.Twig) -> i64 {
+    List.length(twig.items)
   }
 
   fn apply_to_leaf(weigh :: fn(SumParameterDispatchTest.Leaf) -> i64, leaf :: SumParameterDispatchTest.Leaf) -> i64 {

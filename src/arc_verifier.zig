@@ -42,7 +42,10 @@ const uniqueness_signature = @import("uniqueness_signature.zig");
 //       `.tuple_init`, `.list_cons`, and `.union_init`, every
 //       operand local's `local_ownership` MUST NOT be `.borrowed`.
 //       Storing a borrow into owned aggregate data would dangle
-//       once the borrow scope ends.
+//       once the borrow scope ends. The one exception is a
+//       `.union_init` whose dest is itself `.borrowed`: a view of a
+//       borrowed payload (arc_ownership's self-tail borrow-through)
+//       that owns nothing and is held to these invariants in turn.
 //
 //       Phase E.10 sharpens the rationale for the non-`.map_init`
 //       aggregates: list, tuple, struct, and union cells are bump-
@@ -1039,7 +1042,13 @@ fn verifyInstruction(
             }
         },
         .union_init => |ui| {
-            try checkAggregateOperand(function, ui.value, "union_init");
+            // A `.borrowed` union is a view of a borrowed payload (the
+            // self-tail borrow-through of arc_ownership): it owns nothing
+            // and is itself held to V1/V3/V5, so its borrowed operand
+            // escapes nowhere.
+            if (ownershipOf(function, ui.dest) != .borrowed) {
+                try checkAggregateOperand(function, ui.value, "union_init");
+            }
         },
 
         // V5: returned values must match the function's result
@@ -1851,6 +1860,41 @@ test "arc_verifier: trivial result_convention skips V5 entirely" {
     defer freeTestFunction(allocator, &function);
 
     try verifyFunctionStandalone(allocator, &function);
+}
+
+test "arc_verifier: accepts a borrowed union of a borrowed payload passed to a borrowed slot of a tail call (V3)" {
+    // `last(fork.right)` into a union-dispatched `last` with
+    // `fork :: borrowed Fork`, after the self-tail borrow-through: the
+    // field, the read of it and the union are all borrows.
+    const allocator = testing.allocator;
+    const ownership = [_]ir.OwnershipClass{ .borrowed, .borrowed, .borrowed, .borrowed };
+    const conventions = [_]ir.ParamConvention{.borrowed};
+    const instrs = [_]ir.Instruction{
+        .{ .field_get = .{ .dest = 1, .object = 0, .field = "right" } },
+        .{ .borrow_value = .{ .dest = 2, .source = 1 } },
+        .{ .union_init = .{ .dest = 3, .union_type = "LastUnion", .variant_name = "Twig", .value = 2 } },
+        .{ .tail_call = .{ .name = "test_v3_borrowed_union", .args = &.{3} } },
+    };
+    var function = try buildTestFunction(allocator, "test_v3_borrowed_union", &instrs, &ownership, &conventions, .trivial);
+    defer freeTestFunction(allocator, &function);
+
+    try verifyFunctionStandalone(allocator, &function);
+}
+
+test "arc_verifier: rejects an owned union holding a borrowed payload (V3)" {
+    var guard = SuppressDiagnostics.init();
+    defer guard.deinit();
+    const allocator = testing.allocator;
+    const ownership = [_]ir.OwnershipClass{ .borrowed, .owned };
+    const conventions = [_]ir.ParamConvention{.borrowed};
+    const instrs = [_]ir.Instruction{
+        .{ .union_init = .{ .dest = 1, .union_type = "LastUnion", .variant_name = "Twig", .value = 0 } },
+        .{ .ret = .{ .value = null } },
+    };
+    var function = try buildTestFunction(allocator, "test_v3_owned_union", &instrs, &ownership, &conventions, .trivial);
+    defer freeTestFunction(allocator, &function);
+
+    try testing.expectError(error.ArcInvariantViolation, verifyFunctionStandalone(allocator, &function));
 }
 
 test "arc_verifier: recurses into optional_dispatch arms" {

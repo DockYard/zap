@@ -123,34 +123,45 @@ pub fn classifyAndNormalize(
 ///     leak, and the same shape under every tail-recursive stdlib
 ///     helper that threads a borrowed callback/source through its
 ///     recursion).
-///   * `field_get_objects` / `alias_sources` — the object every
-///     `field_get` dest was read from, and the source every
-///     `local_get` / `borrow_value` dest aliases: the def edges
+///   * `field_get_objects` / `alias_sources` / `union_init_values` —
+///     the object every `field_get` dest was read from, the source every
+///     `local_get` / `borrow_value` dest aliases, and the payload every
+///     `union_init` dest wraps: the def edges
 ///     `resolveSelfTailBorrowedProjections` walks.
 ///   * `borrowed_projections` — `field_get` dests that reach a
 ///     self-tail-call argument in a `.borrowed` slot as a field (or a
 ///     field of a field, ...) of a `.borrowed` parameter, read nowhere
 ///     else (`link_count(link.next, n + 1)`). Each is a borrow of its
 ///     object's field: no retain, `.borrowed` ownership.
-///   * `borrowed_projection_objects` — the `local_get` / `borrow_value`
-///     aliases of a `.borrowed` parameter such a projection chain reads
-///     its first field through. Each is a borrow of the parameter (see
-///     `shouldBorrowThroughSelfTailArg`).
+///   * `borrowed_chain_aliases` — the `local_get` / `borrow_value`
+///     aliases such a chain passes through: of the `.borrowed`
+///     parameter a projection reads its first field through, or of the
+///     field (or parameter) a union wraps. Each is a borrow of its
+///     source (see `shouldBorrowThroughSelfTailArg`).
+///   * `borrowed_unions` — `union_init` dests that are such a tail-call
+///     argument and wrap the parameter or a projection of it
+///     (`last(fork.right)` into a union-dispatched `last`). Each is a
+///     borrowed view of its payload: it owns nothing, so its operand is
+///     the borrow itself and no drop releases it.
 const SelfTailBorrowThroughInfo = struct {
     borrowed_param_locals: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
     self_tail_borrowed_args: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
     field_get_objects: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
     alias_sources: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
+    union_init_values: std.AutoHashMapUnmanaged(ir.LocalId, ir.LocalId) = .empty,
     borrowed_projections: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
-    borrowed_projection_objects: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+    borrowed_chain_aliases: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
+    borrowed_unions: std.AutoHashMapUnmanaged(ir.LocalId, void) = .empty,
 
     fn deinit(self: *SelfTailBorrowThroughInfo, allocator: std.mem.Allocator) void {
         self.borrowed_param_locals.deinit(allocator);
         self.self_tail_borrowed_args.deinit(allocator);
         self.field_get_objects.deinit(allocator);
         self.alias_sources.deinit(allocator);
+        self.union_init_values.deinit(allocator);
         self.borrowed_projections.deinit(allocator);
-        self.borrowed_projection_objects.deinit(allocator);
+        self.borrowed_chain_aliases.deinit(allocator);
+        self.borrowed_unions.deinit(allocator);
     }
 };
 
@@ -198,6 +209,11 @@ const SelfTailBorrowThroughCollector = struct {
                     self.oom = true;
                 };
             },
+            .union_init => |ui| {
+                self.info.union_init_values.put(self.allocator, ui.dest, ui.value) catch {
+                    self.oom = true;
+                };
+            },
             else => {},
         }
     }
@@ -221,21 +237,23 @@ fn collectSelfTailBorrowThroughInfo(
 
 /// Find every self-tail-call argument in a `.borrowed` slot that is a
 /// field projection rooted at a `.borrowed` parameter -- `link.next`,
-/// `tree.left.right`, read through a `local_get` alias of the parameter
-/// or the parameter local itself -- whose every intermediate local is
-/// read only by the next step of the chain, and record the chain in
-/// `borrowed_projections` / `borrowed_projection_objects`.
+/// `tree.left.right` -- or a union wrapping the parameter or such a
+/// projection (`last(fork.right)`, `walk(fork, n - 1)` into a
+/// union-dispatched function), every link of the chain read through
+/// `local_get` aliases or directly, every intermediate local read only by
+/// the next link, and record the chain in `borrowed_projections` /
+/// `borrowed_chain_aliases` / `borrowed_unions`.
 ///
 /// Such an argument must be a borrow, not the retained (clone-on-share:
-/// cloned) value the ordinary field read yields: the callee borrows the
-/// slot and never releases it, and a `tail_call` has no post-call
-/// position, so the retain could never be balanced -- one leaked
-/// reference (or clone) per back-edge. The borrow is sound for the same
-/// reason as the parameter's own borrow-through: the parameter's object
-/// is owned by a non-tail ancestor frame for the whole tail chain, an
-/// immutable value's fields live as long as the value, and every alias
-/// in the chain is itself a borrow of the parameter (never a copy a
-/// scope-exit drop could free before the jump).
+/// cloned) value the ordinary field read and union wrap yield: the callee
+/// borrows the slot and never releases it, and a `tail_call` has no
+/// post-call position, so the retain could never be balanced -- one
+/// leaked reference (or clone) per back-edge. The borrow is sound for the
+/// same reason as the parameter's own borrow-through: the parameter's
+/// object is owned by a non-tail ancestor frame for the whole tail chain,
+/// an immutable value's fields live as long as the value, a union only
+/// wraps its payload, and every alias in the chain is itself a borrow
+/// (never a copy a scope-exit drop could free before the jump).
 fn resolveSelfTailBorrowedProjections(
     allocator: std.mem.Allocator,
     summary: *const UseSummary,
@@ -249,34 +267,32 @@ fn resolveSelfTailBorrowedProjections(
     var arguments = info.self_tail_borrowed_args.keyIterator();
     while (arguments.next()) |argument_ptr| {
         const argument = argument_ptr.*;
-        if (!info.field_get_objects.contains(argument)) continue;
+        const wrapped_payload = info.union_init_values.get(argument);
+        // A plain alias of the parameter is the parameter's own
+        // borrow-through (`shouldBorrowThroughSelfTailArg`); a chain
+        // starts at a projection or a union.
+        if (wrapped_payload == null and !info.field_get_objects.contains(argument)) continue;
         const argument_counts = summary.get(argument);
         if (argument_counts.total_use_count != 1 or argument_counts.tail_call_arg_use_count != 1) continue;
 
         chain_projections.clearRetainingCapacity();
         chain_aliases.clearRetainingCapacity();
-        var projection = argument;
+        var link = wrapped_payload orelse argument;
         const rooted = while (true) {
-            try chain_projections.append(allocator, projection);
-            const object = info.field_get_objects.get(projection).?;
-            if (info.borrowed_param_locals.contains(object)) break true;
-            if (summary.get(object).total_use_count != 1) break false;
-            if (info.field_get_objects.contains(object)) {
-                projection = object;
-                continue;
-            }
-            var alias = object;
-            break while (true) {
-                const source = info.alias_sources.get(alias) orelse break false;
-                try chain_aliases.append(allocator, alias);
-                if (info.borrowed_param_locals.contains(source)) break true;
-                if (summary.get(source).total_use_count != 1) break false;
-                alias = source;
-            };
+            if (info.borrowed_param_locals.contains(link)) break true;
+            if (summary.get(link).total_use_count != 1) break false;
+            if (info.field_get_objects.get(link)) |object| {
+                try chain_projections.append(allocator, link);
+                link = object;
+            } else if (info.alias_sources.get(link)) |source| {
+                try chain_aliases.append(allocator, link);
+                link = source;
+            } else break false;
         };
         if (!rooted) continue;
+        if (wrapped_payload != null) try info.borrowed_unions.put(allocator, argument, {});
         for (chain_projections.items) |local| try info.borrowed_projections.put(allocator, local, {});
-        for (chain_aliases.items) |local| try info.borrowed_projection_objects.put(allocator, local, {});
+        for (chain_aliases.items) |local| try info.borrowed_chain_aliases.put(allocator, local, {});
     }
 }
 
@@ -301,18 +317,17 @@ fn resolveSelfTailBorrowedProjections(
 ///     scope-exit drop fires before the terminator, so borrowing them
 ///     through the jump would dangle.
 ///
-/// Also true when `dest` is the alias of a `.borrowed` parameter that a
-/// field projection reaching such a tail-call argument reads its first
-/// field through (`borrowed_projection_objects`): the projection borrows
-/// the field, so the object it reads must be the parameter's own value,
-/// not a copy a scope-exit drop frees before the jump.
+/// Also true when `dest` is an alias on a projection or union chain
+/// reaching such a tail-call argument (`borrowed_chain_aliases`): the
+/// chain borrows what it reads, so each alias must be a borrow of its
+/// source, not a copy a scope-exit drop frees before the jump.
 fn shouldBorrowThroughSelfTailArg(
     summary: *const UseSummary,
     info: *const SelfTailBorrowThroughInfo,
     dest: ir.LocalId,
     source: ir.LocalId,
 ) bool {
-    if (info.borrowed_projection_objects.contains(dest)) return true;
+    if (info.borrowed_chain_aliases.contains(dest)) return true;
     if (!info.self_tail_borrowed_args.contains(dest)) return false;
     if (!info.borrowed_param_locals.contains(source)) return false;
     const dest_counts = summary.get(dest);
@@ -749,9 +764,14 @@ const BorrowedResultPromoter = struct {
                 },
                 .union_init => |union_init| {
                     var copy = union_init;
-                    if (try self.promoteValueBefore(&out, copy.value, true)) |promoted| {
-                        copy.value = promoted;
-                        changed = true;
+                    // A borrowed union is a view of its borrowed payload
+                    // (the self-tail borrow-through): it owns nothing, so
+                    // its operand stays the borrow.
+                    if (!self.localIsBorrowed(copy.dest)) {
+                        if (try self.promoteValueBefore(&out, copy.value, true)) |promoted| {
+                            copy.value = promoted;
+                            changed = true;
+                        }
                     }
                     try out.append(self.allocator, .{ .union_init = copy });
                 },
@@ -2570,6 +2590,22 @@ const StreamRewriter = struct {
                                 i += 1;
                             }
                         }
+                    }
+                },
+                .union_init => |ui| {
+                    try new_instrs.append(self.allocator, effective);
+                    if (self.self_tail_info.borrowed_unions.contains(ui.dest) and
+                        ui.dest < self.function.local_ownership.len and
+                        self.function.local_ownership[ui.dest] == .owned)
+                    {
+                        // A union wrapping a `.borrowed` parameter or a
+                        // projection of it, borrowed through to the
+                        // function's own tail call
+                        // (`resolveSelfTailBorrowedProjections`): a view
+                        // of its borrowed payload that owns nothing, so
+                        // no drop releases it.
+                        any_change = true;
+                        self.function.local_ownership[ui.dest] = .borrowed;
                     }
                 },
                 else => try new_instrs.append(self.allocator, effective),
@@ -6043,6 +6079,133 @@ test "arc_ownership: a field of a borrowed parameter read again besides the tail
     const shape = try SelfTailProjectionShapeForTest.of(arena, &function);
     try std.testing.expect(shape.retained.contains(3));
     try std.testing.expectEqual(ir.OwnershipClass.owned, function.local_ownership[3]);
+}
+
+/// The value the entry block's `union_init` wraps, for the self-tail
+/// union tests.
+fn unionInitValueForTest(function: *const ir.Function) ?ir.LocalId {
+    for (function.body[0].instructions) |instruction| {
+        if (instruction == .union_init) return instruction.union_init.value;
+    }
+    return null;
+}
+
+test "arc_ownership: a field of a borrowed parameter wrapped into a union for the function's own tail call is a borrow" {
+    // `last(fork.right)` beside `last(twig :: borrowed Twig)`, with
+    // `fork :: borrowed Fork`: the field is wrapped into the dispatch union
+    // through the read `wrapUnionDispatchArgument` emits for a borrow-mode
+    // argument.
+    //   %1 = param_get 0                  // the borrowed payload
+    //   %2 = local_get %1 ; retain %2
+    //   %3 = field_get %2.right ; retain %3
+    //   %4 = local_get %3 ; retain %4
+    //   %5 = union_init Twig(%4)
+    //   tail_call last(%5)
+    // The callee borrows slot 0 and a tail call has no post-call position,
+    // so an owned union could never be released: one leaked reference on
+    // the twig per back-edge.
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    const args = try arena.dupe(ir.LocalId, &.{5});
+    const instrs = [_]ir.Instruction{
+        .{ .param_get = .{ .dest = 1, .index = 0 } },
+        .{ .local_get = .{ .dest = 2, .source = 1 } },
+        .{ .retain = .{ .value = 2 } },
+        .{ .field_get = .{ .dest = 3, .object = 2, .field = "right" } },
+        .{ .retain = .{ .value = 3 } },
+        .{ .local_get = .{ .dest = 4, .source = 3 } },
+        .{ .retain = .{ .value = 4 } },
+        .{ .union_init = .{ .dest = 5, .union_type = "LastUnion", .variant_name = "Twig", .value = 4 } },
+        .{ .tail_call = .{ .name = "last", .args = args } },
+    };
+    const ownership = [_]ir.OwnershipClass{ .trivial, .owned, .owned, .owned, .owned, .owned };
+    var function = try buildMoveValueTestFunction(arena, "last", &instrs, &ownership, 1);
+
+    var dummy_ownership: arc_liveness.ArcOwnership = .{};
+    defer dummy_ownership.deinit(arena);
+    var dummy_store: types_mod.TypeStore = undefined;
+    try classifyAndNormalize(arena, &function, &dummy_ownership, &dummy_store);
+
+    const shape = try SelfTailProjectionShapeForTest.of(arena, &function);
+    // The tail argument is a borrowed union of a borrowed payload chain:
+    // no retain, no copy, nothing a drop would release.
+    try std.testing.expectEqual(ir.OwnershipClass.borrowed, function.local_ownership[5]);
+    try std.testing.expectEqual(@as(u32, 0), shape.retained.count());
+    try std.testing.expectEqual(@as(u32, 0), shape.copied.count());
+    try std.testing.expect(shape.borrowed.contains(2));
+    try std.testing.expect(shape.borrowed.contains(4));
+    try std.testing.expectEqual(ir.OwnershipClass.borrowed, function.local_ownership[2]);
+    try std.testing.expectEqual(ir.OwnershipClass.borrowed, function.local_ownership[3]);
+    try std.testing.expectEqual(ir.OwnershipClass.borrowed, function.local_ownership[4]);
+    // The union wraps the borrow itself, not a promoted owned copy of it.
+    try std.testing.expectEqual(@as(?ir.LocalId, 4), unionInitValueForTest(&function));
+}
+
+test "arc_ownership: a borrowed parameter wrapped into a union for the function's own tail call is a borrow" {
+    // `walk(fork, steps - 1)` with `fork :: borrowed Fork`:
+    //   %1 = param_get 0 ; %2 = local_get %1 ; retain %2
+    //   %3 = union_init Fork(%2) ; %4 = param_get 1
+    //   tail_call walk(%3, %4)
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    const args = try arena.dupe(ir.LocalId, &.{ 3, 4 });
+    const instrs = [_]ir.Instruction{
+        .{ .param_get = .{ .dest = 1, .index = 0 } },
+        .{ .local_get = .{ .dest = 2, .source = 1 } },
+        .{ .retain = .{ .value = 2 } },
+        .{ .union_init = .{ .dest = 3, .union_type = "WalkUnion", .variant_name = "Fork", .value = 2 } },
+        .{ .param_get = .{ .dest = 4, .index = 1 } },
+        .{ .tail_call = .{ .name = "walk", .args = args } },
+    };
+    const ownership = [_]ir.OwnershipClass{ .trivial, .owned, .owned, .owned, .trivial };
+    var function = try buildMoveValueTestFunction(arena, "walk", &instrs, &ownership, 2);
+    @constCast(function.param_conventions)[1] = .trivial;
+
+    var dummy_ownership: arc_liveness.ArcOwnership = .{};
+    defer dummy_ownership.deinit(arena);
+    var dummy_store: types_mod.TypeStore = undefined;
+    try classifyAndNormalize(arena, &function, &dummy_ownership, &dummy_store);
+
+    const shape = try SelfTailProjectionShapeForTest.of(arena, &function);
+    try std.testing.expectEqual(ir.OwnershipClass.borrowed, function.local_ownership[3]);
+    try std.testing.expectEqual(ir.OwnershipClass.borrowed, function.local_ownership[2]);
+    try std.testing.expect(shape.borrowed.contains(2));
+    try std.testing.expectEqual(@as(u32, 0), shape.retained.count());
+    try std.testing.expectEqual(@as(?ir.LocalId, 2), unionInitValueForTest(&function));
+}
+
+test "arc_ownership: a fresh payload wrapped into a union for the function's own tail call stays owned" {
+    // `sip(%Tally{...})`: the payload is a fresh value this frame owns, so
+    // no borrow of it can outlive the jump. The union stays an owned value
+    // (arc_param_convention gives such a slot an owned-entry variant).
+    var arena_obj = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_obj.deinit();
+    const arena = arena_obj.allocator();
+
+    const args = try arena.dupe(ir.LocalId, &.{4});
+    const fields = try arena.dupe(ir.StructFieldInit, &.{.{ .name = "n", .value = 1 }});
+    const instrs = [_]ir.Instruction{
+        .{ .param_get = .{ .dest = 1, .index = 0 } },
+        .{ .struct_init = .{ .dest = 2, .type_name = "Tally", .fields = fields } },
+        .{ .local_get = .{ .dest = 3, .source = 2 } },
+        .{ .retain = .{ .value = 3 } },
+        .{ .union_init = .{ .dest = 4, .union_type = "SipUnion", .variant_name = "Tally", .value = 3 } },
+        .{ .tail_call = .{ .name = "sip", .args = args } },
+    };
+    const ownership = [_]ir.OwnershipClass{ .trivial, .owned, .owned, .owned, .owned };
+    var function = try buildMoveValueTestFunction(arena, "sip", &instrs, &ownership, 1);
+
+    var dummy_ownership: arc_liveness.ArcOwnership = .{};
+    defer dummy_ownership.deinit(arena);
+    var dummy_store: types_mod.TypeStore = undefined;
+    try classifyAndNormalize(arena, &function, &dummy_ownership, &dummy_store);
+
+    try std.testing.expectEqual(ir.OwnershipClass.owned, function.local_ownership[4]);
+    try std.testing.expect(function.local_ownership[3] != .borrowed);
 }
 
 test "arc_ownership: moves through owned local_get chain feeding move_value" {
