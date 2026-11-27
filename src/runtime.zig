@@ -2423,6 +2423,35 @@ pub const AbiV1 = struct {
         );
     }
 
+    /// `RLOC` capability tag (spec section 8.9) read at the target's native
+    /// endianness — the descriptor-only relocation-domain attestation.
+    pub const RLOC_TAG: u32 = std.mem.readInt(u32, "RLOC", builtin.target.cpu.arch.endian());
+
+    /// Mirror of `ZapRelocationDomainIdV1` (spec section 8.9): a 128-bit
+    /// author-chosen domain id; all-zero is reserved for "not
+    /// relocation-admitted".
+    pub const ZapRelocationDomainIdV1 = extern struct {
+        high: u64,
+        low: u64,
+    };
+
+    /// Mirror of `ZapRelocationCapabilityV1` (spec section 8.9) — the
+    /// descriptor-only `RLOC` vtable: exactly the attested domain id.
+    pub const ZapRelocationCapabilityV1 = extern struct {
+        domain: ZapRelocationDomainIdV1,
+    };
+
+    comptime {
+        if (@sizeOf(ZapRelocationDomainIdV1) != 16 or
+            @offsetOf(ZapRelocationDomainIdV1, "high") != 0 or
+            @offsetOf(ZapRelocationDomainIdV1, "low") != 8) @compileError(
+            "runtime.AbiV1: ZapRelocationDomainIdV1 must be {high: u64, low: u64}",
+        );
+        if (@sizeOf(ZapRelocationCapabilityV1) != 16) @compileError(
+            "runtime.AbiV1: ZapRelocationCapabilityV1 must be exactly the 16-byte domain id",
+        );
+    }
+
     // ----------------------------------------------------------------
     // Phase 4.c — leak-attribution boundary types.
     //
@@ -3384,12 +3413,15 @@ fn testOnlyArcAllocateRefcounted(ctx: *anyopaque, size: usize, alignment: u32) c
     return TestOnlyArcSlabPool.largeAlloc(size, alignment, 1);
 }
 
+/// Capability lookup for the test-only ARC manager: REFCOUNT_V1 (v1.2) under
+/// `REFC` and its own relocation-domain attestation under `RLOC`.
 fn testOnlyArcGetCapabilityDesc(
     ctx: *anyopaque,
     id: u32,
 ) callconv(.c) ?*const AbiV1.ZapCapabilityDescV1 {
     _ = ctx;
     if (id == AbiV1.REFC_TAG) return &test_only_arc_refcount_descriptor;
+    if (id == AbiV1.RLOC_TAG) return &test_only_arc_relocation_descriptor;
     return null;
 }
 
@@ -3576,6 +3608,29 @@ const test_only_arc_refcount_descriptor: AbiV1.ZapCapabilityDescV1 = .{
     .size = @sizeOf(AbiV1.ZapRefcountCapabilityV1),
     .flags = 0,
     .vtable = @ptrCast(&test_only_arc_refcount_vtable),
+};
+
+/// The test-only ARC manager's relocation domain (spec section 8.9). Its large
+/// path is the standalone `TestOnlyArcSlabPool` format — NOT the production
+/// PageBlock format (no per-context list links) — so it attests its OWN
+/// random test domain rather than `ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1`: a
+/// region it detaches is interchangeable only with another test-only ARC
+/// context.
+const test_only_arc_relocation_domain = AbiV1.ZapRelocationDomainIdV1{
+    .high = 0xbcfb_75a3_6489_c745,
+    .low = 0xbb9d_b2f0_3541_eb52,
+};
+
+const test_only_arc_relocation_vtable: AbiV1.ZapRelocationCapabilityV1 = .{
+    .domain = test_only_arc_relocation_domain,
+};
+
+const test_only_arc_relocation_descriptor: AbiV1.ZapCapabilityDescV1 = .{
+    .id = AbiV1.RLOC_TAG,
+    .version = 1,
+    .size = @sizeOf(AbiV1.ZapRelocationCapabilityV1),
+    .flags = 0,
+    .vtable = @ptrCast(&test_only_arc_relocation_vtable),
 };
 
 /// Test-only v1.0 REFCOUNT_V1 vtable shape: just `retain` and
@@ -29439,6 +29494,21 @@ test "Phase 4 ABI: test-only ARC core vtable shape matches spec" {
 
     const unknown_tag: u32 = 0xDEADBEEF;
     try std.testing.expect(core.get_capability_desc(ctx, unknown_tag) == null);
+}
+
+test "P1-PROG-03a: test-only ARC manager attests its own relocation domain through RLOC" {
+    // The test-only manager's standalone large format is not the PageBlock
+    // format, so it attests a distinct, non-zero test domain (spec §8.9).
+    ensureMemoryStartup();
+    const ctx = active_manager_state.context orelse return error.TestUnexpectedResult;
+    const desc = test_only_arc_core.get_capability_desc(ctx, AbiV1.RLOC_TAG) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(AbiV1.RLOC_TAG, desc.id);
+    try std.testing.expectEqual(@as(u16, 1), desc.version);
+    try std.testing.expectEqual(@as(u16, @sizeOf(AbiV1.ZapRelocationCapabilityV1)), desc.size);
+    try std.testing.expectEqual(@as(u32, 0), desc.flags);
+    const capability: *const AbiV1.ZapRelocationCapabilityV1 = @ptrCast(@alignCast(desc.vtable));
+    try std.testing.expectEqual(test_only_arc_relocation_domain, capability.domain);
+    try std.testing.expect(capability.domain.high != 0 or capability.domain.low != 0);
 }
 
 test "Phase 4: active_manager uniform interface signatures match the manager-ABI vtable slot types" {

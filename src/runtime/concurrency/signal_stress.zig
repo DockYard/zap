@@ -45,7 +45,7 @@ const SignalPayload = signal_module.SignalPayload;
 /// process (teardown is a no-op, so calling it once per process is fine).
 const NoOpManager = struct {
     fn managerContext() ManagerContext {
-        return .{ .manager_state = null, .vtable = &vtable };
+        return .{ .manager_state = null, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = ManagerVTable{
@@ -161,7 +161,6 @@ fn runSignalTeardownStorm(signaller_count: usize) !void {
         .entry = targetBody,
         .argument = &shared,
         .manager = NoOpManager.managerContext(),
-        .model = .refcounted,
     });
     var spawned: usize = 0;
     while (spawned < signaller_count) : (spawned += 1) {
@@ -169,7 +168,6 @@ fn runSignalTeardownStorm(signaller_count: usize) !void {
             .entry = signallerBody,
             .argument = &shared,
             .manager = NoOpManager.managerContext(),
-            .model = .refcounted,
         });
     }
 

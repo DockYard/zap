@@ -26,7 +26,8 @@
 #   S5  LegacyRc -> LegacyRc and   copy (no domain is never admitted)
 #       ARC -> LegacyRc
 #   S6  ForeignRc region at an     located fault: "relocation domain
-#       ARC receive                mismatch", the ForeignRc domain id, the
+#       ARC receive                mismatch", the ForeignRc (sender) and
+#                                  PageBlock (receiver) domain ids, the
 #                                  receive type, and the receive site
 #
 # Usage: script_fixtures/run_relocation_domain_proof.sh [extra `zap build` flags]
@@ -41,6 +42,9 @@ PROOF_DIR=$(pwd)/script_fixtures/relocation_domain_proof
 S6_SOURCE=lib/relocation_proof/cross_domain_receive.zap
 FOREIGN_DOMAIN_HIGH=b6590404a99bdb43
 FOREIGN_DOMAIN_LOW=e59c685351c5e1f8
+# ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1 (src/memory/abi.zig): ARC's and ORC's domain.
+PAGE_BLOCK_DOMAIN_HIGH=fe91067948d2f9b3
+PAGE_BLOCK_DOMAIN_LOW=2e980592b314a47e
 
 fail=0
 check() { # check "<desc>" "<haystack>" "<needle>"
@@ -135,6 +139,8 @@ if [ "$RC" -eq 0 ]; then echo "  FAIL: S6 must fault, but exited 0"; fail=1; els
 check  "S6 names the failure" "$OUT" "relocation domain mismatch"
 check  "S6 names the sender's domain (high half)" "$OUT" "$FOREIGN_DOMAIN_HIGH"
 check  "S6 names the sender's domain (low half)" "$OUT" "$FOREIGN_DOMAIN_LOW"
+check  "S6 names the receiver's PageBlock domain (high half)" "$OUT" "$PAGE_BLOCK_DOMAIN_HIGH"
+check  "S6 names the receiver's PageBlock domain (low half)" "$OUT" "$PAGE_BLOCK_DOMAIN_LOW"
 check  "S6 names the receive type" "$OUT" "[i64]"
 check  "S6 points at the receive site" "$OUT" "cross_domain_receive.zap:$S6_LINE"
 refute "S6 is not the bare ARC magic panic" "$OUT" "corrupt LargeHeader magic"

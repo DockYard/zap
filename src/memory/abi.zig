@@ -642,6 +642,82 @@ comptime {
     );
 }
 
+// ===========================================================================
+// `RLOC` — relocation-domain attestation (descriptor-only, spec §8.9).
+//
+// A relocation domain is a set of managers whose detached regions (the v1.2
+// relocate extension, spec §8.6) are byte-interchangeable: a region detached
+// by one member may be adopted, or freed as an orphan, by any other member.
+// A manager joins EXACTLY ONE domain by answering `get_capability_desc` for
+// `RLOC_TAG` with a `ZapRelocationCapabilityV1` naming it; the concurrency
+// kernel reads it once per spawn and moves a region only between processes
+// whose admitted domains are equal. Descriptor-only per spec §7.2 (the
+// `CYCL`/`ARSR`/`STAT` precedent): no `declared_caps` bit, no compiler
+// codegen keys on it. A manager without the descriptor (or with a malformed
+// one) is not relocation-admitted and every move to or from it copies.
+// ===========================================================================
+
+/// `RLOC` capability tag (spec §8.9), read at the target's native endianness —
+/// same discipline as `REFC_TAG` (never hand-compute the hex literal).
+pub const RLOC_TAG: u32 = std.mem.readInt(u32, "RLOC", builtin.target.cpu.arch.endian());
+
+/// A relocation domain's identity: a 128-bit constant chosen by the domain's
+/// author (the native code that owns the region byte format). A change to the
+/// format mints a new id; there is no separate version field, so admission is
+/// a single comparison. The all-zero value is RESERVED: it means "not
+/// relocation-admitted" and never matches any domain, including another zero.
+/// Third parties generate one random constant per format; deriving an id from
+/// a name is forbidden.
+pub const ZapRelocationDomainIdV1 = extern struct {
+    /// Most-significant 64 bits of the id.
+    high: u64,
+    /// Least-significant 64 bits of the id.
+    low: u64,
+};
+
+/// `RLOC` capability vtable (spec §8.9). Pointed at by a `ZapCapabilityDescV1`
+/// whose `id == RLOC_TAG`, `version == 1` and `size >= RELOCATION_V1_SIZE`.
+/// Unlike the other capability vtables it carries no function pointers: the
+/// attestation IS the domain id, static for the manager's whole lifetime.
+pub const ZapRelocationCapabilityV1 = extern struct {
+    /// The single relocation domain this manager detaches into and adopts
+    /// from. Must not be the reserved all-zero id.
+    domain: ZapRelocationDomainIdV1,
+};
+
+/// Byte length of the v1 `ZapRelocationCapabilityV1` vtable — the value a
+/// conforming descriptor advertises in `desc.size` (16 on every target: the
+/// vtable holds no pointers).
+pub const RELOCATION_V1_SIZE: u16 = @intCast(@sizeOf(ZapRelocationCapabilityV1));
+
+/// The first-party PageBlock relocation domain (spec §8.9): the standalone
+/// page-backed large-block format of `Memory.ARC` and `Memory.ORC` — the
+/// `LargeHeader` layout, the `"ZMLG"` magic and the `largeLeadingFor`
+/// placement rule. A fixed random constant; each manager compiles
+/// standalone, so ARC and ORC mirror it as `RELOCATION_DOMAIN`, locked equal
+/// to this canonical value by `src/memory/region_move_header_abi_test.zig`.
+/// Attesting it is a full-trust declaration that the manager's regions are
+/// byte-compatible with §8.9.
+pub const ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1 = ZapRelocationDomainIdV1{
+    .high = 0xfe91_0679_48d2_f9b3,
+    .low = 0x2e98_0592_b314_a47e,
+};
+
+comptime {
+    if (@sizeOf(ZapRelocationDomainIdV1) != 16) @compileError(
+        "abi: ZapRelocationDomainIdV1 must be exactly 16 bytes (two u64 halves)",
+    );
+    if (@offsetOf(ZapRelocationDomainIdV1, "high") != 0 or @offsetOf(ZapRelocationDomainIdV1, "low") != 8) @compileError(
+        "abi: ZapRelocationDomainIdV1 must be {high, low} in that order",
+    );
+    if (@sizeOf(ZapRelocationCapabilityV1) != 16) @compileError(
+        "abi: ZapRelocationCapabilityV1 must be exactly the 16-byte domain id",
+    );
+    if (RELOCATION_V1_SIZE != 16) @compileError(
+        "abi: RELOCATION_V1_SIZE must remain the 16-byte v1 length",
+    );
+}
+
 test "ZapMemoryManagerMetaV1 layout is exactly 32 bytes" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ZapMemoryManagerMetaV1));
 }
@@ -754,33 +830,21 @@ test "capability-axis declared_caps values" {
 }
 
 test "RLOC relocation capability: tag round-trips, 16-byte layout, zero domain reserved (P1-PROG-03a A2)" {
-    // RED until P1-PROG-03a CP2 lands the canonical relocation-domain
-    // declarations (spec §3.1). The body is gated on their presence so this
-    // file compiles at every commit; the presence check is today's failing
-    // assertion.
-    const declarations = @This();
-    const relocation_capability_declared = comptime @hasDecl(declarations, "RLOC_TAG") and
-        @hasDecl(declarations, "ZapRelocationDomainIdV1") and
-        @hasDecl(declarations, "ZapRelocationCapabilityV1") and
-        @hasDecl(declarations, "ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1");
-    try std.testing.expect(relocation_capability_declared);
-    if (comptime relocation_capability_declared) {
-        var buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &buf, declarations.RLOC_TAG, builtin.target.cpu.arch.endian());
-        try std.testing.expectEqualStrings("RLOC", &buf);
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, RLOC_TAG, builtin.target.cpu.arch.endian());
+    try std.testing.expectEqualStrings("RLOC", &buf);
 
-        // The domain id is two u64 halves (128 bits), and the descriptor-only
-        // RLOC vtable is exactly that id (`desc.size = 16`).
-        const DomainId = declarations.ZapRelocationDomainIdV1;
-        try std.testing.expectEqual(@as(usize, 16), @sizeOf(DomainId));
-        try std.testing.expectEqual(@as(usize, 0), @offsetOf(DomainId, "high"));
-        try std.testing.expectEqual(@as(usize, 8), @offsetOf(DomainId, "low"));
-        try std.testing.expectEqual(@as(usize, 16), @sizeOf(declarations.ZapRelocationCapabilityV1));
-        try std.testing.expectEqual(@as(usize, 0), @offsetOf(declarations.ZapRelocationCapabilityV1, "domain"));
+    // The domain id is two u64 halves (128 bits), and the descriptor-only
+    // RLOC vtable is exactly that id (`desc.size = 16`).
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ZapRelocationDomainIdV1));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(ZapRelocationDomainIdV1, "high"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ZapRelocationDomainIdV1, "low"));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ZapRelocationCapabilityV1));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(ZapRelocationCapabilityV1, "domain"));
+    try std.testing.expectEqual(@as(u16, 16), RELOCATION_V1_SIZE);
 
-        // The all-zero id is reserved for "not relocation-admitted", so the
-        // first-party PageBlock domain must never be it.
-        const page_block = declarations.ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1;
-        try std.testing.expect(page_block.high != 0 or page_block.low != 0);
-    }
+    // The all-zero id is reserved for "not relocation-admitted", so the
+    // first-party PageBlock domain must never be it.
+    const page_block = ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1;
+    try std.testing.expect(page_block.high != 0 or page_block.low != 0);
 }

@@ -269,6 +269,10 @@ const ZMEM_MAGIC: u32 = switch (builtin.target.cpu.arch.endian()) {
 /// literals.
 const REFC_TAG: u32 = std.mem.readInt(u32, "REFC", builtin.target.cpu.arch.endian());
 
+/// `RLOC` FourCC capability tag (spec §8.9) — the descriptor-only
+/// relocation-domain attestation, in the target's native byte order.
+const RLOC_TAG: u32 = std.mem.readInt(u32, "RLOC", builtin.target.cpu.arch.endian());
+
 /// `REFCOUNT_V1` bit in `declared_caps` (spec §7.1 — bit 0).
 ///
 /// ARC's reclamation model is **Axis A == REFCOUNTED**. In the
@@ -1069,6 +1073,32 @@ comptime {
     );
 }
 
+/// Locally-redeclared `ZapRelocationDomainIdV1` (spec §8.9; canonical
+/// definition in `src/memory/abi.zig`): a 128-bit author-chosen domain id,
+/// all-zero reserved for "not relocation-admitted".
+const ZapRelocationDomainIdV1 = extern struct {
+    high: u64,
+    low: u64,
+};
+
+/// Locally-redeclared `ZapRelocationCapabilityV1` (spec §8.9) — the
+/// descriptor-only `RLOC` vtable: exactly the attested domain id.
+const ZapRelocationCapabilityV1 = extern struct {
+    domain: ZapRelocationDomainIdV1,
+};
+
+/// The relocation domain ARC attests through `RLOC`: the first-party
+/// PageBlock domain `ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1` (spec §8.9) — the
+/// identity of the `LargeHeader` / `LARGE_MAGIC` / `largeLeadingFor` format
+/// above, which ORC shares byte-for-byte. Mirrored (this manager compiles
+/// standalone); `src/memory/region_move_header_abi_test.zig` locks it equal
+/// to the canonical constant and to ORC's mirror. A change to the large-block
+/// format MUST mint a new domain id in lockstep in all three places.
+pub const RELOCATION_DOMAIN = ZapRelocationDomainIdV1{
+    .high = 0xfe91_0679_48d2_f9b3,
+    .low = 0x2e98_0592_b314_a47e,
+};
+
 /// Return the byte offset from the user pointer back to the `LargeHeader`.
 /// The header is placed at `user_ptr - leading`, where `leading` is the
 /// larger of `sizeOf(LargeHeader)` and the requested alignment (rounded
@@ -1406,14 +1436,16 @@ pub inline fn allocateRefcountedClass(ctx: *anyopaque, comptime class_index: u32
 }
 
 /// Capability descriptor lookup. Returns the REFCOUNT_V1 descriptor
-/// for the `REFC` tag; returns null for every other ID (spec §5.5,
-/// §7.2).
+/// for the `REFC` tag and the descriptor-only relocation-domain
+/// attestation for the `RLOC` tag; returns null for every other ID
+/// (spec §5.5, §7.2, §8.9).
 fn arcGetCapabilityDesc(
     ctx: *anyopaque,
     id: u32,
 ) callconv(.c) ?*const ZapCapabilityDescV1 {
     _ = ctx;
     if (id == REFC_TAG) return &refcount_descriptor;
+    if (id == RLOC_TAG) return &relocation_descriptor;
     return null;
 }
 
@@ -1634,6 +1666,16 @@ const refcount_descriptor: ZapCapabilityDescV1 = .{
     .size = @sizeOf(ZapRefcountCapabilityV1),
     .flags = 0,
     .vtable = @ptrCast(&refcount_vtable),
+};
+
+const relocation_vtable: ZapRelocationCapabilityV1 = .{ .domain = RELOCATION_DOMAIN };
+
+const relocation_descriptor: ZapCapabilityDescV1 = .{
+    .id = RLOC_TAG,
+    .version = 1,
+    .size = @sizeOf(ZapRelocationCapabilityV1),
+    .flags = 0,
+    .vtable = @ptrCast(&relocation_vtable),
 };
 
 // ---------------------------------------------------------------------------

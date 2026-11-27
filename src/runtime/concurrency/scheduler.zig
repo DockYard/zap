@@ -328,7 +328,6 @@ const trace_module = @import("trace.zig");
 
 const Pid = pid_table_module.Pid;
 const PidTable = pid_table_module.PidTable;
-const ReclamationModel = pid_table_module.ReclamationModel;
 const EnvelopePool = envelope_pool_module.EnvelopePool;
 const StackPool = stack_pool_module.StackPool;
 const ProcessControlBlock = process_module.ProcessControlBlock;
@@ -2774,11 +2773,10 @@ pub const Scheduler = struct {
         argument: ?*anyopaque = null,
         /// The process's memory-manager binding (Phase 1: the test
         /// vtable; the real manager ABI replaces it later in Phase 1 —
-        /// see `process.zig`, "Manager binding").
+        /// see `process.zig`, "Manager binding"). Its `admission.model` is
+        /// the reclamation model stamped into the pid (plan §2.4): the
+        /// binding is the single source of the per-process manager facts.
         manager: ManagerContext,
-        /// Reclamation model stamped into the pid (plan §2.4; Phase 1's
-        /// manifest model is `.refcounted`).
-        model: ReclamationModel = .refcounted,
         /// `spawn_link` (P5-J2): the PARENT record to atomically bidirectional-
         /// link this child to BEFORE it is admitted to a run queue. Establishing
         /// the link before the child can run is what makes `spawn_link` atomic —
@@ -3000,7 +2998,7 @@ pub const Scheduler = struct {
             spawn_monitor_holder_node = try sr.node_pool.allocate();
         }
 
-        const pid = try record.pcb.register(scheduler.pid_table, options.model);
+        const pid = try record.pcb.register(scheduler.pid_table, options.manager.admission.model);
         record.envelope_handle = EnvelopePool.Handle.init(scheduler.envelope_pool);
         record.pcb.mailbox.wake_callback = mailboxWakeCallback;
         record.pcb.mailbox.wake_context = record;

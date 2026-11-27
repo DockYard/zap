@@ -327,7 +327,7 @@ const HarnessProcessManager = struct {
     teardown_count: usize = 0,
 
     fn managerContext(manager: *HarnessProcessManager) process_module.ManagerContext {
-        return .{ .manager_state = manager, .vtable = &vtable };
+        return .{ .manager_state = manager, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = process_module.ManagerVTable{

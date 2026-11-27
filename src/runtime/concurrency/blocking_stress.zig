@@ -75,7 +75,7 @@ const BlockingTestManager = struct {
     teardown_count: std.atomic.Value(usize) = .init(0),
 
     fn managerContext(manager: *BlockingTestManager) ManagerContext {
-        return .{ .manager_state = manager, .vtable = &vtable };
+        return .{ .manager_state = manager, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = ManagerVTable{
@@ -162,13 +162,11 @@ test "blocking: a Process.blocking call does NOT stall its core — a co-schedul
         .entry = coScheduledBlockerBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     _ = try pool.primaryCore().spawn(.{
         .entry = coScheduledPeerBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     pool.runUntilQuiescent();
@@ -231,7 +229,6 @@ test "blocking: the operation's result survives the off-core round trip and is r
         .entry = resultBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     pool.runUntilQuiescent();
@@ -286,7 +283,6 @@ test "blocking: N processes each blocking concurrently run on the pool (it grows
             .entry = manyBlockersBody,
             .argument = &state,
             .manager = manager.managerContext(),
-            .model = .refcounted,
         });
     }
 
@@ -374,14 +370,12 @@ test "blocking: a process killed while blocking finishes its op off-core, re-att
         .entry = killWhileBlockingBlockerBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     state.blocker_pid_bits.store(blocker.toBits(), .release);
     _ = try pool.primaryCore().spawn(.{
         .entry = killWhileBlockingKillerBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     pool.runUntilQuiescent();
@@ -457,7 +451,6 @@ test "blocking: a process's own non-atomic datum is handed off core → pool →
             .entry = invariantBody,
             .argument = state,
             .manager = manager.managerContext(),
-            .model = .refcounted,
         });
     }
 

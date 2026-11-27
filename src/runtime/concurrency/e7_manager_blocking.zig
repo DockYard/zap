@@ -199,7 +199,7 @@ const CoScheduledDelayState = struct {
 const NoAllocManager = struct {
     teardown_count: usize = 0,
     fn managerContext(manager: *NoAllocManager) ManagerContext {
-        return .{ .manager_state = manager, .vtable = &vtable };
+        return .{ .manager_state = manager, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
     const vtable = ManagerVTable{
         .allocate = allocThunk,
@@ -267,13 +267,11 @@ test "E7 (direct): a bounded manager call (fresh-slab fault) does NOT delay a co
         .entry = firstFiberBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     _ = try scheduler.spawn(.{
         .entry = secondFiberBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     try scheduler.runUntilQuiescent();

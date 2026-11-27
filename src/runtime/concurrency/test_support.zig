@@ -44,7 +44,7 @@ pub const CountingArenaManager = struct {
     /// The `ManagerContext` view to hand to spawn. `manager` must stay
     /// pinned while any process holds the context.
     pub fn managerContext(manager: *CountingArenaManager) process_module.ManagerContext {
-        return .{ .manager_state = manager, .vtable = &vtable };
+        return .{ .manager_state = manager, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = process_module.ManagerVTable{

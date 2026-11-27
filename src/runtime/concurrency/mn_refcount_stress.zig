@@ -89,7 +89,7 @@ const PrivateHeap = struct {
     };
 
     fn managerContext(heap: *PrivateHeap) ManagerContext {
-        return .{ .manager_state = heap, .vtable = &vtable };
+        return .{ .manager_state = heap, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = ManagerVTable{
@@ -266,7 +266,6 @@ fn runMultiSchedulerRefcountStress(worker_count: usize, rounds: usize) !void {
         .entry = sinkBody,
         .argument = &sink_config,
         .manager = sink_heap.managerContext(),
-        .model = .refcounted,
     });
     for (worker_heaps, worker_configs) |heap, *config| {
         config.* = .{
@@ -279,7 +278,6 @@ fn runMultiSchedulerRefcountStress(worker_count: usize, rounds: usize) !void {
             .entry = workerBody,
             .argument = config,
             .manager = heap.managerContext(),
-            .model = .refcounted,
         });
     }
 

@@ -303,7 +303,7 @@ fn pagePayloadFree(_: ?*anyopaque, body: [*]const u8, byte_length: usize) callco
 /// `signal_stress.zig` uses.
 const NoOpManager = struct {
     fn managerContext() process_module.ManagerContext {
-        return .{ .manager_state = null, .vtable = &vtable };
+        return .{ .manager_state = null, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = process_module.ManagerVTable{
@@ -445,13 +445,11 @@ fn runSignalOomScenario(
         .entry = signalOomTargetBody,
         .argument = &shared,
         .manager = NoOpManager.managerContext(),
-        .model = .refcounted,
     }) catch @panic("panic-guard harness: target spawn failed");
     _ = pool.primaryCore().spawn(.{
         .entry = signalOomWatcherBody,
         .argument = &shared,
         .manager = NoOpManager.managerContext(),
-        .model = .refcounted,
     }) catch @panic("panic-guard harness: watcher spawn failed");
 
     pool.runUntilQuiescent();

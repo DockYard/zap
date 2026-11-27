@@ -924,7 +924,7 @@ const PoolTestManager = struct {
     teardown_count: std.atomic.Value(usize) = .init(0),
 
     fn managerContext(manager: *PoolTestManager) ManagerContext {
-        return .{ .manager_state = manager, .vtable = &vtable };
+        return .{ .manager_state = manager, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = ManagerVTable{
@@ -981,7 +981,6 @@ test "SchedulerPool: work stealing runs every process exactly once with no loss,
             .entry = incrementAndExitBody,
             .argument = &state,
             .manager = manager.managerContext(),
-            .model = .refcounted,
         }) catch break;
         spawned += 1;
     }
@@ -1074,20 +1073,17 @@ test "SchedulerPool: the LIFO slot runs a just-woken process ahead of older FIFO
         .entry = lifoResponderBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     state.responder_pid_bits = responder.toBits();
     _ = try pool.primaryCore().spawn(.{
         .entry = lifoSenderBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     _ = try pool.primaryCore().spawn(.{
         .entry = lifoFillerBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     pool.runUntilQuiescent();
@@ -1147,14 +1143,12 @@ test "SchedulerPool: an idle core parks and a cross-thread send wakes it (netpol
         .entry = parkWakeResponderBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     state.responder_pid_bits.store(responder.toBits(), .release);
     _ = try pool.primaryCore().spawn(.{
         .entry = parkWakeSenderBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     pool.runUntilQuiescent();
@@ -1213,7 +1207,6 @@ fn stormParentBody(context: *ProcessContext, argument: ?*anyopaque) void {
             .entry = stormChildBody,
             .argument = state,
             .manager = state.manager.managerContext(),
-            .model = .refcounted,
         })) |_| {
             _ = state.children_spawned.fetchAdd(1, .monotonic);
         } else |_| {}
@@ -1255,7 +1248,6 @@ test "SchedulerPool: a spawn/die storm across cores tears down leak-exact under 
                 .entry = stormParentBody,
                 .argument = &state,
                 .manager = manager.managerContext(),
-                .model = .refcounted,
             });
         }
         pool.runUntilQuiescent();
@@ -1319,7 +1311,6 @@ test "SchedulerPool: receive-after timed waiters fire and tear down race-free ac
             .entry = timeoutWaiterBody,
             .argument = &state,
             .manager = manager.managerContext(),
-            .model = .refcounted,
         });
     }
 
@@ -1404,14 +1395,12 @@ test "SchedulerPool: a cross-core message cancels an armed after-timer every rou
         .entry = cancelRaceReceiverBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     state.receiver_pid_bits.store(receiver.toBits(), .release);
     _ = try pool.primaryCore().spawn(.{
         .entry = cancelRaceSenderBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     pool.runUntilQuiescent();
@@ -1497,14 +1486,12 @@ test "SchedulerPool: message-vs-after-timer race across cores yields exactly one
             .entry = timerRaceReceiverBody,
             .argument = &state,
             .manager = manager.managerContext(),
-            .model = .refcounted,
         });
         pair.receiver_pid_bits.store(receiver.toBits(), .release);
         _ = try pool.primaryCore().spawn(.{
             .entry = timerRacePairSenderBody,
             .argument = pair,
             .manager = manager.managerContext(),
-            .model = .refcounted,
         });
     }
 
@@ -1593,12 +1580,10 @@ test "SchedulerPool: a genuinely deadlocked system (two receive-blocked processe
     const first_pid = try pool.primaryCore().spawn(.{
         .entry = deadlockedWaiterBody,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     const second_pid = try pool.primaryCore().spawn(.{
         .entry = deadlockedWaiterBody,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     // Both processes park; every core goes idle; the consistent-scan
@@ -1662,14 +1647,12 @@ test "SchedulerPool: a pending receive-after timer is NOT flagged as deadlock (t
     const receiver = try pool.primaryCore().spawn(.{
         .entry = receiveOneBody,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     state.receiver_pid_bits.store(receiver.toBits(), .release);
     _ = try pool.primaryCore().spawn(.{
         .entry = timedWaiterThenSendBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     // The 20 ms all-idle window is bridged by the armed timer: no report,
@@ -1726,14 +1709,12 @@ test "SchedulerPool: blocking-pool work in flight is NOT flagged as deadlock (th
     const receiver = try pool.primaryCore().spawn(.{
         .entry = receiveOneBody,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
     state.receiver_pid_bits.store(receiver.toBits(), .release);
     _ = try pool.primaryCore().spawn(.{
         .entry = blockThenSendBody,
         .argument = &state,
         .manager = manager.managerContext(),
-        .model = .refcounted,
     });
 
     // While the blocking op spins off-core, the receiver waits and every
@@ -1766,7 +1747,6 @@ test "SchedulerPool: utilization windows open per core and the queue-depth surfa
             .entry = incrementAndExitBody,
             .argument = &state,
             .manager = manager.managerContext(),
-            .model = .refcounted,
         });
     }
     // Queue depth visible before the run: core 0 holds the spawned backlog

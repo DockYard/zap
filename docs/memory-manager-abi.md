@@ -724,6 +724,8 @@ Managers may embed capability descriptors directly in the `.zapmem` section (wit
 
 Managers must respond to `get_capability_desc(ctx, id)` with `null` for any ID that is not in `declared_caps`, including `id = 0`, IDs reserved-but-unimplemented in v1.0 (e.g., `GCOL`), and IDs not yet assigned in the canonical table. Managers must not invent ID values in v1.x; the FourCC namespace is closed to Appendix A.
 
+The one exception is a **descriptor-only** capability (section 7.2; the tags are listed in Appendix A.2: `CYCL`, `ARSR`, `STAT`, `RLOC`). It has no `declared_caps` bit by construction, so a manager that implements it answers `get_capability_desc` non-null for its tag while the bit stays clear, and a manager that does not answers `null`. Consumers validate such a descriptor themselves (matching `id`, `version`, and a `size` covering the slots they read) and treat an absent or malformed one as "capability absent" — the conservative degradation of section 2.3.
+
 ---
 
 ## 6. Capability descriptor flags
@@ -775,7 +777,7 @@ A "DEFINED" capability has a normative struct shape in this spec. A v1.0 manager
 
 A "RESERVED" capability has a reserved tag and bit position but no committed struct shape. A v1.0 manager **must not** set its bit in `declared_caps`. The compiler rejects managers that declare reserved bits.
 
-Not every DEFINED capability has a `declared_caps` bit. A capability that needs **no compiler-side codegen hook** — one that is purely manager-internal and discovered at runtime through `core.get_capability_desc(tag)` — is exposed as a **descriptor-only** capability with no entry in the section 7.1 table. The `CYCL` cycle-collection capability (section 8.7, exposed by `Memory.ORC`) is the canonical example: ORC declares only `REFCOUNT_V1` on Axis A (byte-identical to ARC) and advertises its collector as the `CYCL` descriptor, so it needs no Axis bit of its own.
+Not every DEFINED capability has a `declared_caps` bit. A capability that needs **no compiler-side codegen hook** — one that is purely manager-internal and discovered at runtime through `core.get_capability_desc(tag)` — is exposed as a **descriptor-only** capability with no entry in the section 7.1 table. The `CYCL` cycle-collection capability (section 8.7, exposed by `Memory.ORC`) is the canonical example: ORC declares only `REFCOUNT_V1` on Axis A (byte-identical to ARC) and advertises its collector as the `CYCL` descriptor, so it needs no Axis bit of its own. `ARSR`/`STAT` (section 8.8) and the `RLOC` relocation-domain attestation (section 8.9) follow the same rule. Appendix A.2 lists every descriptor-only tag.
 
 ### 7.3 Why a hand-curated table
 
@@ -1061,6 +1063,8 @@ The slot contracts:
 
 Both endpoints of a move MUST advertise `desc.size >= 72`. A same-model pair where either side is only v1.1 (`desc.size = 48`) has no relocate slots to call, so the runtime uses the copy send for that traffic. Cross-model traffic (different reclamation models) is ALWAYS a copy regardless of `desc.size` (10.6); the relocate path is same-model only.
 
+**Relocation domain.** The relocate slots alone do not make two managers' regions interchangeable: `adopt_region` and `free_detached_region` read the block format the DETACHING manager wrote. "Refcounted" is therefore never a stand-in for "same region format". A region moves only between two processes whose managers attest the **same relocation domain** through the descriptor-only `RLOC` capability (section 8.9); every other receiver gets an identical copy. Concretely, a process is **relocation-admitted** only when its manager declares `REFCOUNT_V1`, advertises a REFC descriptor with `version == 1` and `desc.size >= 72`, and answers `RLOC` with `version == 1`, `size >= 16`, and a non-zero domain. The concurrency kernel mints this fact once per spawn (section 10.5) and records the manager's `free_detached_region` with it: an orphan is reclaimed by the **detaching** manager's context-free free function, never by whichever manager happens to own the binary's manifest. A v1.2 manager that does not attest `RLOC` keeps working; every move to or from its processes copies.
+
 ### 8.7 `ZapCycleCollectCapabilityV1` (`CYCL`) — descriptor-only cycle collection
 
 `CYCL` is the second fully-defined capability shape, exposed by the ORC (`Memory.ORC`) manager. ORC is a Bacon–Rajan trial-deletion cycle collector layered over the refcount ABI: it declares `REFCOUNT_V1` and exposes the identical `ZapRefcountCapabilityV1` vtable as ARC, and adds `CYCL` to reclaim genuinely-unreachable reference cycles that pure refcounting would leak.
@@ -1178,6 +1182,48 @@ pub const ZapStatsCapabilityV1 = extern struct {
 ```
 
 Consumers today: the concurrency kernel's per-process manager binding routes `ManagerVTable.iterationHeapReset` through `ARSR` (watermark captured at the process's first proven receive, bulk-reset back to it on every later one — what bounds a long-lived Arena server's heap) and `ManagerVTable.heapByteCount` through `STAT` (the `Process.heap_bytes` self-inspection surface and `introspection.zig`'s per-process snapshots). Every other first-party manager answers `null` for both tags: REFCOUNTED models reclaim per-iteration garbage deterministically through drops (nothing to bulk-free), Tracking frees at last use, and Leak/NoOp never reclaim by design.
+
+### 8.9 `ZapRelocationCapabilityV1` (`RLOC`) — descriptor-only relocation-domain attestation
+
+A **relocation domain** is a set of managers whose detached regions (section 8.6) are byte-interchangeable: a region detached by one member may be adopted, or freed as an orphan, by any other member. A manager joins **exactly one** domain by answering `core.get_capability_desc(ctx, RLOC_TAG)`; membership authorizes it to detach regions into that domain and to adopt regions **only** from that same domain. There are no cross-domain adopt lists. `RLOC` is descriptor-only (section 7.2): no `declared_caps` bit, and no compiler codegen keys on it.
+
+`RLOC` (`desc.version = 1`, `desc.size = 16` on every target — canonical Zig definitions in `src/memory/abi.zig`):
+
+```zig
+pub const RLOC_TAG: u32 = std.mem.readInt(u32, "RLOC", builtin.target.cpu.arch.endian());
+
+/// A 128-bit constant chosen by the author of a region byte format.
+pub const ZapRelocationDomainIdV1 = extern struct {
+    high: u64,
+    low: u64,
+};
+
+/// The RLOC vtable carries no function pointers: the attestation IS the id,
+/// static for the manager's whole lifetime.
+pub const ZapRelocationCapabilityV1 = extern struct {
+    domain: ZapRelocationDomainIdV1,
+};
+```
+
+Rules for the domain id:
+
+- **Who mints it.** The author of the region byte format, as a native constant — only native code knows the bytes it writes. Generate one random 128-bit constant per format. Deriving an id from a name (a hash of a manager or struct name) is forbidden: names are not formats.
+- **The zero id is reserved.** All-zero means "not relocation-admitted" and **never matches anything, including another zero id**. A manager must not attest it.
+- **No version field.** A change to the region format mints a new id, so admission is a single 128-bit equality.
+- **Joining a domain is a full-trust attestation.** A manager that attests a domain declares that every region it detaches is in that domain's format and that it can adopt and free every region in that format. Managers are native, full-trust code (section 11); the kernel checks identity, not bytes.
+
+Admission (what a consumer does with it). The concurrency kernel mints a per-process **manager admission** at spawn (section 10.5). Its relocation half is present only when the manager declares `REFCOUNT_V1`, its REFC descriptor is `version == 1` with `desc.size >= 72` (the section 8.6 relocate slots exist), and `RLOC` answers `version == 1`, `size >= 16`, and a non-zero domain. An absent or malformed `RLOC`, a v1.0/v1.1 REFC, or a manager with no REFC at all is simply not relocation-admitted: the conservative degradation of sections 2.3 and 5.1, under which every move to or from the process copies. The admission records the domain and the manager's `free_detached_region` (the orphan-reclaim authority) and is immutable for the pid generation.
+
+#### 8.9.1 The first-party PageBlock domain (`ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1`)
+
+`Memory.ARC` and `Memory.ORC` share one domain, `ZAP_RELOCATION_DOMAIN_PAGE_BLOCK_V1` (`src/memory/abi.zig`; each manager mirrors it as `RELOCATION_DOMAIN` because it compiles standalone, and `src/memory/region_move_header_abi_test.zig` locks the mirrors equal to the canonical value and to each other). That is what keeps ARC↔ORC region moves O(1). Every other first-party manager (Arena, NoOp, Leak, Tracking, GC) has no REFC capability, attests no domain, and is never relocation-admitted. The normative format of a PageBlock region is:
+
+- **Block.** One standalone `page_allocator` allocation per region, obtained with alignment `max(alignment, page_size_min)` and length `leading + size`, where `size` and `alignment` are the original `core.allocate` request. Only requests larger than the slab geometry (`> 4096 B`) are PageBlock regions; smaller requests are slab-interleaved and `detach_region` returns `false` for them.
+- **Placement rule (`largeLeadingFor`).** `leading = alignForward(@sizeOf(LargeHeader), alignment)`. The user pointer is `base + leading`; the header sits immediately before it, at `user_pointer - @sizeOf(LargeHeader)`.
+- **Header (`LargeHeader`, `extern struct`, in this order).** `magic: u32` = `0x5A4D4C47` (`"ZMLG"`), `_pad0: u32` = 0, `size: usize`, `alignment: u32`, `refcount: u32`, `prev: ?*LargeHeader`, `next: ?*LargeHeader` — `16 + @sizeOf(usize) + 2 * PTR` bytes (40 on 64-bit, 28 on wasm32). `prev`/`next` are intrusive links in the owning context's large-block list.
+- **Detach** unlinks the header from the owning context's list and sets `prev = next = null`. **Adopt** links it at the head of the adopting context's list. **Free-detached** reads `size`/`alignment` from the header and returns `base[0 .. leading + size]` to `page_allocator` with no list surgery. None of the three touches `refcount`.
+
+A manager that is byte-compatible with all of the above may attest the PageBlock domain. Any change to the header, the magic or the placement rule is a new format and MUST mint a new domain id in `src/memory/abi.zig`, `arc/manager.zig` and `orc/manager.zig` in lockstep.
 
 ---
 
@@ -1573,11 +1619,25 @@ single-manager pipeline into an indexed **manager registry**:
     compiler-generated `zap_manager_registry` module before any managed spawn.
   - `zap_proc_spawn_at(entry, argument, manager_index: u32) -> u64` — spawn a
     process under registry slot `manager_index`: mint a FRESH private
-    per-process context from that manager's `init`, stamp the pid's 2-bit
-    reclamation-model field from the manager's `declared_caps`
-    (`reclamationModelForCaps`, mirroring `elision.reclamationModel`), and run
-    the process on its own heap (wholesale-freed at teardown via the manager's
-    `deinit`). `zap_proc_spawn` is `zap_proc_spawn_at(entry, argument, 0)`.
+    per-process context from that manager's `init` together with its
+    **manager admission**, stamp the pid's 2-bit reclamation-model field from
+    the admission, and run the process on its own heap (wholesale-freed at
+    teardown via the manager's `deinit`). `zap_proc_spawn` is
+    `zap_proc_spawn_at(entry, argument, 0)`.
+
+- **Manager admission (P1-PROG-03a).** The kernel's `createProcessBinding` is
+  the SINGLE mint point for the per-process manager facts. It mints an
+  immutable `ManagerAdmission { version, model, relocation }` and hands it to
+  the scheduler inside the process's `ManagerContext`, so it lives in the PCB
+  for that pid generation:
+  - `model` is decoded from the manager's `declared_caps`
+    (`reclamationModelForCaps`, mirroring `elision.reclamationModel`). The
+    scheduler takes the pid's model bits from it, so the pid bits and the
+    binding can never disagree.
+  - `relocation` is `{ domain, free_detached_region }` when the manager is
+    relocation-admitted (REFC v1.2 plus a non-zero `RLOC` domain, section 8.9),
+    otherwise null. It costs two descriptor probes per spawn and nothing on a
+    hot path.
 
 - **Per-process dispatch.** Each process's `ManagerContext.manager_state` points
   at a `ProcessManagerBinding { core, context }`; the scheduler publishes it per
@@ -1590,7 +1650,8 @@ single-manager pipeline into an indexed **manager registry**:
 - **Capability matrix (§3.5).** `managerModelSoundOnTarget(model)` (kernel,
   comptime on `builtin.target`) refuses to spawn a process under a manager whose
   model is unsound on the target (e.g. a TRACED conservative-mark-sweep manager
-  on Windows/wasm): `zap_proc_spawn_at` returns the invalid pid. The backend
+  on Windows/wasm): the admission mint fails before the manager's `init` runs,
+  and `zap_proc_spawn_at` returns the invalid pid. The backend
   stays linkable — a spawn error, not a compile-time exclusion — so a different
   manager can still be selected there. The build-time driver applies the same
   predicate to reject the statically-known manifest default early.
@@ -2546,6 +2607,17 @@ fn bit_for_tag(tag: u32) ?u6 {
 ```
 
 The Zap compiler's metadata validator uses an equivalent lookup against the target-endianness-correct tag values. The naming convention `<NAME>_TAG` matches the worked refcount example in section 15.
+
+### A.2 Descriptor-only capability tags
+
+These capabilities are DEFINED but have **no** `declared_caps` bit (section 7.2). They are discovered only through `core.get_capability_desc(ctx, tag)`; `bit_for_tag` above returns null for them, and a manager must not set any bit to advertise them. `ARSR` and `STAT` also hold RESERVED bit positions in the table above; those bits stay clear.
+
+| FourCC | Tag bytes (in memory order) | Tag as LE u32 | Tag as BE u32 | Zig const  | Vtable                          | Section |
+|--------|-----------------------------|---------------|---------------|------------|---------------------------------|---------|
+| `CYCL` | `43 59 43 4C`               | `0x4C43_5943` | `0x4359_434C` | `CYCL_TAG` | `ZapCycleCollectCapabilityV1`   | 8.7     |
+| `ARSR` | `41 52 53 52`               | `0x5253_5241` | `0x4152_5352` | `ARSR_TAG` | `ZapArenaResetCapabilityV1`     | 8.8     |
+| `STAT` | `53 54 41 54`               | `0x5441_5453` | `0x5354_4154` | `STAT_TAG` | `ZapStatsCapabilityV1`          | 8.8     |
+| `RLOC` | `52 4C 4F 43`               | `0x434F_4C52` | `0x524C_4F43` | `RLOC_TAG` | `ZapRelocationCapabilityV1`     | 8.9     |
 
 ---
 

@@ -218,7 +218,7 @@ const IntrospectionTestManager = struct {
     }
 
     fn managerContext(manager: *IntrospectionTestManager) ManagerContext {
-        return .{ .manager_state = manager, .vtable = &vtable };
+        return .{ .manager_state = manager, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = process_module.ManagerVTable{

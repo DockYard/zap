@@ -395,6 +395,50 @@ const ARSR_TAG: u32 = std.mem.readInt(u32, "ARSR", builtin.target.cpu.arch.endia
 /// `STAT` capability tag at the target's native endianness (spec §7.1/§10).
 const STAT_TAG: u32 = std.mem.readInt(u32, "STAT", builtin.target.cpu.arch.endian());
 
+/// `REFC` capability tag at the target's native endianness (spec §7.1).
+/// `createProcessBinding` reads the REFC descriptor only to mint the
+/// relocation admission (the relocate slots' presence and the
+/// `free_detached_region` reclaim authority).
+const REFC_TAG: u32 = std.mem.readInt(u32, "REFC", builtin.target.cpu.arch.endian());
+
+/// `RLOC` capability tag at the target's native endianness (spec §8.9;
+/// mirrors `src/memory/abi.zig`'s `RLOC_TAG`).
+const RLOC_TAG: u32 = std.mem.readInt(u32, "RLOC", builtin.target.cpu.arch.endian());
+
+/// Locally-redeclared `ZapDeepWalkFn` (spec §8.3) — only so the REFC mirror
+/// below carries the canonical slot types.
+const ZapDeepWalkFn = *const fn (object: *anyopaque) callconv(.c) void;
+
+/// Locally-redeclared REFCOUNT_V1 v1.2 vtable (spec §8/§8.6; canonical
+/// `ZapRefcountCapabilityV1` in `src/memory/abi.zig`). The kernel never
+/// dispatches retain/release — the runtime does — and reads exactly one slot:
+/// `free_detached_region`, the detaching manager's reclaim authority, copied
+/// into the relocation admission at spawn. A descriptor whose `size` does not
+/// cover all nine slots (a v1.0/v1.1 manager) has no relocate slots and is
+/// never relocation-admitted.
+const ZapRefcountCapabilityV1 = extern struct {
+    retain: *const fn (context: *anyopaque, object: *anyopaque) callconv(.c) void,
+    release: *const fn (context: *anyopaque, object: *anyopaque, deep_walk: ?ZapDeepWalkFn) callconv(.c) void,
+    retain_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void,
+    release_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32, deep_walk: ?ZapDeepWalkFn) callconv(.c) void,
+    allocate_refcounted: *const fn (context: *anyopaque, size: usize, alignment: u32) callconv(.c) ?[*]u8,
+    refcount_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) u32,
+    detach_region: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) bool,
+    adopt_region: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void,
+    free_detached_region: process_module.RegionReclaimFn,
+};
+
+/// `ZapRelocationDomainIdV1` (spec §8.9): the kernel's value type lives in
+/// `process.zig` because the per-process `ManagerAdmission` carries it; this
+/// alias names it by its ABI identity and the asserts below lock the layout.
+const ZapRelocationDomainIdV1 = process_module.RelocationDomainId;
+
+/// Locally-redeclared `ZapRelocationCapabilityV1` (spec §8.9) — the
+/// descriptor-only `RLOC` vtable: exactly the attested domain id.
+const ZapRelocationCapabilityV1 = extern struct {
+    domain: ZapRelocationDomainIdV1,
+};
+
 comptime {
     const ptr = @sizeOf(*const anyopaque);
     // 16-byte integer prefix + five pointer-width slots (spec §4 core
@@ -417,6 +461,18 @@ comptime {
         @compileError("abi: ZapArenaResetCapabilityV1 must be exactly two pointer slots wide");
     if (@sizeOf(ZapStatsCapabilityV1) != 1 * ptr)
         @compileError("abi: ZapStatsCapabilityV1 must be exactly one pointer slot wide");
+    // P1-PROG-03a relocation mirrors (spec §8.6/§8.9 layouts, matching the
+    // canonical asserts in src/memory/abi.zig).
+    if (@sizeOf(ZapRefcountCapabilityV1) != 9 * ptr)
+        @compileError("abi: ZapRefcountCapabilityV1 (v1.2) must be exactly nine pointer slots wide");
+    if (@offsetOf(ZapRefcountCapabilityV1, "free_detached_region") != 8 * ptr)
+        @compileError("abi: ZapRefcountCapabilityV1.free_detached_region must be the ninth pointer slot");
+    if (@sizeOf(ZapRelocationDomainIdV1) != 16 or
+        @offsetOf(ZapRelocationDomainIdV1, "high") != 0 or
+        @offsetOf(ZapRelocationDomainIdV1, "low") != 8)
+        @compileError("abi: ZapRelocationDomainIdV1 must be {high: u64, low: u64}");
+    if (@sizeOf(ZapRelocationCapabilityV1) != 16)
+        @compileError("abi: ZapRelocationCapabilityV1 must be exactly the 16-byte domain id");
 }
 
 /// Number of manager slots the per-spawn manager registry holds (plan item
@@ -491,15 +547,28 @@ fn processBinding(manager_state: ?*anyopaque) *ProcessManagerBinding {
     return @ptrCast(@alignCast(manager_state.?));
 }
 
-/// Mint a FRESH private per-process binding for `core`: call the core vtable's
-/// `init` to create this process's private heap, then wrap `{core, context}`
-/// in a heap-allocated `ProcessManagerBinding` handed to `scheduler.spawn` as
-/// the `ManagerContext`. Returns null if `init` fails (out of memory) or the
-/// binding allocation fails — the caller surfaces it as spawn failure and no
-/// heap leaks (the context is torn down on the binding-allocation failure
-/// path). `teardown` wholesale-frees the context via `deinit` and releases the
-/// binding.
+/// Mint a FRESH private per-process binding for `core` — the SINGLE mint point
+/// for the per-process manager facts. Decode the reclamation model from the
+/// manager's `declared_caps` and refuse a model unsound on this target (the
+/// plan item 3.5 capability matrix) before any heap exists; then call the
+/// core vtable's `init` to create this process's private heap, wrap
+/// `{core, context}` in a heap-allocated `ProcessManagerBinding`, and mint the
+/// immutable `ManagerAdmission` (model + relocation admission) that rides in
+/// the returned `ManagerContext` into the PCB. The scheduler stamps the pid's
+/// model bits from that admission. Returns null on an unsound model, an `init`
+/// failure (out of memory) or a binding-allocation failure — the caller
+/// surfaces it as spawn failure and no heap leaks (the context is torn down on
+/// the binding-allocation failure path). `teardown` wholesale-frees the
+/// context via `deinit` and releases the binding.
 fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.ManagerContext {
+    // Pid model bits (plan §2.4, J3): the reclamation model of the process's
+    // OWN manager, decoded from its declared capabilities.
+    const model = reclamationModelForCaps(core.declared_caps);
+    // Capability matrix (plan item 3.5): a manager whose model is unsound on
+    // this target (e.g. TRACED on Windows / wasm) never gets a heap. The
+    // backend stays linkable — this is a spawn error, not a compile-time
+    // exclusion — so a DIFFERENT manager can still be selected on the target.
+    if (!managerModelSoundOnTarget(model)) return null;
     const context = core.init(null) orelse return null;
     const binding = backing_allocator.create(ProcessManagerBinding) catch {
         core.deinit(context);
@@ -516,7 +585,37 @@ fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.Man
         .iteration_watermark = .{ .chunk = null, .bump_cursor = 0, .chunk_end = 0, .next_chunk_size = 0 },
         .iteration_watermark_captured = false,
     };
-    return .{ .manager_state = binding, .vtable = &process_manager_vtable };
+    return .{
+        .manager_state = binding,
+        .vtable = &process_manager_vtable,
+        .admission = .{
+            .version = process_module.ManagerAdmission.current_version,
+            .model = model,
+            .relocation = mintRelocationAdmission(core, context),
+        },
+    };
+}
+
+/// The relocation half of the admission (spec §3.1 / manager ABI §8.9):
+/// non-null only when ALL of these hold —
+///
+///   * the manager declares REFCOUNT_V1 in `declared_caps`;
+///   * its REFC descriptor is version 1 and covers the nine v1.2 slots (the
+///     relocate extension exists, so there is a `free_detached_region`);
+///   * its descriptor-only RLOC answers version 1, `size >= 16`, and a domain
+///     other than the reserved all-zero id.
+///
+/// An absent or malformed descriptor means "not relocation-admitted" — the
+/// conservative degradation spec §2.3/§5.1 prescribes — and every move to or
+/// from the process copies. Two probes per spawn, never on a hot path; the
+/// domain is COPIED, so the admission is immutable for the pid generation.
+fn mintRelocationAdmission(core: *const ZapMemoryManagerCoreV1, context: *anyopaque) ?process_module.RelocationAdmission {
+    if ((core.declared_caps & CAPS_REFCOUNT_V1_BIT) == 0) return null;
+    const refcount = discoverCapabilityVtable(ZapRefcountCapabilityV1, core, context, REFC_TAG) orelse return null;
+    const relocation = discoverCapabilityVtable(ZapRelocationCapabilityV1, core, context, RLOC_TAG) orelse return null;
+    const domain = relocation.domain;
+    if (domain.high == 0 and domain.low == 0) return null;
+    return .{ .domain = domain, .free_detached_region = refcount.free_detached_region };
 }
 
 /// Probe `core.get_capability_desc(tag)` and validate the answer against the
@@ -1533,11 +1632,12 @@ const SpawnRelationship = union(enum) {
 /// Spawn a process running `entry(process_handle, argument)` under the manager
 /// in registry slot `manager_index`, optionally establishing a parent
 /// `relationship` (`spawn_link`/`spawn_monitor`) ATOMICALLY before the child is
-/// admitted. The spawn mints a FRESH private per-process context from that
-/// manager's core vtable (wholesale-freed at the process's teardown) and stamps
-/// the pid's model bits from the manager's `declared_caps`
-/// (`reclamationModelForCaps`) so a sender reads the target's reclamation model
-/// together with its generation (§2.4 invariant). Returns the new pid's raw
+/// admitted. The spawn mints a FRESH private per-process context and its
+/// `ManagerAdmission` from that manager's core vtable (`createProcessBinding`;
+/// the context is wholesale-freed at the process's teardown), and the
+/// scheduler stamps the pid's model bits from the admission so a sender reads
+/// the target's reclamation model together with its generation (§2.4
+/// invariant). Returns the new pid's raw
 /// encoding, or `0` (the invalid pid) on failure: runtime not initialized,
 /// `manager_index` out of range/unregistered, an unsound manager model on this
 /// target, manager `init`/allocation failure, or process-table exhaustion.
@@ -1554,21 +1654,12 @@ fn spawnAtWith(
     const core = runtime_state.manager_registry[manager_index] orelse
         return concurrency.Pid.invalid.toBits();
 
-    // Pid model bits (plan §2.4, J3): the reclamation model of the process's
-    // OWN manager, decoded from its declared capabilities.
-    const model = reclamationModelForCaps(core.declared_caps);
-
-    // Capability matrix (plan item 3.5): refuse to spawn a process under a
-    // manager whose model is unsound on this target (e.g. a TRACED manager on
-    // Windows / wasm). The backend stays linkable — this is a spawn error, not
-    // a compile-time exclusion — so a DIFFERENT manager can still be selected
-    // here on the same target.
-    if (!managerModelSoundOnTarget(model)) return concurrency.Pid.invalid.toBits();
-
     // Per-process instance (plan item 3.1): mint a FRESH private manager
-    // context (a private heap) for this process from the SELECTED manager's
-    // core `init`. On any downstream spawn failure it is wholesale-freed via
-    // `manager_context.teardown()` so the private heap never leaks.
+    // context (a private heap) and its admission for this process from the
+    // SELECTED manager — null also when the manager's model is unsound on
+    // this target (plan item 3.5). On any downstream spawn failure the context
+    // is wholesale-freed via `manager_context.teardown()` so the private heap
+    // never leaks.
     const manager_context = createProcessBinding(core) orelse
         return concurrency.Pid.invalid.toBits();
 
@@ -1591,9 +1682,9 @@ fn spawnAtWith(
         .entry = spawnTrampoline,
         .argument = closure_block,
         // The process runs on its OWN private context; the per-process vtable's
-        // teardown wholesale-frees it at exit (`ProcessManagerBinding`).
+        // teardown wholesale-frees it at exit (`ProcessManagerBinding`). Its
+        // admission supplies the pid's model bits.
         .manager = manager_context,
-        .model = model,
         .link_parent = switch (relationship) {
             .link => |parent| parent.record,
             else => null,
@@ -8701,62 +8792,25 @@ test "abi: a hibernated process is torn down cleanly at runtime deinit (no wake 
 //
 // Each red is written against TODAY's exports (`zap_proc_send_moved`,
 // `zap_proc_pid_is_refcounted`, `zap_proc_envelope_take_moved`) and fails by
-// assertion, so the file builds at every commit. The `RLOC` tag, domain id
-// and capability shape, and the REFC v1.2 vtable image, are TEST-LOCAL
-// mirrors; CP2 replaces them with the canonical kernel declarations, and
-// CP3/CP4 swap each call for its renamed export (`zap_proc_send_region`,
+// assertion, so the file builds at every commit. The test cores attest
+// through the kernel's own `RLOC`/`REFC` declarations, and K1 reads the
+// `ManagerAdmission` `createProcessBinding` minted into the PCB; CP3/CP4 swap
+// each remaining call for its renamed export (`zap_proc_send_region`,
 // `zap_proc_region_move_admissible`, `zap_proc_envelope_begin_region_adopt`)
 // without renaming the test.
 // ---------------------------------------------------------------------------
 
-/// Test-local `RLOC` capability tag (spec §3.1), read at the target's native
-/// endianness like `ARSR_TAG`/`STAT_TAG`. CP2 lands the canonical tag.
-const test_relocation_capability_tag: u32 = std.mem.readInt(u32, "RLOC", builtin.target.cpu.arch.endian());
-
-/// Test-local `REFC` capability tag (the kernel itself never reads REFC
-/// before CP2, so it has no mirror yet).
-const test_refcount_capability_tag: u32 = std.mem.readInt(u32, "REFC", builtin.target.cpu.arch.endian());
-
-/// Test-local mirror of `ZapRelocationDomainIdV1` (spec §3.1): a 128-bit
-/// author-chosen constant; all-zero means "not relocation-admitted".
-const TestRelocationDomainId = extern struct {
-    high: u64,
-    low: u64,
-};
-
-/// Test-local mirror of `ZapRelocationCapabilityV1` (spec §3.1): the
-/// descriptor-only `RLOC` vtable, `desc.version = 1`, `desc.size = 16`.
-const TestRelocationCapability = extern struct {
-    domain: TestRelocationDomainId,
-};
-
-/// Test-local mirror of the REFCOUNT_V1 v1.2 vtable image (nine pointer
-/// slots; `src/memory/abi.zig` `ZapRefcountCapabilityV1`). The kernel reads
-/// only `free_detached_region` (CP3's witness reclaim); every other slot is a
-/// trap stub because no kernel path dispatches it.
-const TestRefcountCapabilityV1_2 = extern struct {
-    retain: *const fn (context: *anyopaque, object: *anyopaque) callconv(.c) void,
-    release: *const fn (context: *anyopaque, object: *anyopaque, deep_walk: ?*const anyopaque) callconv(.c) void,
-    retain_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void,
-    release_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32, deep_walk: ?*const anyopaque) callconv(.c) void,
-    allocate_refcounted: *const fn (context: *anyopaque, size: usize, alignment: u32) callconv(.c) ?[*]u8,
-    refcount_sized: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) u32,
-    detach_region: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) bool,
-    adopt_region: *const fn (context: *anyopaque, object: *anyopaque, size: usize, alignment: u32) callconv(.c) void,
-    free_detached_region: *const fn (object: *anyopaque) callconv(.c) void,
-};
-
 /// REFC descriptor size of a v1.1 manager (six slots, no relocate slots).
 const test_refcount_v1_1_size: u16 = @intCast(6 * @sizeOf(usize));
 /// REFC descriptor size of a v1.2 manager (all nine slots).
-const test_refcount_v1_2_size: u16 = @intCast(@sizeOf(TestRefcountCapabilityV1_2));
+const test_refcount_v1_2_size: u16 = @intCast(@sizeOf(ZapRefcountCapabilityV1));
 
 /// Status code CP3 adds for a region refused at enqueue (spec §3.3:
 /// `relocation_domain_mismatch`, new non-negative code 3).
 const test_relocation_domain_mismatch_status: i32 = 3;
 
-const test_relocation_domain_a = TestRelocationDomainId{ .high = 0x6a1f_3c58_d0e2_4b97, .low = 0x91c4_7e05_b38d_2fa6 };
-const test_relocation_domain_b = TestRelocationDomainId{ .high = 0x2d84_b9e1_57ca_06f3, .low = 0xe46b_0f92_ad35_c718 };
+const test_relocation_domain_a = ZapRelocationDomainIdV1{ .high = 0x6a1f_3c58_d0e2_4b97, .low = 0x91c4_7e05_b38d_2fa6 };
+const test_relocation_domain_b = ZapRelocationDomainIdV1{ .high = 0x2d84_b9e1_57ca_06f3, .low = 0xe46b_0f92_ad35_c718 };
 
 /// What a relocation test core advertises through `get_capability_desc`.
 const RelocationTestCoreShape = struct {
@@ -8767,7 +8821,7 @@ const RelocationTestCoreShape = struct {
     /// REFC descriptor size to advertise, or null for "no REFC descriptor".
     refcount_descriptor_size: ?u16,
     /// RLOC domain to attest, or null for "no RLOC descriptor".
-    relocation_domain: ?TestRelocationDomainId,
+    relocation_domain: ?ZapRelocationDomainIdV1,
 };
 
 /// A per-instance factory core (reusing `TestManagerCore`'s heap thunks)
@@ -8793,7 +8847,7 @@ fn RelocationTestCore(comptime shape: RelocationTestCoreShape) type {
             @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches retain");
         }
 
-        fn trapRelease(context: *anyopaque, object: *anyopaque, deep_walk: ?*const anyopaque) callconv(.c) void {
+        fn trapRelease(context: *anyopaque, object: *anyopaque, deep_walk: ?ZapDeepWalkFn) callconv(.c) void {
             _ = context;
             _ = object;
             _ = deep_walk;
@@ -8808,7 +8862,7 @@ fn RelocationTestCore(comptime shape: RelocationTestCoreShape) type {
             @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches retain_sized");
         }
 
-        fn trapReleaseSized(context: *anyopaque, object: *anyopaque, size: usize, alignment: u32, deep_walk: ?*const anyopaque) callconv(.c) void {
+        fn trapReleaseSized(context: *anyopaque, object: *anyopaque, size: usize, alignment: u32, deep_walk: ?ZapDeepWalkFn) callconv(.c) void {
             _ = context;
             _ = object;
             _ = size;
@@ -8848,7 +8902,7 @@ fn RelocationTestCore(comptime shape: RelocationTestCoreShape) type {
             @panic("relocation test core (" ++ shape.label ++ "): the kernel never dispatches adopt_region");
         }
 
-        const refcount_vtable = TestRefcountCapabilityV1_2{
+        const refcount_vtable = ZapRefcountCapabilityV1{
             .retain = trapRetain,
             .release = trapRelease,
             .retain_sized = trapRetainSized,
@@ -8861,29 +8915,29 @@ fn RelocationTestCore(comptime shape: RelocationTestCoreShape) type {
         };
 
         const refcount_descriptor = ZapCapabilityDescV1{
-            .id = test_refcount_capability_tag,
+            .id = REFC_TAG,
             .version = 1,
             .size = shape.refcount_descriptor_size orelse 0,
             .flags = 0,
             .vtable = @ptrCast(&refcount_vtable),
         };
 
-        const relocation_vtable = TestRelocationCapability{
+        const relocation_vtable = ZapRelocationCapabilityV1{
             .domain = shape.relocation_domain orelse .{ .high = 0, .low = 0 },
         };
 
         const relocation_descriptor = ZapCapabilityDescV1{
-            .id = test_relocation_capability_tag,
+            .id = RLOC_TAG,
             .version = 1,
-            .size = @sizeOf(TestRelocationCapability),
+            .size = @sizeOf(ZapRelocationCapabilityV1),
             .flags = 0,
             .vtable = @ptrCast(&relocation_vtable),
         };
 
         fn capabilityLookup(context: *anyopaque, id: u32) callconv(.c) ?*const ZapCapabilityDescV1 {
             _ = context;
-            if (shape.refcount_descriptor_size != null and id == test_refcount_capability_tag) return &refcount_descriptor;
-            if (shape.relocation_domain != null and id == test_relocation_capability_tag) return &relocation_descriptor;
+            if (shape.refcount_descriptor_size != null and id == REFC_TAG) return &refcount_descriptor;
+            if (shape.relocation_domain != null and id == RLOC_TAG) return &relocation_descriptor;
             return null;
         }
 
@@ -8953,23 +9007,6 @@ fn resetRelocationCounters() void {
     RelocationCoreRefcountV1_1.resetCounters();
     RelocationCoreWithoutRefcount.resetCounters();
     relocation_caller_hook_count.store(0, .monotonic);
-}
-
-/// Test-local view of the per-process admission CP2 mints in
-/// `createProcessBinding` (spec §3.1 `ManagerAdmission`).
-const TestManagerAdmission = struct {
-    model: pid_table.ReclamationModel,
-    relocation_domain: ?TestRelocationDomainId,
-};
-
-/// CP1 shim: the admission the kernel minted into a spawned process's manager
-/// binding. At HEAD the binding carries no admission at all — the pid model
-/// bits and the binding are minted at two different points and nothing
-/// records a relocation identity (spec §1.1) — so the shim reports none. CP2
-/// replaces this body with a read of the binding's `ManagerAdmission`.
-fn testReadManagerAdmission(manager: process_module.ManagerContext) ?TestManagerAdmission {
-    _ = manager;
-    return null;
 }
 
 /// The payload a relocation test "detaches". The kernel never interprets a
@@ -9055,13 +9092,14 @@ fn runRelocationRegionSend(
 /// K1 probe: what one spawned process observes about its own binding.
 const RelocationAdmissionProbe = struct {
     observed: bool = false,
-    admission: ?TestManagerAdmission = null,
+    /// The admission `createProcessBinding` minted into this process's PCB.
+    admission: ?process_module.ManagerAdmission = null,
     pid_model: pid_table.ReclamationModel = .bulk_or_never,
 };
 
 fn relocationAdmissionObserverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const probe: *RelocationAdmissionProbe = @ptrCast(@alignCast(argument.?));
-    probe.admission = testReadManagerAdmission(contextFromHandle(process).record.pcb.manager);
+    probe.admission = contextFromHandle(process).record.pcb.manager.admission;
     probe.pid_model = concurrency.Pid.fromBits(zap_proc_self(process)).model;
     probe.observed = true;
 }
@@ -9089,13 +9127,20 @@ test "abi: relocation — spawn mints a relocation admission only from REFC v1.2
         // Every binding carries an admission, and the pid model bits come
         // from it (one mint point for the per-process manager facts).
         const admission = probe.admission orelse return error.BindingCarriesNoManagerAdmission;
+        try testing.expectEqual(process_module.ManagerAdmission.current_version, admission.version);
         try testing.expectEqual(probe.pid_model, admission.model);
     }
-    // Only REFC v1.2 + a non-zero RLOC domain is relocation-admitted.
-    try testing.expectEqual(@as(?TestRelocationDomainId, test_relocation_domain_a), probes[0].admission.?.relocation_domain);
-    try testing.expectEqual(@as(?TestRelocationDomainId, null), probes[1].admission.?.relocation_domain);
-    try testing.expectEqual(@as(?TestRelocationDomainId, null), probes[2].admission.?.relocation_domain);
-    try testing.expectEqual(@as(?TestRelocationDomainId, null), probes[3].admission.?.relocation_domain);
+    // Only REFC v1.2 + a non-zero RLOC domain is relocation-admitted, and the
+    // admission carries that manager's own static reclaim function.
+    const admitted = probes[0].admission.?.relocation orelse return error.RefcountV1_2WithRelocationNotAdmitted;
+    try testing.expectEqual(test_relocation_domain_a, admitted.domain);
+    try testing.expectEqual(
+        @as(process_module.RegionReclaimFn, RelocationCoreDomainA.countingFreeDetachedRegion),
+        admitted.free_detached_region,
+    );
+    try testing.expectEqual(@as(?process_module.RelocationAdmission, null), probes[1].admission.?.relocation);
+    try testing.expectEqual(@as(?process_module.RelocationAdmission, null), probes[2].admission.?.relocation);
+    try testing.expectEqual(@as(?process_module.RelocationAdmission, null), probes[3].admission.?.relocation);
     try testing.expectEqual(pid_table.ReclamationModel.refcounted, probes[2].pid_model);
     try testing.expectEqual(pid_table.ReclamationModel.bulk_or_never, probes[3].pid_model);
 }

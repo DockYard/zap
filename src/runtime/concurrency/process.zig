@@ -302,15 +302,76 @@ fn unregisteredSocketSweepDestructor(node: *DropListNode) void {
     @panic("socket_sweep_node destructor ran before the socket bridge installed it — kernel bug");
 }
 
+/// A relocation domain's identity — the kernel's value type for the manager
+/// ABI's `ZapRelocationDomainIdV1` (`docs/memory-manager-abi.md` §8.9;
+/// canonical definition in `src/memory/abi.zig`, which the self-contained
+/// kernel tree cannot import, so `abi.zig` layout-asserts this one against
+/// the ABI shape). A 128-bit constant minted by the author of a region byte
+/// format; all-zero is reserved for "not relocation-admitted".
+pub const RelocationDomainId = extern struct {
+    high: u64,
+    low: u64,
+};
+
+/// A manager's static, context-free reclaim function for a detached region
+/// it never saw adopted (the REFCOUNT_V1 v1.2 `free_detached_region` slot,
+/// manager ABI §8.6). Safe to call from any thread, after the detaching
+/// process has exited.
+pub const RegionReclaimFn = *const fn (object: *anyopaque) callconv(.c) void;
+
+/// The relocation half of a `ManagerAdmission`: present only when the
+/// process's manager is REFCOUNT_V1 v1.2 (it has the relocate slots) AND
+/// attests a non-zero relocation domain through the descriptor-only `RLOC`
+/// capability (manager ABI §8.9). A region may move only between two
+/// processes whose admitted domains are equal.
+pub const RelocationAdmission = struct {
+    /// The single domain this process's manager detaches into and adopts
+    /// from. Never the reserved all-zero id.
+    domain: RelocationDomainId,
+    /// The manager's reclaim authority for a region this process detaches
+    /// and nobody adopts (an orphan).
+    free_detached_region: RegionReclaimFn,
+};
+
+/// The immutable per-process manager facts, minted at exactly ONE point
+/// (the kernel's `createProcessBinding`) when the process is spawned, and
+/// carried in its `ManagerContext` — so in `PCB.manager` — for that pid
+/// generation's whole life. The pid's 2-bit model field is taken from
+/// `model`, so the pid bits and the binding can never disagree.
+pub const ManagerAdmission = struct {
+    /// Layout version of this record (`current_version`). Later programs
+    /// extend the admission (root-provider fields, the codegen profile);
+    /// they bump it so a reader can tell which facts were minted.
+    version: u16,
+    /// The reclamation model decoded from the manager's `declared_caps`.
+    model: pid_table.ReclamationModel,
+    /// The relocation admission, or null when the process is not
+    /// relocation-admitted (every move to or from it copies).
+    relocation: ?RelocationAdmission,
+
+    /// The admission layout version this kernel mints.
+    pub const current_version: u16 = 1;
+
+    /// An admission for a manager that is never relocation-admitted — the
+    /// scheduler-level test managers, which have no capability descriptors.
+    pub fn withoutRelocation(model: pid_table.ReclamationModel) ManagerAdmission {
+        return .{ .version = current_version, .model = model, .relocation = null };
+    }
+};
+
 /// A process's manager binding: opaque per-process manager state plus the
 /// dispatch vtable (the plan §3 "manager context" PCB field; the plan
 /// A.2.5 monomorphized hot paths bypass this vtable — it serves cold
-/// paths and Phase 1 tests).
+/// paths and Phase 1 tests), plus the immutable admission minted with it.
 pub const ManagerContext = struct {
     /// Opaque per-process manager instance state.
     manager_state: ?*anyopaque,
     /// Dispatch table; see `ManagerVTable`.
     vtable: *const ManagerVTable,
+    /// The per-process manager facts minted with this binding (see
+    /// `ManagerAdmission`). The scheduler stamps the pid's model bits from
+    /// `admission.model`.
+    admission: ManagerAdmission,
 
     /// Allocate through the vtable. Convenience for cold paths and tests.
     pub fn allocate(manager: ManagerContext, byte_length: usize, alignment: std.mem.Alignment) ?[*]u8 {
