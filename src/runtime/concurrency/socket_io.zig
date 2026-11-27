@@ -5712,6 +5712,41 @@ test "socket_io: endpointOfKind reads the local endpoint for kind 0 and the peer
     }
 }
 
+test "socket_io: shutdownFd takes the whole i64 direction domain, refusing every value outside 0..2 with invalid_argument" {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const listener = listenIp4(.{ 127, 0, 0, 1 }, 0, 8);
+    try testing.expectEqual(Reason.ok, listener.reason);
+    defer closeFd(listener.fd);
+    const client = connectIp4(.{ 127, 0, 0, 1 }, listener.bound_port, 5000, null);
+    try testing.expectEqual(Reason.ok, client.reason);
+    defer closeFd(client.fd);
+
+    // Every direction outside 0..2 is refused on its ORIGINAL i64 value and
+    // shuts nothing down: -1 and 3 (just outside), 2^32 and 2^32 + 1 (which a
+    // 32-bit narrowing truncates onto read and write), the values just past
+    // the i32 range, and the i64 extremes. None may trap.
+    const refused_directions = [_]i64{
+        -1,
+        3,
+        1 << 32,
+        (1 << 32) + 1,
+        @as(i64, std.math.maxInt(i32)) + 1,
+        @as(i64, std.math.minInt(i32)) - 1,
+        std.math.minInt(i64),
+        std.math.maxInt(i64),
+    };
+    for (refused_directions) |refused_direction| {
+        try testing.expectEqual(Reason.invalid_argument, shutdownFd(client.fd, refused_direction));
+    }
+
+    // The documented directions still apply.
+    var admitted_direction: i64 = 0;
+    while (admitted_direction <= 2) : (admitted_direction += 1) {
+        try testing.expectEqual(Reason.ok, shutdownFd(client.fd, admitted_direction));
+    }
+}
+
 test "socket_io: endpointV6Word takes the whole i64 index domain, reading words 0..3 and refusing every other index with -1" {
     const endpoint = SocketEndpoint{
         .family = .ip6,
