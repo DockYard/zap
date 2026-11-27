@@ -89,7 +89,8 @@ pub const TraceEventKind = enum(u8) {
     /// detail 0 = normal exit, 1 = killed/crashed).
     exit = 2,
     /// A process sent a user message (pid = sender, peer = target;
-    /// detail 0 = delivered, 1 = dead-lettered).
+    /// detail 0 = delivered, 1 = dead-lettered, 2 = a region refused by the
+    /// relocation-domain check).
     send = 3,
     /// A process consumed a user message from its mailbox (pid = the
     /// receiver).

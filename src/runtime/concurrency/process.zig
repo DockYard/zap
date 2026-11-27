@@ -302,23 +302,6 @@ fn unregisteredSocketSweepDestructor(node: *DropListNode) void {
     @panic("socket_sweep_node destructor ran before the socket bridge installed it — kernel bug");
 }
 
-/// A relocation domain's identity — the kernel's value type for the manager
-/// ABI's `ZapRelocationDomainIdV1` (`docs/memory-manager-abi.md` §8.9;
-/// canonical definition in `src/memory/abi.zig`, which the self-contained
-/// kernel tree cannot import, so `abi.zig` layout-asserts this one against
-/// the ABI shape). A 128-bit constant minted by the author of a region byte
-/// format; all-zero is reserved for "not relocation-admitted".
-pub const RelocationDomainId = extern struct {
-    high: u64,
-    low: u64,
-};
-
-/// A manager's static, context-free reclaim function for a detached region
-/// it never saw adopted (the REFCOUNT_V1 v1.2 `free_detached_region` slot,
-/// manager ABI §8.6). Safe to call from any thread, after the detaching
-/// process has exited.
-pub const RegionReclaimFn = *const fn (object: *anyopaque) callconv(.c) void;
-
 /// The relocation half of a `ManagerAdmission`: present only when the
 /// process's manager is REFCOUNT_V1 v1.2 (it has the relocate slots) AND
 /// attests a non-zero relocation domain through the descriptor-only `RLOC`
@@ -327,10 +310,10 @@ pub const RegionReclaimFn = *const fn (object: *anyopaque) callconv(.c) void;
 pub const RelocationAdmission = struct {
     /// The single domain this process's manager detaches into and adopts
     /// from. Never the reserved all-zero id.
-    domain: RelocationDomainId,
+    domain: mailbox_module.RelocationDomainId,
     /// The manager's reclaim authority for a region this process detaches
     /// and nobody adopts (an orphan).
-    free_detached_region: RegionReclaimFn,
+    free_detached_region: mailbox_module.RegionReclaimFn,
 };
 
 /// The immutable per-process manager facts, minted at exactly ONE point
@@ -358,6 +341,19 @@ pub const ManagerAdmission = struct {
         return .{ .version = current_version, .model = model, .relocation = null };
     }
 };
+
+/// The ONE relocation comparison (spec §3.1): whether a region detached into
+/// `witness_domain` may be enqueued into, or adopted by, a process holding
+/// `receiver`. True only when the receiver is relocation-admitted and its
+/// domain equals `witness_domain`. A zero domain never matches anything,
+/// including another zero domain (I6). Used by the advisory send pre-check,
+/// the authoritative enqueue, and the receive-side begin-adopt.
+pub fn relocationAdmissible(witness_domain: mailbox_module.RelocationDomainId, receiver: ManagerAdmission) bool {
+    if (witness_domain.high == 0 and witness_domain.low == 0) return false;
+    const receiver_relocation = receiver.relocation orelse return false;
+    return receiver_relocation.domain.high == witness_domain.high and
+        receiver_relocation.domain.low == witness_domain.low;
+}
 
 /// A process's manager binding: opaque per-process manager state plus the
 /// dispatch vtable (the plan §3 "manager context" PCB field; the plan

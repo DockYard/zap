@@ -184,8 +184,8 @@ const signal_module = @import("signal.zig");
 pub const Fragment = struct {
     /// First byte of the detached payload fragment (null until Phase 2
     /// populates it, or for payload-less control messages). For a MOVED
-    /// payload (`moved_reclaim != null`) this is the ROOT of a value graph
-    /// re-parented from the sender uncopied — not a byte blob.
+    /// payload (`transfer` is `.region` or `.flight`) this is the ROOT of a
+    /// value graph re-parented from the sender uncopied — not a byte blob.
     payload_pointer: ?[*]const u8 = null,
     /// Fragment length in bytes.
     payload_byte_length: usize = 0,
@@ -193,16 +193,12 @@ pub const Fragment = struct {
     /// distinct from `Envelope.origin_page`, which is the page the
     /// ENVELOPE HEADER itself lives in).
     payload_origin_page: ?*envelope_pool.EnvelopePage = null,
-    /// The same-model O(1) region-move send (plan item 6.1, P3-J5). When
-    /// non-null, `payload_pointer` is a value graph MOVED from the sender
-    /// (detached from its heap, uncopied), and this is the leak-exactness
-    /// reclaim to run IF the envelope is freed WITHOUT the receiver adopting
-    /// the graph (dead-letter, or a mailbox drained at receiver teardown). The
-    /// receive path clears the fragment once it takes ownership, so a delivered
-    /// move is never reclaimed. Its presence is also the moved-vs-copied
-    /// discriminator. Opaque to the mailbox and pool — the kernel never
-    /// interprets the payload, only invokes this caller-supplied hook.
-    moved_reclaim: ?MovedReclaimFn = null,
+    /// How the payload travels, and who reclaims it if the envelope is freed
+    /// without the receiver taking it (dead-letter, a receive that declined
+    /// it, or a mailbox drained at receiver teardown). See `Transfer`. The
+    /// receive path clears the fragment once it takes ownership, so a taken
+    /// payload is never reclaimed. Opaque to the mailbox and pool.
+    transfer: Transfer = .copied,
     /// Signal discriminator (P5-J1, `signal.zig`): `.none` for an ordinary user
     /// message, `.exit`/`.down` for a kernel-synthesized exit/`DOWN` signal
     /// merged into the mailbox for a trapping/monitoring process. When non-`.none`
@@ -217,11 +213,68 @@ pub const Fragment = struct {
     /// compare, never by interpreting payload bytes. Zero for every
     /// ordinary (uncorrelated) send.
     correlation_ref: u64 = 0,
+
+    /// Run the reclaim obligation of a MOVED payload nobody took: a region
+    /// through its witness (the detaching manager's `free_detached_region`), a
+    /// flight through its hook. A copied payload has no such obligation. The
+    /// caller clears the fragment afterwards so the obligation runs once.
+    pub fn reclaimUntakenMove(fragment: Fragment) void {
+        const payload = fragment.payload_pointer orelse return;
+        switch (fragment.transfer) {
+            .copied => {},
+            .region => |witness| witness.reclaim(@ptrCast(@constCast(payload))),
+            .flight => |flight| flight.reclaim(payload),
+        }
+    }
 };
 
-/// Reclaim hook for an un-adopted moved payload (see `Fragment.moved_reclaim`).
-/// Given the moved graph's root pointer, returns its backing to the OS.
+/// A relocation domain's identity — the kernel's value type for the manager
+/// ABI's `ZapRelocationDomainIdV1` (`docs/memory-manager-abi.md` §8.9;
+/// canonical definition in `src/memory/abi.zig`, which the self-contained
+/// kernel tree cannot import, so `abi.zig` layout-asserts this one against
+/// the ABI shape). A 128-bit constant minted by the author of a region byte
+/// format; all-zero is reserved for "not relocation-admitted" and never
+/// matches anything.
+pub const RelocationDomainId = extern struct {
+    high: u64,
+    low: u64,
+};
+
+/// A manager's static, context-free reclaim function for a detached region
+/// it never saw adopted (the REFCOUNT_V1 v1.2 `free_detached_region` slot,
+/// manager ABI §8.6). Safe to call from any thread, after the detaching
+/// process has exited.
+pub const RegionReclaimFn = *const fn (object: *anyopaque) callconv(.c) void;
+
+/// Reclaim hook for an untaken FLIGHT payload (a Blob or Socket reference;
+/// see `Transfer.flight`). Given the payload root pointer, releases the
+/// flight reference.
 pub const MovedReclaimFn = *const fn (payload_pointer: [*]const u8) callconv(.c) void;
+
+/// The kernel-stamped witness a region carries: the SENDER's admitted
+/// relocation domain and the detaching manager's reclaim authority, both
+/// taken from the sender's `ManagerAdmission` — never supplied by the caller.
+pub const RegionWitness = struct {
+    /// The domain the region was detached into.
+    domain: RelocationDomainId,
+    /// The detaching manager's `free_detached_region`: the only function that
+    /// may reclaim this region if nobody adopts it.
+    reclaim: RegionReclaimFn,
+};
+
+/// How a fragment's payload travels (P1-PROG-03a). The kind is explicit so a
+/// receiver can never mistake one moved payload for another.
+pub const Transfer = union(enum) {
+    /// A copied payload: a ledger/pool byte block, or no payload at all.
+    copied,
+    /// A manager region moved by pointer (the O(1) region-move send, P3-J5):
+    /// `payload_pointer` is a detached container block in `RegionWitness.domain`'s
+    /// format. Enqueued only into a receiver admitted to that same domain.
+    region: RegionWitness,
+    /// A Blob or Socket reference riding a moved envelope — not a manager
+    /// region. `reclaim` releases the reference if nobody takes it.
+    flight: struct { reclaim: MovedReclaimFn },
+};
 
 /// One in-flight message: the intrusive Vyukov node plus the opaque
 /// payload fragment reference. Envelope headers are carved from

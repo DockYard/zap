@@ -623,6 +623,20 @@ pub const SendOutcome = enum {
     dead_lettered,
 };
 
+/// Outcome of publishing a manager REGION (`ProcessContext.sendRegion`,
+/// P1-PROG-03a): a copy or flight send can only deliver or dead-letter, while
+/// a region publish can also be refused by the authoritative domain check.
+pub const RegionSendOutcome = enum {
+    /// The region envelope was pushed to the target's mailbox.
+    delivered,
+    /// The target pid did not resolve to a live process; nothing was sent.
+    dead_lettered,
+    /// The target is live but not admitted to the sender's relocation domain
+    /// (or the sender is not relocation-admitted at all): nothing was
+    /// allocated or enqueued, and the sender still owns the region.
+    relocation_domain_mismatch,
+};
+
 // ---------------------------------------------------------------------------
 // Signal-delivery OOM posture (plan item 7.5, P7-J1): signal delivery is
 // GUARANTEED-OR-PANIC. A dropped exit/`DOWN` signal is not lossy telemetry —
@@ -1904,38 +1918,131 @@ pub const ProcessContext = struct {
     /// wake seam fires automatically on an empty→nonempty transition. A
     /// dead/stale pid dead-letters (drops) instead of erroring, matching
     /// Erlang send semantics; the outcome is returned for observability.
+    ///
+    /// For a copied or FLIGHT payload only: a manager region is published
+    /// through `sendRegion`, which stamps the witness and runs the domain
+    /// check.
     pub fn send(
         context: *ProcessContext,
         target: Pid,
         fragment: mailbox_module.Fragment,
     ) error{OutOfMemory}!SendOutcome {
+        std.debug.assert(fragment.transfer != .region);
         const outcome = try context.sendEnvelope(target, fragment);
-        // P6-J6 flow-trace point (plan item 6.5): comptime-gated — a
-        // trace-OFF kernel emits nothing and reads no clock here.
+        context.traceSend(target, switch (outcome) {
+            .delivered => 0,
+            .dead_lettered => 1,
+        });
+        return outcome;
+    }
+
+    /// Publish a DETACHED manager region (`root`, `byte_length`) to `target` —
+    /// the authoritative publish step of the region move (P1-PROG-03a). The
+    /// kernel stamps the witness from THIS process's admission (its domain and
+    /// its manager's `free_detached_region`); the caller supplies no domain
+    /// and no reclaim hook. A sender that is not relocation-admitted is
+    /// refused outright (a zero domain never matches). Otherwise the target is
+    /// resolved under pin and refused unless its admitted domain is equal —
+    /// the check cannot race, because a domain is immutable per pid generation
+    /// and generations are never reissued. A refusal or dead-letter allocates
+    /// nothing; the sender still owns the region.
+    pub fn sendRegion(
+        context: *ProcessContext,
+        target: Pid,
+        root: [*]const u8,
+        byte_length: usize,
+    ) error{OutOfMemory}!RegionSendOutcome {
+        const outcome = try context.sendRegionEnvelope(target, root, byte_length);
+        context.traceSend(target, switch (outcome) {
+            .delivered => 0,
+            .dead_lettered => 1,
+            .relocation_domain_mismatch => 2,
+        });
+        return outcome;
+    }
+
+    /// The advisory region-move pre-check (P1-PROG-03a): whether `target`
+    /// resolves (generation-checked, under pin) to a live process admitted to
+    /// THIS process's relocation domain. A stale pid — even one whose slot a
+    /// same-model process recycled — answers false. Advisory only: the
+    /// authoritative check is `sendRegion`'s enqueue.
+    pub fn regionMoveAdmissible(context: *ProcessContext, target: Pid) bool {
+        const sender_relocation = context.record.pcb.manager.admission.relocation orelse return false;
+        const target_record = context.pinLiveTarget(target) orelse return false;
+        defer target_record.endSend();
+        return process_module.relocationAdmissible(sender_relocation.domain, target_record.pcb.manager.admission);
+    }
+
+    /// P6-J6 flow-trace point for a send (plan item 6.5): comptime-gated — a
+    /// trace-OFF kernel emits nothing and reads no clock here. `detail` is the
+    /// `TraceEventKind.send` outcome code.
+    fn traceSend(context: *ProcessContext, target: Pid, detail: u8) void {
         if (comptime trace_module.runtime_trace_active) {
             trace_module.emitGlobal(
                 context.scheduler.options.clock.read(),
                 .send,
-                switch (outcome) {
-                    .delivered => 0,
-                    .dead_lettered => 1,
-                },
+                detail,
                 context.record.pcb.pid.toBits(),
                 target.toBits(),
             );
         }
-        return outcome;
     }
 
-    /// The untraced body of `send` (the P6-J6 trace point wraps it so the
-    /// outcome is known at one emit site).
+    /// The untraced body of `send`.
     fn sendEnvelope(
         context: *ProcessContext,
         target: Pid,
         fragment: mailbox_module.Fragment,
     ) error{OutOfMemory}!SendOutcome {
-        const target_pcb = context.scheduler.pid_table.lookup(target) orelse
-            return .dead_lettered;
+        const target_record = context.pinLiveTarget(target) orelse return .dead_lettered;
+        defer target_record.endSend();
+        try context.pushEnvelope(target_record, fragment);
+        return .delivered;
+    }
+
+    /// The untraced body of `sendRegion`.
+    fn sendRegionEnvelope(
+        context: *ProcessContext,
+        target: Pid,
+        root: [*]const u8,
+        byte_length: usize,
+    ) error{OutOfMemory}!RegionSendOutcome {
+        const sender_relocation = context.record.pcb.manager.admission.relocation orelse
+            return .relocation_domain_mismatch;
+        const target_record = context.pinLiveTarget(target) orelse return .dead_lettered;
+        defer target_record.endSend();
+        if (!process_module.relocationAdmissible(sender_relocation.domain, target_record.pcb.manager.admission))
+            return .relocation_domain_mismatch;
+        try context.pushEnvelope(target_record, .{
+            .payload_pointer = root,
+            .payload_byte_length = byte_length,
+            .payload_origin_page = null,
+            .transfer = .{ .region = .{
+                .domain = sender_relocation.domain,
+                .reclaim = sender_relocation.free_detached_region,
+            } },
+        });
+        return .delivered;
+    }
+
+    /// Allocate an envelope from THIS process's handle, stamp `fragment`, and
+    /// push it onto the PINNED, live `target_record`'s mailbox (the caller
+    /// holds the `pinLiveTarget` pin until this returns).
+    fn pushEnvelope(
+        context: *ProcessContext,
+        target_record: *ProcessRecord,
+        fragment: mailbox_module.Fragment,
+    ) error{OutOfMemory}!void {
+        const envelope = try context.record.envelope_handle.allocate();
+        envelope.fragment = fragment;
+        _ = target_record.pcb.mailbox.push(envelope);
+    }
+
+    /// Resolve `target` to its LIVE record and pin it for a send, or return
+    /// null (dead/stale pid — the caller dead-letters). On success the caller
+    /// MUST `endSend()` the returned record once its push (if any) is done.
+    fn pinLiveTarget(context: *ProcessContext, target: Pid) ?*ProcessRecord {
+        const target_pcb = context.scheduler.pid_table.lookup(target) orelse return null;
         const target_record: *ProcessRecord = @fieldParentPtr("pcb", target_pcb);
         // Cross-thread send grace period (P4 PCB-lifetime — `pid_table.zig`
         // "Deferred to Phase 4", `mailbox.zig` "Teardown protocol"). `lookup`
@@ -1953,13 +2060,12 @@ pub const ProcessContext = struct {
         //     reused record fails the check and the send dead-letters.
         // Nothing is allocated until both checks pass, so a dead-letter leaks
         // nothing.
-        if (!target_record.beginSend()) return .dead_lettered;
-        defer target_record.endSend();
-        if (!context.scheduler.pid_table.isAlive(target)) return .dead_lettered;
-        const envelope = try context.record.envelope_handle.allocate();
-        envelope.fragment = fragment;
-        _ = target_pcb.mailbox.push(envelope);
-        return .delivered;
+        if (!target_record.beginSend()) return null;
+        if (!context.scheduler.pid_table.isAlive(target)) {
+            target_record.endSend();
+            return null;
+        }
+        return target_record;
     }
 
     /// Spawn a child process (scheduler-thread-safe by construction:
@@ -4956,15 +5062,17 @@ pub const Scheduler = struct {
     /// code — the teardown-drain discipline, factored so the correlated-
     /// reply stash (P5-J4) reclaims identically. Leak-exactness for an
     /// undelivered MOVED payload: the graph was detached from a sender but
-    /// this receiver dies before adopting it, so reclaim it (munmap) before
-    /// the header goes back to the pool. Leak-exactness for an undelivered
-    /// SIGNAL payload (P5-J1): free its payload block through the seam (the
-    /// same free the receiver's `envelope_free` would have run). A copied
+    /// this receiver dies before taking it, so run its reclaim obligation (a
+    /// region through its witness — the DETACHING manager's free function; a
+    /// flight through its hook) before the header goes back to the pool.
+    /// Leak-exactness for an undelivered SIGNAL payload (P5-J1): free its
+    /// payload block through the seam (the same free the receiver's
+    /// `envelope_free` would have run). A copied
     /// payload's ledger block is reclaimed at runtime-ledger teardown, as
     /// before.
     fn reclaimUndeliveredEnvelope(scheduler: *Scheduler, envelope: *mailbox_module.Envelope) void {
-        if (envelope.fragment.moved_reclaim) |reclaim| {
-            if (envelope.fragment.payload_pointer) |payload| reclaim(payload);
+        if (envelope.fragment.transfer != .copied) {
+            envelope.fragment.reclaimUntakenMove();
             envelope.fragment = .{};
         } else if (envelope.fragment.signal_kind != .none) {
             if (scheduler.signalRuntimePtr()) |sr| {

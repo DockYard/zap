@@ -4355,17 +4355,35 @@ const ZapConcurrencyKernel = struct {
         payload_pointer: ?[*]const u8,
         payload_len: usize,
     ) callconv(.c) i32;
-    /// The same-model O(1) region-move send (P3-J5): transports a detached value
-    /// graph by pointer with zero byte copy. `reclaim` is the leak-exactness hook
-    /// for an undelivered move (`MovedReclaimFn`: given the root pointer, munmaps
-    /// the detached backing).
-    extern fn zap_proc_send_moved(
+    /// Publish a DETACHED manager region (the O(1) region-move send, P3-J5 /
+    /// P1-PROG-03a): transports the region by pointer with zero byte copy. The
+    /// kernel stamps the witness — the SENDER's admitted relocation domain and
+    /// its manager's `free_detached_region` — and refuses the enqueue with
+    /// `relocation_domain_mismatch` (3) unless the receiver's admitted domain is
+    /// equal. No reclaim hook crosses this boundary: an orphan is reclaimed by
+    /// the detaching manager through the witness.
+    extern fn zap_proc_send_region(
+        process: *anyopaque,
+        target_pid_bits: u64,
+        root_pointer: [*]const u8,
+        byte_length: usize,
+    ) callconv(.c) i32;
+    /// Publish a FLIGHT — a Blob or Socket reference riding a moved envelope,
+    /// not a manager region. `reclaim` is the leak-exactness hook for an
+    /// envelope freed without being taken (given the root pointer, releases the
+    /// flight reference).
+    extern fn zap_proc_send_flight(
         process: *anyopaque,
         target_pid_bits: u64,
         root_pointer: [*]const u8,
         byte_length: usize,
         reclaim: *const fn (payload_pointer: [*]const u8) callconv(.c) void,
     ) callconv(.c) i32;
+    /// The advisory region-move pre-check: whether `target_pid_bits` resolves
+    /// (generation-checked, under pin) to a LIVE process whose admitted
+    /// relocation domain equals the calling process's. A "no" goes straight to
+    /// the copy send.
+    extern fn zap_proc_region_move_admissible(process: *anyopaque, target_pid_bits: u64) callconv(.c) bool;
     extern fn zap_proc_receive_park(
         process: *anyopaque,
         out_payload_pointer: *?[*]const u8,
@@ -4376,9 +4394,6 @@ const ZapConcurrencyKernel = struct {
     /// payload the caller reconstructs from the byte view). Called right after
     /// `zap_proc_receive_park`.
     extern fn zap_proc_envelope_take_moved(envelope_handle: *anyopaque) callconv(.c) ?[*]const u8;
-    /// Whether a target pid names a REFCOUNTED-model process — the same-model
-    /// gate for the O(1) region-move send (cross-model degrades to copy).
-    extern fn zap_proc_pid_is_refcounted(target_pid_bits: u64) callconv(.c) bool;
     extern fn zap_proc_envelope_free(envelope_handle: *anyopaque) callconv(.c) void;
     // P6-J2 `Zap.Blob` — THE one sanctioned atomically-refcounted immutable
     // share tier (research.md §6.4 regime 2). Every payload-touching intrinsic
@@ -6340,19 +6355,9 @@ test "message walker: a struct of scalar+String+List+Map deep-copies by value, i
 /// `zap_proc_current` lookup so the Zap surface stays handle-free in
 /// Phase 2 (the A.4.1 parameter-threading decision for compiled code
 /// stays open; this namespace is additive over it).
-/// Leak-exactness reclaim for a MOVED value graph that is never delivered
-/// (dead-lettered, or a mailbox drained at the receiver's teardown). Passed to
-/// `zap_proc_send_moved` and invoked by the kernel envelope-free/drain paths on
-/// the detached-but-un-adopted graph. Context-free: it returns the standalone
-/// large backing to the OS via the manager's `freeDetachedRegion` — no heap
-/// tracking-list surgery, safe from any thread.
-fn movedOrphanReclaim(payload_pointer: [*]const u8) callconv(.c) void {
-    ArcRuntime.freeDetachedRegion(@constCast(payload_pointer));
-}
-
 /// Leak-exactness reclaim for a BLOB flight reference that is never adopted
 /// (a blob envelope drained at the receiver's teardown). Passed to
-/// `zap_proc_send_moved` by `sendBlobMessage`; releases the atomic flight
+/// `zap_proc_send_flight` by `sendBlobMessage`; releases the atomic flight
 /// reference — safe from any thread, the blob tier's whole point. (The
 /// dead-letter leg never reaches this hook: the kernel leaves the orphan to
 /// the caller, and `sendBlobMessage` releases it inline.)
@@ -6854,7 +6859,7 @@ pub const ProcessRuntime = struct {
         ) orelse @panic(
             "zap: Process.send of a Blob this process does not own (a released or stale Blob handle)",
         );
-        const status = ZapConcurrencyKernel.zap_proc_send_moved(
+        const status = ZapConcurrencyKernel.zap_proc_send_flight(
             requireCurrentProcessHandle(),
             target_pid_bits,
             flight_payload,
@@ -6896,7 +6901,7 @@ pub const ProcessRuntime = struct {
         ) orelse @panic(
             "zap: Process.send failed inside the concurrency runtime (out of memory promoting the string to the blob share tier)",
         );
-        const status = ZapConcurrencyKernel.zap_proc_send_moved(
+        const status = ZapConcurrencyKernel.zap_proc_send_flight(
             process,
             target_pid_bits,
             flight_payload,
@@ -7042,25 +7047,36 @@ pub const ProcessRuntime = struct {
     /// completion — delivered (`true`, the receiver owns the graph) or
     /// dead-lettered (the sender re-owned and released the orphan; the message
     /// is CONSUMED either way) — or null when the move does not apply here
-    /// (cross-model receiver, aliased cell, or slab-backed/non-relocatable
-    /// backing) and the caller must fall back to the copy send.
+    /// (the receiver is not in the sender's relocation domain, an aliased cell,
+    /// or slab-backed/non-relocatable backing) and the caller must fall back to
+    /// the copy send.
+    ///
+    /// The five-step protocol (P1-PROG-03a): PREPARE with the advisory
+    /// `zap_proc_region_move_admissible` (generation-checked, domain-compared
+    /// under pin); DETACH through the sender's own manager; PUBLISH with
+    /// `zap_proc_send_region`, whose enqueue is the authoritative domain check.
+    /// A `relocation_domain_mismatch` there is unreachable after a positive
+    /// prepare unless something is broken (domains are immutable per pid
+    /// generation), but it is still handled exactly: roll the detach back and
+    /// return null so the caller COPIES — `send_move` promises an identical copy
+    /// to every receiver outside the sender's domain.
     fn attemptRegionMoveSend(
         comptime Cell: type,
         cell: *const Cell,
         target_pid_bits: u64,
         byte_length: usize,
     ) ?bool {
-        const same_model = ZapConcurrencyKernel.zap_proc_pid_is_refcounted(target_pid_bits);
-        if (!same_model or cell.header.count() != 1) return null;
+        const process = requireCurrentProcessHandle();
+        if (cell.header.count() != 1) return null;
+        if (!ZapConcurrencyKernel.zap_proc_region_move_admissible(process, target_pid_bits)) return null;
         const alignment = comptime Cell.bufferAlign();
         const cell_bytes: [*]u8 = @ptrCast(@constCast(cell));
         if (!ArcRuntime.detachRegion(cell_bytes, byte_length, alignment)) return null;
-        const status = ZapConcurrencyKernel.zap_proc_send_moved(
-            requireCurrentProcessHandle(),
+        const status = ZapConcurrencyKernel.zap_proc_send_region(
+            process,
             target_pid_bits,
             cell_bytes,
             byte_length,
-            movedOrphanReclaim,
         );
         if (status == 0) {
             // Delivered — the receiver owns the graph, zero payload bytes
@@ -7070,13 +7086,21 @@ pub const ProcessRuntime = struct {
             incrementSharedRuntimeCounter(&region_move_sends_total);
             return true;
         }
-        // Not delivered (dead-letter / OOM): nothing consumed the detached
-        // graph. Re-home it into our own heap and release our +1 (send_move
-        // consumes its argument).
+        // Not delivered: nothing consumed the detached graph. Re-home it into
+        // our own heap first (I1: linked into exactly one heap again).
         ArcRuntime.adoptRegion(cell_bytes, byte_length, alignment);
+        // Refused by the authoritative domain check: the cell is ours again,
+        // uniquely owned — the caller copies it (and then releases it).
+        if (status == region_send_relocation_domain_mismatch) return null;
+        // Dead-letter / OOM: release our +1 (send_move consumes its argument).
         Cell.release(cell);
         return interpretSendStatus(status);
     }
+
+    /// `zap_proc_send_region`'s refusal code (the kernel's
+    /// `ZapProcStatus.relocation_domain_mismatch`): the receiver is not in the
+    /// sender's relocation domain, so nothing was enqueued.
+    const region_send_relocation_domain_mismatch: i32 = 3;
 
     /// Blocking typed receive: park until the mailbox is nonempty and
     /// decode the oldest message as `i64`. See `receiveScalarMessage`
@@ -10829,11 +10853,11 @@ pub const ArcRuntime = struct {
         // process's OWN heap through ITS OWN manager — an ORC receiver's adopt
         // links into ORC's large list on ORC's context (P6-J1; see
         // `detachRegion`). A moved payload only ever reaches a refcounted
-        // receiver (`send_message_moved`'s same-model gate), so a null
+        // receiver (the kernel admits a region only into its own relocation domain), so a null
         // capability here is a dispatcher bug, not a fallback.
         if (comptime multi_manager_active) {
             const cap = currentRefcountCapability() orelse
-                @panic("zap runtime: region adopt on a non-refcounted process (the same-model move gate should have declined)");
+                @panic("zap runtime: region adopt on a non-refcounted process (the relocation-domain enqueue check should have refused it)");
             cap.adopt_region(ctx, memory, byte_length, alignment_bytes);
             return;
         }
@@ -10844,35 +10868,6 @@ pub const ArcRuntime = struct {
         const cap = active_manager_state.refcount_capability orelse
             @panic("zap runtime: region adopt with no REFCOUNT_V1 capability");
         cap.adopt_region(ctx, memory, byte_length, alignment_bytes);
-    }
-
-    /// Reclaim a DETACHED buffer that was never adopted — the leak-exactness
-    /// cleanup for a moved message that is never delivered (dead-lettered, or a
-    /// mailbox drained at receiver teardown). Context-free and race-free: it
-    /// returns the standalone page-backed block to the OS without touching any
-    /// heap's tracking list (a detached block is in none). Reads the size/align
-    /// from the block itself, so it is safe to call from any thread with no
-    /// current process quantum.
-    ///
-    /// Multi-manager note (P6-J1): this deliberately dispatches through the
-    /// MANIFEST capability even when per-spawn managers exist, because the
-    /// reclaim may run outside any quantum (driver-thread envelope free) or
-    /// during an unrelated process's quantum. That is sound because every
-    /// refcounted manager's detached blocks share ONE binary contract: a
-    /// standalone `page_allocator` block behind the byte-identical
-    /// `LargeHeader` (same layout, same `LARGE_MAGIC` — the cross-manager
-    /// region-move ABI documented in `src/memory/arc/manager.zig` and
-    /// `src/memory/orc/manager.zig`), and `free_detached_region` is
-    /// context-free by specification (§8.6) — ARC's and ORC's implementations
-    /// are interchangeable on any detached block.
-    pub inline fn freeDetachedRegion(memory: [*]u8) void {
-        if (comptime active_manager_source_available and refcount_v1_active) {
-            active_manager.freeDetachedRegion(memory);
-            return;
-        }
-        const cap = active_manager_state.refcount_capability orelse return;
-        if (!active_manager_state.refcount_has_relocate_extension) return;
-        cap.free_detached_region(memory);
     }
 
     /// Increment the runtime `arc_consumes_total` counter. Emitted as a
