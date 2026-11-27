@@ -5656,6 +5656,46 @@ test "socket_io: endpoint v6 word extractor packs an arbitrary address in networ
     try testing.expectEqual(@as(i64, -1), endpointV6Word(SocketEndpoint.none, 0));
 }
 
+test "socket_io: endpointV6Word takes the whole i64 index domain, reading words 0..3 and refusing every other index with -1" {
+    const endpoint = SocketEndpoint{
+        .family = .ip6,
+        .v4 = .{ 0, 0, 0, 0 },
+        .v6 = .{ 0x20, 0x01, 0x0d, 0xb8, 0x85, 0xa3, 0x00, 0x00, 0x00, 0x00, 0x8a, 0x2e, 0x03, 0x70, 0x73, 0x34 },
+        .port = 443,
+        .scope_id = 7,
+    };
+
+    // The four words of the 16-byte address are the whole admitted domain,
+    // reached through ordinary (runtime) i64 indices exactly as Zap passes them.
+    const AdmittedWord = struct { word_index: i64, word: i64 };
+    const admitted_words = [_]AdmittedWord{
+        .{ .word_index = 0, .word = 0x2001_0db8 },
+        .{ .word_index = 1, .word = 0x85a3_0000 },
+        .{ .word_index = 2, .word = 0x0000_8a2e },
+        .{ .word_index = 3, .word = 0x0370_7334 },
+    };
+    for (admitted_words) |admitted_word| {
+        try testing.expectEqual(admitted_word.word, endpointV6Word(endpoint, admitted_word.word_index));
+    }
+
+    // Every other i64 names no word and is refused on its ORIGINAL signed
+    // value: the negative and one-past-the-end neighbours, the i32 extremes,
+    // 2^32 + 3 (which a 32-bit narrowing would truncate onto word 3), and the
+    // i64 extremes. None may trap, read past the address, or alias a word.
+    const refused_word_indices = [_]i64{
+        -1,
+        4,
+        std.math.minInt(i32),
+        std.math.maxInt(i32),
+        (1 << 32) + 3,
+        std.math.minInt(i64),
+        std.math.maxInt(i64),
+    };
+    for (refused_word_indices) |refused_word_index| {
+        try testing.expectEqual(@as(i64, -1), endpointV6Word(endpoint, refused_word_index));
+    }
+}
+
 test "socket_io: happy-eyeballs races a dead IPv6 first, connects to the live IPv4, and leaks no loser fd" {
     if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
 
