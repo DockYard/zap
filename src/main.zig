@@ -1008,13 +1008,30 @@ pub fn resolveDebugInfoPolicy(
     };
 }
 
-/// Result of the single `-D` parser: the typed overrides, or an owned,
-/// fully-formatted diagnostic (no trailing newline) describing the
-/// first malformed/unknown flag. The caller surfaces `.err` uniformly
-/// (print + non-zero exit) for every entrypoint.
+/// Result of the single `-D` parser. The scan never stops at a custom
+/// build option, so a custom option can never discard a recognized flag
+/// given before or after it.
 const ParsedBuildOverrides = union(enum) {
+    /// Every `-D` token in the region is a recognized, well-formed build
+    /// flag.
     ok: BuildOverrides,
+    /// Every recognized `-D` token is well formed, and at least one `-D`
+    /// token names a custom build option (a key outside
+    /// `BUILD_FLAG_KEYS`). The manifest path accepts custom options (they
+    /// reach the manifest through `System.get_build_opt`); script mode has
+    /// no manifest and rejects them.
+    with_custom_options: BuildOverridesWithCustomOptions,
+    /// An owned, fully-formatted diagnostic (no trailing newline) for the
+    /// first malformed recognized flag: no value, an empty value, or an
+    /// invalid value. Every entrypoint surfaces it (print + non-zero exit).
     err: []const u8,
+};
+
+/// The recognized overrides parsed beside one or more custom `-D` options.
+const BuildOverridesWithCustomOptions = struct {
+    overrides: BuildOverrides,
+    /// The first custom `-D` token, verbatim.
+    first_custom_flag: []const u8,
 };
 
 /// The recognized `-D` keys. Mirroring Zig's build-system standard
@@ -1047,29 +1064,37 @@ fn supportedBuildKeysList(alloc: std.mem.Allocator) error{OutOfMemory}![]const u
     return buf.toOwnedSlice(alloc);
 }
 
-/// THE single pure parser for the Zig-style `-D<key>=<value>` build
-/// flags, shared verbatim by `zap build`, `zap run` (manifest), and
-/// `zap run` (script). Scans only `args[0..leading_end]` (the flag
-/// region before the target/script path); tokens at or past
-/// `leading_end` are never inspected (script-mode forwards them to
-/// `main/1` verbatim, including `-D`-looking ones). Each `-D` flag is
-/// a single self-contained token `-D<key>=<value>`. A `-D` with no
-/// `=`, an empty value, an unknown key, or an invalid `-Doptimize`
-/// value yields a precise `.err` (allocated in `alloc`). Non-`-D`
-/// tokens are ignored here (other flags/positionals are handled by
-/// `parseTargetArgs` / the script split). Filesystem-free.
-/// Shared classifier for the three `-D` scans over the build-flag
-/// region (`parseBuildOverrides`, `manifestBuildOptOverridePath`,
-/// `isRecognizedBuildFlagError`). Given the current index, returns the
-/// next index to inspect when `args[i]` is NOT a `-D` token to process,
-/// or `null` when `args[i]` is a candidate `-D` flag the caller must
-/// handle itself.
+/// True iff `key` is one of the recognized build-flag keys.
+fn isBuildFlagKey(key: []const u8) bool {
+    for (BUILD_FLAG_KEYS) |recognized| {
+        if (std.mem.eql(u8, key, recognized)) return true;
+    }
+    return false;
+}
+
+/// The script-mode rejection of a custom `-D` option: script mode has no
+/// manifest to read it through `System.get_build_opt`, so its key is
+/// unknown. Lists the supported keys. Allocated in `alloc`.
+fn unknownBuildFlagKeyDiagnostic(alloc: std.mem.Allocator, custom_flag: []const u8) error{OutOfMemory}![]const u8 {
+    const key_and_value = custom_flag[2..];
+    const key = key_and_value[0 .. std.mem.indexOfScalar(u8, key_and_value, '=') orelse key_and_value.len];
+    return std.fmt.allocPrint(
+        alloc,
+        "unknown build flag key '{s}' in '{s}' (supported keys: {s})",
+        .{ key, custom_flag, try supportedBuildKeysList(alloc) },
+    );
+}
+
+/// Classifier for the `-D` scan over the build-flag region. Given the
+/// current index, returns the next index to inspect when `args[i]` is
+/// NOT a `-D` token to process, or `null` when `args[i]` is a candidate
+/// `-D` flag the caller must handle itself.
 ///
 /// Returns the program-args boundary (`end`) on `--` so a forwarded
 /// program argument is never treated as a build flag, and skips a
 /// value-consuming flag together with its value (`--seed -Dx=1` must
 /// not parse `-Dx=1` as a build override). Mirrors `parseTargetArgs`'s
-/// own value-consuming flag handling so all four scans agree.
+/// own value-consuming flag handling so the two scans agree.
 fn buildFlagScanSkip(args: []const []const u8, i: usize, end: usize) ?usize {
     const a = args[i];
     if (std.mem.eql(u8, a, "--")) return end; // program-args boundary
@@ -1084,12 +1109,26 @@ fn buildFlagScanSkip(args: []const []const u8, i: usize, end: usize) ?usize {
     return null; // a `-D` candidate — caller processes it
 }
 
+/// THE single pure parser for the Zig-style `-D<key>=<value>` build
+/// flags, shared verbatim by `zap build`, `zap run` and `zap test`
+/// (manifest and single-file). Scans only `args[0..leading_end]` (the
+/// build-flag region); tokens at or past `leading_end` are never
+/// inspected (script mode forwards them to `main/1` verbatim, including
+/// `-D`-looking ones). Each `-D` flag is a single self-contained token
+/// `-D<key>=<value>`. A recognized key with no `=`, an empty value, or
+/// an invalid value yields a precise `.err` (allocated in `alloc`). A
+/// key outside `BUILD_FLAG_KEYS` is a custom build option: it is
+/// recorded and the scan continues, so it never hides or discards a
+/// recognized flag, and the caller decides whether custom options are
+/// allowed. Non-`-D` tokens are ignored here (other flags/positionals are
+/// handled by `parseTargetArgs` / the script split). Filesystem-free.
 fn parseBuildOverrides(
     alloc: std.mem.Allocator,
     args: []const []const u8,
     leading_end: usize,
 ) error{OutOfMemory}!ParsedBuildOverrides {
     var overrides: BuildOverrides = .{};
+    var first_custom_flag: ?[]const u8 = null;
 
     const end = @min(leading_end, args.len);
     var i: usize = 0;
@@ -1102,28 +1141,34 @@ fn parseBuildOverrides(
         i += 1;
 
         const kv = a[2..];
+        const eq_index = std.mem.indexOfScalar(u8, kv, '=');
+        const key = kv[0 .. eq_index orelse kv.len];
 
-        // Phase 4.c: `-Dleaks-fatal` is a boolean *presence* flag — the CI
-        // spelling the brief calls `--leaks-fatal`. A bare `-Dleaks-fatal`
-        // (no `=value`) means "on"; the `-Dleaks-fatal=on|off|true|false`
-        // value form is also accepted (handled in the key dispatch below).
-        // Allowing the valueless form is the one deliberate exception to the
-        // otherwise-mandatory `-D<key>=<value>` syntax, and only for this
-        // boolean toggle.
-        if (std.mem.eql(u8, kv, "leaks-fatal")) {
-            overrides.leaks_fatal = true;
+        if (!isBuildFlagKey(key)) {
+            // A custom build option (Zig `b.option` parity): the manifest
+            // reads it through `System.get_build_opt`. Keep scanning.
+            if (first_custom_flag == null) first_custom_flag = a;
             continue;
         }
 
-        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse {
+        const value = if (eq_index) |eq| kv[eq + 1 ..] else {
+            // Phase 4.c: `-Dleaks-fatal` is a boolean *presence* flag — the
+            // CI spelling the brief calls `--leaks-fatal`. A bare
+            // `-Dleaks-fatal` (no `=value`) means "on"; the
+            // `-Dleaks-fatal=on|off|true|false` value form is also accepted
+            // (handled in the key dispatch below). Allowing the valueless
+            // form is the one deliberate exception to the otherwise-mandatory
+            // `-D<key>=<value>` syntax, and only for this boolean toggle.
+            if (std.mem.eql(u8, key, "leaks-fatal")) {
+                overrides.leaks_fatal = true;
+                continue;
+            }
             return .{ .err = try std.fmt.allocPrint(
                 alloc,
                 "build flag '{s}' is missing a value — use -D<key>=<value> (supported keys: {s})",
                 .{ a, try supportedBuildKeysList(alloc) },
             ) };
         };
-        const key = kv[0..eq];
-        const value = kv[eq + 1 ..];
 
         if (value.len == 0) {
             return .{ .err = try std.fmt.allocPrint(
@@ -1229,14 +1274,15 @@ fn parseBuildOverrides(
                     .{value},
                 ) };
         } else {
-            return .{ .err = try std.fmt.allocPrint(
-                alloc,
-                "unknown build flag key '{s}' in '{s}' (supported keys: {s})",
-                .{ key, a, try supportedBuildKeysList(alloc) },
-            ) };
+            // `isBuildFlagKey` admitted the key, and every entry of
+            // `BUILD_FLAG_KEYS` has a branch above.
+            unreachable;
         }
     }
 
+    if (first_custom_flag) |custom_flag| {
+        return .{ .with_custom_options = .{ .overrides = overrides, .first_custom_flag = custom_flag } };
+    }
     return .{ .ok = overrides };
 }
 
@@ -1429,6 +1475,16 @@ fn cmdRunScript(
     const overrides: BuildOverrides = switch (parsed_overrides) {
         .err => |msg| {
             std.debug.print("Error: {s}\n", .{msg});
+            std.process.exit(1);
+        },
+        // Script mode has no manifest to read a custom option through
+        // `System.get_build_opt`, so every `-D` key must be a build flag.
+        .with_custom_options => |parsed| {
+            const diagnostic = unknownBuildFlagKeyDiagnostic(alloc, parsed.first_custom_flag) catch {
+                std.debug.print("Error: out of memory parsing build flags\n", .{});
+                std.process.exit(1);
+            };
+            std.debug.print("Error: {s}\n", .{diagnostic});
             std.process.exit(1);
         },
         .ok => |ov| ov,
@@ -15583,25 +15639,20 @@ fn parseTargetArgs(allocator: std.mem.Allocator, args: []const []const u8) !Pars
 
     // Capture the recognized Zig-style build flags through the SINGLE
     // shared parser. Scan only the leading region (everything before
-    // the first positional/`--`) so a post-`--` program arg that
-    // looks like `-Doptimize=...` is never mis-parsed as a build flag.
-    // On the manifest path an unrecognized `-D` key is NOT fatal here
-    // (it already went to `build_opts` for `System.get_build_opt`,
-    // mirroring Zig's `b.option`); only a malformed value for a
-    // RECOGNIZED key (e.g. a bad `-Doptimize=`) is reported.
+    // `--`) so a post-`--` program arg that looks like `-Doptimize=...`
+    // is never mis-parsed as a build flag. A custom `-D` key is a
+    // manifest build option (it already went to `build_opts` for
+    // `System.get_build_opt`, mirroring Zig's `b.option`); the recognized
+    // flags beside it still apply. A malformed recognized flag is fatal.
     const leading_end = manifestLeadingFlagEnd(args);
     const parsed_overrides = parseBuildOverrides(allocator, args, leading_end) catch
         return error.OutOfMemory;
     switch (parsed_overrides) {
         .ok => |ov| result.build_overrides = ov,
+        .with_custom_options => |parsed| result.build_overrides = parsed.overrides,
         .err => |msg| {
-            // Only surface diagnostics for malformed RECOGNIZED-key
-            // values; a bare unknown key is a manifest build option
-            // (Zig parity) and must not abort the manifest build.
-            if (isRecognizedBuildFlagError(args, leading_end)) {
-                std.debug.print("Error: {s}\n", .{msg});
-                std.process.exit(1);
-            }
+            std.debug.print("Error: {s}\n", .{msg});
+            std.process.exit(1);
         },
     }
 
@@ -15648,65 +15699,6 @@ fn manifestLeadingFlagEnd(args: []const []const u8) usize {
         // `--` (handled above) or running out of args ends it.
     }
     return args.len;
-}
-
-/// True iff the first malformed `-D` token in the leading region
-/// targets a RECOGNIZED build-system key (`optimize`/`memory`/etc.).
-/// Used by the manifest path to decide whether a `parseBuildOverrides`
-/// `.err` is a real user error (bad value for a known flag → abort) or
-/// merely an unknown custom key destined for `System.get_build_opt`
-/// (Zig `b.option` parity → ignore here). A `-D<key>` with no `=` is a
-/// bare manifest build option (→ ignore) ONLY when `<key>` is
-/// unrecognized; a recognized build flag with no value (`-Doptimize`,
-/// `-Dmemory`, …) is a missing-required-value error (→ abort). The lone
-/// `leaks-fatal` recognized key has a valid bare presence form and is
-/// excluded from the valueless-error check.
-fn isRecognizedBuildFlagError(args: []const []const u8, leading_end: usize) bool {
-    const end = @min(leading_end, args.len);
-    var i: usize = 0;
-    while (i < end) {
-        if (buildFlagScanSkip(args, i, end)) |next| {
-            i = next;
-            continue;
-        }
-        const a = args[i];
-        i += 1;
-        const kv = a[2..];
-        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse {
-            // A `-D<key>` with no `=value`. For an UNRECOGNIZED key this
-            // is a bare manifest build option (Zig `b.option` parity) and
-            // is NOT an error — `parseBuildOverrides` would have returned
-            // `.err` only because the key is unknown, and that case must
-            // not abort the manifest build. But a RECOGNIZED build flag
-            // (`-Doptimize`, `-Dmemory`, …) genuinely REQUIRES its value:
-            // the valueless form is the "build flag is missing a value"
-            // error `parseBuildOverrides` reports, so classify it as a
-            // recognized-flag error here so the manifest path surfaces
-            // the precise diagnostic instead of falling through to a
-            // confusing "Unknown target" panic. `leaks-fatal` is the one
-            // recognized key whose bare form is VALID (a presence toggle),
-            // so it never reaches here as an `.err` and is excluded.
-            for (BUILD_FLAG_KEYS) |recognized| {
-                if (std.mem.eql(u8, recognized, "leaks-fatal")) continue;
-                if (std.mem.eql(u8, kv, recognized)) return true;
-            }
-            continue;
-        };
-        const key = kv[0..eq];
-        for (BUILD_FLAG_KEYS) |recognized| {
-            if (std.mem.eql(u8, key, recognized)) {
-                // A recognized key is present; if its value parses
-                // cleanly the parser would not have returned `.err`,
-                // so reaching here means THIS is the offending flag.
-                if (std.mem.eql(u8, key, "optimize")) {
-                    return parseScriptOptimizeMode(kv[eq + 1 ..]) == null;
-                }
-                // memory/target/cpu only fail on an empty value.
-                return kv[eq + 1 ..].len == 0;
-            }
-        }
-    }
-    return false;
 }
 
 const testing = std.testing;
@@ -18315,7 +18307,7 @@ test "parseBuildOverrides: -Doptimize maps every Zig mode name to the enum" {
         const r = try parseBuildOverrides(a, &.{arg}, 1);
         switch (r) {
             .ok => |ov| try testing.expectEqual(pair[1], ov.optimize.?),
-            .err => return error.UnexpectedError,
+            .err, .with_custom_options => return error.UnexpectedError,
         }
     }
 }
@@ -18333,7 +18325,7 @@ test "parseBuildOverrides: unset flags stay null (no silent defaults)" {
             try testing.expect(ov.target == null);
             try testing.expect(ov.cpu == null);
         },
-        .err => return error.UnexpectedError,
+        .err, .with_custom_options => return error.UnexpectedError,
     }
 }
 
@@ -18355,7 +18347,7 @@ test "parseBuildOverrides: captures memory/target/cpu values verbatim" {
             try testing.expectEqualStrings("baseline", ov.cpu.?);
             try testing.expectEqual(zap.builder.BuildConfig.Optimize.release_fast, ov.optimize.?);
         },
-        .err => return error.UnexpectedError,
+        .err, .with_custom_options => return error.UnexpectedError,
     }
 }
 
@@ -18367,26 +18359,26 @@ test "parseBuildOverrides: -Druntime-concurrency parses on/off/true/false and re
     // Unset ⇒ null (the manifest field decides).
     switch (try parseBuildOverrides(a, &.{}, 0)) {
         .ok => |ov| try testing.expect(ov.runtime_concurrency == null),
-        .err => return error.UnexpectedError,
+        .err, .with_custom_options => return error.UnexpectedError,
     }
 
     const truthy_spellings = [_][]const u8{ "-Druntime-concurrency=on", "-Druntime-concurrency=true" };
     for (truthy_spellings) |flag| {
         switch (try parseBuildOverrides(a, &.{flag}, 1)) {
             .ok => |ov| try testing.expectEqual(@as(?bool, true), ov.runtime_concurrency),
-            .err => return error.UnexpectedError,
+            .err, .with_custom_options => return error.UnexpectedError,
         }
     }
     const falsy_spellings = [_][]const u8{ "-Druntime-concurrency=off", "-Druntime-concurrency=false" };
     for (falsy_spellings) |flag| {
         switch (try parseBuildOverrides(a, &.{flag}, 1)) {
             .ok => |ov| try testing.expectEqual(@as(?bool, false), ov.runtime_concurrency),
-            .err => return error.UnexpectedError,
+            .err, .with_custom_options => return error.UnexpectedError,
         }
     }
 
     switch (try parseBuildOverrides(a, &.{"-Druntime-concurrency=maybe"}, 1)) {
-        .ok => return error.UnexpectedSuccess,
+        .ok, .with_custom_options => return error.UnexpectedSuccess,
         .err => |msg| try testing.expect(std.mem.indexOf(u8, msg, "runtime-concurrency") != null),
     }
 }
@@ -18447,26 +18439,45 @@ test "parseBuildOverrides: only scans the leading region (leading_end)" {
     }, 1);
     switch (r) {
         .ok => |ov| try testing.expectEqual(zap.builder.BuildConfig.Optimize.debug, ov.optimize.?),
-        .err => return error.UnexpectedError,
+        .err, .with_custom_options => return error.UnexpectedError,
     }
 }
 
-test "parseBuildOverrides: unknown -D key is rejected with a keys list" {
+test "parseBuildOverrides: a custom -D key is reported beside the recognized overrides" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const r = try parseBuildOverrides(a, &.{"-Dnonsense=1"}, 1);
-    switch (r) {
-        .ok => return error.ExpectedError,
-        .err => |msg| {
-            try testing.expect(std.mem.indexOf(u8, msg, "nonsense") != null);
-            try testing.expect(std.mem.indexOf(u8, msg, "optimize") != null);
-            try testing.expect(std.mem.indexOf(u8, msg, "memory") != null);
-            try testing.expect(std.mem.indexOf(u8, msg, "target") != null);
-            try testing.expect(std.mem.indexOf(u8, msg, "cpu") != null);
-        },
+    const command_lines = [_][]const []const u8{
+        &.{ "-Dnonsense=1", "-Doptimize=ReleaseSmall", "-Dfeature" },
+        &.{ "-Doptimize=ReleaseSmall", "-Dnonsense=1", "-Dfeature" },
+    };
+    for (command_lines) |command_line| {
+        switch (try parseBuildOverrides(a, command_line, command_line.len)) {
+            .with_custom_options => |parsed| {
+                try testing.expectEqual(@as(?zap.builder.BuildConfig.Optimize, .release_small), parsed.overrides.optimize);
+                try testing.expectEqualStrings("-Dnonsense=1", parsed.first_custom_flag);
+            },
+            .ok, .err => return error.TestUnexpectedResult,
+        }
     }
+}
+
+test "parseBuildOverrides: the script-mode custom-key rejection names the key and lists the supported keys" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const msg = try unknownBuildFlagKeyDiagnostic(a, "-Dnonsense=1");
+    try testing.expect(std.mem.indexOf(u8, msg, "'nonsense'") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "'-Dnonsense=1'") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "optimize") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "memory") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "target") != null);
+    try testing.expect(std.mem.indexOf(u8, msg, "cpu") != null);
+
+    const valueless = try unknownBuildFlagKeyDiagnostic(a, "-Dfeature");
+    try testing.expect(std.mem.indexOf(u8, valueless, "'feature'") != null);
 }
 
 test "parseBuildOverrides: a malformed recognized flag is reported even after a custom option" {
@@ -18492,7 +18503,7 @@ test "parseBuildOverrides: -D with no '=' (missing value) is rejected" {
 
     const r = try parseBuildOverrides(a, &.{"-Doptimize"}, 1);
     switch (r) {
-        .ok => return error.ExpectedError,
+        .ok, .with_custom_options => return error.ExpectedError,
         .err => |msg| try testing.expect(std.mem.indexOf(u8, msg, "optimize") != null),
     }
 }
@@ -18504,7 +18515,7 @@ test "parseBuildOverrides: invalid -Doptimize value lists the valid modes" {
 
     const r = try parseBuildOverrides(a, &.{"-Doptimize=ReleaseTurbo"}, 1);
     switch (r) {
-        .ok => return error.ExpectedError,
+        .ok, .with_custom_options => return error.ExpectedError,
         .err => |msg| {
             try testing.expect(std.mem.indexOf(u8, msg, "ReleaseTurbo") != null);
             try testing.expect(std.mem.indexOf(u8, msg, "Debug") != null);
@@ -18519,7 +18530,7 @@ test "parseBuildOverrides: empty -D value is rejected" {
 
     const r = try parseBuildOverrides(a, &.{"-Dmemory="}, 1);
     switch (r) {
-        .ok => return error.ExpectedError,
+        .ok, .with_custom_options => return error.ExpectedError,
         .err => |msg| try testing.expect(std.mem.indexOf(u8, msg, "memory") != null),
     }
 }
