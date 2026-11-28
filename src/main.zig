@@ -6040,9 +6040,31 @@ const IncrementalModuleSelection = struct {
     include_root: bool,
 };
 
-const PreparedIncrementalBackendPlan = struct {
-    selection: IncrementalModuleSelection,
-    invalidation: zir_backend.SelectedUpdateInvalidationPolicy,
+/// What the previous successful rebuild emitted: the hashes
+/// `IncrementalWatchState` stored when it committed that rebuild.
+const IncrementalEmittedBaseline = struct {
+    root_present: bool,
+    root_hash: u64,
+    modules: *const std.StringHashMap(u64),
+    type_definitions_hash: u64,
+};
+
+/// How the persistent Zig compilation context takes a rebuild's program.
+const IncrementalBackendPlan = union(enum) {
+    /// The context holds the previous program, and the new program emits
+    /// into the same modules with the same type definitions: prepare and
+    /// re-emit only these modules. Zig's compare-hash invalidation over each
+    /// prepared module's old and new ZIR re-analyzes what changed.
+    selected: IncrementalModuleSelection,
+    /// The context cannot take the program in place: emit the whole program
+    /// into a fresh context. In-place preparation keeps a module's identity
+    /// only while the program's emitted modules and type definitions stay
+    /// those the context holds. A frontend structural rebuild, a changed type
+    /// definition, or a module that appears or disappears breaks that: the
+    /// backend also emits type, specialization and vtable modules that no
+    /// function selection names, so no selection can re-emit every module
+    /// such a change touches.
+    fresh_context,
 };
 
 fn traceIncrementalModuleSelection(
@@ -6114,48 +6136,44 @@ fn filterIncrementalSelectionToCurrentModules(
     };
 }
 
-fn validateIncrementalHashTopology(
-    previous_root_present: bool,
-    previous_modules: *const std.StringHashMap(u64),
+/// Whether the new program's emitted layout differs from the baseline's: a
+/// type definition changed, the root went away, or a function module
+/// appeared or disappeared. Any of these means the persistent context
+/// cannot take the program in place (`IncrementalBackendPlan.fresh_context`).
+fn incrementalEmittedLayoutChanged(
+    baseline: IncrementalEmittedBaseline,
     current_hashes: *const ComputedIncrementalHashes,
-) !void {
-    if (previous_root_present and !current_hashes.root_present) {
-        return error.ContextInvalidated;
-    }
+) bool {
+    if (baseline.type_definitions_hash != current_hashes.type_definitions_hash) return true;
+    if (baseline.root_present and !current_hashes.root_present) return true;
+    if (baseline.modules.count() != current_hashes.modules.count()) return true;
 
-    var old_iter = previous_modules.iterator();
-    while (old_iter.next()) |entry| {
-        if (!current_hashes.modules.contains(entry.key_ptr.*)) {
-            return error.ContextInvalidated;
-        }
+    var current_iter = current_hashes.modules.keyIterator();
+    while (current_iter.next()) |module_name| {
+        if (!baseline.modules.contains(module_name.*)) return true;
     }
-
-    var current_iter = current_hashes.modules.iterator();
-    while (current_iter.next()) |entry| {
-        if (!previous_modules.contains(entry.key_ptr.*)) {
-            return error.ContextInvalidated;
-        }
-    }
+    return false;
 }
 
+/// The modules whose emitted hash differs from the baseline's, and the root
+/// when its hash changed. The emitted layout must be the baseline's
+/// (`incrementalEmittedLayoutChanged` is false).
 fn selectChangedIncrementalModulesFromHashes(
     allocator: std.mem.Allocator,
-    previous_root_present: bool,
-    previous_root_hash: u64,
-    previous_modules: *const std.StringHashMap(u64),
+    baseline: IncrementalEmittedBaseline,
     current_hashes: *const ComputedIncrementalHashes,
 ) !IncrementalModuleSelection {
+    std.debug.assert(!incrementalEmittedLayoutChanged(baseline, current_hashes));
+
     var selected_structs: std.ArrayListUnmanaged([]const u8) = .empty;
     errdefer selected_structs.deinit(allocator);
 
-    try validateIncrementalHashTopology(previous_root_present, previous_modules, current_hashes);
     const include_root = current_hashes.root_present and
-        (!previous_root_present or previous_root_hash != current_hashes.root_hash);
+        (!baseline.root_present or baseline.root_hash != current_hashes.root_hash);
 
     var current_iter = current_hashes.modules.iterator();
     while (current_iter.next()) |entry| {
-        const old_hash = previous_modules.get(entry.key_ptr.*) orelse return error.ContextInvalidated;
-        if (old_hash != entry.value_ptr.*) {
+        if (baseline.modules.get(entry.key_ptr.*).? != entry.value_ptr.*) {
             try selected_structs.append(allocator, entry.key_ptr.*);
         }
     }
@@ -6204,42 +6222,20 @@ fn selectAffectedIncrementalModulesFromFunctions(
     };
 }
 
-fn selectAllIncrementalModulesFromHashes(
-    allocator: std.mem.Allocator,
-    current_hashes: *const ComputedIncrementalHashes,
-) !IncrementalModuleSelection {
-    var ordered_structs: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer ordered_structs.deinit(allocator);
-
-    var iter = current_hashes.modules.iterator();
-    while (iter.next()) |entry| {
-        try ordered_structs.append(allocator, entry.key_ptr.*);
-    }
-
-    return .{
-        .struct_names = try ordered_structs.toOwnedSlice(allocator),
-        .include_root = current_hashes.root_present,
-    };
-}
-
-fn selectPreparedIncrementalBackendModules(
+/// Decide how the persistent context, which holds `baseline`'s program,
+/// takes the program `result` compiled.
+fn planIncrementalBackendUpdate(
     allocator: std.mem.Allocator,
     result: *const compiler.CompileResult,
-    previous_root_present: bool,
-    previous_root_hash: u64,
-    previous_modules: *const std.StringHashMap(u64),
+    baseline: IncrementalEmittedBaseline,
     current_hashes: *const ComputedIncrementalHashes,
-) !IncrementalModuleSelection {
-    if (result.incremental_backend_force_full) {
-        try validateIncrementalHashTopology(previous_root_present, previous_modules, current_hashes);
-        return selectAllIncrementalModulesFromHashes(allocator, current_hashes);
-    }
+) !IncrementalBackendPlan {
+    if (result.incremental_backend_force_full) return .fresh_context;
+    if (incrementalEmittedLayoutChanged(baseline, current_hashes)) return .fresh_context;
 
     const direct_backend_selection = try selectChangedIncrementalModulesFromHashes(
         allocator,
-        previous_root_present,
-        previous_root_hash,
-        previous_modules,
+        baseline,
         current_hashes,
     );
     defer allocator.free(direct_backend_selection.struct_names);
@@ -6258,37 +6254,11 @@ fn selectPreparedIncrementalBackendModules(
     );
     defer allocator.free(merged_backend_selection.struct_names);
 
-    return filterIncrementalSelectionToCurrentModules(
+    return .{ .selected = try filterIncrementalSelectionToCurrentModules(
         allocator,
         merged_backend_selection,
         current_hashes,
-    );
-}
-
-fn selectPreparedIncrementalBackendPlan(
-    allocator: std.mem.Allocator,
-    result: *const compiler.CompileResult,
-    previous_root_present: bool,
-    previous_root_hash: u64,
-    previous_modules: *const std.StringHashMap(u64),
-    current_hashes: *const ComputedIncrementalHashes,
-) !PreparedIncrementalBackendPlan {
-    const selection = try selectPreparedIncrementalBackendModules(
-        allocator,
-        result,
-        previous_root_present,
-        previous_root_hash,
-        previous_modules,
-        current_hashes,
-    );
-
-    return .{
-        .selection = selection,
-        .invalidation = if (result.incremental_backend_force_full)
-            .force_all_source_hashes
-        else
-            .compare_source_hashes,
-    };
+    ) };
 }
 
 fn hashDeepValue(hasher: anytype, value: anytype) void {
@@ -10771,7 +10741,13 @@ test "incremental watch init propagates allocator OOM" {
 /// which `watchAndRebuild` already does by tearing down the
 /// IncrementalWatchState on `build.zap` change.
 const IncrementalWatchState = struct {
-    zir_ctx: *zir_builder.ZirContext,
+    /// The persistent Zig compilation context. Non-null only while it holds
+    /// the program of the last successful `rebuild`, the one the stored
+    /// hashes describe, so a selected update against it is sound. Null
+    /// before the first rebuild and after an update that left it holding a
+    /// program no stored hashes describe; the next `rebuild` then emits the
+    /// whole program into a fresh context (`createBackendContext`).
+    zir_ctx: ?*zir_builder.ZirContext = null,
     /// Duped backend compile options that outlive buildTarget's arena.
     zig_lib_dir: []const u8,
     /// The installed artifact path (`zap-out/<kind>/<file>`): what the
@@ -10817,7 +10793,8 @@ const IncrementalWatchState = struct {
     manifest_result_hash: u64,
     manifest_source_roots: []const zap.discovery.SourceRoot,
     manifest_zap_lib_dir: ?[]const u8,
-    /// Whether the context has had at least one successful inject+update.
+    /// Whether a rebuild has succeeded, so the stored hashes and source
+    /// topology describe the program it built.
     baseline_established: bool = false,
     /// Persistent Zap frontend cache. Owns parsed AST and final
     /// expanded/desugared per-struct AST across daemon rebuilds.
@@ -10832,6 +10809,9 @@ const IncrementalWatchState = struct {
     /// Last successful per-Zap-struct emitted module hashes. Keys are owned by
     /// `allocator`.
     module_hashes: std.StringHashMap(u64),
+    /// Last successful type-definition hash
+    /// (`ComputedIncrementalHashes.type_definitions_hash`).
+    type_definitions_hash: u64 = 0,
     /// Hash of the Zap-level Memory.Manager adapter evaluation that selected
     /// the active backend. A change invalidates the persistent Zig context
     /// because runtime source, capabilities, and backend imports are pinned
@@ -10867,6 +10847,10 @@ const IncrementalWatchState = struct {
     /// into the rebuild metadata cache key so gated-on watch artifacts
     /// are keyed to the exact kernel sources they linked.
     concurrency_kernel_key: []const u8,
+    /// The pinned kernel object every persistent context this session
+    /// creates links (null when the gate is OFF). Owned by `allocator`;
+    /// freed in `deinit`.
+    concurrency_kernel_object_path: ?[]const u8,
     /// P3-J3: the NON-manifest per-spawn managers this persistent context was
     /// CREATED with (registry index ≥ 1; docs/memory-manager-abi.md §10.5). The
     /// context bakes in each `zap_spawn_manager_<index>` sibling module + the
@@ -10884,7 +10868,7 @@ const IncrementalWatchState = struct {
     discovered_spawn_managers: []const zir_backend.SpawnManagerRegistration = &.{},
 
     fn deinit(self: *IncrementalWatchState) void {
-        zir_backend.destroyContext(self.zir_ctx);
+        self.discardBackendContext();
         self.frontend_state.deinit();
         freeOwnedModuleHashKeys(self.allocator, &self.module_hashes);
         self.module_hashes.deinit();
@@ -10896,6 +10880,7 @@ const IncrementalWatchState = struct {
         if (self.target) |target| self.allocator.free(target);
         self.allocator.free(self.active_manager_source_path);
         self.allocator.free(self.concurrency_kernel_key);
+        if (self.concurrency_kernel_object_path) |kernel_object_path| self.allocator.free(kernel_object_path);
         freeSpawnManagerRegistrations(self.allocator, self.spawn_managers);
         freeSpawnManagerRegistrations(self.allocator, self.discovered_spawn_managers);
         self.manifest_arena.deinit();
@@ -11142,67 +11127,14 @@ const IncrementalWatchState = struct {
             null;
         errdefer if (target_duped) |target_value| allocator.free(target_value);
 
-        // Create persistent ZirContext. The runtime source is rewritten
-        // against `declared_caps` so the generated runtime matches the
-        // resolved manager's capability surface — Phase 6 inline-header
-        // layout and codegen elision both consult this value.
-        if (progress) |reporter| reporter.stage("ZIR: creating Zig compilation", .{});
-        // Phase 0 — DWARF foundation: resolve the per-mode debug-info
-        // policy ONCE here so the persistent context's `root_strip`
-        // matches every subsequent `injectAndUpdate`. Watch sessions
-        // hold this context across many rebuilds; baking the policy
-        // in at creation time means a `-Ddebug-info=` override applied
-        // at startup persists for the lifetime of the daemon.
-        const watch_dbg_resolution = blk: {
-            const override: ?DebugInfoOverride = if (config.debug_info) |dbg| switch (dbg) {
-                .full => @as(DebugInfoOverride, .full),
-                .split => @as(DebugInfoOverride, .split),
-                .none => @as(DebugInfoOverride, .none),
-            } else null;
-            break :blk resolveDebugInfoPolicy(config.optimize, override, config.frame_pointers);
-        };
-        const ctx = zir_backend.createContext(allocator, .{
-            .zig_lib_dir = zig_lib_duped,
-            .cache_dir = ".zap-cache",
-            .global_cache_dir = ".zap-cache",
-            .output_path = link_output_path_duped,
-            .name = output_name_duped,
-            .runtime_source = compiler.getRuntimeSourceForRuntimeControls(
-                declared_caps,
-                refcount_sized_extension,
-                .{
-                    .memory_startup_prologue_emitted = has_generated_executable_startup_prologue,
-                    .collect_arc_stats = collect_arc_stats,
-                    .runtime_concurrency = runtime_concurrency_enabled,
-                    // P3-J3: arm the per-process manager gate when this context is
-                    // being created for a multi-manager binary (mirrors the direct
-                    // `compileAndLink` path). Empty ⇒ OFF ⇒ byte-identical to pre-J3.
-                    .multi_manager = spawn_managers.len > 0,
-                },
-            ),
-            .output_mode = output_mode_val,
-            .optimize_mode = optimize_mode_val,
-            .target = compile_target,
-            .cpu = compile_cpu,
-            .link_libc = true,
-            .incremental = true,
-            .declared_caps = declared_caps,
-            .active_manager_source_path = active_manager_source_path_owned,
-            // P3-J3: the per-spawn manager backends the ZIR backend links as
-            // `zap_spawn_manager_<index>` sibling modules + the generated
-            // `zap_manager_registry` module (docs/memory-manager-abi.md §10.5).
-            .spawn_managers = spawn_managers,
-            .concurrency_kernel_object_path = if (resolved_concurrency_kernel) |resolved_kernel|
-                resolved_kernel.object_path
-            else
-                null,
-            // P2-J2: the gate itself, threaded into ZIR emission (root-
-            // process entry rerouting).
-            .runtime_concurrency = runtime_concurrency_enabled,
-            .debug_info_policy = watch_dbg_resolution.in_binary,
-            .frame_pointer_policy = zir_backend.FramePointerPolicy.fromOptional(watch_dbg_resolution.frame_pointers),
-        }) catch |err| return incrementalInitErrorOrStatus(err, error.BackendError);
-        errdefer zir_backend.destroyContext(ctx);
+        // The persistent Zig compilation context is created by the first
+        // `rebuild` (`createBackendContext`), from what this session pins
+        // here, so every context the session creates links this kernel.
+        const concurrency_kernel_object_path_owned: ?[]const u8 = if (resolved_concurrency_kernel) |resolved_kernel|
+            (allocator.dupe(u8, resolved_kernel.object_path) catch return error.OutOfMemory)
+        else
+            null;
+        errdefer if (concurrency_kernel_object_path_owned) |kernel_object_path| allocator.free(kernel_object_path);
 
         const pinned_manifest = clonePinnedManifestState(
             allocator,
@@ -11215,7 +11147,6 @@ const IncrementalWatchState = struct {
         ) catch |err| return incrementalInitErrorOrStatus(err, error.ManifestError);
 
         return .{
-            .zir_ctx = ctx,
             .zig_lib_dir = zig_lib_duped,
             .output_path = output_path_duped,
             .link_output_path = link_output_path_duped,
@@ -11248,6 +11179,7 @@ const IncrementalWatchState = struct {
             .active_manager_source_digest = active_manager_source_digest,
             .runtime_concurrency = runtime_concurrency_enabled,
             .concurrency_kernel_key = concurrency_kernel_key_owned,
+            .concurrency_kernel_object_path = concurrency_kernel_object_path_owned,
             // P3-J3: pin the manager family this context was created with, so
             // `rebuild` can detect a spawn-manager set change and force a fresh
             // context. Deep-copied into the persistent allocator.
@@ -11280,24 +11212,30 @@ const IncrementalWatchState = struct {
         self.module_hashes = next_hashes;
         self.root_module_hash_present = current_hashes.root_present;
         self.root_module_hash = current_hashes.root_hash;
+        self.type_definitions_hash = current_hashes.type_definitions_hash;
         self.source_topology_hash = source_topology_hash;
     }
 
-    fn backendOptions(
-        self: *IncrementalWatchState,
-        allocator: std.mem.Allocator,
-        result: *compiler.CompileResult,
-        progress: ?*zap.progress.Reporter,
-    ) zir_backend.CompileOptions {
-        _ = allocator;
+    /// What the stored hashes say the persistent context holds.
+    fn emittedBaseline(self: *const IncrementalWatchState) IncrementalEmittedBaseline {
+        return .{
+            .root_present = self.root_module_hash_present,
+            .root_hash = self.root_module_hash,
+            .modules = &self.module_hashes,
+            .type_definitions_hash = self.type_definitions_hash,
+        };
+    }
+
+    /// The options every persistent Zig compilation context of this session
+    /// is created with, and the base of every update's options. All of it is
+    /// pinned when the session starts, so a context created for a structural
+    /// rebuild is configured exactly like the session's first one.
+    fn backendContextOptions(self: *const IncrementalWatchState) zir_backend.CompileOptions {
         // Phase 0 — DWARF foundation: resolve the per-mode debug-info
-        // policy for this rebuild from the manifest config that
-        // pinned the daemon (`manifest_config` carries the user's
-        // `-Ddebug-info=` override after `applyBuildOverrides`). The
-        // resolution runs once per rebuild so each incremental update
-        // produces a binary with the same DWARF policy as the initial
-        // build — `IncrementalWatchState` itself only exists for the
-        // lifetime of a single manifest, so the resolution is stable.
+        // policy from the manifest config that pinned the session
+        // (`manifest_config` carries the user's `-Ddebug-info=` override
+        // after `applyBuildOverrides`), so every context and every update
+        // produces a binary with the same DWARF policy as the first build.
         const dbg_resolution = blk: {
             const override: ?DebugInfoOverride = if (self.manifest_config.debug_info) |dbg| switch (dbg) {
                 .full => @as(DebugInfoOverride, .full),
@@ -11316,6 +11254,10 @@ const IncrementalWatchState = struct {
             .global_cache_dir = ".zap-cache",
             .output_path = self.link_output_path,
             .name = self.output_name,
+            // The runtime source is rewritten against `declared_caps` so the
+            // generated runtime matches the resolved manager's capability
+            // surface — Phase 6 inline-header layout and codegen elision both
+            // consult this value.
             .runtime_source = compiler.getRuntimeSourceForRuntimeControls(
                 self.declared_caps,
                 self.refcount_sized_extension,
@@ -11323,33 +11265,78 @@ const IncrementalWatchState = struct {
                     .memory_startup_prologue_emitted = self.has_generated_executable_startup_prologue,
                     .collect_arc_stats = self.collect_arc_stats,
                     .runtime_concurrency = self.runtime_concurrency,
+                    // P3-J3: arm the per-process manager gate when the context
+                    // is created for a multi-manager binary (mirrors the direct
+                    // `compileAndLink` path). Empty ⇒ OFF ⇒ byte-identical to pre-J3.
+                    .multi_manager = self.spawn_managers.len > 0,
                 },
             ),
             .output_mode = self.output_mode,
             .optimize_mode = self.optimize_mode,
+            .target = self.target,
+            .cpu = self.manifest_config.cpu,
             .link_libc = self.link_libc,
             .incremental = true,
-            .analysis_context = if (result.analysis_context) |*ctx| ctx else null,
-            .arc_ownership = if (result.arc_ownership) |*ownership| ownership else null,
             .declared_caps = self.declared_caps,
             .active_manager_source_path = self.active_manager_source_path,
-            // P2-J1: rebuilds reuse the persistent context created at
-            // `init`, whose link inputs already carry the kernel object;
-            // `backendOptions` feeds `injectAndUpdate` (never a fresh
-            // `createContext`), so no object path is re-registered here.
-            // P2-J2: the gate itself still travels — ZIR emission needs
-            // it on every rebuild (root-process entry rerouting).
+            // P3-J3: the per-spawn manager backends the ZIR backend links as
+            // `zap_spawn_manager_<index>` sibling modules + the generated
+            // `zap_manager_registry` module (docs/memory-manager-abi.md §10.5).
+            .spawn_managers = self.spawn_managers,
+            // P2-J1: the pinned kernel object, baked into each context's link
+            // inputs when it is created.
+            .concurrency_kernel_object_path = self.concurrency_kernel_object_path,
+            // P2-J2: the gate itself, threaded into ZIR emission on every
+            // update (root-process entry rerouting).
             .runtime_concurrency = self.runtime_concurrency,
-            .progress = progress,
             .debug_info_policy = dbg_resolution.in_binary,
             .frame_pointer_policy = zir_backend.FramePointerPolicy.fromOptional(dbg_resolution.frame_pointers),
         };
     }
 
-    /// Run an incremental rebuild: full frontend re-compile, then a selected
-    /// injected-ZIR update on the persistent Zig context. Normal selected
-    /// updates preserve Zig's compare-hash invalidation; only frontend
-    /// force-full/structural updates request full source-hash invalidation.
+    fn backendOptions(
+        self: *IncrementalWatchState,
+        allocator: std.mem.Allocator,
+        result: *compiler.CompileResult,
+        progress: ?*zap.progress.Reporter,
+    ) zir_backend.CompileOptions {
+        _ = allocator;
+        var options = self.backendContextOptions();
+        options.analysis_context = if (result.analysis_context) |*ctx| ctx else null;
+        options.arc_ownership = if (result.arc_ownership) |*ownership| ownership else null;
+        options.progress = progress;
+        return options;
+    }
+
+    /// Create the persistent Zig compilation context. The session holds none
+    /// when this runs: contexts are strictly sequential, because a Zig
+    /// compilation's thread-id pool is process-global and a context links
+    /// into the session's one link directory.
+    fn createBackendContext(
+        self: *IncrementalWatchState,
+        progress: ?*zap.progress.Reporter,
+    ) IncrementalError!*zir_builder.ZirContext {
+        std.debug.assert(self.zir_ctx == null);
+        if (progress) |reporter| reporter.stage("ZIR: creating Zig compilation", .{});
+        const context = zir_backend.createContext(self.allocator, self.backendContextOptions()) catch |err|
+            return incrementalErrorOrStatus(err, error.BackendError);
+        self.zir_ctx = context;
+        return context;
+    }
+
+    /// Destroy the persistent Zig compilation context, if the session holds one.
+    fn discardBackendContext(self: *IncrementalWatchState) void {
+        const context = self.zir_ctx orelse return;
+        zir_backend.destroyContext(context);
+        self.zir_ctx = null;
+    }
+
+    /// Run an incremental rebuild: full frontend re-compile, then a backend
+    /// update. While the persistent Zig context holds the previous program
+    /// and the new one keeps its emitted modules and type definitions, only
+    /// the changed modules are prepared and re-emitted (Zig's compare-hash
+    /// invalidation re-analyzes what changed); otherwise the whole program is
+    /// emitted into a fresh context (`IncrementalBackendPlan`).
     fn rebuild(
         self: *IncrementalWatchState,
         allocator: std.mem.Allocator,
@@ -11525,38 +11512,38 @@ const IncrementalWatchState = struct {
             }
         }
 
-        const prepared_update = self.baseline_established;
-        const backend_plan = if (prepared_update)
-            selectPreparedIncrementalBackendPlan(
-                alloc,
-                &result,
-                self.root_module_hash_present,
-                self.root_module_hash,
-                &self.module_hashes,
-                &current_hashes,
-            ) catch |err| return incrementalErrorOrStatus(err, error.ContextInvalidated)
+        // The persistent context takes the program in place only while it
+        // holds the previous successful program and the new one emits into the
+        // same modules with the same type definitions. Otherwise (no context
+        // yet, a discarded one, or a structural change) the whole program goes
+        // into a fresh context: a selected update can only re-emit the modules
+        // it names, and the backend emits type, specialization and vtable
+        // modules no selection names.
+        const backend_plan: IncrementalBackendPlan = if (self.zir_ctx != null)
+            planIncrementalBackendUpdate(alloc, &result, self.emittedBaseline(), &current_hashes) catch
+                return error.OutOfMemory
         else
-            PreparedIncrementalBackendPlan{
-                .selection = .{ .struct_names = &.{}, .include_root = false },
-                .invalidation = .compare_source_hashes,
-            };
-        const backend_module_selection = backend_plan.selection;
-        const needs_backend_update = !prepared_update or
-            backend_module_selection.include_root or
-            backend_module_selection.struct_names.len > 0;
+            .fresh_context;
+        const backend_updated = switch (backend_plan) {
+            .selected => |selection| selection.include_root or selection.struct_names.len > 0,
+            .fresh_context => true,
+        };
+        const selected_modules: IncrementalModuleSelection = switch (backend_plan) {
+            .selected => |selection| selection,
+            .fresh_context => .{ .struct_names = &.{}, .include_root = false },
+        };
         if (incrementalTraceEnabled()) {
             incrementalTrace(
-                "backend-selection prepared={} force_full={} invalidation={s} affected_functions={d}",
+                "backend-plan plan={s} force_full={} affected_functions={d}",
                 .{
-                    prepared_update,
+                    @tagName(backend_plan),
                     result.incremental_backend_force_full,
-                    @tagName(backend_plan.invalidation),
                     result.incremental_backend_affected_function_ids.len,
                 },
             );
-            traceIncrementalModuleSelection("final-filtered", backend_module_selection);
+            traceIncrementalModuleSelection("selected", selected_modules);
             incrementalTrace(
-                "rebuild-summary changed_paths={d} frontend_changed_structs={d} frontend_invalidated_structs={d} changed_roots={d} affected_functions={d} force_full={} selected_modules={d} include_root={} invalidation={s} backend_update={}",
+                "rebuild-summary changed_paths={d} frontend_changed_structs={d} frontend_invalidated_structs={d} changed_roots={d} affected_functions={d} force_full={} plan={s} selected_modules={d} include_root={} backend_update={}",
                 .{
                     changed_paths.len,
                     frontend_prepared.changed_struct_names.len,
@@ -11564,80 +11551,84 @@ const IncrementalWatchState = struct {
                     frontend_prepared.changed_graph_roots.len,
                     result.incremental_backend_affected_function_ids.len,
                     result.incremental_backend_force_full,
-                    backend_module_selection.struct_names.len,
-                    backend_module_selection.include_root,
-                    @tagName(backend_plan.invalidation),
-                    needs_backend_update,
+                    @tagName(backend_plan),
+                    selected_modules.struct_names.len,
+                    selected_modules.include_root,
+                    backend_updated,
                 },
             );
         }
         if (profileEnabled()) {
             std.debug.print(
-                "\n[incremental backend] prepared={} force_full={} invalidation={s} affected_functions={d} selected_modules={d} include_root={}\n",
+                "\n[incremental backend] plan={s} force_full={} affected_functions={d} selected_modules={d} include_root={}\n",
                 .{
-                    prepared_update,
+                    @tagName(backend_plan),
                     result.incremental_backend_force_full,
-                    @tagName(backend_plan.invalidation),
                     result.incremental_backend_affected_function_ids.len,
-                    backend_module_selection.struct_names.len,
-                    backend_module_selection.include_root,
+                    selected_modules.struct_names.len,
+                    selected_modules.include_root,
                 },
             );
-            for (backend_module_selection.struct_names) |struct_name| {
+            for (selected_modules.struct_names) |struct_name| {
                 std.debug.print("[incremental backend] selected {s}\n", .{struct_name});
             }
         }
 
-        // Source edits must publish artifacts from the current affected ZIR
-        // modules. Zap keeps the persistent Zig compilation context and prepares
-        // only the modules whose stable emitted IR changed. The invalidation
-        // policy is explicit: ordinary selected updates preserve Zig's
-        // old-ZIR/new-ZIR compare-hash path, while structural force-full updates
-        // ask the fork to mark every source hash in the prepared files stale.
-        if (prepared_update and needs_backend_update) {
-            if (progress) |reporter| reporter.stage("Backend: preparing incremental update", .{});
-            zir_backend.prepareSelectedUpdate(
-                alloc,
-                self.zir_ctx,
-                backend_module_selection.struct_names,
-                backend_module_selection.include_root,
-                backend_plan.invalidation,
-            ) catch |err| {
-                zir_backend.abortUpdate(self.zir_ctx) catch |abort_err| {
-                    std.debug.print(
-                        "Error: failed to abort prepared incremental update after prepare failure ({s}); context must be discarded: {s}\n",
-                        .{ @errorName(err), @errorName(abort_err) },
-                    );
-                    return error.BackendContextInvalidated;
+        switch (backend_plan) {
+            .selected => |selection| if (backend_updated) {
+                const context = self.zir_ctx.?;
+                if (progress) |reporter| reporter.stage("Backend: preparing incremental update", .{});
+                zir_backend.prepareSelectedUpdate(
+                    alloc,
+                    context,
+                    selection.struct_names,
+                    selection.include_root,
+                ) catch |err| {
+                    zir_backend.abortUpdate(context) catch |abort_err| {
+                        std.debug.print(
+                            "Error: failed to abort prepared incremental update after prepare failure ({s}); context must be discarded: {s}\n",
+                            .{ @errorName(err), @errorName(abort_err) },
+                        );
+                        return error.BackendContextInvalidated;
+                    };
+                    return incrementalBackendErrorOrStatus(err, error.BackendError);
                 };
-                return incrementalBackendErrorOrStatus(err, error.BackendError);
-            };
-            profileLap(&profile_timer, "backend prepare", .{});
+                profileLap(&profile_timer, "backend prepare", .{});
 
-            const backend_options = self.backendOptions(alloc, &result, progress);
-            if (progress) |reporter| reporter.stage("Backend: compiling ZIR and linking", .{});
-            zir_backend.injectPreparedSelectedAndUpdate(
-                alloc,
-                result.ir_program,
-                self.zir_ctx,
-                backend_options,
-                backend_module_selection.struct_names,
-                backend_module_selection.include_root,
-            ) catch |err| return incrementalBackendErrorOrStatus(err, error.BackendError);
-            profileLap(&profile_timer, "backend incremental update", .{});
-        } else if (!prepared_update) {
-            const backend_options = self.backendOptions(alloc, &result, progress);
-            if (progress) |reporter| reporter.stage("Backend: compiling ZIR and linking", .{});
-            zir_backend.injectAndUpdate(alloc, result.ir_program, self.zir_ctx, backend_options) catch |err|
-                return incrementalErrorOrStatus(err, error.BackendError);
-            profileLap(&profile_timer, "backend full update", .{});
+                const backend_options = self.backendOptions(alloc, &result, progress);
+                if (progress) |reporter| reporter.stage("Backend: compiling ZIR and linking", .{});
+                zir_backend.injectPreparedSelectedAndUpdate(
+                    alloc,
+                    result.ir_program,
+                    context,
+                    backend_options,
+                    selection.struct_names,
+                    selection.include_root,
+                ) catch |err| return incrementalBackendErrorOrStatus(err, error.BackendError);
+                profileLap(&profile_timer, "backend incremental update", .{});
+            },
+            .fresh_context => {
+                self.discardBackendContext();
+                const context = try self.createBackendContext(progress);
+                const backend_options = self.backendOptions(alloc, &result, progress);
+                if (progress) |reporter| reporter.stage("Backend: compiling ZIR and linking", .{});
+                zir_backend.injectAndUpdate(alloc, result.ir_program, context, backend_options) catch |err| {
+                    // The fresh context now holds a program no stored hashes
+                    // describe; a selected update against it would keep
+                    // whatever this failed program left in the modules that
+                    // update does not select.
+                    self.discardBackendContext();
+                    return incrementalErrorOrStatus(err, error.BackendError);
+                };
+                profileLap(&profile_timer, "backend full update", .{});
+            },
         }
 
         try frontend_prepared.commit();
         try self.replaceStoredIncrementalHashes(&current_hashes, current_source_topology_hash);
         profileLap(&profile_timer, "commit hashes", .{});
 
-        if (needs_backend_update) {
+        if (backend_updated) {
             generateDarwinDebugSymbolsOrExit(alloc, config, self.link_output_path, progress);
         }
         profileLap(&profile_timer, "debug symbols", .{});
@@ -18032,7 +18023,7 @@ test "prepared incremental backend selection keeps caller modules precise" {
     try expectIncrementalModulesExactly(selection.struct_names, &.{"Zap.BoolTest"});
 }
 
-test "a frontend structural rebuild emits the whole program into a fresh context" {
+test "incremental backend plan takes a fresh context for a frontend structural rebuild" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Bool", 100);
@@ -18060,7 +18051,7 @@ test "a frontend structural rebuild emits the whole program into a fresh context
     try expectFreshContextPlan(&result, testEmittedBaseline(true, 299, &previous_modules), &current_hashes);
 }
 
-test "a function module the previous rebuild did not emit takes a fresh context" {
+test "incremental backend plan takes a fresh context for a function module the previous rebuild did not emit" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Bool", 100);
@@ -18086,7 +18077,7 @@ test "a function module the previous rebuild did not emit takes a fresh context"
     try expectFreshContextPlan(&result, testEmittedBaseline(false, 0, &previous_modules), &current_hashes);
 }
 
-test "a function module the previous rebuild emitted that is gone takes a fresh context" {
+test "incremental backend plan takes a fresh context for a function module the previous rebuild emitted that is gone" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Bool", 100);
@@ -18111,7 +18102,7 @@ test "a function module the previous rebuild emitted that is gone takes a fresh 
     try expectFreshContextPlan(&result, testEmittedBaseline(false, 0, &previous_modules), &current_hashes);
 }
 
-test "a changed type definition takes a fresh context" {
+test "incremental backend plan takes a fresh context for a changed type definition" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Probe.Box", 200);
@@ -18138,7 +18129,7 @@ test "a changed type definition takes a fresh context" {
     try expectFreshContextPlan(&result, baseline, &current_hashes);
 }
 
-test "a program that no longer emits root functions takes a fresh context" {
+test "incremental backend plan takes a fresh context for a program that no longer emits root functions" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("App", 100);
@@ -18247,7 +18238,7 @@ test "incremental module hashes never name a dotted type's namespace prefix as a
     try testing.expect(hashes.modules.contains("Probe.Box"));
 }
 
-test "prepared incremental backend direct root hash changes use compare-hash invalidation" {
+test "prepared incremental backend direct root hash changes select the root" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("App", 100);
