@@ -63,6 +63,13 @@
   the runtime, so the Zap caller never touches ciphertext. There is no separate
   `Tls.recv`/`Tls.send`; use `Socket`.
 
+  A `send` that FAILS on a TLS connection (its deadline, a kill, a reset) may
+  have left the peer partway through a record, so it ends the connection's
+  sending side for good: every later `send` fails with that same reason
+  without writing a byte, and `Socket.close` then ends the connection without
+  a `close_notify` (the peer sees a truncated close, never a corrupt stream).
+  `recv` keeps working. Close the connection after a failed send.
+
   ## Mandatory verification (the default, no opt-out on the default path)
 
   `connect`/`connect_host`/`upgrade` verify the server certificate against BOTH

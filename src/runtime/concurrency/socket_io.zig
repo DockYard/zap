@@ -3612,6 +3612,20 @@ pub const TlsSession = struct {
     /// teardown and lets the recv/send drivers assert a usable session.
     handshake_complete: bool = false,
 
+    /// Why the write half is broken, or `.ok` while it is usable. The first
+    /// failed `tlsSend` sets it, and nothing ever clears it: a send that fails
+    /// may already have put part of a record on the wire, and every record it
+    /// encrypted consumed a sequence number, so neither re-sending the
+    /// ciphertext left in the adapter (the peer already holds its first bytes)
+    /// nor discarding it (the next record's sequence number would not match)
+    /// leaves the peer a decodable stream. Once set, every later send fails
+    /// with this reason without touching the socket, and teardown sends no
+    /// `close_notify` (an alert after a cut record is one more corrupt
+    /// record). The read half is unaffected. Go's `crypto/tls` has the same
+    /// rule ("after a Write has timed out, the TLS state is corrupt and all
+    /// future writes will return the same error").
+    write_failure: Reason = .ok,
+
     /// Allocate a heap-stable `TlsSession` and wire its four record-layer
     /// buffers + the `SocketStream` adapter over `handle` (already `O_NONBLOCK`).
     /// `timeout_ms`/`kill_flag` seed the adapter (re-armed per op). On ANY
@@ -4012,6 +4026,11 @@ fn tlsWriteReason(session: *TlsSession) Reason {
 /// peer hangs. Returns `.ok` + `bytes.len` on full delivery, else the mapped
 /// reason with `bytes_sent == 0` (a TLS record is atomic — there is no
 /// meaningful partial-plaintext boundary to report mid-record).
+///
+/// A failure BREAKS THE WRITE HALF for good (`TlsSession.write_failure`): the
+/// failed send may have left the peer partway through a record, so this and
+/// every later send on the session reports that first reason without writing
+/// a byte, rather than re-sending ciphertext the peer already holds.
 pub fn tlsSend(
     session_opaque: *anyopaque,
     bytes: []const u8,
@@ -4019,19 +4038,28 @@ pub fn tlsSend(
     kill_flag: ?*std.atomic.Value(bool),
 ) SendOutcome {
     const session: *TlsSession = @ptrCast(@alignCast(session_opaque));
+    if (session.write_failure != .ok) return .{ .reason = session.write_failure, .bytes_sent = 0 };
     session.stream.rearm(timeout_ms, kill_flag);
     const writer: *std.Io.Writer = session.establishedWriter();
 
-    writer.writeAll(bytes) catch return .{ .reason = tlsWriteReason(session), .bytes_sent = 0 };
+    writer.writeAll(bytes) catch return breakWriteHalf(session);
     // (2) encrypt the buffered plaintext, then (3) push the ciphertext.
-    writer.flush() catch return .{ .reason = tlsWriteReason(session), .bytes_sent = 0 };
-    session.stream.outputWriter().flush() catch return .{ .reason = tlsWriteReason(session), .bytes_sent = 0 };
+    writer.flush() catch return breakWriteHalf(session);
+    session.stream.outputWriter().flush() catch return breakWriteHalf(session);
     return .{ .reason = .ok, .bytes_sent = bytes.len };
+}
+
+/// Record the failure that just ended a `tlsSend` as the session's permanent
+/// `write_failure` and return the send's outcome for it.
+fn breakWriteHalf(session: *TlsSession) SendOutcome {
+    session.write_failure = tlsWriteReason(session);
+    return .{ .reason = session.write_failure, .bytes_sent = 0 };
 }
 
 /// SECURITY: free a TLS session on ANY teardown path (explicit close, kill/
 /// crash sweep, handoff-undo, dead-letter reclaim). Best-effort graceful
-/// `close_notify` FIRST (only if the handshake completed), over the session's
+/// `close_notify` FIRST (only if the handshake completed and no send broke the
+/// write half — see `TlsSession.write_failure`), over the session's
 /// fd — which must still be OPEN: the close funnel (`closeSocketWithTlsState`)
 /// frees the session before it closes the fd, because a closed fd's number is
 /// handed to the next socket any thread opens. The alert is pushed WITHOUT
@@ -4044,7 +4072,7 @@ pub fn tlsSend(
 /// invariant), so the session is freed exactly once.
 pub fn tlsFreeSession(session_opaque: *anyopaque) void {
     const session: *TlsSession = @ptrCast(@alignCast(session_opaque));
-    if (session.handshake_complete) {
+    if (session.handshake_complete and session.write_failure == .ok) {
         session.stream.rearmWithoutWaiting();
         // `client.end`/`server.end` flush buffered plaintext + append the
         // `close_notify` alert into the adapter's output buffer; the adapter
@@ -7293,6 +7321,53 @@ test "socket_io/tls: tlsFreeSession never waits on the peer — a close_notify a
     const started_ms = monotonicMillis();
     tlsFreeSession(pair.server_session);
     try testing.expect(monotonicMillis() - started_ms < poll_quantum_ms);
+}
+
+/// Read and discard every byte waiting on the non-blocking socket `fd` until
+/// it would block, returning how many arrived: the raw ciphertext count a peer
+/// received, below the record layer.
+fn drainReceivedBytesForTest(fd: Fd) usize {
+    var scratch: [16384]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const rc = std.posix.system.recv(fdFromBits(fd), &scratch, scratch.len, 0);
+        if (std.posix.errno(rc) != .SUCCESS) return total;
+        const received: usize = @intCast(rc);
+        if (received == 0) return total;
+        total += received;
+    }
+}
+
+test "socket_io/tls: a send that fails after part of its ciphertext left breaks the write half — no later send or close puts another byte on the wire" {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
+    const pair = try establishTlsPairForTest();
+    defer closeFd(pair.client_fd);
+    defer tlsFreeSession(pair.client_session);
+    defer closeFd(pair.server_fd);
+
+    // The client reads nothing, so a send far larger than the socket buffers
+    // fails on its deadline after only part of its ciphertext has left: the
+    // peer now holds a record stream that stops partway through a record.
+    const payload = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer testing.allocator.free(payload);
+    @memset(payload, 0x42);
+    const failed_send = tlsSend(pair.server_session, payload, 100, null);
+    try testing.expectEqual(Reason.timed_out, failed_send.reason);
+    try testing.expectEqual(@as(usize, 0), failed_send.bytes_sent);
+    try testing.expect(drainReceivedBytesForTest(pair.client_fd) > 0);
+
+    // With room on the wire again, a later send must not re-send the
+    // ciphertext the peer already holds (or encrypt more after the cut
+    // record): it fails at once with the reason that broke the write half.
+    const later_send = tlsSend(pair.server_session, "after the failure", 1000, null);
+    try testing.expectEqual(Reason.timed_out, later_send.reason);
+    try testing.expectEqual(@as(usize, 0), later_send.bytes_sent);
+    try testing.expectEqual(@as(usize, 0), drainReceivedBytesForTest(pair.client_fd));
+
+    // Nor may the close: a close_notify after a cut record is one more corrupt
+    // record, so the session is scrubbed and freed without one.
+    tlsFreeSession(pair.server_session);
+    try testing.expectEqual(@as(usize, 0), drainReceivedBytesForTest(pair.client_fd));
 }
 
 test "socket_io/tls: closeSocketWithTlsState sends the session's close_notify over the still-open fd, then closes the fd" {
