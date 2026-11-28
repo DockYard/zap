@@ -3118,29 +3118,29 @@ fn socketConnectBlockingTrampoline(operation_argument: ?*anyopaque) callconv(.c)
 /// then frees the ledger storage. Reached from the node via
 /// `@fieldParentPtr` (the node is embedded in the PCB, so this only ever
 /// closes THIS process's sockets — never a sibling that reused a slot).
-/// Act on a domain-`close` result: close the fd through the I/O seam AND drop
-/// the TLS state the slot carried — scrub + free a session (best-effort
-/// `close_notify` inside `tlsFreeSession`), or release a config reference.
-/// Funnelling EVERY close path through here makes the no-leak / no-key-residue
-/// guarantee structural — a TLS socket closed on any path (explicit close,
-/// kill/crash sweep, handoff-undo, dead-letter reclaim, a failed handshake)
-/// drops its state exactly once (the fd is closed exactly once). The gate-OFF
-/// twin is `SocketRuntime.close` in `runtime.zig`.
+/// Act on a domain-`close` result: drop the TLS state the slot carried —
+/// scrub + free a session (its best-effort `close_notify` leaves first), or
+/// release a config reference — then close the fd, in that order
+/// (`socket_io.closeSocketWithTlsState`: the alert must leave over THIS fd
+/// before its number can be reused). Funnelling EVERY close path through here
+/// makes the no-leak / no-key-residue guarantee structural — a TLS socket
+/// closed on any path (explicit close, kill/crash sweep, handoff-undo,
+/// dead-letter reclaim, a failed handshake) drops its state exactly once (the
+/// fd is closed exactly once). The gate-OFF twin is `gateOffCloseResolved` in
+/// `runtime.zig`.
 fn closeResolvedSocket(closed: concurrency.socket_table.SocketDomain.ClosedSocket) void {
-    concurrency.socket_io.closeFd(closed.fd);
-    if (closed.tls_state) |state| switch (closed.kind) {
+    concurrency.socket_io.closeSocketWithTlsState(closed.fd, if (closed.tls_state) |state| switch (closed.kind) {
         // A TLS SERVER LISTENER and an accepted connection still PENDING its
         // handshake each hold ONE reference to the shared `*TlsServerConfig`
-        // (cert chain + private key): release it. The last release anywhere
-        // scrubs the key and frees the config.
-        .tls_listener, .tls_server_pending => concurrency.socket_io.tlsServerConfigRelease(state),
-        // A TLS CONNECTION's opaque state is a `*TlsSession` — scrub + free it
-        // (best-effort `close_notify` inside).
-        .tls_session => concurrency.socket_io.tlsFreeSession(state),
+        // (cert chain + private key). The last release anywhere scrubs the key
+        // and frees the config.
+        .tls_listener, .tls_server_pending => .{ .server_config_reference = state },
+        // A TLS CONNECTION's opaque state is a `*TlsSession`.
+        .tls_session => .{ .session = state },
         // A plaintext slot never holds TLS state: every attach binds state and
         // flips the kind in one step (socket_table.zig module doc).
         .plain => unreachable,
-    };
+    } else .none);
 }
 
 fn socketSweepDestructor(node: *process_module.DropListNode) void {
@@ -6940,6 +6940,168 @@ test "abi: a pending TLS server connection whose owner dies without completing i
     try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
     try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
     try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+// ---------------------------------------------------------------------------
+// Closing a TLS connection: the session's `close_notify` must leave over THIS
+// connection's fd, before the fd is closed. Once closed, the fd number is the
+// lowest free one, so the next socket any thread opens receives it — a
+// `close_notify` written after the close never reaches the peer, and lands in
+// that unrelated connection instead.
+// ---------------------------------------------------------------------------
+
+/// Observations of the close_notify cells, shared by the TLS server process
+/// and the plain TLS client thread.
+const CloseNotifyProbe = struct {
+    /// Whether the server process closes the connection itself (`Socket.close`)
+    /// or exits still owning it (its teardown sweep closes it).
+    close_explicitly: bool,
+    listener_port: std.atomic.Value(u16) = .init(0),
+    handshake_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    client_reason: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    /// How the client's read saw the server end the connection
+    /// (`socket_io.PeerCloseObservation`).
+    peer_observation: std.atomic.Value(u8) = .init(std.math.maxInt(u8)),
+};
+
+/// The TLS server process: listen, accept one connection, complete its
+/// handshake, then close it (or exit still owning it).
+fn closeNotifyServerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *CloseNotifyProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.listener_port.store(@intCast(zap_socket_local_port(process, listener_bits)), .release);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    _ = zap_socket_close(process, listener_bits);
+    if (pending_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.handshake_status.store(zap_socket_tls_server_handshake(process, pending_bits), .release);
+    if (probe.close_explicitly) _ = zap_socket_close(process, pending_bits);
+}
+
+/// The client (a plain thread): connect, complete the handshake (verification
+/// off — the self-signed fixture), then read until the server ends the
+/// connection and record how it ended.
+fn closeNotifyClient(probe: *CloseNotifyProbe) void {
+    var port = probe.listener_port.load(.acquire);
+    while (port == 0) : (port = probe.listener_port.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    const connected = concurrency.socket_io.connectIp4(.{ 127, 0, 0, 1 }, port, 5000, null);
+    if (connected.reason != .ok) {
+        probe.client_reason.store(@intFromEnum(connected.reason), .release);
+        return;
+    }
+    defer concurrency.socket_io.closeFd(connected.fd);
+    const session = concurrency.socket_io.tlsSessionCreate(connected.fd, 5000, null) orelse {
+        probe.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.out_of_memory), .release);
+        return;
+    };
+    defer concurrency.socket_io.tlsFreeSession(session);
+    const reason = concurrency.socket_io.tlsHandshake(session, .{ .dns = "localhost" }, null, 5000, null, true);
+    probe.client_reason.store(@intFromEnum(reason), .release);
+    if (reason != .ok) return;
+    probe.peer_observation.store(@intFromEnum(concurrency.socket_io.observePeerCloseForTest(session, 5000)), .release);
+}
+
+fn expectPeerObservesCloseNotify(close_explicitly: bool) !void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    const fd_baseline = abiCountOpenFds();
+    const live_baseline = runtime_state.socket_domain.statistics().live_socket_count;
+    const configs_baseline = concurrency.socket_io.tlsServerConfigLiveCount();
+
+    var probe = CloseNotifyProbe{ .close_explicitly = close_explicitly };
+    try testing.expect(zap_proc_spawn(closeNotifyServerEntry, &probe) != concurrency.Pid.invalid.toBits());
+    const client = try std.Thread.spawn(.{}, closeNotifyClient, .{&probe});
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    client.join();
+
+    try testing.expectEqual(@as(i32, 0), probe.handshake_status.load(.acquire));
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.ok)), probe.client_reason.load(.acquire));
+    try testing.expectEqual(
+        @as(u8, @intFromEnum(concurrency.socket_io.PeerCloseObservation.close_notify)),
+        probe.peer_observation.load(.acquire),
+    );
+    try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
+    try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
+    try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+test "abi: an explicitly closed TLS connection sends its close_notify to the peer before its fd closes" {
+    try expectPeerObservesCloseNotify(true);
+}
+
+test "abi: a TLS connection closed by its owner's teardown sweep sends its close_notify to the peer before its fd closes" {
+    try expectPeerObservesCloseNotify(false);
+}
+
+/// The racing thread of the fd-reuse stress cell: open socket pairs as fast as
+/// it can, so each fd number the closer frees is handed straight back here,
+/// and count every byte that arrives on one of them — none ever should, since
+/// nothing writes to these pairs.
+const FdReuseRace = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    /// The fd number the closer closed last (`-1` before the first close).
+    closing_fd: std.atomic.Value(concurrency.socket_io.Fd) = .init(-1),
+    /// How many racer pairs received the number the closer had just freed.
+    reused_fd_count: std.atomic.Value(usize) = .init(0),
+    /// Bytes that arrived on a racer pair: a stray write into a reused fd.
+    stray_byte_count: std.atomic.Value(usize) = .init(0),
+
+    fn run(race: *FdReuseRace) void {
+        while (!race.stop.load(.acquire)) {
+            var pair_fds: [2]std.posix.fd_t = undefined;
+            if (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair_fds)) != .SUCCESS) continue;
+            const closing_fd = race.closing_fd.load(.acquire);
+            if (pair_fds[0] == closing_fd or pair_fds[1] == closing_fd) _ = race.reused_fd_count.fetchAdd(1, .monotonic);
+            // Hold the pair briefly, so a write into a reused number has time
+            // to land, then look for bytes on both ends.
+            var spin: usize = 0;
+            while (spin < 256) : (spin += 1) std.atomic.spinLoopHint();
+            for (pair_fds) |pair_fd| {
+                var received: [64]u8 = undefined;
+                const rc = std.posix.system.recv(pair_fd, &received, received.len, std.posix.MSG.DONTWAIT);
+                if (std.posix.errno(rc) == .SUCCESS and rc > 0) _ = race.stray_byte_count.fetchAdd(@intCast(rc), .monotonic);
+            }
+            _ = std.posix.system.close(pair_fds[0]);
+            _ = std.posix.system.close(pair_fds[1]);
+        }
+    }
+};
+
+test "abi: closing TLS connections while another thread reuses each freed fd number at once delivers every close_notify to its own peer and never writes a TLS record into the new socket" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const close_count: usize = 120;
+    var race = FdReuseRace{};
+    const racer = try std.Thread.spawn(.{}, FdReuseRace.run, .{&race});
+    var close_notify_count: usize = 0;
+    var connection_index: usize = 0;
+    while (connection_index < close_count) : (connection_index += 1) {
+        const established = concurrency.socket_io.establishTlsPairForTest() catch |err| {
+            race.stop.store(true, .release);
+            racer.join();
+            return err;
+        };
+        // The real close funnel every gate-ON close path goes through.
+        race.closing_fd.store(established.server_fd, .release);
+        closeResolvedSocket(.{ .fd = established.server_fd, .tls_state = established.server_session, .kind = .tls_session });
+        if (concurrency.socket_io.observePeerCloseForTest(established.client_session, 2000) == .close_notify) close_notify_count += 1;
+        concurrency.socket_io.tlsFreeSession(established.client_session);
+        concurrency.socket_io.closeFd(established.client_fd);
+    }
+    race.stop.store(true, .release);
+    racer.join();
+
+    // The racer did take freed numbers (the cell exercised reuse), yet no byte
+    // ever reached one of its sockets, and every close_notify reached its own
+    // connection's peer.
+    try testing.expect(race.reused_fd_count.load(.acquire) > 0);
+    try testing.expectEqual(@as(usize, 0), race.stray_byte_count.load(.acquire));
+    try testing.expectEqual(close_count, close_notify_count);
 }
 
 // ---------------------------------------------------------------------------

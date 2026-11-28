@@ -8480,21 +8480,21 @@ pub const SocketRuntime = struct {
     }
 
     /// The gate-OFF close funnel — the twin of `abi.zig`'s
-    /// `closeResolvedSocket`, and the one place a gate-OFF domain `close`
-    /// result is acted on: close the fd, then drop the TLS state the slot
-    /// carried. A `.tls_listener` or a `.tls_server_pending` connection
-    /// releases its one `*TlsServerConfig` reference (the last release scrubs
-    /// the private key); a `.tls_session` scrubs + frees its `*TlsSession`; a
-    /// `.plain` socket carries none.
+    /// `closeResolvedSocket`: drop the TLS state the slot carried, then close
+    /// the fd, in that order (`socket_io.closeSocketWithTlsState` — a
+    /// session's `close_notify` must leave over this fd before it closes). A
+    /// `.tls_listener` or a `.tls_server_pending` connection releases its one
+    /// `*TlsServerConfig` reference (the last release scrubs the private key);
+    /// a `.tls_session` scrubs + frees its `*TlsSession`; a `.plain` socket
+    /// carries none.
     fn gateOffCloseResolved(closed: socket_table.SocketDomain.ClosedSocket) void {
-        socket_io.closeFd(closed.fd);
-        if (closed.tls_state) |state| switch (closed.kind) {
-            .tls_listener, .tls_server_pending => socket_io.tlsServerConfigRelease(state),
-            .tls_session => socket_io.tlsFreeSession(state),
+        socket_io.closeSocketWithTlsState(closed.fd, if (closed.tls_state) |state| switch (closed.kind) {
+            .tls_listener, .tls_server_pending => .{ .server_config_reference = state },
+            .tls_session => .{ .session = state },
             // A plaintext slot never holds TLS state (socket_table.zig: every
             // attach binds the state and flips the kind in one step).
             .plain => unreachable,
-        };
+        } else .none);
     }
 
     /// `Socket.close`: close a socket this program owns — recycles the
