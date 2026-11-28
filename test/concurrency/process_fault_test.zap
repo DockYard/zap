@@ -116,6 +116,28 @@ pub struct Concurrency.ProcessFaultTest {
       assert(Process.last_signal_from().raw == child.raw)
     }
 
+    test("a moved region whose cell header does not match the receive layout ends only the child") {
+      child = Process.spawn(&Concurrency.ProcessFaultTest.list_receiver_entry/0)
+      _channel = Process.send(child, Process.self())
+      _ready = receive Atom { :ready -> :ready }
+      _ref = Process.monitor(child)
+
+      # A `[i32]` of 2000 elements (8000 bytes, above the 4 KiB slab
+      # ceiling, so page-backed) moves as a region and reaches the child's
+      # `[i64]` receive through a retyped pid in the same relocation domain:
+      # the cell's header does not reproduce the region's length under the
+      # `[i64]` layout.
+      narrow = List.new_filled(2000, 7 :: i32)
+      moves_before = RuntimeInfo.region_move_send_count()
+      _sent = Process.send_move((Pid.of(child.raw) :: Pid([i32])), narrow)
+      assert(RuntimeInfo.region_move_send_count() == moves_before + 1)
+
+      reason = Process.await_signal()
+      assert(reason == :runtime_error)
+      assert(Process.last_signal_kind() == 2)
+      assert(Process.last_signal_from().raw == child.raw)
+    }
+
     test("a receive_raw whose payload size differs from the receive type ends only the child") {
       child = Process.spawn(&Concurrency.ProcessFaultTest.raw_integer_receiver_entry/0)
       _channel = Process.send(child, Process.self())

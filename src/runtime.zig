@@ -7491,8 +7491,10 @@ pub const ProcessRuntime = struct {
     ///   4. COMMIT — the witness is cleared, so the envelope free reclaims
     ///      nothing. Adjacent to the adopt: no safepoint between them (I4).
     ///
-    /// A fault at step 1 or 2 leaves the obligation with the envelope: the
-    /// region is never linked into this heap.
+    /// A fault at step 1 or 2 is a classified fault that ends only this
+    /// process and leaves the obligation with the envelope: the region is
+    /// never linked into this heap, and the teardown reclaims it through its
+    /// witness.
     fn adoptReceivedRegion(
         comptime MessageType: type,
         comptime Cell: type,
@@ -7515,12 +7517,9 @@ pub const ProcessRuntime = struct {
             "zap concurrency runtime: a ready region adopt carried no root (runtime/kernel disagreement)",
         );
         const received_cell: *const Cell = @ptrCast(@alignCast(region_root));
-        if (movedCellPayloadByteLength(Cell, received_cell) != payload_len) @panic(
-            "zap: Process.receive got a MOVED region whose cell header does not match the `" ++
-                comptime regionReceiveTypeName(Cell) ++ "` receive layout (protocol violation — the " ++
-                    "sender's message type differs in shape from the receive type; raw typed receive " ++
-                    "trusts the caller, the receive construct's message-union check narrows this)",
-        );
+        if (movedCellPayloadByteLength(Cell, received_cell) != payload_len) {
+            regionShapeFault(comptime regionReceiveTypeName(Cell), payload_len);
+        }
         ArcRuntime.adoptRegion(@constCast(region_root), payload_len, comptime Cell.bufferAlign());
         ZapConcurrencyKernel.zap_proc_envelope_commit_region_adopt(envelope);
         incrementSharedRuntimeCounter(&region_move_adopts_total);
@@ -7542,6 +7541,29 @@ pub const ProcessRuntime = struct {
         @branchHint(.cold);
         var buffer: [region_fault_message_capacity]u8 = undefined;
         classifiedFault(.panic, "runtime_error", renderRegionDomainMismatch(&buffer, receive_type_name, witness_domain, receiver_domain));
+    }
+
+    /// The located fault for a region whose moved cell header does not
+    /// reproduce the envelope's byte length under the receive type's layout
+    /// (`adoptReceivedRegion` step 2, VALIDATE): the sender's message type
+    /// differs in shape from the receive type (a `Pid.of`-retyped `send_move`
+    /// in the same relocation domain, or a raw typed receive, which trusts the
+    /// caller; the receive construct's message-union check narrows this). A
+    /// classified fault (`classifiedFault`): it ends only the receiving
+    /// process. Nothing was adopted, so the region still belongs to the
+    /// envelope, and the process's teardown reclaims it through its witness
+    /// (envelope custody).
+    fn regionShapeFault(receive_type_name: []const u8, payload_len: usize) noreturn {
+        @branchHint(.cold);
+        var buffer: [region_fault_message_capacity]u8 = undefined;
+        const message = std.fmt.bufPrint(
+            &buffer,
+            "zap: Process.receive got a moved region of {d} bytes whose cell header does not match " ++
+                "the `{s}` receive layout (protocol violation — the sender's message type differs in " ++
+                "shape from the receive type; nothing was adopted)",
+            .{ payload_len, receive_type_name },
+        ) catch "zap: Process.receive got a moved region that does not match the receive layout (protocol violation)";
+        classifiedFault(.panic, "runtime_error", message);
     }
 
     /// The located fault for a payload of the wrong KIND for the receive type:
