@@ -4500,8 +4500,11 @@ export fn zap_socket_tls_listen(
 /// `send_move`, in another. Returns the accepted handle bits (a live handle is
 /// never `0`), or `0` with the reason in the process last-error: the accept's
 /// own failure (`timed_out` on a quiet poll, a transport error), or
-/// `tls_config_invalid` for a listener that is not a TLS listener; a non-owned
-/// listener records `other` (the runtime panics). The accept reads no byte from
+/// `tls_config_invalid` for a listener that is not a TLS listener; a listener
+/// this process does not own records `other`, which `Tls.transport_accept`
+/// reports as `:unknown` (gate-OFF, `SocketRuntime.tls_transport_accept`
+/// panics on it instead, as gate-OFF `Socket.accept` does). A zero or negative
+/// `handshake_timeout_ms` means no handshake deadline. The accept reads no byte from
 /// the client, so a slow or silent client can never hold the caller.
 export fn zap_socket_tls_transport_accept(
     process: *anyopaque,

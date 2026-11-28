@@ -8732,7 +8732,7 @@ pub const SocketRuntime = struct {
             };
             if (!gateOffDomain().attachServerConfig(handle, 0, config)) {
                 socket_io.tlsServerConfigRelease(config);
-                if (gateOffDomain().close(handle)) |closed| socket_io.closeFd(closed.fd);
+                if (gateOffDomain().close(handle)) |closed| gateOffCloseResolved(closed);
                 gate_off_last_error = @intFromEnum(socket_io.Reason.other);
                 return 0;
             }
