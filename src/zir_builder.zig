@@ -4329,13 +4329,15 @@ pub const ZirDriver = struct {
         return null;
     }
 
-    /// Find an IR function by its local_name (unmangled name within its
-    /// struct). Matches both the exact arity-suffixed form and the bare
-    /// base form. Restricted to functions whose struct is *not* the
-    /// current emit struct so a bare reference resolves only against
+    /// Find an IR function by its local_name (its packed symbol within its
+    /// struct, e.g. `begin__test__0`). Matches either that exact packed
+    /// form or a bare source name (`begin_test`) whose packed symbol at the
+    /// function's own arity (`ir.qualifiedFunctionSymbol`) is the
+    /// function's local_name. Restricted to functions whose struct is *not*
+    /// the current emit struct so a bare reference resolves only against
     /// imported names. Used by macro-expanded code that emits a bare
     /// call to a function brought into scope by `use SomeStruct`.
-    fn findFunctionByLocalName(self: *const ZirDriver, local_name: []const u8) ?ir.Function {
+    fn findFunctionByLocalName(self: *const ZirDriver, local_name: []const u8) std.mem.Allocator.Error!?ir.Function {
         if (self.program) |prog| {
             for (prog.functions) |func| {
                 // Only match functions from OTHER structs
@@ -4343,20 +4345,16 @@ pub const ZirDriver = struct {
                 if (self.current_emit_struct) |cem| {
                     if (std.mem.eql(u8, func.struct_name.?, cem)) continue;
                 }
+                if (func.local_name.len == 0) continue;
                 // Exact match on local_name
-                if (func.local_name.len > 0 and std.mem.eql(u8, func.local_name, local_name)) {
-                    return func;
-                }
-                // Base name match: "begin_test" matches "begin_test__0"
-                if (func.local_name.len > 0) {
-                    const base = if (std.mem.findLast(u8, func.local_name, "__")) |pos|
-                        func.local_name[0..pos]
-                    else
-                        func.local_name;
-                    if (std.mem.eql(u8, base, local_name)) {
-                        return func;
-                    }
-                }
+                if (std.mem.eql(u8, func.local_name, local_name)) return func;
+                // Bare source name: pack it as the IR packed this function.
+                const packed_local_name = try ir.qualifiedFunctionSymbol(self.allocator, .{
+                    .function_name = local_name,
+                    .arity = func.arity,
+                });
+                defer self.allocator.free(packed_local_name);
+                if (std.mem.eql(u8, func.local_name, packed_local_name)) return func;
             }
         }
         return null;
@@ -8357,15 +8355,7 @@ pub const ZirDriver = struct {
                     // `use SomeStruct`) only carry the unmangled identifier;
                     // the local_name lookup recovers the right target.
                     var target_func = self.findFunctionByName(resolved_call_name) orelse
-                        self.findFunctionByLocalName(resolved_call_name);
-                    // Try stripping struct prefix for impl functions compiled
-                    // as root-level functions (e.g., "List__next__1" → "next__1")
-                    if (target_func == null) {
-                        if (std.mem.indexOf(u8, resolved_call_name, "__")) |sep| {
-                            const stripped = resolved_call_name[sep + 2 ..];
-                            target_func = self.findFunctionByName(stripped);
-                        }
-                    }
+                        try self.findFunctionByLocalName(resolved_call_name);
                     // Generic-impl monomorphization places the specialized
                     // copy in the caller struct's emitted Zig namespace and
                     // names it `<TargetStruct>_<func>__<type>__<arity>`
@@ -8444,7 +8434,7 @@ pub const ZirDriver = struct {
             .try_call_named => |tcn| {
                 // Resolve name for per-struct emission
                 const try_target = self.findFunctionByName(tcn.name) orelse
-                    self.findFunctionByLocalName(tcn.name);
+                    try self.findFunctionByLocalName(tcn.name);
 
                 var args: std.ArrayListUnmanaged(u32) = .empty;
                 defer args.deinit(self.allocator);
@@ -13083,7 +13073,6 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
     const allocator = std.testing.allocator;
     const concrete = ir.ProtocolVTableInstanceMethod{
         .method_name = "display_label",
-        .impl_function_name = "",
         .arity = 1,
         .extra_param_types = &.{},
         .return_type = .string,
@@ -13097,6 +13086,37 @@ test "stale-symbols: a vtable adapter names a concrete impl method by the IR's p
     const parametric_symbol = try ZirDriver.implMethodLocalSymbol(allocator, parametric);
     defer allocator.free(parametric_symbol);
     try std.testing.expectEqualStrings("List__next____i64__1", parametric_symbol);
+}
+
+test "stale-symbols: a bare call name finds an imported function by its packed local symbol" {
+    // The bare-name fallback stripped the local symbol at its last `__` and
+    // compared the rest with the bare name, so `begin_test` (packed
+    // `begin__test__0`) was compared with `begin__test` and never matched.
+    // It packs the bare name at the function's arity now.
+    const imported = ir.Function{
+        .id = 7,
+        .name = "Helper__begin__test__0",
+        .struct_name = "Helper",
+        .local_name = "begin__test__0",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .void,
+        .body = &.{},
+        .is_closure = false,
+        .captures = &.{},
+    };
+    const functions = [_]ir.Function{imported};
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    driver.program = .{ .functions = &functions, .type_defs = &.{}, .entry = null };
+    driver.current_emit_struct = "Caller";
+
+    const found = (try driver.findFunctionByLocalName("begin_test")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(ir.FunctionId, 7), found.id);
+    const exact = (try driver.findFunctionByLocalName("begin__test__0")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(ir.FunctionId, 7), exact.id);
+    try std.testing.expect((try driver.findFunctionByLocalName("begin")) == null);
 }
 
 test "mapBinopTag: per-mode integer overflow policy (checked vs wrapping)" {

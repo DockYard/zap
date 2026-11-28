@@ -3777,14 +3777,14 @@ test "ctfe manifest evaluates default Memory.Manager backend when memory omitted
 }
 
 test "silent-nil S2: the manifest compile lowers pub error overrides that interpolate or use a for comprehension" {
-    // HIR lowers impl methods from the scope graph's impl entries, and
-    // desugaring lowers an Error override's interpolation and `for` only
-    // after macro expansion. The manifest compile (compileForCtfe) refreshes
-    // the impl entries after expansion and after desugaring, as the staged
-    // pipeline does, so a `pub error` in build.zap compiles with its
-    // overrides lowered and the manifest can call them. The build.zap here
-    // carries the few stdlib declarations it uses; the stdlib directory
-    // holds only a stub Kernel.
+    // A guard, not a red: a `pub error` in build.zap whose overrides
+    // interpolate or use a `for` compiles with those overrides lowered, and
+    // the manifest can call them. `collectAllFromUnits` already hands the
+    // manifest compile (compileForCtfe) a desugared program with impl
+    // entries on desugared bodies; compileForCtfe's own impl refresh keeps
+    // those entries on the same generation as the struct functions it
+    // re-desugars. The build.zap here carries the few stdlib declarations
+    // it uses; the stdlib directory holds only a stub Kernel.
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();

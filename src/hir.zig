@@ -5194,13 +5194,20 @@ pub const HirBuilder = struct {
     /// Null outside any container.
     fn currentStructName(self: *HirBuilder) !?ast.StringId {
         const scope_id = self.current_struct_scope orelse return null;
+        const struct_name = self.containerStructNameForScope(scope_id) orelse return null;
+        return try self.internDottedStructName(struct_name);
+    }
+
+    /// The struct that owns declarations made directly in `scope_id`: the
+    /// struct whose scope it is, else the target of the impl whose scope it
+    /// is (HIR splices an impl's groups onto its target struct). Null for any
+    /// other scope; the caller decides whether to walk to the parent.
+    fn containerStructNameForScope(self: *const HirBuilder, scope_id: scope_mod.ScopeId) ?ast.StructName {
         for (self.graph.structs.items) |entry| {
-            if (entry.scope_id != scope_id) continue;
-            return try self.internDottedStructName(entry.name);
+            if (entry.scope_id == scope_id) return entry.name;
         }
         for (self.graph.impls.items) |impl_entry| {
-            if (impl_entry.scope_id != scope_id) continue;
-            return try self.internDottedStructName(impl_entry.target_type);
+            if (impl_entry.scope_id == scope_id) return impl_entry.target_type;
         }
         return null;
     }
@@ -9439,21 +9446,13 @@ pub const HirBuilder = struct {
         var struct_prefix_buf: ?[]const u8 = null;
         defer if (struct_prefix_buf) |buf| self.allocator.free(buf);
         var scope_cursor: ?scope_mod.ScopeId = scope_id;
-        outer: while (scope_cursor) |sid| {
-            // `self.graph` is `*const`, so iterate `structs.items` directly
-            // rather than `findStructByScope` (which returns a mutable ptr).
-            for (self.graph.structs.items) |entry| {
-                if (entry.scope_id != sid) continue;
-                const joined = try entry.name.joinedWith(self.allocator, self.interner, ".");
-                struct_prefix_buf = joined;
-                struct_prefix = joined;
-                break :outer;
-            }
+        while (scope_cursor) |sid| {
             // A method declared in a TOP-LEVEL `impl P for T` (the synthesized
             // `impl Callable for __closure_N`, or any free-standing impl) has a
             // scope chain that never reaches a struct scope — its owning
-            // "struct" for the raises-row key is the impl's `target_type`,
-            // matching `TypeChecker.raisesRowKey` (the producer of the row this
+            // "struct" for the raises-row key is the impl's `target_type`
+            // (`containerStructNameForScope`), matching
+            // `TypeChecker.raisesRowKey` (the producer of the row this
             // queries) and the IR backend's `current_struct_prefix`. Without
             // this, a raising closure's `call` body wrongly resolved to the
             // bare `call/<arity>` key, missed its stored `__closure_N.call`
@@ -9461,12 +9460,11 @@ pub const HirBuilder = struct {
             // instead of the propagating `recoverable_raise` — so a stored
             // raising closure aborted at the raise instead of returning
             // `error.ZapRaise` for the enclosing `rescue` to discharge.
-            for (self.graph.impls.items) |impl_entry| {
-                if (impl_entry.scope_id != sid) continue;
-                const joined = try impl_entry.target_type.joinedWith(self.allocator, self.interner, ".");
+            if (self.containerStructNameForScope(sid)) |struct_name| {
+                const joined = try struct_name.joinedWith(self.allocator, self.interner, ".");
                 struct_prefix_buf = joined;
                 struct_prefix = joined;
-                break :outer;
+                break;
             }
             scope_cursor = self.graph.getScope(sid).parent;
         }

@@ -5341,10 +5341,11 @@ pub const TypeChecker = struct {
         return null;
     }
 
-    /// Build a struct's IR-name prefix from a scope's enclosing struct.
-    /// Multi-segment struct names join with `_` (single underscore) to match
-    /// IR's `structNameToPrefix` — distinct from `enclosingStructQualifiedName`
-    /// which joins with `__` for type-system display.
+    /// Build a struct's IR-name prefix from a scope's enclosing struct: the
+    /// packed prefix `ast.StructName.symbolPrefix` gives (segments keep their
+    /// dots, each `_` inside a segment doubles: `Tool.Entry__Point`), the same
+    /// prefix IR's `structNameToPrefix` derives — distinct from
+    /// `enclosingStructQualifiedName`, the type-system display name.
     fn enclosingStructIrPrefix(self: *const TypeChecker, scope_id: scope_mod.ScopeId) !?[]const u8 {
         var current: ?scope_mod.ScopeId = scope_id;
         while (current) |sid| {

@@ -145,13 +145,26 @@ fn buildCrasherAndGetBinary(
 }
 
 /// Parse a function's STATIC virtual address from the binary's symbol table
-/// via `nm`. Returns a `0x`-prefixed address string, or null if `nm` is
-/// unavailable or the symbol is absent. The mangled name is matched as a
-/// suffix (Mach-O prefixes a leading underscore that `nm` prints).
+/// via `nm`. Returns a `0x`-prefixed address string, or null only when `nm`
+/// cannot be run at all (an exotic host), which the callers turn into a skip.
+/// A symbol absent from a binary `nm` did read is a failure, never a skip: it
+/// prints `nm`'s `Crasher` lines and returns `error.SymbolAbsent`, so a renamed
+/// or re-encoded symbol cannot hide behind "nm unavailable". The mangled name
+/// is matched as a suffix (Mach-O prefixes a leading underscore that `nm`
+/// prints).
 fn staticAddressOf(allocator: std.mem.Allocator, binary: []const u8, mangled: []const u8) !?[]u8 {
     var nm = run(allocator, &.{ "nm", binary }, null) catch return null;
     defer nm.deinit();
-    if (nm.exit_code != 0) return null;
+    if (nm.exit_code != 0) {
+        std.debug.print(
+            \\nm failed on the built fixture (exit code {d}):
+            \\  binary: {s}
+            \\stderr:
+            \\{s}
+            \\
+        , .{ nm.exit_code, binary, nm.stderr });
+        return error.NmFailed;
+    }
 
     var lines = std.mem.tokenizeAny(u8, nm.stdout, "\n");
     while (lines.next()) |line| {
@@ -168,7 +181,13 @@ fn staticAddressOf(allocator: std.mem.Allocator, binary: []const u8, mangled: []
         _ = std.fmt.parseInt(u64, addr_hex, 16) catch continue;
         return try std.fmt.allocPrint(allocator, "0x{s}", .{addr_hex});
     }
-    return null;
+
+    std.debug.print("symbol {s} is absent from {s}; nm lists these Crasher symbols:\n", .{ mangled, binary });
+    var crasher_lines = std.mem.tokenizeAny(u8, nm.stdout, "\n");
+    while (crasher_lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "Crasher") != null) std.debug.print("  {s}\n", .{line});
+    }
+    return error.SymbolAbsent;
 }
 
 /// Assert helper: a built fixture that fails to symbolize hard-fails. Only a
@@ -210,6 +229,13 @@ const crasher_source =
     \\
 ;
 
+/// The linker symbol of the fixture's `Crasher.blow_up/0`, spelled as
+/// `ir.qualifiedFunctionSymbol` packs it: each `_` in the function name
+/// doubles, so it cannot be read as a `__` field separator, and `__<arity>`
+/// follows. (This tool test cannot import the compiler, so the packed form is
+/// written out here.)
+const crasher_blow_up_symbol = "Crasher.blow__up__0";
+
 fn writeCrasher(tmp: *std.testing.TmpDir) ![]const u8 {
     try tmp.dir.writeFile(getTestIo(), .{ .sub_path = "crasher.zap", .data = crasher_source });
     return "crasher.zap";
@@ -234,14 +260,13 @@ test "zap addr2line resolves a stripped ReleaseFast binary from its dSYM + sidec
 
     // Resolve `Crasher.blow_up/0`, NOT `Crasher.deeper/0`: in ReleaseFast the
     // optimizer inlines the tiny `raise`-only `deeper/0` leaf into its caller,
-    // so `deeper__0` has no symtab entry for `nm` to hand us an address for
-    // (that absence used to force a spurious skip and was misread as a
-    // `zap addr2line` gap). `blow_up/0` is the surviving outer frame — exactly
-    // the kind of stripped-but-present symbol whose static address `nm` finds
-    // and whose Zap name + `file:line` `zap addr2line` recovers from the
-    // sibling sidecar + dSYM. A null here now means `nm` is genuinely
-    // unavailable (an exotic host), which stays a skip.
-    const addr = (try staticAddressOf(allocator, binary, "Crasher.blow_up__0")) orelse {
+    // so `deeper__0` has no symtab entry for `nm` to hand us an address for.
+    // `blow_up/0` is the surviving outer frame — exactly the kind of
+    // stripped-but-present symbol whose static address `nm` finds and whose
+    // Zap name + `file:line` `zap addr2line` recovers from the sibling
+    // sidecar + dSYM. A null here means `nm` cannot run (an exotic host),
+    // which stays a skip; an absent symbol fails inside `staticAddressOf`.
+    const addr = (try staticAddressOf(allocator, binary, crasher_blow_up_symbol)) orelse {
         std.debug.print("skip: nm unavailable (binary={s})\n", .{binary});
         return error.SkipZigTest;
     };
@@ -271,8 +296,8 @@ test "zap addr2line resolves a Debug binary from embedded DWARF" {
     const binary = try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "Debug", repo_lib);
     defer allocator.free(binary);
 
-    const addr = (try staticAddressOf(allocator, binary, "Crasher.blow_up__0")) orelse {
-        std.debug.print("skip: nm unavailable or symbol absent (binary={s})\n", .{binary});
+    const addr = (try staticAddressOf(allocator, binary, crasher_blow_up_symbol)) orelse {
+        std.debug.print("skip: nm unavailable (binary={s})\n", .{binary});
         return error.SkipZigTest;
     };
     defer allocator.free(addr);
@@ -301,7 +326,7 @@ test "zap addr2line falls back to mangled names when the sidecar is absent" {
     defer allocator.free(published);
 
     const addr = (try staticAddressOf(allocator, published, "Crasher.deeper__0")) orelse {
-        std.debug.print("skip: nm unavailable or symbol absent (binary={s})\n", .{published});
+        std.debug.print("skip: nm unavailable (binary={s})\n", .{published});
         return error.SkipZigTest;
     };
     defer allocator.free(addr);

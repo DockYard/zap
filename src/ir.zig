@@ -251,7 +251,9 @@ pub const VTableReturnGlue = union(enum) {
 
 /// Shape of a single method-pointer entry in a per-impl vtable
 /// instance constant. The ZIR backend uses this to populate one
-/// `.method = &impl_function_name` field on the constant.
+/// `.<method> = &<adapter>` field on the constant; the adapter calls the
+/// impl method by `impl_local_symbol` (or the packed local symbol of
+/// `method_name`/`arity` when that is null).
 pub const ProtocolVTableInstanceMethod = struct {
     /// Protocol method name (matches a slot in the corresponding
     /// `ProtocolVTableDef.methods`). Lets the ZIR backend emit
@@ -259,14 +261,6 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// which is more robust against ordering drift between the
     /// vtable type and the instance constant.
     method_name: []const u8,
-    /// The fully-qualified function name to point the slot at.
-    /// For a concrete impl `pub impl Foo for Bar { pub fn m(self)
-    /// -> R }` this is `Bar__m__1` (the same mangled name every
-    /// other call site reaches via `call_named`). The
-    /// monomorphized-impl asymmetry (calling-module prefix for
-    /// parametric impl specializations) is resolved at population
-    /// time so by the IR layer the name is stable.
-    impl_function_name: []const u8,
     /// The number of source-level arguments on the impl method,
     /// including the receiver. Mirrors the protocol's arity for
     /// the matching slot. Used by the ZIR backend to emit the
@@ -800,7 +794,6 @@ fn cloneProtocolVTableInstanceMethods(
     for (methods, 0..) |method, index| {
         cloned[index] = .{
             .method_name = try cloneBytes(allocator, method.method_name),
-            .impl_function_name = try cloneBytes(allocator, method.impl_function_name),
             .arity = method.arity,
             .extra_param_types = try cloneZigTypeSlice(allocator, method.extra_param_types),
             .return_type = try cloneZigType(allocator, method.return_type),
@@ -17267,11 +17260,6 @@ pub const IrBuilder = struct {
         for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
             const method_name = self.interner.get(fn_sig.name);
             const arity: u32 = @intCast(fn_sig.params.len);
-            const impl_function_name = try std.fmt.allocPrint(
-                self.allocator,
-                "{s}__{s}__{d}",
-                .{ target_name, method_name, arity },
-            );
             const extra_count = if (fn_sig.params.len > 0) fn_sig.params.len - 1 else 0;
             const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
             if (extra_count > 0) {
@@ -17314,7 +17302,6 @@ pub const IrBuilder = struct {
             );
             methods[method_index] = .{
                 .method_name = try cloneBytes(self.allocator, method_name),
-                .impl_function_name = impl_function_name,
                 .arity = arity,
                 .extra_param_types = extra_param_types,
                 .return_type = return_zig_type,
@@ -17475,11 +17462,6 @@ pub const IrBuilder = struct {
         for (proto_entry.decl.functions, 0..) |fn_sig, method_index| {
             const method_name = self.interner.get(fn_sig.name);
             const arity: u32 = @intCast(fn_sig.params.len);
-            const impl_function_name = try std.fmt.allocPrint(
-                self.allocator,
-                "{s}__{s}__{d}",
-                .{ target_name, method_name, arity },
-            );
             const extra_count = if (fn_sig.params.len > 0) fn_sig.params.len - 1 else 0;
             const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
             if (extra_count > 0) {
@@ -17525,7 +17507,6 @@ pub const IrBuilder = struct {
             );
             methods[method_index] = .{
                 .method_name = try cloneBytes(self.allocator, method_name),
-                .impl_function_name = impl_function_name,
                 .arity = arity,
                 .extra_param_types = extra_param_types,
                 .return_type = return_zig_type,
@@ -17736,11 +17717,6 @@ pub const IrBuilder = struct {
         for (proto_entry.decl.functions, 0..) |proto_fn_sig, method_index| {
             const method_name = self.interner.get(proto_fn_sig.name);
             const arity: u32 = @intCast(proto_fn_sig.params.len);
-            const impl_function_name = try std.fmt.allocPrint(
-                self.allocator,
-                "{s}__{s}__{d}",
-                .{ target_name, method_name, arity },
-            );
             const extra_count = if (proto_fn_sig.params.len > 0) proto_fn_sig.params.len - 1 else 0;
             const extra_param_types = try self.allocator.alloc(ZigType, extra_count);
             if (extra_count > 0) {
@@ -17751,7 +17727,6 @@ pub const IrBuilder = struct {
             const return_zig_type = try self.protocolReturnTypeToZigType(proto_fn_sig.return_type);
             methods[method_index] = .{
                 .method_name = try cloneBytes(self.allocator, method_name),
-                .impl_function_name = impl_function_name,
                 .arity = arity,
                 .extra_param_types = extra_param_types,
                 .return_type = return_zig_type,
@@ -27397,7 +27372,6 @@ test "IR emits full multi-segment protocol vtable names" {
     try std.testing.expectEqualStrings("Domain_Protocols_Renderable", instance_def.protocol_name);
     try std.testing.expectEqualStrings("Domain_Models_Widget", instance_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), instance_def.methods.len);
-    try std.testing.expectEqualStrings("Domain_Models_Widget__render__1", instance_def.methods[0].impl_function_name);
 }
 
 test "IR emits per-instantiation TypeDef for each parametric struct applied form" {
@@ -27909,12 +27883,9 @@ test "IR emits protocol_vtable_instance_def for every reachable pub impl" {
     try std.testing.expectEqualStrings("Friendly", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
 
-    // The slot's `method_name` matches the protocol's, and the
-    // `impl_function_name` follows the `<TargetStruct>__<method>__<arity>`
-    // convention every call site uses for the same impl method.
+    // The slot's `method_name` matches the protocol's.
     const slot = inst_def.methods[0];
     try std.testing.expectEqualStrings("hello", slot.method_name);
-    try std.testing.expectEqualStrings("Friendly__hello__1", slot.impl_function_name);
     try std.testing.expectEqual(@as(u32, 1), slot.arity);
     try std.testing.expectEqual(@as(usize, 0), slot.extra_param_types.len);
     try std.testing.expectEqual(ZigType.string, slot.return_type);
@@ -27964,7 +27935,6 @@ test "IR vtable emission survives Program.clone (deep-copy correctness)" {
     try std.testing.expectEqualStrings("Tick", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
     try std.testing.expectEqualStrings("current", inst_def.methods[0].method_name);
-    try std.testing.expectEqualStrings("Tick__current__1", inst_def.methods[0].impl_function_name);
 }
 
 // ============================================================
@@ -28494,17 +28464,7 @@ test "IR emits per-instantiation vtables for parametric impls" {
     try std.testing.expectEqualStrings("Mark", inst_def.protocol_name);
     try std.testing.expectEqualStrings("Tag_i64", inst_def.target_type_name);
     try std.testing.expectEqual(@as(usize, 1), inst_def.methods.len);
-    // The impl-method-pointer naming for a parametric target uses the
-    // monomorphized-impl-asymmetry symbol layout from 1.1.5.c — the
-    // calling-mod is the impl's owning struct (auto-generated by
-    // 1.1.5's parametric impl lowering), target-mod is the mangled
-    // target, and the elem-type encodes the substituted argument.
-    // For the simpler concrete-naming used by the vtable populator
-    // we encode the slot as `<Target_Mangled>__<method>__<arity>`.
-    try std.testing.expectEqualStrings(
-        "Tag_i64__label__1",
-        inst_def.methods[0].impl_function_name,
-    );
+    try std.testing.expectEqualStrings("label", inst_def.methods[0].method_name);
 }
 
 test "ZigType.protocol_box round-trips through cloneZigType / cloneProgram" {

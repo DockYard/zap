@@ -4863,10 +4863,12 @@ pub fn compileForCtfe(
     // again after desugar in case desugaring synthesised more
     // helpers (`__for_N`, etc.). Impl declarations are refreshed at
     // both points the same way the staged struct pipeline refreshes
-    // them (`expandAndDesugarStagedStruct`): HIR lowers impl methods
-    // from the scope graph's impl entries, so an entry still holding
-    // the collected, pre-expansion impl would hand HIR a raw `for` or
-    // interpolation. The closure structs the desugar synthesized are
+    // them (`expandAndDesugarStagedStruct`), so the impl entries stay on
+    // the same generation as the struct functions this pass re-expands
+    // and re-desugars. (`collectAllFromUnits` already hands this pass a
+    // desugared program whose impl entries point at desugared bodies;
+    // the refresh keeps the two generations in step, it does not repair
+    // a raw body.) The closure structs the desugar synthesized are
     // registered before the program is type-checked against them.
     try pipeline.runReCollectFunctions(&expanded);
     try updateImplDeclsInProgram(&ctx.collector, &expanded);
@@ -7752,7 +7754,7 @@ fn typeDefinitionEqual(left: ir.TypeDef, right: ir.TypeDef) bool {
             if (left_inst.methods.len != right_inst.methods.len) break :blk false;
             for (left_inst.methods, right_inst.methods) |left_method, right_method| {
                 if (!std.mem.eql(u8, left_method.method_name, right_method.method_name)) break :blk false;
-                if (!std.mem.eql(u8, left_method.impl_function_name, right_method.impl_function_name)) break :blk false;
+                if (!optionalStringEql(left_method.impl_local_symbol, right_method.impl_local_symbol)) break :blk false;
                 if (left_method.arity != right_method.arity) break :blk false;
                 if (left_method.extra_param_types.len != right_method.extra_param_types.len) break :blk false;
                 for (left_method.extra_param_types, right_method.extra_param_types) |left_param, right_param| {
