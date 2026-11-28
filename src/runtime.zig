@@ -17544,16 +17544,19 @@ pub const Backtrace = extern struct {
 // `src/runtime.zig` is injected into Zap binaries as standalone source with
 // no sibling files in the emission cache, so it cannot `@import` the
 // canonical `src/zap_symbol_table.zig`. This is a self-contained read-only
-// decoder for the SAME frozen `ZSYM` v1 format. The canonical *builder* and
+// decoder for the SAME `ZSYM` v2 format. The canonical *builder* and
 // the authoritative format documentation live in `zap_symbol_table.zig`;
 // `tools/zap_symbol_abi_drift_test.zig` asserts the two stay in lockstep on
 // the format constants below.
 // ---------------------------------------------------------------------------
 
 const ZSYM_MAGIC: [4]u8 = .{ 'Z', 'S', 'Y', 'M' };
-const ZSYM_FORMAT_VERSION: u32 = 1;
-/// Bytes per packed entry: seven little-endian u32 fields.
-const ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 7;
+const ZSYM_FORMAT_VERSION: u32 = 2;
+/// Bytes per packed entry: nine little-endian u32 fields. The crash printer
+/// reads the first seven (mangled name, declaring struct, function source
+/// name, arity); the last two name the module the symbol is emitted in,
+/// which only the compiler's incremental sidecar merge reads.
+const ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 9;
 /// Header: 4-byte magic + (version, entry_count, blob_size) u32s.
 const ZSYM_HEADER_SIZE: usize = ZSYM_MAGIC.len + @sizeOf(u32) * 3;
 
@@ -34975,11 +34978,13 @@ test "Kernel integer arithmetic: wrapping modes wrap on overflow (non-trapping o
 // Crash-reporter unit tests (Phase 2.a)
 // ---------------------------------------------------------------------------
 
-/// Build a minimal `ZSYM` v1 blob with the SAME byte layout the canonical
+/// Build a minimal `ZSYM` v2 blob with the SAME byte layout the canonical
 /// `zap_symbol_table.Builder.encode` produces, so the runtime's read-only
 /// `ZapSymbolReader` can be exercised in isolation. Entries must be passed
 /// pre-sorted by mangled name (the canonical builder sorts; this helper does
-/// not, to keep the test's intent explicit). Returns an owned blob.
+/// not, to keep the test's intent explicit). Each entry is written as
+/// emitted in the struct that declares it, so its module is its struct.
+/// Returns an owned blob.
 fn buildTestZsymBlob(
     allocator: std.mem.Allocator,
     entries: []const ZapSymbolEntry,
@@ -35007,6 +35012,8 @@ fn buildTestZsymBlob(
         zap_local_offset: u32,
         zap_local_length: u32,
         zap_arity: u32,
+        zap_module_offset: u32,
+        zap_module_length: u32,
     };
     var packed_entries = try allocator.alloc(PackedEntry, entries.len);
     defer allocator.free(packed_entries);
@@ -35023,6 +35030,8 @@ fn buildTestZsymBlob(
             .zap_local_offset = l_off,
             .zap_local_length = @intCast(e.zap_local.len),
             .zap_arity = e.zap_arity,
+            .zap_module_offset = s_off,
+            .zap_module_length = s_len,
         };
     }
 
@@ -35039,7 +35048,7 @@ fn buildTestZsymBlob(
     return out;
 }
 
-test "ZapSymbolReader decodes a ZSYM v1 blob and finds entries by mangled name" {
+test "ZapSymbolReader decodes a ZSYM v2 blob and finds entries by mangled name" {
     const allocator = std.testing.allocator;
     // Pre-sorted by mangled name: "Demo.deeper__0" < "Demo.main__1" < "main".
     const entries = [_]ZapSymbolEntry{

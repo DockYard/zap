@@ -1737,7 +1737,8 @@ test "P4J2: Zig lib executable path failures are infrastructure errors" {
 
 /// Build a small symbol-table blob with the supplied entries. Each
 /// tuple is `{ mangled, zap_struct, zap_local, zap_arity }` where
-/// `zap_struct == null` encodes the entry-point case.
+/// `zap_struct == null` encodes the entry-point case. Each entry is emitted
+/// in the struct that declares it, so its `zap_module` is its `zap_struct`.
 fn encodeSymbolTableForTest(
     allocator: std.mem.Allocator,
     entries: []const struct { []const u8, ?[]const u8, []const u8, u32 },
@@ -1745,7 +1746,7 @@ fn encodeSymbolTableForTest(
     var builder = zap_symbol_table.Builder.init(allocator);
     defer builder.deinit();
     for (entries) |entry| {
-        try builder.record(entry[0], entry[1], entry[2], entry[3]);
+        try builder.record(.{ .mangled = entry[0], .zap_module = entry[1], .zap_struct = entry[1], .zap_local = entry[2], .zap_arity = entry[3] });
     }
     return try builder.encode();
 }

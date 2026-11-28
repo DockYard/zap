@@ -3499,18 +3499,18 @@ const MonomorphContext = struct {
         // produce the same local_name in the calling struct, causing the ZIR builder's
         // deduplication to remove one — the surviving function then calls itself.
         const base_name = self.interner.get(group.name);
-        const source_struct_prefix = blk: {
+        const containing_struct_name: ?ast.StructName = blk: {
             for (self.program.structs) |mod| {
                 for (mod.functions) |*g| {
-                    if (g.id == group.id) {
-                        if (mod.name.parts.len > 0) {
-                            break :blk self.interner.get(mod.name.parts[mod.name.parts.len - 1]);
-                        }
-                    }
+                    if (g.id == group.id and mod.name.parts.len > 0) break :blk mod.name;
                 }
             }
-            break :blk "";
+            break :blk null;
         };
+        const source_struct_prefix = if (containing_struct_name) |struct_name|
+            self.interner.get(struct_name.parts[struct_name.parts.len - 1])
+        else
+            "";
         // A one-clause specialization of a multi-clause overload is named for
         // its clause: two clauses may bind the same type arguments.
         const clause_base_name = if (cloned_clauses.len < group.clauses.len)
@@ -3538,6 +3538,10 @@ const MonomorphContext = struct {
             .clauses = try new_clauses.toOwnedSlice(self.allocator),
             .fallback_parent = group.fallback_parent,
             .source_name = group.source_name orelse group.name,
+            // The struct declaring the origin group, whichever struct the
+            // derived group is placed in: a cross-struct specialization goes
+            // to its calling struct.
+            .source_struct = group.source_struct orelse containing_struct_name,
         };
     }
 

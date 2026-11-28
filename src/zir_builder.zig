@@ -1231,13 +1231,17 @@ pub const ZirDriver = struct {
     /// will publish the symbol as `main` — the reverse lookup from
     /// `main` then resolves to the original Zap function.
     ///
-    /// The Zap side is the function's source identity: its struct's
-    /// source name (`Tool.Entry_Point`, `Function.structSourceName`), its
-    /// own source name (`blow_up`, `<>`, `Function.source_name`) and its
-    /// arity — never its packed symbols (`Tool.Entry__Point`,
-    /// `blow__up__0`), which double every underscore and spell operators
-    /// out, so a crash trace and `zap addr2line` print what the source
-    /// says.
+    /// The Zap side is the function's source identity: its declaring
+    /// struct's source name (`Tool.Entry_Point`,
+    /// `Function.declaringStructSourceName`), its own source name
+    /// (`blow_up`, `<>`, `Function.source_name`) and its arity — never its
+    /// packed symbols (`Tool.Entry__Point`, `blow__up__0`), which double
+    /// every underscore and spell operators out, so a crash trace and
+    /// `zap addr2line` print what the source says. A specialization of
+    /// `Mapper.pick_first` emitted in `UseSite` prints as
+    /// `Mapper.pick_first`. The row also keeps the module the function is
+    /// emitted in (`Function.struct_name`), which a selected rebuild's
+    /// sidecar merge decides by.
     fn recordSymbolMapping(
         self: *ZirDriver,
         mangled: []const u8,
@@ -1249,14 +1253,21 @@ pub const ZirDriver = struct {
         // A `struct_name` the decoder rejects was never packed by
         // `ast.structSymbolPrefix`: an IR encoding regression, reported as
         // the emit failure of this function.
-        const struct_source_name = func.structSourceName(self.allocator) catch |err| switch (err) {
+        const declaring_struct_source_name = func.declaringStructSourceName(self.allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidStructSymbolPrefix => return error.EmitFailed,
         };
-        defer if (struct_source_name) |source_name| {
-            if (source_name.ptr != func.struct_name.?.ptr) self.allocator.free(source_name);
+        const declaring_struct_prefix = func.declaring_struct_name orelse func.struct_name;
+        defer if (declaring_struct_source_name) |source_name| {
+            if (source_name.ptr != declaring_struct_prefix.?.ptr) self.allocator.free(source_name);
         };
-        try self.symbol_table_builder.?.record(mangled, struct_source_name, func.source_name, func.arity);
+        try self.symbol_table_builder.?.record(.{
+            .mangled = mangled,
+            .zap_module = func.struct_name,
+            .zap_struct = declaring_struct_source_name,
+            .zap_local = func.source_name,
+            .zap_arity = func.arity,
+        });
     }
 
     /// Encode the accumulated symbol table to its canonical binary
@@ -12935,6 +12946,60 @@ test "D1: the symbol table records a function's source struct, source name and a
         }
         try std.testing.expectEqualStrings(case.zap_local, view.zap_local);
         try std.testing.expectEqual(case.zap_arity, view.zap_arity);
+    }
+}
+
+test "D1: a cross-struct specialization's symbol row names its declaring struct and keeps the module it is emitted in" {
+    // The monomorphizer places a specialization of `Util.Pick_Mapper.pick_first`
+    // in its calling struct, `UseSite`, which does not define `pick_first`.
+    // Its row must print the declaring struct, and the sidecar merge of a
+    // selected rebuild must still see it as part of `UseSite`'s module. An
+    // ordinary function is emitted in the struct that declares it.
+    const Case = struct {
+        mangled: []const u8,
+        function: ir.Function,
+        zap_module: ?[]const u8,
+        zap_struct: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .mangled = "UseSite.Pick__Mapper__pick__first__i64__2",
+            .function = .{ .id = 1, .name = "UseSite__Pick__Mapper__pick__first__i64__2", .struct_name = "UseSite", .declaring_struct_name = "Util.Pick__Mapper", .local_name = "Pick__Mapper__pick__first__i64__2", .source_name = "pick_first", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_module = "UseSite",
+            .zap_struct = "Util.Pick_Mapper",
+        },
+        .{
+            .mangled = "Tool.Entry__Point.run__all__2",
+            .function = .{ .id = 2, .name = "Tool.Entry__Point__run__all__2", .struct_name = "Tool.Entry__Point", .local_name = "run__all__2", .source_name = "run_all", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_module = "Tool.Entry__Point",
+            .zap_struct = "Tool.Entry_Point",
+        },
+        .{
+            .mangled = "run__script__0",
+            .function = .{ .id = 3, .name = "run__script__0", .local_name = "run__script__0", .source_name = "run_script", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_module = null,
+            .zap_struct = null,
+        },
+    };
+
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    for (cases) |case| try driver.recordSymbolMapping(case.mangled, case.function);
+    const encoded = (try driver.encodeSymbolTable()) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(encoded);
+    const reader = try zap_symbol_table.Reader.init(encoded);
+    for (cases) |case| {
+        const view = reader.findByMangled(case.mangled) orelse return error.TestUnexpectedResult;
+        if (case.zap_module) |zap_module| {
+            try std.testing.expectEqualStrings(zap_module, view.zap_module orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(view.zap_module == null);
+        }
+        if (case.zap_struct) |zap_struct| {
+            try std.testing.expectEqualStrings(zap_struct, view.zap_struct orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(view.zap_struct == null);
+        }
     }
 }
 

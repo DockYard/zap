@@ -59,14 +59,14 @@ test "ZSYM format constants match between canonical table and runtime decoder" {
     try std.testing.expect(std.mem.indexOf(u8, canonical, ".{ 'Z', 'S', 'Y', 'M' }") != null);
     try std.testing.expect(std.mem.indexOf(u8, runtime, ".{ 'Z', 'S', 'Y', 'M' }") != null);
 
-    // Format version 1 on both sides.
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "format_version: u32 = 1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_FORMAT_VERSION: u32 = 1") != null);
+    // Format version 2 on both sides.
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "format_version: u32 = 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_FORMAT_VERSION: u32 = 2") != null);
 
-    // Packed entry width: seven u32 fields. Canonical computes it as
-    // `@sizeOf(u32) * 7`; runtime mirrors `@sizeOf(u32) * 7`.
-    try std.testing.expect(std.mem.indexOf(u8, canonical, "@sizeOf(u32) * 7") != null);
-    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 7") != null);
+    // Packed entry width: nine u32 fields. Canonical computes it as
+    // `@sizeOf(u32) * 9`; runtime mirrors `@sizeOf(u32) * 9`.
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "packed_entry_size: usize = @sizeOf(u32) * 9") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "ZSYM_PACKED_ENTRY_SIZE: usize = @sizeOf(u32) * 9") != null);
 
     // Header size: magic + three u32s on both sides.
     try std.testing.expect(std.mem.indexOf(u8, canonical, "magic.len + @sizeOf(u32) * 3") != null);

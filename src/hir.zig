@@ -146,6 +146,15 @@ pub const FunctionGroup = struct {
     /// symbol sidecar print. `name` stays the derived name, which the group's
     /// native symbol is packed from. Null for a group named by its source.
     source_name: ?ast.StringId = null,
+    /// The struct that declares the origin group of a group the
+    /// monomorphizer derived from another group (the group `source_name`
+    /// names): `Mapper` for a specialization of `Mapper.pick_first`. The
+    /// monomorphizer places a cross-struct specialization in its calling
+    /// struct, which does not declare it, so crash traces and the symbol
+    /// sidecar print this struct, never the one holding the group. Null for
+    /// a group named by its source, and for one derived from a top-level
+    /// function.
+    source_struct: ?ast.StructName = null,
 };
 
 pub const Capture = struct {

@@ -1009,6 +1009,16 @@ pub const Function = struct {
     /// here. Empty only for a function built outside the IR builder, which has
     /// no Zap source identity.
     source_name: []const u8 = "",
+    /// The packed symbol prefix (the `struct_name` encoding) of the struct
+    /// that declares the function this one was derived from, set for a
+    /// function lowered from a monomorphizer-derived group whose origin a
+    /// struct declares (`hir.FunctionGroup.source_struct`). The
+    /// monomorphizer places a cross-struct specialization in its calling
+    /// struct, so `struct_name` is the module it is emitted in (`UseSite`)
+    /// while this names its declaring struct (`Mapper`). Null: the struct
+    /// it is emitted in declares it. Read through
+    /// `declaringStructSourceName`.
+    declaring_struct_name: ?[]const u8 = null,
     scope_id: scope_mod.ScopeId,
     arity: u32,
     params: []const Param,
@@ -1124,6 +1134,23 @@ pub const Function = struct {
         const struct_prefix = self.struct_name orelse return null;
         return try ast.structSourceNameFromSymbolPrefix(allocator, struct_prefix);
     }
+
+    /// The source name (`Mapper`, `Tool.Entry_Point`) of the struct that
+    /// declares this function, or null for a top-level function: what a
+    /// crash trace and the symbol sidecar print beside `source_name`.
+    /// That is `declaring_struct_name` for a cross-struct specialization,
+    /// which is emitted in its caller, else the struct it is emitted in
+    /// (`structSourceName`). Both hold packed symbol prefixes and decode
+    /// through `ast.structSourceNameFromSymbolPrefix`. Returns the prefix
+    /// itself when it holds no underscore; otherwise the caller owns the
+    /// result.
+    pub fn declaringStructSourceName(
+        self: Function,
+        allocator: std.mem.Allocator,
+    ) (std.mem.Allocator.Error || error{InvalidStructSymbolPrefix})!?[]const u8 {
+        const declaring_prefix = self.declaring_struct_name orelse return self.structSourceName(allocator);
+        return try ast.structSourceNameFromSymbolPrefix(allocator, declaring_prefix);
+    }
 };
 
 fn cloneFunction(allocator: std.mem.Allocator, function: Function) CloneError!Function {
@@ -1138,6 +1165,7 @@ fn cloneFunction(allocator: std.mem.Allocator, function: Function) CloneError!Fu
         .struct_name = try cloneOptionalBytes(allocator, function.struct_name),
         .local_name = try cloneBytes(allocator, function.local_name),
         .source_name = try cloneBytes(allocator, function.source_name),
+        .declaring_struct_name = try cloneOptionalBytes(allocator, function.declaring_struct_name),
         .scope_id = function.scope_id,
         .arity = function.arity,
         .params = try cloneParams(allocator, function.params),
@@ -8694,6 +8722,7 @@ pub const IrBuilder = struct {
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
             .source_name = self.groupSourceName(group),
+            .declaring_struct_name = try self.groupDeclaringStructPrefix(group),
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params_typed,
@@ -9088,6 +9117,7 @@ pub const IrBuilder = struct {
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
             .source_name = self.groupSourceName(group),
+            .declaring_struct_name = try self.groupDeclaringStructPrefix(group),
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params,
@@ -9239,6 +9269,7 @@ pub const IrBuilder = struct {
                 .struct_name = self.current_struct_prefix,
                 .local_name = try_local_name,
                 .source_name = self.groupSourceName(group),
+                .declaring_struct_name = try self.groupDeclaringStructPrefix(group),
                 .scope_id = group.scope_id,
                 .arity = group.arity,
                 // P3-J2: the __try variant of a model specialization must be
@@ -21807,11 +21838,11 @@ pub const IrBuilder = struct {
         return self.groupSymbolName(group, clause_index, null);
     }
 
-    /// The name `group` is declared under, unmangled (`blow_up`, `<>`): the
-    /// function name every symbol of the group packs (`groupSymbolName`) and
-    /// the `Function.source_name` of every function the group lowers to.
     /// The text of the interned group name `name`; "anonymous" for an id
-    /// outside the interner.
+    /// outside the interner. Given a group's `name`, this is the function
+    /// name every symbol of the group packs (`groupSymbolName`); given its
+    /// source name, the `Function.source_name` of every function the group
+    /// lowers to (`groupSourceName`).
     fn groupNameText(self: *const IrBuilder, name: ast.StringId) []const u8 {
         return if (name < self.interner.strings.items.len)
             self.interner.get(name)
@@ -21824,6 +21855,15 @@ pub const IrBuilder = struct {
     /// memory-model clone (`hir.FunctionGroup.source_name`), else its own.
     fn groupSourceName(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) []const u8 {
         return self.groupNameText(group.source_name orelse group.name);
+    }
+
+    /// The packed symbol prefix of the struct that declares `group`'s
+    /// origin (`hir.FunctionGroup.source_struct`), the
+    /// `Function.declaring_struct_name` of every function the group lowers
+    /// to; null for a group the struct holding it declares.
+    fn groupDeclaringStructPrefix(self: *IrBuilder, group: *const hir_mod.FunctionGroup) std.mem.Allocator.Error!?[]const u8 {
+        const source_struct = group.source_struct orelse return null;
+        return try self.structNameToPrefix(source_struct);
     }
 
     /// `groupLocalSymbolName` qualified by the struct the group is emitted in
@@ -28129,11 +28169,14 @@ test "module-naming: a boxed parametric target of a dotted struct names its defi
     }
 }
 
-test "sidecar-names: a monomorphized specialization carries its generic group's source name" {
+test "sidecar-names: a monomorphized specialization carries its generic group's source name and declaring struct" {
     // A specialization is named by its mangled specialization name so its
     // symbol is distinct, but its source identity is the generic function's:
     // a crash trace through `Mapper.pick_first` at `i64` must print
-    // `pick_first`, not `Mapper_pick_first__i64`.
+    // `Mapper.pick_first`, not `Mapper_pick_first__i64`. The specialization
+    // is emitted in its calling struct (`UseSite`), which does not declare
+    // `pick_first`, so the struct it prints is its declaring struct
+    // (`Mapper`), kept apart from the struct it is emitted in.
     const source =
         \\pub struct Mapper {
         \\  pub fn pick_first(value :: element, _other :: element) -> element { value }
@@ -28154,8 +28197,46 @@ test "sidecar-names: a monomorphized specialization carries its generic group's 
     var specialization_found = false;
     for (program.functions) |function| {
         if (std.mem.indexOf(u8, function.name, "pick") == null) continue;
-        if (std.mem.indexOf(u8, function.name, "i64") != null) specialization_found = true;
+        if (std.mem.indexOf(u8, function.name, "i64") != null) {
+            specialization_found = true;
+            try std.testing.expectEqualStrings("UseSite", function.struct_name orelse return error.TestUnexpectedResult);
+        }
         try std.testing.expectEqualStrings("pick_first", function.source_name);
+        const declaring_struct = (try function.declaringStructSourceName(alloc)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("Mapper", declaring_struct);
+    }
+    try std.testing.expect(specialization_found);
+}
+
+test "sidecar-names: a cross-struct specialization prints its underscored dotted declaring struct as written" {
+    // The declaring struct decodes through the one struct-name encoding's
+    // inverse, so `Util.Pick_Mapper` prints as the source spells it, never
+    // as its packed prefix `Util.Pick__Mapper`.
+    const source =
+        \\pub struct Util.Pick_Mapper {
+        \\  pub fn pick_first(value :: element, _other :: element) -> element { value }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn use_int() -> i64 { Util.Pick_Mapper.pick_first(7, 8) }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var specialization_found = false;
+    for (program.functions) |function| {
+        if (std.mem.indexOf(u8, function.name, "pick") == null) continue;
+        if (std.mem.indexOf(u8, function.name, "i64") == null) continue;
+        specialization_found = true;
+        try std.testing.expectEqualStrings("UseSite", function.struct_name orelse return error.TestUnexpectedResult);
+        const declaring_struct = (try function.declaringStructSourceName(alloc)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("Util.Pick_Mapper", declaring_struct);
     }
     try std.testing.expect(specialization_found);
 }
