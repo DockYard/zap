@@ -12391,3 +12391,73 @@ fn expectAbnormalRootReportsAbnormalCategory() !void {
 test "root: an abnormally ended root yields a non-zero image status" {
     return expectAbnormalRootReportsAbnormalCategory();
 }
+
+// ---------------------------------------------------------------------------
+// P0-09 — traced-heap admission in the kernel (spec `p0-09-spec.md` §5.1,
+// §7.3 K8/K9; user decision Q1).
+//
+// A traced heap is sound only when every root class has a provider for the
+// process's execution context. Until CP3 publishes the running fiber's
+// segment, process fibers have no execution-stack provider, so the kernel
+// refuses every TRACED core: at registration (which runs at startup, before
+// user code) and when minting a process binding. The cells reach the CP2
+// surface through `@hasDecl` so they compile at the base and fail by
+// assertion there.
+// ---------------------------------------------------------------------------
+
+const p009_kernel_self = @This();
+
+/// A TRACED (`declared_caps` Axis A = `0b10`) core at core ABI 1.0, reusing
+/// `TestManagerCore`'s factory thunks so `init_total` observes every heap the
+/// kernel would create for it.
+const p009_traced_core = ZapMemoryManagerCoreV1{
+    .abi_major = 1,
+    .abi_minor = 0,
+    .size = @sizeOf(ZapMemoryManagerCoreV1),
+    .declared_caps = 0x4,
+    .init = TestManagerCore.initThunk,
+    .deinit = TestManagerCore.deinitThunk,
+    .allocate = TestManagerCore.allocateThunk,
+    .deallocate = TestManagerCore.deallocateThunk,
+    .get_capability_desc = TestManagerCore.nullCapabilityLookup,
+};
+
+fn p009RootClassesMissingStatus() ?i32 {
+    if (comptime @hasDecl(ZapProcStatus, "manager_root_classes_missing")) return ZapProcStatus.manager_root_classes_missing;
+    return null;
+}
+
+test "P0-09 admission: a TRACED core never gets a heap and its registration fails while process fibers have no execution-stack provider" {
+    const refused_status = p009RootClassesMissingStatus() orelse return error.TracedRootRefusalStatusAbsent;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    TestManagerCore.resetAccounting();
+
+    // Registration runs at startup, before user code: a refused slot stops the
+    // image there. Slot 0 (the manifest default) and a per-spawn slot alike.
+    try testing.expectEqual(refused_status, zap_proc_bind_manager(@ptrCast(&p009_traced_core)));
+    try testing.expectEqual(refused_status, zap_proc_register_manager(1, @ptrCast(&p009_traced_core)));
+
+    // Neither slot holds the core, so a spawn under it fails without a heap.
+    try testing.expectEqual(concurrency.Pid.invalid.toBits(), zap_proc_spawn_at(smokeReceiverEntry, null, 0));
+    try testing.expectEqual(concurrency.Pid.invalid.toBits(), zap_proc_spawn_at(smokeReceiverEntry, null, 1));
+
+    // The single binding mint point refuses the core too, before `init`.
+    try testing.expect(createProcessBinding(&p009_traced_core) == null);
+    try testing.expectEqual(@as(usize, 0), TestManagerCore.init_total.load(.monotonic));
+}
+
+test "P0-09 admission: the kernel's class set for process_fibers equals the canonical table" {
+    if (comptime !@hasDecl(p009_kernel_self, "traced_root_admission")) return error.KernelTracedRootClassSetAbsent;
+    const admission = p009_kernel_self.traced_root_admission;
+    // The kernel is built only for its supported targets (aarch64/x86_64 on
+    // darwin/linux). There the canonical `process_fibers` row provides the
+    // registers (the manager's spill), the image globals and the runtime
+    // roots, and no execution stack until CP3 lands the fiber publication.
+    const classes = admission.processFiberRootSupport(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi);
+    try testing.expect(!classes.contains(.execution_stack));
+    try testing.expect(classes.contains(.registers));
+    try testing.expect(classes.contains(.image_globals));
+    try testing.expect(classes.contains(.runtime_roots));
+    try testing.expect(!admission.tracedHeapAdmittedForProcessFibers(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi));
+}

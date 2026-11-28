@@ -35900,3 +35900,33 @@ test "BinaryHelpers.utf8Decode returns strict structured results from frame offs
         try std.testing.expectEqual(case.expected.codepoint, actual.codepoint);
     }
 }
+
+// ---------------------------------------------------------------------------
+// P0-09 — traced-heap admission at startup (spec `p0-09-spec.md` §5.1,
+// invariant I6; user decision Q1). Defense in depth behind the build-time
+// driver: a TRACED manifest manager whose execution model has no root
+// provider in this binary stops before user code. The cell reaches the CP2
+// surface through `@hasDecl` so it compiles at the base and fails there.
+// ---------------------------------------------------------------------------
+
+const p009_runtime_self = @This();
+
+test "P0-09 startup: a TRACED manifest without a root provider for its execution model stops before user code" {
+    if (comptime !@hasDecl(p009_runtime_self, "TracedRootAdmission")) return error.StartupTracedAdmissionAbsent;
+    const admission = p009_runtime_self.TracedRootAdmission;
+    const traced_caps: u64 = 0x4;
+    // Process fibers have no execution-stack provider until CP3.
+    const fiber_refusal = admission.manifestRefusal(traced_caps, .process_fibers) orelse
+        return error.TracedManifestAdmittedOnProcessFibers;
+    try std.testing.expect(std.mem.indexOf(u8, fiber_refusal, "execution_stack") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fiber_refusal, "concurrency on") != null);
+    // A non-TRACED manifest is never refused.
+    try std.testing.expect(admission.manifestRefusal(0x1, .process_fibers) == null);
+    try std.testing.expect(admission.manifestRefusal(0x0, .process_fibers) == null);
+    // The image thread on a darwin or linux libc host provides every class.
+    const host_has_image_providers = builtin.target.os.tag.isDarwin() or
+        (builtin.target.os.tag == .linux and (builtin.target.abi == .gnu or builtin.target.abi == .musl));
+    if (host_has_image_providers) {
+        try std.testing.expect(admission.manifestRefusal(traced_caps, .image_thread) == null);
+    }
+}

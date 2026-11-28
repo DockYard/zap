@@ -3640,6 +3640,184 @@ test "enforceManagerTargetSupport allows non-TRACED managers on windows" {
     try enforceManagerTargetSupport("Memory.Tracking", abi.CAPS_INDIVIDUAL_NO_REFCOUNT, options, &diag);
 }
 
+// ---------------------------------------------------------------------------
+// P0-09 — traced-heap admission (spec `p0-09-spec.md` §5.1, §7.4 D1/D3).
+//
+// A TRACED selection is admitted only for a tuple and execution model whose
+// every root class has a provider. Until CP3 publishes the fiber segment, no
+// tuple has an execution-stack provider under `process_fibers`, so every
+// TRACED selection with concurrency on is refused (user decision Q1).
+//
+// The cells reach the CP2 surface (`admitManagerSelection`,
+// `ResolveOptions.execution_model`, `abi.ExecutionModel`) through `@hasDecl`
+// and `@hasField`, so they compile at the base and fail by assertion there.
+// ---------------------------------------------------------------------------
+
+const driver_self = @This();
+
+const AdmissionExecutionModel = if (@hasDecl(abi, "ExecutionModel"))
+    abi.ExecutionModel
+else
+    enum { image_thread, process_fibers };
+
+fn admissionCellOptions(target: ?[]const u8, execution_model: AdmissionExecutionModel) ResolveOptions {
+    var options: ResolveOptions = .{ .adapter = null, .project_root = "/tmp", .zap_source_root = "/tmp", .cache_dir = "/tmp", .target = target };
+    if (comptime @hasField(ResolveOptions, "execution_model")) {
+        options.execution_model = execution_model;
+    }
+    return options;
+}
+
+fn admitSelectionUnderTest(
+    selected_type_name: []const u8,
+    declared_caps: u64,
+    options: ResolveOptions,
+    diag: *DriverDiagnostic,
+) ResolveError!void {
+    if (comptime @hasDecl(driver_self, "admitManagerSelection")) {
+        return driver_self.admitManagerSelection(selected_type_name, declared_caps, options, diag);
+    }
+    return enforceManagerTargetSupport(selected_type_name, declared_caps, options, diag);
+}
+
+/// One row of the admission table D1 pins: a fork-supported triple
+/// (`isSupportedTriple`, fork `src/zir_api.zig`), an execution model, and the
+/// root classes that have no provider there (empty = admitted).
+const AdmissionCase = struct {
+    triple: []const u8,
+    execution_model: AdmissionExecutionModel,
+    missing_classes: []const u8,
+};
+
+/// Every fork-supported triple under both execution models. Process fibers
+/// have no execution-stack provider until CP3, so every `process_fibers` row
+/// names it.
+const p009_admission_cases = [_]AdmissionCase{
+    .{ .triple = "x86_64-linux-gnu", .execution_model = .image_thread, .missing_classes = "" },
+    .{ .triple = "x86_64-linux-musl", .execution_model = .image_thread, .missing_classes = "" },
+    .{ .triple = "x86_64-linux-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-linux-gnu", .execution_model = .image_thread, .missing_classes = "" },
+    .{ .triple = "aarch64-linux-musl", .execution_model = .image_thread, .missing_classes = "" },
+    .{ .triple = "aarch64-linux-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "x86_64-macos-none", .execution_model = .image_thread, .missing_classes = "" },
+    .{ .triple = "aarch64-macos-none", .execution_model = .image_thread, .missing_classes = "" },
+    .{ .triple = "x86_64-windows-msvc", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "x86_64-windows-gnu", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-windows-msvc", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-windows-gnu", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "x86_64-freestanding-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-freestanding-none", .execution_model = .image_thread, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "wasm32-wasi-musl", .execution_model = .image_thread, .missing_classes = "execution_stack, registers, image_globals" },
+    .{ .triple = "wasm32-wasi-none", .execution_model = .image_thread, .missing_classes = "execution_stack, registers, image_globals" },
+    .{ .triple = "x86_64-linux-gnu", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
+    .{ .triple = "x86_64-linux-musl", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
+    .{ .triple = "x86_64-linux-none", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-linux-gnu", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
+    .{ .triple = "aarch64-linux-musl", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
+    .{ .triple = "aarch64-linux-none", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "x86_64-macos-none", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
+    .{ .triple = "aarch64-macos-none", .execution_model = .process_fibers, .missing_classes = "execution_stack" },
+    .{ .triple = "x86_64-windows-msvc", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "x86_64-windows-gnu", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-windows-msvc", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-windows-gnu", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "x86_64-freestanding-none", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "aarch64-freestanding-none", .execution_model = .process_fibers, .missing_classes = "execution_stack, image_globals" },
+    .{ .triple = "wasm32-wasi-musl", .execution_model = .process_fibers, .missing_classes = "execution_stack, registers, image_globals" },
+    .{ .triple = "wasm32-wasi-none", .execution_model = .process_fibers, .missing_classes = "execution_stack, registers, image_globals" },
+};
+
+fn concurrencyWordFor(execution_model: AdmissionExecutionModel) []const u8 {
+    return switch (execution_model) {
+        .image_thread => "off",
+        .process_fibers => "on",
+    };
+}
+
+/// The diagnostic D1 expects for a refused selection (spec §5.1): it names the
+/// selected manager, the triple, the execution model and the missing classes,
+/// and names no other manager.
+fn expectedAdmissionRefusal(
+    buffer: []u8,
+    selected_type_name: []const u8,
+    triple: []const u8,
+    execution_model: AdmissionExecutionModel,
+    missing_classes: []const u8,
+) []const u8 {
+    return std.fmt.bufPrint(
+        buffer,
+        "{s} cannot be selected for {s} with concurrency {s}: no root provider for {s}; select a manager whose reclamation model is not TRACED",
+        .{ selected_type_name, triple, concurrencyWordFor(execution_model), missing_classes },
+    ) catch unreachable;
+}
+
+test "P0-09 admission: TRACED is refused for every tuple missing a root class" {
+    for (p009_admission_cases) |case| {
+        var diag_buf = gateDiagBuf();
+        var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+        const options = admissionCellOptions(case.triple, case.execution_model);
+        const outcome = admitSelectionUnderTest("Custom.Traced", TRACED_CAPS, options, &diag);
+        if (case.missing_classes.len == 0) {
+            outcome catch |err| {
+                std.debug.print("P0-09 D1: {s} with concurrency {s} must admit TRACED, got {s}: {s}\n", .{
+                    case.triple, concurrencyWordFor(case.execution_model), @errorName(err), diag.text(),
+                });
+                return err;
+            };
+            continue;
+        }
+        outcome catch |err| {
+            var expected_buf: [512]u8 = undefined;
+            const expected = expectedAdmissionRefusal(&expected_buf, "Custom.Traced", case.triple, case.execution_model, case.missing_classes);
+            if (!std.mem.eql(u8, expected, diag.text())) {
+                std.debug.print("P0-09 D1: {s} with concurrency {s} ({s})\n  expected: {s}\n  actual:   {s}\n", .{
+                    case.triple, concurrencyWordFor(case.execution_model), @errorName(err), expected, diag.text(),
+                });
+                return error.AdmissionDiagnosticMismatch;
+            }
+            continue;
+        };
+        std.debug.print("P0-09 D1: {s} with concurrency {s} admitted TRACED; missing {s}\n", .{
+            case.triple, concurrencyWordFor(case.execution_model), case.missing_classes,
+        });
+        return error.TracedSelectionAdmittedWithoutRootProvider;
+    }
+}
+
+test "P0-09 admission: a non-TRACED selection is admitted on every tuple and execution model" {
+    const untraced_caps = [_]u64{ abi.CAPS_REFCOUNTED, abi.CAPS_BULK_OR_NEVER, abi.CAPS_INDIVIDUAL_NO_REFCOUNT };
+    for (p009_admission_cases) |case| {
+        for (untraced_caps) |declared_caps| {
+            var diag_buf = gateDiagBuf();
+            var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+            try admitSelectionUnderTest("Custom.Untraced", declared_caps, admissionCellOptions(case.triple, case.execution_model), &diag);
+        }
+    }
+}
+
+test "P0-09 admission: the native host is evaluated, not skipped" {
+    var host_triple_buf: [128]u8 = undefined;
+    const host_triple = try std.fmt.bufPrint(&host_triple_buf, "{s}-{s}-{s}", .{
+        @tagName(builtin.target.cpu.arch), @tagName(builtin.target.os.tag), @tagName(builtin.target.abi),
+    });
+    var host_case: ?AdmissionCase = null;
+    for (p009_admission_cases) |case| {
+        if (case.execution_model == .process_fibers and std.mem.eql(u8, case.triple, host_triple)) host_case = case;
+    }
+    const case = host_case orelse return error.SkipZigTest; // host outside the fork's supported set
+    var diag_buf = gateDiagBuf();
+    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+    const outcome = admitSelectionUnderTest("Custom.Traced", TRACED_CAPS, admissionCellOptions(null, .process_fibers), &diag);
+    outcome catch {
+        var expected_buf: [512]u8 = undefined;
+        const expected = expectedAdmissionRefusal(&expected_buf, "Custom.Traced", host_triple, .process_fibers, case.missing_classes);
+        try std.testing.expectEqualStrings(expected, diag.text());
+        return;
+    };
+    std.debug.print("P0-09 D3: the native host {s} with concurrency on admitted TRACED; missing {s}\n", .{ host_triple, case.missing_classes });
+    return error.NativeHostAdmissionSkipped;
+}
+
 test "assertExportsManagerSymbol rejects ELF object lacking the symbol" {
     // Strip the symbol-table sections from the synthesised ELF by
     // rewriting the manager symbol's strtab entry so the lookup fails.
