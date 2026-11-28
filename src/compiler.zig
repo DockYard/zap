@@ -15136,7 +15136,7 @@ fn makeP4J2CtfeFailingAttributeFixture(
     }});
     const functions = try allocator.dupe(ir.Function, &[_]ir.Function{.{
         .id = 0,
-        .name = "Foo__compute",
+        .name = "Foo__compute__0",
         .scope_id = 1,
         .arity = 0,
         .params = &.{},

@@ -11545,10 +11545,10 @@ test "evaluateComputedAttributes: call expression" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // Build an IR function: Foo__compute returns 42
+    // Build an IR function: Foo.compute/0 (IR symbol Foo__compute__0) returns 42
     const compute_fn = ir.Function{
         .id = 0,
-        .name = "Foo__compute",
+        .name = "Foo__compute__0",
         .scope_id = 1,
         .arity = 0,
         .params = &.{},
@@ -11631,7 +11631,7 @@ test "evaluateComputedAttributes: failing attribute records attribute context" {
 
     const compute_fn = ir.Function{
         .id = 0,
-        .name = "Foo__compute",
+        .name = "Foo__compute__0",
         .scope_id = 1,
         .arity = 0,
         .params = &.{},
@@ -11755,7 +11755,7 @@ test "evaluateComputedAttributes: call expression with computed args" {
 
     const compute_fn = ir.Function{
         .id = 0,
-        .name = "Foo__compute",
+        .name = "Foo__compute__1",
         .scope_id = 1,
         .arity = 1,
         .params = &.{.{ .name = "x", .type_expr = .i64 }},
