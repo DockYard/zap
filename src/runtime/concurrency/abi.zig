@@ -5403,8 +5403,10 @@ fn initializeRaiseState() void {
 
 /// Stash a raise into the current process's record: the raised box, and the
 /// origin trace (`trace_len` return addresses captured at the raise site,
-/// copied into a pooled buffer; no buffer when the pool is exhausted). The
-/// record must be empty (a second pending raise is a kernel invariant fault).
+/// copied into a pooled buffer). A capture with no frames takes no buffer; a
+/// capture the exhausted pool cannot keep is recorded as unavailable
+/// (`zap_proc_raise_trace_unavailable`). The record must be empty (a second
+/// pending raise is a kernel invariant fault).
 export fn zap_proc_raise_stash(
     box_data: ?*anyopaque,
     box_vtable: ?*const anyopaque,
@@ -5412,10 +5414,14 @@ export fn zap_proc_raise_stash(
     trace_len: usize,
 ) callconv(.c) void {
     const current = requireCurrentRaiseRecord();
-    const trace = if (trace_addresses) |addresses|
-        runtime_state.raise_trace_pool.acquireWith(addresses[0..trace_len])
-    else
-        null;
+    const trace: process_module.RaiseTrace = trace: {
+        // A capture with no frames has nothing to keep: take no buffer.
+        const addresses = trace_addresses orelse break :trace .absent;
+        if (trace_len == 0) break :trace .absent;
+        const buffer = runtime_state.raise_trace_pool.acquireWith(addresses[0..trace_len]) orelse
+            break :trace .unavailable;
+        break :trace .{ .buffered = buffer };
+    };
     current.record.stash(.{ .data_ptr = box_data, .vtable = box_vtable }, current.origin, trace);
 }
 
@@ -5449,6 +5455,15 @@ export fn zap_proc_raise_trace(out_addresses: *?[*]const usize) callconv(.c) usi
     if (view.len == 0) return 0;
     out_addresses.* = view.ptr;
     return view.len;
+}
+
+/// Whether the current process's pending raise captured an origin trace that
+/// the bounded trace pool had no buffer for: the report then says the trace is
+/// unavailable instead of omitting the section. Total — false when no raise is
+/// pending or no process is current — like `zap_proc_raise_trace`.
+export fn zap_proc_raise_trace_unavailable() callconv(.c) bool {
+    const current = currentRaiseRecord() orelse return false;
+    return current.record.traceUnavailable();
 }
 
 /// Blocking receive of the next SIGNAL message (raw J1 surface): extracts the
@@ -10422,21 +10437,7 @@ test "abi: dead-lettered region and flight publishes are forwarded to the dead-l
 // in the PCB, never in thread state, so it follows its process across yields
 // and core migrations and starts empty in every incarnation. The cells below
 // drive it through the C ABI the runtime uses (`zap_proc_raise_*`).
-//
-// A cell that needs a surface added by P0-01 CP2 reaches it through
-// `abi_self` and reports its absence as a failure, so every commit compiles
-// while the cell is red.
 // ---------------------------------------------------------------------------
-
-const abi_self = @This();
-
-/// Whether the CP2 raise-record ABI exists.
-fn raiseRecordSurfacePresent() bool {
-    return @hasDecl(abi_self, "zap_proc_raise_stash") and
-        @hasDecl(abi_self, "zap_proc_raise_take") and
-        @hasDecl(abi_self, "zap_proc_raise_pending") and
-        @hasDecl(abi_self, "zap_proc_raise_trace");
-}
 
 /// Distinct static markers standing in for raised `Error` boxes: the kernel
 /// never dereferences a box, so a record cell compares pointers only.
@@ -10460,7 +10461,7 @@ const RaiseIndependenceProbe = struct {
 
 fn raiseIndependenceFirstEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const probe: *RaiseIndependenceProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
     // Hand the core to the second process while this raise is pending: the
     // send wakes it, the park yields.
     const stashed: []const u8 = "stashed";
@@ -10468,9 +10469,9 @@ fn raiseIndependenceFirstEntry(process: *anyopaque, argument: ?*anyopaque) callc
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    probe.first_pending_after_resume = abi_self.zap_proc_raise_pending();
-    probe.first_taken_data = abi_self.zap_proc_raise_take().data_ptr;
-    probe.first_pending_after_take = abi_self.zap_proc_raise_pending();
+    probe.first_pending_after_resume = zap_proc_raise_pending();
+    probe.first_taken_data = zap_proc_raise_take().data_ptr;
+    probe.first_pending_after_take = zap_proc_raise_pending();
     zap_proc_envelope_free(process, envelope);
     probe.first_finished = true;
 }
@@ -10483,9 +10484,9 @@ fn raiseIndependenceSecondEntry(process: *anyopaque, argument: ?*anyopaque) call
     zap_proc_envelope_free(process, envelope);
     // The first process is parked with ITS raise pending; this process's
     // record must be empty.
-    probe.second_pending_on_entry = abi_self.zap_proc_raise_pending();
-    abi_self.zap_proc_raise_stash(&raise_cell_box_b_data, &raise_cell_box_b_vtable, null, 0);
-    probe.second_taken_data = abi_self.zap_proc_raise_take().data_ptr;
+    probe.second_pending_on_entry = zap_proc_raise_pending();
+    zap_proc_raise_stash(&raise_cell_box_b_data, &raise_cell_box_b_vtable, null, 0);
+    probe.second_taken_data = zap_proc_raise_take().data_ptr;
     const done: []const u8 = "done";
     std.debug.assert(zap_proc_send(process, probe.peer_pid_bits, done.ptr, done.len) == ZapProcStatus.ok);
     probe.second_finished = true;
@@ -10519,8 +10520,7 @@ fn expectRaiseRecordsIndependentAcrossYield() !void {
 }
 
 test "raise state: two processes on one core keep independent records across a yield" {
-    if (comptime raiseRecordSurfacePresent()) return expectRaiseRecordsIndependentAcrossYield();
-    return error.RaiseRecordNotInProcessState;
+    return expectRaiseRecordsIndependentAcrossYield();
 }
 
 // -- K4: migration ------------------------------------------------------------
@@ -10540,7 +10540,7 @@ const raise_migration_busy_peer_count: usize = 6;
 fn raiseMigrationRaiserEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     _ = process;
     const probe: *RaiseMigrationProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
     const starting_core = concurrency.Scheduler.currentThreadScheduler();
     var yields: usize = 0;
     while (yields < raise_migration_yield_limit) : (yields += 1) {
@@ -10550,8 +10550,8 @@ fn raiseMigrationRaiserEntry(process: *anyopaque, argument: ?*anyopaque) callcon
             break;
         }
     }
-    probe.pending_after_yields = abi_self.zap_proc_raise_pending();
-    probe.taken_data = abi_self.zap_proc_raise_take().data_ptr;
+    probe.pending_after_yields = zap_proc_raise_pending();
+    probe.taken_data = zap_proc_raise_take().data_ptr;
     probe.finished = true;
 }
 
@@ -10591,8 +10591,7 @@ fn expectRaiseRecordFollowsMigration() !void {
 }
 
 test "raise state: a record follows its process across a core migration" {
-    if (comptime raiseRecordSurfacePresent()) return expectRaiseRecordFollowsMigration();
-    return error.RaiseRecordNotInProcessState;
+    return expectRaiseRecordFollowsMigration();
 }
 
 // -- K5: recycle --------------------------------------------------------------
@@ -10606,10 +10605,10 @@ const RaiseRecycleProbe = struct {
 fn raiseRecycleAbandoningEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const probe: *RaiseRecycleProbe = @ptrCast(@alignCast(argument.?));
     probe.record_address = @intFromPtr(contextFromHandle(process).record);
-    probe.pending_on_entry = abi_self.zap_proc_raise_pending();
+    probe.pending_on_entry = zap_proc_raise_pending();
     // Exit with the raise still pending: the stash a process leaves behind
     // must never reach the next incarnation of its record.
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
     probe.finished = true;
 }
 
@@ -10634,8 +10633,7 @@ fn expectRecycledRecordStartsEmpty() !void {
 }
 
 test "raise state: a recycled PCB starts with an empty record" {
-    if (comptime raiseRecordSurfacePresent()) return expectRecycledRecordStartsEmpty();
-    return error.RaiseRecordNotInProcessState;
+    return expectRecycledRecordStartsEmpty();
 }
 
 // -- the blocking-phase publication (P0-01 CP2 `currentRaiseRecord`) ---------
@@ -10704,13 +10702,13 @@ const raise_cell_trace = [_]usize{ 0x1111, 0x2222, 0x3333 };
 fn raiseTraceTakingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     _ = process;
     const probe: *RaiseTraceProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
     probe.outstanding_after_stash = runtime_state.raise_trace_pool.outstandingCount();
     var trace_addresses: ?[*]const usize = null;
-    probe.trace_length = abi_self.zap_proc_raise_trace(&trace_addresses);
+    probe.trace_length = zap_proc_raise_trace(&trace_addresses);
     probe.trace_matches = trace_addresses != null and probe.trace_length == raise_cell_trace.len and
         std.mem.eql(usize, trace_addresses.?[0..probe.trace_length], &raise_cell_trace);
-    _ = abi_self.zap_proc_raise_take();
+    _ = zap_proc_raise_take();
     probe.outstanding_after_take = runtime_state.raise_trace_pool.outstandingCount();
     probe.finished = true;
 }
@@ -10718,7 +10716,7 @@ fn raiseTraceTakingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c
 fn raiseTraceAbandoningEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     _ = process;
     const probe: *RaiseTraceProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
     probe.outstanding_after_stash = runtime_state.raise_trace_pool.outstandingCount();
     probe.finished = true;
 }
@@ -10746,8 +10744,68 @@ fn expectRaiseTraceReleasedAtTakeAndTeardown() !void {
 }
 
 test "raise transport: the origin trace is released at take and at teardown" {
-    if (comptime raiseRecordSurfacePresent()) return expectRaiseTraceReleasedAtTakeAndTeardown();
-    return error.RaiseRecordNotInProcessState;
+    return expectRaiseTraceReleasedAtTakeAndTeardown();
+}
+
+// -- the trace pool at the edges: an empty capture and exhaustion -------------
+
+const RaiseTraceEdgeProbe = struct {
+    outstanding_after_empty_stash: usize = std.math.maxInt(usize),
+    unavailable_after_empty_stash: bool = true,
+    held_buffer_count: usize = 0,
+    unavailable_while_pending: bool = false,
+    trace_length_while_pending: usize = std.math.maxInt(usize),
+    unavailable_after_take: bool = true,
+    finished: bool = false,
+};
+
+fn raiseTraceEdgeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    const probe: *RaiseTraceEdgeProbe = @ptrCast(@alignCast(argument.?));
+    const pool = &runtime_state.raise_trace_pool;
+
+    // A raise whose capture recorded no frames needs no pooled buffer, and its
+    // trace is absent rather than unavailable.
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, 0);
+    probe.outstanding_after_empty_stash = pool.outstandingCount();
+    probe.unavailable_after_empty_stash = zap_proc_raise_trace_unavailable();
+    _ = zap_proc_raise_take();
+
+    // Fault injection: hold every buffer the bounded pool can hand out, so the
+    // next stash finds it exhausted.
+    var held_buffers: [process_module.RaiseTracePool.default_capacity]*process_module.RaiseTraceBuffer = undefined;
+    while (probe.held_buffer_count < held_buffers.len) {
+        held_buffers[probe.held_buffer_count] = pool.acquireWith(&.{}) orelse break;
+        probe.held_buffer_count += 1;
+    }
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    probe.unavailable_while_pending = zap_proc_raise_trace_unavailable();
+    var trace_addresses: ?[*]const usize = null;
+    probe.trace_length_while_pending = zap_proc_raise_trace(&trace_addresses);
+    _ = zap_proc_raise_take();
+    probe.unavailable_after_take = zap_proc_raise_trace_unavailable();
+    for (held_buffers[0..probe.held_buffer_count]) |buffer| pool.release(buffer);
+    probe.finished = true;
+}
+
+test "raise transport: an empty capture takes no trace buffer; an exhausted pool marks the trace unavailable" {
+    // One seeded core: the fault injection holds the shared pool's buffers.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0101_0009, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = RaiseTraceEdgeProbe{};
+    try testing.expect(zap_proc_spawn(raiseTraceEdgeEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(@as(usize, 0), probe.outstanding_after_empty_stash);
+    try testing.expect(!probe.unavailable_after_empty_stash);
+    try testing.expectEqual(process_module.RaiseTracePool.default_capacity, probe.held_buffer_count);
+    try testing.expect(probe.unavailable_while_pending);
+    try testing.expectEqual(@as(usize, 0), probe.trace_length_while_pending);
+    try testing.expect(!probe.unavailable_after_take);
+    try testing.expectEqual(@as(usize, 0), runtime_state.raise_trace_pool.outstandingCount());
 }
 
 // -- K6: envelope custody (ABI §10.7 duty) ------------------------------------
@@ -10778,13 +10836,7 @@ fn heldEnvelopeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callcon
     probe.holding = true;
     switch (probe.exit_shape) {
         .self_exit => zap_proc_exit(process),
-        .faulted => {
-            if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) {
-                abi_self.zap_proc_fault_exit(process, raise_cell_fault_reason_term);
-            } else {
-                zap_proc_exit(process);
-            }
-        },
+        .faulted => zap_proc_fault_exit(process, raise_cell_fault_reason_term),
         .killed => {
             const holding: []const u8 = "holding";
             std.debug.assert(zap_proc_send(process, probe.killer_pid_bits, holding.ptr, holding.len) == ZapProcStatus.ok);
@@ -10856,8 +10908,7 @@ fn expectHeldFlightReclaimedOnFault() !void {
 }
 
 test "teardown: an envelope held mid-decode is reclaimed when the process faults (flight hook)" {
-    if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) return expectHeldFlightReclaimedOnFault();
-    return error.FaultExitAbsent;
+    return expectHeldFlightReclaimedOnFault();
 }
 
 /// K6 region variant: the held envelope carries a REGION, so the reclaim runs
@@ -11018,7 +11069,7 @@ fn faultingChildEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) v
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     zap_proc_envelope_free(process, envelope);
-    abi_self.zap_proc_fault_exit(process, raise_cell_fault_reason_term);
+    zap_proc_fault_exit(process, raise_cell_fault_reason_term);
 }
 
 fn faultSiblingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
@@ -11082,8 +11133,7 @@ fn expectFaultedProcessExitsAbnormallyAlone() !void {
 }
 
 test "teardown: a faulted process exits abnormally; links and monitors fire once; siblings run" {
-    if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) return expectFaultedProcessExitsAbnormallyAlone();
-    return error.FaultExitAbsent;
+    return expectFaultedProcessExitsAbnormallyAlone();
 }
 
 // -- K8: the root exit category (T8) ------------------------------------------
@@ -11113,15 +11163,14 @@ fn expectAbnormalRootReportsAbnormalCategory() !void {
     // A root that returns normally reports the normal category.
     const normal_root_bits = zap_proc_spawn(immediateExitEntry, null);
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(normal_root_bits));
-    try testing.expectEqual(abi_self.ZapRootExitCategory.normal, abi_self.zap_proc_root_exit_category());
+    try testing.expectEqual(ZapRootExitCategory.normal, zap_proc_root_exit_category());
 
     // A root killed by a linked child's abnormal exit reports abnormal.
     const killed_root_bits = zap_proc_spawn(signalKilledRootEntry, null);
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(killed_root_bits));
-    try testing.expectEqual(abi_self.ZapRootExitCategory.abnormal, abi_self.zap_proc_root_exit_category());
+    try testing.expectEqual(ZapRootExitCategory.abnormal, zap_proc_root_exit_category());
 }
 
 test "root: an abnormally ended root yields a non-zero image status" {
-    if (comptime @hasDecl(abi_self, "zap_proc_root_exit_category")) return expectAbnormalRootReportsAbnormalCategory();
-    return error.RootExitCategoryNotSurfaced;
+    return expectAbnormalRootReportsAbnormalCategory();
 }

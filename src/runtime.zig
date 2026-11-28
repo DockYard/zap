@@ -1822,7 +1822,17 @@ const ProcessRaiseRecord = struct {
         const start = addresses orelse return &.{};
         return start[0..length];
     }
+
+    /// Whether the pending raise captured an origin trace the kernel's bounded
+    /// trace pool could not keep. Total, like `traceView`.
+    fn traceUnavailable() bool {
+        return ZapConcurrencyKernel.zap_proc_raise_trace_unavailable();
+    }
 };
+
+/// The `error return trace:` section body for a raise whose origin trace the
+/// kernel's bounded trace pool had no buffer for (`traceUnavailable`).
+const error_return_trace_unavailable_text = "(unavailable: the trace pool was exhausted when this error was raised)";
 
 /// The image's record when the concurrency runtime is compiled out: the image
 /// is the one process, so its one record is image state owned by the driver
@@ -1869,6 +1879,11 @@ const ImageRaiseRecord = struct {
     fn traceView() []const usize {
         if (!is_pending) return &.{};
         return trace.addresses[0..trace.len];
+    }
+
+    /// Never: the image record keeps its trace inline, so no pool can run out.
+    fn traceUnavailable() bool {
+        return false;
     }
 };
 
@@ -4405,6 +4420,7 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_raise_pending() callconv(.c) bool;
     extern fn zap_proc_raise_peek() callconv(.c) ProtocolBox;
     extern fn zap_proc_raise_trace(out_addresses: *?[*]const usize) callconv(.c) usize;
+    extern fn zap_proc_raise_trace_unavailable() callconv(.c) bool;
     /// End the calling (non-root) process at a classified fault (CD-05).
     extern fn zap_proc_fault_exit(process: *anyopaque, reason_term: u64) callconv(.c) noreturn;
     extern fn zap_proc_spawn(entry: ProcEntry, argument: ?*anyopaque) callconv(.c) u64;
@@ -18017,9 +18033,14 @@ fn crashReportSourceLocation(loc: std.debug.SourceLocation) void {
 /// nothing unwound). Reuses `crashReportFrame` so an ERT frame and a backtrace
 /// frame render with the IDENTICAL symbol + `file:line` format — one visual
 /// language. Pure `write`(2); allocation-free; async-signal-safe.
+///
+/// When the raise captured an origin trace that the kernel's bounded trace
+/// pool could not keep, the section says so instead of disappearing, so a
+/// missing chain is never mistaken for a raise that had none (P0-01 spec §4.2).
 fn emitErrorReturnTraceSection() void {
     const origin_trace = RaiseRecordAccess.traceView();
-    if (origin_trace.len == 0) return;
+    const trace_unavailable = origin_trace.len == 0 and RaiseRecordAccess.traceUnavailable();
+    if (origin_trace.len == 0 and !trace_unavailable) return;
     if (crash_reporter_config.verbosity == .off) return;
 
     const color_on = crash_reporter_config.use_color;
@@ -18027,6 +18048,13 @@ fn emitErrorReturnTraceSection() void {
     posixWrite(STDERR_FD, RuntimeFormat.ert_section_header);
     if (color_on) posixWrite(STDERR_FD, RuntimeFormat.sgr_reset);
     posixWrite(STDERR_FD, "\n");
+
+    if (trace_unavailable) {
+        posixWrite(STDERR_FD, RuntimeFormat.frame_indent);
+        posixWrite(STDERR_FD, error_return_trace_unavailable_text);
+        posixWrite(STDERR_FD, "\n");
+        return;
+    }
 
     const max_shown: usize = switch (crash_reporter_config.verbosity) {
         .off => 0,

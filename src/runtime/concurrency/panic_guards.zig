@@ -253,13 +253,9 @@ test "raise transport: take refuses a record whose origin manager differs" {
 /// The four raise-record contract violations the K1, K2 and R1 guards pin.
 const RaiseRecordViolation = enum { double_stash, take_empty, take_foreign_pid, take_foreign_manager };
 
-/// Drive one raise-record contract violation on a standalone record. The
-/// record type arrives with P0-01 CP2; before that the scenario runs to
-/// completion and the trailing panic reports the guard as missing.
-fn runRaiseRecordScenario(violation: RaiseRecordViolation) void {
-    if (comptime @hasDecl(process_module, "RaiseRecord")) violateRaiseRecordContract(violation);
-}
-
+/// Drive one raise-record contract violation on a standalone record. Each
+/// violation must panic inside the record; if it returns, the trailing panic
+/// reports the guard as missing.
 fn violateRaiseRecordContract(violation: RaiseRecordViolation) void {
     var origin_manager_marker: u8 = 0;
     var other_manager_marker: u8 = 0;
@@ -271,16 +267,16 @@ fn violateRaiseRecordContract(violation: RaiseRecordViolation) void {
     var record: process_module.RaiseRecord = .empty;
     switch (violation) {
         .double_stash => {
-            record.stash(first_box, origin, null);
-            record.stash(second_box, origin, null);
+            record.stash(first_box, origin, .absent);
+            record.stash(second_box, origin, .absent);
         },
         .take_empty => _ = record.take(origin, null),
         .take_foreign_pid => {
-            record.stash(first_box, origin, null);
+            record.stash(first_box, origin, .absent);
             _ = record.take(.{ .pid_bits = 0x0202, .manager = origin.manager }, null);
         },
         .take_foreign_manager => {
-            record.stash(first_box, origin, null);
+            record.stash(first_box, origin, .absent);
             _ = record.take(.{ .pid_bits = origin.pid_bits, .manager = &other_manager_marker }, null);
         },
     }
@@ -618,10 +614,10 @@ fn runGuardScenario(scenario: GuardScenario) void {
         // P0-01 raise-record contracts (K1, K2, R1). A record is pending only
         // between the stash in the raising frame and the take in the catching
         // frame; anything else is a kernel bug that must never be absorbed.
-        .raise_record_double_stash => runRaiseRecordScenario(.double_stash),
-        .raise_record_take_empty => runRaiseRecordScenario(.take_empty),
-        .raise_record_take_foreign_pid => runRaiseRecordScenario(.take_foreign_pid),
-        .raise_record_take_foreign_manager => runRaiseRecordScenario(.take_foreign_manager),
+        .raise_record_double_stash => violateRaiseRecordContract(.double_stash),
+        .raise_record_take_empty => violateRaiseRecordContract(.take_empty),
+        .raise_record_take_foreign_pid => violateRaiseRecordContract(.take_foreign_pid),
+        .raise_record_take_foreign_manager => violateRaiseRecordContract(.take_foreign_manager),
     }
     @panic("panic-guard scenario ran to completion — the guard under test was removed");
 }
