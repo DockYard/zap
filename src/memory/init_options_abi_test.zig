@@ -29,6 +29,7 @@ const tracking_manager = @import("tracking/manager.zig");
 const leak_manager = @import("leak/manager.zig");
 const no_op_manager = @import("no_op/manager.zig");
 const active_manager_stub = @import("../zap_active_manager_stub.zig");
+const kernel_root_provider_abi = @import("../runtime/concurrency/root_provider_abi.zig");
 
 /// The options type a manager's `init` takes: the child of its
 /// `?*const ZapInitOptions` parameter.
@@ -101,6 +102,7 @@ fn expectSameRootProviderAbi(comptime label: []const u8, comptime InitOptions: t
 test "P0-09 init_options_abi_test.zig: every ZapInitOptions mirror keeps the v1.0 prefix" {
     try expectV1_0Prefix("src/memory/abi.zig", abi.ZapInitOptions);
     try expectV1_0Prefix("src/runtime.zig", runtime.AbiV1.ZapInitOptions);
+    try expectV1_0Prefix("src/runtime/concurrency/root_provider_abi.zig", kernel_root_provider_abi.ZapInitOptions);
     try expectV1_0Prefix("src/memory/gc/manager.zig", InitOptionsOf(gc_manager.init));
     try expectV1_0Prefix("src/memory/arc/manager.zig", InitOptionsOf(arc_manager.init));
     try expectV1_0Prefix("src/memory/orc/manager.zig", InitOptionsOf(orc_manager.init));
@@ -123,8 +125,7 @@ test "P0-09 init_options_abi_test.zig: every ZapInitOptions mirror keeps the v1.
 
 test "P0-09 init_options_abi_test.zig: the core ABI 1.2 mirrors match the canonical options and root-provider layout" {
     // Core ABI 1.2 (the root-provider contract) appends the provider to the
-    // options. Until it lands the canonical options are the v1.0 eight bytes.
-    if (comptime !@hasField(abi.ZapInitOptions, "root_provider")) return error.InitOptionsRootProviderAbsent;
+    // v1.0 options.
     const pointer_bytes = @sizeOf(*const anyopaque);
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(abi.ZapInitOptions, "root_provider"));
     try std.testing.expectEqual(8 + pointer_bytes, @offsetOf(abi.ZapInitOptions, "stress_collection_stride"));
@@ -133,5 +134,8 @@ test "P0-09 init_options_abi_test.zig: the core ABI 1.2 mirrors match the canoni
     try std.testing.expectEqual(@as(u32, 8), abi.INIT_OPTIONS_SIZE_V1_0);
 
     try expectSameRootProviderAbi("src/runtime.zig", runtime.AbiV1.ZapInitOptions);
+    try expectSameRootProviderAbi("src/runtime/concurrency/root_provider_abi.zig", kernel_root_provider_abi.ZapInitOptions);
     try expectSameRootProviderAbi("src/memory/gc/manager.zig", InitOptionsOf(gc_manager.init));
+    try std.testing.expectEqual(abi.ROOT_PROVIDER_V1_VERSION, runtime.AbiV1.ROOT_PROVIDER_V1_VERSION);
+    try std.testing.expectEqual(abi.ROOT_PROVIDER_V1_VERSION, kernel_root_provider_abi.root_provider_version);
 }

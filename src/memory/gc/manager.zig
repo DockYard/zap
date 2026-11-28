@@ -130,9 +130,45 @@ const ZapMemoryManagerMetaV1 = extern struct {
     reserved: u32,
 };
 
+/// `ZapInitOptions` at core ABI 1.2 (`src/memory/abi.zig`; spec §4.1). The
+/// root-provider types below mirror spec §4.8. Memory.GC consumes the
+/// provider from P0-09 CP4 on; until then `gcInit` reads none of these
+/// fields. `src/memory/init_options_abi_test.zig` pins the layouts.
 const ZapInitOptions = extern struct {
     size: u32,
     reserved: u32,
+    root_provider: ?*const ZapRootProviderV1,
+    stress_collection_stride: u32,
+    _reserved_tail: u32,
+};
+
+const ZapRootRangeV1 = extern struct {
+    low: usize,
+    high: usize,
+};
+
+const ZapRootSetV1 = extern struct {
+    size: u32,
+    provided: u32,
+    execution_stack: ZapRootRangeV1,
+    image_globals: [*]const ZapRootRangeV1,
+    image_global_count: usize,
+    runtime_roots: [*]const ZapRootRangeV1,
+    runtime_root_count: usize,
+};
+
+const ZapRootRefusal = enum(u32) {
+    foreign_execution_context = 1,
+    stack_pointer_outside_segment = 2,
+    root_class_unavailable = 3,
+};
+
+const ZapRootProviderV1 = extern struct {
+    size: u32,
+    version: u16,
+    _reserved: u16,
+    resolve_roots: *const fn (manager_context: *anyopaque, roots: *ZapRootSetV1) callconv(.c) void,
+    refuse: *const fn (manager_context: *anyopaque, reason: ZapRootRefusal) callconv(.c) noreturn,
 };
 
 const ZapCapabilityDescV1 = extern struct {
@@ -159,8 +195,11 @@ comptime {
     if (@sizeOf(ZapMemoryManagerMetaV1) != 32) @compileError(
         "gc: ZapMemoryManagerMetaV1 v1.0 must be exactly 32 bytes",
     );
-    if (@sizeOf(ZapInitOptions) != 8) @compileError(
-        "gc: ZapInitOptions v1.0 must be exactly 8 bytes",
+    if (@offsetOf(ZapInitOptions, "size") != 0 or @offsetOf(ZapInitOptions, "reserved") != 4) @compileError(
+        "gc: ZapInitOptions must keep its v1.0 prefix",
+    );
+    if (@offsetOf(ZapInitOptions, "root_provider") != 8) @compileError(
+        "gc: ZapInitOptions.root_provider must follow the v1.0 prefix",
     );
     // Vtable structs carry pointers; their layout checks are RELATIVE
     // to `PTR` (mirroring `src/memory/abi.zig`). On 64-bit (`PTR == 8`)

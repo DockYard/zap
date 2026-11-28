@@ -2316,11 +2316,73 @@ pub const AbiV1 = struct {
     pub const REFCOUNT_V1_SIZE_V1_2: u16 = @intCast(9 * PTR);
 
     /// Options passed to the manager's `init` entry point (spec
-    /// section 4.1). Evolves in place via the leading `size` field.
+    /// section 4.1). Evolves in place via the leading `size` field; core
+    /// ABI 1.2 (P0-09) appends the root provider. Mirrors
+    /// `src/memory/abi.zig`; `src/memory/init_options_abi_test.zig` pins
+    /// the two layouts.
     pub const ZapInitOptions = extern struct {
+        /// `@sizeOf` the options as the runtime built them.
         size: u32,
+        /// Reserved; 0.
         reserved: u32,
+        /// Core ABI 1.2: the runtime's root provider (`RootProvider`).
+        root_provider: ?*const ZapRootProviderV1,
+        /// Core ABI 1.2: collect at every n-th allocation; 0 = the manager's
+        /// normal policy.
+        stress_collection_stride: u32,
+        /// Reserved; 0.
+        _reserved_tail: u32,
     };
+
+    /// An exact address range `[low, high)` (spec §4.8).
+    pub const ZapRootRangeV1 = extern struct {
+        low: usize,
+        high: usize,
+
+        /// The empty range.
+        pub const empty: ZapRootRangeV1 = .{ .low = 0, .high = 0 };
+
+        /// Whether the range holds no address.
+        pub fn isEmpty(range: ZapRootRangeV1) bool {
+            return range.high <= range.low;
+        }
+
+        /// Whether `address` lies in `[low, high)`.
+        pub fn contains(range: ZapRootRangeV1, address: usize) bool {
+            return range.low <= address and address < range.high;
+        }
+    };
+
+    /// The root set a provider resolved for one collection (spec §4.8).
+    pub const ZapRootSetV1 = extern struct {
+        size: u32,
+        /// `TracedRootAdmission.RootClass` bits the provider filled.
+        provided: u32,
+        execution_stack: ZapRootRangeV1,
+        image_globals: [*]const ZapRootRangeV1,
+        image_global_count: usize,
+        runtime_roots: [*]const ZapRootRangeV1,
+        runtime_root_count: usize,
+    };
+
+    /// A provider-side refusal of a collection (spec §4.8).
+    pub const ZapRootRefusal = enum(u32) {
+        foreign_execution_context = 1,
+        stack_pointer_outside_segment = 2,
+        root_class_unavailable = 3,
+    };
+
+    /// The root provider the runtime passes in `ZapInitOptions` (spec §4.8).
+    pub const ZapRootProviderV1 = extern struct {
+        size: u32,
+        version: u16,
+        _reserved: u16,
+        resolve_roots: *const fn (manager_context: *anyopaque, roots: *ZapRootSetV1) callconv(.c) void,
+        refuse: *const fn (manager_context: *anyopaque, reason: ZapRootRefusal) callconv(.c) noreturn,
+    };
+
+    /// The `ZapRootProviderV1.version` this runtime implements.
+    pub const ROOT_PROVIDER_V1_VERSION: u16 = 1;
 
     /// Capability descriptor record (spec section 3.6). Embedded in
     /// the manager's `.zapmem` metadata block; also returned from
@@ -2389,8 +2451,8 @@ pub const AbiV1 = struct {
     // Both `@sizeOf` and per-field `@offsetOf` are checked so a field
     // reorder (which preserves total size) cannot silently drift.
     comptime {
-        if (@sizeOf(ZapInitOptions) != 8) @compileError(
-            "runtime.AbiV1: ZapInitOptions v1.0 must be exactly 8 bytes",
+        if (@offsetOf(ZapInitOptions, "root_provider") != 8) @compileError(
+            "runtime.AbiV1: ZapInitOptions.root_provider must follow the v1.0 prefix",
         );
         if (@offsetOf(ZapInitOptions, "size") != 0) @compileError(
             "runtime.AbiV1: ZapInitOptions.size must be at offset 0",
