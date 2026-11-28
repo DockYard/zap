@@ -3023,7 +3023,10 @@ pub const SocketStream = struct {
     /// `close_notify` uses it: the close funnels run on a scheduler core (an
     /// explicit close inline, a teardown sweep), so however full the peer
     /// leaves its receive window, the alert either leaves at once or is given
-    /// up.
+    /// up. POLL-LESS TARGETS (Windows/wasi): there is no readiness check, so a
+    /// fill or drain is the fork's blocking `netRead`/`netWrite` and CAN wait
+    /// — a close facing a full send buffer there blocks until the peer makes
+    /// room (the same documented no-op timeout as `waitReadable`'s).
     pub fn rearmWithoutWaiting(self: *SocketStream) void {
         self.deadline_ms = 0;
         self.kill_flag = null;
@@ -4066,7 +4069,9 @@ fn breakWriteHalf(session: *TlsSession) SendOutcome {
 /// WAITING (`rearmWithoutWaiting`): this runs on a scheduler core, so a peer
 /// that leaves no room in its receive window can never stall it (the alert is
 /// then given up), and the possibly-dangling kill flag of an earlier operation
-/// is never read. Then the key material is scrubbed and the box freed
+/// is never read (on the poll-less Windows/wasi targets the push is a blocking
+/// write and can wait — see `rearmWithoutWaiting`). Then the key material is
+/// scrubbed and the box freed
 /// (`TlsSession.deinit` → `secureZero` + free). Called EXACTLY ONCE per
 /// session because the fd is closed exactly once (the single-owner
 /// invariant), so the session is freed exactly once.
@@ -4128,11 +4133,21 @@ pub fn closeSocketWithTlsState(fd: Fd, tls_state: SocketTlsState) void {
 // + per-quantum kill-flag discipline — then binds the established `.server`
 // session to its handle and drops the reference.
 //
-// SECURITY: the long-lived private key lives ONLY in the shared
+// SECURITY: the long-lived private key is KEPT only in the shared
 // `TlsServerConfig` and is NEVER copied into a session — a `TlsSession` holds
 // only the ephemeral/derived secrets (scrubbed by `zeroizeSecrets`) — nor into
 // the handshake's `tls.Server.Options`, which holds it by reference
-// (`tlsServerHandshake`). The
+// (`tlsServerHandshake`). Using it still puts transient copies on the stack
+// of whoever runs the code: the on-core PEM parse at `Tls.listen` /
+// `Tls.upgrade_server` (the fork scrubs its own buffers — the decoded DER, the
+// scalar, the key-pair locals — but `std.crypto`'s key derivation copies the
+// scalar into its own frames), and the handshake's signing (the fork scrubs
+// the RSA blinding inverse's `d` and `e*d - 2`; `std.crypto`'s ECDSA signer
+// copies the secret key into its frames). Under the M:N runtime the process
+// discards its dead stack after each of those calls
+// (`Scheduler.ProcessContext.discardDeadStack`), which zeroes every dead byte
+// below its stack pointer; the gate-OFF runtime runs them on the program's own
+// thread stack, which nothing scrubs. The
 // config is reference counted (`tlsServerConfigRetain`/`Release`, the rustls
 // `Arc<ServerConfig>` shape) and scrubs the private key when its LAST
 // reference drops — never while a listener or a pending connection still
@@ -7370,6 +7385,33 @@ test "socket_io/tls: a send that fails after part of its ciphertext left breaks 
     // Nor may the close: a close_notify after a cut record is one more corrupt
     // record, so the session is scrubbed and freed without one.
     tlsFreeSession(pair.server_session);
+    try testing.expectEqual(@as(usize, 0), drainReceivedBytesForTest(pair.client_fd));
+}
+
+test "socket_io/tls: a send that failed before any of its ciphertext left is never delivered later — a retry fails instead of putting the payload on the wire twice" {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
+    const pair = try establishTlsPairForTest();
+    defer closeFd(pair.client_fd);
+    defer tlsFreeSession(pair.client_session);
+    defer closeFd(pair.server_fd);
+    defer tlsFreeSession(pair.server_session);
+
+    // The server's send direction is already full of raw filler the client
+    // has not read, so this send times out with NOTHING of it on the wire —
+    // and reports `bytes_sent == 0`, which `Socket.send/3` tells a caller is
+    // safe to retry.
+    fillSendBufferForTest(pair.server_fd);
+    const payload = "pay me exactly once";
+    const failed_send = tlsSend(pair.server_session, payload, 100, null);
+    try testing.expectEqual(Reason.timed_out, failed_send.reason);
+    try testing.expectEqual(@as(usize, 0), failed_send.bytes_sent);
+    _ = drainReceivedBytesForTest(pair.client_fd);
+
+    // The caller retries. The plaintext the failed send reported as unsent
+    // must not reach the peer behind the caller's back (the peer would decode
+    // the payload twice): the retry fails, and nothing leaves.
+    const retried_send = tlsSend(pair.server_session, payload, 1000, null);
+    try testing.expectEqual(Reason.timed_out, retried_send.reason);
     try testing.expectEqual(@as(usize, 0), drainReceivedBytesForTest(pair.client_fd));
 }
 

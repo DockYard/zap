@@ -68,7 +68,9 @@
   sending side for good: every later `send` fails with that same reason
   without writing a byte, and `Socket.close` then ends the connection without
   a `close_notify` (the peer sees a truncated close, never a corrupt stream).
-  `recv` keeps working. Close the connection after a failed send.
+  `recv` keeps working. Close the connection after a failed send. Even on a
+  healthy connection the close's `close_notify` is best effort: it is dropped
+  when the peer has left no room in the send buffer (see `Socket.close`).
 
   ## Mandatory verification (the default, no opt-out on the default path)
 

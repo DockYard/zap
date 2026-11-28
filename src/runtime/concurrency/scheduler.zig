@@ -832,6 +832,21 @@ fn discardDeadStackOf(record: *ProcessRecord) u64 {
     return stack_pool_module.discardBelowStackPointer(record.pcb.fiber.stack, saved.stack_pointer);
 }
 
+/// How many bytes below its caller's frame `zeroStackBelowCaller` overwrites:
+/// more than the yield path's own frames plus the 128-byte red zone below the
+/// saved stack pointer, and under one probe stride so the frame needs no
+/// probe of its own.
+const zeroed_bytes_below_caller: usize = 2048;
+
+/// Zero `zeroed_bytes_below_caller` bytes of the calling fiber's stack just
+/// below the caller's frame (this function's own frame IS that span): the
+/// bytes `ProcessContext.discardDeadStack`'s yield is about to occupy, among
+/// them the red zone the core's discard must leave untouched.
+noinline fn zeroStackBelowCaller() void {
+    var overwritten: [zeroed_bytes_below_caller]u8 = undefined;
+    std.crypto.secureZero(u8, &overwritten);
+}
+
 /// The cross-thread wake handshake state of a process (P4-J1). Under M:N a
 /// producer on any thread may deliver a message to a process that a
 /// (different) scheduler thread is simultaneously deciding to suspend; this
@@ -2398,15 +2413,17 @@ pub const ProcessContext = struct {
         return result;
     }
 
-    /// Discard this process's DEAD STACK — every committed page below its
-    /// current frame, less the cushion `stack_pool.discardBelowStackPointer`
-    /// keeps — after a deep call has returned. Probing commits every page a
-    /// deep call descends through, so without this an idle process keeps the
-    /// deepest call it ever made resident for its whole life, and the frames
-    /// of the call it just finished keep whatever they held: a TLS handshake
+    /// Discard this process's DEAD STACK after a deep or secret-bearing call
+    /// has returned: every committed page below its current frame, less the
+    /// cushion `stack_pool.discardBelowStackPointer` keeps mapped (whose dead
+    /// bytes it zeroes). Probing commits every page a deep call descends
+    /// through, so without this an idle process keeps the deepest call it
+    /// ever made resident for its whole life, and the frames of the call it
+    /// just finished keep whatever they held: a TLS handshake
     /// (`tls.Server.init`'s frame is ~544 KiB) leaves key-derived values from
-    /// `std.crypto`'s signing routines there. The discarded range reads back
-    /// as zero pages and recommits by fault on the next deep call.
+    /// `std.crypto`'s signing routines there, and a private-key parse
+    /// (`Tls.listen`) leaves copies of the key. The discarded range reads
+    /// back as zero pages and recommits by fault on the next deep call.
     ///
     /// The discard must run with no execution on this stack, so it is done by
     /// this process's CORE: the process yields `.discarding_dead_stack`, the
@@ -2417,6 +2434,12 @@ pub const ProcessContext = struct {
     /// operation. A kill that lands at the yield tears the process down before
     /// the discard, as at any other yield.
     pub fn discardDeadStack(context: *ProcessContext) void {
+        // The core keeps the red zone below the suspended fiber's stack
+        // pointer (a leaf may hold live spills there across the switch), so
+        // that one span would keep whatever the finished call left in it.
+        // Overwrite the area the yield's own frames and that red zone are
+        // about to occupy first.
+        zeroStackBelowCaller();
         context.record.yield_reason = .discarding_dead_stack;
         context.execution.yield();
     }

@@ -4448,6 +4448,12 @@ export fn zap_socket_tls_listen(
     alpn_len: usize,
 ) callconv(.c) u64 {
     const context = contextFromHandle(process);
+    // The key is parsed ON-CORE, on this process's stack, and the parse leaves
+    // copies of it in frames that are dead once it returns: discard them on
+    // every exit. Each exit has already put the config where teardown finds
+    // it (attached to the ledgered listener) or released it, so a kill at
+    // this yield leaks nothing.
+    defer context.discardDeadStack();
     // Parse + own the config FIRST, so a bad cert/key fails at listen time with
     // no fd allocated.
     const config_outcome = concurrency.socket_io.tlsServerConfigCreate(
@@ -4694,12 +4700,19 @@ export fn zap_socket_tls_server_upgrade(
     const handle = concurrency.SocketHandle.fromBits(handle_bits);
     if (runtime_state.socket_domain.kind(handle) != .plain) return socketConnectFailed(context, .invalid_argument);
     const fd = runtime_state.socket_domain.fd(handle) orelse return socketConnectFailed(context, .invalid_argument);
+    // The key is parsed ON-CORE, on this process's stack: whenever no
+    // handshake follows to discard the dead stack (`runPendingServerHandshake`
+    // does), discard it here before returning, so the parse's copies of the
+    // key do not outlive the call.
     const config_outcome = concurrency.socket_io.tlsServerConfigCreate(
         cert_ptr[0..cert_len],
         key_ptr[0..key_len],
         alpn_ptr[0..alpn_len],
     );
-    if (config_outcome.reason != .ok) return socketConnectFailed(context, config_outcome.reason);
+    if (config_outcome.reason != .ok) {
+        context.discardDeadStack();
+        return socketConnectFailed(context, config_outcome.reason);
+    }
     const config = config_outcome.config.?;
     // The handshake budget starts now, and from here every close path owns
     // the reference together with the socket.
@@ -4708,6 +4721,7 @@ export fn zap_socket_tls_server_upgrade(
         // An owned plaintext socket refusing the attach is a kernel invariant
         // breach (nothing parked since the kind check): drop the reference.
         concurrency.socket_io.tlsServerConfigRelease(config);
+        context.discardDeadStack();
         return socketConnectFailed(context, .other);
     }
     const session = switch (runPendingServerHandshake(context, fd, config, handshake_deadline_ms)) {
@@ -7061,16 +7075,43 @@ const fixture_private_key_scalar = [32]u8{
     0x9d, 0x8f, 0x9a, 0x1f, 0x59, 0x9f, 0x1e, 0xaa, 0x9a, 0x2e, 0xcb, 0xed, 0xc8, 0xfe, 0x1e, 0xb4,
 };
 
-/// How far below the measuring frame the dead-stack scan stops: room for the
-/// shallow frames the handshake's caller and the measurement itself still use
-/// (the scan must see dead stack only), far less than the handshake's depth.
+/// How far below the measuring frame the RESIDENCY check stops: the pages the
+/// discard keeps mapped (the SP page and a cushion page) plus the shallow
+/// frames the handshake's caller and the measurement itself still use — far
+/// less than the handshake's depth. The key scan needs no such margin: the
+/// discard zeroes the cushion's dead bytes too, so it searches right up to
+/// its own frame (`countKeyCopiesBelowOwnFrame`).
 const dead_stack_scan_margin: usize = 128 * 1024;
 
+/// Count the copies of the fixture key's secret scalar in the calling
+/// process's dead stack, from the bottom of its usable range up to just
+/// below this function's own (tiny) frame — every byte no live frame holds.
+/// The comparison is an explicit loop against the global scalar, calling
+/// nothing: a search routine's frame would sit inside the region being
+/// searched, and a Debug build's routine spills the needle into it, so the
+/// scan would find its own copy.
+noinline fn countKeyCopiesBelowOwnFrame(usable_start: usize) usize {
+    const own_frame_allowance: usize = 1024;
+    const region_end = @frameAddress() - own_frame_allowance;
+    if (region_end <= usable_start) return 0;
+    const region_start: [*]const u8 = @ptrFromInt(usable_start);
+    const region = region_start[0 .. region_end - usable_start];
+    const needle_length = fixture_private_key_scalar.len;
+    var copies: usize = 0;
+    var offset: usize = 0;
+    while (offset + needle_length <= region.len) : (offset += 1) {
+        var matched: usize = 0;
+        while (matched < needle_length and region[offset + matched] == fixture_private_key_scalar[matched]) : (matched += 1) {}
+        if (matched == needle_length) copies += 1;
+    }
+    return copies;
+}
+
 /// Measure the dead stack below the CALLING process's current frame, as the
-/// process itself sees it right after a handshake returned: first how much of
-/// it is resident (`mincore`, which faults nothing in), then how many copies
-/// of the fixture key's secret scalar it holds (the read faults untouched
-/// pages in as zero pages, so it runs second).
+/// process itself sees it right after a key operation returned: first how
+/// much of it is resident (`mincore`, which faults nothing in), then how many
+/// copies of the fixture key's secret scalar it holds (the read faults
+/// untouched pages in as zero pages, so it runs second).
 noinline fn measureDeadStackForTest(process: *anyopaque, probe: *HandshakeStackResidueProbe) void {
     const usable = contextFromHandle(process).record.pcb.fiber.stack.usable();
     const page = std.heap.pageSize();
@@ -7091,14 +7132,37 @@ noinline fn measureDeadStackForTest(process: *anyopaque, probe: *HandshakeStackR
     var resident_pages: usize = 0;
     for (residency[0..page_count]) |page_state| resident_pages += page_state & 1;
     probe.resident_bytes.store(resident_pages * page, .release);
+    probe.key_copies.store(countKeyCopiesBelowOwnFrame(usable_start), .release);
+}
 
-    var copies: usize = 0;
-    var search_from: usize = 0;
-    while (std.mem.indexOfPos(u8, region, search_from, &fixture_private_key_scalar)) |found| {
-        copies += 1;
-        search_from = found + 1;
-    }
-    probe.key_copies.store(copies, .release);
+/// The listener process: bind the fixture TLS listener — its private key is
+/// parsed on-core, on this process's stack — then measure the dead stack the
+/// parse left, and close.
+fn listenKeyResidueEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HandshakeStackResidueProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.handshake_status.store(0, .release);
+    measureDeadStackForTest(process, probe);
+    _ = zap_socket_close(process, listener_bits);
+}
+
+test "abi: Tls.listen's on-core key parse leaves no copy of the private key in its process's dead stack" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = HandshakeStackResidueProbe{};
+    const listener_bits = zap_proc_spawn(listenKeyResidueEntry, &probe);
+    try testing.expect(listener_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(@as(i32, 0), probe.handshake_status.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), probe.key_copies.load(.acquire));
 }
 
 /// The server process: bind the fixture TLS listener, accept one connection

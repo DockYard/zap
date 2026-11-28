@@ -627,17 +627,33 @@ pub fn decommitBelowStackPointer(stack: Stack, stack_pointer: usize) usize {
 /// `MADV_FREE_REUSABLE` leaves every byte readable (and resident) until the
 /// kernel happens to reclaim the page.
 ///
-/// The same range and the same contract as `decommitBelowStackPointer`: no
-/// execution may be on `stack` for the duration of the call, so the caller
-/// runs on another stack against a suspended fiber it exclusively owns (the
-/// scheduler's `.discarding_dead_stack` dispatch); the SP page and one
-/// cushion page below it survive. Returns the byte length discarded (0 for
-/// an empty or out-of-range request, or when the OS refused — see
-/// `discardRange`).
+/// The same contract as `decommitBelowStackPointer`: no execution may be on
+/// `stack` for the duration of the call, so the caller runs on another stack
+/// against a suspended fiber it exclusively owns (the scheduler's
+/// `.discarding_dead_stack` dispatch). The pages go from the same range — the
+/// SP page and one cushion page below it stay mapped and resident — but no
+/// dead byte survives in those two pages either: everything below the ABI red
+/// zone under `stack_pointer` (`stack_red_zone_bytes`) is zeroed, since a
+/// shallow call (a key parse) leaves all of its frames inside the cushion.
+/// Returns the byte length whose pages were discarded (0 for an empty or
+/// out-of-range request, or when the OS refused — see `discardRange`).
 pub fn discardBelowStackPointer(stack: Stack, stack_pointer: usize) usize {
     const dead = deadRangeBelowStackPointer(stack, stack_pointer) orelse return 0;
-    return if (discardRange(dead.start, dead.length)) dead.length else 0;
+    if (!discardRange(dead.start, dead.length)) return 0;
+    const live_floor = stack_pointer - stack_red_zone_bytes;
+    const cushion_start = dead.start + dead.length;
+    if (live_floor > cushion_start) {
+        const cushion_pointer: [*]u8 = @ptrFromInt(cushion_start);
+        std.crypto.secureZero(u8, cushion_pointer[0 .. live_floor - cushion_start]);
+    }
+    return dead.length;
 }
+
+/// The bytes directly below a suspended fiber's stack pointer that may still
+/// hold live data: the 128-byte red zone of the tier-1 ABIs (AArch64 Darwin,
+/// SysV x86-64), which a leaf function may use without moving SP. Nothing
+/// further below SP is live once the fiber is suspended.
+const stack_red_zone_bytes: usize = 128;
 
 /// A page-aligned range of a stack's usable bytes that holds no live frame.
 const DeadStackRange = struct {
@@ -1820,8 +1836,14 @@ test "discardBelowStackPointer: nothing below the keep boundary reads back or st
     // ... and none of their bytes reads back.
     for (usable_bytes[0..dead_length]) |byte| try testing.expectEqual(@as(u8, 0), byte);
 
-    // The cushion page, the SP page and every live frame above are intact.
-    var offset = dead_length;
+    // The cushion stays mapped, but its dead bytes — everything below the red
+    // zone under SP — are zeroed too: a shallow call's frames lie entirely
+    // inside it.
+    const live_floor_offset = synthetic_sp - stack_red_zone_bytes - usable_start;
+    for (usable_bytes[dead_length..live_floor_offset]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+
+    // The red zone and every live frame above are intact.
+    var offset = live_floor_offset;
     while (offset < usable_bytes.len) : (offset += 1) {
         try testing.expectEqual(@as(u8, @truncate(offset % 251)) + 1, usable_bytes[offset]);
     }
