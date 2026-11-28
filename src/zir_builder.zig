@@ -3330,10 +3330,10 @@ pub const ZirDriver = struct {
     /// `.borrowed` callee leaves the value itself still owned by the
     /// adapter (`freeAny`'s model-routed disposal).
     ///
-    /// Resolution mirrors the adapter's own callee reference: the impl
-    /// function is published in `impl_module` (parametric-target impls'
-    /// monomorphized methods) or the target's own module (concrete impls),
-    /// under `implMethodLocalSymbol`.
+    /// Resolution mirrors the adapter's own callee reference
+    /// (`emitVTableImplModuleRef`): the impl function is published in
+    /// `impl_module`, or for a parametric target's applied specialization
+    /// in its target's module, under `implMethodLocalSymbol`.
     /// Conventions are inferred program-wide before ZIR emission
     /// (`arc_param_convention.inferConventions`), so `self.program`'s
     /// function table carries the final answer. An unresolved symbol
@@ -3360,13 +3360,15 @@ pub const ZirDriver = struct {
     }
 
     /// Emit a reference to the module that publishes the impl's method
-    /// symbols: the impl's defining module for parametric-target impls,
-    /// the target's own module for concrete impls.
+    /// symbols: `impl_module`, imported verbatim because it names the
+    /// module exactly as this backend emitted it (a concrete impl's
+    /// target struct's packed prefix, a parametric-target impl's
+    /// defining module); a parametric target's applied specialization
+    /// (no `impl_module`) through its dot-sanitized target name.
     fn emitVTableImplModuleRef(self: *ZirDriver, inst_def: ir.ProtocolVTableInstanceDef) BuildError!u32 {
-        const module_name = inst_def.impl_module orelse inst_def.target_type_name;
         var module_buf: [256]u8 = undefined;
-        const sanitized = structToImportName(module_name, &module_buf);
-        const import_ref = zir_builder_emit_import(self.handle, sanitized.ptr, @intCast(sanitized.len));
+        const module_name = inst_def.impl_module orelse structToImportName(inst_def.target_type_name, &module_buf);
+        const import_ref = zir_builder_emit_import(self.handle, module_name.ptr, @intCast(module_name.len));
         if (import_ref == error_ref) return error.EmitFailed;
         return import_ref;
     }
@@ -3898,8 +3900,7 @@ pub const ZirDriver = struct {
             try self.emitImportAliasDecl("std", "std");
 
             if (inst_def.impl_module) |impl_module| {
-                var impl_module_buf: [256]u8 = undefined;
-                try self.emitImportAliasDecl("ImplMod", structToImportName(impl_module, &impl_module_buf));
+                try self.emitImportAliasDecl("ImplMod", impl_module);
             }
         }
 

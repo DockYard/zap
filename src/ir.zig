@@ -340,11 +340,18 @@ pub const ProtocolVTableInstanceDef = struct {
     /// `@import("<target_type_name>")` (file-IS-the-struct).
     target_zig_type: ?ZigType = null,
     /// Module whose file publishes the impl's (possibly
-    /// monomorphized) method symbols. Null means the target's own
-    /// module (`@import("<target_type_name>")`) — the concrete-impl
-    /// case. A parametric-target impl's specialized methods are
-    /// published in the impl's defining struct module (`List`,
-    /// `Map`) under their specialization-mangled local names.
+    /// monomorphized) method symbols; the ZIR backend imports it
+    /// verbatim. A concrete-target impl's groups are spliced onto its
+    /// target struct, so its methods are emitted under the target's
+    /// packed symbol prefix (`Function.struct_name`: `Tool.Entry__Point`),
+    /// which is not the target's type module (`Tool_Entry_Point`) for a
+    /// dotted or underscored target. A boxed parametric-target impl's
+    /// specialized methods are published in the impl's defining struct
+    /// module, which the monomorphizer names by its underscore-joined
+    /// name (`List`, `Map`, `Stage_Map`), under their
+    /// specialization-mangled local names. Null only for a parametric
+    /// target's applied specialization, whose methods the backend
+    /// reaches through the dot-sanitized `target_type_name`.
     impl_module: ?[]const u8 = null,
     /// Method-pointer entries in protocol declaration order.
     methods: []const ProtocolVTableInstanceMethod,
@@ -16966,10 +16973,9 @@ pub const IrBuilder = struct {
     ///     the populator emits one instance per applied specialization
     ///     `.applied { Bar, [<args>] }` discovered through
     ///     `applied_specializations`, using the mangled per-
-    ///     instantiation name (`Bar_i64`) as the target suffix. The
-    ///     dispatch-side `findMonomorphizedImplFor` then resolves the
-    ///     logical `<MangledTarget>__<method>__<arity>` slot name to
-    ///     the monomorphized symbol.
+    ///     instantiation name (`Bar_i64`) as the target suffix; its
+    ///     adapters reach each method's packed local symbol through
+    ///     that dot-sanitized target name (no `impl_module`).
     ///
     /// Silently no-ops when `scope_graph` is null — the IR builder is
     /// used by unrelated unit tests that don't construct the full
@@ -17055,16 +17061,16 @@ pub const IrBuilder = struct {
         //
         //   - Concrete target (`impl Foo for Bar`): one instance per
         //     impl, named `FooVTable_for_Bar` with target_name
-        //     `"Bar"` directly from the impl's `target_type`.
+        //     `"Bar"` directly from the impl's `target_type`, and
+        //     `impl_module` the target struct's packed prefix, where
+        //     the impl's spliced methods are emitted.
         //   - Parametric target (`impl Foo for Bar(t)`): one instance
         //     per applied specialization `.applied { Bar, [<args>] }`
         //     visible in `applied_specializations`. Each instance is
         //     named `FooVTable_for_<MangledTarget>` (e.g.
-        //     `FooVTable_for_Bar_i64`) and the method-pointer slots
-        //     carry the *logical* `<MangledTarget>__<method>__<arity>`
-        //     address — `findMonomorphizedImplFor` resolves that
-        //     logical address to the actual monomorphized symbol at
-        //     dispatch lowering time.
+        //     `FooVTable_for_Bar_i64`) and its adapters reach each
+        //     method's packed local symbol through the dot-sanitized
+        //     `<MangledTarget>` (no `impl_module`).
         for (graph.impls.items) |impl_entry| {
             // Locate the protocol entry to read the method
             // signatures in declaration order. Construction-time
@@ -17086,12 +17092,14 @@ pub const IrBuilder = struct {
             const declared_target_name = declared_target_name_prefix.bytes();
 
             if (impl_entry.decl.type_params.len == 0) {
-                // Concrete-target impl — Phase 1.2.5.a's path.
+                // Concrete-target impl — Phase 1.2.5.a's path. Its methods
+                // are emitted with the target struct's packed prefix.
                 try self.emitProtocolVTableInstance(
                     type_defs,
                     proto_entry,
                     protocol_name,
                     declared_target_name,
+                    try self.structNameToPrefix(impl_entry.target_type),
                 );
                 continue;
             }
@@ -17112,6 +17120,7 @@ pub const IrBuilder = struct {
                     proto_entry,
                     protocol_name,
                     spec.mangled_name,
+                    null,
                 );
             }
         }
@@ -17550,6 +17559,10 @@ pub const IrBuilder = struct {
             .kind = .{ .protocol_vtable_instance_def = .{
                 .protocol_name = try cloneBytes(self.allocator, mangled_proto),
                 .target_type_name = try cloneBytes(self.allocator, target_name),
+                // The impl's groups are spliced onto its concrete target
+                // struct, so its methods are emitted with that struct's
+                // packed prefix.
+                .impl_module = try self.structNameToPrefix(impl_entry.target_type),
                 .methods = methods,
             } },
         });
@@ -17726,13 +17739,15 @@ pub const IrBuilder = struct {
     /// (protocol, target) pair. Used by both the concrete-target and
     /// parametric-target arms in `populateProtocolVTables` so the
     /// instance shape (name layout, method-slot ordering, signature
-    /// lowering) stays in lockstep across the two paths.
+    /// lowering) stays in lockstep across the two paths. `impl_module`
+    /// becomes the instance's `impl_module` (owned by the instance).
     fn emitProtocolVTableInstance(
         self: *IrBuilder,
         type_defs: *std.ArrayList(TypeDef),
         proto_entry: *const scope_mod.ProtocolEntry,
         protocol_name: []const u8,
         target_name: []const u8,
+        impl_module: ?[]const u8,
     ) !void {
         const instance_type_name = try std.fmt.allocPrint(
             self.allocator,
@@ -17768,6 +17783,7 @@ pub const IrBuilder = struct {
             .kind = .{ .protocol_vtable_instance_def = .{
                 .protocol_name = try cloneBytes(self.allocator, protocol_name),
                 .target_type_name = try cloneBytes(self.allocator, target_name),
+                .impl_module = impl_module,
                 .methods = methods,
             } },
         });
@@ -27925,6 +27941,69 @@ test "IR emits protocol_vtable_instance_def for every reachable pub impl" {
     try std.testing.expectEqual(@as(u32, 1), slot.arity);
     try std.testing.expectEqual(@as(usize, 0), slot.extra_param_types.len);
     try std.testing.expectEqual(ZigType.string, slot.return_type);
+}
+
+test "D2: a concrete impl's vtable instance names the module its target's functions are emitted into" {
+    // HIR splices an impl's groups onto its target struct, so the impl's
+    // methods are emitted with the struct's packed symbol prefix
+    // (`Tool.Entry__Point`), the module the ZIR backend publishes them in.
+    // The instance named no module, and the backend looked the methods up
+    // in the target's separate type module (`Tool_Entry_Point`, which has
+    // no functions): every boxed value of a dotted or underscored target
+    // failed to build.
+    const source =
+        \\pub protocol Label {
+        \\  fn display_label(labeled) -> String
+        \\}
+        \\pub protocol Holder(value) {
+        \\  fn held(holder) -> value
+        \\}
+        \\pub struct Foo_Bar {
+        \\  name :: String = "foo"
+        \\}
+        \\pub struct Tool.Entry_Point {
+        \\  name :: String = "tool"
+        \\}
+        \\pub impl Label for Foo_Bar {
+        \\  pub fn display_label(item :: Foo_Bar) -> String { item.name }
+        \\}
+        \\pub impl Label for Tool.Entry_Point {
+        \\  pub fn display_label(item :: Tool.Entry_Point) -> String { item.name }
+        \\}
+        \\pub impl Holder(String) for Tool.Entry_Point {
+        \\  pub fn held(item :: Tool.Entry_Point) -> String { item.name }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn dummy() -> i64 { 0 }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const cases = [_]struct { instance_name: []const u8, impl_module: []const u8, method_local_name: []const u8 }{
+        .{ .instance_name = "LabelVTable_for_Foo_Bar", .impl_module = "Foo__Bar", .method_local_name = "display__label__1" },
+        .{ .instance_name = "LabelVTable_for_Tool_Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "display__label__1" },
+        .{ .instance_name = "Holder_StringVTable_for_Tool_Entry_Point", .impl_module = "Tool.Entry__Point", .method_local_name = "held__1" },
+    };
+    for (cases) |case| {
+        const instance = findTypeDefByName(program, case.instance_name) orelse return error.MissingVTableInstance;
+        const inst_def = instance.kind.protocol_vtable_instance_def;
+        const impl_module = inst_def.impl_module orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.impl_module, impl_module);
+        // The named module is where the impl's method is emitted.
+        var method_found = false;
+        for (program.functions) |function| {
+            const struct_name = function.struct_name orelse continue;
+            if (std.mem.eql(u8, struct_name, impl_module) and std.mem.eql(u8, function.local_name, case.method_local_name)) method_found = true;
+        }
+        try std.testing.expect(method_found);
+    }
 }
 
 test "IR vtable emission survives Program.clone (deep-copy correctness)" {
