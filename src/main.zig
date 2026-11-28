@@ -1080,6 +1080,18 @@ fn unknownBuildFlagKeyDiagnostic(alloc: std.mem.Allocator, custom_flag: []const 
     );
 }
 
+/// Reject the custom `-D` option `custom_flag` the way script mode and
+/// single-file `zap test` both do: print `unknownBuildFlagKeyDiagnostic`
+/// and exit 1.
+fn exitRejectingCustomBuildOption(alloc: std.mem.Allocator, custom_flag: []const u8) noreturn {
+    const diagnostic = unknownBuildFlagKeyDiagnostic(alloc, custom_flag) catch {
+        std.debug.print("Error: out of memory parsing build flags\n", .{});
+        std.process.exit(1);
+    };
+    std.debug.print("Error: {s}\n", .{diagnostic});
+    std.process.exit(1);
+}
+
 /// Classifier for the `-D` scan over the build-flag region. Given the
 /// current index, returns the next index to inspect when `args[i]` is
 /// NOT a `-D` token to process, or `null` when `args[i]` is a candidate
@@ -1481,14 +1493,7 @@ fn cmdRunScript(
         },
         // Script mode has no manifest to read a custom option through
         // `System.get_build_opt`, so every `-D` key must be a build flag.
-        .with_custom_options => |parsed| {
-            const diagnostic = unknownBuildFlagKeyDiagnostic(alloc, parsed.first_custom_flag) catch {
-                std.debug.print("Error: out of memory parsing build flags\n", .{});
-                std.process.exit(1);
-            };
-            std.debug.print("Error: {s}\n", .{diagnostic});
-            std.process.exit(1);
-        },
+        .with_custom_options => |parsed| exitRejectingCustomBuildOption(alloc, parsed.first_custom_flag),
         .ok => |ov| ov,
     };
     const trace_incremental = leadingFlagPresent(args, script_arg_index, "--trace-incremental");
@@ -2072,14 +2077,7 @@ fn cmdTestScript(
             std.debug.print("Error: {s}\n", .{message});
             std.process.exit(1);
         },
-        .custom_build_option => |custom_flag| {
-            const diagnostic = unknownBuildFlagKeyDiagnostic(alloc, custom_flag) catch {
-                std.debug.print("Error: out of memory parsing build flags\n", .{});
-                std.process.exit(1);
-            };
-            std.debug.print("Error: {s}\n", .{diagnostic});
-            std.process.exit(1);
-        },
+        .custom_build_option => |custom_flag| exitRejectingCustomBuildOption(alloc, custom_flag),
     };
     defer parsed.deinit(alloc);
 
