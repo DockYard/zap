@@ -36238,3 +36238,141 @@ test "P0-09 startup: a TRACED manifest without a root provider for its execution
         try std.testing.expect(admission.manifestRefusal(traced_caps, .image_thread) == null);
     }
 }
+
+// ---------------------------------------------------------------------------
+// P0-09 CP3 — the runtime's root provider (spec `p0-09-spec.md` §5.2, §5.3;
+// §7.4 R1, R4). The image thread's stack segment and the image's writable
+// segments are discovered at startup (`ImageExecution`); the provider
+// (`RootProvider`) answers a collection's roots from them, from the image's
+// raise record with concurrency off, and from the kernel with it on.
+// ---------------------------------------------------------------------------
+
+/// This file, so the cells below can name CP3 declarations that may not
+/// exist yet.
+const p009_runtime = @This();
+
+fn imageRootProviderPresent() bool {
+    return @hasDecl(p009_runtime, "ImageExecution") and @hasDecl(p009_runtime, "RootProvider");
+}
+
+/// A writable global the image-range cells look for.
+var p009_image_global_probe: usize = 0x0909_0909;
+
+fn p009StackPointer() usize {
+    var stack_marker: u8 = 0;
+    std.mem.doNotOptimizeAway(&stack_marker);
+    return @intFromPtr(&stack_marker);
+}
+
+fn p009RangeContains(range: AbiV1.ZapRootRangeV1, address: usize) bool {
+    return range.low <= address and address < range.high;
+}
+
+const ForeignStackPointerProbe = struct {
+    stack_pointer: usize = 0,
+
+    fn run(probe: *ForeignStackPointerProbe) void {
+        probe.stack_pointer = p009StackPointer();
+    }
+};
+
+test "P0-09 image roots: the gate-off provider resolves the main-thread segment, the image ranges and the image raise record" {
+    if (comptime !imageRootProviderPresent()) return error.ImageRootProviderAbsent;
+    const ImageExecution = p009_runtime.ImageExecution;
+    const RootProvider = p009_runtime.RootProvider;
+    const host_has_queries = RuntimeOs.caps.supports_thread_stack_bounds and RuntimeOs.caps.supports_image_global_ranges;
+    if (!host_has_queries) return error.SkipZigTest;
+
+    const discovery = ImageExecution.discover();
+    const stack_pointer = p009StackPointer();
+    const segment = discovery.thread_segment orelse return error.ImageThreadSegmentUndiscovered;
+    try std.testing.expect(p009RangeContains(segment, stack_pointer));
+    const image_ranges = discovery.image_global_ranges orelse return error.ImageGlobalRangesUndiscovered;
+    var global_covered = false;
+    var raise_box_covered = false;
+    for (image_ranges) |range| {
+        if (p009RangeContains(range, @intFromPtr(&p009_image_global_probe))) global_covered = true;
+        if (p009RangeContains(range, @intFromPtr(&ImageRaiseRecord.box))) raise_box_covered = true;
+        try std.testing.expect(!p009RangeContains(range, @intFromPtr(&p009StackPointer)));
+    }
+    try std.testing.expect(global_covered and raise_box_covered);
+
+    // The image heap, collected on the image thread: every runtime-provided
+    // class, the thread's own segment, and the image raise record.
+    var image_heap_marker: u8 = 0;
+    var roots = RootProvider.emptyRootSet();
+    try std.testing.expect(RootProvider.resolveImageRoots(discovery, &image_heap_marker, &image_heap_marker, stack_pointer, &roots) == null);
+    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.execution_stack) != 0);
+    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.image_globals) != 0);
+    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.runtime_roots) != 0);
+    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.registers) == 0);
+    try std.testing.expectEqual(segment.low, roots.execution_stack.low);
+    try std.testing.expectEqual(segment.high, roots.execution_stack.high);
+    try std.testing.expectEqual(image_ranges.len, roots.image_global_count);
+    try std.testing.expectEqual(image_ranges.ptr, roots.image_globals);
+    const box_low = @intFromPtr(&ImageRaiseRecord.box);
+    var raise_record_covered = false;
+    for (roots.runtime_roots[0..roots.runtime_root_count]) |range| {
+        if (range.low <= box_low and box_low + @sizeOf(ProtocolBox) <= range.high) raise_record_covered = true;
+    }
+    try std.testing.expect(raise_record_covered);
+
+    // A heap the image does not own, and a thread that is not the image thread.
+    var foreign_heap_marker: u8 = 0;
+    roots = RootProvider.emptyRootSet();
+    try std.testing.expectEqual(AbiV1.ZapRootRefusal.foreign_execution_context, RootProvider.resolveImageRoots(discovery, &image_heap_marker, &foreign_heap_marker, stack_pointer, &roots).?);
+    var foreign_probe = ForeignStackPointerProbe{};
+    const thread = try std.Thread.spawn(.{}, ForeignStackPointerProbe.run, .{&foreign_probe});
+    thread.join();
+    roots = RootProvider.emptyRootSet();
+    try std.testing.expectEqual(AbiV1.ZapRootRefusal.foreign_execution_context, RootProvider.resolveImageRoots(discovery, &image_heap_marker, &image_heap_marker, foreign_probe.stack_pointer, &roots).?);
+
+    // An undiscovered class is reported as not provided, never invented.
+    roots = RootProvider.emptyRootSet();
+    const undiscovered: ImageExecution.Discovery = .{ .thread_segment = null, .image_global_ranges = null };
+    try std.testing.expect(RootProvider.resolveImageRoots(undiscovered, &image_heap_marker, &image_heap_marker, stack_pointer, &roots) == null);
+    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.execution_stack) == 0);
+    try std.testing.expect(roots.provided & RootProvider.rootClassBit(.image_globals) == 0);
+}
+
+test "P0-09 startup: a traced manifest whose stack or global discovery fails stops before user code" {
+    if (comptime !imageRootProviderPresent()) return error.ImageRootProviderAbsent;
+    const ImageExecution = p009_runtime.ImageExecution;
+    const traced_caps: u64 = 0x4;
+    const some_ranges = [_]AbiV1.ZapRootRangeV1{.{ .low = 0x1000, .high = 0x2000 }};
+    const segment: AbiV1.ZapRootRangeV1 = .{ .low = 0x7000_0000, .high = 0x7080_0000 };
+    const found: ImageExecution.Discovery = .{ .thread_segment = segment, .image_global_ranges = &some_ranges };
+    const no_segment: ImageExecution.Discovery = .{ .thread_segment = null, .image_global_ranges = &some_ranges };
+    const no_globals: ImageExecution.Discovery = .{ .thread_segment = segment, .image_global_ranges = null };
+
+    try std.testing.expect(ImageExecution.startupRefusal(.manifest, traced_caps, found) == null);
+    const stack_refusal = ImageExecution.startupRefusal(.manifest, traced_caps, no_segment) orelse
+        return error.UndiscoveredStackSegmentAdmitted;
+    try std.testing.expect(std.mem.indexOf(u8, stack_refusal, "execution_stack") != null);
+    const globals_refusal = ImageExecution.startupRefusal(.manifest, traced_caps, no_globals) orelse
+        return error.UndiscoveredImageGlobalsAdmitted;
+    try std.testing.expect(std.mem.indexOf(u8, globals_refusal, "image_globals") != null);
+
+    // A per-spawn heap runs on a process fiber, whose segment the kernel
+    // publishes; it still needs the image globals.
+    try std.testing.expect(ImageExecution.startupRefusal(.per_spawn, traced_caps, no_segment) == null);
+    try std.testing.expect(ImageExecution.startupRefusal(.per_spawn, traced_caps, no_globals) != null);
+
+    // A manager that does not declare TRACED needs no discovery at all.
+    for ([_]u64{ 0x0, 0x1, 0x2 }) |untraced_caps| {
+        try std.testing.expect(ImageExecution.startupRefusal(.manifest, untraced_caps, no_segment) == null);
+        try std.testing.expect(ImageExecution.startupRefusal(.manifest, untraced_caps, no_globals) == null);
+    }
+}
+
+test "P0-09 roots: the manifest manager's init receives options carrying the runtime's root provider" {
+    if (comptime !(imageRootProviderPresent() and @hasDecl(p009_runtime, "test_only_arc_init_options_seen"))) return error.ImageRootProviderAbsent;
+    ensureMemoryStartup();
+    const seen = p009_runtime.test_only_arc_init_options_seen orelse return error.ManifestInitReceivedNoOptions;
+    try std.testing.expectEqual(@as(u32, @sizeOf(AbiV1.ZapInitOptions)), seen.size);
+    try std.testing.expectEqual(@as(?*const AbiV1.ZapRootProviderV1, &p009_runtime.RootProvider.provider), seen.root_provider);
+    try std.testing.expectEqual(@as(u32, 0), seen.stress_collection_stride);
+    const provider = p009_runtime.RootProvider.provider;
+    try std.testing.expectEqual(@as(u32, @sizeOf(AbiV1.ZapRootProviderV1)), provider.size);
+    try std.testing.expectEqual(AbiV1.ROOT_PROVIDER_V1_VERSION, provider.version);
+}
