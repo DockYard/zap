@@ -4146,10 +4146,14 @@ pub fn mapTlsServerInitError(err: tls.Server.InitError) Reason {
 /// shape): after construction nothing writes any field but `reference_count`,
 /// so any number of server handshakes may read it at once, on any threads.
 /// Every holder owns exactly one reference — the listener slot
-/// (`SocketKind.tls_listener`), each accepted connection still waiting for its
-/// handshake (`SocketKind.tls_server_pending`), or the one-shot STARTTLS
-/// upgrade — and drops it exactly once through `tlsServerConfigRelease`, on
-/// whichever path ends that holder. The LAST release scrubs and frees the
+/// (`SocketKind.tls_listener`), or a socket whose server handshake has not
+/// completed (`SocketKind.tls_server_pending`: an accepted connection, or,
+/// gate-ON, a server STARTTLS's socket holding its one-shot config while the
+/// offloaded handshake runs), or a gate-OFF server STARTTLS for the length of
+/// its inline handshake — and drops it exactly once through
+/// `tlsServerConfigRelease`, on whichever path ends that holder. A reference
+/// held by a socket slot is released by every close path that socket can
+/// take, a killed owner's teardown sweep included. The LAST release scrubs and frees the
 /// config, so closing a listener while a connection it accepted is mid-
 /// handshake (on a blocking-pool thread, in another process) leaves the
 /// config alive for that handshake, and the key is scrubbed the moment the
@@ -4477,8 +4481,10 @@ pub fn tlsServerConfigRetain(config_opaque: *anyopaque) void {
 /// SECURITY: drop one reference to a `TlsServerConfig`; the release that drops
 /// the LAST one scrubs the private key and frees the config. Every holder calls
 /// it exactly once, on whichever path ends it: a listener's close (explicit
-/// close, kill/crash sweep, handoff undo), a pending connection's close or its
-/// completed handshake, or the end of a one-shot STARTTLS upgrade. `.acq_rel`
+/// close, kill/crash sweep, handoff undo), a pending socket's close (the same
+/// paths) or its completed handshake (an accepted connection's, or a gate-ON
+/// server STARTTLS's), or the end of a gate-OFF server STARTTLS's inline
+/// handshake. `.acq_rel`
 /// makes every holder's reads of the config happen before the free: each
 /// release publishes its holder's reads, and the final one acquires them all.
 pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
@@ -4498,9 +4504,10 @@ pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
 /// (§8 DoS), exactly like the client path. The deadline is absolute because a
 /// pending connection's was fixed when it was ACCEPTED: one that has already
 /// passed fails at the first read instead of being granted a fresh budget. The
-/// caller holds a reference to the config for the whole call (the pending
-/// connection's, or the one-shot upgrade's), so it outlives the handshake even
-/// if the listener closes meanwhile. On success the session's `.server`
+/// caller holds a reference to the config for the whole call (a pending
+/// socket's — an accepted connection's, or a gate-ON server STARTTLS's — or a
+/// gate-OFF server STARTTLS's own), so it outlives the handshake even if the
+/// listener closes meanwhile. On success the session's `.server`
 /// arm is populated, `handshake_complete` is set, and `.ok` is returned. On
 /// failure returns a mapped `Reason`: a transport timeout/kill → the stashed
 /// transport reason; no usable cert/sig for the client → `tls_no_matching_cert`;

@@ -8844,14 +8844,16 @@ pub const SocketRuntime = struct {
 
     /// `Tls.upgrade_server`'s handshake leg (server STARTTLS, Phase S5): parse a
     /// one-shot config from the supplied cert/key/ALPN, run the server handshake
-    /// over an OWNED plaintext socket, RELEASE the config's only reference
-    /// immediately after (the session keeps only the derived secrets — the
-    /// long-lived key never outlives the call), and on success CONSUME the
-    /// plaintext handle (`upgradeToTls`, gen bumped) returning the TLS successor
-    /// bits (never `0`). Returns `0` on failure with the reason in the
+    /// over an OWNED plaintext socket, and on success CONSUME the handle (gen
+    /// bumped) returning the TLS successor bits (never `0`); the session keeps
+    /// only the derived secrets. Returns `0` on failure with the reason in the
     /// last-error slot. A socket that already carries TLS state is refused with
-    /// `invalid_argument` before any config is parsed. Gate-ON offloads;
-    /// gate-OFF runs inline.
+    /// `invalid_argument` before any config is parsed. Gate-ON offloads the
+    /// handshake, so the socket holds the config's only reference while it runs
+    /// (`zap_socket_tls_server_upgrade`: pending, then `completeServerUpgrade`)
+    /// — a kill during it releases the reference with the socket, and after a
+    /// failed handshake the caller's close does. Gate-OFF runs it inline and
+    /// releases the reference the moment it ends (`upgradeToTls` on success).
     pub fn tls_server_upgrade(handle_bits: u64, cert_pem: []const u8, key_pem: []const u8, alpn_wire: []const u8, timeout_ms: i64) u64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_tls_server_upgrade(
