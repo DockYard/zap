@@ -799,6 +799,25 @@ pub const ProcessControlBlock = struct {
     /// `socket_table.no_pending_socket_fd` (`-1`) when none. Owner/handoff-
     /// ordered like `socket_ledger`; never touched by two threads at once.
     socket_pending_fd: socket_table.Fd,
+    /// A TLS session an IN-FLIGHT handshake offload established, held here for
+    /// teardown reclamation until the offload's continuation binds it to its
+    /// socket — the TLS twin of `socket_pending_fd` (the HIGH-1 pattern). The
+    /// handshake runs on the blocking-pool thread, but the session is bound to
+    /// its socket (`attachTls`, `upgradeToTls`, `completeServerHandshake`) only
+    /// in the fiber CONTINUATION after re-attach, and a kill that lands once the
+    /// handshake has succeeded tears the re-attached process down WITHOUT
+    /// resuming that continuation: a session held only on the fiber stack would
+    /// never be bound or freed — a leaked box holding live traffic secrets. So
+    /// the pool thread parks the established session HERE as its final act
+    /// before re-attach (the process is parked `.blocking`, only the pool thread
+    /// touches its PCB, and the write is ordered before the re-attach handoff),
+    /// the continuation TAKES it (clears this slot) as it binds it, and the
+    /// socket-sweep destructor frees whatever session is still parked here —
+    /// its `close_notify` leaving over the still-open fd before the ledger
+    /// drain closes it — exactly once on every exit path. Opaque (a
+    /// `socket_io.TlsSession`, freed through `socket_io.tlsFreeSession`); null
+    /// when none.
+    socket_pending_tls_session: ?*anyopaque,
     /// An IN-FLIGHT DNS-resolve slab slot (Stage 1 of the two-stage hostname
     /// connect), held here for teardown-visible ABANDON — the resolver analogue
     /// of `socket_pending_fd`. `connect_host` publishes the resolver-pool slot
@@ -888,6 +907,7 @@ pub const ProcessControlBlock = struct {
         process.socket_sweep_node = .{ .destructor = unregisteredSocketSweepDestructor };
         process.socket_sweep_registered = false;
         process.socket_pending_fd = socket_table.no_pending_socket_fd;
+        process.socket_pending_tls_session = null;
         process.pending_resolve = null;
         process.socket_recv_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         process.socket_last_recv_peer = socket_io.SocketEndpoint.none;

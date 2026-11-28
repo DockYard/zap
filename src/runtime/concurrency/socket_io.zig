@@ -3644,6 +3644,7 @@ pub const TlsSession = struct {
             .allocator = allocator,
             .handshake_complete = false,
         };
+        _ = tls_session_live_total.fetchAdd(1, .monotonic);
         return session;
     }
 
@@ -3725,8 +3726,20 @@ pub const TlsSession = struct {
         allocator.free(session.plaintext_in);
         allocator.free(session.plaintext_out);
         allocator.destroy(session);
+        _ = tls_session_live_total.fetchSub(1, .release);
     }
 };
+
+/// How many `TlsSession` boxes are alive in this runtime: created and not yet
+/// scrubbed and freed (`deinit`). Each holds one connection's traffic secrets,
+/// so this is the session-leak oracle: once every TLS connection has closed it
+/// is back at its baseline, on every exit path (`tlsSessionLiveCount`).
+var tls_session_live_total: std.atomic.Value(i64) = .init(0);
+
+/// The number of `TlsSession`s currently alive (see `tls_session_live_total`).
+pub fn tlsSessionLiveCount() i64 {
+    return tls_session_live_total.load(.acquire);
+}
 
 /// Allocate a heap-stable `TlsSession` over `fd` (already `O_NONBLOCK`) from
 /// the page allocator (the kernel-memory convention), returning it ERASED to

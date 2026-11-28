@@ -3175,6 +3175,18 @@ fn socketSweepDestructor(node: *process_module.DropListNode) void {
         concurrency.socket_io.closeFd(pcb.socket_pending_fd);
         pcb.socket_pending_fd = concurrency.socket_table.no_pending_socket_fd;
     }
+    // A TLS session an offloaded handshake established but no continuation
+    // bound (a kill landed after the handshake succeeded) is parked in
+    // `socket_pending_tls_session`: scrub and free it here — the ONLY
+    // reclamation path for it — BEFORE the ledger drain, so its close_notify
+    // leaves over its connection's fd while that fd is still open (the fd
+    // belongs to a socket in the ledger, closed just below). Cleared so a later
+    // run cannot free it twice; the normal path takes it on binding and leaves
+    // nothing here.
+    if (pcb.socket_pending_tls_session) |session| {
+        concurrency.socket_io.tlsFreeSession(session);
+        pcb.socket_pending_tls_session = null;
+    }
     for (pcb.socket_ledger.ownedHandles()) |handle_bits| {
         if (runtime_state.socket_domain.close(concurrency.SocketHandle.fromBits(handle_bits))) |closed| {
             closeResolvedSocket(closed);
@@ -4093,8 +4105,9 @@ export fn zap_socket_shutdown(process: *anyopaque, handle_bits: u64, how: i64) c
 /// identity (DNS name or IP literal — P0-16), the optional custom-anchor PEM
 /// (null = the OS system trust store), the single absolute-deadline budget,
 /// and the captured kill flag. The pool thread allocates + populates the
-/// session box off-core into `session` (opaque) or records the failure
-/// `reason`.
+/// session box off-core and PARKS it in the process's teardown-visible
+/// `established_session_slot` (`socketPendingTlsSessionSlot`), or records the
+/// failure `reason`.
 const SocketTlsHandshakeRequest = struct {
     fd: concurrency.socket_io.Fd,
     identity: concurrency.socket_io.TlsIdentity,
@@ -4105,7 +4118,10 @@ const SocketTlsHandshakeRequest = struct {
     // separate `zap_socket_tls_handshake_insecure` export; the verified
     // connect/upgrade exports leave it `false`.
     insecure: bool,
-    session: ?*anyopaque,
+    /// The process's in-flight-handshake session slot (captured on-core):
+    /// the established session's custody from the pool thread's last act
+    /// until the continuation binds it (`takeEstablishedSession`).
+    established_session_slot: *?*anyopaque,
     reason: concurrency.socket_io.Reason,
 };
 
@@ -4126,9 +4142,24 @@ fn socketTlsHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) callcon
         request.reason = reason;
         return null;
     }
-    request.session = session;
     request.reason = .ok;
+    // The pool thread's FINAL act before re-attach: park the established
+    // session where the process's teardown sees it, so a kill that skips the
+    // continuation still frees it (the socket sweep).
+    request.established_session_slot.* = session;
     return null;
+}
+
+/// Take the session an offloaded handshake parked in the process's
+/// teardown-visible slot (`socketPendingTlsSessionSlot`), clearing the slot:
+/// from here the continuation owns it and binds it to its socket (or frees it
+/// on an invariant breach) in straight-line on-core code, with no yield in
+/// between, so no kill can find it in neither place. Called only after a
+/// successful handshake, which always parks one.
+fn takeEstablishedSession(established_session_slot: *?*anyopaque) *anyopaque {
+    const session = established_session_slot.*.?;
+    established_session_slot.* = null;
+    return session;
 }
 
 /// Run the offloaded verification handshake over the fd of the owned handle,
@@ -4153,7 +4184,7 @@ fn runTlsHandshake(
         // Captured on-core so the poll-quantum handshake stays kill-responsive.
         .kill_flag = context.pendingKillFlag(),
         .insecure = insecure,
-        .session = null,
+        .established_session_slot = context.socketPendingTlsSessionSlot(),
         .reason = .ok,
     };
     _ = context.blocking(socketTlsHandshakeBlockingTrampoline, request);
@@ -4243,7 +4274,7 @@ fn tlsHandshakeBind(
         context.socketLedger().last_error = @intFromEnum(request.reason);
         return @intFromEnum(request.reason);
     }
-    const session = request.session.?;
+    const session = takeEstablishedSession(request.established_session_slot);
     // Bind the session to the handle. Ownership was validated on-core and this
     // path does not park between, so a failure would be a kernel invariant
     // breach — free the orphaned session (the fd stays with the plaintext
@@ -4291,7 +4322,7 @@ export fn zap_socket_tls_upgrade(
     if (!runTlsHandshake(context, handle, identity, anchors_pem, timeout_ms, false, &request))
         return socketConnectFailed(context, .invalid_argument);
     if (request.reason != .ok) return socketConnectFailed(context, request.reason);
-    const session = request.session.?;
+    const session = takeEstablishedSession(request.established_session_slot);
     // Consume the plaintext handle → TLS successor (same slot/fd, gen bumped).
     const successor = runtime_state.socket_domain.upgradeToTls(handle, context.selfPid().toBits(), session) orelse {
         concurrency.socket_io.tlsFreeSession(session);
@@ -4342,14 +4373,18 @@ export fn zap_socket_tls_upgrade(
 /// requester holds for the whole offload (the pending connection's, or the
 /// one-shot upgrade's) — the ABSOLUTE deadline (monotonic ms, `0` = none) the
 /// whole handshake must finish by, and the captured kill flag. The pool thread
-/// allocates + populates the session box off-core into `session` (opaque) or
-/// records the failure `reason`.
+/// allocates + populates the session box off-core and PARKS it in the
+/// process's teardown-visible `established_session_slot`, or records the
+/// failure `reason`.
 const SocketTlsServerHandshakeRequest = struct {
     fd: concurrency.socket_io.Fd,
     config: *anyopaque,
     deadline_ms: i64,
     kill_flag: ?*std.atomic.Value(bool),
-    session: ?*anyopaque,
+    /// The process's in-flight-handshake session slot (captured on-core):
+    /// the established session's custody from the pool thread's last act
+    /// until the continuation binds it (`takeEstablishedSession`).
+    established_session_slot: *?*anyopaque,
     reason: concurrency.socket_io.Reason,
 };
 
@@ -4371,8 +4406,11 @@ fn socketTlsServerHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) c
         request.reason = reason;
         return null;
     }
-    request.session = session;
     request.reason = .ok;
+    // The pool thread's FINAL act before re-attach: park the established
+    // session where the process's teardown sees it (the socket sweep frees it
+    // if a kill skips the continuation).
+    request.established_session_slot.* = session;
     return null;
 }
 
@@ -4543,7 +4581,7 @@ export fn zap_socket_tls_server_handshake(process: *anyopaque, handle_bits: u64)
         .deadline_ms = handshake_deadline_ms,
         // Captured on-core so the poll-quantum handshake stays kill-responsive.
         .kill_flag = context.pendingKillFlag(),
-        .session = null,
+        .established_session_slot = context.socketPendingTlsSessionSlot(),
         .reason = .ok,
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
@@ -4553,7 +4591,7 @@ export fn zap_socket_tls_server_handshake(process: *anyopaque, handle_bits: u64)
         context.socketLedger().last_error = @intFromEnum(request.reason);
         return @intFromEnum(request.reason);
     }
-    const session = request.session.?;
+    const session = takeEstablishedSession(request.established_session_slot);
     const released_config = runtime_state.socket_domain.completeServerHandshake(handle, context.selfPid().toBits(), session) orelse {
         // An owned pending socket refusing completion is a kernel invariant
         // breach (only this process could have changed it, and it was parked):
@@ -4620,7 +4658,7 @@ export fn zap_socket_tls_server_upgrade(
         .config = config,
         .deadline_ms = concurrency.socket_io.absoluteDeadline(timeout_ms),
         .kill_flag = context.pendingKillFlag(),
-        .session = null,
+        .established_session_slot = context.socketPendingTlsSessionSlot(),
         .reason = .ok,
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
@@ -4630,7 +4668,7 @@ export fn zap_socket_tls_server_upgrade(
     // derived secrets.
     concurrency.socket_io.tlsServerConfigRelease(config);
     if (request.reason != .ok) return socketConnectFailed(context, request.reason);
-    const session = request.session.?;
+    const session = takeEstablishedSession(request.established_session_slot);
 
     // Consume the plaintext handle → TLS successor (same slot/fd, gen bumped).
     const successor = runtime_state.socket_domain.upgradeToTls(handle, context.selfPid().toBits(), session) orelse {
@@ -7102,6 +7140,223 @@ test "abi: closing TLS connections while another thread reuses each freed fd num
     try testing.expect(race.reused_fd_count.load(.acquire) > 0);
     try testing.expectEqual(@as(usize, 0), race.stray_byte_count.load(.acquire));
     try testing.expectEqual(close_count, close_notify_count);
+}
+
+// ---------------------------------------------------------------------------
+// A process killed while its TLS handshake is offloaded. The kill is deferred
+// while the process is `.blocking`; when the pool thread re-attaches it,
+// `runNext` tears it down WITHOUT resuming the continuation that would have
+// bound the handshake's outcome to its socket. So whatever that continuation
+// would have bound or released must already be visible to the teardown:
+//   * a session the handshake established (the kill landed after the
+//     handshake's last kill-flag check) — a heap box holding live traffic
+//     secrets — must be scrubbed and freed, its close_notify sent;
+//   * the one-shot configuration `Tls.upgrade_server` parsed (whenever the
+//     kill lands) holds the private key, and must be released.
+//
+// To land a kill exactly where a cell wants it, the runtime runs ONE production
+// scheduler core and a "window holder" process on it. The holder yields until
+// the victim has parked in its handshake offload, then (for a kill after the
+// handshake) holds the core until the pool thread has pushed the victim onto
+// the core's re-attach stack: the handshake is complete, and its continuation
+// cannot run while the holder holds the only core. Then it kills the victim.
+// ---------------------------------------------------------------------------
+
+/// Where a window holder kills its victim, and what it saw.
+const HandshakeKillWindow = struct {
+    victim_pid_bits: std.atomic.Value(u64) = .init(0),
+    /// Set by the victim immediately before it calls the handshake export, so
+    /// the holder tells the handshake offload from an earlier one (an accept
+    /// or a connect).
+    victim_entering_handshake: std.atomic.Value(bool) = .init(false),
+    /// `true`: kill once the handshake is complete and the victim re-attached,
+    /// before its continuation. `false`: kill as soon as the victim parks in
+    /// the handshake offload, which the kill flag then aborts.
+    kill_after_handshake: bool,
+    kill_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    /// Set by the victim if its handshake export returned: the kill missed
+    /// the window and the cell proves nothing.
+    victim_continued: std.atomic.Value(bool) = .init(false),
+};
+
+fn handshakeKillWindowHolderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const window: *HandshakeKillWindow = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    const victim_pid = concurrency.Pid.fromBits(window.victim_pid_bits.load(.acquire));
+    while (true) {
+        if (window.victim_entering_handshake.load(.acquire)) {
+            const victim_pcb = runtime_state.pid_table.lookupSilent(victim_pid) orelse return;
+            if (victim_pcb.currentState() == .blocking) break;
+        }
+        context.yieldNow();
+    }
+    if (window.kill_after_handshake) {
+        // Hold the only core: the pool thread pushes the victim onto THIS
+        // core's re-attach stack when its blocking phase ends, and only this
+        // core drains it.
+        while (context.scheduler.reattach_stack_head.load(.acquire) == null) abiSleepNanoseconds(std.time.ns_per_ms);
+    }
+    window.kill_status.store(zap_proc_kill(process, victim_pid.toBits()), .release);
+}
+
+/// The shared state of a killed-handshake cell: the kill window and the peer
+/// end of the connection (a plain thread).
+const KilledHandshakeProbe = struct {
+    window: HandshakeKillWindow,
+    /// The TLS client peer of the server-role victims (`closeNotifyClient`).
+    peer: CloseNotifyProbe = .{ .close_explicitly = false },
+    /// The client-role victims' STARTTLS form (`Tls.upgrade`, verified against
+    /// the fixture as its own anchor) instead of `Tls.connect`'s handshake.
+    client_starttls: bool = false,
+};
+
+/// Server-role victim, `Tls.transport_accept` + `Tls.handshake`.
+fn killedPendingHandshakeVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *KilledHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.peer.listener_port.store(@intCast(zap_socket_local_port(process, listener_bits)), .release);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    _ = zap_socket_close(process, listener_bits);
+    if (pending_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.window.victim_entering_handshake.store(true, .release);
+    _ = zap_socket_tls_server_handshake(process, pending_bits);
+    probe.window.victim_continued.store(true, .release);
+}
+
+/// Server-role victim, `Tls.upgrade_server` over an accepted plaintext
+/// connection (its one-shot configuration parsed in the call).
+fn killedServerUpgradeVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *KilledHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    const listener_bits = zap_socket_listen(process, 127, 0, 0, 1, 0, 4);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.peer.listener_port.store(@intCast(zap_socket_local_port(process, listener_bits)), .release);
+    const accepted_bits = zap_socket_accept_timeout(process, listener_bits, 5000);
+    _ = zap_socket_close(process, listener_bits);
+    if (accepted_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    probe.window.victim_entering_handshake.store(true, .release);
+    _ = zap_socket_tls_server_upgrade(process, accepted_bits, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len, 5000);
+    probe.window.victim_continued.store(true, .release);
+}
+
+/// Client-role victim: connect to the plain-thread TLS server, then
+/// `Tls.connect`'s handshake (or, with `client_starttls`, `Tls.upgrade`).
+fn killedClientHandshakeVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *KilledHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    var port = probe.peer.listener_port.load(.acquire);
+    while (port == 0) : (port = probe.peer.listener_port.load(.acquire)) contextFromHandle(process).yieldNow();
+    const socket_bits = zap_socket_connect(process, 127, 0, 0, 1, port, 5000);
+    if (socket_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    const host: []const u8 = "localhost";
+    probe.window.victim_entering_handshake.store(true, .release);
+    if (probe.client_starttls) {
+        const anchors_pem = concurrency.socket_io.test_ec_cert_pem;
+        _ = zap_socket_tls_upgrade(process, socket_bits, 0, host.ptr, host.len, anchors_pem.ptr, anchors_pem.len, 5000);
+    } else {
+        _ = zap_socket_tls_handshake_insecure(process, socket_bits, host.ptr, host.len, 5000);
+    }
+    probe.window.victim_continued.store(true, .release);
+}
+
+/// The plain-thread TLS SERVER peer of the client-role victims: accept one
+/// connection, complete the server handshake, then read until the victim's
+/// end closes and record how it ended.
+fn killedHandshakeServerPeer(probe: *KilledHandshakeProbe) void {
+    const listened = concurrency.socket_io.listenIp4(.{ 127, 0, 0, 1 }, 0, 4);
+    if (listened.reason != .ok) {
+        probe.peer.client_reason.store(@intFromEnum(listened.reason), .release);
+        return;
+    }
+    defer concurrency.socket_io.closeFd(listened.fd);
+    probe.peer.listener_port.store(listened.bound_port, .release);
+    const accepted = concurrency.socket_io.acceptTimeout(listened.fd, null, 5000);
+    if (accepted.reason != .ok) {
+        probe.peer.client_reason.store(@intFromEnum(accepted.reason), .release);
+        return;
+    }
+    defer concurrency.socket_io.closeFd(accepted.fd);
+    const config_outcome = concurrency.socket_io.tlsServerConfigCreate(concurrency.socket_io.test_ec_cert_pem, concurrency.socket_io.test_ec_key_pem, "");
+    const config = config_outcome.config orelse {
+        probe.peer.client_reason.store(@intFromEnum(config_outcome.reason), .release);
+        return;
+    };
+    defer concurrency.socket_io.tlsServerConfigRelease(config);
+    const session = concurrency.socket_io.tlsSessionCreate(accepted.fd, 5000, null) orelse {
+        probe.peer.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.out_of_memory), .release);
+        return;
+    };
+    defer concurrency.socket_io.tlsFreeSession(session);
+    const reason = concurrency.socket_io.tlsServerHandshake(session, config, concurrency.socket_io.absoluteDeadline(5000), null);
+    probe.peer.client_reason.store(@intFromEnum(reason), .release);
+    if (reason != .ok) return;
+    probe.peer.peer_observation.store(@intFromEnum(concurrency.socket_io.observePeerCloseForTest(session, 5000)), .release);
+}
+
+/// The TLS CLIENT peer of the server-role victims (`closeNotifyClient`).
+fn killedHandshakeClientPeer(probe: *KilledHandshakeProbe) void {
+    closeNotifyClient(&probe.peer);
+}
+
+/// Run one killed-handshake cell on a single production core, then check that
+/// the victim died in the intended window and that nothing it held outlived
+/// it: no TLS session, no server configuration, no socket, no fd.
+fn runKilledHandshakeCell(
+    victim_entry: ZapProcEntry,
+    probe: *KilledHandshakeProbe,
+    comptime peer: fn (*KilledHandshakeProbe) void,
+) !void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitProductionForTest(.{
+        .scheduler_count = 1,
+        .core_options = .{ .stack_usable_size = production_fiber_stack_size },
+    }));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    const fd_baseline = abiCountOpenFds();
+    const live_baseline = runtime_state.socket_domain.statistics().live_socket_count;
+    const configs_baseline = concurrency.socket_io.tlsServerConfigLiveCount();
+    const sessions_baseline = concurrency.socket_io.tlsSessionLiveCount();
+
+    const victim_bits = zap_proc_spawn(victim_entry, probe);
+    try testing.expect(victim_bits != concurrency.Pid.invalid.toBits());
+    probe.window.victim_pid_bits.store(victim_bits, .release);
+    try testing.expect(zap_proc_spawn(handshakeKillWindowHolderEntry, &probe.window) != concurrency.Pid.invalid.toBits());
+    const peer_thread = try std.Thread.spawn(.{}, peer, .{probe});
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    peer_thread.join();
+
+    try testing.expectEqual(ZapProcStatus.ok, probe.window.kill_status.load(.acquire));
+    try testing.expect(!probe.window.victim_continued.load(.acquire));
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.ok)), probe.peer.client_reason.load(.acquire));
+    try testing.expectEqual(sessions_baseline, concurrency.socket_io.tlsSessionLiveCount());
+    try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
+    try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
+    try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+test "abi: a TLS server connection killed after its handshake succeeded but before it resumed frees its session, which sends close_notify (Tls.handshake)" {
+    var probe = KilledHandshakeProbe{ .window = .{ .kill_after_handshake = true } };
+    try runKilledHandshakeCell(killedPendingHandshakeVictimEntry, &probe, killedHandshakeClientPeer);
+    try testing.expectEqual(@as(u8, @intFromEnum(concurrency.socket_io.PeerCloseObservation.close_notify)), probe.peer.peer_observation.load(.acquire));
+}
+
+test "abi: a TLS client killed after its handshake succeeded but before it resumed frees its session, which sends close_notify (Tls.connect)" {
+    var probe = KilledHandshakeProbe{ .window = .{ .kill_after_handshake = true } };
+    try runKilledHandshakeCell(killedClientHandshakeVictimEntry, &probe, killedHandshakeServerPeer);
+    try testing.expectEqual(@as(u8, @intFromEnum(concurrency.socket_io.PeerCloseObservation.close_notify)), probe.peer.peer_observation.load(.acquire));
+}
+
+test "abi: a TLS client STARTTLS killed after its handshake succeeded but before it resumed frees its session, which sends close_notify (Tls.upgrade)" {
+    var probe = KilledHandshakeProbe{ .window = .{ .kill_after_handshake = true }, .client_starttls = true };
+    try runKilledHandshakeCell(killedClientHandshakeVictimEntry, &probe, killedHandshakeServerPeer);
+    try testing.expectEqual(@as(u8, @intFromEnum(concurrency.socket_io.PeerCloseObservation.close_notify)), probe.peer.peer_observation.load(.acquire));
 }
 
 // ---------------------------------------------------------------------------

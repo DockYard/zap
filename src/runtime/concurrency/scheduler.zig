@@ -1173,6 +1173,21 @@ pub const ProcessContext = struct {
         return &context.record.pcb.socket_pending_fd;
     }
 
+    /// A pointer to this process's in-flight-handshake session slot
+    /// (`ProcessControlBlock.socket_pending_tls_session`) — the teardown-visible
+    /// custody of a TLS session an offloaded handshake established, the twin of
+    /// `socketPendingFdSlot`. The socket bridge captures this pointer on-core
+    /// before the offload; the blocking-pool thread parks the established
+    /// session through it as its final act before re-attach, the fiber
+    /// continuation takes it (clearing the slot) as it binds the session to its
+    /// socket, and the socket-sweep destructor frees whatever session is still
+    /// parked here if a kill skipped the continuation. The record (hence the
+    /// PCB) is pinned for the process's lifetime, so the pointer is stable
+    /// across the offload.
+    pub fn socketPendingTlsSessionSlot(context: *ProcessContext) *?*anyopaque {
+        return &context.record.pcb.socket_pending_tls_session;
+    }
+
     /// Publish (or clear) the process's teardown-visible IN-FLIGHT RESOLVE slot
     /// (`ProcessControlBlock.pending_resolve`) — the resolver analogue of
     /// `socketPendingFdSlot`, and the abandon seam for the two-stage hostname
