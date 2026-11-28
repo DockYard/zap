@@ -7632,6 +7632,12 @@ fn buildTarget(
         zig_lib_identity_digest,
     ) catch return error.OutOfMemory;
 
+    // `ZAP_NO_MANIFEST_DAEMON` opts this invocation out of the incremental
+    // daemon on every path: no daemon is queried for this build, and none is
+    // spawned or warmed after it (CI determinism, debugging, and any build
+    // the persistent single-manager daemon context cannot serve).
+    const manifest_daemon_enabled = std.c.getenv("ZAP_NO_MANIFEST_DAEMON") == null;
+
     const backend_cache_dir = ".zap-cache";
     const manifest_snapshot_path = build_cache.snapshotPath(alloc, backend_cache_dir, target_name) catch return error.OutOfMemory;
     const manifest_eval_cache_path = manifestEvalCachePath(alloc, backend_cache_dir, target_name) catch return error.OutOfMemory;
@@ -7640,7 +7646,30 @@ fn buildTarget(
     manifest_cache_node.updateCurrentItem(manifest_snapshot_path, "Manifest: checking cache", .{});
     if (try tryManifestSnapshotHit(allocator, alloc, manifest_snapshot_path, manifest_invocation_identity, progress_reporter, manifest_cache_node.node)) |artifact| {
         manifest_cache_node.succeed();
-        switch (try warmManifestDaemon(
+        if (manifest_daemon_enabled) {
+            switch (try warmManifestDaemon(
+                alloc,
+                manifest_invocation_identity,
+                project_root,
+                target_name,
+                build_opts,
+                build_overrides,
+                collect_arc_stats,
+                zap_lib_dir_override,
+            )) {
+                .sent, .pending_request => {},
+            }
+        }
+        return artifact;
+    }
+    manifest_cache_node.succeed();
+
+    if (manifest_daemon_enabled) {
+        var daemon_node = ScopedProgressNode.start(progress_reporter, progress_root, "Manifest daemon");
+        defer daemon_node.deinit();
+        daemon_node.updateCurrentItem("querying incremental daemon", "Manifest: querying incremental daemon", .{});
+        switch (try tryManifestDaemonBuild(
+            allocator,
             alloc,
             manifest_invocation_identity,
             project_root,
@@ -7649,47 +7678,28 @@ fn buildTarget(
             build_overrides,
             collect_arc_stats,
             zap_lib_dir_override,
+            daemon_node.node,
         )) {
-            .sent, .pending_request => {},
-        }
-        return artifact;
-    }
-    manifest_cache_node.succeed();
+            .artifact => |artifact| {
+                daemon_node.succeed();
+                if (try tryManifestSnapshotHit(allocator, alloc, manifest_snapshot_path, manifest_invocation_identity, progress_reporter, null)) |validated_artifact| {
+                    artifact.deinit(allocator);
+                    return validated_artifact;
+                }
 
-    var daemon_node = ScopedProgressNode.start(progress_reporter, progress_root, "Manifest daemon");
-    defer daemon_node.deinit();
-    daemon_node.updateCurrentItem("querying incremental daemon", "Manifest: querying incremental daemon", .{});
-    switch (try tryManifestDaemonBuild(
-        allocator,
-        alloc,
-        manifest_invocation_identity,
-        project_root,
-        target_name,
-        build_opts,
-        build_overrides,
-        collect_arc_stats,
-        zap_lib_dir_override,
-        daemon_node.node,
-    )) {
-        .artifact => |artifact| {
-            daemon_node.succeed();
-            if (try tryManifestSnapshotHit(allocator, alloc, manifest_snapshot_path, manifest_invocation_identity, progress_reporter, null)) |validated_artifact| {
                 artifact.deinit(allocator);
-                return validated_artifact;
-            }
-
-            artifact.deinit(allocator);
-            var stale_node = ScopedProgressNode.start(progress_reporter, progress_root, "Manifest daemon");
-            defer stale_node.deinit();
-            const fallback_message = manifestDaemonFallbackMessage(.stale_artifact);
-            stale_node.updateCurrentItem(fallback_message, "Manifest: {s}", .{fallback_message});
-            stale_node.succeed();
-        },
-        .fallback => |fallback_reason| {
-            const fallback_message = manifestDaemonFallbackMessage(fallback_reason);
-            daemon_node.updateCurrentItem(fallback_message, "Manifest: {s}", .{fallback_message});
-            daemon_node.skip();
-        },
+                var stale_node = ScopedProgressNode.start(progress_reporter, progress_root, "Manifest daemon");
+                defer stale_node.deinit();
+                const fallback_message = manifestDaemonFallbackMessage(.stale_artifact);
+                stale_node.updateCurrentItem(fallback_message, "Manifest: {s}", .{fallback_message});
+                stale_node.succeed();
+            },
+            .fallback => |fallback_reason| {
+                const fallback_message = manifestDaemonFallbackMessage(fallback_reason);
+                daemon_node.updateCurrentItem(fallback_message, "Manifest: {s}", .{fallback_message});
+                daemon_node.skip();
+            },
+        }
     }
 
     // Extract manifest from build.zap via CTFE.
@@ -7778,17 +7788,19 @@ fn buildTarget(
         },
     });
     compile_tail_node.succeed();
-    switch (try warmManifestDaemon(
-        alloc,
-        manifest_invocation_identity,
-        project_root,
-        target_name,
-        build_opts,
-        build_overrides,
-        collect_arc_stats,
-        zap_lib_dir_override,
-    )) {
-        .sent, .pending_request => {},
+    if (manifest_daemon_enabled) {
+        switch (try warmManifestDaemon(
+            alloc,
+            manifest_invocation_identity,
+            project_root,
+            target_name,
+            build_opts,
+            build_overrides,
+            collect_arc_stats,
+            zap_lib_dir_override,
+        )) {
+            .sent, .pending_request => {},
+        }
     }
     return artifact;
 }
@@ -10674,10 +10686,43 @@ test "incremental watch init propagates allocator OOM" {
             .{},
             false,
             null,
+            .installed_output,
             null,
             &.{},
         ),
     );
+}
+
+/// Where an incremental session's persistent Zig context links its
+/// artifact.
+const IncrementalLinkLocation = union(enum) {
+    /// Link in place at the installed `zap-out/<kind>/<file>` path. Only the
+    /// interactive watch session uses this: it is the foreground process,
+    /// and it runs exactly what it links.
+    installed_output,
+    /// Link under this directory, private to one build identity (a manifest
+    /// daemon's `manifestDaemonLinkDirectoryPath`). The session then never
+    /// writes the installed path: it publishes to the identity-keyed artifact
+    /// cache, and only a foreground build of the same identity installs from
+    /// there. A daemon that linked in place could otherwise overwrite the
+    /// binary a foreground build of another identity had just installed, or
+    /// publish that binary under its own cache key.
+    private_directory: []const u8,
+};
+
+/// The path an incremental session's persistent Zig context links to, for
+/// an artifact installed at `installed_output_path` under the file name
+/// `output_filename`. Allocated in `alloc`.
+fn incrementalLinkOutputPath(
+    alloc: std.mem.Allocator,
+    link_location: IncrementalLinkLocation,
+    installed_output_path: []const u8,
+    output_filename: []const u8,
+) error{OutOfMemory}![]const u8 {
+    return switch (link_location) {
+        .installed_output => alloc.dupe(u8, installed_output_path),
+        .private_directory => |link_directory| std.fs.path.join(alloc, &.{ link_directory, output_filename }),
+    };
 }
 
 /// Persistent state for incremental watch-mode compilation.
@@ -10700,7 +10745,14 @@ const IncrementalWatchState = struct {
     zir_ctx: *zir_builder.ZirContext,
     /// Duped backend compile options that outlive buildTarget's arena.
     zig_lib_dir: []const u8,
+    /// The installed artifact path (`zap-out/<kind>/<file>`): what the
+    /// manifest snapshot and the daemon response name, and what a
+    /// foreground build installs and runs.
     output_path: []const u8,
+    /// Where the persistent Zig context links (`IncrementalLinkLocation`):
+    /// `output_path` itself for the interactive watch session, the
+    /// identity-private daemon path otherwise.
+    link_output_path: []const u8,
     output_name: []const u8,
     output_mode: u8,
     optimize_mode: u8,
@@ -10797,6 +10849,7 @@ const IncrementalWatchState = struct {
         self.module_hashes.deinit();
         self.allocator.free(self.zig_lib_dir);
         self.allocator.free(self.output_path);
+        self.allocator.free(self.link_output_path);
         self.allocator.free(self.output_name);
         if (self.target) |target| self.allocator.free(target);
         self.allocator.free(self.active_manager_source_path);
@@ -10824,6 +10877,7 @@ const IncrementalWatchState = struct {
         build_overrides: BuildOverrides,
         collect_arc_stats: bool,
         zap_lib_dir_override: ?[]const u8,
+        link_location: IncrementalLinkLocation,
         progress: ?*zap.progress.Reporter,
         // P3-J3: the NON-manifest per-spawn managers to bake into the persistent
         // context (empty on first creation; populated by a prior `rebuild`'s
@@ -11018,6 +11072,11 @@ const IncrementalWatchState = struct {
             .obj => std.fmt.allocPrint(alloc, "{s}.o", .{output_name_raw}) catch return error.OutOfMemory,
         };
         const output_path = std.fs.path.join(alloc, &.{ out_dir, output_filename }) catch return error.OutOfMemory;
+        switch (link_location) {
+            .installed_output => {},
+            .private_directory => |link_directory| std.Io.Dir.cwd().createDirPath(global_io, link_directory) catch |err|
+                return incrementalInitErrorOrStatus(err, error.BackendError),
+        }
 
         const output_mode_val: u8 = switch (config.kind) {
             .bin => 0,
@@ -11032,6 +11091,8 @@ const IncrementalWatchState = struct {
         errdefer allocator.free(zig_lib_duped);
         const output_path_duped = allocator.dupe(u8, output_path) catch return error.OutOfMemory;
         errdefer allocator.free(output_path_duped);
+        const link_output_path_duped = incrementalLinkOutputPath(allocator, link_location, output_path, output_filename) catch return error.OutOfMemory;
+        errdefer allocator.free(link_output_path_duped);
         const output_name_duped = allocator.dupe(u8, output_name_raw) catch return error.OutOfMemory;
         errdefer allocator.free(output_name_duped);
         const target_duped: ?[]const u8 = if (compile_target) |target_value|
@@ -11063,7 +11124,7 @@ const IncrementalWatchState = struct {
             .zig_lib_dir = zig_lib_duped,
             .cache_dir = ".zap-cache",
             .global_cache_dir = ".zap-cache",
-            .output_path = output_path_duped,
+            .output_path = link_output_path_duped,
             .name = output_name_duped,
             .runtime_source = compiler.getRuntimeSourceForRuntimeControls(
                 declared_caps,
@@ -11116,6 +11177,7 @@ const IncrementalWatchState = struct {
             .zir_ctx = ctx,
             .zig_lib_dir = zig_lib_duped,
             .output_path = output_path_duped,
+            .link_output_path = link_output_path_duped,
             .output_name = output_name_duped,
             .output_mode = output_mode_val,
             .optimize_mode = optimize_mode_val,
@@ -11211,7 +11273,7 @@ const IncrementalWatchState = struct {
             .zig_lib_dir = self.zig_lib_dir,
             .cache_dir = ".zap-cache",
             .global_cache_dir = ".zap-cache",
-            .output_path = self.output_path,
+            .output_path = self.link_output_path,
             .name = self.output_name,
             .runtime_source = compiler.getRuntimeSourceForRuntimeControls(
                 self.declared_caps,
@@ -11539,7 +11601,7 @@ const IncrementalWatchState = struct {
         profileLap(&profile_timer, "commit hashes", .{});
 
         if (needs_backend_update) {
-            generateDarwinDebugSymbolsOrExit(alloc, config, self.output_path, progress);
+            generateDarwinDebugSymbolsOrExit(alloc, config, self.link_output_path, progress);
         }
         profileLap(&profile_timer, "debug symbols", .{});
 
@@ -11592,7 +11654,7 @@ const IncrementalWatchState = struct {
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         const cached_artifact_path = build_cache.artifactPath(alloc, ".zap-cache", cache_key_hex, output_filename) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
-        publishManifestArtifactToCache(alloc, config, self.output_path, cached_artifact_path) catch |err|
+        publishManifestArtifactToCache(alloc, config, self.link_output_path, cached_artifact_path) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         writeManifestCacheMetadata(alloc, metadata_inputs, config, self.output_path, cached_artifact_path, cache_key_hex, self.active_manager_source_path) catch |err|
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
@@ -12206,6 +12268,23 @@ fn manifestDaemonPidPathFromEndpointPath(alloc: std.mem.Allocator, endpoint_path
         return std.fmt.allocPrint(alloc, "{s}.pid", .{endpoint_path[0 .. endpoint_path.len - ".fifo".len]});
     }
     return std.fmt.allocPrint(alloc, "{s}.pid", .{endpoint_path});
+}
+
+/// The directory a manifest daemon's persistent Zig context links into,
+/// private to the daemon's build identity (one daemon per identity). It is
+/// never the installed `zap-out/` path: see `IncrementalLinkLocation`.
+fn manifestDaemonLinkDirectoryPath(alloc: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) ![]const u8 {
+    const identity_hex = try manifestDaemonIdentityHexAlloc(alloc, invocation_identity);
+    defer alloc.free(identity_hex);
+    return std.fmt.allocPrint(alloc, "{s}/{s}.link", .{ MANIFEST_DAEMON_DIR, identity_hex });
+}
+
+/// Remove a manifest daemon's private link directory. Only called when the
+/// daemon for `invocation_identity` is gone or tearing itself down.
+fn deleteManifestDaemonLinkDirectory(allocator: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) !void {
+    const link_directory = try manifestDaemonLinkDirectoryPath(allocator, invocation_identity);
+    defer allocator.free(link_directory);
+    try std.Io.Dir.cwd().deleteTree(global_io, link_directory);
 }
 
 fn manifestDaemonStartLockPath(alloc: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) ![]const u8 {
@@ -14383,6 +14462,7 @@ fn cleanupManifestDaemonEndpointFiles(
     const pid_path = try manifestDaemonPidPath(allocator, invocation_identity);
     defer allocator.free(pid_path);
     try deleteManifestDaemonPendingRequests(allocator, invocation_identity);
+    try deleteManifestDaemonLinkDirectory(allocator, invocation_identity);
     try deleteManifestDaemonFileIfPresent(pid_path);
     try deleteManifestDaemonFileIfPresent(endpoint_path);
 }
@@ -14877,13 +14957,6 @@ fn tryManifestDaemonBuild(
     zap_lib_dir_override: ?[]const u8,
     progress_node: ?zap.progress.Node,
 ) !ManifestDaemonBuildResult {
-    // Escape hatch: `ZAP_NO_MANIFEST_DAEMON` forces the direct (non-daemon)
-    // build path. Useful for CI determinism, debugging, and any build the
-    // persistent single-manager daemon context cannot serve incrementally.
-    if (std.c.getenv("ZAP_NO_MANIFEST_DAEMON") != null) {
-        return .{ .fallback = .daemon_unavailable };
-    }
-
     const endpoint_path = try manifestDaemonEndpointPath(scratch_allocator, invocation_identity);
     defer scratch_allocator.free(endpoint_path);
     const log_path = try manifestDaemonLogPath(scratch_allocator, invocation_identity);
@@ -14987,6 +15060,8 @@ fn ensureManifestDaemonState(
     }
 
     if (daemon_state.incremental_state == null) {
+        const link_directory = try manifestDaemonLinkDirectoryPath(allocator, request.invocation_identity);
+        defer allocator.free(link_directory);
         daemon_state.incremental_state = try establishIncrementalWatchState(
             allocator,
             request.project_root,
@@ -14995,6 +15070,7 @@ fn ensureManifestDaemonState(
             request.build_overrides,
             request.collect_arc_stats,
             request.zap_lib_dir_override,
+            .{ .private_directory = link_directory },
             progress_reporter,
         );
         const extra_watch_path = daemon_state.incremental_state.?.active_manager_source_path;
@@ -15295,6 +15371,13 @@ fn runManifestIncrementalDaemon(allocator: std.mem.Allocator, endpoint_path: []c
         }
     }
 
+    // The session links into its private directory until its Zig context
+    // is destroyed: tear the session down, then remove the directory while
+    // this daemon still owns the endpoint, so no successor daemon for the
+    // same identity can have started linking there yet.
+    const session_identity = daemon_state.invocation_identity;
+    daemon_state.deinit(allocator);
+    if (session_identity) |identity| try deleteManifestDaemonLinkDirectory(allocator, identity);
     try deleteManifestDaemonFileIfPresent(endpoint_path);
     try deleteManifestDaemonFileIfPresent(pid_path);
     if (loop_error) |err| return err;
@@ -15308,6 +15391,7 @@ fn establishIncrementalWatchState(
     build_overrides: BuildOverrides,
     collect_arc_stats: bool,
     zap_lib_dir_override: ?[]const u8,
+    link_location: IncrementalLinkLocation,
     progress_reporter: ?*zap.progress.Reporter,
 ) InteractiveWatchSetupError!IncrementalWatchState {
     // P3-J3: the manager family we (re)create the persistent context with. A
@@ -15325,7 +15409,7 @@ fn establishIncrementalWatchState(
     // second change would be a bug and propagates as a hard failure.
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        var state = try IncrementalWatchState.init(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, progress_reporter, attempt_spawn_managers);
+        var state = try IncrementalWatchState.init(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_location, progress_reporter, attempt_spawn_managers);
         state.rebuild(allocator, project_root, target_name, build_opts, build_overrides, &.{}, zap_lib_dir_override, progress_reporter) catch |err| {
             if (err == error.SpawnManagerSetChanged and attempt == 0) {
                 const discovered = dupeSpawnManagerRegistrations(allocator, state.discovered_spawn_managers) catch {
@@ -15386,7 +15470,7 @@ fn watchAndRebuild(
         var initial_progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
         defer initial_progress.finish();
         const initial_progress_reporter: ?*zap.progress.Reporter = if (initial_progress.enabled) &initial_progress else null;
-        incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, initial_progress_reporter) catch |err| blk: {
+        incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, .installed_output, initial_progress_reporter) catch |err| blk: {
             std.debug.print("Initial incremental setup failed ({s})\n", .{@errorName(err)});
             try failInteractiveWatchSetupOnSevereError(err);
             break :blk null;
@@ -15467,7 +15551,7 @@ fn watchAndRebuild(
                     var progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
                     defer progress.finish();
                     const progress_reporter: ?*zap.progress.Reporter = if (progress.enabled) &progress else null;
-                    incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, progress_reporter) catch |err| blk: {
+                    incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, .installed_output, progress_reporter) catch |err| blk: {
                         std.debug.print("Incremental setup failed ({s})\n", .{@errorName(err)});
                         try failInteractiveWatchSetupOnSevereError(err);
                         break :blk null;
@@ -18276,6 +18360,48 @@ test "P4J2: manifest daemon build propagates path allocation failure" {
             null,
         ),
     );
+}
+
+test "manifest daemon links into an identity-keyed private directory, never the installed output" {
+    const allocator = testing.allocator;
+    const debug_identity = testBuildCacheDigest(0xd5);
+    const release_small_identity = testBuildCacheDigest(0xd6);
+
+    const debug_link_directory = try manifestDaemonLinkDirectoryPath(allocator, debug_identity);
+    defer allocator.free(debug_link_directory);
+    const release_small_link_directory = try manifestDaemonLinkDirectoryPath(allocator, release_small_identity);
+    defer allocator.free(release_small_link_directory);
+
+    // One private directory per build identity, inside the daemon directory.
+    try testing.expect(!std.mem.eql(u8, debug_link_directory, release_small_link_directory));
+    try testing.expect(std.mem.startsWith(u8, debug_link_directory, MANIFEST_DAEMON_DIR ++ "/"));
+    const debug_identity_hex = try manifestDaemonIdentityHexAlloc(allocator, debug_identity);
+    defer allocator.free(debug_identity_hex);
+    try testing.expect(std.mem.indexOf(u8, debug_link_directory, debug_identity_hex) != null);
+
+    // The daemon directory scans (shutdown-all, orphan-request cleanup) never
+    // mistake a link directory for an endpoint, request or acknowledgement.
+    const link_directory_name = std.fs.path.basename(debug_link_directory);
+    try testing.expect(parseManifestDaemonInvocationIdentityFromEndpointName(link_directory_name) == null);
+    try testing.expect(parseManifestDaemonInvocationIdentityFromRequestName(link_directory_name) == null);
+    try testing.expect(parseManifestDaemonInvocationIdentityFromAckName(link_directory_name) == null);
+
+    // A daemon session links under its private directory; only the
+    // foreground watch session links in place at the installed path.
+    const daemon_link_path = try incrementalLinkOutputPath(
+        allocator,
+        .{ .private_directory = debug_link_directory },
+        "zap-out/bin/app",
+        "app",
+    );
+    defer allocator.free(daemon_link_path);
+    const expected_daemon_link_path = try std.fs.path.join(allocator, &.{ debug_link_directory, "app" });
+    defer allocator.free(expected_daemon_link_path);
+    try testing.expectEqualStrings(expected_daemon_link_path, daemon_link_path);
+
+    const watch_link_path = try incrementalLinkOutputPath(allocator, .installed_output, "zap-out/bin/app", "app");
+    defer allocator.free(watch_link_path);
+    try testing.expectEqualStrings("zap-out/bin/app", watch_link_path);
 }
 
 // ---------------------------------------------------------------------------

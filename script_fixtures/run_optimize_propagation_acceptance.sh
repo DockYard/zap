@@ -143,12 +143,12 @@ run_zap test "$TEST_PROBE" -Doptimize=ReleaseSmall --timeout 4321
 expect_usage_error "stray --timeout is rejected, not forwarded" "unexpected argument: --timeout"
 
 echo "== 6) manifest zap run <target>: -Doptimize after the target =="
-# Each cell builds in its own copy of the project. After every manifest
-# build zap warms an incremental daemon for that invocation (even under
-# ZAP_NO_MANIFEST_DAEMON), and the daemon installs its build to the same
-# zap-out/bin path, so builds of different modes in one project directory
-# can race on the installed binary. The cells measure optimize propagation,
-# not that race, so they never share a project directory.
+# Each cell builds in its own copy of the project, so no cell can be served
+# by another cell's caches. The daemon is disabled here; alternating modes
+# in ONE project directory, with the daemon on, are covered by
+# run_manifest_daemon_identity_acceptance.sh. The shutdown after each cell
+# only guarantees that a regression which spawns a daemon anyway cannot
+# leave one running.
 project_cell=0
 run_manifest_cell() {
   # run_manifest_cell <zap run arguments...> — a fresh project copy per cell.
