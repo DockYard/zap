@@ -12932,9 +12932,14 @@ test "multi-segment struct matching distinguishes no match from OutOfMemory" {
     defer builder.deinit();
 
     try std.testing.expect(!(try builder.structNameMatchesText(struct_name, "Outer.Other")));
-    try std.testing.expect(!(try builder.structNameMatchesCallQualifier(struct_name, "Other")));
+    try std.testing.expect(!builder.structNameMatchesCallQualifier(struct_name, "Other"));
     try std.testing.expect(try builder.structNameMatchesText(struct_name, "Outer.Inner"));
-    try std.testing.expect(try builder.structNameMatchesCallQualifier(struct_name, "Outer_Inner"));
+    // A call qualifier is a packed symbol prefix, compared without
+    // allocating: the whole name or its last segment, never the
+    // dot-flattened spelling (which names a different struct).
+    try std.testing.expect(builder.structNameMatchesCallQualifier(struct_name, "Outer.Inner"));
+    try std.testing.expect(builder.structNameMatchesCallQualifier(struct_name, "Inner"));
+    try std.testing.expect(!builder.structNameMatchesCallQualifier(struct_name, "Outer_Inner"));
 
     var text_failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var text_failing_builder = HirBuilder.init(text_failing_allocator.allocator(), &interner, &graph, &store);
@@ -12942,14 +12947,6 @@ test "multi-segment struct matching distinguishes no match from OutOfMemory" {
     try std.testing.expectError(
         error.OutOfMemory,
         text_failing_builder.structNameMatchesText(struct_name, "Outer.Inner"),
-    );
-
-    var qualifier_failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var qualifier_failing_builder = HirBuilder.init(qualifier_failing_allocator.allocator(), &interner, &graph, &store);
-    defer qualifier_failing_builder.deinit();
-    try std.testing.expectError(
-        error.OutOfMemory,
-        qualifier_failing_builder.structNameMatchesCallQualifier(struct_name, "Outer"),
     );
 }
 
