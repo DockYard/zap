@@ -41,6 +41,15 @@ pub fn processFiberRootSupport(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag,
     return classes;
 }
 
+/// The registration status (`ZapProcStatus.manager_root_classes_missing`)
+/// the kernel returns for a core that declares TRACED while some root class
+/// has no provider for process fibers. The single source of the value:
+/// `abi.zig`'s status table takes it from here, and
+/// `src/memory/traced_root_matrix_test.zig` pins the runtime's mirror
+/// (`runtime.zig` `TracedRootAdmission.kernel_manager_root_classes_missing`)
+/// to it.
+pub const manager_root_classes_missing_status: i32 = -8;
+
 /// Whether a TRACED manager may own a process heap on `arch`-`os`-`abi`:
 /// every root class has a provider there.
 pub fn tracedHeapAdmittedForProcessFibers(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: std.Target.Abi) bool {

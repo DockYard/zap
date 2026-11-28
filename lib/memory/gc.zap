@@ -15,6 +15,11 @@
   user code exists and refuses every other selection with one diagnostic
   that names the target, the execution model and the missing classes.
 
+  Being selectable is not yet proof of soundness: even with concurrency
+  off, a reference held only in a floating-point or SIMD register, or only
+  as a one-past-the-end pointer, can still be swept, and Memory.GC does not
+  yet compile for any Linux target.
+
     * **Concurrency off** (`runtime_concurrency: false`, or
       `-Druntime-concurrency=off`): Memory.GC is the whole-binary manifest
       manager on macOS and on Linux with glibc or musl.

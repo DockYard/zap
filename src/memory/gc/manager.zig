@@ -224,8 +224,9 @@ const SECTION_NAME = switch (builtin.target.ofmt) {
     // WebAssembly custom sections are named directly (no segment
     // prefix). The GC backend stays LINKABLE on wasm so a future binary
     // that monomorphises a different manager can still link this object,
-    // but SELECTING the GC on wasm is rejected by the driver's
-    // capability gate (`enforceManagerTargetSupport`): conservative
+    // but SELECTING the GC on wasm is rejected by traced-heap admission
+    // (`admitManagerSelection` in `src/memory/driver.zig`, from the
+    // root-class table in `src/memory/abi.zig`): conservative
     // stack/global scanning is architecturally impossible on wasm's
     // linear-memory model (no raw stack, no register flush), so a
     // TRACED manager there would silently mis-collect.
@@ -647,9 +648,10 @@ inline fn currentStackPointer() usize {
 // per this file's self-contained-manager convention (the same reason the ABI
 // structs above are local).
 //
-// GC selection is gated to ELF (linux) and Mach-O (darwin) by the driver's
-// `enforceManagerTargetSupport`; both expose a reliable thread-stack-base query
-// below. Any other target (and the rare case where the OS query fails) falls
+// GC selection is gated to ELF (linux) and Mach-O (darwin) by traced-heap
+// admission (`admitManagerSelection` in `src/memory/driver.zig`, from the
+// root-class table in `src/memory/abi.zig`); both expose a reliable
+// thread-stack-base query below. Any other target (and the rare case where the OS query fails) falls
 // back to `currentStackPointer()`, preserving the prior behaviour rather than
 // regressing — but on the GC-supported targets the OS query is authoritative.
 // ---------------------------------------------------------------------------

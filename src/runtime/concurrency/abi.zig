@@ -217,8 +217,9 @@ pub const ZapProcStatus = struct {
     /// (`traced_root_admission.processFiberRootSupport`, P0-09). The slot is
     /// left unchanged, so no process can ever get a heap from the core.
     /// Registration runs at startup, before user code, so the runtime stops
-    /// the image there.
-    pub const manager_root_classes_missing: i32 = -8;
+    /// the image there. The value lives in `traced_root_admission.zig`, which
+    /// the runtime-mirror drift test can import.
+    pub const manager_root_classes_missing: i32 = traced_root_admission.manager_root_classes_missing_status;
 };
 
 /// The C-ABI process entry shape `zap_proc_spawn` accepts. `process` is

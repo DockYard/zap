@@ -162,3 +162,13 @@ test "traced_root_matrix_test.zig: every mirror agrees with tracedRootSupport" {
 
     try std.testing.expectEqual(@as(usize, 0), disagreements);
 }
+
+test "traced_root_matrix_test.zig: the runtime's registration-refusal status mirror equals the kernel's" {
+    // The runtime stops the image with the per-spawn refusal when a
+    // registration returns this status, so a drifted mirror would turn the
+    // precise refusal into the generic registration panic.
+    try std.testing.expectEqual(
+        kernel_admission.manager_root_classes_missing_status,
+        runtime.TracedRootAdmission.kernel_manager_root_classes_missing,
+    );
+}

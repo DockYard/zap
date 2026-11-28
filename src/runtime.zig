@@ -4045,6 +4045,14 @@ pub const TracedRootAdmission = struct {
         return comptime refusalMessage("the manifest memory manager", execution_model, missing);
     }
 
+    /// Mirror of the kernel's `ZapProcStatus.manager_root_classes_missing`
+    /// (`src/runtime/concurrency/traced_root_admission.zig`
+    /// `manager_root_classes_missing_status`): `zap_proc_register_manager`
+    /// returns it for a core that declares TRACED while process fibers lack a
+    /// provider for some root class. `src/memory/traced_root_matrix_test.zig`
+    /// pins the two values.
+    pub const kernel_manager_root_classes_missing: i32 = -8;
+
     /// The startup refusal the kernel's `manager_root_classes_missing`
     /// registration status stands for: a per-spawn manager that declares
     /// TRACED, refused for process fibers.
@@ -4527,10 +4535,6 @@ const ZapConcurrencyKernel = struct {
     // core into a registry slot, and spawn a process under a chosen slot. Slot
     // 0 is the manifest default (also `zap_proc_bind_manager`/`zap_proc_spawn`).
     extern fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyopaque) callconv(.c) i32;
-    /// `ZapProcStatus.manager_root_classes_missing` mirror (P0-09): the
-    /// registered core declares TRACED and process fibers have no provider
-    /// for some root class on this target.
-    const manager_root_classes_missing: i32 = -8;
     extern fn zap_proc_spawn_at(entry: ProcEntry, argument: ?*anyopaque, manager_index: u32) callconv(.c) u64;
     // P5-J2 ergonomic spawn: atomically link/monitor the caller to the child
     // BEFORE it is admitted (Erlang spawn_link/spawn_monitor atomicity — the
@@ -5009,7 +5013,7 @@ fn concurrencyStartupForEntry() void {
             // P0-09: registration runs here, before user code, so a traced
             // per-spawn manager with no process-fiber root provider stops
             // the image before any process exists.
-            if (register_status == ZapConcurrencyKernel.manager_root_classes_missing) {
+            if (register_status == TracedRootAdmission.kernel_manager_root_classes_missing) {
                 @panic(TracedRootAdmission.per_spawn_refusal);
             }
             if (register_status != 0) {
