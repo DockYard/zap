@@ -3267,8 +3267,7 @@ pub const ZirDriver = struct {
         if (zir_builder_begin_named_struct_field_body(module_handle, "__box_header__".ptr, "__box_header__".len) != 0)
             return error.EmitFailed;
         {
-            const runtime_import = try self.emitZapRuntimeImport();
-            const header_type = try self.emitFieldValOf(runtime_import, "ProtocolBoxVTableHeader");
+            const header_type = try self.emitProtocolBoxVTableHeaderType();
             if (zir_builder_end_named_struct_field_body(module_handle, header_type) != 0)
                 return error.EmitFailed;
         }
@@ -3658,8 +3657,15 @@ pub const ZirDriver = struct {
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
 
+    /// `zap_runtime.ProtocolBoxVTableHeader` — the fixed box header type, the
+    /// one source of the `__box_header__` slot's type in a vtable declaration
+    /// and of its initializer's type in every vtable instance.
+    fn emitProtocolBoxVTableHeaderType(self: *ZirDriver) BuildError!u32 {
+        return self.emitZapRuntimeField("ProtocolBoxVTableHeader");
+    }
+
     /// The per-impl vtable instance constant:
-    /// `pub const <Instance>: <Protocol>VTable = .{ .<method> = &adapter, ..., .__box_header__ = .{ ... } };`
+    /// `pub const <Instance>: <Protocol>VTable = .{ .<method> = &adapter, ..., .__box_header__ = zap_runtime.ProtocolBoxVTableHeader{ ... } };`
     /// The annotated type resolves through the protocol's vtable module;
     /// the slot initializers are `decl_ref` (address-of) references to
     /// the adapter functions declared in the same module.
@@ -3718,7 +3724,10 @@ pub const ZirDriver = struct {
                 if (adapter_ref == error_ref) return error.EmitFailed;
                 header_values[i] = adapter_ref;
             }
-            const header_init = zir_builder_emit_struct_init_anon(self.handle, &header_names, &header_lens, &header_values, 3);
+            // Typed as the declared slot type: an anonymous literal has a
+            // struct type of its own, which does not coerce to the header.
+            const header_type = try self.emitProtocolBoxVTableHeaderType();
+            const header_init = zir_builder_emit_struct_init_typed(self.handle, header_type, &header_names, &header_lens, &header_values, 3);
             if (header_init == error_ref) return error.EmitFailed;
             try slot_names.append(self.allocator, "__box_header__".ptr);
             try slot_lens.append(self.allocator, "__box_header__".len);
@@ -13117,6 +13126,43 @@ test "stale-symbols: a bare call name finds an imported function by its packed l
     const exact = (try driver.findFunctionByLocalName("begin__test__0")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(ir.FunctionId, 7), exact.id);
     try std.testing.expect((try driver.findFunctionByLocalName("begin")) == null);
+}
+
+test "CD-16: a vtable instance builds its box header as the runtime header type" {
+    // The `__box_header__` slot of `<Protocol>VTable` is declared
+    // `zap_runtime.ProtocolBoxVTableHeader`. Built as an anonymous struct
+    // literal, the header value has its own struct type, which does not
+    // coerce to the declared header type: every boxed protocol program
+    // failed in Sema. Both struct inits in the instance constant (the header
+    // and the instance) must therefore be typed, and none anonymous.
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+
+    const methods = [_]ir.ProtocolVTableInstanceMethod{.{
+        .method_name = "display_label",
+        .arity = 1,
+        .extra_param_types = &.{},
+        .return_type = .string,
+    }};
+    const inst_def = ir.ProtocolVTableInstanceDef{
+        .protocol_name = "Label",
+        .target_type_name = "Badge",
+        .methods = &methods,
+    };
+    try driver.emitVTableInstanceConst(inst_def, "LabelVTable_for_Badge");
+
+    var typed_struct_init_count: usize = 0;
+    var anonymous_struct_init_count: usize = 0;
+    var instruction_index: u32 = 0;
+    while (true) : (instruction_index += 1) {
+        const tag = P007ZirInspection.zir_builder_get_inst_tag(driver.handle, instruction_index);
+        if (tag == error_ref) break;
+        if (tag == @intFromEnum(Zir.Inst.Tag.struct_init)) typed_struct_init_count += 1;
+        if (tag == @intFromEnum(Zir.Inst.Tag.struct_init_anon)) anonymous_struct_init_count += 1;
+    }
+    try std.testing.expect(instruction_index > 0);
+    try std.testing.expectEqual(@as(usize, 0), anonymous_struct_init_count);
+    try std.testing.expectEqual(@as(usize, 2), typed_struct_init_count);
 }
 
 test "mapBinopTag: per-mode integer overflow policy (checked vs wrapping)" {
