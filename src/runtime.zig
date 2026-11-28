@@ -7505,8 +7505,8 @@ pub const ProcessRuntime = struct {
         if (movedCellPayloadByteLength(Cell, received_cell) != payload_len) @panic(
             "zap: Process.receive got a MOVED region whose cell header does not match the `" ++
                 comptime regionReceiveTypeName(Cell) ++ "` receive layout (protocol violation — the " ++
-                "sender's message type differs in shape from the receive type; raw typed receive " ++
-                "trusts the caller, the receive construct's message-union check narrows this)",
+                    "sender's message type differs in shape from the receive type; raw typed receive " ++
+                    "trusts the caller, the receive construct's message-union check narrows this)",
         );
         ArcRuntime.adoptRegion(@constCast(region_root), payload_len, comptime Cell.bufferAlign());
         ZapConcurrencyKernel.zap_proc_envelope_commit_region_adopt(envelope);

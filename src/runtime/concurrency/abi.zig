@@ -9136,7 +9136,6 @@ const test_refcount_v1_1_size: u16 = @intCast(6 * @sizeOf(usize));
 /// REFC descriptor size of a v1.2 manager (all nine slots).
 const test_refcount_v1_2_size: u16 = @intCast(@sizeOf(ZapRefcountCapabilityV1));
 
-
 const test_relocation_domain_a = ZapRelocationDomainIdV1{ .high = 0x6a1f_3c58_d0e2_4b97, .low = 0x91c4_7e05_b38d_2fa6 };
 const test_relocation_domain_b = ZapRelocationDomainIdV1{ .high = 0x2d84_b9e1_57ca_06f3, .low = 0xe46b_0f92_ad35_c718 };
 
