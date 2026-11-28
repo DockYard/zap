@@ -4368,6 +4368,11 @@ const ZapConcurrencyKernel = struct {
         root_pointer: [*]const u8,
         byte_length: usize,
     ) callconv(.c) i32;
+    /// `zap_proc_send_region`'s refusal code (the kernel's
+    /// `ZapProcStatus.relocation_domain_mismatch`): the receiver is not
+    /// admitted to the sender's relocation domain (or the sender is not
+    /// relocation-admitted at all), so nothing was enqueued.
+    pub const region_send_relocation_domain_mismatch: i32 = 3;
     /// Publish a FLIGHT — a Blob or Socket reference riding a moved envelope,
     /// not a manager region. `reclaim` is the leak-exactness hook for an
     /// envelope freed without being taken (given the root pointer, releases the
@@ -4379,11 +4384,6 @@ const ZapConcurrencyKernel = struct {
         byte_length: usize,
         reclaim: *const fn (payload_pointer: [*]const u8) callconv(.c) void,
     ) callconv(.c) i32;
-    /// The advisory region-move pre-check: whether `target_pid_bits` resolves
-    /// (generation-checked, under pin) to a LIVE process whose admitted
-    /// relocation domain equals the calling process's. A "no" goes straight to
-    /// the copy send.
-    extern fn zap_proc_region_move_admissible(process: *anyopaque, target_pid_bits: u64) callconv(.c) bool;
     extern fn zap_proc_receive_park(
         process: *anyopaque,
         out_payload_pointer: *?[*]const u8,
@@ -7126,26 +7126,28 @@ pub const ProcessRuntime = struct {
         return delivered;
     }
 
-    /// Attempt the same-model O(1) region-move for one move-eligible container
-    /// cell (a flat `List`/`Map` — see `movableFlatListCell` /
-    /// `movableFlatMapCell`; the shared tail of `send_message_moved`'s two
-    /// shape branches). Returns the delivery result when the move path ran to
-    /// completion — delivered (`true`, the receiver owns the graph) or
-    /// dead-lettered (the sender re-owned and released the orphan; the message
-    /// is CONSUMED either way) — or null when the move does not apply here
-    /// (the receiver is not in the sender's relocation domain, an aliased cell,
-    /// or slab-backed/non-relocatable backing) and the caller must fall back to
+    /// Attempt the O(1) region-move for one move-eligible container cell (a
+    /// flat `List`/`Map` — see `movableFlatListCell` / `movableFlatMapCell`;
+    /// the shared tail of `send_message_moved`'s two shape branches). Returns
+    /// the delivery result when the move path ran to completion — delivered
+    /// (`true`, the receiver owns the graph) or dead-lettered (the sender
+    /// re-owned and released the orphan; the message is CONSUMED either way)
+    /// — or null when the move does not apply here (the receiver is not
+    /// admitted to the sender's relocation domain, an aliased cell, or
+    /// slab-backed/non-relocatable backing) and the caller must fall back to
     /// the copy send.
     ///
-    /// The five-step protocol (P1-PROG-03a): PREPARE with the advisory
-    /// `zap_proc_region_move_admissible` (generation-checked, domain-compared
-    /// under pin); DETACH through the sender's own manager; PUBLISH with
-    /// `zap_proc_send_region`, whose enqueue is the authoritative domain check.
-    /// A `relocation_domain_mismatch` there is unreachable after a positive
-    /// prepare unless something is broken (domains are immutable per pid
-    /// generation), but it is still handled exactly: roll the detach back and
-    /// return null so the caller COPIES — `send_move` promises an identical copy
-    /// to every receiver outside the sender's domain.
+    /// The protocol (P1-PROG-03a, manager ABI §10.7): DETACH through the
+    /// sender's own manager, then PUBLISH with `zap_proc_send_region`, the
+    /// move's one authority. It resolves the target exactly once (a dead pid
+    /// is one dead letter, forwarded to the sink by the kernel) and refuses
+    /// with `relocation_domain_mismatch`, allocating nothing, unless the
+    /// receiver is admitted to the sender's relocation domain. On that refusal
+    /// the sender rolls the detach back — re-adopts the cell into its own heap,
+    /// constant time — and returns null so the caller COPIES: `send_move`
+    /// promises an identical copy to every receiver outside the sender's
+    /// domain. There is deliberately no admissibility query before the detach:
+    /// it would resolve the target a second time and double-count a dead letter.
     fn attemptRegionMoveSend(
         comptime Cell: type,
         cell: *const Cell,
@@ -7154,7 +7156,6 @@ pub const ProcessRuntime = struct {
     ) ?bool {
         const process = requireCurrentProcessHandle();
         if (cell.header.count() != 1) return null;
-        if (!ZapConcurrencyKernel.zap_proc_region_move_admissible(process, target_pid_bits)) return null;
         const alignment = comptime Cell.bufferAlign();
         const cell_bytes: [*]u8 = @ptrCast(@constCast(cell));
         if (!ArcRuntime.detachRegion(cell_bytes, byte_length, alignment)) return null;
@@ -7177,16 +7178,11 @@ pub const ProcessRuntime = struct {
         ArcRuntime.adoptRegion(cell_bytes, byte_length, alignment);
         // Refused by the authoritative domain check: the cell is ours again,
         // uniquely owned — the caller copies it (and then releases it).
-        if (status == region_send_relocation_domain_mismatch) return null;
+        if (status == ZapConcurrencyKernel.region_send_relocation_domain_mismatch) return null;
         // Dead-letter / OOM: release our +1 (send_move consumes its argument).
         Cell.release(cell);
         return interpretSendStatus(status);
     }
-
-    /// `zap_proc_send_region`'s refusal code (the kernel's
-    /// `ZapProcStatus.relocation_domain_mismatch`): the receiver is not in the
-    /// sender's relocation domain, so nothing was enqueued.
-    const region_send_relocation_domain_mismatch: i32 = 3;
 
     /// Blocking typed receive: park until the mailbox is nonempty and
     /// decode the oldest message as `i64`. See `receiveScalarMessage`

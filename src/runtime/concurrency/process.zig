@@ -346,8 +346,8 @@ pub const ManagerAdmission = struct {
 /// `witness_domain` may be enqueued into, or adopted by, a process holding
 /// `receiver`. True only when the receiver is relocation-admitted and its
 /// domain equals `witness_domain`. A zero domain never matches anything,
-/// including another zero domain (I6). Used by the advisory send pre-check,
-/// the authoritative enqueue, and the receive-side begin-adopt.
+/// including another zero domain (I6). Used by the authoritative enqueue and
+/// the receive-side begin-adopt.
 pub fn relocationAdmissible(witness_domain: mailbox_module.RelocationDomainId, receiver: ManagerAdmission) bool {
     if (witness_domain.high == 0 and witness_domain.low == 0) return false;
     const receiver_relocation = receiver.relocation orelse return false;

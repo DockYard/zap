@@ -1944,8 +1944,10 @@ pub const ProcessContext = struct {
     /// refused outright (a zero domain never matches). Otherwise the target is
     /// resolved under pin and refused unless its admitted domain is equal —
     /// the check cannot race, because a domain is immutable per pid generation
-    /// and generations are never reissued. A refusal or dead-letter allocates
-    /// nothing; the sender still owns the region.
+    /// and generations are never reissued. This is the region move's one
+    /// authority and its only target resolution (there is no pre-check), so a
+    /// stale pid is exactly one dead letter. A refusal or dead-letter
+    /// allocates nothing; the sender still owns the region.
     pub fn sendRegion(
         context: *ProcessContext,
         target: Pid,
@@ -1959,18 +1961,6 @@ pub const ProcessContext = struct {
             .relocation_domain_mismatch => 2,
         });
         return outcome;
-    }
-
-    /// The advisory region-move pre-check (P1-PROG-03a): whether `target`
-    /// resolves (generation-checked, under pin) to a live process admitted to
-    /// THIS process's relocation domain. A stale pid — even one whose slot a
-    /// same-model process recycled — answers false. Advisory only: the
-    /// authoritative check is `sendRegion`'s enqueue.
-    pub fn regionMoveAdmissible(context: *ProcessContext, target: Pid) bool {
-        const sender_relocation = context.record.pcb.manager.admission.relocation orelse return false;
-        const target_record = context.pinLiveTarget(target) orelse return false;
-        defer target_record.endSend();
-        return process_module.relocationAdmissible(sender_relocation.domain, target_record.pcb.manager.admission);
     }
 
     /// P6-J6 flow-trace point for a send (plan item 6.5): comptime-gated — a

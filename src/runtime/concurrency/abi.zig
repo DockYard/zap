@@ -1762,12 +1762,6 @@ export fn zap_proc_self(process: *anyopaque) callconv(.c) u64 {
     return contextFromHandle(process).selfPid().toBits();
 }
 
-/// Send `payload_len` opaque bytes (copied — the caller keeps ownership
-/// of its buffer) to `target_pid_bits`. Zero-length sends are legal and
-/// carry a null payload view. Returns `ZapProcStatus.ok` (delivered),
-/// `dead_lettered` (target dead/stale — message dropped, Erlang
-/// semantics), or `out_of_memory`. See the module doc's payload seam:
-/// the byte-copy transport is replaced by the P2-J5 deep-copy walker.
 /// The precise `DeadLetterReason` of the CURRENT thread's most recent
 /// pid-table lookup failure, recorded by `recordingDeadLetterHook` and
 /// consumed by the send wrappers' sink forwarding: `sendEnvelope`
@@ -1785,11 +1779,26 @@ fn recordingDeadLetterHook(context: ?*anyopaque, stale_pid: pid_table.Pid, reaso
     pid_table.defaultDeadLetterHook(context, stale_pid, reason);
 }
 
+/// Enter a user send export — `zap_proc_send` (copy), `zap_proc_send_region`
+/// or `zap_proc_send_flight`: resolve the calling process and clear the
+/// dead-letter reason the pid-table hook records into, so a dead letter this
+/// send forwards (`forwardDeadLetterToSink`) carries this send's own lookup
+/// failure, or the hook-less teardown race, never a stale reason left by an
+/// earlier lookup.
+fn enterUserSend(process: *anyopaque) *concurrency.ProcessContext {
+    last_dead_letter_reason = null;
+    return contextFromHandle(process);
+}
+
 /// Forward one dead-lettered user send to the installed sink (plan item
 /// 5.3): a 12-byte `{target: u64 LE, reason_atom: u32 LE}` message —
 /// byte-identical to the P2-J5 walker's serialization of a Zap
 /// `%Process.DeadLetter{target :: u64, reason :: Atom}` value, which is
-/// how the sink's typed `receive Process.DeadLetter` decodes it. Silently
+/// how the sink's typed `receive Process.DeadLetter` decodes it. The one
+/// forwarding point of every user send export (each entered through
+/// `enterUserSend`): the copy send, the region publish and the flight
+/// publish (and so the Blob, large-String and Socket moves riding it) all
+/// forward through here. Silently
 /// skipped when no sink is installed, when the failed send was itself
 /// addressed to the sink, or when the sink has died (`context.send`'s own
 /// dead-letter — never recursive: the sink lookup failing fires only the
@@ -1845,15 +1854,21 @@ export fn zap_proc_release_dead_letter_sink(process: *anyopaque) callconv(.c) i3
     return if (swapped == null) 1 else 0;
 }
 
+/// Send `payload_len` opaque bytes (copied — the caller keeps ownership
+/// of its buffer) to `target_pid_bits`. Zero-length sends are legal and
+/// carry a null payload view. Returns `ZapProcStatus.ok` (delivered),
+/// `dead_lettered` (target dead/stale — message dropped, Erlang
+/// semantics, and forwarded to the dead-letter sink), or `out_of_memory`.
+/// See the module doc's payload seam: the byte-copy transport is replaced
+/// by the P2-J5 deep-copy walker.
 export fn zap_proc_send(
     process: *anyopaque,
     target_pid_bits: u64,
     payload_pointer: ?[*]const u8,
     payload_len: usize,
 ) callconv(.c) i32 {
-    const context = contextFromHandle(process);
+    const context = enterUserSend(process);
     const target = concurrency.Pid.fromBits(target_pid_bits);
-    last_dead_letter_reason = null;
 
     var fragment = mailbox_module.Fragment{};
     var payload_block: ?*LedgerBlock = null;
@@ -1891,22 +1906,28 @@ export fn zap_proc_send(
 /// pointer with ZERO byte copy. The caller supplies no domain and no reclaim
 /// hook: the kernel stamps the witness from the SENDER's admission (its
 /// relocation domain and its manager's `free_detached_region`) and enqueues
-/// only into a live target admitted to that same domain. Returns `ok`,
-/// `dead_lettered`, `relocation_domain_mismatch` (nothing enqueued — the
-/// sender re-adopts and copies), or `out_of_memory`. On every non-`ok` result
-/// nothing was enqueued and the CALLER still owns the detached region.
+/// only into a live target admitted to that same domain. This is the move's
+/// one authority — there is no separate admissibility query — so the target
+/// is resolved exactly once per move. Returns `ok`, `dead_lettered`,
+/// `relocation_domain_mismatch` (nothing enqueued — the sender re-adopts and
+/// copies), or `out_of_memory`. On every non-`ok` result nothing was enqueued
+/// and the CALLER still owns the detached region. A dead letter is forwarded
+/// to the dead-letter sink like any user send's.
 export fn zap_proc_send_region(
     process: *anyopaque,
     target_pid_bits: u64,
     root_pointer: [*]const u8,
     byte_length: usize,
 ) callconv(.c) i32 {
-    const context = contextFromHandle(process);
+    const context = enterUserSend(process);
     const outcome = context.sendRegion(concurrency.Pid.fromBits(target_pid_bits), root_pointer, byte_length) catch
         return ZapProcStatus.out_of_memory;
     return switch (outcome) {
         .delivered => ZapProcStatus.ok,
-        .dead_lettered => ZapProcStatus.dead_lettered,
+        .dead_lettered => blk: {
+            forwardDeadLetterToSink(context, target_pid_bits);
+            break :blk ZapProcStatus.dead_lettered;
+        },
         .relocation_domain_mismatch => ZapProcStatus.relocation_domain_mismatch,
     };
 }
@@ -1917,7 +1938,8 @@ export fn zap_proc_send_region(
 /// hook invoked if the envelope is freed without the receiver taking the
 /// reference (a receiver teardown drain). On `dead_lettered`/`out_of_memory`
 /// nothing was enqueued; the CALLER re-owns the reference (the kernel does
-/// not reclaim it here).
+/// not reclaim it here). A dead letter is forwarded to the dead-letter sink
+/// like any user send's.
 export fn zap_proc_send_flight(
     process: *anyopaque,
     target_pid_bits: u64,
@@ -1925,7 +1947,7 @@ export fn zap_proc_send_flight(
     byte_length: usize,
     reclaim: mailbox_module.MovedReclaimFn,
 ) callconv(.c) i32 {
-    const context = contextFromHandle(process);
+    const context = enterUserSend(process);
     const fragment = mailbox_module.Fragment{
         .payload_pointer = root_pointer,
         .payload_byte_length = byte_length,
@@ -1936,18 +1958,11 @@ export fn zap_proc_send_flight(
         return ZapProcStatus.out_of_memory;
     return switch (outcome) {
         .delivered => ZapProcStatus.ok,
-        .dead_lettered => ZapProcStatus.dead_lettered,
+        .dead_lettered => blk: {
+            forwardDeadLetterToSink(context, target_pid_bits);
+            break :blk ZapProcStatus.dead_lettered;
+        },
     };
-}
-
-/// The advisory region-move pre-check (P1-PROG-03a): whether
-/// `target_pid_bits` resolves — generation-checked, under pin — to a LIVE
-/// process admitted to the calling process's relocation domain. The sender
-/// asks BEFORE detaching; a "no" goes straight to the copy send. It never
-/// trusts the pid's claimed model bits. Advisory only: `zap_proc_send_region`'s
-/// enqueue is the authoritative check.
-export fn zap_proc_region_move_admissible(process: *anyopaque, target_pid_bits: u64) callconv(.c) bool {
-    return contextFromHandle(process).regionMoveAdmissible(concurrency.Pid.fromBits(target_pid_bits));
 }
 
 /// How a parked envelope's payload travels (`mailbox.Transfer`'s tag), as the
@@ -8911,7 +8926,11 @@ test "abi: a hibernated process is torn down cleanly at runtime deinit (no wake 
 //   * the per-process binding mints a relocation admission only from REFC
 //     v1.2 plus an `RLOC` attestation with a non-zero domain (K1);
 //   * the authoritative enqueue refuses a region whose sender domain differs
-//     from the receiver's, and a zero domain never matches (K2, K3, K8);
+//     from the receiver's, and a zero domain never matches (K2, K3); it
+//     compares the LIVE target's admitted domain, never the pid's model bits
+//     (K8 generation, K10 domain);
+//   * the publish is the region move's only target resolution, so a move
+//     send to a dead pid is exactly one dead letter (K13);
 //   * a same-domain region still delivers and the receive-side commit clears
 //     the obligation (K4, guard);
 //   * the region receive refuses a flight fragment or a foreign-domain witness
@@ -8923,10 +8942,10 @@ test "abi: a hibernated process is torn down cleanly at runtime deinit (no wake 
 //     never by a caller-chosen (manifest) hook (K7);
 //   * the publish OOM path still rolls back with no reclaim (K9, guard).
 //
-// The cells publish through `zap_proc_send_region` / `zap_proc_send_flight`,
-// pre-check with `zap_proc_region_move_admissible`, and receive regions
-// through `zap_proc_envelope_begin_region_adopt` + `..._commit_region_adopt`
-// (flights through `zap_proc_envelope_take_flight`); the test cores attest
+// The cells publish through `zap_proc_send_region` / `zap_proc_send_flight`
+// and receive regions through `zap_proc_envelope_begin_region_adopt` +
+// `..._commit_region_adopt` (flights through
+// `zap_proc_envelope_take_flight`); the test cores attest
 // through the kernel's own `RLOC`/`REFC` declarations, and K1 reads the
 // `ManagerAdmission` `createProcessBinding` minted into the PCB.
 // ---------------------------------------------------------------------------
@@ -9499,13 +9518,11 @@ test "abi: relocation — an orphan is reclaimed by the detaching manager" {
 /// K8 probe: the sender's view of a stale target whose slot was recycled.
 const RelocationStaleTargetProbe = struct {
     stale_target_bits: u64 = 0,
-    move_admissible: ?bool = null,
     send_status: i32 = std.math.minInt(i32),
 };
 
 fn relocationStaleTargetSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const probe: *RelocationStaleTargetProbe = @ptrCast(@alignCast(argument.?));
-    probe.move_admissible = zap_proc_region_move_admissible(process, probe.stale_target_bits);
     probe.send_status = zap_proc_send_region(
         process,
         probe.stale_target_bits,
@@ -9514,7 +9531,7 @@ fn relocationStaleTargetSenderEntry(process: *anyopaque, argument: ?*anyopaque) 
     );
 }
 
-test "abi: relocation — region_move_admissible tracks the target generation" {
+test "abi: relocation — the region publish tracks the target generation" {
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
     defer zap_proc_runtime_deinit();
     bindTestManager();
@@ -9545,10 +9562,10 @@ test "abi: relocation — region_move_admissible tracks the target generation" {
     try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
 
-    // The admissibility pre-check resolves the generation (a stale pid is not
-    // admissible) instead of trusting the claimed model bits, and the
-    // authoritative enqueue dead-letters with nothing reclaimed.
-    try testing.expectEqual(@as(?bool, false), probe.move_admissible);
+    // The publish resolves the generation instead of trusting the claimed
+    // model bits: the stale pid dead-letters (it is never compared against the
+    // recycled domain-B occupant, which would answer
+    // `relocation_domain_mismatch`), with nothing reclaimed.
     try testing.expectEqual(ZapProcStatus.dead_lettered, probe.send_status);
     try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
@@ -9609,25 +9626,31 @@ test "abi: relocation — send_region OOM rolls back with no reclaim" {
     try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
 }
 
-/// K10 probe: one admitted sender's pre-check answers for three LIVE targets
-/// (same domain, other domain, unattested), plus the markers that release them.
+/// K10 probe: one admitted sender's region publish to three LIVE targets
+/// (same domain, other domain, unattested), each followed by a marker.
 const RelocationAdmissibilityProbe = struct {
     target_bits: [3]u64 = .{ 0, 0, 0 },
-    admissible: [3]?bool = .{ null, null, null },
+    publish_status: [3]i32 = .{ std.math.minInt(i32), std.math.minInt(i32), std.math.minInt(i32) },
 };
 
 fn relocationAdmissibilitySenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const probe: *RelocationAdmissibilityProbe = @ptrCast(@alignCast(argument.?));
-    for (probe.target_bits, &probe.admissible) |target_bits, *answer| {
-        answer.* = zap_proc_region_move_admissible(process, target_bits);
+    for (probe.target_bits, &probe.publish_status) |target_bits, *status| {
+        status.* = zap_proc_send_region(
+            process,
+            target_bits,
+            &relocation_payload_storage,
+            relocation_payload_storage.len,
+        );
     }
-    // Release the parked targets (each takes exactly one envelope and exits).
+    // Release the parked targets (each takes exactly one envelope and exits);
+    // a target that was refused the region takes this marker first.
     for (probe.target_bits) |target_bits| {
         _ = zap_proc_send(process, target_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
     }
 }
 
-test "abi: relocation — region_move_admissible admits only a live same-domain target" {
+test "abi: relocation — the region publish admits only a live same-domain target" {
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
     defer zap_proc_runtime_deinit();
     bindTestManager();
@@ -9649,12 +9672,21 @@ test "abi: relocation — region_move_admissible admits only a live same-domain 
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
 
     // All three targets are refcounted, so model bits cannot separate them;
-    // only the admitted domains can: A′ shares domain A, B does not, and an
-    // unattested manager's zero domain never matches.
-    try testing.expectEqual(@as(?bool, true), probe.admissible[0]);
-    try testing.expectEqual(@as(?bool, false), probe.admissible[1]);
-    try testing.expectEqual(@as(?bool, false), probe.admissible[2]);
+    // only the admitted domains can: A′ shares domain A and is enqueued the
+    // region (its first envelope), B does not and an unattested manager's zero
+    // domain never matches, so both are refused with nothing enqueued (their
+    // first envelope is the marker).
+    try testing.expectEqual(ZapProcStatus.ok, probe.publish_status[0]);
+    try testing.expectEqual(ZapProcStatus.relocation_domain_mismatch, probe.publish_status[1]);
+    try testing.expectEqual(ZapProcStatus.relocation_domain_mismatch, probe.publish_status[2]);
+    try testing.expectEqual(@as(?bool, false), target_probes[0].first_envelope_was_marker);
+    try testing.expectEqual(@as(?bool, true), target_probes[1].first_envelope_was_marker);
+    try testing.expectEqual(@as(?bool, true), target_probes[2].first_envelope_was_marker);
     for (target_probes) |target_probe| try testing.expect(target_probe.receiver_finished);
+    // A′ freed the one delivered region without adopting it: reclaimed once,
+    // through the witness (A's free function).
+    try testing.expectEqual(@as(usize, 1), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
 }
 
 /// K11 receiver: take the region envelope and free it WITHOUT adopting it —
@@ -9747,11 +9779,9 @@ test "abi: relocation — flight take refuses a region and keeps its reclaim obl
 /// container (`ProcessRuntime.attemptRegionMoveSend` plus `send_message_moved`'s
 /// copy fallback), minus the manager detach/re-adopt the kernel never sees —
 /// the test payload is a static buffer. Returns the status the runtime's send
-/// reports. K13 drives it at a dead target.
+/// reports. K13 drives it at a dead target. The publish is the only kernel
+/// call before the copy fallback: it is the move's one authority.
 fn relocationMoveSendAsTheRuntimeRunsIt(process: *anyopaque, target_pid_bits: u64) i32 {
-    if (!zap_proc_region_move_admissible(process, target_pid_bits)) {
-        return zap_proc_send(process, target_pid_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
-    }
     const status = zap_proc_send_region(
         process,
         target_pid_bits,
