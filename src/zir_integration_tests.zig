@@ -3854,6 +3854,72 @@ fn runManifestProject(
     manifest_memory: []const u8,
     flags: []const []const u8,
 ) TestError!ManifestRunResult {
+    return runManifestProjectWithProgram(
+        allocator,
+        subcommand,
+        manifest_optimize,
+        manifest_memory,
+        flags,
+        manifest_marker_program_source,
+    );
+}
+
+/// The default `lib/cli.zap` of `runManifestProject`: prints
+/// `manifest-marker=abc` and exits 0 in every optimize mode.
+const manifest_marker_program_source =
+    \\pub struct Cli {
+    \\  pub fn main(_args :: [String]) -> u8 {
+    \\    s = "a" <> "b" <> "c"
+    \\    IO.puts("manifest-marker=" <> s)
+    \\    "ok"
+    \\    0
+    \\  }
+    \\}
+;
+
+/// A `lib/cli.zap` whose behavior names the optimize mode it was compiled
+/// in (the CD-21 discriminator). The runtime's integer-overflow policy
+/// switches on Zig's `builtin.mode` of the emitted program, so adding one
+/// to the largest `i64` traps in Debug and ReleaseSafe (stderr
+/// `** (arithmetic_error) integer overflow`, non-zero exit) and wraps in
+/// ReleaseFast and ReleaseSmall (prints `-9223372036854775808`, exit 0).
+const manifest_optimize_probe_program_source =
+    \\pub struct Cli {
+    \\  pub fn main(_args :: [String]) -> u8 {
+    \\    IO.puts(Integer.to_string(add_one(9223372036854775807)))
+    \\    0
+    \\  }
+    \\
+    \\  fn add_one(value :: i64) -> i64 {
+    \\    value + 1
+    \\  }
+    \\}
+;
+
+/// The line `manifest_optimize_probe_program_source` prints when it was
+/// compiled in a wrapping (ReleaseFast/ReleaseSmall) mode.
+const manifest_optimize_probe_wrapped_line = "-9223372036854775808";
+
+/// Assert that a `manifest_optimize_probe_program_source` run executed a
+/// program compiled in a trapping mode (Debug or ReleaseSafe): it ran,
+/// trapped on the overflow with a non-zero exit, and never printed the
+/// wrapped value. A build failure fails the stderr check (it never
+/// reaches the overflow).
+fn expectManifestOptimizeProbeTrapped(result: ManifestRunResult) !void {
+    try std.testing.expect(result.exit_code != 0);
+    try std.testing.expect(std.mem.indexOf(u8, result.stderr, "(arithmetic_error) integer overflow") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.stdout, manifest_optimize_probe_wrapped_line) == null);
+}
+
+/// `runManifestProject` with an explicit `lib/cli.zap` source.
+fn runManifestProjectWithProgram(
+    allocator: std.mem.Allocator,
+    subcommand: []const u8,
+    manifest_optimize: []const u8,
+    manifest_memory: []const u8,
+    flags: []const []const u8,
+    program_source: []const u8,
+) TestError!ManifestRunResult {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -3881,20 +3947,9 @@ fn runManifestProject(
     , .{ manifest_optimize, manifest_memory }) catch return error.OutOfMemory;
     defer allocator.free(build_source);
 
-    const prog_source =
-        \\pub struct Cli {
-        \\  pub fn main(_args :: [String]) -> u8 {
-        \\    s = "a" <> "b" <> "c"
-        \\    IO.puts("manifest-marker=" <> s)
-        \\    "ok"
-        \\    0
-        \\  }
-        \\}
-    ;
-
     tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "build.zap", .data = build_source }) catch
         return error.Unexpected;
-    tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "lib/cli.zap", .data = prog_source }) catch
+    tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "lib/cli.zap", .data = program_source }) catch
         return error.Unexpected;
 
     const tmp_dir_path = tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator) catch
@@ -4809,24 +4864,37 @@ test "CLI script flags: -D flags consumed, post-path args forward verbatim" {
 test "CLI manifest: -Doptimize=Debug overrides manifest optimize: :release_fast (zap build)" {
     const allocator = std.testing.allocator;
     // The manifest declares release_fast; the CLI forces Debug. The
-    // robust observable is that the build SUCCEEDS end-to-end under
-    // the override and the binary runs correctly — exercising the
-    // full CTFE→applyBuildOverrides→compileAndLink path with the CLI
-    // value, not the manifest value.
-    var r = try runManifestProject(allocator, "build", ":release_fast", "Memory.ARC", &.{"-Doptimize=Debug"});
+    // installed binary must have been COMPILED in Debug: the overflow
+    // probe traps (a release_fast build would wrap and exit 0), so a
+    // dropped override cannot pass as a successful build.
+    var r = try runManifestProjectWithProgram(
+        allocator,
+        "build",
+        ":release_fast",
+        "Memory.ARC",
+        &.{"-Doptimize=Debug"},
+        manifest_optimize_probe_program_source,
+    );
     defer r.deinit();
 
-    try std.testing.expectEqual(@as(u8, 0), r.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, r.stdout, "manifest-marker=abc") != null);
+    try expectManifestOptimizeProbeTrapped(r);
 }
 
 test "CLI manifest: -Doptimize overrides manifest for zap run <target>" {
     const allocator = std.testing.allocator;
-    var r = try runManifestProject(allocator, "run", ":release_fast", "Memory.ARC", &.{"-Doptimize=Debug"});
+    // Same discriminator through `zap run <target>`: the executed program
+    // was compiled in Debug, not the manifest's release_fast.
+    var r = try runManifestProjectWithProgram(
+        allocator,
+        "run",
+        ":release_fast",
+        "Memory.ARC",
+        &.{"-Doptimize=Debug"},
+        manifest_optimize_probe_program_source,
+    );
     defer r.deinit();
 
-    try std.testing.expectEqual(@as(u8, 0), r.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, r.stdout, "manifest-marker=abc") != null);
+    try expectManifestOptimizeProbeTrapped(r);
 }
 
 test "CLI manifest: -Dmemory overrides manifest memory: (override selects the named backend)" {
