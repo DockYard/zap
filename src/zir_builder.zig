@@ -11640,20 +11640,14 @@ pub const ZirDriver = struct {
                     self.arc_managed_locals.contains(rel.value);
                 if (!self.shouldSkipArc(rel.value) or emit_deep_walk_under_no_refcount) {
                     // Phase 2 Class B: dispatch on the IR-level kind
-                    // enum so callers control deep vs shallow free
-                    // semantics rather than every release-emission
-                    // site re-deciding between runtime helpers. The
-                    // `.release` kind lowers to `releaseAny` (full
-                    // ARC release: decrement refcount, deep-walk
-                    // children on zero-transition, free); the
-                    // `.free` kind lowers to `freeAny` (shallow free
-                    // when the refcount is statically known to be 1
-                    // and children have already been extracted by
-                    // an inner consumer — destructive-optional
-                    // dispatch).
+                    // enum rather than every release-emission site
+                    // re-deciding between runtime helpers. The
+                    // `.release` and `.aggregate_component` kinds lower
+                    // to `releaseAny` (full ARC release: decrement
+                    // refcount, deep-walk children on zero-transition,
+                    // free).
                     const helper_name: []const u8 = switch (rel.kind) {
                         .release, .aggregate_component => "releaseAny",
-                        .free => "freeAny",
                         .protocol_box_drop => unreachable, // handled above
                     };
                     const val_ref = if (rel.kind == .aggregate_component)

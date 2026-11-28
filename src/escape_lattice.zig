@@ -1095,17 +1095,6 @@ pub const FieldDrop = struct {
     field_index: u32,
     needs_recursive_drop: bool,
     local: ?ir.LocalId = null,
-    /// `.deep` (default) emits a `releaseAny` that walks the value's
-    /// indirect-storage Arc'd fields and decrements every child's
-    /// refcount. `.shallow` emits `freeAny` and does no children
-    /// walk — used by the destructive-optional-dispatch path where
-    /// every indirect-storage child of the scrutinee was already
-    /// extracted-and-consumed (its ownership transferred to a
-    /// callee), so the parent must only reclaim its own allocation
-    /// without dereferencing the now-freed child pointers.
-    kind: Kind = .deep,
-
-    pub const Kind = enum { deep, shallow };
 };
 
 pub const DropSpecialization = struct {

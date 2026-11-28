@@ -299,6 +299,15 @@ pub struct SumParameterDispatchTest {
         assert(borrowed_last_twig(fork) == 2)
       }
     }
+
+    test("a field bound before a case and handed to a borrowed union-dispatched parameter inside an arm") {
+      assert_no_leaks {
+        assert(borrowed_arm_last_twig(make_fork()) == 2)
+        fork = make_fork()
+        assert(borrowed_arm_last_twig(fork) == 2)
+        assert(borrowed_arm_last_twig(fork) == 2)
+      }
+    }
   }
 
   describe("groups of one name at different arities") {
@@ -707,6 +716,22 @@ pub struct SumParameterDispatchTest {
   }
 
   fn borrowed_last_twig(twig :: borrowed SumParameterDispatchTest.Twig) -> i64 {
+    List.length(twig.items)
+  }
+
+  fn borrowed_arm_last_twig(fork :: borrowed SumParameterDispatchTest.Fork) -> i64 if List.length(fork.items) > 0 {
+    right = fork.right
+    case fork.items {
+      [] -> borrowed_arm_last_twig(fork.left)
+      _ -> borrowed_arm_last_twig(right)
+    }
+  }
+
+  fn borrowed_arm_last_twig(fork :: borrowed SumParameterDispatchTest.Fork) -> i64 {
+    borrowed_arm_last_twig(fork.left)
+  }
+
+  fn borrowed_arm_last_twig(twig :: borrowed SumParameterDispatchTest.Twig) -> i64 {
     List.length(twig.items)
   }
 

@@ -2646,7 +2646,7 @@ test "a borrowed optional payload passing a field to its own tail call gets no P
     try expectNoPerceusReleaseOfNarrowedPayload(.borrowed);
 }
 
-test "an owned optional payload gets no Perceus release beside its branch-exit drops" {
+test "an owned optional payload gets no Perceus release" {
     try expectNoPerceusReleaseOfNarrowedPayload(.owned);
 }
 

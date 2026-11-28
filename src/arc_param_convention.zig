@@ -4678,9 +4678,8 @@ const ExclusiveMutatingReceiverAudit = struct {
             // one gets a fresh manufactured owner). They carry no
             // independent ownership semantics for the parameter, so
             // they must not veto the receiver-only audit. Any other
-            // retain/release kind at this stage (e.g. `.persistent`,
-            // `.free` — today only produced by LATER passes) is
-            // outside this contract and conservatively vetoes via
+            // retain/release kind at this stage (e.g. `.persistent`)
+            // is outside this contract and conservatively vetoes via
             // the generic use scan below.
             .retain => |r| if (r.kind == .normal and containsAlias(self.alias_set, r.value)) return,
             .release => |r| if (r.kind == .release and containsAlias(self.alias_set, r.value)) return,

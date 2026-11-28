@@ -298,16 +298,12 @@ pub fn materializeAnalysisArcOps(
             if (!all_materializable) continue;
             for (spec.field_drops) |fd| {
                 const target_local = fd.local.?;
-                const release_kind: ir.ReleaseKind = switch (fd.kind) {
-                    .deep => .release,
-                    .shallow => .free,
-                };
                 try pending.add(.{
                     .block = spec.insertion_point.block,
                     .path = spec.insertion_point.path,
                     .instr_index = spec.insertion_point.instr_index,
                     .position = if (spec.insertion_point.position == .before) .before else .after,
-                    .new_instr = .{ .release = .{ .value = target_local, .kind = release_kind } },
+                    .new_instr = .{ .release = .{ .value = target_local } },
                     .origin = .{ .kind = .drop_spec, .src_index = src_idx },
                     .expected_identity = spec.insertion_point.expected_identity,
                 });

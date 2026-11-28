@@ -3700,12 +3700,6 @@ pub const ReleaseKind = enum {
     /// retain rebinds the extracted local to a clone, so this release must target
     /// the original aggregate component value captured before that rebind.
     aggregate_component,
-    /// Shallow free: refcount must be statically known to be 1 at
-    /// this point; destroys the parent allocation without walking
-    /// children. Used by destructive-optional-dispatch where
-    /// children were already extracted and consumed by inner
-    /// calls. Lowers to `ArcRuntime.freeAny`.
-    free,
     /// Phase 1.2.5.d protocol-existential drop. Routes the release
     /// through the per-protocol synthetic `<Protocol>VTable.drop(box)`
     /// helper rather than the standard `releaseAny` dispatcher. The
@@ -3720,12 +3714,11 @@ pub const ReleaseKind = enum {
 
 pub const Release = struct {
     value: LocalId,
-    /// Flavor of release. Defaults to `.release` for backward compat
-    /// with existing `.{ .release = .{ .value = x } }` constructions.
-    /// `arc_drop_insertion` and the Phase 2 materialization pass
-    /// emit `.release` (deep) by default; the optimizer / drop-
-    /// specialization pass refines selected releases to `.free`
-    /// when liveness proves the value is statically unique.
+    /// Flavor of release. Defaults to `.release` (the deep
+    /// `releaseAny`), which `arc_drop_insertion` and the Phase 2
+    /// materialization pass emit; the IR builder refines a release of
+    /// a protocol box to `.protocol_box_drop`, and the aggregate-
+    /// component release is `.aggregate_component`.
     kind: ReleaseKind = .release,
     /// Phase 1.2.5.d — when `kind == .protocol_box_drop`, the bare
     /// protocol name used to find the synthetic

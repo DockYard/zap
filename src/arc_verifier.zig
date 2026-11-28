@@ -1042,11 +1042,9 @@ fn verifyInstruction(
             }
         },
         .union_init => |ui| {
-            // A `.borrowed` union is a view of a borrowed payload (the
-            // self-tail borrow-through of arc_ownership): it owns nothing
-            // and is itself held to V1/V3/V5, so its borrowed operand
-            // escapes nowhere.
-            if (ownershipOf(function, ui.dest) != .borrowed) {
+            if (ownershipOf(function, ui.dest) == .borrowed) {
+                try checkBorrowedUnionOperand(function, ui.value);
+            } else {
                 try checkAggregateOperand(function, ui.value, "union_init");
             }
         },
@@ -1086,6 +1084,28 @@ fn checkAggregateOperand(
             "borrowed local must not escape into aggregate storage; promote via copy_value first",
             operand,
             instr_tag,
+        );
+        return error.ArcInvariantViolation;
+    }
+}
+
+/// V3 helper for a `.borrowed` union: a view of a borrowed payload (the
+/// self-tail borrow-through of arc_ownership) that owns nothing and is
+/// itself held to V1/V3/V5, so a borrowed operand escapes nowhere through
+/// it. An owned operand is rejected: `union_init` takes the operand's
+/// reference, and a borrowed union never gets a drop that would release
+/// it.
+fn checkBorrowedUnionOperand(
+    function: *const ir.Function,
+    operand: ir.LocalId,
+) VerifyError!void {
+    if (ownershipOf(function, operand) == .owned) {
+        emitDiagnostic(
+            function,
+            "V3",
+            "owned local must not be wrapped into a borrowed union; nothing releases the reference the union takes",
+            operand,
+            "union_init",
         );
         return error.ArcInvariantViolation;
     }
@@ -1892,6 +1912,26 @@ test "arc_verifier: rejects an owned union holding a borrowed payload (V3)" {
         .{ .ret = .{ .value = null } },
     };
     var function = try buildTestFunction(allocator, "test_v3_owned_union", &instrs, &ownership, &conventions, .trivial);
+    defer freeTestFunction(allocator, &function);
+
+    try testing.expectError(error.ArcInvariantViolation, verifyFunctionStandalone(allocator, &function));
+}
+
+test "arc_verifier: rejects a borrowed union holding an owned payload (V3)" {
+    // A `.borrowed` union owns nothing and no drop ever releases it, while
+    // `union_init` takes the owned operand's reference: an owned payload
+    // wrapped into a borrowed union is a reference nothing releases.
+    var guard = SuppressDiagnostics.init();
+    defer guard.deinit();
+    const allocator = testing.allocator;
+    const ownership = [_]ir.OwnershipClass{ .borrowed, .owned, .borrowed };
+    const conventions = [_]ir.ParamConvention{.borrowed};
+    const instrs = [_]ir.Instruction{
+        .{ .call_named = .{ .dest = 1, .name = "make_twig", .args = &.{}, .arg_modes = &.{} } },
+        .{ .union_init = .{ .dest = 2, .union_type = "LastUnion", .variant_name = "Twig", .value = 1 } },
+        .{ .tail_call = .{ .name = "test_v3_borrowed_union_owned_payload", .args = &.{2} } },
+    };
+    var function = try buildTestFunction(allocator, "test_v3_borrowed_union_owned_payload", &instrs, &ownership, &conventions, .trivial);
     defer freeTestFunction(allocator, &function);
 
     try testing.expectError(error.ArcInvariantViolation, verifyFunctionStandalone(allocator, &function));
@@ -4222,17 +4262,15 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///        `shareAnyPersistent` now wraps; the canonical-dispatch count is
 ///        unchanged.)
 ///     3. `.release` IR handler deep branch: 1 × "releaseAny"
-///        (kind=.release in ReleaseKind dispatch)
-///     4. `.release` IR handler shallow branch: 1 × "freeAny"
-///        (kind=.free in ReleaseKind dispatch)
-///     5. `.reset` IR handler: 1 × "resetAny"
-///     6. `emitReuseAllocCall` helper: 1 × "reuseAllocByType"
+///        (kind=.release / .aggregate_component in ReleaseKind dispatch)
+///     4. `.reset` IR handler: 1 × "resetAny"
+///     5. `emitReuseAllocCall` helper: 1 × "reuseAllocByType"
 ///        — single source for every `reuseAllocByType` emission.
 ///        Called from the canonical `.reuse_alloc` IR handler AND
 ///        from the tuple_init / struct_init / union_init paths
 ///        when the construction instruction's `reuse_token` field
 ///        is set (populated by `arc_materialize.rewriteReuseConstructions`).
-///     7. `emitVTableMethodAdapter` consuming-receiver disposal:
+///     6. `emitVTableMethodAdapter` consuming-receiver disposal:
 ///        1 × "freeAny". The per-impl vtable method adapter is the
 ///        single canonical disposal point for a consumed receiver cell
 ///        whose ownership the impl call did NOT take: the
@@ -4249,16 +4287,16 @@ fn v10CountForbiddenEmissions(source: []const u8, verbose: bool) usize {
 ///   bump), but that is not a forbidden ARC runtime call — pure
 ///   bookkeeping, no refcount effect.
 ///
-/// Total expected: 7 — the permanent floor. Every retain / release
+/// Total expected: 6 — the permanent floor. Every retain / release
 /// / reset / reuse_alloc runtime call now passes through exactly one
-/// of the seven canonical dispatch points above. The phase 2/3 IR-
+/// of the six canonical dispatch points above. The phase 2/3 IR-
 /// source-of-truth invariant is enforced: a runtime ARC operation
 /// is observable iff the IR contains a corresponding `.retain` /
 /// `.release` / `.reset` / `.reuse_alloc` opcode (or a construction
 /// instruction with `reuse_token` set, which lowers via
 /// `emitReuseAllocCall`, or a consuming protocol-method adapter,
 /// which lowers via `emitVTableMethodAdapter`).
-const v10_expected_total: usize = 7;
+const v10_expected_total: usize = 6;
 
 test "V10: zir_builder.zig forbidden ARC emissions match phase-tracked allowlist" {
     const observed = v10CountForbiddenEmissions(v10_zir_builder_source, false);
