@@ -9137,6 +9137,93 @@ test "incremental frontend propagates changed callee behavior through indirect c
     broken.deinit();
 }
 
+/// Evaluate `local_name` of the struct whose name segments are
+/// `struct_segments` and expect `expected`. The IR names a struct's
+/// functions by the struct's packed symbol prefix (`ast.structSymbolPrefix`).
+fn expectStructFunctionCtfeBool(
+    alloc: std.mem.Allocator,
+    program: ir.Program,
+    struct_segments: []const []const u8,
+    local_name: []const u8,
+    expected: bool,
+) !void {
+    const struct_prefix = try ast.structSymbolPrefix(alloc, struct_segments);
+    const function = testFunctionByStructLocal(program, struct_prefix, local_name) orelse
+        return error.TestExpectedFunctionMissing;
+    try expectCtfeBool(alloc, program, function.name, expected);
+}
+
+/// Compile a one-struct program whose `flag/0` returns `true`, edit only
+/// that function's body to return `false`, and expect the incremental
+/// rebuild to compile the edit.
+fn expectIncrementalBodyEditRecompiles(
+    comptime struct_name: []const u8,
+    struct_segments: []const []const u8,
+    comptime file_path: []const u8,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var state = FrontendIncrementalState.init(std.testing.allocator);
+    defer state.deinit();
+
+    var file_to_structs = std.StringHashMap([]const []const u8).init(alloc);
+    const file_structs = [_][]const u8{struct_name};
+    try file_to_structs.put(file_path, &file_structs);
+    var file_imported_by = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_globs = std.StringHashMap([]const []const u8).init(alloc);
+    var file_compile_after_files = std.StringHashMap([]const []const u8).init(alloc);
+    const graph = FrontendDependencyGraph{
+        .file_to_structs = &file_to_structs,
+        .file_imported_by = &file_imported_by,
+        .file_compile_after_globs = &file_compile_after_globs,
+        .file_compile_after_files = &file_compile_after_files,
+    };
+    const struct_order = [_][]const u8{struct_name};
+
+    const original_source =
+        "pub struct " ++ struct_name ++ " {\n" ++
+        "  pub fn flag() -> Bool { true }\n" ++
+        "}\n";
+    const edited_source =
+        "pub struct " ++ struct_name ++ " {\n" ++
+        "  pub fn flag() -> Bool { false }\n" ++
+        "}\n";
+
+    {
+        var original_units = [_]SourceUnit{
+            .{ .file_path = file_path, .source = original_source, .primary_struct_name = struct_name },
+        };
+        var initial = try state.prepare(alloc, &original_units, graph, .{
+            .show_progress = false,
+            .struct_order = &struct_order,
+        });
+        defer initial.deinit();
+        try expectStructFunctionCtfeBool(alloc, initial.result.ir_program, struct_segments, "flag__0", true);
+        try initial.commit();
+    }
+
+    var edited_units = [_]SourceUnit{
+        .{ .file_path = file_path, .source = edited_source, .primary_struct_name = struct_name },
+    };
+    var edited = try state.prepare(alloc, &edited_units, graph, .{
+        .show_progress = false,
+        .struct_order = &struct_order,
+    });
+    defer edited.deinit();
+    try expectStructFunctionCtfeBool(alloc, edited.result.ir_program, struct_segments, "flag__0", false);
+    try edited.commit();
+}
+
+test "incremental frontend recompiles a body edit in a struct whose name has an underscore" {
+    try expectIncrementalBodyEditRecompiles("Foo_Bar", &.{"Foo_Bar"}, "lib/foo_bar.zap");
+}
+
+test "incremental frontend recompiles a body edit in a dotted struct whose segment has an underscore" {
+    try expectIncrementalBodyEditRecompiles("Tool.Entry_Point", &.{ "Tool", "Entry_Point" }, "lib/tool/entry_point.zap");
+}
+
 test "incremental frontend macro provider body changes select only expansion consumers" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
