@@ -4235,9 +4235,31 @@ fn copyTreeCwd(
     }
 }
 
-/// Install the identity-keyed cached artifact at `cached_artifact_path`
-/// (and its debug-symbol bundle when `debug_symbols_required`) at the
-/// installed path `output_path`.
+/// Make the `<artifact>.zap-symbols` sidecar at `destination_artifact_path`
+/// the one at `source_artifact_path`. The program's crash reporter loads
+/// `<its own path>.zap-symbols`, so a sidecar travels with its binary. A
+/// source without one recorded no Zap symbols, and the backend's rule is
+/// "no symbols, no table": the destination's sidecar, which another build
+/// left there, is removed rather than kept beside a binary it does not
+/// describe.
+fn mirrorSymbolTableSidecar(
+    allocator: std.mem.Allocator,
+    source_artifact_path: []const u8,
+    destination_artifact_path: []const u8,
+) !void {
+    const source_sidecar_path = try symbolTableSidecarPath(allocator, source_artifact_path);
+    defer allocator.free(source_sidecar_path);
+    const destination_sidecar_path = try symbolTableSidecarPath(allocator, destination_artifact_path);
+    defer allocator.free(destination_sidecar_path);
+    switch (try symbolTableSidecarFileAccess(source_sidecar_path)) {
+        .present => try copyFileCwd(source_sidecar_path, destination_sidecar_path),
+        .missing => try deleteManifestDaemonFileIfPresent(destination_sidecar_path),
+    }
+}
+
+/// Install the identity-keyed cached artifact at `cached_artifact_path`,
+/// its symbol table sidecar, and its debug-symbol bundle when
+/// `debug_symbols_required`, at the installed path `output_path`.
 fn installCachedManifestArtifact(
     allocator: std.mem.Allocator,
     cached_artifact_path: []const u8,
@@ -4246,6 +4268,7 @@ fn installCachedManifestArtifact(
 ) !void {
     if (!std.mem.eql(u8, cached_artifact_path, output_path)) {
         try copyFileCwd(cached_artifact_path, output_path);
+        try mirrorSymbolTableSidecar(allocator, cached_artifact_path, output_path);
     }
     if (debug_symbols_required) {
         const cached_dsym_path = try debugSymbolBundlePath(allocator, cached_artifact_path);
@@ -4256,6 +4279,9 @@ fn installCachedManifestArtifact(
     }
 }
 
+/// Publish the artifact linked at `output_path`, its symbol table sidecar,
+/// and its debug-symbol bundle when `config` needs one, into the
+/// identity-keyed cache entry `cached_artifact_path`.
 fn publishManifestArtifactToCache(
     allocator: std.mem.Allocator,
     config: zap.builder.BuildConfig,
@@ -4264,6 +4290,7 @@ fn publishManifestArtifactToCache(
 ) !void {
     if (!std.mem.eql(u8, output_path, cached_artifact_path)) {
         try copyFileCwd(output_path, cached_artifact_path);
+        try mirrorSymbolTableSidecar(allocator, output_path, cached_artifact_path);
     }
     if (needsDarwinDebugSymbols(config)) {
         const output_dsym_path = try debugSymbolBundlePath(allocator, output_path);
@@ -15662,8 +15689,14 @@ var watch_session_stop_signal: std.atomic.Value(std.meta.Tag(std.posix.SIG)) = .
 /// session to stop at its next step boundary, so it can destroy its Zig
 /// context and remove its link directory. A repeat, while the session is
 /// still finishing a build or a program run, takes the signal's default
-/// action at once. Makes only async-signal-safe calls.
+/// action at once. Makes only async-signal-safe calls, and leaves `errno`
+/// as the interrupted code had it.
 fn handleWatchSessionStopSignal(signal: std.posix.SIG) callconv(.c) void {
+    // The signal can arrive between a failed system call and the read of
+    // its errno; a failed write of the notice must not replace that value.
+    const errno_location = std.c._errno();
+    const interrupted_errno = errno_location.*;
+    defer errno_location.* = interrupted_errno;
     if (watch_session_stop_signal.cmpxchgStrong(0, @intFromEnum(signal), .seq_cst, .seq_cst) == null) {
         const notice = "\n[stopping the watch session; repeat the signal to stop at once]\n";
         _ = std.posix.system.write(std.posix.STDERR_FILENO, notice.ptr, notice.len);
@@ -15779,18 +15812,27 @@ fn watchAndRebuild(
 }
 
 /// End the watch session once its body has returned (`session_result`) and
-/// its link directory removal has run (`cleanup_result`).
+/// its link directory removal has run (`cleanup_result`). A session that
+/// received a stop signal reports any failure and then ends the process by
+/// that signal, so the parent always sees how the session was stopped;
+/// otherwise a failure is returned.
 fn finishWatchSession(
     stop_signal_handlers: *const WatchSessionStopSignalHandlers,
     session_result: anytype,
     cleanup_result: anytype,
 ) !void {
+    if (receivedWatchSessionStopSignal()) |stop_signal| {
+        if (session_result) |_| {} else |err| {
+            std.debug.print("Error: the watch session failed while stopping: {s}\n", .{@errorName(err)});
+        }
+        if (cleanup_result) |_| {} else |err| {
+            std.debug.print("Error: could not remove the watch session link directory: {s}\n", .{@errorName(err)});
+        }
+        stop_signal_handlers.restore();
+        std.posix.raise(stop_signal) catch {};
+    }
     try session_result;
     try cleanup_result;
-
-    const stop_signal = receivedWatchSessionStopSignal() orelse return;
-    stop_signal_handlers.restore();
-    std.posix.raise(stop_signal) catch {};
 }
 
 /// The body of `watchAndRebuild`: returns once a stop signal has arrived,
