@@ -13,6 +13,16 @@
 #      the binary another daemon had linked there.
 #   3) Stopping the daemons leaves no daemon process, endpoint or private
 #      link directory behind.
+#   4) A watch session never publishes another identity's binary. A Debug
+#      watch session runs while a foreground ReleaseSmall build installs its
+#      binary at zap-out/bin; saving a source file without changing it (a
+#      touch) then triggers a watch rebuild with nothing to relink. The watch
+#      session used to link in place at zap-out/bin and publish that path,
+#      the ReleaseSmall binary, into the Debug cache entry: the rebuild ran a
+#      wrapping binary, and every later Debug build of the project hit the
+#      poisoned entry. Now the session links into its own private directory,
+#      installs zap-out/bin from its identity-keyed cache entry, runs that,
+#      and removes the directory when it stops.
 #
 # The discriminator is emitted code (CD-21): the runtime's integer-overflow
 # policy switches on Zig's `builtin.mode` of the compiled program, so an
@@ -37,6 +47,7 @@ unset ZAP_NO_MANIFEST_DAEMON ZAP_ZEST_NO_ISOLATE ZAP_ERROR_FORMAT ZAP_LEAKS_FATA
 
 scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/zap-manifest-daemon-identity.XXXXXX")
 project_dirs=()
+watch_pids=()
 
 shutdown_project_daemons() {
   # shutdown_project_daemons <project dir> — asks every daemon of the project
@@ -61,7 +72,11 @@ stop_project_daemons() {
 }
 
 cleanup() {
-  local project_dir
+  local project_dir pid
+  for pid in "${watch_pids[@]+"${watch_pids[@]}"}"; do
+    kill -KILL "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+  done
   for project_dir in "${project_dirs[@]+"${project_dirs[@]}"}"; do
     [ -d "$project_dir" ] && stop_project_daemons "$project_dir"
   done
@@ -151,6 +166,49 @@ expect_no_daemon() {
   fi
 }
 
+WATCH_READY_LINE="[watching for changes...]"
+
+watch_builds_in() {
+  # watch_builds_in <watch log> — how many builds the watch session has
+  # finished (each one ends with the ready line).
+  grep -cxF -- "$WATCH_READY_LINE" "$1" 2>/dev/null
+}
+
+wait_for_watch_builds() {
+  # wait_for_watch_builds <watch log> <watch pid> <count> — waits (up to
+  # 15 min) until the session has finished <count> builds; fails if the
+  # session exits first.
+  local watch_log=$1 watch_pid=$2 count=$3 attempt
+  for attempt in $(seq 1 4500); do
+    [ "$(watch_builds_in "$watch_log")" -ge "$count" ] && return 0
+    kill -0 "$watch_pid" 2>/dev/null || return 1
+    sleep 0.2
+  done
+  return 1
+}
+
+watch_build_output() {
+  # watch_build_output <watch log> <build number> — the output of the watch
+  # session's <build number>th build (1 is the initial build), including the
+  # program run that followed it, without the screen-clearing escapes the
+  # session writes before each rebuild.
+  awk -v build="$2" -v ready="$WATCH_READY_LINE" \
+    '{ gsub(/\033\[2J\033\[H/, "") } $0 == ready { finished++; next } finished == build - 1' "$1"
+}
+
+expect_no_watch_link_directory() {
+  # expect_no_watch_link_directory <description> <project dir> — no watch
+  # session link directory is left in the project.
+  local description=$1 project_dir=$2 leftovers
+  leftovers=$(cd "$project_dir" && ls -d .zap-cache/watch/* 2>/dev/null)
+  if [ -z "$leftovers" ]; then
+    echo "  PASS: $description"
+  else
+    echo "  FAIL: $description (left behind: $leftovers)"
+    fail=1
+  fi
+}
+
 echo "== 1) ZAP_NO_MANIFEST_DAEMON opts out of the daemon on every path =="
 opt_out_project=$(new_project opt_out)
 project_dirs+=("$opt_out_project")
@@ -184,6 +242,63 @@ fi
 echo "== 3) stopping the daemons leaves nothing behind =="
 shutdown_project_daemons "$shared_project"
 expect_no_daemon "no daemon process, endpoint or link directory after shutdown" "$shared_project"
+
+echo "== 4) a watch session never publishes another identity's binary =="
+watch_project=$(new_project watch)
+project_dirs+=("$watch_project")
+watch_log="$scratch_dir/watch.log"
+(cd "$watch_project" && exec "$ZAP" run "$TARGET" -Doptimize=Debug --watch) >"$watch_log" 2>&1 &
+watch_pid=$!
+watch_pids+=("$watch_pid")
+if ! wait_for_watch_builds "$watch_log" "$watch_pid" 1; then
+  output=$(cat "$watch_log")
+  code=1
+  report_failure "Debug watch session finishes its initial build" "no initial build"
+else
+  # The watch session reports a program's exit code only in its output.
+  output=$(watch_build_output "$watch_log" 1)
+  code=1
+  expect_trapped "initial watch build runs a Debug binary"
+  run_in_project "$watch_project" build "$TARGET" -Doptimize=ReleaseSmall
+  if [ "$code" -ne 0 ]; then
+    report_failure "foreground ReleaseSmall build during the watch session" "build failed"
+  fi
+  # Let any rebuild the foreground build might trigger finish before counting.
+  sleep 2
+  builds_before_save=$(watch_builds_in "$watch_log")
+  # A save that changes no content still changes the watched directory
+  # listing, so the session rebuilds, but it has nothing to relink. (A
+  # comment edit relinks: the frontend invalidates the edited struct.)
+  touch "$watch_project/lib/optimize_probe.zap"
+  if ! wait_for_watch_builds "$watch_log" "$watch_pid" $((builds_before_save + 1)); then
+    output=$(cat "$watch_log")
+    code=1
+    report_failure "watch session rebuilds after an unchanged save" "no rebuild"
+  else
+    output=$(watch_build_output "$watch_log" $((builds_before_save + 1)))
+    code=1
+    if printf '%s\n' "$output" | grep -qxF -- "$WRAPPED_VALUE"; then
+      report_failure "watch rebuild runs a Debug binary" "the rebuild ran a wrapping binary"
+    else
+      expect_trapped "watch rebuild runs a Debug binary"
+    fi
+    run_installed_binary "$watch_project"
+    expect_trapped "installed binary after the watch rebuild traps"
+  fi
+fi
+kill -TERM "$watch_pid" 2>/dev/null
+wait "$watch_pid" 2>/dev/null
+watch_status=$?
+if [ "$watch_status" -eq 143 ]; then
+  echo "  PASS: SIGTERM ends the watch session with the signal's status"
+else
+  echo "  FAIL: SIGTERM ends the watch session with the signal's status (status $watch_status, expected 143)"
+  fail=1
+fi
+expect_no_watch_link_directory "stopping the watch session removes its link directory" "$watch_project"
+run_in_project "$watch_project" run "$TARGET" -Doptimize=Debug
+expect_trapped "Debug run after the watch session traps"
+stop_project_daemons "$watch_project"
 
 if [ "$fail" -ne 0 ]; then
   echo "manifest-daemon identity acceptance: FAIL"
