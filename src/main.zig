@@ -18191,6 +18191,61 @@ test "prepared incremental backend entry functions include root" {
     try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{});
 }
 
+test "prepared incremental backend selection names a dotted struct by the module the backend emits" {
+    // The ZIR backend emits a struct's functions into a module named by the
+    // function's `struct_name` verbatim: `OptimizeProbe.Note`, never the
+    // dot-sanitized `OptimizeProbe_Note` (that name belongs to no module of
+    // a field-less struct, so preparing it fails with "unknown module").
+    var previous_modules = std.StringHashMap(u64).init(testing.allocator);
+    defer previous_modules.deinit();
+    try previous_modules.put("OptimizeProbe", 100);
+    try previous_modules.put("OptimizeProbe.Note", 200);
+
+    var current_hashes: ComputedIncrementalHashes = .{
+        .allocator = testing.allocator,
+        .modules = std.StringHashMap(u64).init(testing.allocator),
+    };
+    defer current_hashes.modules.deinit();
+    try current_hashes.modules.put("OptimizeProbe", 100);
+    try current_hashes.modules.put("OptimizeProbe.Note", 201);
+
+    const functions = [_]ir.Function{
+        testIncrementalFunction(1, "OptimizeProbe__add_one__1", "OptimizeProbe"),
+        testIncrementalFunction(2, "OptimizeProbe.Note__label__0", "OptimizeProbe.Note"),
+    };
+    const affected_functions = [_]ir.FunctionId{2};
+    const result: compiler.CompileResult = .{
+        .ir_program = .{ .functions = &functions, .type_defs = &.{}, .entry = null },
+        .incremental_backend_affected_function_ids = &affected_functions,
+    };
+
+    const backend_plan = try preparedBackendPlanForTest(&result, false, 0, &previous_modules, &current_hashes);
+    defer backend_plan.deinit(testing.allocator);
+
+    try testing.expect(!backend_plan.selection.include_root);
+    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{"OptimizeProbe.Note"});
+}
+
+test "incremental module hashes never name a dotted type's namespace prefix as a module" {
+    // `Probe.Box` is a standalone module (`Probe_Box`); its namespace prefix
+    // `Probe` owns no module unless a `Probe` struct emits functions.
+    const functions = [_]ir.Function{
+        testIncrementalFunction(1, "Probe.Box__get__1", "Probe.Box"),
+    };
+    const type_defs = [_]ir.TypeDef{
+        .{ .name = "Probe.Box", .kind = .{ .struct_def = .{ .fields = &.{} } } },
+    };
+    var hashes = try computeIncrementalHashes(testing.allocator, .{
+        .functions = &functions,
+        .type_defs = &type_defs,
+        .entry = null,
+    });
+    defer hashes.deinit();
+
+    try testing.expectEqual(@as(u32, 1), hashes.modules.count());
+    try testing.expect(hashes.modules.contains("Probe.Box"));
+}
+
 test "prepared incremental backend direct root hash changes use compare-hash invalidation" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
