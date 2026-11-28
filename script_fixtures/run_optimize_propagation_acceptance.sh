@@ -16,9 +16,10 @@
 #   2) zap test <file>: -Doptimize AFTER the test path selects the mode
 #      (it used to be forwarded to the test binary, which ignores it, so the
 #      build silently stayed Debug)
-#   3) zap test <file>: -Doptimize before the test path, all four modes, and
-#      beside a custom -D option (which used to discard every recognized
-#      flag)
+#   3) zap test <file>: -Doptimize before the test path, all four modes; a
+#      custom -D option is rejected exactly like script mode (single-file
+#      test has no manifest either, so a typo such as -Doptimise= must not
+#      be accepted while the build silently stays Debug)
 #   4) zap test <file>: tokens after `--` still reach the test binary
 #   5) zap test <file>: a stray token after the test path is a usage error,
 #      never silently forwarded
@@ -132,7 +133,9 @@ expect_trapped "ReleaseSafe traps"
 run_zap test -Doptimize=Debug "$TEST_PROBE"
 expect_trapped "Debug traps"
 run_zap test -Dfeature=on -Doptimize=ReleaseSmall "$TEST_PROBE"
-expect_wrapped "ReleaseSmall beside a custom -D option wraps"
+expect_usage_error "single-file test rejects a custom -D option" "unknown build flag key 'feature'"
+run_zap test "$TEST_PROBE" -Doptimise=ReleaseSmall
+expect_usage_error "single-file test rejects a misspelled build flag" "unknown build flag key 'optimise'"
 
 echo "== 4) zap test <file>: tokens after -- reach the test binary =="
 run_zap test "$TEST_PROBE" -Doptimize=ReleaseSmall -- --timeout 4321

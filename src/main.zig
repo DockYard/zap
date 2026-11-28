@@ -18893,7 +18893,6 @@ test "parseSingleFileTestArgs: -D build flags after the test path are build over
         "-Doptimize=ReleaseSmall",
         "-Dmemory=Memory.Tracking",
         "-Druntime-concurrency=off",
-        "-Dgreeting=hello",
     }));
     defer parsed.deinit(testing.allocator);
 
@@ -18901,8 +18900,41 @@ test "parseSingleFileTestArgs: -D build flags after the test path are build over
     try testing.expectEqual(@as(?zap.builder.BuildConfig.Optimize, .release_small), parsed.build_overrides.optimize);
     try testing.expectEqualDeep(@as(?[]const u8, "Memory.Tracking"), parsed.build_overrides.memory);
     try testing.expectEqual(@as(?bool, false), parsed.build_overrides.runtime_concurrency);
-    try testing.expectEqualDeep(@as(?[]const u8, "hello"), parsed.build_opts.get("greeting"));
     try testing.expectEqual(@as(usize, 0), parsed.run_args.len);
+}
+
+test "parseSingleFileTestArgs: a custom -D build option is rejected like script mode" {
+    // Single-file test mode, like script mode, has no manifest to read a
+    // custom option through `System.get_build_opt`, so a custom `-D` key can
+    // only be a mistake. A misspelled build flag such as
+    // `-Doptimise=ReleaseSmall` used to be accepted while the build silently
+    // stayed Debug (the CD-21 failure class).
+    const RejectionCase = struct {
+        command_line: []const []const u8,
+        custom_flag: []const u8,
+    };
+    const rejection_cases = [_]RejectionCase{
+        .{ .command_line = &.{ "test/x.zap", "-Dgreeting=hello" }, .custom_flag = "-Dgreeting=hello" },
+        .{ .command_line = &.{ "-Doptimise=ReleaseSmall", "test/x.zap" }, .custom_flag = "-Doptimise=ReleaseSmall" },
+        .{
+            .command_line = &.{ "test/x.zap", "-Doptimize=ReleaseSmall", "-Dfeature", "-Dgreeting=hello" },
+            .custom_flag = "-Dfeature",
+        },
+    };
+    for (rejection_cases) |rejection_case| {
+        switch (try parseSingleFileTestArgs(testing.allocator, rejection_case.command_line)) {
+            .ok => |accepted| {
+                var parsed = accepted;
+                parsed.deinit(testing.allocator);
+                std.debug.print("single-file test accepted the custom build option {s}\n", .{rejection_case.custom_flag});
+                return error.TestUnexpectedResult;
+            },
+            .err => |message| {
+                std.debug.print("single-file test rejected {s} with an unrelated diagnostic: {s}\n", .{ rejection_case.custom_flag, message });
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
 }
 
 test "parseSingleFileTestArgs: flags before and after the test path parse identically" {
