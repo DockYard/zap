@@ -34988,6 +34988,23 @@ test "stale-symbols: the raise plumbing frames are recognized by their encoded l
     try std.testing.expect(!isRaisePlumbingSymbol("Kernel.nil_access__1"));
 }
 
+test "terminus: the reporter runs after the record is detached and a reporter fault does not recurse" {
+    // P0-01 R3 (spec §7.3), red until CP6 builds the entry terminus
+    // (`RaiseTransport.terminateFromEntry`): the terminus must take the raise
+    // record into its own frame BEFORE the Zap reporter runs any `Error`
+    // method (the V361 fix), and a raise or fault inside the reporter must
+    // end with the fixed fallback line instead of re-entering the terminus.
+    // CP6 replaces this whole body with those two assertions; until then the
+    // cell stays red even once the terminus exists, so it cannot pass vacuously.
+    const runtime_namespace = @This();
+    if (comptime @hasDecl(runtime_namespace, "RaiseTransport") and
+        @hasDecl(runtime_namespace.RaiseTransport, "terminateFromEntry"))
+    {
+        return error.TerminusAssertionsOwedByCp6;
+    }
+    return error.EntryTerminusAbsent;
+}
+
 // ---------------------------------------------------------------------------
 // Integer arithmetic edge-case safety (audit stdlib-core--02 / stdlib-core--03)
 //

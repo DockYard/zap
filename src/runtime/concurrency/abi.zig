@@ -9951,3 +9951,583 @@ test "abi: dead-lettered region and flight publishes are forwarded to the dead-l
     try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
 }
+
+// ---------------------------------------------------------------------------
+// P0-01 — the process-owned raise record, envelope custody, the fault exit
+// and the root exit category (spec `tmp/lane-handoff/p0-01-spec.md` §7.3:
+// K3-K8 and the kernel half of R2; K1, K2 and R1 are child-process guards in
+// `panic_guards.zig`).
+//
+// The raise record carries a raised `Error` box (and its origin trace) from
+// the raising frame's abnormal return to the frame that catches it. It lives
+// in the PCB, never in thread state, so it follows its process across yields
+// and core migrations and starts empty in every incarnation. The cells below
+// drive it through the C ABI the runtime uses (`zap_proc_raise_*`).
+//
+// A cell that needs a surface added by P0-01 CP2 reaches it through
+// `abi_self` and reports its absence as a failure, so every commit compiles
+// while the cell is red.
+// ---------------------------------------------------------------------------
+
+const abi_self = @This();
+
+/// Whether the CP2 raise-record ABI exists.
+fn raiseRecordSurfacePresent() bool {
+    return @hasDecl(abi_self, "zap_proc_raise_stash") and
+        @hasDecl(abi_self, "zap_proc_raise_take") and
+        @hasDecl(abi_self, "zap_proc_raise_pending") and
+        @hasDecl(abi_self, "zap_proc_raise_trace");
+}
+
+/// Distinct static markers standing in for raised `Error` boxes: the kernel
+/// never dereferences a box, so a record cell compares pointers only.
+var raise_cell_box_a_data: u8 = 0xA1;
+var raise_cell_box_a_vtable: u8 = 0xA2;
+var raise_cell_box_b_data: u8 = 0xB1;
+var raise_cell_box_b_vtable: u8 = 0xB2;
+
+/// Free a test-received envelope. CP2 makes the free release the holding
+/// process's envelope custody, so the free names the holder.
+fn raiseCellFreeEnvelope(process: *anyopaque, envelope: *anyopaque) void {
+    if (comptime @typeInfo(@TypeOf(zap_proc_envelope_free)).@"fn".params.len == 2) {
+        zap_proc_envelope_free(process, envelope);
+    } else {
+        zap_proc_envelope_free(envelope);
+    }
+}
+
+// -- K3: independence across a yield on one core ------------------------------
+
+const RaiseIndependenceProbe = struct {
+    peer_pid_bits: u64 = 0,
+    first_pending_after_resume: bool = false,
+    first_taken_data: ?*anyopaque = null,
+    first_pending_after_take: bool = true,
+    second_pending_on_entry: bool = true,
+    second_taken_data: ?*anyopaque = null,
+    first_finished: bool = false,
+    second_finished: bool = false,
+};
+
+fn raiseIndependenceFirstEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RaiseIndependenceProbe = @ptrCast(@alignCast(argument.?));
+    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    // Hand the core to the second process while this raise is pending: the
+    // send wakes it, the park yields.
+    const stashed: []const u8 = "stashed";
+    std.debug.assert(zap_proc_send(process, probe.peer_pid_bits, stashed.ptr, stashed.len) == ZapProcStatus.ok);
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.first_pending_after_resume = abi_self.zap_proc_raise_pending();
+    probe.first_taken_data = abi_self.zap_proc_raise_take().data_ptr;
+    probe.first_pending_after_take = abi_self.zap_proc_raise_pending();
+    raiseCellFreeEnvelope(process, envelope);
+    probe.first_finished = true;
+}
+
+fn raiseIndependenceSecondEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RaiseIndependenceProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    raiseCellFreeEnvelope(process, envelope);
+    // The first process is parked with ITS raise pending; this process's
+    // record must be empty.
+    probe.second_pending_on_entry = abi_self.zap_proc_raise_pending();
+    abi_self.zap_proc_raise_stash(&raise_cell_box_b_data, &raise_cell_box_b_vtable, null, 0);
+    probe.second_taken_data = abi_self.zap_proc_raise_take().data_ptr;
+    const done: []const u8 = "done";
+    std.debug.assert(zap_proc_send(process, probe.peer_pid_bits, done.ptr, done.len) == ZapProcStatus.ok);
+    probe.second_finished = true;
+}
+
+fn expectRaiseRecordsIndependentAcrossYield() !void {
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0101_0003, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var first_probe = RaiseIndependenceProbe{};
+    var second_probe = RaiseIndependenceProbe{};
+    const first_bits = zap_proc_spawn(raiseIndependenceFirstEntry, &first_probe);
+    const second_bits = zap_proc_spawn(raiseIndependenceSecondEntry, &second_probe);
+    try testing.expect(first_bits != concurrency.Pid.invalid.toBits());
+    try testing.expect(second_bits != concurrency.Pid.invalid.toBits());
+    first_probe.peer_pid_bits = second_bits;
+    second_probe.peer_pid_bits = first_bits;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(first_probe.first_finished);
+    try testing.expect(second_probe.second_finished);
+    // The second process never saw the first one's pending raise, and caught
+    // exactly its own box.
+    try testing.expect(!second_probe.second_pending_on_entry);
+    try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_b_data), second_probe.second_taken_data);
+    // The first process resumed with its own raise still pending and took it.
+    try testing.expect(first_probe.first_pending_after_resume);
+    try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_a_data), first_probe.first_taken_data);
+    try testing.expect(!first_probe.first_pending_after_take);
+}
+
+test "raise state: two processes on one core keep independent records across a yield" {
+    if (comptime raiseRecordSurfacePresent()) return expectRaiseRecordsIndependentAcrossYield();
+    return error.RaiseRecordNotInProcessState;
+}
+
+// -- K4: migration ------------------------------------------------------------
+
+const RaiseMigrationProbe = struct {
+    migrated: bool = false,
+    pending_after_yields: bool = false,
+    taken_data: ?*anyopaque = null,
+    finished: bool = false,
+};
+
+/// Upper bound on the safepoint yields the raising process makes while
+/// waiting to be stolen; the busy peers keep its core co-runnable.
+const raise_migration_yield_limit: usize = 512;
+const raise_migration_busy_peer_count: usize = 6;
+
+fn raiseMigrationRaiserEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    const probe: *RaiseMigrationProbe = @ptrCast(@alignCast(argument.?));
+    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    const starting_core = concurrency.Scheduler.currentThreadScheduler();
+    var yields: usize = 0;
+    while (yields < raise_migration_yield_limit) : (yields += 1) {
+        zap_proc_safepoint_slow();
+        if (concurrency.Scheduler.currentThreadScheduler() != starting_core) {
+            probe.migrated = true;
+            break;
+        }
+    }
+    probe.pending_after_yields = abi_self.zap_proc_raise_pending();
+    probe.taken_data = abi_self.zap_proc_raise_take().data_ptr;
+    probe.finished = true;
+}
+
+fn raiseMigrationBusyPeerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    _ = argument;
+    var yields: usize = 0;
+    while (yields < raise_migration_yield_limit) : (yields += 1) zap_proc_safepoint_slow();
+}
+
+fn expectRaiseRecordFollowsMigration() !void {
+    // A seed sweep on two seeded cores: every run must find the raise still
+    // pending and the same box after the yields, and at least one run must
+    // actually migrate the raising process (otherwise the cell proves nothing
+    // about migration).
+    var migrated_runs: usize = 0;
+    var seed: u64 = 1;
+    while (seed <= 16) : (seed += 1) {
+        try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0101_0004_0000 + seed, 2));
+        defer zap_proc_runtime_deinit();
+        bindTestManager();
+
+        var probe = RaiseMigrationProbe{};
+        try testing.expect(zap_proc_spawn(raiseMigrationRaiserEntry, &probe) != concurrency.Pid.invalid.toBits());
+        var peer_index: usize = 0;
+        while (peer_index < raise_migration_busy_peer_count) : (peer_index += 1) {
+            try testing.expect(zap_proc_spawn(raiseMigrationBusyPeerEntry, null) != concurrency.Pid.invalid.toBits());
+        }
+        try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+        try testing.expect(probe.finished);
+        try testing.expect(probe.pending_after_yields);
+        try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_a_data), probe.taken_data);
+        if (probe.migrated) migrated_runs += 1;
+    }
+    try testing.expect(migrated_runs > 0);
+}
+
+test "raise state: a record follows its process across a core migration" {
+    if (comptime raiseRecordSurfacePresent()) return expectRaiseRecordFollowsMigration();
+    return error.RaiseRecordNotInProcessState;
+}
+
+// -- K5: recycle --------------------------------------------------------------
+
+const RaiseRecycleProbe = struct {
+    record_address: usize = 0,
+    pending_on_entry: bool = true,
+    finished: bool = false,
+};
+
+fn raiseRecycleAbandoningEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RaiseRecycleProbe = @ptrCast(@alignCast(argument.?));
+    probe.record_address = @intFromPtr(contextFromHandle(process).record);
+    probe.pending_on_entry = abi_self.zap_proc_raise_pending();
+    // Exit with the raise still pending: the stash a process leaves behind
+    // must never reach the next incarnation of its record.
+    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    probe.finished = true;
+}
+
+fn expectRecycledRecordStartsEmpty() !void {
+    // One seeded core: the second spawn takes the record the first one
+    // recycled into that core's cache.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0101_0005, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var first_probe = RaiseRecycleProbe{};
+    try testing.expect(zap_proc_spawn(raiseRecycleAbandoningEntry, &first_probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    var second_probe = RaiseRecycleProbe{};
+    try testing.expect(zap_proc_spawn(raiseRecycleAbandoningEntry, &second_probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(first_probe.finished and second_probe.finished);
+    try testing.expectEqual(first_probe.record_address, second_probe.record_address);
+    try testing.expect(!first_probe.pending_on_entry);
+    try testing.expect(!second_probe.pending_on_entry);
+}
+
+test "raise state: a recycled PCB starts with an empty record" {
+    if (comptime raiseRecordSurfacePresent()) return expectRecycledRecordStartsEmpty();
+    return error.RaiseRecordNotInProcessState;
+}
+
+// -- R2 (kernel half): the origin trace buffer --------------------------------
+
+const RaiseTraceProbe = struct {
+    outstanding_after_stash: usize = 0,
+    trace_length: usize = 0,
+    trace_matches: bool = false,
+    outstanding_after_take: usize = std.math.maxInt(usize),
+    finished: bool = false,
+};
+
+const raise_cell_trace = [_]usize{ 0x1111, 0x2222, 0x3333 };
+
+fn raiseTraceTakingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    const probe: *RaiseTraceProbe = @ptrCast(@alignCast(argument.?));
+    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    probe.outstanding_after_stash = runtime_state.raise_trace_pool.outstandingCount();
+    var trace_addresses: ?[*]const usize = null;
+    probe.trace_length = abi_self.zap_proc_raise_trace(&trace_addresses);
+    probe.trace_matches = trace_addresses != null and probe.trace_length == raise_cell_trace.len and
+        std.mem.eql(usize, trace_addresses.?[0..probe.trace_length], &raise_cell_trace);
+    _ = abi_self.zap_proc_raise_take();
+    probe.outstanding_after_take = runtime_state.raise_trace_pool.outstandingCount();
+    probe.finished = true;
+}
+
+fn raiseTraceAbandoningEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    const probe: *RaiseTraceProbe = @ptrCast(@alignCast(argument.?));
+    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    probe.outstanding_after_stash = runtime_state.raise_trace_pool.outstandingCount();
+    probe.finished = true;
+}
+
+fn expectRaiseTraceReleasedAtTakeAndTeardown() !void {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var taking_probe = RaiseTraceProbe{};
+    try testing.expect(zap_proc_spawn(raiseTraceTakingEntry, &taking_probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    try testing.expect(taking_probe.finished);
+    try testing.expectEqual(@as(usize, 1), taking_probe.outstanding_after_stash);
+    try testing.expect(taking_probe.trace_matches);
+    try testing.expectEqual(@as(usize, 0), taking_probe.outstanding_after_take);
+
+    var abandoning_probe = RaiseTraceProbe{};
+    try testing.expect(zap_proc_spawn(raiseTraceAbandoningEntry, &abandoning_probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    try testing.expect(abandoning_probe.finished);
+    try testing.expectEqual(@as(usize, 1), abandoning_probe.outstanding_after_stash);
+    // Teardown returned the abandoned record's trace buffer.
+    try testing.expectEqual(@as(usize, 0), runtime_state.raise_trace_pool.outstandingCount());
+}
+
+test "raise transport: the origin trace is released at take and at teardown" {
+    if (comptime raiseRecordSurfacePresent()) return expectRaiseTraceReleasedAtTakeAndTeardown();
+    return error.RaiseRecordNotInProcessState;
+}
+
+// -- K6: envelope custody (ABI §10.7 duty) ------------------------------------
+
+/// How a K6 receiver ends while it still holds a popped envelope.
+const HeldEnvelopeExit = enum { self_exit, killed, faulted };
+
+const HeldEnvelopeProbe = struct {
+    receiver_pid_bits: u64 = 0,
+    killer_pid_bits: u64 = 0,
+    exit_shape: HeldEnvelopeExit = .self_exit,
+    send_status: i32 = std.math.minInt(i32),
+    holding: bool = false,
+};
+
+/// The reason term a K6/K7 cell faults with.
+const raise_cell_fault_reason_term: u64 = 0xFA17;
+
+/// Pop one envelope and end the process WITHOUT freeing it: the shape of a
+/// receive whose decode is abandoned by a fault, an exit or a kill observed at
+/// a walker safepoint. The envelope has left the mailbox, so only the PCB's
+/// custody slot can reclaim it.
+fn heldEnvelopeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldEnvelopeProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.holding = true;
+    switch (probe.exit_shape) {
+        .self_exit => zap_proc_exit(process),
+        .faulted => {
+            if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) {
+                abi_self.zap_proc_fault_exit(process, raise_cell_fault_reason_term);
+            } else {
+                zap_proc_exit(process);
+            }
+        },
+        .killed => {
+            const holding: []const u8 = "holding";
+            std.debug.assert(zap_proc_send(process, probe.killer_pid_bits, holding.ptr, holding.len) == ZapProcStatus.ok);
+            // Park again; only the kill ends this process.
+            _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+            unreachable;
+        },
+    }
+}
+
+fn heldEnvelopeFlightSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldEnvelopeProbe = @ptrCast(@alignCast(argument.?));
+    probe.send_status = zap_proc_send_flight(
+        process,
+        probe.receiver_pid_bits,
+        &moved_payload_storage,
+        moved_payload_storage.len,
+        countingMovedReclaim,
+    );
+}
+
+fn heldEnvelopeKillerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldEnvelopeProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    raiseCellFreeEnvelope(process, envelope);
+    _ = zap_proc_kill(process, probe.receiver_pid_bits);
+}
+
+fn runHeldFlightEnvelope(exit_shape: HeldEnvelopeExit) !HeldEnvelopeProbe {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+    moved_reclaim_invocations = 0;
+
+    var probe = HeldEnvelopeProbe{ .exit_shape = exit_shape };
+    probe.receiver_pid_bits = zap_proc_spawn(heldEnvelopeReceiverEntry, &probe);
+    try testing.expect(probe.receiver_pid_bits != concurrency.Pid.invalid.toBits());
+    if (exit_shape == .killed) {
+        probe.killer_pid_bits = zap_proc_spawn(heldEnvelopeKillerEntry, &probe);
+        try testing.expect(probe.killer_pid_bits != concurrency.Pid.invalid.toBits());
+    }
+    try testing.expect(zap_proc_spawn(heldEnvelopeFlightSenderEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    return probe;
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process exits (flight hook)" {
+    const probe = try runHeldFlightEnvelope(.self_exit);
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.holding);
+    try testing.expectEqual(@as(usize, 1), moved_reclaim_invocations);
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process is killed (flight hook)" {
+    const probe = try runHeldFlightEnvelope(.killed);
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.holding);
+    try testing.expectEqual(@as(usize, 1), moved_reclaim_invocations);
+}
+
+fn expectHeldFlightReclaimedOnFault() !void {
+    const probe = try runHeldFlightEnvelope(.faulted);
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.holding);
+    try testing.expectEqual(@as(usize, 1), moved_reclaim_invocations);
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process faults (flight hook)" {
+    if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) return expectHeldFlightReclaimedOnFault();
+    return error.FaultExitAbsent;
+}
+
+/// K6 region variant: the held envelope carries a REGION, so the reclaim runs
+/// through the kernel-stamped witness (the detaching manager), never a hook.
+fn heldRegionReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.receiver_finished = true;
+    zap_proc_exit(process);
+}
+
+fn heldRegionSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationSendProbe = @ptrCast(@alignCast(argument.?));
+    probe.send_status = zap_proc_send_region(
+        process,
+        probe.receiver_pid_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+    );
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process exits (region witness)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(2, @ptrCast(&RelocationCoreDomainAPrime.core)));
+    var probe = RelocationSendProbe{};
+    probe.receiver_pid_bits = zap_proc_spawn_at(heldRegionReceiverEntry, &probe, 2);
+    try testing.expect(probe.receiver_pid_bits != concurrency.Pid.invalid.toBits());
+    try testing.expect(zap_proc_spawn_at(heldRegionSenderEntry, &probe, 1) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.receiver_finished);
+    try testing.expectEqual(@as(usize, 1), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainAPrime.free_detached_region_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+}
+
+// -- K7: the fault exit (CD-05) -----------------------------------------------
+
+const FaultExitProbe = struct {
+    watcher_pid_bits: u64 = 0,
+    faulting_pid_bits: u64 = 0,
+    sibling_pid_bits: u64 = 0,
+    exit_reason: u64 = 0,
+    exit_kind: i64 = -1,
+    down_reason: u64 = 0,
+    down_kind: i64 = -1,
+    extra_signal_outcome: i32 = std.math.minInt(i32),
+    sibling_reply_len: usize = 0,
+    finished: bool = false,
+};
+
+fn faultingChildEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = argument;
+    // Wait for the go: the watcher has its link and monitor in place.
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    raiseCellFreeEnvelope(process, envelope);
+    abi_self.zap_proc_fault_exit(process, raise_cell_fault_reason_term);
+}
+
+fn faultSiblingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *FaultExitProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    raiseCellFreeEnvelope(process, envelope);
+    const pong: []const u8 = "pong";
+    std.debug.assert(zap_proc_send(process, probe.watcher_pid_bits, pong.ptr, pong.len) == ZapProcStatus.ok);
+}
+
+fn faultWatcherEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *FaultExitProbe = @ptrCast(@alignCast(argument.?));
+    probe.watcher_pid_bits = zap_proc_self(process);
+    _ = zap_proc_set_trap_exit(process, true);
+    probe.faulting_pid_bits = zap_proc_spawn_link(faultingChildEntry, probe);
+    _ = zap_proc_monitor(process, probe.faulting_pid_bits);
+    probe.sibling_pid_bits = zap_proc_spawn(faultSiblingEntry, probe);
+    const go: []const u8 = "go";
+    std.debug.assert(zap_proc_send(process, probe.faulting_pid_bits, go.ptr, go.len) == ZapProcStatus.ok);
+
+    // Links propagate before monitors (same sender FIFO): EXIT, then DOWN.
+    probe.exit_reason = zap_proc_await_signal(process);
+    probe.exit_kind = zap_proc_last_signal_kind(process);
+    probe.down_reason = zap_proc_await_signal(process);
+    probe.down_kind = zap_proc_last_signal_kind(process);
+    // Exactly once each: nothing further arrives.
+    probe.extra_signal_outcome = zap_proc_await_signal_timeout(process, 20 * std.time.ns_per_ms);
+
+    // A sibling of the faulted process still runs.
+    const ping: []const u8 = "ping";
+    std.debug.assert(zap_proc_send(process, probe.sibling_pid_bits, ping.ptr, ping.len) == ZapProcStatus.ok);
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.sibling_reply_len = payload_len;
+    raiseCellFreeEnvelope(process, envelope);
+    probe.finished = true;
+}
+
+fn expectFaultedProcessExitsAbnormallyAlone() !void {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = FaultExitProbe{};
+    try testing.expect(zap_proc_spawn(faultWatcherEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(raise_cell_fault_reason_term, probe.exit_reason);
+    try testing.expectEqual(@as(i64, 1), probe.exit_kind);
+    try testing.expectEqual(raise_cell_fault_reason_term, probe.down_reason);
+    try testing.expectEqual(@as(i64, 2), probe.down_kind);
+    try testing.expectEqual(ZapProcSignalWaitOutcome.timed_out, probe.extra_signal_outcome);
+    try testing.expectEqual(@as(usize, 4), probe.sibling_reply_len);
+    // The teardown classified the exit as a fault, not a kill.
+    try testing.expectEqual(@as(u64, 1), runtime_state.backend.production_pool.faultedExitCount());
+}
+
+test "teardown: a faulted process exits abnormally; links and monitors fire once; siblings run" {
+    if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) return expectFaultedProcessExitsAbnormallyAlone();
+    return error.FaultExitAbsent;
+}
+
+// -- K8: the root exit category (T8) ------------------------------------------
+
+fn abnormallyExitingLinkedChildEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = argument;
+    zap_proc_exit_reason(process, 1, 0xBAD);
+}
+
+/// A non-trapping root linked to a child that exits abnormally: the
+/// propagated exit signal kills the root.
+fn signalKilledRootEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = argument;
+    _ = zap_proc_spawn_link(abnormallyExitingLinkedChildEntry, null);
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    unreachable; // only the propagated exit signal ends the root
+}
+
+fn expectAbnormalRootReportsAbnormalCategory() !void {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    // A root that returns normally reports the normal category.
+    const normal_root_bits = zap_proc_spawn(immediateExitEntry, null);
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(normal_root_bits));
+    try testing.expectEqual(abi_self.ZapRootExitCategory.normal, abi_self.zap_proc_root_exit_category());
+
+    // A root killed by a linked child's abnormal exit reports abnormal.
+    const killed_root_bits = zap_proc_spawn(signalKilledRootEntry, null);
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(killed_root_bits));
+    try testing.expectEqual(abi_self.ZapRootExitCategory.abnormal, abi_self.zap_proc_root_exit_category());
+}
+
+test "root: an abnormally ended root yields a non-zero image status" {
+    if (comptime @hasDecl(abi_self, "zap_proc_root_exit_category")) return expectAbnormalRootReportsAbnormalCategory();
+    return error.RootExitCategoryNotSurfaced;
+}

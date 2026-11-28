@@ -127,6 +127,10 @@ const GuardScenario = enum {
     signal_link_node_oom,
     signal_monitor_node_oom,
     observability_store_leak_reinit,
+    raise_record_double_stash,
+    raise_record_take_empty,
+    raise_record_take_foreign_pid,
+    raise_record_take_foreign_manager,
 };
 
 /// Whether this OS can run the child-process harness (same support set
@@ -213,7 +217,74 @@ test "PanicGuard: runtime re-init with a leaked observability store trips the in
     );
 }
 
+// P0-01 raise-record contracts (spec §7.3 K1, K2, R1). The fragments are the
+// exact diagnostics the record's contract violations print.
+
+test "raise state: a stash into an occupied record is a kernel invariant fault" {
+    try expectGuardPanic(
+        .raise_record_double_stash,
+        "kernel invariant: raise record stash into an occupied record",
+    );
+}
+
+test "raise state: a take from an empty record is a kernel invariant fault" {
+    try expectGuardPanic(
+        .raise_record_take_empty,
+        "kernel invariant: raise record take from an empty record",
+    );
+}
+
+test "raise transport: take refuses a record whose origin pid differs" {
+    try expectGuardPanic(
+        .raise_record_take_foreign_pid,
+        "kernel invariant: raise record take by a process other than the raise origin",
+    );
+}
+
+test "raise transport: take refuses a record whose origin manager differs" {
+    try expectGuardPanic(
+        .raise_record_take_foreign_manager,
+        "kernel invariant: raise record take by a process other than the raise origin",
+    );
+}
+
 // -- scenario bodies (run in the CHILD; each must panic) --------------------------
+
+/// The four raise-record contract violations the K1, K2 and R1 guards pin.
+const RaiseRecordViolation = enum { double_stash, take_empty, take_foreign_pid, take_foreign_manager };
+
+/// Drive one raise-record contract violation on a standalone record. The
+/// record type arrives with P0-01 CP2; before that the scenario runs to
+/// completion and the trailing panic reports the guard as missing.
+fn runRaiseRecordScenario(violation: RaiseRecordViolation) void {
+    if (comptime @hasDecl(process_module, "RaiseRecord")) violateRaiseRecordContract(violation);
+}
+
+fn violateRaiseRecordContract(violation: RaiseRecordViolation) void {
+    var origin_manager_marker: u8 = 0;
+    var other_manager_marker: u8 = 0;
+    var first_box_marker: u8 = 0;
+    var second_box_marker: u8 = 0;
+    const origin = process_module.RaiseOrigin{ .pid_bits = 0x0101, .manager = &origin_manager_marker };
+    const first_box = process_module.RaisedBox{ .data_ptr = &first_box_marker, .vtable = &first_box_marker };
+    const second_box = process_module.RaisedBox{ .data_ptr = &second_box_marker, .vtable = &second_box_marker };
+    var record: process_module.RaiseRecord = .empty;
+    switch (violation) {
+        .double_stash => {
+            record.stash(first_box, origin, null);
+            record.stash(second_box, origin, null);
+        },
+        .take_empty => _ = record.take(origin, null),
+        .take_foreign_pid => {
+            record.stash(first_box, origin, null);
+            _ = record.take(.{ .pid_bits = 0x0202, .manager = origin.manager }, null);
+        },
+        .take_foreign_manager => {
+            record.stash(first_box, origin, null);
+            _ = record.take(.{ .pid_bits = origin.pid_bits, .manager = &other_manager_marker }, null);
+        },
+    }
+}
 
 fn noopEntry(execution: *fiber_context.FiberExecution, argument: ?*anyopaque) void {
     _ = execution;
@@ -544,6 +615,13 @@ fn runGuardScenario(scenario: GuardScenario) void {
             abi_module.runtimeDeinitForTest();
             _ = abi_module.runtimeInitForTest();
         },
+        // P0-01 raise-record contracts (K1, K2, R1). A record is pending only
+        // between the stash in the raising frame and the take in the catching
+        // frame; anything else is a kernel bug that must never be absorbed.
+        .raise_record_double_stash => runRaiseRecordScenario(.double_stash),
+        .raise_record_take_empty => runRaiseRecordScenario(.take_empty),
+        .raise_record_take_foreign_pid => runRaiseRecordScenario(.take_foreign_pid),
+        .raise_record_take_foreign_manager => runRaiseRecordScenario(.take_foreign_manager),
     }
     @panic("panic-guard scenario ran to completion — the guard under test was removed");
 }
