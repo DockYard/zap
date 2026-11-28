@@ -59,16 +59,17 @@
 //! tracked in the runtime's payload ledger:
 //!
 //! * delivered payloads are freed by `zap_proc_envelope_free`;
-//! * payloads still sitting in a mailbox when the receiver is torn down
-//!   are dead-lettered by the kernel's teardown drain (which frees the
-//!   ENVELOPE header back to the pool) and their ledger blocks are
-//!   reclaimed at `zap_proc_runtime_deinit` — per-teardown payload
-//!   reclamation arrives with P2-J5's pool-carved fragments, which the
-//!   envelope pool's abandon/reclaim machinery already accounts for.
+//! * payloads still sitting in a mailbox when the receiver is torn down,
+//!   or held in its envelope custody, are freed by the kernel's teardown
+//!   through the signal runtime's payload seam (`signalPayloadFree`),
+//!   before the receiver's exit signals go out — so a sender cannot pin
+//!   memory by sending to processes that die.
 //!
-//! The ledger is exact: every block is either freed by an
-//! `zap_proc_envelope_free` or swept at deinit; the kernel test suite
-//! asserts the ledger drains to zero. The ABI contract (opaque bytes in,
+//! The ledger is exact: every block is freed by the event that consumes
+//! it (an `zap_proc_envelope_free`, a receiver teardown, a dead-lettered
+//! send undoing its block); `zap_proc_runtime_deinit` sweeps only the
+//! blocks of processes still live at deinit. The kernel test suite asserts
+//! the ledger drains to zero. The ABI contract (opaque bytes in,
 //! borrowed `{pointer,length}` view out, receiver frees via
 //! `zap_proc_envelope_free`) is unchanged by the P2-J5 replacement.
 //!
@@ -215,11 +216,12 @@ pub const ZapProcEntry = *const fn (
 // ---------------------------------------------------------------------------
 
 /// Header of one runtime-owned heap block (message payload or spawn
-/// closure), linked into the runtime's ledger so `zap_proc_runtime_deinit`
-/// can sweep blocks whose consuming event never happened (a payload
-/// dead-lettered by receiver teardown, a spawn closure whose process was
-/// killed before its first quantum). Blocks are the P2-J5 seam described
-/// in the module doc. The memory comes from the ledger's backing allocator
+/// closure), linked into the runtime's ledger: the event that consumes a
+/// block frees it (a receive, a receiver's teardown, a process's first
+/// quantum or its teardown before one), and `zap_proc_runtime_deinit`
+/// sweeps whatever the processes still live at deinit had not consumed.
+/// Blocks are the P2-J5 seam described in the module doc. The memory comes
+/// from the ledger's backing allocator
 /// (`payload_block_allocator` in production); the header and body share
 /// one allocation.
 const LedgerBlock = struct {
@@ -808,10 +810,11 @@ fn managerModelSoundOnTarget(model: pid_table.ReclamationModel) bool {
 
 /// Ledger-tracked bridge from the kernel's Zig entry shape to the C-ABI
 /// `ZapProcEntry`: the closure body carries the C entry pointer and its
-/// argument. The trampoline detaches the closure from the ledger before
-/// invoking the C entry; a process killed while still queued never runs
-/// the trampoline, and its closure is swept at deinit (module doc,
-/// payload/closure ledger).
+/// argument. The trampoline frees the closure's ledger block before
+/// invoking the C entry; a process that ends before it ever runs (killed
+/// while still queued, or unstarted at shutdown) never reaches the
+/// trampoline, so its teardown frees the block through
+/// `reclaimUnstartedSpawnClosure` instead.
 const SpawnClosure = struct {
     c_entry: ZapProcEntry,
     c_argument: ?*anyopaque,
@@ -824,6 +827,13 @@ fn spawnTrampoline(context: *concurrency.ProcessContext, argument: ?*anyopaque) 
     const c_argument = closure.c_argument;
     runtime_state.ledger.free(block);
     c_entry(@ptrCast(context), c_argument);
+}
+
+/// The kernel's `reclaim_unstarted_argument` for a spawn closure: free the
+/// ledger block of a process that ended without running the trampoline.
+fn reclaimUnstartedSpawnClosure(argument: ?*anyopaque) void {
+    const block: *LedgerBlock = @ptrCast(@alignCast(argument.?));
+    runtime_state.ledger.free(block);
 }
 
 // ---------------------------------------------------------------------------
@@ -1190,8 +1200,10 @@ fn destroyObservabilityStoresAtInit() void {
 // ---------------------------------------------------------------------------
 // Signal payload seam (P5-J1): an exit/`DOWN` message payload lives in a ledger
 // block so the receiver's ordinary `zap_proc_envelope_free` reclaims it exactly
-// like a copied user payload. The scheduler allocates/frees through these hooks
-// (it cannot reach the ledger directly); `installSignalRuntime` wires them.
+// like a copied user payload. The scheduler allocates signal payloads through
+// these hooks (it cannot reach the ledger directly), and frees through them
+// every copied payload a dying process never received, user payloads included
+// (`signal.PayloadSeam`); `installSignalRuntime` wires them.
 // ---------------------------------------------------------------------------
 
 fn signalPayloadAllocate(context: ?*anyopaque, byte_length: usize) callconv(.c) ?[*]u8 {
@@ -1775,6 +1787,7 @@ fn spawnAtWith(
     const pid = spawn_core.spawn(.{
         .entry = spawnTrampoline,
         .argument = closure_block,
+        .reclaim_unstarted_argument = reclaimUnstartedSpawnClosure,
         // The process runs on its OWN private context; the per-process vtable's
         // teardown wholesale-frees it at exit (`ProcessManagerBinding`). Its
         // admission supplies the pid's model bits.
@@ -8094,8 +8107,9 @@ fn doubleSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) vo
     std.debug.assert(zap_proc_send(process, target_bits.*, "second", 6) == ZapProcStatus.ok);
 }
 
-test "abi: payloads dead-lettered by receiver teardown are swept at deinit" {
+test "abi: a copied payload still queued when its receiver ends is freed by the receiver's teardown" {
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
     bindTestManager();
 
     var receiver_pid_bits = zap_proc_spawn(oneShotReceiverEntry, null);
@@ -8104,11 +8118,323 @@ test "abi: payloads dead-lettered by receiver teardown are swept at deinit" {
     try testing.expect(sender_pid_bits != concurrency.Pid.invalid.toBits());
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
 
-    // The second payload's envelope was drained by the kernel teardown;
-    // its ledger block awaits the deinit sweep (module doc, payload seam).
-    try testing.expectEqual(@as(usize, 1), payloadLedgerLiveBlockCount());
-    zap_proc_runtime_deinit();
+    // The receiver ended with the second payload still queued. Its teardown
+    // drain freed that payload's ledger block with the envelope, so nothing
+    // is left for the deinit sweep.
     try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+// -- Copied-payload retention at receiver teardown ------------------------------
+//
+// A receiver that ends with copied payloads queued in its mailbox, or with one
+// held in its envelope custody (P0-01), frees every one of their ledger blocks
+// in its own teardown, before `DOWN` reaches a monitor. Otherwise a sender pins
+// memory until runtime deinit just by sending to processes that die.
+
+/// The body length of every copied payload the retention cells send to the
+/// receiver that dies. No spawn closure, signal payload or dead-letter forward
+/// has this length, so the observing allocator can tell these blocks apart.
+const retention_payload_length: usize = 41;
+/// Payloads still queued when the receiver ends (one more is held in custody).
+const retention_queued_payload_count: usize = 8;
+var retention_payload_bytes: [retention_payload_length]u8 = @splat(0x41);
+
+/// A thread-safe backing allocator for the ledger that forwards to `child` and
+/// watches the frees of retention-payload blocks: each one is counted, and one
+/// freed while the monitor's mailbox already holds `DOWN` is recorded. The
+/// monitor queues nothing else in its own mailbox, so a non-zero depth there
+/// means the dying process's `DOWN` came first.
+const DownOrderObservingAllocator = struct {
+    child: std.mem.Allocator,
+    monitor_mailbox: std.atomic.Value(?*mailbox_module.Mailbox) = .init(null),
+    retention_block_free_count: std.atomic.Value(usize) = .init(0),
+    retention_block_freed_after_down: std.atomic.Value(bool) = .init(false),
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocate,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn allocator(observer: *DownOrderObservingAllocator) std.mem.Allocator {
+        return .{ .ptr = observer, .vtable = &vtable };
+    }
+
+    fn fromContext(context: *anyopaque) *DownOrderObservingAllocator {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn allocate(context: *anyopaque, length: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        return fromContext(context).child.rawAlloc(length, alignment, return_address);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_length: usize, return_address: usize) bool {
+        return fromContext(context).child.rawResize(memory, alignment, new_length, return_address);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_length: usize, return_address: usize) ?[*]u8 {
+        return fromContext(context).child.rawRemap(memory, alignment, new_length, return_address);
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const observer = fromContext(context);
+        if (memory.len == @sizeOf(LedgerBlock) + retention_payload_length) {
+            if (observer.monitor_mailbox.load(.acquire)) |monitor_mailbox| {
+                if (monitor_mailbox.depth() != 0) observer.retention_block_freed_after_down.store(true, .release);
+            }
+            _ = observer.retention_block_free_count.fetchAdd(1, .acq_rel);
+        }
+        observer.child.rawFree(memory, alignment, return_address);
+    }
+};
+
+var retention_observer: ?*DownOrderObservingAllocator = null;
+
+const PayloadRetentionAtTeardownProbe = struct {
+    exit_shape: HeldEnvelopeExit,
+    sent_count: usize = 0,
+    victim_holding: std.atomic.Value(bool) = .init(false),
+    victim_release: std.atomic.Value(bool) = .init(false),
+    down_kind: i64 = -1,
+    ledger_blocks_at_down: usize = std.math.maxInt(usize),
+    retention_frees_at_down: usize = std.math.maxInt(usize),
+    finished: bool = false,
+};
+
+/// Take the first payload into custody and keep it there, then wait while the
+/// monitor queues the rest. End by the probe's shape: a self-exit or a fault
+/// once released, or the monitor's kill at a yield.
+fn retentionVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionAtTeardownProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.victim_holding.store(true, .release);
+    const context = contextFromHandle(process);
+    while (!probe.victim_release.load(.acquire)) context.yieldNow();
+    switch (probe.exit_shape) {
+        .self_exit => zap_proc_exit(process),
+        .faulted => zap_proc_fault_exit(process, raise_cell_fault_reason_term),
+        .killed => unreachable,
+    }
+}
+
+fn retentionMonitorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionAtTeardownProbe = @ptrCast(@alignCast(argument.?));
+    const observer = retention_observer.?;
+    const context = contextFromHandle(process);
+    observer.monitor_mailbox.store(&context.record.pcb.mailbox, .release);
+    var monitor_ref: u64 = 0;
+    const victim_bits = zap_proc_spawn_monitor(retentionVictimEntry, probe, &monitor_ref);
+    if (zap_proc_send(process, victim_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.ok) {
+        probe.sent_count += 1;
+    }
+    while (!probe.victim_holding.load(.acquire)) context.yieldNow();
+    for (0..retention_queued_payload_count) |_| {
+        if (zap_proc_send(process, victim_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.ok) {
+            probe.sent_count += 1;
+        }
+    }
+    switch (probe.exit_shape) {
+        .killed => _ = zap_proc_kill(process, victim_bits),
+        .self_exit, .faulted => probe.victim_release.store(true, .release),
+    }
+    _ = zap_proc_await_signal(process);
+    probe.down_kind = zap_proc_last_signal_kind(process);
+    // `await_signal` freed the `DOWN` payload, so every block still live here
+    // belongs to the dead process.
+    probe.ledger_blocks_at_down = payloadLedgerLiveBlockCount();
+    probe.retention_frees_at_down = observer.retention_block_free_count.load(.acquire);
+    observer.monitor_mailbox.store(null, .release);
+    probe.finished = true;
+}
+
+fn expectRetainedPayloadsFreedBeforeDown(exit_shape: HeldEnvelopeExit) !void {
+    // The production pool on two real cores: the monitor and the dying process
+    // may run on different threads, which is where the ordering is observable.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitProductionForTest(.{ .scheduler_count = 2 }));
+    defer zap_proc_runtime_deinit();
+    var observer = DownOrderObservingAllocator{ .child = runtime_state.ledger.backing_allocator };
+    runtime_state.ledger.backing_allocator = observer.allocator();
+    retention_observer = &observer;
+    defer retention_observer = null;
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = PayloadRetentionAtTeardownProbe{ .exit_shape = exit_shape };
+    try testing.expect(zap_proc_spawn(retentionMonitorEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(retention_queued_payload_count + 1, probe.sent_count);
+    try testing.expectEqual(@as(i64, 2), probe.down_kind);
+    // The held payload and every queued one were freed by the teardown, all
+    // before `DOWN` was queued for the monitor.
+    try testing.expect(!observer.retention_block_freed_after_down.load(.acquire));
+    try testing.expectEqual(retention_queued_payload_count + 1, probe.retention_frees_at_down);
+    try testing.expectEqual(@as(usize, 0), probe.ledger_blocks_at_down);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+test "teardown: copied payloads queued at and held by a receiver are freed before DOWN reaches a monitor on another core (exit)" {
+    try expectRetainedPayloadsFreedBeforeDown(.self_exit);
+}
+
+test "teardown: copied payloads queued at and held by a receiver are freed before DOWN reaches a monitor on another core (fault)" {
+    try expectRetainedPayloadsFreedBeforeDown(.faulted);
+}
+
+test "teardown: copied payloads queued at and held by a receiver are freed before DOWN reaches a monitor on another core (kill)" {
+    try expectRetainedPayloadsFreedBeforeDown(.killed);
+}
+
+const UnstartedSpawnProbe = struct {
+    victim_ran: bool = false,
+    kill_status: i32 = std.math.minInt(i32),
+    down_kind: i64 = -1,
+    ledger_blocks_at_down: usize = std.math.maxInt(usize),
+    finished: bool = false,
+};
+
+fn unstartedVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    const probe: *UnstartedSpawnProbe = @ptrCast(@alignCast(argument.?));
+    probe.victim_ran = true;
+}
+
+/// Spawn a monitored child and kill it before this process yields, so the
+/// child is torn down without ever having run: its spawn closure never reached
+/// the trampoline that frees it.
+fn unstartedSpawnKillerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *UnstartedSpawnProbe = @ptrCast(@alignCast(argument.?));
+    var monitor_ref: u64 = 0;
+    const victim_bits = zap_proc_spawn_monitor(unstartedVictimEntry, probe, &monitor_ref);
+    probe.kill_status = zap_proc_kill(process, victim_bits);
+    _ = zap_proc_await_signal(process);
+    probe.down_kind = zap_proc_last_signal_kind(process);
+    // `await_signal` freed the `DOWN` payload, so a block still live here is
+    // the dead child's spawn closure.
+    probe.ledger_blocks_at_down = payloadLedgerLiveBlockCount();
+    probe.finished = true;
+}
+
+test "teardown: a process killed before its first quantum frees its spawn closure before DOWN" {
+    // Single seeded core: the killer runs until it parks, so the child cannot
+    // run before the kill.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x1A4E_B002, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = UnstartedSpawnProbe{};
+    try testing.expect(zap_proc_spawn(unstartedSpawnKillerEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expect(!probe.victim_ran);
+    try testing.expectEqual(ZapProcStatus.ok, probe.kill_status);
+    try testing.expectEqual(@as(i64, 2), probe.down_kind);
+    try testing.expectEqual(@as(usize, 0), probe.ledger_blocks_at_down);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+/// Copied payloads a receiver still has queued when it ends.
+const dead_letter_retention_queued_count: usize = 5;
+/// Sends to the dead receiver, each forwarded to the sink.
+const dead_letter_retention_forward_count: usize = 4;
+const dead_letter_retention_reason_atoms = [6]u32{ 601, 602, 603, 604, 605, 606 };
+
+const DeadLetterRetentionProbe = struct {
+    receiver_bits: u64 = 0,
+    sink_bits: u64 = 0,
+    receiver_release: bool = false,
+    sink_installed: bool = false,
+    sink_holding: bool = false,
+    queued_send_ok_count: usize = 0,
+    dead_letter_count: usize = 0,
+    finished: bool = false,
+};
+
+/// The receiver: wait until the sender has queued its payloads, then return
+/// with all of them still in the mailbox.
+fn deadLetterRetentionReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *DeadLetterRetentionProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    while (!probe.receiver_release) context.yieldNow();
+}
+
+/// The dead-letter sink: install itself, take the first forward into custody
+/// and keep it there, then wait for the sender's kill with the other forwards
+/// still queued.
+fn deadLetterRetentionSinkEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *DeadLetterRetentionProbe = @ptrCast(@alignCast(argument.?));
+    _ = zap_proc_install_dead_letter_sink(process, &dead_letter_retention_reason_atoms, dead_letter_retention_reason_atoms.len);
+    probe.sink_installed = true;
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.sink_holding = true;
+    const context = contextFromHandle(process);
+    while (true) context.yieldNow();
+}
+
+/// The sender: queue payloads at the receiver and let it end with them; send
+/// more to the dead receiver, each dead-lettered and forwarded to the sink;
+/// then kill the sink while it holds one forward and has the rest queued.
+fn deadLetterRetentionSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *DeadLetterRetentionProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    _ = zap_proc_monitor(process, probe.receiver_bits);
+    for (0..dead_letter_retention_queued_count) |_| {
+        if (zap_proc_send(process, probe.receiver_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.ok) {
+            probe.queued_send_ok_count += 1;
+        }
+    }
+    probe.receiver_release = true;
+    _ = zap_proc_await_signal(process);
+
+    while (!probe.sink_installed) context.yieldNow();
+    for (0..dead_letter_retention_forward_count) |_| {
+        if (zap_proc_send(process, probe.receiver_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.dead_lettered) {
+            probe.dead_letter_count += 1;
+        }
+    }
+    while (!probe.sink_holding) context.yieldNow();
+    _ = zap_proc_monitor(process, probe.sink_bits);
+    _ = zap_proc_kill(process, probe.sink_bits);
+    _ = zap_proc_await_signal(process);
+    probe.finished = true;
+}
+
+test "abi: payloads freed by receiver teardown and dead-letter forwards to a dying sink are each freed exactly once" {
+    // Single-core seeded backend: the counting wrapper is not thread-safe.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x1A4E_B001, 1));
+    defer zap_proc_runtime_deinit();
+    var counting_backing = std.testing.FailingAllocator.init(runtime_state.ledger.backing_allocator, .{});
+    runtime_state.ledger.backing_allocator = counting_backing.allocator();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = DeadLetterRetentionProbe{};
+    probe.sink_bits = zap_proc_spawn(deadLetterRetentionSinkEntry, &probe);
+    try testing.expect(probe.sink_bits != concurrency.Pid.invalid.toBits());
+    probe.receiver_bits = zap_proc_spawn(deadLetterRetentionReceiverEntry, &probe);
+    try testing.expect(probe.receiver_bits != concurrency.Pid.invalid.toBits());
+    try testing.expect(zap_proc_spawn(deadLetterRetentionSenderEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(dead_letter_retention_queued_count, probe.queued_send_ok_count);
+    try testing.expectEqual(dead_letter_retention_forward_count, probe.dead_letter_count);
+    // Before deinit: every block is already back with the backing allocator,
+    // each freed once. Three spawn closures, the receiver's queued payloads,
+    // each dead-lettered payload and its forward, and two `DOWN` payloads.
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+    const expected_block_count = 3 + dead_letter_retention_queued_count + 2 * dead_letter_retention_forward_count + 2;
+    try testing.expectEqual(expected_block_count, counting_backing.allocations);
+    try testing.expectEqual(counting_backing.allocations, counting_backing.deallocations);
+    try testing.expectEqual(counting_backing.allocated_bytes, counting_backing.freed_bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -10912,6 +11238,47 @@ fn expectHeldFlightReclaimedOnFault() !void {
 
 test "teardown: an envelope held mid-decode is reclaimed when the process faults (flight hook)" {
     return expectHeldFlightReclaimedOnFault();
+}
+
+/// K6 copied variant: the held envelope carries a COPIED payload, whose ledger
+/// block the teardown frees through the payload seam, not the deinit sweep.
+fn heldEnvelopeCopiedSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldEnvelopeProbe = @ptrCast(@alignCast(argument.?));
+    probe.send_status = zap_proc_send(process, probe.receiver_pid_bits, &retention_payload_bytes, retention_payload_length);
+}
+
+fn expectHeldCopiedEnvelopeFreed(exit_shape: HeldEnvelopeExit) !void {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = HeldEnvelopeProbe{ .exit_shape = exit_shape };
+    probe.receiver_pid_bits = zap_proc_spawn(heldEnvelopeReceiverEntry, &probe);
+    try testing.expect(probe.receiver_pid_bits != concurrency.Pid.invalid.toBits());
+    if (exit_shape == .killed) {
+        probe.killer_pid_bits = zap_proc_spawn(heldEnvelopeKillerEntry, &probe);
+        try testing.expect(probe.killer_pid_bits != concurrency.Pid.invalid.toBits());
+    }
+    try testing.expect(zap_proc_spawn(heldEnvelopeCopiedSenderEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.holding);
+    // Before deinit: the held payload's block went back with the envelope.
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process exits (copied payload)" {
+    try expectHeldCopiedEnvelopeFreed(.self_exit);
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process is killed (copied payload)" {
+    try expectHeldCopiedEnvelopeFreed(.killed);
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process faults (copied payload)" {
+    try expectHeldCopiedEnvelopeFreed(.faulted);
 }
 
 /// K6 region variant: the held envelope carries a REGION, so the reclaim runs

@@ -194,9 +194,12 @@
 //!    ordering; `process.registerDropResource`);
 //! 5. drain the mailbox and free every envelope to its ORIGIN page
 //!    (`envelope_pool.free`) — foreign senders' envelopes go back to
-//!    their pages, reclaiming abandoned ones (dead-lettering of the
-//!    payload contents is a Phase 2 concern; Phase 1 fragments are
-//!    opaque);
+//!    their pages, reclaiming abandoned ones — after reclaiming each
+//!    payload nobody received: a moved one through its witness or hook,
+//!    a copied one through the payload seam (`reclaimUndeliveredEnvelope`;
+//!    the envelope held in custody gets the same reclaim). Both run before
+//!    the exit signals go out, so a monitor that sees `DOWN` sees every
+//!    payload sent to the dead process already freed;
 //! 6. abandon the process's envelope-pool handle — own pages with
 //!    still-in-flight envelopes flip to `.abandoned` and are reclaimed by
 //!    whichever receiver frees their last envelope (J3 semantics);
@@ -338,6 +341,11 @@ const ManagerContext = process_module.ManagerContext;
 /// threaded current process, plan A.2.4) and the opaque spawn argument.
 /// Returning normally exits the process.
 pub const ProcessEntry = *const fn (context: *ProcessContext, argument: ?*anyopaque) void;
+
+/// The spawner's reclaim for a spawn argument the entry never received
+/// (`Scheduler.SpawnOptions.reclaim_unstarted_argument`): given the
+/// argument, releases whatever the spawner allocated for it.
+pub const UnstartedArgumentReclaimFn = *const fn (argument: ?*anyopaque) void;
 
 /// Why a teardown ran; selects the trace event kind and the exit
 /// counters. Phase 2 extends this with crash/trap reasons.
@@ -878,6 +886,10 @@ pub const ProcessRecord = struct {
     /// The process body and its opaque argument.
     entry_function: ProcessEntry,
     entry_argument: ?*anyopaque,
+    /// The spawner's reclaim for `entry_argument` if this process ends before
+    /// its entry first runs (`SpawnOptions.reclaim_unstarted_argument`), or
+    /// null when the argument needs none.
+    entry_argument_reclaim: ?UnstartedArgumentReclaimFn,
     /// The process's sender side of the shared envelope pool: envelopes
     /// this process sends are carved from pages owned by this handle;
     /// teardown abandons it (J3 semantics). Deliberately a record field,
@@ -2952,6 +2964,13 @@ pub const Scheduler = struct {
         entry: ProcessEntry,
         /// Opaque argument forwarded to `entry`.
         argument: ?*anyopaque = null,
+        /// Releases `argument` if the process ends before `entry` ever runs
+        /// (killed before its first quantum, or still unstarted at runtime
+        /// shutdown). Ownership of `argument` passes to `entry` when the
+        /// process first runs; until then the kernel holds it, and the
+        /// teardown of a process that never ran calls this hook with it,
+        /// before its exit signals go out. Null when `argument` owns nothing.
+        reclaim_unstarted_argument: ?UnstartedArgumentReclaimFn = null,
         /// The process's memory-manager binding (Phase 1: the test
         /// vtable; the real manager ABI replaces it later in Phase 1 —
         /// see `process.zig`, "Manager binding"). Its `admission.model` is
@@ -3125,6 +3144,7 @@ pub const Scheduler = struct {
         record.scheduler = scheduler;
         record.entry_function = options.entry;
         record.entry_argument = options.argument;
+        record.entry_argument_reclaim = options.reclaim_unstarted_argument;
         record.ready_next = null;
         record.yield_reason = .reenqueue;
         // Reset the kill flag for this incarnation (a recycled record inherits
@@ -5053,7 +5073,7 @@ pub const Scheduler = struct {
         // (4d) Discard the raise record (P0-01): a process can end with a raise
         // still pending only if the terminus that would have taken it never ran
         // (a kill or an exit observed with the record full). The box lives in
-        // this process's heap, reclaimed wholesale at (9); the origin trace
+        // this process's heap, reclaimed wholesale at (8); the origin trace
         // buffer goes back to the kernel pool now.
         pcb.raise_record.discard(scheduler.options.raise_trace_pool);
 
@@ -5062,9 +5082,9 @@ pub const Scheduler = struct {
         // whose decode a classified fault, a self-exit or a kill at a walker
         // safepoint abandoned, or a correlated reply (P5-J4) extracted but not
         // yet freed. Same reclaim discipline as the drain below (a region
-        // through its witness, a flight through its hook, a signal payload
-        // through the seam) — the envelope already left the mailbox, so the
-        // drain cannot see it. Placed with the other owned-reference releases
+        // through its witness, a flight through its hook, a copied payload
+        // through the payload seam) — the envelope already left the mailbox, so
+        // the drain cannot see it. Placed with the other owned-reference releases
         // (4b, 4b-ii) and BEFORE the exit signals (5b): a monitor or link that
         // observes this process's exit must observe every reference it held
         // already released (a monitor reading `Blob.live_count()` on another
@@ -5077,6 +5097,18 @@ pub const Scheduler = struct {
             scheduler.reclaimUndeliveredEnvelope(held);
         }
 
+        // (4f) The spawn argument of a process that never ran (killed before
+        // its first quantum, or a straggler still unstarted at shutdown): its
+        // entry never took ownership of it, so run the spawner's reclaim.
+        // Placed with the owned-reference releases above and BEFORE the exit
+        // signals (5b), so a monitor that observes this exit observes the
+        // argument already released. `.ready` is exactly "never resumed": the
+        // first resume moves the fiber out of it for good.
+        if (pcb.fiber.lifecycle_state == .ready) {
+            if (record.entry_argument_reclaim) |reclaim_argument| reclaim_argument(record.entry_argument);
+        }
+        record.entry_argument_reclaim = null;
+
         // (5) Close the mailbox to cross-core senders and wait out every send
         // that passed lookup before the unregister above (the P4 PCB-lifetime
         // grace period — `pid_table.zig` "Deferred to Phase 4"). unregister (2)
@@ -5086,6 +5118,17 @@ pub const Scheduler = struct {
         // page — the message-vs-timer envelope-page leak.
         record.closeAndQuiesce();
 
+        // (5a) Drain the mailbox: reclaim every queued envelope's payload (a
+        // region through its witness, a flight through its hook, a copied
+        // payload through the payload seam) and return each envelope to its
+        // origin page. Placed AFTER `closeAndQuiesce` (5), so no push can land
+        // behind it, and BEFORE the exit signals (5b) for the reason step 4e
+        // gives: a monitor or link that observes this process's exit observes
+        // every payload queued for it already freed. The drain pushes nothing,
+        // and the exit signals never target this process (its pid left the
+        // table at (2)), so the two steps are independent otherwise.
+        scheduler.drainMailboxForTeardown(&pcb.mailbox);
+
         // (5b) Propagate exit signals to links and fire `DOWN` to monitors
         // (P5-J1, `signal.zig`). Placed AFTER `closeAndQuiesce`: that gate
         // (send_closed + in-flight-send drain) waits out every `link`/`monitor`/
@@ -5094,18 +5137,15 @@ pub const Scheduler = struct {
         // `monitor` that pins AFTER the close is rejected (dead-letters, fires
         // `noproc`), so no entry is ever missed or double-fired — the same
         // grace-period discipline that makes cross-core sends race-free (P4-R1).
-        // Placed BEFORE `abandon` (7): signal messages are pushed from THIS
+        // Placed BEFORE `abandon` (6): signal messages are pushed from THIS
         // process's still-live envelope handle to the peers' mailboxes.
         scheduler.propagateExitSignals(record, exit_pid, status);
 
-        // (6) Drain the mailbox: every envelope back to its origin page.
-        scheduler.drainMailboxForTeardown(&pcb.mailbox);
-
-        // (7) Abandon the sender side: empty pages return now; in-flight
+        // (6) Abandon the sender side: empty pages return now; in-flight
         // pages flip to `.abandoned` for their receivers to reclaim.
         record.envelope_handle.abandon();
 
-        // (8) Stack via the invariant path.
+        // (7) Stack via the invariant path.
         switch (pcb.fiber.lifecycle_state) {
             // Normal exit: resumeFiber's post-switch path already
             // released the stack.
@@ -5118,7 +5158,7 @@ pub const Scheduler = struct {
             .running, .finished => unreachable,
         }
 
-        // (9) Wholesale heap free (plan Phase 1 item 1.4: bulk arena/slab
+        // (8) Wholesale heap free (plan Phase 1 item 1.4: bulk arena/slab
         // free on exit — module doc, "Exit and crash teardown").
         pcb.manager.teardown();
 
@@ -5173,31 +5213,31 @@ pub const Scheduler = struct {
     const teardown_drain_gap_spin_limit: u32 = 100_000;
 
     /// Reclaim one envelope this process owned but never delivered to Zap
-    /// code — the teardown-drain discipline, factored so the correlated-
-    /// reply stash (P5-J4) reclaims identically. Leak-exactness for an
-    /// undelivered MOVED payload: the graph was detached from a sender but
-    /// this receiver dies before taking it, so run its reclaim obligation (a
-    /// region through its witness — the DETACHING manager's free function; a
-    /// flight through its hook) before the header goes back to the pool.
-    /// Leak-exactness for an undelivered SIGNAL payload (P5-J1): free its
-    /// payload block through the seam (the same free the receiver's
-    /// `envelope_free` would have run). A copied
-    /// payload's ledger block is reclaimed at runtime-ledger teardown, as
-    /// before.
+    /// code — the teardown discipline for a queued envelope (the mailbox
+    /// drain) and for the one held in envelope custody (P0-01). Leak-exactness
+    /// for an undelivered MOVED payload: the graph was detached from a sender
+    /// but this receiver dies before taking it, so run its reclaim obligation
+    /// (a region through its witness — the DETACHING manager's free function;
+    /// a flight through its hook) before the header goes back to the pool.
+    /// Leak-exactness for an undelivered COPIED payload — a user message, a
+    /// dead-letter forward or an exit/`DOWN` signal (P5-J1): free its block
+    /// through the payload seam, the same free the receiver's `envelope_free`
+    /// would have run (`signal.PayloadSeam`: every copied payload in a runtime
+    /// that wires the seam is one of its blocks). Without it a sender could
+    /// pin memory until runtime deinit just by sending to processes that die.
+    /// A scheduler with no seam (a standalone kernel test) leaves a copied
+    /// payload to its owner, the test that stamped it.
     fn reclaimUndeliveredEnvelope(scheduler: *Scheduler, envelope: *mailbox_module.Envelope) void {
         if (envelope.fragment.transfer != .copied) {
             envelope.fragment.reclaimUntakenMove();
-            envelope.fragment = .{};
-        } else if (envelope.fragment.signal_kind != .none) {
+        } else if (envelope.fragment.payload_pointer) |payload| {
             if (scheduler.signalRuntimePtr()) |sr| {
                 if (sr.payload_seam.free) |free_payload| {
-                    if (envelope.fragment.payload_pointer) |payload| {
-                        free_payload(sr.payload_seam.context, payload, envelope.fragment.payload_byte_length);
-                    }
+                    free_payload(sr.payload_seam.context, payload, envelope.fragment.payload_byte_length);
                 }
             }
-            envelope.fragment = .{};
         }
+        envelope.fragment = .{};
         envelope_pool_module.free(envelope);
     }
 
