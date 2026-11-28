@@ -493,7 +493,151 @@ pub const Backend = struct {
         if (comptime !signal_handlers_supported) return;
         _ = std.c.alarm(@intCast(seconds));
     }
+
+    // ---- Traced-heap root queries (P0-09 root provider) -------------------
+    //
+    // A tracing collector bounds its stack scan by the exact segment of the
+    // stack its execution context runs on, and scans every writable segment
+    // of the main image. These two queries answer both for the calling
+    // thread and the main image. A failed query is a typed failure (null),
+    // never a substituted stack pointer: the pre-P0-09 collector fell back to
+    // the current SP, which silently dropped every root above it (T3). The
+    // OS answers are parsed by pure functions so every failure branch is
+    // testable without libc interposition.
+
+    /// The exact segment `[low, high)` of the calling thread's stack, or null
+    /// when this target has no query (`caps.supports_thread_stack_bounds`) or
+    /// the query fails. Darwin: `pthread_get_stackaddr_np` (the high end) and
+    /// `pthread_get_stacksize_np`. Linux with glibc or musl:
+    /// `pthread_getattr_np` and `pthread_attr_getstack` (the low end and the
+    /// size).
+    pub fn threadStackSegment() ?AbiV1.ZapRootRangeV1 {
+        if (comptime !caps.supports_thread_stack_bounds) return null;
+        var stack_marker: u8 = 0;
+        std.mem.doNotOptimizeAway(&stack_marker);
+        const stack_pointer = @intFromPtr(&stack_marker);
+        if (comptime builtin.target.os.tag.isDarwin()) {
+            const c = struct {
+                extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) ?*anyopaque;
+                extern "c" fn pthread_get_stacksize_np(thread: std.c.pthread_t) usize;
+            };
+            const thread = std.c.pthread_self();
+            const stack_high: usize = if (c.pthread_get_stackaddr_np(thread)) |high| @intFromPtr(high) else 0;
+            return segmentFromDarwinStack(stack_high, c.pthread_get_stacksize_np(thread), stack_pointer);
+        }
+        const c = struct {
+            extern "c" fn pthread_getattr_np(thread: std.c.pthread_t, attributes: *std.c.pthread_attr_t) c_int;
+            extern "c" fn pthread_attr_getstack(attributes: *const std.c.pthread_attr_t, stack_low: *?*anyopaque, stack_size: *usize) c_int;
+        };
+        var attributes: std.c.pthread_attr_t = undefined;
+        const attributes_status = c.pthread_getattr_np(std.c.pthread_self(), &attributes);
+        if (attributes_status != 0) return segmentFromPthreadAttributes(attributes_status, 0, 0, stack_pointer);
+        defer _ = std.c.pthread_attr_destroy(&attributes);
+        var stack_low: ?*anyopaque = null;
+        var stack_size: usize = 0;
+        const stack_status = c.pthread_attr_getstack(&attributes, &stack_low, &stack_size);
+        const low_address: usize = if (stack_low) |low| @intFromPtr(low) else 0;
+        return segmentFromPthreadAttributes(stack_status, low_address, stack_size, stack_pointer);
+    }
+
+    /// Parse the linux thread-stack query: `query_status` is the
+    /// `pthread_getattr_np`/`pthread_attr_getstack` result, `stack_low` and
+    /// `stack_size` what `pthread_attr_getstack` reported. Null on a failed
+    /// query, a missing low address, an empty or wrapping segment, or a
+    /// segment that does not hold `stack_pointer`.
+    pub fn segmentFromPthreadAttributes(query_status: c_int, stack_low: usize, stack_size: usize, stack_pointer: usize) ?AbiV1.ZapRootRangeV1 {
+        if (query_status != 0) return null;
+        if (stack_low == 0 or stack_size == 0) return null;
+        const stack_high = std.math.add(usize, stack_low, stack_size) catch return null;
+        return segmentHoldingStackPointer(stack_low, stack_high, stack_pointer);
+    }
+
+    /// Parse the darwin thread-stack query: `stack_high` is what
+    /// `pthread_get_stackaddr_np` reported (the HIGH end of the stack) and
+    /// `stack_size` what `pthread_get_stacksize_np` reported. Null on a
+    /// missing base, an empty segment, a base below the size, or a segment
+    /// that does not hold `stack_pointer`.
+    pub fn segmentFromDarwinStack(stack_high: usize, stack_size: usize, stack_pointer: usize) ?AbiV1.ZapRootRangeV1 {
+        if (stack_high == 0 or stack_size == 0) return null;
+        const stack_low = std.math.sub(usize, stack_high, stack_size) catch return null;
+        return segmentHoldingStackPointer(stack_low, stack_high, stack_pointer);
+    }
+
+    fn segmentHoldingStackPointer(stack_low: usize, stack_high: usize, stack_pointer: usize) ?AbiV1.ZapRootRangeV1 {
+        if (stack_pointer < stack_low or stack_pointer >= stack_high) return null;
+        return .{ .low = stack_low, .high = stack_high };
+    }
+
+    /// Every writable segment of the main image, written into `buffer`, or
+    /// null when this target has no walk (`caps.supports_image_global_ranges`),
+    /// the walk fails, or `buffer` is too small. Darwin: the main image's
+    /// Mach-O `LC_SEGMENT_64` commands whose initial protection grants write,
+    /// slid by the image's ASLR slide. Linux with glibc or musl: the main
+    /// object's `PT_LOAD` program headers with `PF_W`, from the first object
+    /// `dl_iterate_phdr` visits (the main program), at its load bias.
+    pub fn imageWritableRanges(buffer: []AbiV1.ZapRootRangeV1) ?[]AbiV1.ZapRootRangeV1 {
+        if (comptime !caps.supports_image_global_ranges) return null;
+        if (comptime builtin.target.os.tag.isDarwin()) {
+            const header_pointer = std.c._dyld_get_image_header(0) orelse return null;
+            const header: *const std.macho.mach_header_64 = @ptrCast(@alignCast(header_pointer));
+            if (header.magic != std.macho.MH_MAGIC_64) return null;
+            const slide = std.c._dyld_get_image_vmaddr_slide(0);
+            var count: usize = 0;
+            var command_address = @intFromPtr(header) + @sizeOf(std.macho.mach_header_64);
+            var command_index: u32 = 0;
+            while (command_index < header.ncmds) : (command_index += 1) {
+                const command = (@as(*align(1) const std.macho.load_command, @ptrFromInt(command_address))).*;
+                if (command.cmd == .SEGMENT_64) {
+                    const segment = (@as(*align(1) const std.macho.segment_command_64, @ptrFromInt(command_address))).*;
+                    if (segment.initprot.WRITE and segment.vmsize > 0) {
+                        if (count == buffer.len) return null;
+                        const segment_low = @as(usize, @intCast(segment.vmaddr)) +% slide;
+                        buffer[count] = .{ .low = segment_low, .high = segment_low +% @as(usize, @intCast(segment.vmsize)) };
+                        count += 1;
+                    }
+                }
+                command_address += command.cmdsize;
+            }
+            return buffer[0..count];
+        }
+        const MainObjectWalk = struct {
+            ranges: []AbiV1.ZapRootRangeV1,
+            count: usize = 0,
+            visited: bool = false,
+            overflowed: bool = false,
+
+            /// `dl_iterate_phdr` visits the main program first: record its
+            /// writable loadable segments and stop (non-zero ends the walk).
+            fn visit(info: *std.c.dl_phdr_info, info_size: usize, data: ?*anyopaque) callconv(.c) c_int {
+                _ = info_size;
+                const walk: *@This() = @ptrCast(@alignCast(data.?));
+                walk.visited = true;
+                for (info.phdr[0..info.phnum]) |program_header| {
+                    if (program_header.type != .LOAD or !program_header.flags.W or program_header.memsz == 0) continue;
+                    if (walk.count == walk.ranges.len) {
+                        walk.overflowed = true;
+                        return 1;
+                    }
+                    const segment_low = @as(usize, @intCast(info.addr)) +% @as(usize, @intCast(program_header.vaddr));
+                    walk.ranges[walk.count] = .{ .low = segment_low, .high = segment_low +% @as(usize, @intCast(program_header.memsz)) };
+                    walk.count += 1;
+                }
+                return 1;
+            }
+        };
+        var walk: MainObjectWalk = .{ .ranges = buffer };
+        _ = std.c.dl_iterate_phdr(MainObjectWalk.visit, &walk);
+        if (!walk.visited or walk.overflowed) return null;
+        return buffer[0..walk.count];
+    }
     // ZAP_RUNTIME_OS_BODY_END posix
+};
+
+// Standalone stub for the root-provider range type the spliced body names.
+// Inside the embedded runtime the body sees `runtime.zig`'s `AbiV1`; the splice
+// never sees this stub (it lives outside the sentinels).
+const AbiV1 = struct {
+    pub const ZapRootRangeV1 = extern struct { low: usize, high: usize };
 };
 
 // The standalone test build needs the `loadLinuxCmdline` symbol and its
@@ -602,4 +746,53 @@ test "P0-09 runtime_os: a thread-stack query failure is a typed failure and neve
     try std.testing.expect(Backend.segmentFromDarwinStack(page, stack_size, inside) == null); // base below size
     try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, stack_size, stack_high) == null); // SP at the exclusive end
     try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, stack_size, stack_low - page) == null); // SP below
+}
+
+/// A writable global the live root-query cell looks for in the image ranges.
+var p009_writable_global_probe: usize = 0x5a5a_5a5a;
+
+const LiveStackSegmentProbe = struct {
+    segment: ?AbiV1.ZapRootRangeV1 = null,
+    stack_pointer: usize = 0,
+
+    fn run(probe: *LiveStackSegmentProbe) void {
+        var stack_marker: u8 = 0;
+        std.mem.doNotOptimizeAway(&stack_marker);
+        probe.stack_pointer = @intFromPtr(&stack_marker);
+        probe.segment = Backend.threadStackSegment();
+    }
+};
+
+// P0-09 (spec §5.2): the live queries on this host. The calling thread's
+// segment holds its stack pointer, a second thread gets its own segment, and
+// the image ranges hold a writable global but not code.
+test "P0-09 runtime_os: the host's thread-stack segment holds the caller and the image ranges hold its writable globals" {
+    if (comptime !Backend.caps.supports_thread_stack_bounds) return error.SkipZigTest;
+    var main_probe = LiveStackSegmentProbe{};
+    main_probe.run();
+    const main_segment = main_probe.segment orelse return error.ThreadStackSegmentUnavailable;
+    try std.testing.expect(main_segment.low <= main_probe.stack_pointer and main_probe.stack_pointer < main_segment.high);
+
+    var thread_probe = LiveStackSegmentProbe{};
+    const thread = try std.Thread.spawn(.{}, LiveStackSegmentProbe.run, .{&thread_probe});
+    thread.join();
+    const thread_segment = thread_probe.segment orelse return error.ThreadStackSegmentUnavailable;
+    try std.testing.expect(thread_segment.low <= thread_probe.stack_pointer and thread_probe.stack_pointer < thread_segment.high);
+    // Two live threads' stacks never overlap.
+    try std.testing.expect(thread_segment.high <= main_segment.low or main_segment.high <= thread_segment.low);
+
+    var buffer: [16]AbiV1.ZapRootRangeV1 = undefined;
+    const ranges = Backend.imageWritableRanges(&buffer) orelse return error.ImageWritableRangesUnavailable;
+    try std.testing.expect(ranges.len > 0);
+    const global_address = @intFromPtr(&p009_writable_global_probe);
+    const code_address = @intFromPtr(&Backend.nowNanos);
+    var global_covered = false;
+    for (ranges) |range| {
+        try std.testing.expect(range.low < range.high);
+        if (range.low <= global_address and global_address < range.high) global_covered = true;
+        try std.testing.expect(!(range.low <= code_address and code_address < range.high));
+    }
+    try std.testing.expect(global_covered);
+    // A buffer too small for every segment is a failure, never a truncation.
+    try std.testing.expect(Backend.imageWritableRanges(buffer[0 .. ranges.len - 1]) == null);
 }
