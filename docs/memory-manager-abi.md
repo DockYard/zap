@@ -1600,13 +1600,13 @@ single-manager pipeline into an indexed **manager registry**:
 
 - **Driver.** For a gated-on binary the driver resolves + validates EVERY
   manager referenced by a spawn site PLUS the manifest default (each through the
-  same adapter → backend source → `.zapmem` → `declared_caps` path). Per-spawn
-  managers resolve with `ResolveOptions.gate_target_support = false`, so an
-  unsound manager × target combo stays LINKABLE (the cross-compile requirement:
-  every backend must be present in every target binary — a process might spawn
-  any) rather than being rejected at build; the soundness check becomes a
-  runtime spawn error instead. Each resolved manager is assigned a registry
-  index (0 = manifest default, 1.. = distinct spawn managers).
+  same adapter → backend source → `.zapmem` → `declared_caps` path) and
+  admits it exactly as it admits the manifest default (`admitManagerSelection`,
+  against the build's target and execution model — see the traced-heap
+  admission below). A per-spawn selection is a static spawn-site fact, so a
+  refused one is a compile error located at the spawn site. Each resolved
+  manager is assigned a registry index (0 = manifest default, 1.. = distinct
+  spawn managers).
 
 - **Runtime registry (kernel ABI).** The concurrency kernel
   (`src/runtime/concurrency/abi.zig`) holds a fixed-capacity array of core
@@ -1647,14 +1647,23 @@ single-manager pipeline into an indexed **manager registry**:
   Arena process from Arena in the same binary. A single-manager binary keeps the
   comptime-bound `active_manager` direct calls (zero-cost, unchanged).
 
-- **Capability matrix (§3.5).** `managerModelSoundOnTarget(model)` (kernel,
-  comptime on `builtin.target`) refuses to spawn a process under a manager whose
-  model is unsound on the target (e.g. a TRACED conservative-mark-sweep manager
-  on Windows/wasm): the admission mint fails before the manager's `init` runs,
-  and `zap_proc_spawn_at` returns the invalid pid. The backend
-  stays linkable — a spawn error, not a compile-time exclusion — so a different
-  manager can still be selected there. The build-time driver applies the same
-  predicate to reject the statically-known manifest default early.
+- **Traced-heap admission (P0-09).** A tracing collector is sound only when
+  every root class (execution stack, registers, image globals, runtime roots)
+  has a provider for the execution context that owns its heap. One canonical
+  table, `tracedRootSupport` in `src/memory/abi.zig`, decides which classes
+  exist for a target and execution model (`image_thread` with concurrency off,
+  `process_fibers` with it on); the kernel, the runtime and the runtime_os
+  backends keep pure mirrors that `src/memory/traced_root_matrix_test.zig` pins
+  to it. A TRACED selection with a missing class is refused before user code
+  at four points: the build (`admitManagerSelection`, for the manifest manager
+  and at every spawn site, native and cross, with one class-based diagnostic),
+  runtime startup (`TracedRootAdmission`), registration
+  (`zap_proc_register_manager` returns `manager_root_classes_missing`, and the
+  startup that registers stops the image) and the binding mint
+  (`createProcessBinding` returns null before the manager's `init` runs).
+  Until the fiber stack segment is published, `process_fibers` has no
+  execution-stack provider on any target, so every TRACED manager is refused
+  with concurrency on.
 
 - **Monomorphization (the codegen half).** The compiler's spawn-manager pass
   (`monomorphize.collectAndSpecializeSpawnManagers`) recognizes the

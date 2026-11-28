@@ -8320,6 +8320,10 @@ fn compileAndLink(
         // agrees on the target machine. Null/"" ⇒ default CPU.
         .cpu = compile_cpu,
         .progress = progress,
+        // P0-09 admission evaluates a TRACED manager against the root
+        // classes the build's execution model provides on the target. The
+        // per-spawn template below inherits it.
+        .execution_model = zap.memory_abi.ExecutionModel.fromConcurrencyGate(config.runtime_concurrency),
     };
 
     var manager_source_node = ScopedProgressNode.start(progress, compile_parent_node, "Manager source");
@@ -8758,9 +8762,10 @@ fn compileAndLink(
 /// scope-graph adapter resolution (`builder.evaluateMemoryManagerAdapterFromSources`)
 /// → package backend + `.zapmem` validation (`memory_driver.resolve`) →
 /// `declared_caps` → `memory_elision.reclamationModel` — so the compiler never
-/// hardcodes a manager name. Per-spawn managers resolve with
-/// `gate_target_support = false` (unsound target×model combos stay LINKABLE; the
-/// soundness check becomes a runtime spawn error). The DISTINCT non-manifest
+/// hardcodes a manager name. Per-spawn managers pass the same admission as the
+/// manifest manager (P0-09 `admitManagerSelection`, against the build's
+/// execution model): a selection with no root provider is a compile error at
+/// the spawn site. The DISTINCT non-manifest
 /// managers accumulate into `registrations` (registry indices 1..; the manifest
 /// default is index 0 = `zap_active_manager`), which the ZIR backend turns into
 /// the linked `zap_spawn_manager_<index>` sibling modules + the
@@ -8850,14 +8855,13 @@ const SpawnManagerAccumulator = struct {
             return error.ManagerResolutionFailed;
         };
 
-        // Package backend + `.zapmem` validation → declared_caps. The unsound
-        // target×model gate is disabled here (§10.5): the backend stays linkable
-        // and a bad combo faults only if a process actually spawns it.
+        // Package backend + `.zapmem` validation → declared_caps, then the
+        // same admission the manifest manager passed (the template carries the
+        // build's target and execution model).
         var driver_diag_buffer: [4096]u8 = undefined;
         var driver_diag: zap.memory_driver.DriverDiagnostic = .{ .buffer = &driver_diag_buffer };
         var options = self.driver_options_template;
         options.adapter = .{ .type_name = adapter.type_name, .adapter_source_path = adapter_source_path };
-        options.gate_target_support = false;
 
         const resolved_manager = zap.memory_driver.resolve(self.alloc, options, &driver_diag) catch |err| {
             std.debug.print(
@@ -11018,6 +11022,7 @@ const IncrementalWatchState = struct {
                 .target = compile_target,
                 .cpu = compile_cpu,
                 .progress = progress,
+                .execution_model = zap.memory_abi.ExecutionModel.fromConcurrencyGate(config.runtime_concurrency),
             },
             &driver_diag,
         ) catch |err| {
@@ -11448,6 +11453,7 @@ const IncrementalWatchState = struct {
                 .target = self.target,
                 .cpu = config.cpu,
                 .progress = progress,
+                .execution_model = zap.memory_abi.ExecutionModel.fromConcurrencyGate(self.runtime_concurrency),
             },
             .manifest_backend_source_path = self.active_manager_source_path,
         };

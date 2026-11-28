@@ -27,6 +27,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("abi.zig");
+const elision = @import("elision.zig");
 const atomic_publication = @import("../atomic_publication.zig");
 const section_parser = @import("section_parser.zig");
 const progress_mod = @import("../progress.zig");
@@ -309,17 +310,13 @@ pub const ResolveError = error{
     ValidationFailed,
     /// A reserved-but-unimplemented capability bit was declared.
     ReservedCapabilityDeclared,
-    /// The selected manager declares a capability that is sound to
-    /// *compile* for the cross-compile target but unsound to *select*
-    /// there because a required runtime backend is missing for that
-    /// target (e.g. a TRACED/conservative-GC manager on a COFF/PE target
-    /// that has no global-segment scanner). This is the forward-compatible
-    /// selection gate: a build-time error today (keyed on `-Dmemory` +
-    /// `-Dtarget`), and the same compatibility predicate becomes the
-    /// runtime spawn-error once per-process spawn-time manager selection
-    /// lands. The manager's source still compiles for the target, so it
-    /// remains linkable for the managers a future binary CAN use there.
-    ManagerTargetUnsupported,
+    /// The selected manager declares the TRACED reclamation model, and the
+    /// build's target and execution model leave at least one root class
+    /// without a provider (`abi.missingTracedRootClasses`), so its collector
+    /// could not find every live reference. Reported for the manifest
+    /// manager and, at the spawn site, for a per-spawn manager — always
+    /// before user code exists.
+    ManagerSelectionNotAdmitted,
     /// Internal driver error (allocator, filesystem) not described above.
     InternalError,
     OutOfMemory,
@@ -417,17 +414,13 @@ pub const ResolveOptions = struct {
     fork_compile_fn: ?ForkCompileFn = null,
     /// Optional CLI progress reporter owned by the build command.
     progress: ?*progress_mod.Reporter = null,
-    /// Whether to apply the build-time manager × target soundness gate
-    /// (`enforceManagerTargetSupport`). True (the default) for the MANIFEST
-    /// default manager — a statically-known unsound combo (e.g. a TRACED
-    /// manager on Windows/wasm) is rejected early. FALSE when resolving a
-    /// per-spawn `spawn(f, .{ .manager = X })` manager (plan item 3.1/3.5,
-    /// P3-J3): every manager backend must stay PRESENT/linkable in every target
-    /// binary (the cross-compile requirement — a process might spawn any), so
-    /// an impossible combo is a RUNTIME spawn error (`managerModelSoundOnTarget`
-    /// in the kernel), not a compile-time exclusion that would drop the backend
-    /// from the link.
-    gate_target_support: bool = true,
+    /// How the build runs Zap code, from its resolved `runtime_concurrency`
+    /// gate (`abi.ExecutionModel.fromConcurrencyGate`). Admission
+    /// (`admitManagerSelection`) evaluates a TRACED selection against the
+    /// root classes this model provides on the target. Required on every
+    /// path — the manifest manager and every per-spawn manager alike — so no
+    /// resolve can be admitted against a model the build does not run.
+    execution_model: abi.ExecutionModel,
 };
 
 /// Resolve the active memory manager for the build. Returns a
@@ -453,7 +446,7 @@ pub fn resolve(
 
     if (try readValidationSidecar(allocator, cache_entry.sidecar_path, cache_entry.record_identity)) |metadata| {
         if (options.progress) |progress| progress.stage("Memory: using cached manager metadata", .{});
-        try enforceManagerTargetSupport(source_selection.type_name, metadata.declared_caps, options, diag);
+        try admitManagerSelection(source_selection.type_name, metadata.declared_caps, options, diag);
         return resolvedFromValidation(source_selection, metadata);
     }
 
@@ -475,7 +468,7 @@ pub fn resolve(
     };
     if (validation_from_object) |metadata| {
         try writeValidationSidecar(allocator, cache_entry.sidecar_path, cache_entry.record_identity, metadata);
-        try enforceManagerTargetSupport(source_selection.type_name, metadata.declared_caps, options, diag);
+        try admitManagerSelection(source_selection.type_name, metadata.declared_caps, options, diag);
         return resolvedFromValidation(source_selection, metadata);
     }
 
@@ -501,7 +494,7 @@ pub fn resolve(
     );
     try writeValidationSidecar(allocator, cache_entry.sidecar_path, cache_entry.record_identity, validated);
 
-    try enforceManagerTargetSupport(source_selection.type_name, validated.declared_caps, options, diag);
+    try admitManagerSelection(source_selection.type_name, validated.declared_caps, options, diag);
     return resolvedFromValidation(source_selection, validated);
 }
 
@@ -518,71 +511,91 @@ fn resolvedFromValidation(
     };
 }
 
-/// Forward-compatible manager × target soundness gate.
+/// Traced-heap admission (P0-09): whether the selected manager may be
+/// selected for the build's target and execution model.
 ///
-/// Runs after validation (so the manager's declared capabilities are
-/// known) and before `resolve` returns, on BOTH the cache-hit and
-/// freshly-compiled paths. The manager's source has already compiled for
-/// the target at this point — the gate rejects *selecting* it, not
-/// *building* it, so the backend stays linkable for a future binary that
-/// monomorphises a different manager at a spawn site.
+/// Runs after validation (so the manager's declared capabilities are known)
+/// and before `resolve` returns, on BOTH the cache-hit and freshly-compiled
+/// paths, for the manifest manager and for every per-spawn manager. A
+/// manager that does not declare TRACED is always admitted. A TRACED
+/// selection is admitted only when every root class has a provider for the
+/// target and execution model (`abi.missingTracedRootClasses`, the canonical
+/// table); otherwise the diagnostic names the selected manager, the target,
+/// the execution model and the missing classes. The native host is
+/// evaluated like any cross target. A target triple that names no known
+/// target cannot prove any class, so a TRACED selection there is refused.
 ///
-/// The check is **capability-driven**, not keyed on a manager type name:
-/// it reasons about the `declared_caps` the driver already reads from the
-/// validated `.zapmem` section. Today the only unsound combination is a
-/// TRACED (conservative stop-the-world mark-sweep) manager on a Windows
-/// (COFF/PE) target: `src/memory/gc/manager.zig`'s `scanGlobals` has no
-/// COFF/PE global-segment backend (it no-ops, so a global holding the
-/// sole reference to a heap object would be reclaimed — silent
-/// corruption), and Windows additionally needs TIB-based stack bounds
-/// that are not yet wired. Any future tracing manager that declares
-/// TRACED inherits the same correct gate automatically.
-///
-/// `selected_type_name` is used only to make the diagnostic actionable;
-/// the gate *decision* depends solely on the capability and the target.
-fn enforceManagerTargetSupport(
+/// The decision depends only on the declared capability, the target and the
+/// execution model — never on the manager's name, which appears in the
+/// diagnostic only so it is actionable.
+fn admitManagerSelection(
     selected_type_name: []const u8,
     declared_caps: u64,
     options: ResolveOptions,
     diag: *DriverDiagnostic,
 ) ResolveError!void {
-    // Per-spawn managers opt out of the BUILD-TIME gate so their backend stays
-    // linkable on every target (the cross-compile requirement); the kernel's
-    // `managerModelSoundOnTarget` turns an impossible combo into a runtime
-    // spawn error instead (plan item 3.5, P3-J3).
-    if (!options.gate_target_support) return;
-    const target_triple = options.target orelse return; // native host: GC is supported (ELF/Mach-O backends exist)
-    const target = parseTargetTriple(target_triple) orelse return; // malformed triples are surfaced later by the compile path
-    const os_tag = enumFromTag(std.Target.Os.Tag, target.os_tag) orelse return;
+    if (elision.reclamationModel(declared_caps) != .traced) return;
 
-    const reclamation_model =
-        (declared_caps >> abi.RECLAMATION_MODEL_SHIFT) & abi.RECLAMATION_MODEL_MASK;
-    const is_traced = reclamation_model == abi.RECLAMATION_TRACED;
-
-    // Unsound combination 1: TRACED × Windows (COFF/PE) — conservative
-    // global/stack scanning has no COFF/PE backend yet.
-    if (is_traced and os_tag == .windows) {
+    const concurrency_word = switch (options.execution_model) {
+        .image_thread => "off",
+        .process_fibers => "on",
+    };
+    const tuple = admissionTargetTuple(options) orelse {
         diag.write(
-            "{s} is unsupported on {s}: conservative global/stack scanning has no COFF/PE backend yet; use Memory.ARC, Memory.ORC, Memory.Arena, Memory.Leak, Memory.NoOp, or Memory.Tracking",
-            .{ selected_type_name, target_triple },
+            "{s} cannot be selected for {s} with concurrency {s}: the target triple names no known target, so no root provider can be established; select a manager whose reclamation model is not TRACED",
+            .{ selected_type_name, options.target orelse "", concurrency_word },
         );
-        return ResolveError.ManagerTargetUnsupported;
-    }
+        return ResolveError.ManagerSelectionNotAdmitted;
+    };
+    const missing = abi.missingTracedRootClasses(tuple.arch, tuple.os, tuple.abi, options.execution_model);
+    if (missing.count() == 0) return;
 
-    // Unsound combination 2: TRACED × WebAssembly — conservative
-    // scanning is architecturally IMPOSSIBLE on wasm's linear-memory
-    // model (no raw machine stack to scan, no inline-asm register
-    // flush). A TRACED manager there would miss roots and prematurely
-    // reclaim live objects. The backend stays linkable (its SECTION_NAME
-    // has a wasm arm) so a different manager can be monomorphised for
-    // wasm; only SELECTING the tracing manager is rejected.
-    if (is_traced and os_tag == .wasi) {
-        diag.write(
-            "{s} is unsupported on {s}: conservative global/stack scanning is architecturally impossible on WebAssembly's linear-memory model; use Memory.ARC, Memory.ORC, Memory.Arena, Memory.Leak, Memory.NoOp, or Memory.Tracking",
-            .{ selected_type_name, target_triple },
-        );
-        return ResolveError.ManagerTargetUnsupported;
+    var triple_buffer: [96]u8 = undefined;
+    const triple_text = options.target orelse (std.fmt.bufPrint(&triple_buffer, "{s}-{s}-{s}", .{
+        @tagName(tuple.arch), @tagName(tuple.os), @tagName(tuple.abi),
+    }) catch unreachable);
+    var classes_buffer: [96]u8 = undefined;
+    diag.write(
+        "{s} cannot be selected for {s} with concurrency {s}: no root provider for {s}; select a manager whose reclamation model is not TRACED",
+        .{ selected_type_name, triple_text, concurrency_word, rootClassListText(&classes_buffer, missing) },
+    );
+    return ResolveError.ManagerSelectionNotAdmitted;
+}
+
+/// A target tuple admission evaluates.
+const AdmissionTargetTuple = struct {
+    arch: std.Target.Cpu.Arch,
+    os: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+};
+
+/// The tuple admission evaluates: the parsed cross-compile target, or the
+/// host for a native build. Null when the triple names no known target.
+fn admissionTargetTuple(options: ResolveOptions) ?AdmissionTargetTuple {
+    const target_triple = options.target orelse return .{
+        .arch = builtin.target.cpu.arch,
+        .os = builtin.target.os.tag,
+        .abi = builtin.target.abi,
+    };
+    const target = parseTargetTriple(target_triple) orelse return null;
+    return .{
+        .arch = enumFromTag(std.Target.Cpu.Arch, target.arch_tag) orelse return null,
+        .os = enumFromTag(std.Target.Os.Tag, target.os_tag) orelse return null,
+        .abi = enumFromTag(std.Target.Abi, target.abi_tag) orelse return null,
+    };
+}
+
+/// Render `classes` as their tag names in declaration order, separated by
+/// ", " (e.g. "execution_stack, image_globals"), into `buffer`.
+fn rootClassListText(buffer: []u8, classes: abi.RootClassSet) []const u8 {
+    var length: usize = 0;
+    var iterator = classes.iterator();
+    while (iterator.next()) |class| {
+        const separator: []const u8 = if (length == 0) "" else ", ";
+        const written = std.fmt.bufPrint(buffer[length..], "{s}{s}", .{ separator, @tagName(class) }) catch unreachable;
+        length += written.len;
     }
+    return buffer[0..length];
 }
 
 /// Map a wire-format enum tag (`u16`) back to its `std.Target` enum value.
@@ -1467,6 +1480,7 @@ test "manager backend binding resolves package src backend from adapter source" 
         .source_roots = &source_roots,
         .project_root = tmp_path,
         .zap_source_root = tmp_path,
+        .execution_model = .image_thread,
         .cache_dir = "",
     }, &diag);
     defer allocator.free(backend_path);
@@ -1504,6 +1518,7 @@ test "manager source selection resolves backend without validation artifacts" {
         .source_roots = &source_roots,
         .project_root = tmp_path,
         .zap_source_root = tmp_path,
+        .execution_model = .image_thread,
         .cache_dir = cache_root,
     }, &diag);
     defer freeManagerSourceSelection(allocator, &selection);
@@ -1542,6 +1557,7 @@ test "resolve uses the same selected manager source as lightweight resolution" {
         .source_roots = &source_roots,
         .project_root = tmp_path,
         .zap_source_root = tmp_path,
+        .execution_model = .image_thread,
         .cache_dir = cache_root,
         .fork_compile_fn = mockForkCompileNoOp,
     };
@@ -1590,6 +1606,7 @@ test "manager backend binding rejects missing source and non-zap adapters" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = "",
         }, &diag),
     );
@@ -1606,6 +1623,7 @@ test "manager backend binding rejects missing source and non-zap adapters" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = "",
         }, &diag),
     );
@@ -2539,6 +2557,7 @@ test "resolve requires evaluated adapter binding" {
                 .adapter = null,
                 .project_root = ".",
                 .zap_source_root = ".",
+                .execution_model = .image_thread,
                 .cache_dir = "/tmp/zap-driver-test-missing-adapter",
             },
             &diag,
@@ -2561,6 +2580,7 @@ test "resolve rejects empty adapter backend binding before compiling" {
                 },
                 .project_root = ".",
                 .zap_source_root = ".",
+                .execution_model = .image_thread,
                 .cache_dir = "/tmp/zap-driver-test-bad-adapter",
             },
             &diag,
@@ -3147,6 +3167,7 @@ const CacheTestProject = struct {
             .source_roots = self.source_roots[0..],
             .project_root = self.tmp_path,
             .zap_source_root = self.tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = self.cache_root,
             .zig_lib_dir = self.tmp_path,
             .compiler_identity_digest = testToolchainIdentityDigest(0x12),
@@ -3382,6 +3403,7 @@ test "Phase 2 adapters: stdlib manager resolves through generic compile validati
             .source_roots = &source_roots,
             .project_root = ".",
             .zap_source_root = ".",
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOp,
         },
@@ -3403,6 +3425,7 @@ test "Phase 2 adapters: stdlib manager resolves through generic compile validati
         .source_roots = &source_roots,
         .project_root = ".",
         .zap_source_root = ".",
+        .execution_model = .image_thread,
         .cache_dir = cache_root,
         .fork_compile_fn = mockForkCompileNoOp,
     }, &diag);
@@ -3415,6 +3438,7 @@ test "Phase 2 adapters: stdlib manager resolves through generic compile validati
         .source_roots = &source_roots,
         .project_root = ".",
         .zap_source_root = ".",
+        .execution_model = .image_thread,
         .cache_dir = cache_root,
         .fork_compile_fn = mockForkCompileNoOp,
     }, .{
@@ -3461,6 +3485,7 @@ test "Phase 2 adapters: project manager resolves through same ELF validation pat
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOp,
         },
@@ -3508,6 +3533,7 @@ test "Phase 2 adapters: project manager resolves through same Mach-O validation 
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOpMacho,
         },
@@ -3575,7 +3601,12 @@ test "coffSymbolPresent extracts the .zapmem section from a synthesized COFF" {
 }
 
 // ---------------------------------------------------------------------------
-// Manager × target soundness gate (forward-compatible spawn-time check).
+// P0-09 — traced-heap admission (spec `p0-09-spec.md` §5.1, §7.4 D1/D3).
+//
+// A TRACED selection is admitted only for a tuple and execution model whose
+// every root class has a provider. Until CP3 publishes the fiber segment, no
+// tuple has an execution-stack provider under `process_fibers`, so every
+// TRACED selection with concurrency on is refused (user decision Q1).
 // ---------------------------------------------------------------------------
 
 /// `declared_caps` for a fully-declared TRACED manager (`Memory.GC`): the
@@ -3586,98 +3617,15 @@ fn gateDiagBuf() [512]u8 {
     return [_]u8{0} ** 512;
 }
 
-test "enforceManagerTargetSupport gates TRACED manager on windows-gnu" {
-    var diag_buf = gateDiagBuf();
-    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
-    const options: ResolveOptions = .{ .adapter = null, .project_root = "/tmp", .zap_source_root = "/tmp", .cache_dir = "/tmp", .target = "x86_64-windows-gnu" };
-    const err = enforceManagerTargetSupport("Memory.GC", TRACED_CAPS, options, &diag);
-    try std.testing.expectError(ResolveError.ManagerTargetUnsupported, err);
-    // The diagnostic must name the selected type, the target, and the
-    // viable alternatives so it is actionable.
-    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "Memory.GC") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "x86_64-windows-gnu") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "COFF/PE") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "Memory.ARC") != null);
-}
-
-test "enforceManagerTargetSupport gates TRACED manager on windows-msvc too" {
-    // The gate keys on the OS (windows), not a specific ABI — msvc is
-    // equally unsound for conservative global scanning.
-    var diag_buf = gateDiagBuf();
-    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
-    const options: ResolveOptions = .{ .adapter = null, .project_root = "/tmp", .zap_source_root = "/tmp", .cache_dir = "/tmp", .target = "x86_64-windows-msvc" };
-    try std.testing.expectError(
-        ResolveError.ManagerTargetUnsupported,
-        enforceManagerTargetSupport("Memory.GC", TRACED_CAPS, options, &diag),
-    );
-}
-
-test "enforceManagerTargetSupport allows TRACED manager on linux (ELF backend exists)" {
-    var diag_buf = gateDiagBuf();
-    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
-    const options: ResolveOptions = .{ .adapter = null, .project_root = "/tmp", .zap_source_root = "/tmp", .cache_dir = "/tmp", .target = "x86_64-linux-gnu" };
-    try enforceManagerTargetSupport("Memory.GC", TRACED_CAPS, options, &diag);
-}
-
-test "enforceManagerTargetSupport allows TRACED manager natively (no target)" {
-    // Native host build: the Mach-O / ELF global scanners exist, so GC is
-    // supported. A null target must not gate.
-    var diag_buf = gateDiagBuf();
-    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
-    const options: ResolveOptions = .{ .adapter = null, .project_root = "/tmp", .zap_source_root = "/tmp", .cache_dir = "/tmp", .target = null };
-    try enforceManagerTargetSupport("Memory.GC", TRACED_CAPS, options, &diag);
-}
-
-test "enforceManagerTargetSupport allows non-TRACED managers on windows" {
-    // REFCOUNTED (ARC), BULK_OR_NEVER (Arena/NoOp/Leak), and
-    // INDIVIDUAL_NO_REFCOUNT (Tracking) all run on windows — only the
-    // conservative-scan TRACED model is gated.
-    var diag_buf = gateDiagBuf();
-    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
-    const options: ResolveOptions = .{ .adapter = null, .project_root = "/tmp", .zap_source_root = "/tmp", .cache_dir = "/tmp", .target = "x86_64-windows-gnu" };
-    try enforceManagerTargetSupport("Memory.ARC", abi.CAPS_REFCOUNTED, options, &diag);
-    try enforceManagerTargetSupport("Memory.Arena", abi.CAPS_BULK_OR_NEVER, options, &diag);
-    try enforceManagerTargetSupport("Memory.Tracking", abi.CAPS_INDIVIDUAL_NO_REFCOUNT, options, &diag);
-}
-
-// ---------------------------------------------------------------------------
-// P0-09 — traced-heap admission (spec `p0-09-spec.md` §5.1, §7.4 D1/D3).
-//
-// A TRACED selection is admitted only for a tuple and execution model whose
-// every root class has a provider. Until CP3 publishes the fiber segment, no
-// tuple has an execution-stack provider under `process_fibers`, so every
-// TRACED selection with concurrency on is refused (user decision Q1).
-//
-// The cells reach the CP2 surface (`admitManagerSelection`,
-// `ResolveOptions.execution_model`, `abi.ExecutionModel`) through `@hasDecl`
-// and `@hasField`, so they compile at the base and fail by assertion there.
-// ---------------------------------------------------------------------------
-
-const driver_self = @This();
-
-const AdmissionExecutionModel = if (@hasDecl(abi, "ExecutionModel"))
-    abi.ExecutionModel
-else
-    enum { image_thread, process_fibers };
-
-fn admissionCellOptions(target: ?[]const u8, execution_model: AdmissionExecutionModel) ResolveOptions {
-    var options: ResolveOptions = .{ .adapter = null, .project_root = "/tmp", .zap_source_root = "/tmp", .cache_dir = "/tmp", .target = target };
-    if (comptime @hasField(ResolveOptions, "execution_model")) {
-        options.execution_model = execution_model;
-    }
-    return options;
-}
-
-fn admitSelectionUnderTest(
-    selected_type_name: []const u8,
-    declared_caps: u64,
-    options: ResolveOptions,
-    diag: *DriverDiagnostic,
-) ResolveError!void {
-    if (comptime @hasDecl(driver_self, "admitManagerSelection")) {
-        return driver_self.admitManagerSelection(selected_type_name, declared_caps, options, diag);
-    }
-    return enforceManagerTargetSupport(selected_type_name, declared_caps, options, diag);
+fn admissionCellOptions(target: ?[]const u8, execution_model: abi.ExecutionModel) ResolveOptions {
+    return .{
+        .adapter = null,
+        .project_root = "/tmp",
+        .zap_source_root = "/tmp",
+        .cache_dir = "/tmp",
+        .target = target,
+        .execution_model = execution_model,
+    };
 }
 
 /// One row of the admission table D1 pins: a fork-supported triple
@@ -3685,7 +3633,7 @@ fn admitSelectionUnderTest(
 /// root classes that have no provider there (empty = admitted).
 const AdmissionCase = struct {
     triple: []const u8,
-    execution_model: AdmissionExecutionModel,
+    execution_model: abi.ExecutionModel,
     missing_classes: []const u8,
 };
 
@@ -3727,7 +3675,7 @@ const p009_admission_cases = [_]AdmissionCase{
     .{ .triple = "wasm32-wasi-none", .execution_model = .process_fibers, .missing_classes = "execution_stack, registers, image_globals" },
 };
 
-fn concurrencyWordFor(execution_model: AdmissionExecutionModel) []const u8 {
+fn concurrencyWordFor(execution_model: abi.ExecutionModel) []const u8 {
     return switch (execution_model) {
         .image_thread => "off",
         .process_fibers => "on",
@@ -3741,7 +3689,7 @@ fn expectedAdmissionRefusal(
     buffer: []u8,
     selected_type_name: []const u8,
     triple: []const u8,
-    execution_model: AdmissionExecutionModel,
+    execution_model: abi.ExecutionModel,
     missing_classes: []const u8,
 ) []const u8 {
     return std.fmt.bufPrint(
@@ -3756,7 +3704,7 @@ test "P0-09 admission: TRACED is refused for every tuple missing a root class" {
         var diag_buf = gateDiagBuf();
         var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
         const options = admissionCellOptions(case.triple, case.execution_model);
-        const outcome = admitSelectionUnderTest("Custom.Traced", TRACED_CAPS, options, &diag);
+        const outcome = admitManagerSelection("Custom.Traced", TRACED_CAPS, options, &diag);
         if (case.missing_classes.len == 0) {
             outcome catch |err| {
                 std.debug.print("P0-09 D1: {s} with concurrency {s} must admit TRACED, got {s}: {s}\n", .{
@@ -3790,7 +3738,7 @@ test "P0-09 admission: a non-TRACED selection is admitted on every tuple and exe
         for (untraced_caps) |declared_caps| {
             var diag_buf = gateDiagBuf();
             var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
-            try admitSelectionUnderTest("Custom.Untraced", declared_caps, admissionCellOptions(case.triple, case.execution_model), &diag);
+            try admitManagerSelection("Custom.Untraced", declared_caps, admissionCellOptions(case.triple, case.execution_model), &diag);
         }
     }
 }
@@ -3807,7 +3755,7 @@ test "P0-09 admission: the native host is evaluated, not skipped" {
     const case = host_case orelse return error.SkipZigTest; // host outside the fork's supported set
     var diag_buf = gateDiagBuf();
     var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
-    const outcome = admitSelectionUnderTest("Custom.Traced", TRACED_CAPS, admissionCellOptions(null, .process_fibers), &diag);
+    const outcome = admitManagerSelection("Custom.Traced", TRACED_CAPS, admissionCellOptions(null, .process_fibers), &diag);
     outcome catch {
         var expected_buf: [512]u8 = undefined;
         const expected = expectedAdmissionRefusal(&expected_buf, "Custom.Traced", host_triple, .process_fibers, case.missing_classes);
@@ -4379,6 +4327,7 @@ test "resolve threads compile_target through to fork_compile_fn" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             .target = "x86_64-linux-gnu",
             .fork_compile_fn = mockForkCompileCaptureTarget,
@@ -4461,6 +4410,7 @@ test "resolve threads cpu through to fork_compile_fn" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             .target = "x86_64-linux-gnu",
             .cpu = "x86_64_v3",
@@ -4518,6 +4468,7 @@ test "resolve passes a null cpu when none is requested" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileCaptureTarget,
         },
@@ -4604,6 +4555,7 @@ test "resolve passes NATIVE sentinel when compile_target is null" {
             .source_roots = &source_roots,
             .project_root = tmp_path,
             .zap_source_root = tmp_path,
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             // .target intentionally omitted — defaults to null.
             .fork_compile_fn = mockForkCompileCaptureTarget,
@@ -4981,6 +4933,7 @@ fn simulateWatchInitForManager(
             .source_roots = &source_roots,
             .project_root = ".",
             .zap_source_root = ".",
+            .execution_model = .image_thread,
             .cache_dir = cache_root,
             .fork_compile_fn = mockForkCompileNoOp,
         },

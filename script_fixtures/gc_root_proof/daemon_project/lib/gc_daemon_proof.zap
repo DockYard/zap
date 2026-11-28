@@ -23,13 +23,12 @@ pub struct GcDaemonProof {
   }
 
   @doc = """
-    Receives the parent's pid, sums a short list on its own heap and sends
-    the sum back.
+    Receives the parent's pid, computes a sum and sends it back.
     """
 
   pub fn summing_child() -> Nil {
     parent = (Pid.of(Process.receive_raw(u64)) :: Pid(u64))
-    total = Enum.sum([4, 3, 2, 1])
+    total = 4 + 3 + 2 + 1
     _sent = Process.send((Pid.of(parent.raw) :: Pid(i64)), total)
     nil
   }

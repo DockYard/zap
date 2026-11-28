@@ -169,10 +169,20 @@ echo "============================================================"
 
 echo
 echo "== S2: Memory.GC as the manifest manager on targets with no root provider =="
-for target in x86_64-freestanding-none aarch64-freestanding-none x86_64-windows-gnu x86_64-windows-msvc; do
+for target in x86_64-windows-gnu x86_64-windows-msvc; do
   run_script -Dmemory=Memory.GC -Dtarget=$target "$repo_root/script_fixtures/custom_manager_alloc.zap"
   expect_refused "Memory.GC refused for $target" \
     "$(refusal_text Memory.GC $target off "execution_stack, image_globals")"
+done
+# Freestanding: no first-party manager's source compiles there (std.heap has
+# no page size for freestanding), so the build stops at the manager compile,
+# before the driver can read the declared capabilities that admission needs.
+# The refusal is still before any binary exists; admission's own freestanding
+# verdict is pinned by the driver's D1 unit cell.
+for target in x86_64-freestanding-none aarch64-freestanding-none; do
+  run_script -Dmemory=Memory.GC -Dtarget=$target "$repo_root/script_fixtures/custom_manager_alloc.zap"
+  expect_refused "Memory.GC refused for $target (no manager compiles there)" \
+    "compilation of memory manager 'Memory.GC' failed"
 done
 run_script -Dmemory=Memory.GC -Dtarget=wasm32-wasi "$repo_root/script_fixtures/custom_manager_alloc.zap"
 expect_refused "Memory.GC refused for wasm32-wasi" \
