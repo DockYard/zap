@@ -4844,10 +4844,17 @@ test "P0-14 gate: no function is treated as probed solely by an unreaching acces
 ///
 /// Every one of them is still clean, and the reason is stated rather
 /// than inherited from a green gate run — see the cell below.
+///
+/// `_zap_socket_tls_server_handshake` holds the TLS server-handshake
+/// offload that `_zap_socket_tls_accept` held until accepting and
+/// handshaking became two steps (`Tls.transport_accept` /
+/// `Tls.handshake`); it has the same shape — one positive-offset zero
+/// store, no access at SP+0, an immediate frame far below the stride,
+/// and the offload's two fiber-switch installs.
 const reclassified_kernel_entry_points = [_][]const u8{
     "_zap_socket_send",
     "_zap_socket_recv",
-    "_zap_socket_tls_accept",
+    "_zap_socket_tls_server_handshake",
     "_zap_socket_tls_server_upgrade",
 };
 

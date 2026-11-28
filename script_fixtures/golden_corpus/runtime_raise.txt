@@ -1,5 +1,4 @@
 ** (kaboom_error) kaboom from the deepest frame
-  Kernel.abort_recoverable_raise/0 at <REPO>/zig-out/lib/kernel.zap:426
   script.main at <FIXTURE>:33
 error return trace:
   Chain.deepest/0 at <FIXTURE>:20

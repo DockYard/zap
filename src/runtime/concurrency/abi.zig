@@ -59,16 +59,20 @@
 //! tracked in the runtime's payload ledger:
 //!
 //! * delivered payloads are freed by `zap_proc_envelope_free`;
-//! * payloads still sitting in a mailbox when the receiver is torn down
-//!   are dead-lettered by the kernel's teardown drain (which frees the
-//!   ENVELOPE header back to the pool) and their ledger blocks are
-//!   reclaimed at `zap_proc_runtime_deinit` — per-teardown payload
-//!   reclamation arrives with P2-J5's pool-carved fragments, which the
-//!   envelope pool's abandon/reclaim machinery already accounts for.
+//! * payloads still sitting in a mailbox when the receiver is torn down,
+//!   or held in its envelope custody, are freed by the kernel's teardown
+//!   through the signal runtime's payload seam (`signalPayloadFree`),
+//!   before the receiver's exit signals go out — so a sender cannot pin
+//!   memory by sending to processes that die.
 //!
-//! The ledger is exact: every block is either freed by an
-//! `zap_proc_envelope_free` or swept at deinit; the kernel test suite
-//! asserts the ledger drains to zero. The ABI contract (opaque bytes in,
+//! The ledger is exact: every block is freed by the event that consumes
+//! it (an `zap_proc_envelope_free`, a receiver teardown, a dead-lettered
+//! send undoing its block). `zap_proc_runtime_deinit` first tears every
+//! process still live at deinit down through that same teardown
+//! (`shutdownAndDeinit`), so each straggler frees its own blocks, and only
+//! then sweeps the ledger: a backstop that meets only blocks no consuming
+//! event reached, of which a correct runtime has none. The kernel test
+//! suite asserts the ledger drains to zero. The ABI contract (opaque bytes in,
 //! borrowed `{pointer,length}` view out, receiver frees via
 //! `zap_proc_envelope_free`) is unchanged by the P2-J5 replacement.
 //!
@@ -110,20 +114,49 @@ const pid_table = @import("pid_table.zig");
 const trace_module = @import("trace.zig");
 const observability = @import("observability.zig");
 
-/// Backing allocator for every runtime-owned structure this bridge
-/// creates (pid table, envelope-pool pages, scheduler records, payload
-/// ledger blocks, spawn closures, bootstrap manager states). The page
-/// allocator is deliberate: it allocates straight from the OS (mmap),
-/// carries no C-runtime init-order dependency, and keeps kernel memory
-/// visibly separate from whatever allocator user code links. (Since
-/// 7.1a the kernel object always compiles with `link_libc = true` —
-/// matching the final binary, so the `std.c` seams the kernel reads
-/// resolve on every target — but the page allocator remains the right
-/// choice on its own merits, not as a libc workaround.) Page
-/// granularity per small block is acceptable at Phase 2 volumes; the
-/// P2-J5 fragment walker and the plan-2.4 manager binding replace the
-/// two per-message/per-spawn consumers of this allocator.
+/// Backing allocator for the runtime structures this bridge creates (pid
+/// table, envelope-pool pages, scheduler records, observability stores,
+/// bootstrap manager states). The page allocator is deliberate: it
+/// allocates straight from the OS (mmap), carries no C-runtime init-order
+/// dependency, and keeps kernel memory visibly separate from whatever
+/// allocator user code links. (Since 7.1a the kernel object always
+/// compiles with `link_libc = true` — matching the final binary, so the
+/// `std.c` seams the kernel reads resolve on every target — but the page
+/// allocator remains the right choice on its own merits, not as a libc
+/// workaround.) The small blocks the runtime allocates per message and per
+/// process are the exception: see `message_and_process_block_allocator`.
 const backing_allocator = std.heap.page_allocator;
+
+/// Backing allocator for the small blocks whose lifetime is one message or
+/// one process:
+///
+/// * payload-ledger blocks (`Ledger`): copied-send payloads, spawn
+///   closures, exit/`DOWN` signal payloads, dead-letter forwards and socket
+///   flight cells;
+/// * per-process manager bindings (`ProcessManagerBinding`), one per spawn.
+///
+/// These are small, variable-count blocks that one thread allocates and
+/// another may free: a payload on the receiver's core, a sender undoing a
+/// failed send, or a teardown; a binding on whichever core tears its
+/// process down after a steal. That is the workload a general-purpose
+/// allocator exists for. libc's allocator, linked into the kernel object
+/// since 7.1a, serves it from size-classed, thread-safe heaps with
+/// cross-thread free. It hands freed memory back under its own bounded
+/// policy (freed small blocks are reused or returned under memory pressure,
+/// large blocks are unmapped).
+///
+/// The page allocator this replaces mapped a fresh OS region for every
+/// block and unmapped it on free, so every copied `Process.send` paid an
+/// mmap and a munmap (P1-PROG-03a CP5 finding D1: an 8-byte round trip
+/// cost 8-13 us against ~200 ns for the kernel ping-pong), and so did
+/// every spawn for its binding. A kernel slab that amortizes pages for
+/// these blocks would re-implement this allocator, and the walker's
+/// serialized message on the same send already lives in it
+/// (`src/runtime.zig`, `serializeMessage`). Ownership does not change: the
+/// ledger stays the message system's accounting and sweep authority for
+/// every payload block, no process's memory manager ever sees one, and a
+/// binding still lives exactly as long as its process.
+const message_and_process_block_allocator = std.heap.c_allocator;
 
 // ---------------------------------------------------------------------------
 // C-ABI result codes
@@ -194,12 +227,14 @@ pub const ZapProcEntry = *const fn (
 // ---------------------------------------------------------------------------
 
 /// Header of one runtime-owned heap block (message payload or spawn
-/// closure), linked into the runtime's ledger so `zap_proc_runtime_deinit`
-/// can sweep blocks whose consuming event never happened (a payload
-/// dead-lettered by receiver teardown, a spawn closure whose process was
-/// killed before its first quantum). Blocks are the P2-J5 seam described
-/// in the module doc. All ledger mutation happens on the driver thread
-/// (sends and entry trampolines run on it — threading contract above).
+/// closure), linked into the runtime's ledger: the event that consumes a
+/// block frees it (a receive, a receiver's teardown, a process's first
+/// quantum or its teardown before one). `zap_proc_runtime_deinit` tears
+/// the processes still live at deinit down first, so they free their own
+/// blocks, and then sweeps only what no consuming event reached.
+/// Blocks are the P2-J5 seam described in the module doc. The memory comes
+/// from the ledger's backing allocator (`message_and_process_block_allocator`
+/// in production); the header and body share one allocation.
 const LedgerBlock = struct {
     previous: ?*LedgerBlock,
     next: ?*LedgerBlock,
@@ -221,25 +256,36 @@ const LedgerBlock = struct {
 };
 
 /// Intrusive doubly-linked ledger of live `LedgerBlock`s with an exact
-/// count. Driver-thread only.
+/// count. Allocation and free run on any thread (see `lock`).
 const Ledger = struct {
+    /// Where every block's memory comes from and goes back to. Thread-safe
+    /// with cross-thread free (a block allocated on a sender's core is freed
+    /// on its receiver's), and it owns all caching of freed memory: the
+    /// ledger keeps none, so a consumed block's bytes go straight back to
+    /// it. Production passes `message_and_process_block_allocator`.
+    backing_allocator: std.mem.Allocator,
     head: ?*LedgerBlock = null,
     live_block_count: usize = 0,
     /// Guards the intrusive list and the count (P4-J1): under M:N a `send` on
     /// any core allocates a payload block here, and a receiver's teardown on any
     /// core frees one, so both ends run cross-thread. A `std.atomic.Mutex`
     /// spinlock by kernel convention; the critical section is O(1) list surgery.
-    /// The backing-allocator call itself is done OUTSIDE the lock (it is
-    /// page-allocator and thread-safe on its own) so the syscall does not
-    /// serialize senders.
+    /// The backing-allocator call itself is done OUTSIDE the lock (the
+    /// allocator is thread-safe on its own) so it does not serialize senders.
     lock: std.atomic.Mutex = .unlocked,
+
+    /// An empty ledger whose blocks come from `block_allocator`. Allocates
+    /// nothing.
+    fn init(block_allocator: std.mem.Allocator) Ledger {
+        return .{ .backing_allocator = block_allocator };
+    }
 
     fn acquire(ledger: *Ledger) void {
         while (!ledger.lock.tryLock()) std.atomic.spinLoopHint();
     }
 
     fn allocate(ledger: *Ledger, body_byte_length: usize) error{OutOfMemory}!*LedgerBlock {
-        const raw = backing_allocator.alignedAlloc(
+        const raw = ledger.backing_allocator.alignedAlloc(
             u8,
             .of(LedgerBlock),
             @sizeOf(LedgerBlock) + body_byte_length,
@@ -271,7 +317,7 @@ const Ledger = struct {
             std.debug.assert(ledger.live_block_count > 0);
             ledger.live_block_count -= 1;
         }
-        freeBlockMemory(block);
+        ledger.freeBlockMemory(block);
     }
 
     fn sweep(ledger: *Ledger) void {
@@ -279,14 +325,14 @@ const Ledger = struct {
             ledger.head = block.next;
             std.debug.assert(ledger.live_block_count > 0);
             ledger.live_block_count -= 1;
-            freeBlockMemory(block);
+            ledger.freeBlockMemory(block);
         }
         std.debug.assert(ledger.live_block_count == 0);
     }
 
-    fn freeBlockMemory(block: *LedgerBlock) void {
+    fn freeBlockMemory(ledger: *Ledger, block: *LedgerBlock) void {
         const raw: [*]align(@alignOf(LedgerBlock)) u8 = @ptrCast(@alignCast(block));
-        backing_allocator.free(raw[0 .. @sizeOf(LedgerBlock) + block.body_byte_length]);
+        ledger.backing_allocator.free(raw[0 .. @sizeOf(LedgerBlock) + block.body_byte_length]);
     }
 };
 
@@ -560,7 +606,8 @@ fn processBinding(manager_state: ?*anyopaque) *ProcessManagerBinding {
 /// manager's `declared_caps` and refuse a model unsound on this target (the
 /// plan item 3.5 capability matrix) before any heap exists; then call the
 /// core vtable's `init` to create this process's private heap, wrap
-/// `{core, context}` in a heap-allocated `ProcessManagerBinding`, and mint the
+/// `{core, context}` in a `ProcessManagerBinding` from
+/// `message_and_process_block_allocator` (no OS mapping per spawn), and mint the
 /// immutable `ManagerAdmission` (model + relocation admission) that rides in
 /// the returned `ManagerContext` into the PCB. The scheduler stamps the pid's
 /// model bits from that admission. Returns null on an unsound model, an `init`
@@ -578,7 +625,7 @@ fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.Man
     // exclusion — so a DIFFERENT manager can still be selected on the target.
     if (!managerModelSoundOnTarget(model)) return null;
     const context = core.init(null) orelse return null;
-    const binding = backing_allocator.create(ProcessManagerBinding) catch {
+    const binding = message_and_process_block_allocator.create(ProcessManagerBinding) catch {
         core.deinit(context);
         return null;
     };
@@ -664,7 +711,7 @@ fn processDeallocateThunk(manager_state: ?*anyopaque, memory: [*]u8, byte_length
 fn processTeardownThunk(manager_state: ?*anyopaque) void {
     const binding = processBinding(manager_state);
     binding.core.deinit(binding.context);
-    backing_allocator.destroy(binding);
+    message_and_process_block_allocator.destroy(binding);
 }
 
 /// Per-process heap bytes (plan item 1.6), resolved through the manager's
@@ -775,10 +822,11 @@ fn managerModelSoundOnTarget(model: pid_table.ReclamationModel) bool {
 
 /// Ledger-tracked bridge from the kernel's Zig entry shape to the C-ABI
 /// `ZapProcEntry`: the closure body carries the C entry pointer and its
-/// argument. The trampoline detaches the closure from the ledger before
-/// invoking the C entry; a process killed while still queued never runs
-/// the trampoline, and its closure is swept at deinit (module doc,
-/// payload/closure ledger).
+/// argument. The trampoline frees the closure's ledger block before
+/// invoking the C entry; a process that ends before it ever runs (killed
+/// while still queued, or unstarted at shutdown) never reaches the
+/// trampoline, so its teardown frees the block through
+/// `reclaimUnstartedSpawnClosure` instead.
 const SpawnClosure = struct {
     c_entry: ZapProcEntry,
     c_argument: ?*anyopaque,
@@ -791,6 +839,13 @@ fn spawnTrampoline(context: *concurrency.ProcessContext, argument: ?*anyopaque) 
     const c_argument = closure.c_argument;
     runtime_state.ledger.free(block);
     c_entry(@ptrCast(context), c_argument);
+}
+
+/// The kernel's `reclaim_unstarted_argument` for a spawn closure: free the
+/// ledger block of a process that ended without running the trampoline.
+fn reclaimUnstartedSpawnClosure(argument: ?*anyopaque) void {
+    const block: *LedgerBlock = @ptrCast(@alignCast(argument.?));
+    runtime_state.ledger.free(block);
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,8 +1212,10 @@ fn destroyObservabilityStoresAtInit() void {
 // ---------------------------------------------------------------------------
 // Signal payload seam (P5-J1): an exit/`DOWN` message payload lives in a ledger
 // block so the receiver's ordinary `zap_proc_envelope_free` reclaims it exactly
-// like a copied user payload. The scheduler allocates/frees through these hooks
-// (it cannot reach the ledger directly); `installSignalRuntime` wires them.
+// like a copied user payload. The scheduler allocates signal payloads through
+// these hooks (it cannot reach the ledger directly), and frees through them
+// every copied payload a dying process never received, user payloads included
+// (`signal.PayloadSeam`); `installSignalRuntime` wires them.
 // ---------------------------------------------------------------------------
 
 fn signalPayloadAllocate(context: ?*anyopaque, byte_length: usize) callconv(.c) ?[*]u8 {
@@ -1217,7 +1274,7 @@ pub const production_fiber_stack_size: usize = 1024 * 1024;
 export fn zap_proc_runtime_init() callconv(.c) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
 
-    runtime_state.ledger = .{};
+    runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared here —
     // a non-null slot at `createObservabilityStores` means a previous
@@ -1362,7 +1419,7 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
 /// environment. Mirrors the seeded branch of `zap_proc_runtime_init`.
 fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
-    runtime_state.ledger = .{};
+    runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
@@ -1435,7 +1492,7 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
 /// the runtime's own (they are runtime-owned).
 fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
-    runtime_state.ledger = .{};
+    runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
@@ -1632,15 +1689,18 @@ pub const ZapRootExitCategory = struct {
     /// The root ended abnormally: killed, ended by a linked process's
     /// abnormal exit signal, or self-exited with an abnormal reason.
     pub const abnormal: u8 = 1;
-    /// No root exit was observed: no join ran yet, or the root was already
-    /// dead when the join began.
+    /// No root exit was observed: no join ran yet, the root was already dead
+    /// when the join began, or the run stopped without the root exiting (a
+    /// deadlock the seeded simulator, or the pool under
+    /// `ZAP_DEADLOCK_ACTION=stop`, detected and stopped on).
     pub const unjoined: u8 = 2;
 };
 
 /// The exit category of the root joined by the most recent
 /// `zap_proc_run_until_exit` (`ZapRootExitCategory`). P0-01 T8: the
-/// generated bootstrap turns an abnormal root into a non-zero image status,
-/// so a root ended by a signal never reports success. Driver thread only.
+/// generated bootstrap turns every category but `normal` into a non-zero
+/// image status, so neither a root ended by a signal nor a deadlocked run
+/// reports success. Driver thread only.
 export fn zap_proc_root_exit_category() callconv(.c) u8 {
     return runtime_state.root_exit_category;
 }
@@ -1739,6 +1799,7 @@ fn spawnAtWith(
     const pid = spawn_core.spawn(.{
         .entry = spawnTrampoline,
         .argument = closure_block,
+        .reclaim_unstarted_argument = reclaimUnstartedSpawnClosure,
         // The process runs on its OWN private context; the per-process vtable's
         // teardown wholesale-frees it at exit (`ProcessManagerBinding`). Its
         // admission supplies the pid's model bits.
@@ -3057,22 +3118,28 @@ fn socketConnectBlockingTrampoline(operation_argument: ?*anyopaque) callconv(.c)
 /// then frees the ledger storage. Reached from the node via
 /// `@fieldParentPtr` (the node is embedded in the PCB, so this only ever
 /// closes THIS process's sockets — never a sibling that reused a slot).
-/// Act on a domain-`close` result: close the fd through the I/O seam AND, when
-/// the slot carried a TLS session, scrub + free it (best-effort `close_notify`
-/// inside `tlsFreeSession`). Funnelling EVERY close path through here makes the
-/// no-leak / no-key-residue guarantee structural — a TLS socket closed on any
-/// path (explicit close, kill/crash sweep, handoff-undo, dead-letter reclaim)
-/// frees its session exactly once (the fd is closed exactly once).
+/// Act on a domain-`close` result: close the fd through the I/O seam AND drop
+/// the TLS state the slot carried — scrub + free a session (best-effort
+/// `close_notify` inside `tlsFreeSession`), or release a config reference.
+/// Funnelling EVERY close path through here makes the no-leak / no-key-residue
+/// guarantee structural — a TLS socket closed on any path (explicit close,
+/// kill/crash sweep, handoff-undo, dead-letter reclaim, a failed handshake)
+/// drops its state exactly once (the fd is closed exactly once). The gate-OFF
+/// twin is `SocketRuntime.close` in `runtime.zig`.
 fn closeResolvedSocket(closed: concurrency.socket_table.SocketDomain.ClosedSocket) void {
     concurrency.socket_io.closeFd(closed.fd);
     if (closed.tls_state) |state| switch (closed.kind) {
-        // A TLS SERVER LISTENER's opaque state is a `*TlsServerConfig` (its
-        // long-lived cert chain + private key) — scrub + free it as a config.
-        .tls_listener => concurrency.socket_io.tlsFreeServerConfig(state),
+        // A TLS SERVER LISTENER and an accepted connection still PENDING its
+        // handshake each hold ONE reference to the shared `*TlsServerConfig`
+        // (cert chain + private key): release it. The last release anywhere
+        // scrubs the key and frees the config.
+        .tls_listener, .tls_server_pending => concurrency.socket_io.tlsServerConfigRelease(state),
         // A TLS CONNECTION's opaque state is a `*TlsSession` — scrub + free it
-        // (best-effort `close_notify` inside). `.plain` never reaches here
-        // (null `tls_state`), so `else` is the connection case.
-        else => concurrency.socket_io.tlsFreeSession(state),
+        // (best-effort `close_notify` inside).
+        .tls_session => concurrency.socket_io.tlsFreeSession(state),
+        // A plaintext slot never holds TLS state: every attach binds state and
+        // flips the kind in one step (socket_table.zig module doc).
+        .plain => unreachable,
     };
 }
 
@@ -3571,7 +3638,7 @@ export fn zap_socket_live_count() callconv(.c) i64 {
 /// 8-byte flight cell, CLOSES the domain slot (the in-flight envelope was the
 /// sole owner of the close obligation), closes the fd through the I/O seam, and
 /// frees the cell. Any-thread safe (a teardown drain runs on any core; the
-/// domain close is MED-2 atomic, `closeFd` and the page-allocator free are
+/// domain close is MED-2 atomic, `closeFd` and the ledger free are
 /// self-synchronizing) — the same discipline as `zap_blob_flight_release`.
 fn socketFlightReclaim(payload_pointer: [*]const u8) callconv(.c) void {
     var handle_bits: u64 = 0;
@@ -3834,6 +3901,13 @@ export fn zap_socket_recv(
         const session = runtime_state.socket_domain.tlsState(handle) orelse return -1;
         return socketTlsRecv(context, session, byte_count, timeout_ms, out_chunk_ptr);
     }
+    // An accepted TLS server connection still waiting for its handshake has no
+    // session to decrypt with, and its raw bytes are the client's handshake:
+    // refuse the read without touching the fd (`Tls.handshake` first).
+    if (socket_kind == .tls_server_pending) {
+        context.socketLedger().last_recv_status = @intFromEnum(concurrency.socket_io.Reason.tls_handshake_pending);
+        return 0;
+    }
     const fd = runtime_state.socket_domain.fd(handle) orelse return -1;
     var request = SocketRecvRequest{
         // Captured on-core: the arena pointer (`&pcb.socket_recv_arena`) is
@@ -3962,6 +4036,13 @@ export fn zap_socket_send(
         if (tls_request.outcome.reason != .ok)
             context.socketLedger().last_error = @intFromEnum(tls_request.outcome.reason);
         return @intCast(tls_request.outcome.bytes_sent);
+    }
+    // An accepted TLS server connection still waiting for its handshake has no
+    // session to encrypt with: refuse the write — not one plaintext byte may
+    // reach the client before the session exists (`Tls.handshake` first).
+    if (socket_kind == .tls_server_pending) {
+        context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.tls_handshake_pending);
+        return 0;
     }
     const fd = runtime_state.socket_domain.fd(handle) orelse return -1;
     var request = SocketSendRequest{
@@ -4138,7 +4219,10 @@ export fn zap_socket_tls_handshake_insecure(
 /// `true`) and, on success, bind the session to the SAME handle (`attachTls`,
 /// no generation bump). Returns `0` on success, a positive `Reason` on failure,
 /// or `-1` on a foreign/stale handle. The ledger membership was validated by
-/// the caller.
+/// the caller. A socket that already carries TLS state (a session, a listener
+/// config, a pending server connection) is refused with `invalid_argument`
+/// BEFORE any handshake byte is written over its fd — TLS state binds once,
+/// onto a plaintext socket (socket_table.zig module doc).
 fn tlsHandshakeBind(
     process: *anyopaque,
     handle_bits: u64,
@@ -4149,6 +4233,10 @@ fn tlsHandshakeBind(
 ) i32 {
     const context = contextFromHandle(process);
     const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .plain) {
+        context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+        return @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+    }
     var request: SocketTlsHandshakeRequest = undefined;
     if (!runTlsHandshake(context, handle, identity, anchors_pem, timeout_ms, insecure, &request)) return -1;
     if (request.reason != .ok) {
@@ -4176,7 +4264,12 @@ fn tlsHandshakeBind(
 /// handle bits (never `0`) on success, or `0` on failure with the reason in the
 /// process last-error; returns the invalid handle (`0`) likewise when the
 /// caller does not own the handle. The fd is preserved across the upgrade.
-/// The identity wire form is identical to `zap_socket_tls_handshake`.
+/// The identity wire form is identical to `zap_socket_tls_handshake`. Only a
+/// PLAINTEXT socket upgrades: one that already carries TLS state (an
+/// established session, a listener's config, a pending server connection) is
+/// refused with `invalid_argument` before any handshake byte, so its state is
+/// never overwritten (and a pending connection's config reference never
+/// leaked).
 export fn zap_socket_tls_upgrade(
     process: *anyopaque,
     handle_bits: u64,
@@ -4189,10 +4282,11 @@ export fn zap_socket_tls_upgrade(
 ) callconv(.c) u64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return socketConnectFailed(context, .invalid_argument);
+    const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .plain) return socketConnectFailed(context, .invalid_argument);
     const identity = concurrency.socket_io.tlsIdentityFromWire(identity_kind, identity_payload_ptr[0..identity_payload_len]) orelse
         return socketConnectFailed(context, .invalid_argument);
     const anchors_pem: ?[]const u8 = if (anchors_len == 0) null else anchors_ptr[0..anchors_len];
-    const handle = concurrency.SocketHandle.fromBits(handle_bits);
     var request: SocketTlsHandshakeRequest = undefined;
     if (!runTlsHandshake(context, handle, identity, anchors_pem, timeout_ms, false, &request))
         return socketConnectFailed(context, .invalid_argument);
@@ -4215,25 +4309,45 @@ export fn zap_socket_tls_upgrade(
 }
 
 // ---------------------------------------------------------------------------
-// TLS SERVER surface (Phase S5) — `Tls.listen`/`Tls.accept`/`Tls.upgrade_server`.
-// A listener carries a per-listener `*TlsServerConfig` (its cert chain + private
-// key + ALPN list, parsed ONCE at listen). Each `Tls.accept` accepts a plaintext
-// connection (reusing `socketAcceptImpl`), runs the server handshake off-core
-// under the SAME single-deadline + kill discipline as the client, then attaches
-// the established `.server` session to the accepted handle (`attachTls`, no gen
-// bump — the accepted fd never did plaintext I/O). Mirrors the client bridge with
-// the roles swapped.
+// TLS SERVER surface (Phase S5) — `Tls.listen` / `Tls.transport_accept` /
+// `Tls.handshake` / `Tls.upgrade_server`.
+//
+// A listener holds one reference to a shared `*TlsServerConfig` (its cert
+// chain + private key + ALPN list, parsed ONCE at listen). Accepting and
+// handshaking are SEPARATE steps, so the process that accepts never waits on
+// a client's handshake (Erlang's `ssl:transport_accept`/`ssl:handshake`
+// split, which Ranch's TLS transport uses for the same reason):
+//
+//   * `zap_socket_tls_transport_accept` accepts a plaintext connection
+//     (reusing `socketAcceptImpl`), gives it its own reference to the
+//     listener's config and the ABSOLUTE deadline its handshake must meet,
+//     and returns it as a `.tls_server_pending` socket, which refuses recv
+//     and send;
+//   * `zap_socket_tls_server_handshake`, run by whichever process owns the
+//     connection by then (its handler, after a `send_move`), runs the server
+//     handshake off-core under that deadline and the SAME kill discipline as
+//     the client, then swaps the config reference for the established
+//     `.server` session in place (`completeServerHandshake`, no gen bump — a
+//     pending socket never did I/O) and releases the reference.
+//
+// Closing a listener while connections it accepted are pending, or mid-
+// handshake on a blocking-pool thread, drops only the listener's reference:
+// each pending connection's own reference keeps the config alive until its
+// handshake ends, and the last release scrubs the key. Mirrors the client
+// bridge with the roles swapped.
 // ---------------------------------------------------------------------------
 
-/// A server handshake's blocking request: the raw accepted fd, the erased
-/// `*TlsServerConfig` (cert chain + private key + ALPN), the single
-/// absolute-deadline budget, and the captured kill flag. The pool thread
+/// A server handshake's blocking request: the raw fd, the erased
+/// `*TlsServerConfig` (cert chain + private key + ALPN) — one reference the
+/// requester holds for the whole offload (the pending connection's, or the
+/// one-shot upgrade's) — the ABSOLUTE deadline (monotonic ms, `0` = none) the
+/// whole handshake must finish by, and the captured kill flag. The pool thread
 /// allocates + populates the session box off-core into `session` (opaque) or
 /// records the failure `reason`.
 const SocketTlsServerHandshakeRequest = struct {
     fd: concurrency.socket_io.Fd,
     config: *anyopaque,
-    timeout_ms: i64,
+    deadline_ms: i64,
     kill_flag: ?*std.atomic.Value(bool),
     session: ?*anyopaque,
     reason: concurrency.socket_io.Reason,
@@ -4241,13 +4355,14 @@ const SocketTlsServerHandshakeRequest = struct {
 
 fn socketTlsServerHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) callconv(.c) ?*anyopaque {
     const request: *SocketTlsServerHandshakeRequest = @ptrCast(@alignCast(operation_argument.?));
-    // Allocate the heap-stable session box over the accepted fd, then run the
-    // WHOLE server handshake using the listener's cert chain + private key.
-    const session = concurrency.socket_io.tlsSessionCreate(request.fd, request.timeout_ms, request.kill_flag) orelse {
+    // Allocate the heap-stable session box over the accepted fd (its adapter's
+    // deadline is set by the handshake below), then run the WHOLE server
+    // handshake with the config's cert chain + private key.
+    const session = concurrency.socket_io.tlsSessionCreate(request.fd, 0, request.kill_flag) orelse {
         request.reason = .out_of_memory;
         return null;
     };
-    const reason = concurrency.socket_io.tlsServerHandshake(session, request.config, request.timeout_ms, request.kill_flag);
+    const reason = concurrency.socket_io.tlsServerHandshake(session, request.config, request.deadline_ms, request.kill_flag);
     if (reason != .ok) {
         // Handshake failed (bad ClientHello, timeout, kill, no usable cert):
         // scrub + free the session here (no key residue). The fd is untouched —
@@ -4261,14 +4376,16 @@ fn socketTlsServerHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) c
     return null;
 }
 
-/// Establish a TLS SERVER listener (`Tls.listen`): parse + OWN the certificate
-/// chain + private key + ALPN list up front (a bad cert/key → `tls_config_invalid`
-/// BEFORE any fd is bound), then bind + listen exactly like `zap_socket_listen`,
-/// then bind the config to the listener slot (`attachServerConfig`, no gen bump —
-/// the fd becomes a `.tls_listener`). Returns the listener handle bits on success
-/// (a live handle is never `0`), or `0` on failure with the reason in the
-/// process last-error. Closing the listener (or its owner's death) frees the
-/// config through the shared close funnel.
+/// Establish a TLS SERVER listener (`Tls.listen`): parse the certificate chain
+/// + private key + ALPN list up front into a config holding ONE reference (a
+/// bad cert/key → `tls_config_invalid` BEFORE any fd is bound), then bind +
+/// listen exactly like `zap_socket_listen`, then hand that reference to the
+/// listener slot (`attachServerConfig`, no gen bump — the fd becomes a
+/// `.tls_listener`). Returns the listener handle bits on success (a live
+/// handle is never `0`), or `0` on failure with the reason in the process
+/// last-error. Closing the listener (or its owner's death) releases the
+/// listener's reference through the shared close funnel; connections it
+/// accepted that are still pending keep the config alive with their own.
 export fn zap_socket_tls_listen(
     process: *anyopaque,
     ip0: u8,
@@ -4297,7 +4414,7 @@ export fn zap_socket_tls_listen(
 
     const outcome = concurrency.socket_io.listenIp4(.{ ip0, ip1, ip2, ip3 }, port, @intCast(backlog));
     if (outcome.reason != .ok) {
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, outcome.reason);
     }
     const handle = runtime_state.socket_domain.open(
@@ -4307,23 +4424,24 @@ export fn zap_socket_tls_listen(
         .plain,
     ) catch {
         concurrency.socket_io.closeFd(outcome.fd);
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, .out_of_memory);
     };
     context.socketLedger().append(handle.toBits()) catch {
         // The config is not yet attached (slot is `.plain`), so `close` will NOT
-        // free it — free it explicitly alongside closing the fd.
+        // release it — release it explicitly alongside closing the fd.
         if (runtime_state.socket_domain.close(handle)) |closed| closeResolvedSocket(closed);
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, .out_of_memory);
     };
     context.ensureSocketSweep(socketSweepDestructor);
     // Bind the config → the listener is now a `.tls_listener`; every close path
-    // now frees the config. Ownership was validated on-core and nothing parks
-    // between open and here, so a failure is a kernel invariant breach: free the
-    // (un-attached) config, close the fd, drop the ledger entry, surface it.
+    // now releases its reference. Ownership was validated on-core and nothing
+    // parks between open and here, so a failure is a kernel invariant breach:
+    // release the (un-attached) config, close the fd, drop the ledger entry,
+    // surface it.
     if (!runtime_state.socket_domain.attachServerConfig(handle, context.selfPid().toBits(), config)) {
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         if (runtime_state.socket_domain.close(handle)) |closed| closeResolvedSocket(closed);
         _ = context.socketLedger().removeOne(handle.toBits());
         return socketConnectFailed(context, .other);
@@ -4331,21 +4449,27 @@ export fn zap_socket_tls_listen(
     return handle.toBits();
 }
 
-/// Accept the next connection on a TLS listener and complete its server
-/// handshake (`Tls.accept`): reuse `socketAcceptImpl` for the plaintext accept
-/// (bounded by `timeout_ms`, kill-responsive, crash-safe fd lifetime), fetch the
-/// listener's `*TlsServerConfig`, run the server handshake off-core, and on
-/// success BIND the established `.server` session to the SAME accepted handle
-/// (`attachTls`, no generation bump — the accepted fd never did plaintext I/O).
-/// Returns the accepted handle bits (now a TLS socket, same bits) on success, or
-/// `0` on failure (accept timeout/error OR handshake failure) with the reason in
-/// the process last-error; a handshake failure closes the accepted fd before
-/// returning (no leak). A non-owned listener, or a plaintext (non-TLS) listener,
-/// surfaces the invalid handle with a recorded reason.
-export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout_ms: i64) callconv(.c) u64 {
+/// Accept the next connection on a TLS listener WITHOUT running its handshake
+/// (`Tls.transport_accept`). The plaintext accept is `socketAcceptImpl`'s
+/// (bounded by `accept_timeout_ms`, kill-responsive, crash-safe fd lifetime);
+/// the accepted socket then takes ITS OWN reference to the listener's
+/// `*TlsServerConfig` and the ABSOLUTE deadline `handshake_timeout_ms` after
+/// the accept (`0` = none), becoming a `.tls_server_pending` socket
+/// (`attachServerPending`, no gen bump) that refuses recv/send until
+/// `zap_socket_tls_server_handshake` completes it — in this process or, after a
+/// `send_move`, in another. Returns the accepted handle bits (a live handle is
+/// never `0`), or `0` with the reason in the process last-error: the accept's
+/// own failure (`timed_out` on a quiet poll, a transport error), or
+/// `tls_config_invalid` for a listener that is not a TLS listener; a non-owned
+/// listener records `other` (the runtime panics). The accept reads no byte from
+/// the client, so a slow or silent client can never hold the caller.
+export fn zap_socket_tls_transport_accept(
+    process: *anyopaque,
+    listener_bits: u64,
+    accept_timeout_ms: i64,
+    handshake_timeout_ms: i64,
+) callconv(.c) u64 {
     const context = contextFromHandle(process);
-    // Validate the listener + fetch its config BEFORE accepting (the listener is
-    // single-owner and stays open across the offloaded accept + handshake).
     if (!context.socketLedger().contains(listener_bits)) {
         context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.other);
         return concurrency.SocketHandle.invalid.toBits();
@@ -4353,27 +4477,70 @@ export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout
     const listener_handle = concurrency.SocketHandle.fromBits(listener_bits);
     if (runtime_state.socket_domain.kind(listener_handle) != .tls_listener)
         return socketConnectFailed(context, .tls_config_invalid);
-    const config = runtime_state.socket_domain.tlsState(listener_handle) orelse
-        return socketConnectFailed(context, .other);
 
     // The plaintext accept (reused verbatim): opens the accepted fd as a `.plain`
     // handle owned by this process, appended to its ledger. Failure (timeout or
     // error) already recorded the reason.
-    const accepted_bits = socketAcceptImpl(process, listener_bits, timeout_ms);
+    const accepted_bits = socketAcceptImpl(process, listener_bits, accept_timeout_ms);
     if (accepted_bits == concurrency.SocketHandle.invalid.toBits()) return accepted_bits;
+    // The handshake budget starts now, at the accept — not when some process
+    // later gets around to running the handshake.
+    const handshake_deadline_ms = concurrency.socket_io.absoluteDeadline(handshake_timeout_ms);
 
+    // The listener is this process's own and the process was parked in the
+    // accept, so nothing closed it meanwhile: it still holds its reference, and
+    // the accepted connection takes one of its own from it. Every step from
+    // here is non-parking straight-line code, so a kill cannot land in between.
     const accepted_handle = concurrency.SocketHandle.fromBits(accepted_bits);
-    const fd = runtime_state.socket_domain.fd(accepted_handle) orelse {
-        // A just-opened handle we own resolving to no fd would be a kernel
-        // invariant breach — close it and surface.
+    const config = runtime_state.socket_domain.tlsState(listener_handle) orelse {
         if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
         _ = context.socketLedger().removeOne(accepted_bits);
         return socketConnectFailed(context, .other);
     };
+    concurrency.socket_io.tlsServerConfigRetain(config);
+    if (!runtime_state.socket_domain.attachServerPending(accepted_handle, context.selfPid().toBits(), config, handshake_deadline_ms)) {
+        // A just-accepted handle this process owns refusing the attach is a
+        // kernel invariant breach: drop the new reference, close the socket.
+        concurrency.socket_io.tlsServerConfigRelease(config);
+        if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
+        _ = context.socketLedger().removeOne(accepted_bits);
+        return socketConnectFailed(context, .other);
+    }
+    return accepted_bits;
+}
+
+/// Complete a PENDING TLS server connection's handshake (`Tls.handshake`), in
+/// whichever process owns it now: run the server handshake off-core with the
+/// connection's own config reference, under its own absolute deadline (fixed at
+/// the accept) and this process's kill flag; on success swap the config
+/// reference for the established `.server` session in place
+/// (`completeServerHandshake`, no gen bump — the SAME handle now names a TLS
+/// session) and release the reference. Returns `0` on success, a positive
+/// `Reason` on failure (also recorded in the process last-error), or `-1` when
+/// the caller does not own the handle (the runtime panics). A socket that is not
+/// pending is refused with `invalid_argument` before anything runs. On failure
+/// the socket stays pending, still holding its reference, for the caller to
+/// close (`Tls.handshake` does): the close funnel releases the reference, so a
+/// failed or timed-out handshake leaks neither the fd nor the key.
+export fn zap_socket_tls_server_handshake(process: *anyopaque, handle_bits: u64) callconv(.c) i32 {
+    const context = contextFromHandle(process);
+    if (!context.socketLedger().contains(handle_bits)) return -1;
+    const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .tls_server_pending) {
+        context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+        return @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+    }
+    // The slot's reference keeps the config alive across the offload, however
+    // the listener fares meanwhile: only this process can close the socket,
+    // and it is parked in the handshake (a kill is deferred until the offload
+    // returns, then tears the process down — the sweep releases it).
+    const config = runtime_state.socket_domain.tlsState(handle) orelse return -1;
+    const handshake_deadline_ms = runtime_state.socket_domain.handshakeDeadline(handle) orelse return -1;
+    const fd = runtime_state.socket_domain.fd(handle) orelse return -1;
     var request = SocketTlsServerHandshakeRequest{
         .fd = fd,
         .config = config,
-        .timeout_ms = timeout_ms,
+        .deadline_ms = handshake_deadline_ms,
         // Captured on-core so the poll-quantum handshake stays kill-responsive.
         .kill_flag = context.pendingKillFlag(),
         .session = null,
@@ -4381,25 +4548,30 @@ export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
     if (request.reason != .ok) {
-        // Handshake failed: the session was scrubbed + freed on the pool thread;
-        // close the accepted handle (reclaims the fd) and drop it from the ledger.
+        // The session was scrubbed + freed on the pool thread; the socket, still
+        // pending with its reference, is the caller's to close.
         context.socketLedger().last_error = @intFromEnum(request.reason);
-        if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
-        _ = context.socketLedger().removeOne(accepted_bits);
-        return concurrency.SocketHandle.invalid.toBits();
+        return @intFromEnum(request.reason);
     }
     const session = request.session.?;
-    // Bind the server session to the SAME accepted handle (no gen bump). Failure
-    // would be a kernel invariant breach — free the session, close the fd, drop
-    // the ledger entry.
-    if (!runtime_state.socket_domain.attachTls(accepted_handle, context.selfPid().toBits(), session)) {
+    const released_config = runtime_state.socket_domain.completeServerHandshake(handle, context.selfPid().toBits(), session) orelse {
+        // An owned pending socket refusing completion is a kernel invariant
+        // breach (only this process could have changed it, and it was parked):
+        // free the session; the socket stays pending for the caller's close.
         concurrency.socket_io.tlsFreeSession(session);
         context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.other);
-        if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
-        _ = context.socketLedger().removeOne(accepted_bits);
-        return concurrency.SocketHandle.invalid.toBits();
-    }
-    return accepted_bits;
+        return @intFromEnum(concurrency.socket_io.Reason.other);
+    };
+    concurrency.socket_io.tlsServerConfigRelease(released_config);
+    return 0;
+}
+
+/// The number of TLS server configurations alive in the runtime (each holds a
+/// private key) — `Tls.server_config_live_count`, the private-key leak oracle:
+/// it returns to its baseline once every TLS listener has closed and every
+/// connection one accepted has completed its handshake or closed.
+export fn zap_socket_tls_server_config_live_count() callconv(.c) i64 {
+    return concurrency.socket_io.tlsServerConfigLiveCount();
 }
 
 /// Upgrade an OWNED plaintext socket to a TLS SERVER session in place (server
@@ -4407,11 +4579,15 @@ export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout
 /// supplied cert/key/ALPN, run the server handshake off-core, and on success
 /// CONSUME the plaintext handle via `upgradeToTls` (gen-bump — the old handle
 /// goes stale everywhere, so no accidental plaintext I/O over the now-encrypted
-/// socket) and re-record the SUCCESSOR in the ledger. The config is used ONLY for
-/// the handshake and FREED immediately after (the session keeps only the
-/// ephemeral/derived secrets — the long-lived private key never outlives this
-/// call). Returns the successor handle bits (never `0`) on success, or `0` on
-/// failure with the reason in the process last-error. The fd is preserved.
+/// socket) and re-record the SUCCESSOR in the ledger. The config's one
+/// reference is used ONLY for the handshake and RELEASED immediately after (the
+/// session keeps only the ephemeral/derived secrets — the long-lived private key
+/// never outlives this call). Only a PLAINTEXT socket upgrades: one that already
+/// carries TLS state (a session, a listener config, a pending server
+/// connection) is refused with `invalid_argument` before any config is parsed,
+/// so its state is never overwritten. Returns the successor handle bits (never
+/// `0`) on success, or `0` on failure with the reason in the process last-error.
+/// The fd is preserved.
 export fn zap_socket_tls_server_upgrade(
     process: *anyopaque,
     handle_bits: u64,
@@ -4425,6 +4601,8 @@ export fn zap_socket_tls_server_upgrade(
 ) callconv(.c) u64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return socketConnectFailed(context, .invalid_argument);
+    const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .plain) return socketConnectFailed(context, .invalid_argument);
     const config_outcome = concurrency.socket_io.tlsServerConfigCreate(
         cert_ptr[0..cert_len],
         key_ptr[0..key_len],
@@ -4433,24 +4611,24 @@ export fn zap_socket_tls_server_upgrade(
     if (config_outcome.reason != .ok) return socketConnectFailed(context, config_outcome.reason);
     const config = config_outcome.config.?;
 
-    const handle = concurrency.SocketHandle.fromBits(handle_bits);
     const fd = runtime_state.socket_domain.fd(handle) orelse {
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, .invalid_argument);
     };
     var request = SocketTlsServerHandshakeRequest{
         .fd = fd,
         .config = config,
-        .timeout_ms = timeout_ms,
+        .deadline_ms = concurrency.socket_io.absoluteDeadline(timeout_ms),
         .kill_flag = context.pendingKillFlag(),
         .session = null,
         .reason = .ok,
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
     // The handshake is complete (the fiber un-parked): the config's job is done.
-    // Free it NOW — the session holds only the derived secrets, so the long-lived
-    // private key is scrubbed the instant the handshake ends.
-    concurrency.socket_io.tlsFreeServerConfig(config);
+    // Release it NOW — its only reference — so the long-lived private key is
+    // scrubbed the instant the handshake ends; the session holds only the
+    // derived secrets.
+    concurrency.socket_io.tlsServerConfigRelease(config);
     if (request.reason != .ok) return socketConnectFailed(context, request.reason);
     const session = request.session.?;
 
@@ -5370,8 +5548,10 @@ fn initializeRaiseState() void {
 
 /// Stash a raise into the current process's record: the raised box, and the
 /// origin trace (`trace_len` return addresses captured at the raise site,
-/// copied into a pooled buffer; no buffer when the pool is exhausted). The
-/// record must be empty (a second pending raise is a kernel invariant fault).
+/// copied into a pooled buffer). A capture with no frames takes no buffer; a
+/// capture the exhausted pool cannot keep is recorded as unavailable
+/// (`zap_proc_raise_trace_unavailable`). The record must be empty (a second
+/// pending raise is a kernel invariant fault).
 export fn zap_proc_raise_stash(
     box_data: ?*anyopaque,
     box_vtable: ?*const anyopaque,
@@ -5379,10 +5559,14 @@ export fn zap_proc_raise_stash(
     trace_len: usize,
 ) callconv(.c) void {
     const current = requireCurrentRaiseRecord();
-    const trace = if (trace_addresses) |addresses|
-        runtime_state.raise_trace_pool.acquireWith(addresses[0..trace_len])
-    else
-        null;
+    const trace: process_module.RaiseTrace = trace: {
+        // A capture with no frames has nothing to keep: take no buffer.
+        const addresses = trace_addresses orelse break :trace .absent;
+        if (trace_len == 0) break :trace .absent;
+        const buffer = runtime_state.raise_trace_pool.acquireWith(addresses[0..trace_len]) orelse
+            break :trace .unavailable;
+        break :trace .{ .buffered = buffer };
+    };
     current.record.stash(.{ .data_ptr = box_data, .vtable = box_vtable }, current.origin, trace);
 }
 
@@ -5416,6 +5600,15 @@ export fn zap_proc_raise_trace(out_addresses: *?[*]const usize) callconv(.c) usi
     if (view.len == 0) return 0;
     out_addresses.* = view.ptr;
     return view.len;
+}
+
+/// Whether the current process's pending raise captured an origin trace that
+/// the bounded trace pool had no buffer for: the report then says the trace is
+/// unavailable instead of omitting the section. Total — false when no raise is
+/// pending or no process is current — like `zap_proc_raise_trace`.
+export fn zap_proc_raise_trace_unavailable() callconv(.c) bool {
+    const current = currentRaiseRecord() orelse return false;
+    return current.record.traceUnavailable();
 }
 
 /// Blocking receive of the next SIGNAL message (raw J1 surface): extracts the
@@ -5892,6 +6085,39 @@ test "abi: per-process binding mints a fresh private context and wholesale-frees
     second.teardown();
     try testing.expectEqual(@as(usize, 2), TestManagerCore.deinit_total.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), TestManagerCore.live_context_count.load(.monotonic));
+}
+
+test "abi: per-process manager bindings pack densely, never one OS page per spawn" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    TestManagerCore.resetAccounting();
+    bindTestManager();
+
+    // Every spawn mints one binding (`spawnAtWith`); 64 live ones are what 64
+    // live processes hold.
+    const binding_count = 64;
+    var bindings: [binding_count]process_module.ManagerContext = undefined;
+    var created_count: usize = 0;
+    defer {
+        for (bindings[0..created_count]) |binding| binding.teardown();
+    }
+    while (created_count < binding_count) : (created_count += 1) {
+        bindings[created_count] = createProcessBinding(&TestManagerCore.core) orelse return error.TestUnexpectedResult;
+    }
+
+    const page_size = std.heap.pageSize();
+    var distinct_pages: [binding_count]usize = undefined;
+    var distinct_page_count: usize = 0;
+    for (bindings) |binding| {
+        const page_number = @intFromPtr(binding.manager_state.?) / page_size;
+        if (std.mem.findScalar(usize, distinct_pages[0..distinct_page_count], page_number) == null) {
+            distinct_pages[distinct_page_count] = page_number;
+            distinct_page_count += 1;
+        }
+    }
+    // 64 bindings of under 100 bytes each fit in a page or two. A page per
+    // binding (an OS mapping per spawn, the D1 shape) spans 64.
+    try testing.expect(distinct_page_count <= binding_count / 8);
 }
 
 test "abi: zap_proc_bind_manager validates the core ABI and gates spawn (no fallback arena)" {
@@ -6507,6 +6733,211 @@ test "abi: a handoff survives the SENDER's death — the receiver adopts and use
     try testing.expectEqual(@as(i32, 1), probe.receiver_is_live);
     // Leak-exact: the fd survived the sender's death (its sweep skipped the
     // relinquished handle) and the receiver closed it exactly once.
+    try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
+    try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+// ---------------------------------------------------------------------------
+// Pending TLS server connections across processes — `zap_socket_tls_transport_
+// accept` in an acceptor, `zap_socket_tls_server_handshake` in the handler the
+// pending socket was moved to. These pin the shared configuration's lifetime
+// where it is hardest to get right: the LISTENER is closed by its own process
+// while a connection it accepted is mid-handshake on a blocking-pool thread in
+// another process. Evidence is the live-configuration counter plus the
+// production allocator itself: a configuration freed early is UNMAPPED (page
+// allocator), so a handshake still reading it would fault.
+// ---------------------------------------------------------------------------
+
+/// Observations shared by the acceptor process, the handler process (whose
+/// handshake runs on a blocking-pool thread), the plain TLS client thread and
+/// the test thread — atomics, since all four touch it concurrently.
+const PendingHandshakeProbe = struct {
+    handler_pid_bits: std.atomic.Value(u64) = .init(0),
+    acceptor_pid_bits: std.atomic.Value(u64) = .init(0),
+    listener_port: std.atomic.Value(u16) = .init(0),
+    /// Set by the acceptor once it has closed the listener.
+    listener_closed: std.atomic.Value(bool) = .init(false),
+    configs_live_before_listener_close: std.atomic.Value(i64) = .init(-1),
+    configs_live_after_listener_close: std.atomic.Value(i64) = .init(-1),
+    /// The handler's `recv` on the still-pending socket (the refusal status).
+    pending_recv_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    handshake_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    configs_live_after_handshake: std.atomic.Value(i64) = .init(-1),
+    client_reason: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+};
+
+/// The acceptor: bind the fixture TLS listener, accept ONE connection pending,
+/// move it to the handler, wait for the handler's word that its handshake is
+/// starting, then close the listener — while that handshake waits, on a
+/// blocking-pool thread, for a ClientHello the client holds back.
+fn pendingHandshakeAcceptorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PendingHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    probe.acceptor_pid_bits.store(zap_proc_self(process), .release);
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.listener_port.store(@intCast(zap_socket_local_port(process, listener_bits)), .release);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    if (pending_bits == concurrency.SocketHandle.invalid.toBits()) {
+        _ = zap_socket_close(process, listener_bits);
+        return;
+    }
+    _ = zap_socket_handoff_send(process, probe.handler_pid_bits.load(.acquire), pending_bits);
+    // The handler's "handshake starting" message: after it, the handler's next
+    // act is the offloaded handshake.
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    zap_proc_envelope_free(process, zap_proc_receive_park(process, &payload_pointer, &payload_len));
+    probe.configs_live_before_listener_close.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    _ = zap_socket_close(process, listener_bits);
+    probe.configs_live_after_listener_close.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    probe.listener_closed.store(true, .release);
+}
+
+/// The handler: adopt the pending socket, check that a `recv` on it is refused,
+/// tell the acceptor the handshake is starting, run it (offloaded), and record
+/// the outcome and the live-configuration count after it.
+fn pendingHandshakeHandlerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PendingHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    const moved_root = zap_proc_envelope_take_flight(envelope) orelse
+        @panic("pending-handshake handler expected a socket FLIGHT envelope");
+    const adopted = zap_socket_adopt(process, moved_root);
+    zap_proc_envelope_free(process, envelope);
+
+    var chunk_pointer: ?[*]const u8 = null;
+    _ = zap_socket_recv(process, adopted, 0, 100, &chunk_pointer);
+    probe.pending_recv_status.store(zap_socket_recv_status(process), .release);
+
+    const handshake_starting: u8 = 1;
+    _ = zap_proc_send(process, probe.acceptor_pid_bits.load(.acquire), @ptrCast(&handshake_starting), 1);
+    probe.handshake_status.store(zap_socket_tls_server_handshake(process, adopted), .release);
+    probe.configs_live_after_handshake.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    _ = zap_socket_close(process, adopted);
+}
+
+/// The client (a plain thread): connect, hold the ClientHello back until the
+/// acceptor has closed the listener and the handler's handshake has had time to
+/// park on its pool thread, then complete a TLS handshake (verification off —
+/// the self-signed fixture) and close.
+fn pendingHandshakeClient(probe: *PendingHandshakeProbe) void {
+    var port = probe.listener_port.load(.acquire);
+    while (port == 0) : (port = probe.listener_port.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    const connected = concurrency.socket_io.connectIp4(.{ 127, 0, 0, 1 }, port, 5000, null);
+    if (connected.reason != .ok) {
+        probe.client_reason.store(@intFromEnum(connected.reason), .release);
+        return;
+    }
+    defer concurrency.socket_io.closeFd(connected.fd);
+    while (!probe.listener_closed.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    abiSleepNanoseconds(100 * std.time.ns_per_ms);
+    const session = concurrency.socket_io.tlsSessionCreate(connected.fd, 5000, null) orelse {
+        probe.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.out_of_memory), .release);
+        return;
+    };
+    defer concurrency.socket_io.tlsFreeSession(session);
+    const reason = concurrency.socket_io.tlsHandshake(session, .{ .dns = "localhost" }, null, 5000, null, true);
+    probe.client_reason.store(@intFromEnum(reason), .release);
+}
+
+test "abi: a TLS listener closed while a connection it accepted is mid-handshake on a blocking-pool thread keeps the shared configuration alive for that handshake, which completes; the last release frees it" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    const fd_baseline = abiCountOpenFds();
+    const live_baseline = runtime_state.socket_domain.statistics().live_socket_count;
+    const configs_baseline = concurrency.socket_io.tlsServerConfigLiveCount();
+
+    var probe = PendingHandshakeProbe{};
+    const handler_bits = zap_proc_spawn(pendingHandshakeHandlerEntry, &probe);
+    try testing.expect(handler_bits != concurrency.Pid.invalid.toBits());
+    probe.handler_pid_bits.store(handler_bits, .release);
+    const acceptor_bits = zap_proc_spawn(pendingHandshakeAcceptorEntry, &probe);
+    try testing.expect(acceptor_bits != concurrency.Pid.invalid.toBits());
+    const client = try std.Thread.spawn(.{}, pendingHandshakeClient, .{&probe});
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    client.join();
+
+    // A recv on the pending socket was refused (no session, no byte read).
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.tls_handshake_pending)), probe.pending_recv_status.load(.acquire));
+    // One configuration, shared by the listener and the pending connection;
+    // closing the listener dropped only the listener's reference.
+    try testing.expectEqual(configs_baseline + 1, probe.configs_live_before_listener_close.load(.acquire));
+    try testing.expectEqual(configs_baseline + 1, probe.configs_live_after_listener_close.load(.acquire));
+    // The handshake ran AFTER the listener closed (the ClientHello was held back
+    // until then) against the still-live configuration, and completed on both
+    // ends; completing released the last reference.
+    try testing.expectEqual(@as(i32, 0), probe.handshake_status.load(.acquire));
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.ok)), probe.client_reason.load(.acquire));
+    try testing.expectEqual(configs_baseline, probe.configs_live_after_handshake.load(.acquire));
+    try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
+    try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
+    try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+/// A handler that adopts a pending socket and exits WITHOUT completing or
+/// closing it: its teardown's socket sweep must close it and release its
+/// configuration reference.
+fn pendingDropperEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = argument;
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    const moved_root = zap_proc_envelope_take_flight(envelope) orelse
+        @panic("pending dropper expected a socket FLIGHT envelope");
+    _ = zap_socket_adopt(process, moved_root);
+    zap_proc_envelope_free(process, envelope);
+}
+
+/// The acceptor of the sweep cell: listen, accept one connection pending, move
+/// it to the dropper, close the listener, and record the live-configuration
+/// count once the listener is gone.
+fn pendingSweepAcceptorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PendingHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    const port: u16 = @intCast(zap_socket_local_port(process, listener_bits));
+    // Connect from this process (the backlog completes it), then accept pending.
+    const client_bits = zap_socket_connect(process, 127, 0, 0, 1, port, 5000);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    _ = zap_socket_handoff_send(process, probe.handler_pid_bits.load(.acquire), pending_bits);
+    _ = zap_socket_close(process, listener_bits);
+    probe.configs_live_after_listener_close.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    _ = zap_socket_close(process, client_bits);
+}
+
+test "abi: a pending TLS server connection whose owner dies without completing it is closed by the owner's teardown, releasing the configuration's last reference" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    const fd_baseline = abiCountOpenFds();
+    const live_baseline = runtime_state.socket_domain.statistics().live_socket_count;
+    const configs_baseline = concurrency.socket_io.tlsServerConfigLiveCount();
+
+    var probe = PendingHandshakeProbe{};
+    const dropper_bits = zap_proc_spawn(pendingDropperEntry, null);
+    try testing.expect(dropper_bits != concurrency.Pid.invalid.toBits());
+    probe.handler_pid_bits.store(dropper_bits, .release);
+    const acceptor_bits = zap_proc_spawn(pendingSweepAcceptorEntry, &probe);
+    try testing.expect(acceptor_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // The listener closed while the dropper still held the pending socket, so
+    // the configuration was still alive then; the dropper's teardown sweep
+    // closed the socket and released the last reference.
+    try testing.expectEqual(configs_baseline + 1, probe.configs_live_after_listener_close.load(.acquire));
+    try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
     try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
     try testing.expectEqual(fd_baseline, abiCountOpenFds());
 }
@@ -8043,8 +8474,9 @@ fn doubleSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) vo
     std.debug.assert(zap_proc_send(process, target_bits.*, "second", 6) == ZapProcStatus.ok);
 }
 
-test "abi: payloads dead-lettered by receiver teardown are swept at deinit" {
+test "abi: a copied payload still queued when its receiver ends is freed by the receiver's teardown" {
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
     bindTestManager();
 
     var receiver_pid_bits = zap_proc_spawn(oneShotReceiverEntry, null);
@@ -8053,10 +8485,565 @@ test "abi: payloads dead-lettered by receiver teardown are swept at deinit" {
     try testing.expect(sender_pid_bits != concurrency.Pid.invalid.toBits());
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
 
-    // The second payload's envelope was drained by the kernel teardown;
-    // its ledger block awaits the deinit sweep (module doc, payload seam).
-    try testing.expectEqual(@as(usize, 1), payloadLedgerLiveBlockCount());
-    zap_proc_runtime_deinit();
+    // The receiver ended with the second payload still queued. Its teardown
+    // drain freed that payload's ledger block with the envelope, so nothing
+    // is left for the deinit sweep.
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+// -- Copied-payload retention at receiver teardown ------------------------------
+//
+// A receiver that ends with copied payloads queued in its mailbox, or with one
+// held in its envelope custody (P0-01), frees every one of their ledger blocks
+// in its own teardown, before `DOWN` reaches a monitor. Otherwise a sender pins
+// memory until runtime deinit just by sending to processes that die.
+
+/// The body length of every copied payload the retention cells send to the
+/// receiver that dies. No spawn closure, signal payload or dead-letter forward
+/// has this length, so the observing allocator can tell these blocks apart.
+const retention_payload_length: usize = 41;
+/// Payloads still queued when the receiver ends (one more is held in custody).
+const retention_queued_payload_count: usize = 8;
+var retention_payload_bytes: [retention_payload_length]u8 = @splat(0x41);
+
+/// A thread-safe backing allocator for the ledger that forwards to `child` and
+/// watches the frees of retention-payload blocks: each one is counted, and one
+/// freed while the monitor's mailbox already holds `DOWN` is recorded. The
+/// monitor queues nothing else in its own mailbox, so a non-zero depth there
+/// means the dying process's `DOWN` came first.
+const DownOrderObservingAllocator = struct {
+    child: std.mem.Allocator,
+    monitor_mailbox: std.atomic.Value(?*mailbox_module.Mailbox) = .init(null),
+    retention_block_free_count: std.atomic.Value(usize) = .init(0),
+    retention_block_freed_after_down: std.atomic.Value(bool) = .init(false),
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = allocate,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn allocator(observer: *DownOrderObservingAllocator) std.mem.Allocator {
+        return .{ .ptr = observer, .vtable = &vtable };
+    }
+
+    fn fromContext(context: *anyopaque) *DownOrderObservingAllocator {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn allocate(context: *anyopaque, length: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        return fromContext(context).child.rawAlloc(length, alignment, return_address);
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_length: usize, return_address: usize) bool {
+        return fromContext(context).child.rawResize(memory, alignment, new_length, return_address);
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_length: usize, return_address: usize) ?[*]u8 {
+        return fromContext(context).child.rawRemap(memory, alignment, new_length, return_address);
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const observer = fromContext(context);
+        if (memory.len == @sizeOf(LedgerBlock) + retention_payload_length) {
+            if (observer.monitor_mailbox.load(.acquire)) |monitor_mailbox| {
+                if (monitor_mailbox.depth() != 0) observer.retention_block_freed_after_down.store(true, .release);
+            }
+            _ = observer.retention_block_free_count.fetchAdd(1, .acq_rel);
+        }
+        observer.child.rawFree(memory, alignment, return_address);
+    }
+};
+
+var retention_observer: ?*DownOrderObservingAllocator = null;
+
+const PayloadRetentionAtTeardownProbe = struct {
+    exit_shape: HeldEnvelopeExit,
+    sent_count: usize = 0,
+    victim_holding: std.atomic.Value(bool) = .init(false),
+    victim_release: std.atomic.Value(bool) = .init(false),
+    down_kind: i64 = -1,
+    ledger_blocks_at_down: usize = std.math.maxInt(usize),
+    retention_frees_at_down: usize = std.math.maxInt(usize),
+    finished: bool = false,
+};
+
+/// Take the first payload into custody and keep it there, then wait while the
+/// monitor queues the rest. End by the probe's shape: a self-exit or a fault
+/// once released, or the monitor's kill at a yield.
+fn retentionVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionAtTeardownProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.victim_holding.store(true, .release);
+    const context = contextFromHandle(process);
+    while (!probe.victim_release.load(.acquire)) context.yieldNow();
+    switch (probe.exit_shape) {
+        .self_exit => zap_proc_exit(process),
+        .faulted => zap_proc_fault_exit(process, raise_cell_fault_reason_term),
+        .killed => unreachable,
+    }
+}
+
+fn retentionMonitorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionAtTeardownProbe = @ptrCast(@alignCast(argument.?));
+    const observer = retention_observer.?;
+    const context = contextFromHandle(process);
+    observer.monitor_mailbox.store(&context.record.pcb.mailbox, .release);
+    var monitor_ref: u64 = 0;
+    const victim_bits = zap_proc_spawn_monitor(retentionVictimEntry, probe, &monitor_ref);
+    if (zap_proc_send(process, victim_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.ok) {
+        probe.sent_count += 1;
+    }
+    while (!probe.victim_holding.load(.acquire)) context.yieldNow();
+    for (0..retention_queued_payload_count) |_| {
+        if (zap_proc_send(process, victim_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.ok) {
+            probe.sent_count += 1;
+        }
+    }
+    switch (probe.exit_shape) {
+        .killed => _ = zap_proc_kill(process, victim_bits),
+        .self_exit, .faulted => probe.victim_release.store(true, .release),
+    }
+    _ = zap_proc_await_signal(process);
+    probe.down_kind = zap_proc_last_signal_kind(process);
+    // `await_signal` freed the `DOWN` payload, so every block still live here
+    // belongs to the dead process.
+    probe.ledger_blocks_at_down = payloadLedgerLiveBlockCount();
+    probe.retention_frees_at_down = observer.retention_block_free_count.load(.acquire);
+    observer.monitor_mailbox.store(null, .release);
+    probe.finished = true;
+}
+
+fn expectRetainedPayloadsFreedBeforeDown(exit_shape: HeldEnvelopeExit) !void {
+    // The production pool on two real cores: the monitor and the dying process
+    // may run on different threads, which is where the ordering is observable.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitProductionForTest(.{ .scheduler_count = 2 }));
+    defer zap_proc_runtime_deinit();
+    var observer = DownOrderObservingAllocator{ .child = runtime_state.ledger.backing_allocator };
+    runtime_state.ledger.backing_allocator = observer.allocator();
+    retention_observer = &observer;
+    defer retention_observer = null;
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = PayloadRetentionAtTeardownProbe{ .exit_shape = exit_shape };
+    try testing.expect(zap_proc_spawn(retentionMonitorEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(retention_queued_payload_count + 1, probe.sent_count);
+    try testing.expectEqual(@as(i64, 2), probe.down_kind);
+    // The held payload and every queued one were freed by the teardown, all
+    // before `DOWN` was queued for the monitor.
+    try testing.expect(!observer.retention_block_freed_after_down.load(.acquire));
+    try testing.expectEqual(retention_queued_payload_count + 1, probe.retention_frees_at_down);
+    try testing.expectEqual(@as(usize, 0), probe.ledger_blocks_at_down);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+test "teardown: copied payloads queued at and held by a receiver are freed before DOWN reaches a monitor on another core (exit)" {
+    try expectRetainedPayloadsFreedBeforeDown(.self_exit);
+}
+
+test "teardown: copied payloads queued at and held by a receiver are freed before DOWN reaches a monitor on another core (fault)" {
+    try expectRetainedPayloadsFreedBeforeDown(.faulted);
+}
+
+test "teardown: copied payloads queued at and held by a receiver are freed before DOWN reaches a monitor on another core (kill)" {
+    try expectRetainedPayloadsFreedBeforeDown(.killed);
+}
+
+const UnstartedSpawnProbe = struct {
+    victim_ran: bool = false,
+    kill_status: i32 = std.math.minInt(i32),
+    down_kind: i64 = -1,
+    ledger_blocks_at_down: usize = std.math.maxInt(usize),
+    finished: bool = false,
+};
+
+fn unstartedVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    const probe: *UnstartedSpawnProbe = @ptrCast(@alignCast(argument.?));
+    probe.victim_ran = true;
+}
+
+/// Spawn a monitored child and kill it before this process yields, so the
+/// child is torn down without ever having run: its spawn closure never reached
+/// the trampoline that frees it.
+fn unstartedSpawnKillerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *UnstartedSpawnProbe = @ptrCast(@alignCast(argument.?));
+    var monitor_ref: u64 = 0;
+    const victim_bits = zap_proc_spawn_monitor(unstartedVictimEntry, probe, &monitor_ref);
+    probe.kill_status = zap_proc_kill(process, victim_bits);
+    _ = zap_proc_await_signal(process);
+    probe.down_kind = zap_proc_last_signal_kind(process);
+    // `await_signal` freed the `DOWN` payload, so a block still live here is
+    // the dead child's spawn closure.
+    probe.ledger_blocks_at_down = payloadLedgerLiveBlockCount();
+    probe.finished = true;
+}
+
+test "teardown: a process killed before its first quantum frees its spawn closure before DOWN" {
+    // Single seeded core: the killer runs until it parks, so the child cannot
+    // run before the kill.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x1A4E_B002, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = UnstartedSpawnProbe{};
+    try testing.expect(zap_proc_spawn(unstartedSpawnKillerEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expect(!probe.victim_ran);
+    try testing.expectEqual(ZapProcStatus.ok, probe.kill_status);
+    try testing.expectEqual(@as(i64, 2), probe.down_kind);
+    try testing.expectEqual(@as(usize, 0), probe.ledger_blocks_at_down);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+/// Copied payloads a receiver still has queued when it ends.
+const dead_letter_retention_queued_count: usize = 5;
+/// Sends to the dead receiver, each forwarded to the sink.
+const dead_letter_retention_forward_count: usize = 4;
+const dead_letter_retention_reason_atoms = [6]u32{ 601, 602, 603, 604, 605, 606 };
+
+const DeadLetterRetentionProbe = struct {
+    receiver_bits: u64 = 0,
+    sink_bits: u64 = 0,
+    receiver_release: bool = false,
+    sink_installed: bool = false,
+    sink_holding: bool = false,
+    queued_send_ok_count: usize = 0,
+    dead_letter_count: usize = 0,
+    finished: bool = false,
+};
+
+/// The receiver: wait until the sender has queued its payloads, then return
+/// with all of them still in the mailbox.
+fn deadLetterRetentionReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *DeadLetterRetentionProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    while (!probe.receiver_release) context.yieldNow();
+}
+
+/// The dead-letter sink: install itself, take the first forward into custody
+/// and keep it there, then wait for the sender's kill with the other forwards
+/// still queued.
+fn deadLetterRetentionSinkEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *DeadLetterRetentionProbe = @ptrCast(@alignCast(argument.?));
+    _ = zap_proc_install_dead_letter_sink(process, &dead_letter_retention_reason_atoms, dead_letter_retention_reason_atoms.len);
+    probe.sink_installed = true;
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    probe.sink_holding = true;
+    const context = contextFromHandle(process);
+    while (true) context.yieldNow();
+}
+
+/// The sender: queue payloads at the receiver and let it end with them; send
+/// more to the dead receiver, each dead-lettered and forwarded to the sink;
+/// then kill the sink while it holds one forward and has the rest queued.
+fn deadLetterRetentionSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *DeadLetterRetentionProbe = @ptrCast(@alignCast(argument.?));
+    const context = contextFromHandle(process);
+    _ = zap_proc_monitor(process, probe.receiver_bits);
+    for (0..dead_letter_retention_queued_count) |_| {
+        if (zap_proc_send(process, probe.receiver_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.ok) {
+            probe.queued_send_ok_count += 1;
+        }
+    }
+    probe.receiver_release = true;
+    _ = zap_proc_await_signal(process);
+
+    while (!probe.sink_installed) context.yieldNow();
+    for (0..dead_letter_retention_forward_count) |_| {
+        if (zap_proc_send(process, probe.receiver_bits, &retention_payload_bytes, retention_payload_length) == ZapProcStatus.dead_lettered) {
+            probe.dead_letter_count += 1;
+        }
+    }
+    while (!probe.sink_holding) context.yieldNow();
+    _ = zap_proc_monitor(process, probe.sink_bits);
+    _ = zap_proc_kill(process, probe.sink_bits);
+    _ = zap_proc_await_signal(process);
+    probe.finished = true;
+}
+
+test "abi: payloads freed by receiver teardown and dead-letter forwards to a dying sink are each freed exactly once" {
+    // Single-core seeded backend: the counting wrapper is not thread-safe.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x1A4E_B001, 1));
+    defer zap_proc_runtime_deinit();
+    var counting_backing = std.testing.FailingAllocator.init(runtime_state.ledger.backing_allocator, .{});
+    runtime_state.ledger.backing_allocator = counting_backing.allocator();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = DeadLetterRetentionProbe{};
+    probe.sink_bits = zap_proc_spawn(deadLetterRetentionSinkEntry, &probe);
+    try testing.expect(probe.sink_bits != concurrency.Pid.invalid.toBits());
+    probe.receiver_bits = zap_proc_spawn(deadLetterRetentionReceiverEntry, &probe);
+    try testing.expect(probe.receiver_bits != concurrency.Pid.invalid.toBits());
+    try testing.expect(zap_proc_spawn(deadLetterRetentionSenderEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(dead_letter_retention_queued_count, probe.queued_send_ok_count);
+    try testing.expectEqual(dead_letter_retention_forward_count, probe.dead_letter_count);
+    // Before deinit: every block is already back with the backing allocator,
+    // each freed once. Three spawn closures, the receiver's queued payloads,
+    // each dead-lettered payload and its forward, and two `DOWN` payloads.
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+    const expected_block_count = 3 + dead_letter_retention_queued_count + 2 * dead_letter_retention_forward_count + 2;
+    try testing.expectEqual(expected_block_count, counting_backing.allocations);
+    try testing.expectEqual(counting_backing.allocations, counting_backing.deallocations);
+    try testing.expectEqual(counting_backing.allocated_bytes, counting_backing.freed_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Payload-block allocation (P1-PROG-03a CP5 finding D1).
+//
+// Every ledger block — a copied send's payload, a spawn closure, a signal
+// payload, a dead-letter forward, a socket flight cell — takes its bytes from
+// the ledger's backing allocator. Until D1 that was the page allocator: one OS
+// mapping per copied send and one unmapping per free, which made an 8-byte
+// round trip cost 8-13 us against ~200 ns for the kernel ping-pong. These cells
+// pin the contract of the replacement at the ledger seam: small blocks share
+// pages, the ledger keeps no memory of its own once a block is consumed, an
+// allocation failure is a clean `out_of_memory` with nothing enqueued, and a
+// block allocated on one thread is freed on another.
+// ---------------------------------------------------------------------------
+
+test "abi: payload ledger — small blocks pack densely, never one OS page per block (D1)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+
+    const block_count = 64;
+    var blocks: [block_count]*LedgerBlock = undefined;
+    for (&blocks) |*slot| slot.* = try runtime_state.ledger.allocate(@sizeOf(u64));
+    defer {
+        for (blocks) |block| runtime_state.ledger.free(block);
+    }
+    try testing.expectEqual(@as(usize, block_count), payloadLedgerLiveBlockCount());
+
+    const page_size = std.heap.pageSize();
+    var distinct_pages: [block_count]usize = undefined;
+    var distinct_page_count: usize = 0;
+    for (blocks) |block| {
+        const page_number = @intFromPtr(block) / page_size;
+        if (std.mem.findScalar(usize, distinct_pages[0..distinct_page_count], page_number) == null) {
+            distinct_pages[distinct_page_count] = page_number;
+            distinct_page_count += 1;
+        }
+    }
+    // 64 live 8-byte payloads are about 2 KiB of header and body together, so
+    // they occupy a page or two. A page per block (the D1 shape) spans 64.
+    try testing.expect(distinct_page_count <= block_count / 8);
+}
+
+/// D1 OOM cell probe.
+const PayloadBlockOomProbe = struct {
+    failed_send_status: i32 = std.math.minInt(i32),
+    ledger_blocks_before_failure: usize = std.math.maxInt(usize),
+    ledger_blocks_after_failure: usize = std.math.maxInt(usize),
+    poll_after_failure: i32 = std.math.minInt(i32),
+    recovered_send_status: i32 = std.math.minInt(i32),
+    recovered_payload_matches: bool = false,
+};
+
+const payload_block_oom_message = [_]u8{ 0xD1, 0x0A, 0x11, 0x0C, 0x5E, 0x4D, 0x00, 0x01 };
+
+/// D1 OOM sender: with the ledger's backing allocator unable to allocate,
+/// a copied self-send must fail with `out_of_memory`, take no ledger block and
+/// enqueue nothing; with the allocator restored, the same send delivers.
+fn payloadBlockOomSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadBlockOomProbe = @ptrCast(@alignCast(argument.?));
+    const self_bits = zap_proc_self(process);
+    const ledger = &runtime_state.ledger;
+    probe.ledger_blocks_before_failure = ledger.live_block_count;
+    {
+        const working_backing = ledger.backing_allocator;
+        var exhausted_backing = std.testing.FailingAllocator.init(working_backing, .{ .fail_index = 0 });
+        ledger.backing_allocator = exhausted_backing.allocator();
+        defer ledger.backing_allocator = working_backing;
+        probe.failed_send_status = zap_proc_send(
+            process,
+            self_bits,
+            &payload_block_oom_message,
+            payload_block_oom_message.len,
+        );
+    }
+    probe.ledger_blocks_after_failure = ledger.live_block_count;
+    probe.poll_after_failure = zap_proc_receive_wait_timeout(process, 0);
+
+    probe.recovered_send_status = zap_proc_send(
+        process,
+        self_bits,
+        &payload_block_oom_message,
+        payload_block_oom_message.len,
+    );
+    var received_pointer: ?[*]const u8 = null;
+    var received_length: usize = 0;
+    const envelope = zap_proc_receive_park(process, &received_pointer, &received_length);
+    if (received_pointer) |pointer| {
+        probe.recovered_payload_matches = std.mem.eql(u8, pointer[0..received_length], &payload_block_oom_message);
+    }
+    zap_proc_envelope_free(process, envelope);
+}
+
+test "abi: payload ledger — a copied send whose block cannot be allocated returns out_of_memory and enqueues nothing (D1)" {
+    // Single-core seeded backend: the backing-allocator injection above must
+    // not race another core's ledger traffic.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0xD1_0001, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = PayloadBlockOomProbe{};
+    const sender_bits = zap_proc_spawn(payloadBlockOomSenderEntry, &probe);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(ZapProcStatus.out_of_memory, probe.failed_send_status);
+    try testing.expectEqual(probe.ledger_blocks_before_failure, probe.ledger_blocks_after_failure);
+    try testing.expectEqual(ZapProcWaitOutcome.timed_out, probe.poll_after_failure);
+    try testing.expectEqual(ZapProcStatus.ok, probe.recovered_send_status);
+    try testing.expect(probe.recovered_payload_matches);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+/// Payload sizes the retention cell cycles through: sub-word, word, the
+/// common small-message range, page-sized, and multi-page blocks.
+const payload_retention_sizes = [_]usize{ 1, 7, 8, 24, 100, 1000, 4096, 16 * 1024, 64 * 1024, 256 * 1024 };
+const payload_retention_message_count: usize = 4 * payload_retention_sizes.len;
+var payload_retention_source: [256 * 1024]u8 = undefined;
+
+fn payloadRetentionByte(index: usize) u8 {
+    return @truncate(index *% 31 +% 7);
+}
+
+/// D1 retention cell probe.
+const PayloadRetentionProbe = struct {
+    receiver_bits: u64 = 0,
+    sent_count: usize = 0,
+    verified_count: usize = 0,
+};
+
+fn payloadRetentionReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionProbe = @ptrCast(@alignCast(argument.?));
+    for (0..payload_retention_message_count) |message_index| {
+        var received_pointer: ?[*]const u8 = null;
+        var received_length: usize = 0;
+        const envelope = zap_proc_receive_park(process, &received_pointer, &received_length);
+        const expected_length = payload_retention_sizes[message_index % payload_retention_sizes.len];
+        if (received_pointer) |pointer| {
+            if (received_length == expected_length and
+                std.mem.eql(u8, pointer[0..received_length], payload_retention_source[0..expected_length]))
+            {
+                probe.verified_count += 1;
+            }
+        }
+        zap_proc_envelope_free(process, envelope);
+    }
+}
+
+fn payloadRetentionSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionProbe = @ptrCast(@alignCast(argument.?));
+    for (0..payload_retention_message_count) |message_index| {
+        const length = payload_retention_sizes[message_index % payload_retention_sizes.len];
+        if (zap_proc_send(process, probe.receiver_bits, &payload_retention_source, length) == ZapProcStatus.ok) {
+            probe.sent_count += 1;
+        }
+    }
+}
+
+test "abi: payload ledger — every consumed block goes back to the backing allocator; the ledger retains nothing (D1)" {
+    for (&payload_retention_source, 0..) |*byte, index| byte.* = payloadRetentionByte(index);
+
+    // Single-core seeded backend: the counting wrapper is not thread-safe.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0xD1_0002, 1));
+    defer zap_proc_runtime_deinit();
+    var counting_backing = std.testing.FailingAllocator.init(runtime_state.ledger.backing_allocator, .{});
+    runtime_state.ledger.backing_allocator = counting_backing.allocator();
+    bindTestManager();
+
+    var probe = PayloadRetentionProbe{};
+    probe.receiver_bits = zap_proc_spawn(payloadRetentionReceiverEntry, &probe);
+    try testing.expect(probe.receiver_bits != concurrency.Pid.invalid.toBits());
+    const sender_bits = zap_proc_spawn(payloadRetentionSenderEntry, &probe);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(payload_retention_message_count, probe.sent_count);
+    try testing.expectEqual(payload_retention_message_count, probe.verified_count);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+    // Two spawn closures plus one block per message, each returned the moment
+    // it was consumed: whatever memory stays cached afterwards is the backing
+    // allocator's own bounded policy, never the ledger's.
+    try testing.expectEqual(payload_retention_message_count + 2, counting_backing.allocations);
+    try testing.expectEqual(counting_backing.allocations, counting_backing.deallocations);
+    try testing.expectEqual(counting_backing.allocated_bytes, counting_backing.freed_bytes);
+}
+
+/// Blocks per batch in the cross-thread free cell.
+const cross_thread_block_count: usize = 512;
+
+fn crossThreadBlockLength(index: usize) usize {
+    return 1 + (index * 37) % 2048;
+}
+
+fn crossThreadBlockByte(index: usize) u8 {
+    return @truncate(index *% 13 +% 5);
+}
+
+fn allocateCrossThreadBatch(blocks: []*LedgerBlock) !void {
+    for (blocks, 0..) |*slot, index| {
+        const length = crossThreadBlockLength(index);
+        const block = try runtime_state.ledger.allocate(length);
+        @memset(block.bodyPointer()[0..length], crossThreadBlockByte(index));
+        slot.* = block;
+    }
+}
+
+/// Free a batch another thread allocated, checking every byte it wrote first.
+fn freeCrossThreadBatch(blocks: []const *LedgerBlock, intact_count: *usize) void {
+    for (blocks, 0..) |block, index| {
+        const length = crossThreadBlockLength(index);
+        const body = block.bodyPointer()[0..length];
+        if (block.body_byte_length == length and
+            std.mem.allEqual(u8, body, crossThreadBlockByte(index)))
+        {
+            intact_count.* += 1;
+        }
+        runtime_state.ledger.free(block);
+    }
+}
+
+test "abi: payload ledger — blocks allocated on one thread are freed on another while it keeps allocating (D1)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+
+    var first_batch: [cross_thread_block_count]*LedgerBlock = undefined;
+    var second_batch: [cross_thread_block_count]*LedgerBlock = undefined;
+    try allocateCrossThreadBatch(&first_batch);
+
+    // The freeing thread returns the first batch while this thread allocates
+    // the second: concurrent allocate and cross-thread free on the ledger.
+    var first_batch_intact: usize = 0;
+    const freeing_thread = try std.Thread.spawn(.{}, freeCrossThreadBatch, .{ @as([]const *LedgerBlock, &first_batch), &first_batch_intact });
+    const second_allocation = allocateCrossThreadBatch(&second_batch);
+    freeing_thread.join();
+    try second_allocation;
+    try testing.expectEqual(cross_thread_block_count, first_batch_intact);
+    try testing.expectEqual(cross_thread_block_count, payloadLedgerLiveBlockCount());
+
+    var second_batch_intact: usize = 0;
+    const second_freeing_thread = try std.Thread.spawn(.{}, freeCrossThreadBatch, .{ @as([]const *LedgerBlock, &second_batch), &second_batch_intact });
+    second_freeing_thread.join();
+    try testing.expectEqual(cross_thread_block_count, second_batch_intact);
     try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
 }
 
@@ -10146,21 +11133,7 @@ test "abi: dead-lettered region and flight publishes are forwarded to the dead-l
 // in the PCB, never in thread state, so it follows its process across yields
 // and core migrations and starts empty in every incarnation. The cells below
 // drive it through the C ABI the runtime uses (`zap_proc_raise_*`).
-//
-// A cell that needs a surface added by P0-01 CP2 reaches it through
-// `abi_self` and reports its absence as a failure, so every commit compiles
-// while the cell is red.
 // ---------------------------------------------------------------------------
-
-const abi_self = @This();
-
-/// Whether the CP2 raise-record ABI exists.
-fn raiseRecordSurfacePresent() bool {
-    return @hasDecl(abi_self, "zap_proc_raise_stash") and
-        @hasDecl(abi_self, "zap_proc_raise_take") and
-        @hasDecl(abi_self, "zap_proc_raise_pending") and
-        @hasDecl(abi_self, "zap_proc_raise_trace");
-}
 
 /// Distinct static markers standing in for raised `Error` boxes: the kernel
 /// never dereferences a box, so a record cell compares pointers only.
@@ -10184,7 +11157,7 @@ const RaiseIndependenceProbe = struct {
 
 fn raiseIndependenceFirstEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const probe: *RaiseIndependenceProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
     // Hand the core to the second process while this raise is pending: the
     // send wakes it, the park yields.
     const stashed: []const u8 = "stashed";
@@ -10192,9 +11165,9 @@ fn raiseIndependenceFirstEntry(process: *anyopaque, argument: ?*anyopaque) callc
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    probe.first_pending_after_resume = abi_self.zap_proc_raise_pending();
-    probe.first_taken_data = abi_self.zap_proc_raise_take().data_ptr;
-    probe.first_pending_after_take = abi_self.zap_proc_raise_pending();
+    probe.first_pending_after_resume = zap_proc_raise_pending();
+    probe.first_taken_data = zap_proc_raise_take().data_ptr;
+    probe.first_pending_after_take = zap_proc_raise_pending();
     zap_proc_envelope_free(process, envelope);
     probe.first_finished = true;
 }
@@ -10207,9 +11180,9 @@ fn raiseIndependenceSecondEntry(process: *anyopaque, argument: ?*anyopaque) call
     zap_proc_envelope_free(process, envelope);
     // The first process is parked with ITS raise pending; this process's
     // record must be empty.
-    probe.second_pending_on_entry = abi_self.zap_proc_raise_pending();
-    abi_self.zap_proc_raise_stash(&raise_cell_box_b_data, &raise_cell_box_b_vtable, null, 0);
-    probe.second_taken_data = abi_self.zap_proc_raise_take().data_ptr;
+    probe.second_pending_on_entry = zap_proc_raise_pending();
+    zap_proc_raise_stash(&raise_cell_box_b_data, &raise_cell_box_b_vtable, null, 0);
+    probe.second_taken_data = zap_proc_raise_take().data_ptr;
     const done: []const u8 = "done";
     std.debug.assert(zap_proc_send(process, probe.peer_pid_bits, done.ptr, done.len) == ZapProcStatus.ok);
     probe.second_finished = true;
@@ -10243,8 +11216,7 @@ fn expectRaiseRecordsIndependentAcrossYield() !void {
 }
 
 test "raise state: two processes on one core keep independent records across a yield" {
-    if (comptime raiseRecordSurfacePresent()) return expectRaiseRecordsIndependentAcrossYield();
-    return error.RaiseRecordNotInProcessState;
+    return expectRaiseRecordsIndependentAcrossYield();
 }
 
 // -- K4: migration ------------------------------------------------------------
@@ -10264,7 +11236,7 @@ const raise_migration_busy_peer_count: usize = 6;
 fn raiseMigrationRaiserEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     _ = process;
     const probe: *RaiseMigrationProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
     const starting_core = concurrency.Scheduler.currentThreadScheduler();
     var yields: usize = 0;
     while (yields < raise_migration_yield_limit) : (yields += 1) {
@@ -10274,8 +11246,8 @@ fn raiseMigrationRaiserEntry(process: *anyopaque, argument: ?*anyopaque) callcon
             break;
         }
     }
-    probe.pending_after_yields = abi_self.zap_proc_raise_pending();
-    probe.taken_data = abi_self.zap_proc_raise_take().data_ptr;
+    probe.pending_after_yields = zap_proc_raise_pending();
+    probe.taken_data = zap_proc_raise_take().data_ptr;
     probe.finished = true;
 }
 
@@ -10315,8 +11287,7 @@ fn expectRaiseRecordFollowsMigration() !void {
 }
 
 test "raise state: a record follows its process across a core migration" {
-    if (comptime raiseRecordSurfacePresent()) return expectRaiseRecordFollowsMigration();
-    return error.RaiseRecordNotInProcessState;
+    return expectRaiseRecordFollowsMigration();
 }
 
 // -- K5: recycle --------------------------------------------------------------
@@ -10330,10 +11301,10 @@ const RaiseRecycleProbe = struct {
 fn raiseRecycleAbandoningEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     const probe: *RaiseRecycleProbe = @ptrCast(@alignCast(argument.?));
     probe.record_address = @intFromPtr(contextFromHandle(process).record);
-    probe.pending_on_entry = abi_self.zap_proc_raise_pending();
+    probe.pending_on_entry = zap_proc_raise_pending();
     // Exit with the raise still pending: the stash a process leaves behind
     // must never reach the next incarnation of its record.
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
     probe.finished = true;
 }
 
@@ -10358,8 +11329,7 @@ fn expectRecycledRecordStartsEmpty() !void {
 }
 
 test "raise state: a recycled PCB starts with an empty record" {
-    if (comptime raiseRecordSurfacePresent()) return expectRecycledRecordStartsEmpty();
-    return error.RaiseRecordNotInProcessState;
+    return expectRecycledRecordStartsEmpty();
 }
 
 // -- the blocking-phase publication (P0-01 CP2 `currentRaiseRecord`) ---------
@@ -10428,13 +11398,13 @@ const raise_cell_trace = [_]usize{ 0x1111, 0x2222, 0x3333 };
 fn raiseTraceTakingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     _ = process;
     const probe: *RaiseTraceProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
     probe.outstanding_after_stash = runtime_state.raise_trace_pool.outstandingCount();
     var trace_addresses: ?[*]const usize = null;
-    probe.trace_length = abi_self.zap_proc_raise_trace(&trace_addresses);
+    probe.trace_length = zap_proc_raise_trace(&trace_addresses);
     probe.trace_matches = trace_addresses != null and probe.trace_length == raise_cell_trace.len and
         std.mem.eql(usize, trace_addresses.?[0..probe.trace_length], &raise_cell_trace);
-    _ = abi_self.zap_proc_raise_take();
+    _ = zap_proc_raise_take();
     probe.outstanding_after_take = runtime_state.raise_trace_pool.outstandingCount();
     probe.finished = true;
 }
@@ -10442,7 +11412,7 @@ fn raiseTraceTakingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c
 fn raiseTraceAbandoningEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
     _ = process;
     const probe: *RaiseTraceProbe = @ptrCast(@alignCast(argument.?));
-    abi_self.zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
     probe.outstanding_after_stash = runtime_state.raise_trace_pool.outstandingCount();
     probe.finished = true;
 }
@@ -10470,8 +11440,68 @@ fn expectRaiseTraceReleasedAtTakeAndTeardown() !void {
 }
 
 test "raise transport: the origin trace is released at take and at teardown" {
-    if (comptime raiseRecordSurfacePresent()) return expectRaiseTraceReleasedAtTakeAndTeardown();
-    return error.RaiseRecordNotInProcessState;
+    return expectRaiseTraceReleasedAtTakeAndTeardown();
+}
+
+// -- the trace pool at the edges: an empty capture and exhaustion -------------
+
+const RaiseTraceEdgeProbe = struct {
+    outstanding_after_empty_stash: usize = std.math.maxInt(usize),
+    unavailable_after_empty_stash: bool = true,
+    held_buffer_count: usize = 0,
+    unavailable_while_pending: bool = false,
+    trace_length_while_pending: usize = std.math.maxInt(usize),
+    unavailable_after_take: bool = true,
+    finished: bool = false,
+};
+
+fn raiseTraceEdgeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = process;
+    const probe: *RaiseTraceEdgeProbe = @ptrCast(@alignCast(argument.?));
+    const pool = &runtime_state.raise_trace_pool;
+
+    // A raise whose capture recorded no frames needs no pooled buffer, and its
+    // trace is absent rather than unavailable.
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, 0);
+    probe.outstanding_after_empty_stash = pool.outstandingCount();
+    probe.unavailable_after_empty_stash = zap_proc_raise_trace_unavailable();
+    _ = zap_proc_raise_take();
+
+    // Fault injection: hold every buffer the bounded pool can hand out, so the
+    // next stash finds it exhausted.
+    var held_buffers: [process_module.RaiseTracePool.default_capacity]*process_module.RaiseTraceBuffer = undefined;
+    while (probe.held_buffer_count < held_buffers.len) {
+        held_buffers[probe.held_buffer_count] = pool.acquireWith(&.{}) orelse break;
+        probe.held_buffer_count += 1;
+    }
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, &raise_cell_trace, raise_cell_trace.len);
+    probe.unavailable_while_pending = zap_proc_raise_trace_unavailable();
+    var trace_addresses: ?[*]const usize = null;
+    probe.trace_length_while_pending = zap_proc_raise_trace(&trace_addresses);
+    _ = zap_proc_raise_take();
+    probe.unavailable_after_take = zap_proc_raise_trace_unavailable();
+    for (held_buffers[0..probe.held_buffer_count]) |buffer| pool.release(buffer);
+    probe.finished = true;
+}
+
+test "raise transport: an empty capture takes no trace buffer; an exhausted pool marks the trace unavailable" {
+    // One seeded core: the fault injection holds the shared pool's buffers.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0x0101_0009, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = RaiseTraceEdgeProbe{};
+    try testing.expect(zap_proc_spawn(raiseTraceEdgeEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(@as(usize, 0), probe.outstanding_after_empty_stash);
+    try testing.expect(!probe.unavailable_after_empty_stash);
+    try testing.expectEqual(process_module.RaiseTracePool.default_capacity, probe.held_buffer_count);
+    try testing.expect(probe.unavailable_while_pending);
+    try testing.expectEqual(@as(usize, 0), probe.trace_length_while_pending);
+    try testing.expect(!probe.unavailable_after_take);
+    try testing.expectEqual(@as(usize, 0), runtime_state.raise_trace_pool.outstandingCount());
 }
 
 // -- K6: envelope custody (ABI §10.7 duty) ------------------------------------
@@ -10502,13 +11532,7 @@ fn heldEnvelopeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callcon
     probe.holding = true;
     switch (probe.exit_shape) {
         .self_exit => zap_proc_exit(process),
-        .faulted => {
-            if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) {
-                abi_self.zap_proc_fault_exit(process, raise_cell_fault_reason_term);
-            } else {
-                zap_proc_exit(process);
-            }
-        },
+        .faulted => zap_proc_fault_exit(process, raise_cell_fault_reason_term),
         .killed => {
             const holding: []const u8 = "holding";
             std.debug.assert(zap_proc_send(process, probe.killer_pid_bits, holding.ptr, holding.len) == ZapProcStatus.ok);
@@ -10580,8 +11604,48 @@ fn expectHeldFlightReclaimedOnFault() !void {
 }
 
 test "teardown: an envelope held mid-decode is reclaimed when the process faults (flight hook)" {
-    if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) return expectHeldFlightReclaimedOnFault();
-    return error.FaultExitAbsent;
+    return expectHeldFlightReclaimedOnFault();
+}
+
+/// K6 copied variant: the held envelope carries a COPIED payload, whose ledger
+/// block the teardown frees through the payload seam, not the deinit sweep.
+fn heldEnvelopeCopiedSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldEnvelopeProbe = @ptrCast(@alignCast(argument.?));
+    probe.send_status = zap_proc_send(process, probe.receiver_pid_bits, &retention_payload_bytes, retention_payload_length);
+}
+
+fn expectHeldCopiedEnvelopeFreed(exit_shape: HeldEnvelopeExit) !void {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+
+    var probe = HeldEnvelopeProbe{ .exit_shape = exit_shape };
+    probe.receiver_pid_bits = zap_proc_spawn(heldEnvelopeReceiverEntry, &probe);
+    try testing.expect(probe.receiver_pid_bits != concurrency.Pid.invalid.toBits());
+    if (exit_shape == .killed) {
+        probe.killer_pid_bits = zap_proc_spawn(heldEnvelopeKillerEntry, &probe);
+        try testing.expect(probe.killer_pid_bits != concurrency.Pid.invalid.toBits());
+    }
+    try testing.expect(zap_proc_spawn(heldEnvelopeCopiedSenderEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expect(probe.holding);
+    // Before deinit: the held payload's block went back with the envelope.
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process exits (copied payload)" {
+    try expectHeldCopiedEnvelopeFreed(.self_exit);
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process is killed (copied payload)" {
+    try expectHeldCopiedEnvelopeFreed(.killed);
+}
+
+test "teardown: an envelope held mid-decode is reclaimed when the process faults (copied payload)" {
+    try expectHeldCopiedEnvelopeFreed(.faulted);
 }
 
 /// K6 region variant: the held envelope carries a REGION, so the reclaim runs
@@ -10626,6 +11690,100 @@ test "teardown: an envelope held mid-decode is reclaimed when the process exits 
     try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
 }
 
+// -- K6 ordering (P0-01 CP2 critic B1): reclaimed before DOWN -----------------
+//
+// A monitor that observes `DOWN` must observe a fully dead process: every
+// reference the process held is already released, the held envelope included.
+// Otherwise a monitor woken on another core reads `Blob.live_count()` (or any
+// reclaim-observable state) before the dying core has reclaimed the envelope.
+
+/// The monitor's mailbox, published so the flight reclaim hook (which runs on
+/// the dying process's core) can tell whether `DOWN` was already queued.
+var held_reclaim_order_monitor_mailbox: ?*mailbox_module.Mailbox = null;
+/// Flight reclaims observed by `orderingFlightReclaim`.
+var held_reclaim_order_reclaim_count: std.atomic.Value(usize) = .init(0);
+/// Whether a reclaim ran after `DOWN` reached the monitor's mailbox.
+var held_reclaim_order_down_preceded_reclaim: std.atomic.Value(bool) = .init(false);
+
+fn orderingFlightReclaim(payload_pointer: [*]const u8) callconv(.c) void {
+    _ = payload_pointer;
+    if (held_reclaim_order_monitor_mailbox) |monitor_mailbox| {
+        if (monitor_mailbox.depth() != 0) held_reclaim_order_down_preceded_reclaim.store(true, .release);
+    }
+    _ = held_reclaim_order_reclaim_count.fetchAdd(1, .acq_rel);
+}
+
+const HeldReclaimOrderProbe = struct {
+    exit_shape: HeldEnvelopeExit,
+    send_status: i32 = std.math.minInt(i32),
+    down_kind: i64 = -1,
+    reclaim_count_at_down: usize = std.math.maxInt(usize),
+    finished: bool = false,
+};
+
+/// Pop the flight and end while still holding it (`self_exit` or `faulted`).
+fn heldReclaimOrderVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldReclaimOrderProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    switch (probe.exit_shape) {
+        .self_exit => zap_proc_exit(process),
+        .faulted => zap_proc_fault_exit(process, raise_cell_fault_reason_term),
+        .killed => unreachable,
+    }
+}
+
+fn heldReclaimOrderMonitorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldReclaimOrderProbe = @ptrCast(@alignCast(argument.?));
+    held_reclaim_order_monitor_mailbox = &contextFromHandle(process).record.pcb.mailbox;
+    var monitor_ref: u64 = 0;
+    const victim_bits = zap_proc_spawn_monitor(heldReclaimOrderVictimEntry, probe, &monitor_ref);
+    probe.send_status = zap_proc_send_flight(
+        process,
+        victim_bits,
+        &moved_payload_storage,
+        moved_payload_storage.len,
+        orderingFlightReclaim,
+    );
+    _ = zap_proc_await_signal(process);
+    probe.reclaim_count_at_down = held_reclaim_order_reclaim_count.load(.acquire);
+    probe.down_kind = zap_proc_last_signal_kind(process);
+    held_reclaim_order_monitor_mailbox = null;
+    probe.finished = true;
+}
+
+fn expectHeldEnvelopeReclaimedBeforeDown(exit_shape: HeldEnvelopeExit) !void {
+    // The production pool on two real cores: the monitor and the dying process
+    // may run on different threads, which is where the ordering is observable.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitProductionForTest(.{ .scheduler_count = 2 }));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+    held_reclaim_order_reclaim_count.store(0, .monotonic);
+    held_reclaim_order_down_preceded_reclaim.store(false, .monotonic);
+
+    var probe = HeldReclaimOrderProbe{ .exit_shape = exit_shape };
+    try testing.expect(zap_proc_spawn(heldReclaimOrderMonitorEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expectEqual(@as(i64, 2), probe.down_kind);
+    // The reclaim ran before `DOWN` was queued, so the monitor saw it done.
+    try testing.expect(!held_reclaim_order_down_preceded_reclaim.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), probe.reclaim_count_at_down);
+    try testing.expectEqual(@as(usize, 1), held_reclaim_order_reclaim_count.load(.acquire));
+}
+
+test "teardown: a held envelope is reclaimed before DOWN reaches a monitor on another core (exit)" {
+    try expectHeldEnvelopeReclaimedBeforeDown(.self_exit);
+}
+
+test "teardown: a held envelope is reclaimed before DOWN reaches a monitor on another core (fault)" {
+    try expectHeldEnvelopeReclaimedBeforeDown(.faulted);
+}
+
 // -- K7: the fault exit (CD-05) -----------------------------------------------
 
 const FaultExitProbe = struct {
@@ -10648,7 +11806,7 @@ fn faultingChildEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) v
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     zap_proc_envelope_free(process, envelope);
-    abi_self.zap_proc_fault_exit(process, raise_cell_fault_reason_term);
+    zap_proc_fault_exit(process, raise_cell_fault_reason_term);
 }
 
 fn faultSiblingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
@@ -10712,8 +11870,7 @@ fn expectFaultedProcessExitsAbnormallyAlone() !void {
 }
 
 test "teardown: a faulted process exits abnormally; links and monitors fire once; siblings run" {
-    if (comptime @hasDecl(abi_self, "zap_proc_fault_exit")) return expectFaultedProcessExitsAbnormallyAlone();
-    return error.FaultExitAbsent;
+    return expectFaultedProcessExitsAbnormallyAlone();
 }
 
 // -- K8: the root exit category (T8) ------------------------------------------
@@ -10743,15 +11900,14 @@ fn expectAbnormalRootReportsAbnormalCategory() !void {
     // A root that returns normally reports the normal category.
     const normal_root_bits = zap_proc_spawn(immediateExitEntry, null);
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(normal_root_bits));
-    try testing.expectEqual(abi_self.ZapRootExitCategory.normal, abi_self.zap_proc_root_exit_category());
+    try testing.expectEqual(ZapRootExitCategory.normal, zap_proc_root_exit_category());
 
     // A root killed by a linked child's abnormal exit reports abnormal.
     const killed_root_bits = zap_proc_spawn(signalKilledRootEntry, null);
     try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(killed_root_bits));
-    try testing.expectEqual(abi_self.ZapRootExitCategory.abnormal, abi_self.zap_proc_root_exit_category());
+    try testing.expectEqual(ZapRootExitCategory.abnormal, zap_proc_root_exit_category());
 }
 
 test "root: an abnormally ended root yields a non-zero image status" {
-    if (comptime @hasDecl(abi_self, "zap_proc_root_exit_category")) return expectAbnormalRootReportsAbnormalCategory();
-    return error.RootExitCategoryNotSurfaced;
+    return expectAbnormalRootReportsAbnormalCategory();
 }

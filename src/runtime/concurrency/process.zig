@@ -589,25 +589,36 @@ pub const RaiseTracePool = struct {
     }
 };
 
+/// The origin trace a raise record holds.
+pub const RaiseTrace = union(enum) {
+    /// The raise site captured no frames, so the raise has no trace (and no
+    /// report section).
+    absent,
+    /// The captured frames, copied into a pooled buffer.
+    buffered: *RaiseTraceBuffer,
+    /// Frames were captured but the bounded pool had no buffer for them. The
+    /// report says the trace is unavailable instead of omitting it silently.
+    unavailable,
+};
+
 /// One process's raise record (see the section comment above).
 pub const RaiseRecord = struct {
     box: RaisedBox,
     origin: RaiseOrigin,
-    /// The origin trace, when the stash got a pooled buffer.
-    trace: ?*RaiseTraceBuffer,
+    trace: RaiseTrace,
     pending: bool,
 
     /// The record of a process with no raise in flight.
     pub const empty: RaiseRecord = .{
         .box = .none,
         .origin = .none,
-        .trace = null,
+        .trace = .absent,
         .pending = false,
     };
 
     /// Record a raise. The record must be empty: a second pending raise is a
     /// kernel invariant fault, never an overwrite.
-    pub fn stash(record: *RaiseRecord, box: RaisedBox, origin: RaiseOrigin, trace: ?*RaiseTraceBuffer) void {
+    pub fn stash(record: *RaiseRecord, box: RaisedBox, origin: RaiseOrigin, trace: RaiseTrace) void {
         if (record.pending) {
             @branchHint(.cold);
             @panic(raise_record_stash_occupied_panic_message);
@@ -643,21 +654,30 @@ pub const RaiseRecord = struct {
     }
 
     /// The pending raise's origin trace; empty when no raise is pending or the
-    /// stash got no buffer.
+    /// raise has no buffered trace.
     pub fn traceView(record: *const RaiseRecord) []const usize {
         if (!record.pending) return &.{};
-        const buffer = record.trace orelse return &.{};
-        return buffer.view();
+        return switch (record.trace) {
+            .buffered => |buffer| buffer.view(),
+            .absent, .unavailable => &.{},
+        };
+    }
+
+    /// Whether the pending raise captured an origin trace that the exhausted
+    /// pool could not keep. False when no raise is pending.
+    pub fn traceUnavailable(record: *const RaiseRecord) bool {
+        return record.pending and record.trace == .unavailable;
     }
 
     /// Empty the record, returning its trace buffer to `trace_pool`. The take
     /// path and process teardown both end here; a box still held at teardown
     /// is reclaimed with the process's heap.
     pub fn discard(record: *RaiseRecord, trace_pool: ?*RaiseTracePool) void {
-        if (record.trace) |buffer| {
+        switch (record.trace) {
             // A trace buffer only ever comes from a pool, so a record holding
             // one always has a pool to return it to.
-            trace_pool.?.release(buffer);
+            .buffered => |buffer| trace_pool.?.release(buffer),
+            .absent, .unavailable => {},
         }
         record.* = .empty;
     }

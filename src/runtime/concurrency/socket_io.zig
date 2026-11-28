@@ -120,6 +120,13 @@ pub const Reason = enum(i32) {
     /// time. Produced by `tlsServerConfigCreate` and by the fork server's
     /// `TlsConfigInvalid`.
     tls_config_invalid = 17,
+    /// A `recv`/`send` ran on an ACCEPTED TLS server connection whose server
+    /// handshake has not completed yet (`SocketKind.tls_server_pending`, the
+    /// socket `Tls.transport_accept` returns): no application byte crosses a
+    /// TLS server connection before its session exists, so the bridge refuses
+    /// the operation outright instead of reading or writing the raw fd.
+    /// Complete the connection with `Tls.handshake` first.
+    tls_handshake_pending = 18,
     other = 99,
 };
 
@@ -1256,6 +1263,17 @@ fn monotonicMillis() i64 {
 /// `checkedBacklog` (MED-4), applied to the deadline arithmetic.
 fn checkedDeadline(now_ms: i64, timeout_ms: i64) i64 {
     return now_ms +| timeout_ms;
+}
+
+/// The ABSOLUTE monotonic deadline (ms) a RELATIVE `timeout_ms` budget ends
+/// at, read off the clock now — or `0`, "no deadline", when `timeout_ms <= 0`
+/// (the socket layer's `0` = no deadline convention). The one conversion every
+/// deadline-carrying adapter uses (`SocketStream.init`/`rearm`), and the form
+/// a pending TLS server connection stores at its accept so its handshake runs
+/// against the instant fixed then, wherever and whenever it runs
+/// (`tlsServerHandshake`). Saturates rather than overflowing (`checkedDeadline`).
+pub fn absoluteDeadline(timeout_ms: i64) i64 {
+    return if (timeout_ms > 0) checkedDeadline(monotonicMillis(), timeout_ms) else 0;
 }
 
 /// The outcome of a `recv`: a stable, gate-crossing status, the buffer the
@@ -2928,7 +2946,7 @@ pub const SocketStream = struct {
     ) SocketStream {
         return .{
             .handle = handle,
-            .deadline_ms = if (timeout_ms > 0) checkedDeadline(monotonicMillis(), timeout_ms) else 0,
+            .deadline_ms = absoluteDeadline(timeout_ms),
             .kill_flag = kill_flag,
             .reader_interface = .{
                 .buffer = read_buffer,
@@ -2971,7 +2989,17 @@ pub const SocketStream = struct {
     /// lets the caller distinguish a TRANSPORT failure (reason set by the
     /// vtable) from a TLS record-layer failure (reason left `.ok`).
     pub fn rearm(self: *SocketStream, timeout_ms: i64, kill_flag: ?*std.atomic.Value(bool)) void {
-        self.deadline_ms = if (timeout_ms > 0) checkedDeadline(monotonicMillis(), timeout_ms) else 0;
+        self.rearmUntil(absoluteDeadline(timeout_ms), kill_flag);
+    }
+
+    /// `rearm` with the deadline given as an ABSOLUTE monotonic instant (ms;
+    /// `0` = none) instead of a budget from now — for an operation whose
+    /// deadline was fixed earlier: a pending TLS server connection's handshake
+    /// runs against the instant set when it was accepted, so a deadline that
+    /// has already passed fails the first read or write at once rather than
+    /// granting a fresh budget.
+    pub fn rearmUntil(self: *SocketStream, deadline_ms: i64, kill_flag: ?*std.atomic.Value(bool)) void {
+        self.deadline_ms = deadline_ms;
         self.kill_flag = kill_flag;
         self.read_reason = .ok;
         self.write_reason = .ok;
@@ -3976,19 +4004,23 @@ pub fn tlsFreeSession(session_opaque: *anyopaque) void {
 }
 
 // ---------------------------------------------------------------------------
-// TLS SERVER surface (Phase S5) — the per-listener certificate/key store and
-// the server-handshake trampoline. Mirrors the client path with the roles
-// swapped: a listener carries a `TlsServerConfig` (its long-lived cert chain +
+// TLS SERVER surface (Phase S5) — the shared certificate/key store and the
+// server-handshake trampoline. Mirrors the client path with the roles
+// swapped: a listener holds a `TlsServerConfig` (its long-lived cert chain +
 // private key + ALPN list, parsed ONCE at listen time); each accepted
-// connection runs `tls.Server.init` over the SAME poll-quantum adapter as the
-// client, offloaded under the SAME single-absolute-deadline + per-quantum
-// kill-flag discipline, then attaches the established `.server` session to the
-// accepted handle.
+// connection takes its own reference to that same config and runs
+// `tls.Server.init` over the SAME poll-quantum adapter as the client — in the
+// connection's own process, offloaded under the SAME single-absolute-deadline
+// + per-quantum kill-flag discipline — then binds the established `.server`
+// session to its handle and drops the reference.
 //
-// SECURITY: the long-lived private key lives ONLY in the per-listener
+// SECURITY: the long-lived private key lives ONLY in the shared
 // `TlsServerConfig` and is NEVER copied into a session — a `TlsSession` holds
-// only the ephemeral/derived secrets (scrubbed by `zeroizeSecrets`). The config
-// itself scrubs the private key on free.
+// only the ephemeral/derived secrets (scrubbed by `zeroizeSecrets`). The
+// config is reference counted (`tlsServerConfigRetain`/`Release`, the rustls
+// `Arc<ServerConfig>` shape) and scrubs the private key when its LAST
+// reference drops — never while a listener or a pending connection still
+// holds one, and never later than the last of them.
 // ---------------------------------------------------------------------------
 
 /// Classify a `tls.Server.InitError` into a stable, gate-crossing `Reason`
@@ -4018,19 +4050,30 @@ pub fn mapTlsServerInitError(err: tls.Server.InitError) Reason {
     };
 }
 
-/// A single-cert TLS server's per-listener configuration: the certificate chain
-/// (leaf first) + the leaf private key + the ALPN preference list, parsed ONCE
-/// at `Tls.listen` time and stored addressable from the accept path (bound to
-/// the listener slot's opaque `tls_state`, `SocketKind.tls_listener`). Heap-box,
-/// referenced only through the erased pointer; the socket domain treats it as
-/// opaque exactly like a `TlsSession`, and every listener-close path frees it
-/// through `tlsFreeServerConfig`.
+/// A single-cert TLS server's configuration: the certificate chain (leaf
+/// first) + the leaf private key + the ALPN preference list, parsed ONCE at
+/// `Tls.listen` time (or once per `Tls.upgrade_server`). Heap-box, referenced
+/// only through the erased pointer; the socket domain treats it as opaque
+/// exactly like a `TlsSession`.
+///
+/// SHARED, IMMUTABLE, REFERENCE COUNTED (the rustls `Arc<ServerConfig>`
+/// shape): after construction nothing writes any field but `reference_count`,
+/// so any number of server handshakes may read it at once, on any threads.
+/// Every holder owns exactly one reference — the listener slot
+/// (`SocketKind.tls_listener`), each accepted connection still waiting for its
+/// handshake (`SocketKind.tls_server_pending`), or the one-shot STARTTLS
+/// upgrade — and drops it exactly once through `tlsServerConfigRelease`, on
+/// whichever path ends that holder. The LAST release scrubs and frees the
+/// config, so closing a listener while a connection it accepted is mid-
+/// handshake (on a blocking-pool thread, in another process) leaves the
+/// config alive for that handshake, and the key is scrubbed the moment the
+/// final handshake no longer needs it.
 ///
 /// SECURITY: `private_key` is the LONG-LIVED secret. It is held ONLY here and
 /// NEVER copied into a per-connection `TlsSession` (`tls.Server.init` reads it
 /// to sign the CertificateVerify in place and emits only the signature bytes;
 /// the session keeps only the ephemeral/derived traffic secrets). It is scrubbed
-/// on free.
+/// when the last reference drops.
 pub const TlsServerConfig = struct {
     /// Concatenated DER bytes of the certificate chain (leaf first). Owned; the
     /// `cert_chain` `Certificate`s index INTO this buffer.
@@ -4050,12 +4093,17 @@ pub const TlsServerConfig = struct {
     alpn_protocols: [][]const u8,
     /// The allocator the box + all owned slices came from.
     allocator: std.mem.Allocator,
+    /// How many holders still own a reference (starts at `1`, the creator's).
+    /// Incremented by `tlsServerConfigRetain`, decremented by
+    /// `tlsServerConfigRelease`; the release that takes it to zero runs
+    /// `deinit`. The only field written after construction.
+    reference_count: std.atomic.Value(u32),
 
     /// Scrub the private key (`secureZero`) then FREE the box + every owned
-    /// slice. Called on EVERY listener-close path so the long-lived key never
-    /// survives in freed pages and nothing leaks. Called exactly once per config
-    /// (the listener fd is closed exactly once).
-    pub fn deinit(config: *TlsServerConfig) void {
+    /// slice, so the long-lived key never survives in freed pages and nothing
+    /// leaks. Runs exactly once per config: from the release that drops the
+    /// LAST reference (`tlsServerConfigRelease`), never directly.
+    fn deinit(config: *TlsServerConfig) void {
         std.crypto.secureZero(u8, std.mem.asBytes(&config.private_key));
         const allocator = config.allocator;
         allocator.free(config.cert_bytes);
@@ -4306,25 +4354,67 @@ fn buildServerConfig(
         .alpn_storage = alpn.storage,
         .alpn_protocols = alpn.protocols,
         .allocator = allocator,
+        .reference_count = .init(1),
     };
+    _ = tls_server_config_live_total.fetchAdd(1, .monotonic);
     return config;
 }
 
-/// SECURITY: scrub the private key + free a `TlsServerConfig` on ANY
-/// listener-close path (explicit close, kill/crash sweep, handoff-undo). The
-/// listener-slot twin of `tlsFreeSession`; the socket domain hands the opaque
-/// config pointer back on close (`SocketKind.tls_listener`), and the bridge
-/// routes it here so the long-lived key is scrubbed exactly once.
-pub fn tlsFreeServerConfig(config_opaque: *anyopaque) void {
+/// How many `TlsServerConfig`s are alive in this runtime — built and not yet
+/// released by their last holder. Each one holds a private key, so this is the
+/// private-key leak oracle: it returns to its baseline exactly when every
+/// listener has closed and every connection it accepted has finished its
+/// handshake or closed (`tlsServerConfigLiveCount`).
+var tls_server_config_live_total: std.atomic.Value(i64) = .init(0);
+
+/// The number of `TlsServerConfig`s currently alive (see
+/// `tls_server_config_live_total`) — the `Tls.server_config_live_count`
+/// observability surface.
+pub fn tlsServerConfigLiveCount() i64 {
+    return tls_server_config_live_total.load(.acquire);
+}
+
+/// Take one more reference to a live `TlsServerConfig` for a new holder — an
+/// accepted connection that will run its server handshake later, possibly in
+/// another process on another thread. The caller must already hold a reference
+/// (the listener's), so the count cannot be zero here; the new holder must
+/// drop its reference exactly once through `tlsServerConfigRelease`. A plain
+/// `.monotonic` increment suffices: the config is immutable after
+/// construction, and the reference being copied already orders every read of
+/// it after its construction.
+pub fn tlsServerConfigRetain(config_opaque: *anyopaque) void {
     const config: *TlsServerConfig = @ptrCast(@alignCast(config_opaque));
+    const previous_count = config.reference_count.fetchAdd(1, .monotonic);
+    std.debug.assert(previous_count > 0);
+}
+
+/// SECURITY: drop one reference to a `TlsServerConfig`; the release that drops
+/// the LAST one scrubs the private key and frees the config. Every holder calls
+/// it exactly once, on whichever path ends it: a listener's close (explicit
+/// close, kill/crash sweep, handoff undo), a pending connection's close or its
+/// completed handshake, or the end of a one-shot STARTTLS upgrade. `.acq_rel`
+/// makes every holder's reads of the config happen before the free: each
+/// release publishes its holder's reads, and the final one acquires them all.
+pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
+    const config: *TlsServerConfig = @ptrCast(@alignCast(config_opaque));
+    const previous_count = config.reference_count.fetchSub(1, .acq_rel);
+    std.debug.assert(previous_count > 0);
+    if (previous_count != 1) return;
     config.deinit();
+    _ = tls_server_config_live_total.fetchSub(1, .release);
 }
 
 /// Run the SYNCHRONOUS TLS SERVER handshake over `session_opaque`'s adapter
 /// using `config_opaque`'s certificate chain + private key + ALPN list, bounded
-/// by ONE absolute deadline (`timeout_ms`, re-armed here) and the owning
+/// by ONE ABSOLUTE deadline (`deadline_ms`, a monotonic instant from
+/// `absoluteDeadline`; `0` = none) across every round trip, and by the owning
 /// process's `kill_flag` — a slowloris handshake times out and stays killable
-/// (§8 DoS), exactly like the client path. On success the session's `.server`
+/// (§8 DoS), exactly like the client path. The deadline is absolute because a
+/// pending connection's was fixed when it was ACCEPTED: one that has already
+/// passed fails at the first read instead of being granted a fresh budget. The
+/// caller holds a reference to the config for the whole call (the pending
+/// connection's, or the one-shot upgrade's), so it outlives the handshake even
+/// if the listener closes meanwhile. On success the session's `.server`
 /// arm is populated, `handshake_complete` is set, and `.ok` is returned. On
 /// failure returns a mapped `Reason`: a transport timeout/kill → the stashed
 /// transport reason; no usable cert/sig for the client → `tls_no_matching_cert`;
@@ -4342,12 +4432,12 @@ pub fn tlsFreeServerConfig(config_opaque: *anyopaque) void {
 pub fn tlsServerHandshake(
     session_opaque: *anyopaque,
     config_opaque: *anyopaque,
-    timeout_ms: i64,
+    deadline_ms: i64,
     kill_flag: ?*std.atomic.Value(bool),
 ) Reason {
     const session: *TlsSession = @ptrCast(@alignCast(session_opaque));
     const config: *TlsServerConfig = @ptrCast(@alignCast(config_opaque));
-    session.stream.rearm(timeout_ms, kill_flag);
+    session.stream.rearmUntil(deadline_ms, kill_flag);
 
     var entropy: [tls.Server.Options.entropy_len]u8 = undefined;
     // Scrub the entropy no matter how we exit — it seeds the ServerHello random,
@@ -4422,7 +4512,8 @@ fn countOpenFds() usize {
 // UNRELATED EC key that does NOT match the cert (the mismatch negative). These
 // are the exact bytes of `test/fixtures/tls/ec_cert.pem` / `ec_key.pem` /
 // `ec_key_other.pem`, embedded so the config parser is proven with no file I/O.
-const test_ec_cert_pem =
+// The cert + key are `pub` for `abi.zig`'s TLS server kernel cells.
+pub const test_ec_cert_pem =
     \\-----BEGIN CERTIFICATE-----
     \\MIIBmjCCAT+gAwIBAgIUMMaoyKUPtk7DddXMceDO4Ct8JHkwCgYIKoZIzj0EAwIw
     \\FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDcxODE5Mjc0MFoXDTM2MDcxNTE5
@@ -4435,7 +4526,7 @@ const test_ec_cert_pem =
     \\kxKtmLXPi6qM6KTlgO9hDglv/Qhl4YFCte+fZJAM
     \\-----END CERTIFICATE-----
 ;
-const test_ec_key_pem =
+pub const test_ec_key_pem =
     \\-----BEGIN EC PRIVATE KEY-----
     \\MHcCAQEEILFOeSNPKzUGGtZB1xBhwiKdj5ofWZ8eqpouy+3I/h60oAoGCCqGSM49
     \\AwEHoUQDQgAEB2lsyvra4RAWZq/DqY2o0mxFVhRTYqCNHQepl87hKcH+FvAKtYvM
@@ -4462,7 +4553,7 @@ test "socket_io: tlsServerConfigCreateAlloc parses a valid ECDSA cert+key+ALPN a
     try testing.expectEqualStrings("h2", config.alpn_protocols[0]);
     try testing.expectEqualStrings("http/1.1", config.alpn_protocols[1]);
     // The testing allocator asserts no leak across the scrub-and-free.
-    tlsFreeServerConfig(@ptrCast(config));
+    tlsServerConfigRelease(@ptrCast(config));
 }
 
 test "socket_io: tlsServerConfigCreateAlloc accepts an empty ALPN list (no ALPN)" {
@@ -4470,7 +4561,7 @@ test "socket_io: tlsServerConfigCreateAlloc accepts an empty ALPN list (no ALPN)
     try testing.expectEqual(Reason.ok, outcome.reason);
     const config: *TlsServerConfig = @ptrCast(@alignCast(outcome.config.?));
     try testing.expectEqual(@as(usize, 0), config.alpn_protocols.len);
-    tlsFreeServerConfig(@ptrCast(config));
+    tlsServerConfigRelease(@ptrCast(config));
 }
 
 test "socket_io: tlsServerConfigCreateAlloc rejects a malformed cert PEM with tls_config_invalid, no config, leak-exact" {
@@ -4489,6 +4580,56 @@ test "socket_io: tlsServerConfigCreateAlloc rejects a key that does not match th
     const outcome = tlsServerConfigCreateAlloc(testing.allocator, test_ec_cert_pem, test_ec_key_other_pem, "");
     try testing.expectEqual(Reason.tls_config_invalid, outcome.reason);
     try testing.expectEqual(@as(?*anyopaque, null), outcome.config);
+}
+
+test "socket_io: a TlsServerConfig is shared by reference count — each holder releases once, and only the LAST release scrubs and frees it, leak-exact" {
+    const live_before = tlsServerConfigLiveCount();
+    const outcome = tlsServerConfigCreateAlloc(testing.allocator, test_ec_cert_pem, test_ec_key_pem, "h2");
+    try testing.expectEqual(Reason.ok, outcome.reason);
+    const config = outcome.config.?;
+    const typed_config: *TlsServerConfig = @ptrCast(@alignCast(config));
+    // Created holding ONE reference (its creator's: a listener, or a one-shot
+    // STARTTLS upgrade), and counted live once.
+    try testing.expectEqual(@as(u32, 1), typed_config.reference_count.load(.acquire));
+    try testing.expectEqual(live_before + 1, tlsServerConfigLiveCount());
+
+    // Two accepted connections still waiting for their handshakes each take a
+    // reference.
+    tlsServerConfigRetain(config);
+    tlsServerConfigRetain(config);
+    try testing.expectEqual(@as(u32, 3), typed_config.reference_count.load(.acquire));
+
+    // The listener closes, and one connection finishes: the config — chain,
+    // ALPN list and private key — stays intact for the last holder.
+    tlsServerConfigRelease(config);
+    tlsServerConfigRelease(config);
+    try testing.expectEqual(@as(u32, 1), typed_config.reference_count.load(.acquire));
+    try testing.expectEqual(live_before + 1, tlsServerConfigLiveCount());
+    _ = try typed_config.cert_chain[0].parse();
+    try testing.expectEqualStrings("h2", typed_config.alpn_protocols[0]);
+
+    // The LAST release scrubs and frees it; the testing allocator asserts no
+    // leak and no double free.
+    tlsServerConfigRelease(config);
+    try testing.expectEqual(live_before, tlsServerConfigLiveCount());
+}
+
+test "socket_io: TlsServerConfig releases racing on separate threads free it exactly once" {
+    const live_before = tlsServerConfigLiveCount();
+    const outcome = tlsServerConfigCreateAlloc(testing.allocator, test_ec_cert_pem, test_ec_key_pem, "");
+    try testing.expectEqual(Reason.ok, outcome.reason);
+    const config = outcome.config.?;
+    // Eight holders (the creator plus seven retains), each releasing on its
+    // own thread at once, as a listener's acceptor and its connections' pool
+    // threads may.
+    const holder_count = 8;
+    var retained: usize = 1;
+    while (retained < holder_count) : (retained += 1) tlsServerConfigRetain(config);
+    var releasers: [holder_count]std.Thread = undefined;
+    for (&releasers) |*releaser| releaser.* = try std.Thread.spawn(.{}, tlsServerConfigRelease, .{config});
+    for (releasers) |releaser| releaser.join();
+    // Freed once (the testing allocator flags a double free or a leak).
+    try testing.expectEqual(live_before, tlsServerConfigLiveCount());
 }
 
 // ---------------------------------------------------------------------------
@@ -4748,7 +4889,7 @@ test "socket_io: P0-17 chain entries carry exactly their own DER bytes (suffix r
     const entry1 = config.cert_chain[1].buffer[config.cert_chain[1].index..];
     try testing.expectEqual(@as(usize, 1000), entry1.len);
     try testing.expectEqual(@as(u8, 0x30), entry1[0]);
-    tlsFreeServerConfig(@ptrCast(config));
+    tlsServerConfigRelease(@ptrCast(config));
 }
 
 test "socket_io: P0-17 chain-count cap: 17 entries rejected, 16 admitted, leak-exact" {
@@ -4764,7 +4905,7 @@ test "socket_io: P0-17 chain-count cap: 17 entries rejected, 16 admitted, leak-e
     defer gpa.free(at_pem);
     const at = tlsServerConfigCreateAlloc(gpa, at_pem, test_rsa4096_key_pem, "");
     try testing.expectEqual(Reason.ok, at.reason);
-    tlsFreeServerConfig(at.config.?);
+    tlsServerConfigRelease(at.config.?);
 }
 
 test "socket_io: P0-17 total-chain-size cap: an over-cap PEM is rejected, leak-exact" {
@@ -4790,7 +4931,7 @@ test "socket_io: P0-17 ALPN entry wider than 255 bytes is rejected; 255 admitted
     const max_ok = [_]u8{'b'} ** 255;
     const at_wide = tlsServerConfigCreateAlloc(gpa, test_rsa4096_cert_pem, test_rsa4096_key_pem, &max_ok);
     try testing.expectEqual(Reason.ok, at_wide.reason);
-    tlsFreeServerConfig(at_wide.config.?);
+    tlsServerConfigRelease(at_wide.config.?);
     // 17 one-byte entries: over the count cap.
     var wire17 = std.ArrayList(u8).empty;
     defer wire17.deinit(gpa);
@@ -4810,7 +4951,7 @@ test "socket_io: P0-17 ALPN entry wider than 255 bytes is rejected; 255 admitted
     }
     const at_count = tlsServerConfigCreateAlloc(gpa, test_rsa4096_cert_pem, test_rsa4096_key_pem, wire16.items);
     try testing.expectEqual(Reason.ok, at_count.reason);
-    tlsFreeServerConfig(at_count.config.?);
+    tlsServerConfigRelease(at_count.config.?);
 }
 
 test "socket_io: P0-17 admission: an exact-fit RSA-4096 chain (worst flight == 65536) is admitted, leak-exact" {
@@ -4824,7 +4965,7 @@ test "socket_io: P0-17 admission: an exact-fit RSA-4096 chain (worst flight == 6
     defer gpa.free(pem);
     const outcome = tlsServerConfigCreateAlloc(gpa, pem, test_rsa4096_key_pem, "");
     try testing.expectEqual(Reason.ok, outcome.reason);
-    tlsFreeServerConfig(outcome.config.?);
+    tlsServerConfigRelease(outcome.config.?);
 }
 
 test "socket_io: P0-17 admission: one byte over capacity rejects with tls_config_invalid, null config, leak-exact" {
@@ -4862,7 +5003,7 @@ test "socket_io/tls: SERVER handshake completes against an in-process insecure c
     const config_outcome = tlsServerConfigCreateAlloc(testing.allocator, test_ec_cert_pem, test_ec_key_pem, "");
     try testing.expectEqual(Reason.ok, config_outcome.reason);
     const config = config_outcome.config.?;
-    defer tlsFreeServerConfig(config);
+    defer tlsServerConfigRelease(config);
 
     const server_session = try TlsSession.create(testing.allocator, pair.a, 5000, null);
     defer server_session.deinit();
@@ -4879,7 +5020,7 @@ test "socket_io/tls: SERVER handshake completes against an in-process insecure c
         config: *anyopaque,
         reason: Reason = .other,
         fn run(ctx: *@This()) void {
-            ctx.reason = tlsServerHandshake(ctx.session, ctx.config, 5000, null);
+            ctx.reason = tlsServerHandshake(ctx.session, ctx.config, absoluteDeadline(5000), null);
         }
     };
     const ClientCtx = struct {
@@ -4920,6 +5061,46 @@ test "socket_io/tls: SERVER handshake completes against an in-process insecure c
     defer testing.allocator.free(client_recv.buffer);
     try testing.expectEqual(recv_status_chunk, client_recv.status);
     try testing.expectEqualStrings(message, client_recv.buffer[0..client_recv.bytes_filled]);
+}
+
+test "socket_io/tls: tlsServerHandshake runs under an ABSOLUTE deadline — one already past fails timed_out at once, even with the client's bytes waiting" {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
+    const pair = try testSocketpairNonblocking();
+    defer closeFd(pair.a);
+    defer closeFd(pair.b);
+
+    const config_outcome = tlsServerConfigCreateAlloc(testing.allocator, test_ec_cert_pem, test_ec_key_pem, "");
+    try testing.expectEqual(Reason.ok, config_outcome.reason);
+    const config = config_outcome.config.?;
+    defer tlsServerConfigRelease(config);
+
+    // Bytes already wait on the server's end, so a read could succeed at once:
+    // only the deadline can fail the handshake's first read.
+    const waiting_bytes = "\x16\x03\x01\x00\x04abcd";
+    const sent = std.posix.system.send(fdFromBits(pair.b), waiting_bytes.ptr, waiting_bytes.len, 0);
+    try testing.expectEqual(@as(usize, waiting_bytes.len), @as(usize, @intCast(sent)));
+
+    const session = try TlsSession.create(testing.allocator, pair.a, 0, null);
+    defer session.deinit();
+
+    // A pending connection's deadline was fixed at its accept; one that has
+    // already passed must fail the handshake immediately, never re-arm a fresh
+    // budget from "now".
+    const passed_deadline_ms = monotonicMillis() - 1;
+    const started_ms = monotonicMillis();
+    try testing.expectEqual(Reason.timed_out, tlsServerHandshake(session, config, passed_deadline_ms, null));
+    try testing.expect(monotonicMillis() - started_ms < poll_quantum_ms);
+    try testing.expect(!session.handshake_complete);
+}
+
+test "socket_io: absoluteDeadline turns a relative budget into the absolute instant the handshake and stream deadlines use (non-positive = none, saturating)" {
+    try testing.expectEqual(@as(i64, 0), absoluteDeadline(0));
+    try testing.expectEqual(@as(i64, 0), absoluteDeadline(-5));
+    const before_ms = monotonicMillis();
+    const deadline_ms = absoluteDeadline(250);
+    try testing.expect(deadline_ms >= before_ms + 250);
+    try testing.expect(deadline_ms <= monotonicMillis() + 250);
+    try testing.expectEqual(std.math.maxInt(i64), absoluteDeadline(std.math.maxInt(i64)));
 }
 
 test "socket_io: a fresh TlsSession is .unestablished and frees leak-exact without a handshake" {
@@ -4970,6 +5151,9 @@ test "socket_io: Reason integer values are the pinned ABI contract mirrored by l
     // `:tls_config_invalid`).
     try testing.expectEqual(@as(i32, 16), @intFromEnum(Reason.tls_no_matching_cert));
     try testing.expectEqual(@as(i32, 17), @intFromEnum(Reason.tls_config_invalid));
+    // The pending TLS server connection: APPEND-ONLY, same lockstep contract
+    // (`18 -> :tls_handshake_pending`).
+    try testing.expectEqual(@as(i32, 18), @intFromEnum(Reason.tls_handshake_pending));
     try testing.expectEqual(@as(i32, 99), @intFromEnum(Reason.other));
 }
 

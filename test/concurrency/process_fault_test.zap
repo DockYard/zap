@@ -2,7 +2,7 @@
   P0-01 CP1a cells P5, P6 and P10 (spec section 7.4, CD-05 folded into
   P0-01): a classified fault in a child process ends ONLY that process.
 
-  A failed `case` match, an explicit `panic` and a receive kind fault are
+  A failed `case` match, an explicit `panic` and a receive kind or shape fault are
   classified faults (assumed decision Q1: they are not rescuable). In a
   non-root process each one renders its report and then exits the process
   abnormally with the fault's kind atom as the reason, through the same
@@ -99,6 +99,64 @@ pub struct Concurrency.ProcessFaultTest {
       # reclaimed the flight through the PCB's envelope custody, exactly once.
       assert(Blob.live_count() == base)
     }
+
+    test("a copied payload that does not decode as the receive type ends only the child") {
+      child = Process.spawn(&Concurrency.ProcessFaultTest.list_receiver_entry/0)
+      _channel = Process.send(child, Process.self())
+      _ready = receive Atom { :ready -> :ready }
+      _ref = Process.monitor(child)
+
+      # An `i64` reaches a `[i64]` receive through a retyped pid: eight
+      # copied bytes that are not a serialized list.
+      _sent = Process.send((Pid.of(child.raw) :: Pid(i64)), 7)
+
+      reason = Process.await_signal()
+      assert(reason == :runtime_error)
+      assert(Process.last_signal_kind() == 2)
+      assert(Process.last_signal_from().raw == child.raw)
+    }
+
+    test("a moved region whose cell header does not match the receive layout ends only the child") {
+      child = Process.spawn(&Concurrency.ProcessFaultTest.list_receiver_entry/0)
+      _channel = Process.send(child, Process.self())
+      _ready = receive Atom { :ready -> :ready }
+      _ref = Process.monitor(child)
+
+      # A `[i32]` of 2000 elements (8000 bytes, above the 4 KiB slab
+      # ceiling, so page-backed) moves as a region and reaches the child's
+      # `[i64]` receive through a retyped pid in the same relocation domain:
+      # the cell's header does not reproduce the region's length under the
+      # `[i64]` layout.
+      narrow = List.new_filled(2000, 7 :: i32)
+      moves_before = RuntimeInfo.region_move_send_count()
+      adopts_before = RuntimeInfo.region_move_adopt_count()
+      _sent = Process.send_move((Pid.of(child.raw) :: Pid([i32])), narrow)
+      assert(RuntimeInfo.region_move_send_count() == moves_before + 1)
+
+      reason = Process.await_signal()
+      assert(reason == :runtime_error)
+      assert(Process.last_signal_kind() == 2)
+      assert(Process.last_signal_from().raw == child.raw)
+      # The fault came before the adopt: the child never linked the region
+      # into its heap (the teardown reclaimed it through its witness).
+      assert(RuntimeInfo.region_move_adopt_count() == adopts_before)
+    }
+
+    test("a receive_raw whose payload size differs from the receive type ends only the child") {
+      child = Process.spawn(&Concurrency.ProcessFaultTest.raw_integer_receiver_entry/0)
+      _channel = Process.send(child, Process.self())
+      _ready = receive Atom { :ready -> :ready }
+      _ref = Process.monitor(child)
+
+      # An `Atom` (four bytes) reaches an `i64` raw receive through a
+      # retyped pid.
+      _sent = Process.send((Pid.of(child.raw) :: Pid(Atom)), :not_an_integer)
+
+      reason = Process.await_signal()
+      assert(reason == :runtime_error)
+      assert(Process.last_signal_kind() == 2)
+      assert(Process.last_signal_from().raw == child.raw)
+    }
   }
 
   @doc = """
@@ -151,6 +209,20 @@ pub struct Concurrency.ProcessFaultTest {
     }
     _after = Process.send(parent, :continued_after_kind_fault)
     _length = List.length(received)
+    nil
+  }
+
+  @doc = """
+    Child for the raw receive size fault: take the parent's pid, report
+    ready, then raw-receive an `i64` (the parent sends an `Atom` instead).
+    """
+
+  pub fn raw_integer_receiver_entry() -> Nil {
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
+    _ready = Process.send(parent, :ready)
+    value = Process.receive_raw(i64)
+    _after = Process.send(parent, :continued_after_size_fault)
+    _successor = value + 1
     nil
   }
 

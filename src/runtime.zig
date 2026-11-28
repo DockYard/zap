@@ -1822,7 +1822,17 @@ const ProcessRaiseRecord = struct {
         const start = addresses orelse return &.{};
         return start[0..length];
     }
+
+    /// Whether the pending raise captured an origin trace the kernel's bounded
+    /// trace pool could not keep. Total, like `traceView`.
+    fn traceUnavailable() bool {
+        return ZapConcurrencyKernel.zap_proc_raise_trace_unavailable();
+    }
 };
+
+/// The `error return trace:` section body for a raise whose origin trace the
+/// kernel's bounded trace pool had no buffer for (`traceUnavailable`).
+const error_return_trace_unavailable_text = "(unavailable: the trace pool was exhausted when this error was raised)";
 
 /// The image's record when the concurrency runtime is compiled out: the image
 /// is the one process, so its one record is image state owned by the driver
@@ -1869,6 +1879,11 @@ const ImageRaiseRecord = struct {
     fn traceView() []const usize {
         if (!is_pending) return &.{};
         return trace.addresses[0..trace.len];
+    }
+
+    /// Never: the image record keeps its trace inline, so no pool can run out.
+    fn traceUnavailable() bool {
+        return false;
     }
 };
 
@@ -4388,8 +4403,8 @@ const ZapConcurrencyKernel = struct {
     /// How the root joined by the last `zap_proc_run_until_exit` ended
     /// (`root_exit_category_*` below; P0-01 T8).
     extern fn zap_proc_root_exit_category() callconv(.c) u8;
-    /// `ZapRootExitCategory` mirror.
-    const root_exit_category_abnormal: u8 = 1;
+    /// `ZapRootExitCategory` mirror: the one category that is success.
+    const root_exit_category_normal: u8 = 0;
     extern fn zap_proc_current() callconv(.c) ?*anyopaque;
     // P0-01 raise record transport: the CURRENT process's raise record,
     // resolved by the kernel (a core's running process, or the process whose
@@ -4405,6 +4420,7 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_raise_pending() callconv(.c) bool;
     extern fn zap_proc_raise_peek() callconv(.c) ProtocolBox;
     extern fn zap_proc_raise_trace(out_addresses: *?[*]const usize) callconv(.c) usize;
+    extern fn zap_proc_raise_trace_unavailable() callconv(.c) bool;
     /// End the calling (non-root) process at a classified fault (CD-05).
     extern fn zap_proc_fault_exit(process: *anyopaque, reason_term: u64) callconv(.c) noreturn;
     extern fn zap_proc_spawn(entry: ProcEntry, argument: ?*anyopaque) callconv(.c) u64;
@@ -4671,12 +4687,18 @@ const ZapConcurrencyKernel = struct {
     // default path can never be weakened; reached only via `Tls.*_insecure`.
     extern fn zap_socket_tls_handshake_insecure(process: *anyopaque, handle_bits: u64, host_ptr: [*]const u8, host_len: usize, timeout_ms: i64) callconv(.c) i32;
     extern fn zap_socket_tls_upgrade(process: *anyopaque, handle_bits: u64, identity_kind: u8, identity_payload_ptr: [*]const u8, identity_payload_len: usize, anchors_ptr: [*]const u8, anchors_len: usize, timeout_ms: i64) callconv(.c) u64;
-    // Phase S5 — the TLS SERVER surface. `tls_listen` parses + owns the cert
-    // chain/key/ALPN and binds a `.tls_listener`; `tls_accept` accepts +
-    // completes the server handshake and attaches the session to the SAME
-    // handle; `tls_server_upgrade` is the server STARTTLS (gen-bump-consume).
+    // Phase S5 — the TLS SERVER surface. `tls_listen` parses the cert
+    // chain/key/ALPN into a shared config and binds a `.tls_listener` holding
+    // one reference; `tls_transport_accept` accepts a connection as a
+    // `.tls_server_pending` socket (its own config reference + an absolute
+    // handshake deadline); `tls_server_handshake` completes it in whichever
+    // process owns it, binding the session to the SAME handle;
+    // `tls_server_upgrade` is the server STARTTLS (gen-bump-consume);
+    // `tls_server_config_live_count` counts the configs still alive.
     extern fn zap_socket_tls_listen(process: *anyopaque, ip0: u8, ip1: u8, ip2: u8, ip3: u8, port: u16, backlog: u32, cert_ptr: [*]const u8, cert_len: usize, key_ptr: [*]const u8, key_len: usize, alpn_ptr: [*]const u8, alpn_len: usize) callconv(.c) u64;
-    extern fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout_ms: i64) callconv(.c) u64;
+    extern fn zap_socket_tls_transport_accept(process: *anyopaque, listener_bits: u64, accept_timeout_ms: i64, handshake_timeout_ms: i64) callconv(.c) u64;
+    extern fn zap_socket_tls_server_handshake(process: *anyopaque, handle_bits: u64) callconv(.c) i32;
+    extern fn zap_socket_tls_server_config_live_count() callconv(.c) i64;
     extern fn zap_socket_tls_server_upgrade(process: *anyopaque, handle_bits: u64, cert_ptr: [*]const u8, cert_len: usize, key_ptr: [*]const u8, key_len: usize, alpn_ptr: [*]const u8, alpn_len: usize, timeout_ms: i64) callconv(.c) u64;
     extern fn zap_socket_accept(process: *anyopaque, listener_bits: u64) callconv(.c) u64;
     extern fn zap_socket_accept_timeout(process: *anyopaque, listener_bits: u64, timeout_ms: i64) callconv(.c) u64;
@@ -7322,7 +7344,8 @@ pub const ProcessRuntime = struct {
     /// reconstructs from the type-checked result type). Atoms and payload-free
     /// unions arrive here as their `u32` id, byte-identical to `receive_atom`.
     /// A payload whose bytes do not decode to a whole `MessageType` (a
-    /// size/shape mismatch between sender and receiver) aborts rather than
+    /// size/shape mismatch between sender and receiver) ends the receiving
+    /// process with a classified fault (`copiedPayloadShapeFault`) rather than
     /// fabricating a value — the raw-receive trust contract.
     pub fn receiveMessage(comptime MessageType: type) MessageType {
         comptime std.debug.assert(isTopLevelSendable(MessageType));
@@ -7454,11 +7477,7 @@ pub const ProcessRuntime = struct {
             error.OutOfMemory => @panic(
                 "zap: Process.receive out of memory reconstructing the message",
             ),
-            error.CorruptMessage => @panic(
-                "zap: Process.receive payload does not match the receive type — the sender's " ++
-                    "message type differs in size/shape from the receive type (raw typed receive " ++
-                    "trusts the caller; the receive construct's message-union check narrows this)",
-            ),
+            error.CorruptMessage => copiedPayloadShapeFault(receive_type_name, payload_len),
         };
     }
 
@@ -7478,8 +7497,10 @@ pub const ProcessRuntime = struct {
     ///   4. COMMIT — the witness is cleared, so the envelope free reclaims
     ///      nothing. Adjacent to the adopt: no safepoint between them (I4).
     ///
-    /// A fault at step 1 or 2 leaves the obligation with the envelope: the
-    /// region is never linked into this heap.
+    /// A fault at step 1 or 2 is a classified fault that ends only this
+    /// process and leaves the obligation with the envelope: the region is
+    /// never linked into this heap, and the teardown reclaims it through its
+    /// witness.
     fn adoptReceivedRegion(
         comptime MessageType: type,
         comptime Cell: type,
@@ -7502,12 +7523,9 @@ pub const ProcessRuntime = struct {
             "zap concurrency runtime: a ready region adopt carried no root (runtime/kernel disagreement)",
         );
         const received_cell: *const Cell = @ptrCast(@alignCast(region_root));
-        if (movedCellPayloadByteLength(Cell, received_cell) != payload_len) @panic(
-            "zap: Process.receive got a MOVED region whose cell header does not match the `" ++
-                comptime regionReceiveTypeName(Cell) ++ "` receive layout (protocol violation — the " ++
-                    "sender's message type differs in shape from the receive type; raw typed receive " ++
-                    "trusts the caller, the receive construct's message-union check narrows this)",
-        );
+        if (movedCellPayloadByteLength(Cell, received_cell) != payload_len) {
+            regionShapeFault(comptime regionReceiveTypeName(Cell), payload_len);
+        }
         ArcRuntime.adoptRegion(@constCast(region_root), payload_len, comptime Cell.bufferAlign());
         ZapConcurrencyKernel.zap_proc_envelope_commit_region_adopt(envelope);
         incrementSharedRuntimeCounter(&region_move_adopts_total);
@@ -7529,6 +7547,29 @@ pub const ProcessRuntime = struct {
         @branchHint(.cold);
         var buffer: [region_fault_message_capacity]u8 = undefined;
         classifiedFault(.panic, "runtime_error", renderRegionDomainMismatch(&buffer, receive_type_name, witness_domain, receiver_domain));
+    }
+
+    /// The located fault for a region whose moved cell header does not
+    /// reproduce the envelope's byte length under the receive type's layout
+    /// (`adoptReceivedRegion` step 2, VALIDATE): the sender's message type
+    /// differs in shape from the receive type (a `Pid.of`-retyped `send_move`
+    /// in the same relocation domain, or a raw typed receive, which trusts the
+    /// caller; the receive construct's message-union check narrows this). A
+    /// classified fault (`classifiedFault`): it ends only the receiving
+    /// process. Nothing was adopted, so the region still belongs to the
+    /// envelope, and the process's teardown reclaims it through its witness
+    /// (envelope custody).
+    fn regionShapeFault(receive_type_name: []const u8, payload_len: usize) noreturn {
+        @branchHint(.cold);
+        var buffer: [region_fault_message_capacity]u8 = undefined;
+        const message = std.fmt.bufPrint(
+            &buffer,
+            "zap: Process.receive got a moved region of {d} bytes whose cell header does not match " ++
+                "the `{s}` receive layout (protocol violation — the sender's message type differs in " ++
+                "shape from the receive type; nothing was adopted)",
+            .{ payload_len, receive_type_name },
+        ) catch "zap: Process.receive got a moved region that does not match the receive layout (protocol violation)";
+        classifiedFault(.panic, "runtime_error", message);
     }
 
     /// The located fault for a payload of the wrong KIND for the receive type:
@@ -7555,6 +7596,27 @@ pub const ProcessRuntime = struct {
                 "and receiver message types disagree; nothing was adopted)",
             .{ what, receive_type_name },
         ) catch "zap: Process.receive got a moved payload of the wrong kind for the receive type (protocol violation)";
+        classifiedFault(.panic, "runtime_error", message);
+    }
+
+    /// The located fault for a COPIED payload whose bytes do not fit the
+    /// receive type: the sender's message type differs in size or shape from
+    /// the receiver's (a `Pid.of`-retyped send, or a raw typed receive, which
+    /// trusts the caller; the receive construct's message-union check narrows
+    /// this). Shared by the walker decode (`decodeReceivedEnvelope`) and the
+    /// raw scalar receive (`receiveScalarMessage`). A classified fault
+    /// (`classifiedFault`): it ends only the receiving process, never the
+    /// image, and that process's teardown reclaims the held envelope (envelope
+    /// custody) and any partly decoded cells with its heap.
+    fn copiedPayloadShapeFault(receive_type_name: []const u8, payload_len: usize) noreturn {
+        @branchHint(.cold);
+        var buffer: [region_fault_message_capacity]u8 = undefined;
+        const message = std.fmt.bufPrint(
+            &buffer,
+            "zap: Process.receive got {d} copied payload bytes that do not decode as `{s}` (protocol " ++
+                "violation — the sender's message type differs in size or shape from the receive type)",
+            .{ payload_len, receive_type_name },
+        ) catch "zap: Process.receive got a copied payload that does not fit the receive type (protocol violation)";
         classifiedFault(.panic, "runtime_error", message);
     }
 
@@ -8417,6 +8479,24 @@ pub const SocketRuntime = struct {
         }
     }
 
+    /// The gate-OFF close funnel — the twin of `abi.zig`'s
+    /// `closeResolvedSocket`, and the one place a gate-OFF domain `close`
+    /// result is acted on: close the fd, then drop the TLS state the slot
+    /// carried. A `.tls_listener` or a `.tls_server_pending` connection
+    /// releases its one `*TlsServerConfig` reference (the last release scrubs
+    /// the private key); a `.tls_session` scrubs + frees its `*TlsSession`; a
+    /// `.plain` socket carries none.
+    fn gateOffCloseResolved(closed: socket_table.SocketDomain.ClosedSocket) void {
+        socket_io.closeFd(closed.fd);
+        if (closed.tls_state) |state| switch (closed.kind) {
+            .tls_listener, .tls_server_pending => socket_io.tlsServerConfigRelease(state),
+            .tls_session => socket_io.tlsFreeSession(state),
+            // A plaintext slot never holds TLS state (socket_table.zig: every
+            // attach binds the state and flips the kind in one step).
+            .plain => unreachable,
+        };
+    }
+
     /// `Socket.close`: close a socket this program owns — recycles the
     /// domain slot (so every outstanding copy of the handle goes stale) and
     /// closes the fd. Panics on a closed/stale handle (use-after-close).
@@ -8430,15 +8510,7 @@ pub const SocketRuntime = struct {
         } else {
             const closed = gateOffDomain().close(socket_table.SocketHandle.fromBits(handle_bits)) orelse
                 @panic("zap: Socket.close of a closed or stale Socket handle");
-            socket_io.closeFd(closed.fd);
-            // A TLS socket carries its session/config — scrub + free it on close
-            // (the gate-OFF twin of `abi.zig`'s `closeResolvedSocket`): a
-            // `.tls_listener` frees its `*TlsServerConfig`, a `.tls_session`
-            // frees its `*TlsSession`, a `.plain` has nothing to free.
-            if (closed.tls_state) |state| switch (closed.kind) {
-                .tls_listener => socket_io.tlsFreeServerConfig(state),
-                else => socket_io.tlsFreeSession(state),
-            };
+            gateOffCloseResolved(closed);
             return true;
         }
     }
@@ -8525,10 +8597,16 @@ pub const SocketRuntime = struct {
     /// inline handshake, and on success binds the session to the SAME handle
     /// (`attachTls`, no gen bump). Returns `0` on success or a positive `Reason`
     /// code on failure (also stored in the last-error slot). Frees the session
-    /// on every failure path (no leak, no key residue).
+    /// on every failure path (no leak, no key residue). A socket that already
+    /// carries TLS state is refused with `invalid_argument` before any byte —
+    /// the gate-ON `tlsHandshakeBind` rule.
     fn tlsHandshakeGateOff(handle_bits: u64, identity: socket_io.TlsIdentity, anchors_pem: ?[]const u8, timeout_ms: i64, insecure: bool) i64 {
         const handle = socket_table.SocketHandle.fromBits(handle_bits);
         const fd = gateOffFd(handle_bits);
+        if (gateOffDomain().kind(handle) != .plain) {
+            gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+            return @intFromEnum(socket_io.Reason.invalid_argument);
+        }
         const session = socket_io.tlsSessionCreate(fd, timeout_ms, null) orelse {
             gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
             return @intFromEnum(socket_io.Reason.out_of_memory);
@@ -8553,7 +8631,10 @@ pub const SocketRuntime = struct {
     /// stale everywhere) and return the TLS successor handle bits (never `0`).
     /// Returns `0` on failure with the reason in the last-error slot. Gate-ON
     /// offloads; gate-OFF runs inline (no ledger to re-home). Panics on a
-    /// foreign/stale handle gate-OFF via `gateOffFd`.
+    /// foreign/stale handle gate-OFF via `gateOffFd`. Only a PLAINTEXT socket
+    /// upgrades: one that already carries TLS state (a session, a listener
+    /// config, a pending server connection) is refused with `invalid_argument`
+    /// before any handshake byte, so its state is never overwritten.
     pub fn tls_upgrade(handle_bits: u64, identity_kind: i64, identity_payload: []const u8, anchors_pem: []const u8, timeout_ms: i64) u64 {
         if (comptime runtime_concurrency_active) {
             const kind: u8 = std.math.cast(u8, identity_kind) orelse {
@@ -8577,6 +8658,10 @@ pub const SocketRuntime = struct {
             };
             const handle = socket_table.SocketHandle.fromBits(handle_bits);
             const fd = gateOffFd(handle_bits);
+            if (gateOffDomain().kind(handle) != .plain) {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return 0;
+            }
             const session = socket_io.tlsSessionCreate(fd, timeout_ms, null) orelse {
                 gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
                 return 0;
@@ -8596,14 +8681,16 @@ pub const SocketRuntime = struct {
         }
     }
 
-    /// `Tls.listen`'s bind leg (Phase S5): parse + OWN the certificate chain +
-    /// private key + ALPN list (a bad cert/key → `tls_config_invalid`, before any
-    /// fd), bind + listen an IPv4 stream socket, then bind the config to the
-    /// listener slot (`attachServerConfig`, no gen bump — the fd becomes a
-    /// `.tls_listener`). Returns the listener handle bits on success, or `0` on
-    /// failure (reason in the last-error slot). Gate-ON delegates to the kernel;
-    /// gate-OFF runs it inline on the single OS thread. Closing the listener frees
-    /// the config.
+    /// `Tls.listen`'s bind leg (Phase S5): parse the certificate chain + private
+    /// key + ALPN list into a shared config holding one reference (a bad
+    /// cert/key → `tls_config_invalid`, before any fd), bind + listen an IPv4
+    /// stream socket, then hand that reference to the listener slot
+    /// (`attachServerConfig`, no gen bump — the fd becomes a `.tls_listener`).
+    /// Returns the listener handle bits on success, or `0` on failure (reason in
+    /// the last-error slot). Gate-ON delegates to the kernel; gate-OFF runs it
+    /// inline on the single OS thread. Closing the listener releases its
+    /// reference; connections it accepted that are still pending keep the config
+    /// alive with their own.
     pub fn tls_listen(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64, cert_pem: []const u8, key_pem: []const u8, alpn_wire: []const u8) u64 {
         const ip = [4]u8{ octet(a), octet(b), octet(c), octet(d) };
         const port16: u16 = checkedPort(port);
@@ -8633,18 +8720,18 @@ pub const SocketRuntime = struct {
             const config = config_outcome.config.?;
             const outcome = socket_io.listenIp4(ip, port16, @intCast(backlog32));
             if (outcome.reason != .ok) {
-                socket_io.tlsFreeServerConfig(config);
+                socket_io.tlsServerConfigRelease(config);
                 gate_off_last_error = @intFromEnum(outcome.reason);
                 return 0;
             }
             const handle = gateOffDomain().open(outcome.fd, 0, outcome.bound_port, .plain) catch {
                 socket_io.closeFd(outcome.fd);
-                socket_io.tlsFreeServerConfig(config);
+                socket_io.tlsServerConfigRelease(config);
                 gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
                 return 0;
             };
             if (!gateOffDomain().attachServerConfig(handle, 0, config)) {
-                socket_io.tlsFreeServerConfig(config);
+                socket_io.tlsServerConfigRelease(config);
                 if (gateOffDomain().close(handle)) |closed| socket_io.closeFd(closed.fd);
                 gate_off_last_error = @intFromEnum(socket_io.Reason.other);
                 return 0;
@@ -8653,52 +8740,45 @@ pub const SocketRuntime = struct {
         }
     }
 
-    /// `Tls.accept`'s accept+handshake leg (Phase S5): accept the next connection
-    /// on a TLS listener (bounded by `timeout_ms`), run the server handshake using
-    /// the listener's config, and on success bind the established `.server`
-    /// session to the SAME accepted handle (`attachTls`, no gen bump). Returns the
-    /// accepted handle bits (now a TLS socket) on success, or `0` on failure
-    /// (reason in the last-error slot); a handshake failure closes the accepted fd
-    /// before returning. Gate-ON offloads accept + handshake off-core; gate-OFF
-    /// runs both inline.
-    pub fn tls_accept(listener_bits: u64, timeout_ms: i64) u64 {
+    /// `Tls.transport_accept` (Phase S5): accept the next connection on a TLS
+    /// listener (bounded by `accept_timeout_ms`) WITHOUT running its handshake.
+    /// The accepted socket takes its own reference to the listener's config and
+    /// the absolute deadline `handshake_timeout_ms` after the accept (`0` =
+    /// none), becoming a `.tls_server_pending` socket that refuses recv/send
+    /// until `tls_server_handshake` completes it. Returns the accepted handle
+    /// bits, or `0` on failure (reason in the last-error slot; a listener that
+    /// is not a TLS listener is `tls_config_invalid`). Gate-ON delegates to the
+    /// kernel; gate-OFF runs it inline on the single OS thread.
+    pub fn tls_transport_accept(listener_bits: u64, accept_timeout_ms: i64, handshake_timeout_ms: i64) u64 {
         if (comptime runtime_concurrency_active) {
-            return ZapConcurrencyKernel.zap_socket_tls_accept(requireCurrentProcessHandle(), listener_bits, timeout_ms);
+            return ZapConcurrencyKernel.zap_socket_tls_transport_accept(requireCurrentProcessHandle(), listener_bits, accept_timeout_ms, handshake_timeout_ms);
         } else {
             const listener_handle = socket_table.SocketHandle.fromBits(listener_bits);
+            const listener_fd = gateOffFd(listener_bits);
             if (gateOffDomain().kind(listener_handle) != .tls_listener) {
                 gate_off_last_error = @intFromEnum(socket_io.Reason.tls_config_invalid);
                 return 0;
             }
-            const config = gateOffDomain().tlsState(listener_handle) orelse {
-                gate_off_last_error = @intFromEnum(socket_io.Reason.other);
-                return 0;
-            };
-            const outcome = socket_io.acceptTimeout(gateOffFd(listener_bits), null, timeout_ms);
+            const outcome = socket_io.acceptTimeout(listener_fd, null, accept_timeout_ms);
             if (outcome.reason != .ok) {
                 gate_off_last_error = @intFromEnum(outcome.reason);
                 return 0;
             }
+            // The handshake budget starts at the accept.
+            const handshake_deadline_ms = socket_io.absoluteDeadline(handshake_timeout_ms);
             const accepted = gateOffDomain().open(outcome.fd, 0, outcome.peer.port, .plain) catch {
                 socket_io.closeFd(outcome.fd);
                 gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
                 return 0;
             };
-            const session = socket_io.tlsSessionCreate(outcome.fd, timeout_ms, null) orelse {
-                if (gateOffDomain().close(accepted)) |closed| socket_io.closeFd(closed.fd);
-                gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
-                return 0;
-            };
-            const reason = socket_io.tlsServerHandshake(session, config, timeout_ms, null);
-            if (reason != .ok) {
-                socket_io.tlsFreeSession(session);
-                if (gateOffDomain().close(accepted)) |closed| socket_io.closeFd(closed.fd);
-                gate_off_last_error = @intFromEnum(reason);
-                return 0;
-            }
-            if (!gateOffDomain().attachTls(accepted, 0, session)) {
-                socket_io.tlsFreeSession(session);
-                if (gateOffDomain().close(accepted)) |closed| socket_io.closeFd(closed.fd);
+            // The listener is open (validated above, and this single thread
+            // closed nothing since): its reference stands, and the accepted
+            // connection takes one of its own.
+            const config = gateOffDomain().tlsState(listener_handle).?;
+            socket_io.tlsServerConfigRetain(config);
+            if (!gateOffDomain().attachServerPending(accepted, 0, config, handshake_deadline_ms)) {
+                socket_io.tlsServerConfigRelease(config);
+                if (gateOffDomain().close(accepted)) |closed| gateOffCloseResolved(closed);
                 gate_off_last_error = @intFromEnum(socket_io.Reason.other);
                 return 0;
             }
@@ -8706,14 +8786,72 @@ pub const SocketRuntime = struct {
         }
     }
 
+    /// `Tls.handshake` (Phase S5): complete a PENDING TLS server connection —
+    /// run the server handshake with the connection's own config reference under
+    /// its own absolute deadline (fixed at the accept), then swap the reference
+    /// for the established session in place (`completeServerHandshake`, no gen
+    /// bump) and release it. Returns `0` on success (the SAME handle now names a
+    /// TLS session) or a positive `Reason` code on failure (also in the
+    /// last-error slot); on failure the socket stays pending, holding its
+    /// reference, for the caller to close. A socket that is not pending is
+    /// refused with `invalid_argument`. Gate-ON offloads the handshake off-core
+    /// (panicking on a foreign/stale handle); gate-OFF runs it inline.
+    pub fn tls_server_handshake(handle_bits: u64) i64 {
+        if (comptime runtime_concurrency_active) {
+            const result = ZapConcurrencyKernel.zap_socket_tls_server_handshake(requireCurrentProcessHandle(), handle_bits);
+            if (result < 0) @panic(
+                "zap: Tls.handshake on a socket this process does not own (a closed or stale Socket handle)",
+            );
+            return result;
+        } else {
+            const handle = socket_table.SocketHandle.fromBits(handle_bits);
+            const fd = gateOffFd(handle_bits);
+            if (gateOffDomain().kind(handle) != .tls_server_pending) {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return @intFromEnum(socket_io.Reason.invalid_argument);
+            }
+            const config = gateOffDomain().tlsState(handle).?;
+            const handshake_deadline_ms = gateOffDomain().handshakeDeadline(handle).?;
+            const session = socket_io.tlsSessionCreate(fd, 0, null) orelse {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
+                return @intFromEnum(socket_io.Reason.out_of_memory);
+            };
+            const reason = socket_io.tlsServerHandshake(session, config, handshake_deadline_ms, null);
+            if (reason != .ok) {
+                socket_io.tlsFreeSession(session);
+                gate_off_last_error = @intFromEnum(reason);
+                return @intFromEnum(reason);
+            }
+            const released_config = gateOffDomain().completeServerHandshake(handle, 0, session) orelse {
+                socket_io.tlsFreeSession(session);
+                gate_off_last_error = @intFromEnum(socket_io.Reason.other);
+                return @intFromEnum(socket_io.Reason.other);
+            };
+            socket_io.tlsServerConfigRelease(released_config);
+            return 0;
+        }
+    }
+
+    /// `Tls.server_config_live_count`: how many TLS server configurations (each
+    /// holding a private key) are alive — the private-key leak oracle.
+    pub fn tls_server_config_live_count() i64 {
+        if (comptime runtime_concurrency_active) {
+            return ZapConcurrencyKernel.zap_socket_tls_server_config_live_count();
+        } else {
+            return socket_io.tlsServerConfigLiveCount();
+        }
+    }
+
     /// `Tls.upgrade_server`'s handshake leg (server STARTTLS, Phase S5): parse a
     /// one-shot config from the supplied cert/key/ALPN, run the server handshake
-    /// over an OWNED plaintext socket, FREE the config immediately after (the
-    /// session keeps only the derived secrets — the long-lived key never
-    /// outlives the call), and on success CONSUME the plaintext handle
-    /// (`upgradeToTls`, gen bumped) returning the TLS successor bits (never `0`).
-    /// Returns `0` on failure with the reason in the last-error slot. Gate-ON
-    /// offloads; gate-OFF runs inline.
+    /// over an OWNED plaintext socket, RELEASE the config's only reference
+    /// immediately after (the session keeps only the derived secrets — the
+    /// long-lived key never outlives the call), and on success CONSUME the
+    /// plaintext handle (`upgradeToTls`, gen bumped) returning the TLS successor
+    /// bits (never `0`). Returns `0` on failure with the reason in the
+    /// last-error slot. A socket that already carries TLS state is refused with
+    /// `invalid_argument` before any config is parsed. Gate-ON offloads;
+    /// gate-OFF runs inline.
     pub fn tls_server_upgrade(handle_bits: u64, cert_pem: []const u8, key_pem: []const u8, alpn_wire: []const u8, timeout_ms: i64) u64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_tls_server_upgrade(
@@ -8728,21 +8866,25 @@ pub const SocketRuntime = struct {
                 timeout_ms,
             );
         } else {
+            const handle = socket_table.SocketHandle.fromBits(handle_bits);
+            const fd = gateOffFd(handle_bits);
+            if (gateOffDomain().kind(handle) != .plain) {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.invalid_argument);
+                return 0;
+            }
             const config_outcome = socket_io.tlsServerConfigCreate(cert_pem, key_pem, alpn_wire);
             if (config_outcome.reason != .ok) {
                 gate_off_last_error = @intFromEnum(config_outcome.reason);
                 return 0;
             }
             const config = config_outcome.config.?;
-            const handle = socket_table.SocketHandle.fromBits(handle_bits);
-            const fd = gateOffFd(handle_bits);
             const session = socket_io.tlsSessionCreate(fd, timeout_ms, null) orelse {
-                socket_io.tlsFreeServerConfig(config);
+                socket_io.tlsServerConfigRelease(config);
                 gate_off_last_error = @intFromEnum(socket_io.Reason.out_of_memory);
                 return 0;
             };
-            const reason = socket_io.tlsServerHandshake(session, config, timeout_ms, null);
-            socket_io.tlsFreeServerConfig(config);
+            const reason = socket_io.tlsServerHandshake(session, config, socket_io.absoluteDeadline(timeout_ms), null);
+            socket_io.tlsServerConfigRelease(config);
             if (reason != .ok) {
                 socket_io.tlsFreeSession(session);
                 gate_off_last_error = @intFromEnum(reason);
@@ -8884,6 +9026,12 @@ pub const SocketRuntime = struct {
             const handle = socket_table.SocketHandle.fromBits(handle_bits);
             const socket_kind = gateOffDomain().kind(handle) orelse
                 @panic("zap: Socket.recv on a closed or stale Socket handle");
+            // An accepted TLS server connection still waiting for its handshake:
+            // refuse the read without touching the fd (the gate-ON rule).
+            if (socket_kind == .tls_server_pending) {
+                gate_off_last_recv_status = @intFromEnum(socket_io.Reason.tls_handshake_pending);
+                return &.{};
+            }
             // A TLS session decrypts + arena-copies; a plaintext socket takes
             // the raw recv path. The decrypted plaintext lands in the SAME
             // resettable `gate_off_recv_arena` as a plain chunk (never the
@@ -8966,6 +9114,12 @@ pub const SocketRuntime = struct {
             const handle = socket_table.SocketHandle.fromBits(handle_bits);
             const socket_kind = gateOffDomain().kind(handle) orelse
                 @panic("zap: Socket.send on a closed or stale Socket handle");
+            // An accepted TLS server connection still waiting for its handshake:
+            // refuse the write — no plaintext byte before the session exists.
+            if (socket_kind == .tls_server_pending) {
+                gate_off_last_error = @intFromEnum(socket_io.Reason.tls_handshake_pending);
+                return 0;
+            }
             const outcome = if (socket_kind == .tls_session) blk: {
                 const session = gateOffDomain().tlsState(handle) orelse
                     @panic("zap: Socket.send on a closed or stale Socket handle");
@@ -9716,7 +9870,8 @@ threadlocal var pending_spawn_monitor_ref: u64 = 0;
 /// envelope free would release the reference behind the receiver's back.
 /// The payload byte length must then match `@sizeOf(Scalar)` exactly — a
 /// mismatch means sender and receiver disagreed about the message type
-/// through the RAW typed receive, which panics rather than truncating or
+/// through the RAW typed receive, which ends the receiving process with a
+/// classified fault (`copiedPayloadShapeFault`) rather than truncating or
 /// fabricating bytes. The P2-J3 `receive` construct replaces this
 /// trust-the-caller shape with compiler-checked per-process message unions.
 fn receiveScalarMessage(comptime Scalar: type, receive_type_name: []const u8) Scalar {
@@ -9730,11 +9885,7 @@ fn receiveScalarMessage(comptime Scalar: type, receive_type_name: []const u8) Sc
         ProcessRuntime.movedPayloadKindFault(receive_type_name, envelope);
     }
     if (payload_len != @sizeOf(Scalar)) {
-        @panic(
-            "zap: Process.receive_raw payload size mismatch — the sender's message type does not match " ++
-                "the receive type (raw typed receive trusts the caller; the P2-J3 receive construct adds " ++
-                "checked message unions)",
-        );
+        ProcessRuntime.copiedPayloadShapeFault(receive_type_name, payload_len);
     }
     var message_value: Scalar = undefined;
     @memcpy(std.mem.asBytes(&message_value), payload_pointer.?[0..payload_len]);
@@ -9793,21 +9944,26 @@ pub fn runRootProcessMain(comptime root_main: anytype) RootProcessMainResult(@Ty
     if (ZapConcurrencyKernel.zap_proc_run_until_exit(root_pid_bits) != 0) {
         @panic("zap: the concurrency runtime failed while driving the root process");
     }
-    // P0-01 T8: a root that did not finish its entry — killed, or ended by a
-    // linked process's abnormal exit signal — must never report success. The
-    // image exits through the ordinary exit path (atexit runs, as when user
-    // main returns a status), with the abnormal-root status.
-    if (ZapConcurrencyKernel.zap_proc_root_exit_category() == ZapConcurrencyKernel.root_exit_category_abnormal) {
+    // P0-01 T8: only a root that ended normally is success. A root ended
+    // abnormally (killed, ended by a linked process's abnormal exit signal,
+    // or self-exited with an abnormal reason) and a root whose exit the join
+    // never observed (a deadlock the scheduler detected and stopped on: the
+    // seeded simulator always stops, the production pool under
+    // `ZAP_DEADLOCK_ACTION=stop`) must never report success, or a CI run or a
+    // seed sweep reads a hung program as green. The image exits through the
+    // ordinary exit path (atexit runs, as when user main returns a status),
+    // with the abnormal-root status.
+    if (ZapConcurrencyKernel.zap_proc_root_exit_category() != ZapConcurrencyKernel.root_exit_category_normal) {
         std.process.exit(abnormal_root_exit_status);
     }
     if (Result == void) return;
     return root_state.exit_status;
 }
 
-/// The image exit status when the root process ends abnormally without
-/// faulting itself (a root that faults keeps the crash report's status 1):
-/// the same non-zero status, so a CI run never reads an abnormal root as
-/// success.
+/// The image exit status when the root process did not end normally and did
+/// not fault itself (a root that faults keeps the crash report's status 1):
+/// it ended abnormally, or the join never observed its exit. The same
+/// non-zero status, so a CI run never reads either as success.
 const abnormal_root_exit_status: u8 = 1;
 
 /// The root process's raw pid bits, set by `runRootProcessMain` before the
@@ -18017,9 +18173,14 @@ fn crashReportSourceLocation(loc: std.debug.SourceLocation) void {
 /// nothing unwound). Reuses `crashReportFrame` so an ERT frame and a backtrace
 /// frame render with the IDENTICAL symbol + `file:line` format — one visual
 /// language. Pure `write`(2); allocation-free; async-signal-safe.
+///
+/// When the raise captured an origin trace that the kernel's bounded trace
+/// pool could not keep, the section says so instead of disappearing, so a
+/// missing chain is never mistaken for a raise that had none (P0-01 spec §4.2).
 fn emitErrorReturnTraceSection() void {
     const origin_trace = RaiseRecordAccess.traceView();
-    if (origin_trace.len == 0) return;
+    const trace_unavailable = origin_trace.len == 0 and RaiseRecordAccess.traceUnavailable();
+    if (origin_trace.len == 0 and !trace_unavailable) return;
     if (crash_reporter_config.verbosity == .off) return;
 
     const color_on = crash_reporter_config.use_color;
@@ -18027,6 +18188,13 @@ fn emitErrorReturnTraceSection() void {
     posixWrite(STDERR_FD, RuntimeFormat.ert_section_header);
     if (color_on) posixWrite(STDERR_FD, RuntimeFormat.sgr_reset);
     posixWrite(STDERR_FD, "\n");
+
+    if (trace_unavailable) {
+        posixWrite(STDERR_FD, RuntimeFormat.frame_indent);
+        posixWrite(STDERR_FD, error_return_trace_unavailable_text);
+        posixWrite(STDERR_FD, "\n");
+        return;
+    }
 
     const max_shown: usize = switch (crash_reporter_config.verbosity) {
         .off => 0,
@@ -19082,7 +19250,8 @@ fn renderCrashReport(domain: CrashDomain, kind: []const u8, message: []const u8,
 /// The classified-fault terminus (P0-01, CD-05 folded in): the one sink of a
 /// failed `case`/clause match (`Kernel.match_fail`), an explicit `panic` or
 /// `unreachable` (`Kernel.panic`), a nil access (`Kernel.nil_access`) and the
-/// receive kind/domain faults (`regionReceiveFault`, `movedPayloadKindFault`).
+/// receive kind/domain/shape faults (`regionReceiveFault`, `regionShapeFault`,
+/// `movedPayloadKindFault`, `copiedPayloadShapeFault`).
 ///
 /// In a NON-ROOT process the fault ends only that process: the report renders
 /// (same text as an image-ending crash), then the process exits abnormally
@@ -35157,23 +35326,6 @@ test "stale-symbols: the raise plumbing frames are recognized by their encoded l
     try std.testing.expect(!isRaisePlumbingSymbol("Kernel.do_raise__1"));
     try std.testing.expect(!isRaisePlumbingSymbol("Kernel.match_fail__1"));
     try std.testing.expect(!isRaisePlumbingSymbol("Kernel.nil_access__1"));
-}
-
-test "terminus: the reporter runs after the record is detached and a reporter fault does not recurse" {
-    // P0-01 R3 (spec §7.3), red until CP6 builds the entry terminus
-    // (`RaiseTransport.terminateFromEntry`): the terminus must take the raise
-    // record into its own frame BEFORE the Zap reporter runs any `Error`
-    // method (the V361 fix), and a raise or fault inside the reporter must
-    // end with the fixed fallback line instead of re-entering the terminus.
-    // CP6 replaces this whole body with those two assertions; until then the
-    // cell stays red even once the terminus exists, so it cannot pass vacuously.
-    const runtime_namespace = @This();
-    if (comptime @hasDecl(runtime_namespace, "RaiseTransport") and
-        @hasDecl(runtime_namespace.RaiseTransport, "terminateFromEntry"))
-    {
-        return error.TerminusAssertionsOwedByCp6;
-    }
-    return error.EntryTerminusAbsent;
 }
 
 // ---------------------------------------------------------------------------

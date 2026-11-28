@@ -33,6 +33,58 @@ pub struct TlsTest {
       assert(Socket.Error.reason_from_code(16) == :tls_no_matching_cert)
       assert(Socket.Error.reason_from_code(17) == :tls_config_invalid)
     }
+
+    test("18 -> :tls_handshake_pending (I/O refused on a pending TLS server connection) round-trips") {
+      assert(Socket.Error.reason_from_code(18) == :tls_handshake_pending)
+    }
+  }
+
+  describe("Tls.transport_accept returns a PENDING socket: no I/O before Tls.handshake, and its configuration reference is released on every path") {
+    test("recv and send on a pending socket are refused with :tls_handshake_pending and not one byte reaches the client; leak-exact") {
+      base = Socket.live_count()
+      base_configs = Tls.server_config_live_count()
+      assert(TlsTest.pending_refuses_io())
+      assert(Socket.live_count() == base)
+      assert(Tls.server_config_live_count() == base_configs)
+    }
+
+    # The deadline's TIMING (dropped at the deadline, not at the accept poll)
+    # is pinned gate-ON by `test/concurrency/tls_server_test.zap` and by the
+    # absolute-deadline cell in `socket_io.zig`; this suite also runs gate-OFF,
+    # which has no process clock.
+    test("Tls.handshake fails a client that never speaks with :etimedout under the deadline the accept set, and closes the connection; leak-exact") {
+      base = Socket.live_count()
+      base_configs = Tls.server_config_live_count()
+      {reason, client_saw_close} = TlsTest.silent_pending_handshake(300)
+      assert(reason == :etimedout)
+      assert(client_saw_close)
+      assert(Socket.live_count() == base)
+      assert(Tls.server_config_live_count() == base_configs)
+    }
+
+    test("Tls.upgrade_server and Tls.upgrade refuse a pending socket with :einval and close it, releasing its configuration reference; leak-exact") {
+      base = Socket.live_count()
+      base_configs = Tls.server_config_live_count()
+      {server_upgrade_reason, client_upgrade_reason} = TlsTest.pending_upgrade_reasons()
+      assert(server_upgrade_reason == :einval)
+      assert(client_upgrade_reason == :einval)
+      assert(Socket.live_count() == base)
+      assert(Tls.server_config_live_count() == base_configs)
+    }
+
+    test("Tls.handshake refuses a socket that is not a pending TLS server connection with :einval and closes it; leak-exact") {
+      base = Socket.live_count()
+      assert(TlsTest.handshake_on_plain_reason() == :einval)
+      assert(Socket.live_count() == base)
+    }
+
+    test("closing the listener first leaves its configuration alive until the last pending connection it accepted is closed") {
+      base = Socket.live_count()
+      base_configs = Tls.server_config_live_count()
+      assert(TlsTest.listener_closed_before_pending(base_configs))
+      assert(Socket.live_count() == base)
+      assert(Tls.server_config_live_count() == base_configs)
+    }
   }
 
   describe("Tls.listen validates its Tls.ServerConfig at bind time (gate-OFF, no network)") {
@@ -219,6 +271,238 @@ pub struct TlsTest {
         {
           _closed = Socket.Listener.close(listener)
           true
+        }
+    }
+  }
+
+  # ---- pending TLS server connection helpers (Tls.transport_accept) ----
+  #
+  # Each binds a fixture TLS listener, connects a PLAIN client to it, accepts
+  # that connection PENDING, exercises one path, and closes everything it
+  # opened. A client that connected is already in the listener's backlog, so
+  # the accept needs no concurrent peer (this runs gate-OFF too).
+
+  fn fixture_server_config() -> Tls.ServerConfig {
+    %Tls.ServerConfig{cert_pem: TlsTest.cert_pem(), key_pem: TlsTest.key_pem(), alpn: ["http/1.1"]}
+  }
+
+  # recv and send on the pending socket are both refused with
+  # :tls_handshake_pending, and the client then reads nothing (the refused send
+  # wrote no byte).
+  fn pending_refuses_io() -> Bool {
+    case Tls.listen(Socket.Address.loopback(0), TlsTest.fixture_server_config(), 16) {
+      Result.Error(_e) -> false
+      Result.Ok(listener) ->
+        case Socket.connect(Socket.Address.loopback(Socket.Listener.local_port(listener)), 5000) {
+          Result.Error(_e) ->
+            {
+              _l = Socket.Listener.close(listener)
+              false
+            }
+          Result.Ok(client) ->
+            case Tls.transport_accept(listener, 5000, 5000) {
+              Result.Error(_e) ->
+                {
+                  _c = Socket.close(client)
+                  _l = Socket.Listener.close(listener)
+                  false
+                }
+              Result.Ok(pending) ->
+                {
+                  recv_refused = case Socket.recv(pending, 0, 200) {
+                    Socket.Recv.Failed(error) -> error.reason == :tls_handshake_pending
+                    Socket.Recv.Chunk(_bytes) -> false
+                    Socket.Recv.TimedOut(_partial) -> false
+                    Socket.Recv.Closed -> false
+                  }
+                  send_refused = case Socket.send(pending, "plaintext before the handshake", 200) {
+                    Result.Error(error) -> error.reason == :tls_handshake_pending and error.bytes_sent == 0
+                    Result.Ok(_sent) -> false
+                  }
+                  client_saw_nothing = case Socket.recv(client, 0, 200) {
+                    Socket.Recv.TimedOut(partial) -> partial == ""
+                    Socket.Recv.Chunk(_bytes) -> false
+                    Socket.Recv.Closed -> false
+                    Socket.Recv.Failed(_e) -> false
+                  }
+                  _p = Socket.close(pending)
+                  _c = Socket.close(client)
+                  _l = Socket.Listener.close(listener)
+                  recv_refused and send_refused and client_saw_nothing
+                }
+            }
+        }
+    }
+  }
+
+  # Accept a connection whose client never speaks with a `handshake_timeout_ms`
+  # deadline, run Tls.handshake on it, and report the failure reason and
+  # whether the client then saw the connection closed.
+  fn silent_pending_handshake(handshake_timeout_ms :: i64) -> {Atom, Bool} {
+    case Tls.listen(Socket.Address.loopback(0), TlsTest.fixture_server_config(), 16) {
+      Result.Error(_e) -> {:listen_failed, false}
+      Result.Ok(listener) ->
+        case Socket.connect(Socket.Address.loopback(Socket.Listener.local_port(listener)), 5000) {
+          Result.Error(_e) ->
+            {
+              _l = Socket.Listener.close(listener)
+              {:connect_failed, false}
+            }
+          Result.Ok(client) ->
+            case Tls.transport_accept(listener, 5000, handshake_timeout_ms) {
+              Result.Error(_e) ->
+                {
+                  _c = Socket.close(client)
+                  _l = Socket.Listener.close(listener)
+                  {:accept_failed, false}
+                }
+              Result.Ok(pending) ->
+                {
+                  reason = case Tls.handshake(pending) {
+                    Result.Error(error) -> error.reason
+                    Result.Ok(secure) ->
+                      {
+                        _s = Socket.close(secure)
+                        :unexpected_ok
+                      }
+                  }
+                  client_saw_close = case Socket.recv(client, 0, 2000) {
+                    Socket.Recv.Closed -> true
+                    Socket.Recv.Failed(_e) -> true
+                    Socket.Recv.Chunk(_bytes) -> false
+                    Socket.Recv.TimedOut(_partial) -> false
+                  }
+                  _c = Socket.close(client)
+                  _l = Socket.Listener.close(listener)
+                  {reason, client_saw_close}
+                }
+            }
+        }
+    }
+  }
+
+  # Two pending connections: the server STARTTLS and the client STARTTLS each
+  # refuse one (and close it). Returns both reasons.
+  fn pending_upgrade_reasons() -> {Atom, Atom} {
+    case Tls.listen(Socket.Address.loopback(0), TlsTest.fixture_server_config(), 16) {
+      Result.Error(_e) -> {:listen_failed, :listen_failed}
+      Result.Ok(listener) ->
+        {
+          port = Socket.Listener.local_port(listener)
+          server_upgrade_reason = TlsTest.pending_reason_after(listener, port, :server_upgrade)
+          client_upgrade_reason = TlsTest.pending_reason_after(listener, port, :client_upgrade)
+          _l = Socket.Listener.close(listener)
+          {server_upgrade_reason, client_upgrade_reason}
+        }
+    }
+  }
+
+  # Connect a plain client to `port`, accept it pending from `listener`, and
+  # try to STARTTLS the pending socket (`:server_upgrade` or
+  # `:client_upgrade`); return the failure reason. The consumed pending socket
+  # is closed by the upgrade's failure path.
+  fn pending_reason_after(listener :: Socket.Listener, port :: i64, upgrade :: Atom) -> Atom {
+    case Socket.connect(Socket.Address.loopback(port), 5000) {
+      Result.Error(_e) -> :connect_failed
+      Result.Ok(client) ->
+        case Tls.transport_accept(listener, 5000, 5000) {
+          Result.Error(_e) ->
+            {
+              _c = Socket.close(client)
+              :accept_failed
+            }
+          Result.Ok(pending) ->
+            {
+              upgraded = case upgrade == :server_upgrade {
+                true -> Tls.upgrade_server(pending, TlsTest.fixture_server_config(), 300)
+                false -> Tls.upgrade(pending, "localhost", 300)
+              }
+              reason = case upgraded {
+                Result.Error(error) -> error.reason
+                Result.Ok(secure) ->
+                  {
+                    _s = Socket.close(secure)
+                    :unexpected_ok
+                  }
+              }
+              _c = Socket.close(client)
+              reason
+            }
+        }
+    }
+  }
+
+  # Tls.handshake on an ordinary (plaintext) accepted socket: refused with
+  # :einval, and the consumed socket closed.
+  fn handshake_on_plain_reason() -> Atom {
+    case Socket.listen(Socket.Address.loopback(0), 8) {
+      Result.Error(_e) -> :listen_failed
+      Result.Ok(listener) ->
+        case Socket.connect(Socket.Address.loopback(Socket.Listener.local_port(listener)), 5000) {
+          Result.Error(_e) ->
+            {
+              _l = Socket.Listener.close(listener)
+              :connect_failed
+            }
+          Result.Ok(client) ->
+            case Socket.accept(listener, 5000) {
+              Result.Error(_e) ->
+                {
+                  _c = Socket.close(client)
+                  _l = Socket.Listener.close(listener)
+                  :accept_failed
+                }
+              Result.Ok(accepted) ->
+                {
+                  reason = case Tls.handshake(accepted) {
+                    Result.Error(error) -> error.reason
+                    Result.Ok(secure) ->
+                      {
+                        _s = Socket.close(secure)
+                        :unexpected_ok
+                      }
+                  }
+                  _c = Socket.close(client)
+                  _l = Socket.Listener.close(listener)
+                  reason
+                }
+            }
+        }
+    }
+  }
+
+  # Close the listener while a connection it accepted is still pending: the
+  # configuration stays alive (the pending connection's reference) until that
+  # connection closes too.
+  fn listener_closed_before_pending(base_configs :: i64) -> Bool {
+    case Tls.listen(Socket.Address.loopback(0), TlsTest.fixture_server_config(), 16) {
+      Result.Error(_e) -> false
+      Result.Ok(listener) ->
+        case Socket.connect(Socket.Address.loopback(Socket.Listener.local_port(listener)), 5000) {
+          Result.Error(_e) ->
+            {
+              _l = Socket.Listener.close(listener)
+              false
+            }
+          Result.Ok(client) ->
+            case Tls.transport_accept(listener, 5000, 5000) {
+              Result.Error(_e) ->
+                {
+                  _c = Socket.close(client)
+                  _l = Socket.Listener.close(listener)
+                  false
+                }
+              Result.Ok(pending) ->
+                {
+                  held_by_both = Tls.server_config_live_count() == base_configs + 1
+                  _l = Socket.Listener.close(listener)
+                  held_by_pending = Tls.server_config_live_count() == base_configs + 1
+                  _p = Socket.close(pending)
+                  released = Tls.server_config_live_count() == base_configs
+                  _c = Socket.close(client)
+                  held_by_both and held_by_pending and released
+                }
+            }
         }
     }
   }

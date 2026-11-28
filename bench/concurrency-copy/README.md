@@ -145,7 +145,7 @@ discipline). Results: `docs/concurrency-bench-results.md` § E6, "P6-J1
 Map-move re-run".
 
 ```sh
-./run-move-bench.sh [move|copy|small|raw|all] [reps]
+./run-move-bench.sh [move|copy|small|raw|spawn|all] [reps]
 ```
 
 The `raw` mode is the **raw scalar receive cell**: an `i64` ping-pong through
@@ -159,6 +159,19 @@ cost (envelope size, an extra kernel call on the receive path) is most of
 what it measures. The echo increments the value, and the run panics unless
 the final value equals the round-trip count and the move counters stay at
 zero.
+
+The `spawn` mode is the **process lifecycle cell**: the root spawns one child
+at a time through `ProcessRuntime.spawn_process` (the production
+`zap_proc_spawn` path, with the real ARC manager minting each child's private
+context and binding); the child sends the root one `i64` and returns; the root
+receives it. 20,000 lifecycles per repetition. Its `RESULT` line is
+`shape=process mode=spawn` with `median_per_op_ns`/`min_per_op_ns`. Under
+`ZAP_SCHED_CORES=1` the child's exit teardown completes before the root runs
+again, so each op is one spawn, first quantum, copied scalar send and receive,
+and exit teardown — the row that shows per-spawn allocation costs. Unlike the
+kernel bench's `spawn-serial` (scheduler only, a test manager), it goes through
+the runtime's spawn bridge. The run panics unless the root receives exactly one
+message per spawned child.
 
 ## Run
 

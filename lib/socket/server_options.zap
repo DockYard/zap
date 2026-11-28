@@ -9,8 +9,10 @@
     ephemeral port; read the OS-assigned port back with
     `Socket.Server.port`.
   - `transport` — `Socket.Server.Transport.Tcp` (default) or
-    `Socket.Server.Transport.Tls(config)` for a TLS 1.3 listener whose
-    accepts complete the server handshake before handoff.
+    `Socket.Server.Transport.Tls(config)` for a TLS 1.3 listener: the
+    acceptor accepts each TCP connection and hands it on, and the
+    connection's own process completes the server handshake (bounded by
+    `handshake_timeout_ms`) before the handler sees the connection.
   - `pool_size` — how many acceptor processes the instance runs
     (default `1`; non-positive is treated as `1`). A pool larger than
     one binds every acceptor's OWN listener to the SAME port via
@@ -39,6 +41,17 @@
     `Socket.Server.drain` gives in-flight handlers this long to finish
     before force-closing the stragglers (`Socket.Server.stop` uses a
     zero grace instead).
+  - `handshake_timeout_ms` — the TLS server handshake deadline for a `Tls`
+    transport (default `5000`, Ranch's value; ignored by `Tcp`). Each
+    connection must finish its TLS handshake within this many milliseconds
+    of being ACCEPTED, or it is closed before any handler code runs. The
+    deadline is fixed at the accept and travels with the connection
+    (`Tls.transport_accept`), and the handshake runs in the connection's
+    own process, so a slow, distant, or silent client holds only its own
+    connection process, for at most this long — never the acceptor, and
+    never bounded by `accept_poll_ms`. `0` means no deadline: a client that
+    never speaks then holds its connection process (still never the
+    acceptor) until it disconnects.
 
   It lives in its own file per one-struct-per-file, and the file
   graph stays acyclic by rule: `Socket.Server` (a `use Server` struct
@@ -64,4 +77,5 @@ pub struct Socket.ServerOptions {
   accept_poll_ms :: i64 = 50
   max_connections :: i64 = 0
   shutdown_timeout_ms :: i64 = 5000
+  handshake_timeout_ms :: i64 = 5000
 }

@@ -273,18 +273,23 @@ pub const ReasonAtoms = struct {
     }
 };
 
-/// The scheduler's seam for allocating and freeing signal-message PAYLOAD
-/// blocks. An exit/`DOWN` payload must be freeable by the receiver's ordinary
-/// `zap_proc_envelope_free`, so it lives in a runtime ledger block; the ledger
-/// is owned by `abi.zig`, which wires these function pointers at runtime init.
-/// `allocate` returns a body pointer (or null on OOM); `free` releases one the
-/// scheduler allocated but never delivered (a dead-letter or a teardown drain).
+/// The scheduler's seam into the runtime's copied-payload blocks. An exit/
+/// `DOWN` payload must be freeable by the receiver's ordinary
+/// `zap_proc_envelope_free`, so it lives in a runtime ledger block, like every
+/// copied user payload; the ledger is owned by `abi.zig`, which wires these
+/// function pointers at runtime init. `allocate` returns a body pointer (or
+/// null on OOM) for a signal payload. `free` releases a copied payload body
+/// nobody received: a signal payload the scheduler allocated, or any copied
+/// payload a dying process still had queued or held (`teardownProcess`). In a
+/// runtime that wires the seam, every non-null copied payload is one of its
+/// blocks, so the scheduler frees each one exactly once, through this seam,
+/// whoever allocated it.
 pub const PayloadSeam = struct {
     /// Opaque context threaded to the seam calls (the runtime's ledger).
     context: ?*anyopaque = null,
     /// Allocate `byte_length` payload bytes; null on exhaustion.
     allocate: ?*const fn (context: ?*anyopaque, byte_length: usize) callconv(.c) ?[*]u8 = null,
-    /// Free a payload body the scheduler allocated but did not deliver.
+    /// Free a copied payload body that was never delivered (see above).
     free: ?*const fn (context: ?*anyopaque, body: [*]const u8, byte_length: usize) callconv(.c) void = null,
 };
 

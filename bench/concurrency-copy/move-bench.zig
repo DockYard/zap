@@ -33,6 +33,14 @@
 //!     the measured path. Verified per run: the echo increments the value, so
 //!     the final value must equal the total round-trip count, and the move
 //!     counters must stay at zero.
+//!   * **spawn mode** — the full process lifecycle through the runtime's
+//!     spawn path (`ProcessRuntime.spawn_process` → `zap_proc_spawn`): the
+//!     root spawns one child at a time; the child sends the root one `i64`
+//!     and returns; the root receives it. Per op: one spawn (the per-process
+//!     ARC manager context and its binding, the spawn closure, a pooled
+//!     stack), one first quantum, one copied scalar send and receive, and one
+//!     exit teardown — the row the per-spawn allocation costs show up in.
+//!     Verified per run: the root receives exactly one message per spawn.
 //!
 //! Per (shape, size): one unrecorded warmup pass, then `reps` timed
 //! repetitions; each repetition times ONE batch of `ops` round trips with a
@@ -344,9 +352,64 @@ fn runRawScalarRow() void {
     );
 }
 
+// -- spawn lifecycle row ----------------------------------------------------
+
+/// Spawn→run→exit lifecycles per timed repetition of the spawn row.
+const spawn_lifecycle_ops: usize = 20_000;
+
+/// Child for the spawn row: tell the root it ran, then return (a normal exit).
+fn spawnLifecycleChildRun() void {
+    _ = zap.ProcessRuntime.send_message(root_pid_bits, @as(i64, 1));
+}
+
+/// One lifecycle: spawn a child and wait for its message. On one scheduler the
+/// child runs, sends and is torn down before the root runs again, so the
+/// child's exit teardown is inside the measured op.
+fn spawnLifecycle() i64 {
+    _ = zap.ProcessRuntime.spawn_process(spawnLifecycleChildRun);
+    return zap.ProcessRuntime.receive_i64();
+}
+
+fn runSpawnLifecycleRow() void {
+    const warmup_ops = spawn_lifecycle_ops / 10;
+    root_pid_bits = zap.ProcessRuntime.self_pid_bits();
+
+    var received_total: i64 = 0;
+    var index: usize = 0;
+    while (index < warmup_ops) : (index += 1) {
+        received_total += spawnLifecycle();
+    }
+
+    var rep_per_op: [max_repetition_count]u64 = undefined;
+    var rep: usize = 0;
+    while (rep < repetition_count) : (rep += 1) {
+        const t0 = nowNanoseconds();
+        var op: usize = 0;
+        while (op < spawn_lifecycle_ops) : (op += 1) {
+            received_total += spawnLifecycle();
+        }
+        const t1 = nowNanoseconds();
+        rep_per_op[rep] = (t1 - t0) / spawn_lifecycle_ops;
+    }
+
+    // PROOF, not assumption: every spawned child ran and reported once.
+    const expected_total: i64 = @intCast(warmup_ops + repetition_count * spawn_lifecycle_ops);
+    if (received_total != expected_total)
+        @panic("move-bench: spawn row received a different number of child messages than it spawned children");
+    elision_sink +%= @bitCast(received_total);
+
+    std.mem.sort(u64, rep_per_op[0..repetition_count], {}, std.sort.asc(u64));
+    const median = rep_per_op[repetition_count / 2];
+    const minimum = rep_per_op[0];
+    std.debug.print(
+        "RESULT shape=process size=0B elems=1 mode=spawn reps={d} ops={d} median_per_op_ns={d} min_per_op_ns={d}\n",
+        .{ repetition_count, spawn_lifecycle_ops, median, minimum },
+    );
+}
+
 // -- root process -----------------------------------------------------------
 
-const Mode = enum { move, copy, small, raw, all };
+const Mode = enum { move, copy, small, raw, spawn, all };
 
 var selected_mode: Mode = .all;
 
@@ -371,6 +434,9 @@ fn benchRoot() u8 {
     if (selected_mode == .raw or selected_mode == .all) {
         runRawScalarRow();
     }
+    if (selected_mode == .spawn or selected_mode == .all) {
+        runSpawnLifecycleRow();
+    }
     std.debug.print("elision_sink={d}\n", .{elision_sink});
     std.mem.doNotOptimizeAway(elision_sink);
     return 0;
@@ -381,7 +447,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = arguments.next(); // program name
     const mode_text = arguments.next() orelse "all";
     selected_mode = std.meta.stringToEnum(Mode, mode_text) orelse {
-        std.debug.print("usage: move-bench <move|copy|small|raw|all> [reps]\n", .{});
+        std.debug.print("usage: move-bench <move|copy|small|raw|spawn|all> [reps]\n", .{});
         return error.UnknownMode;
     };
     if (arguments.next()) |reps_text| {
