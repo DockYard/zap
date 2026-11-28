@@ -3564,13 +3564,11 @@ fn frontendStructReflectionNodeKey(struct_name: []const u8) zap.incremental_grap
 /// of the frontend graph (struct surfaces, declaration owners, the
 /// invalidated-struct sets) uses the source name, while an IR function
 /// carries its struct's packed symbol prefix (`Foo__Bar`), so the IR side
-/// decodes it through the inverse of `ast.structSymbolPrefix`. Without
-/// this, a struct with an underscore in a segment had IR function nodes no
-/// declaration root reached, and an edit to one of its bodies compiled
-/// nothing.
+/// decodes it (`ir.Function.structSourceName`). Without this, a struct with
+/// an underscore in a segment had IR function nodes no declaration root
+/// reached, and an edit to one of its bodies compiled nothing.
 fn frontendFunctionStructSourceName(alloc: std.mem.Allocator, function: ir.Function) CompileError!?[]const u8 {
-    const struct_prefix = function.struct_name orelse return null;
-    return ast.structSourceNameFromSymbolPrefix(alloc, struct_prefix) catch |err| switch (err) {
+    return function.structSourceName(alloc) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidStructSymbolPrefix => error.IrFailed,
     };

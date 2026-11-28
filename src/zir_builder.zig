@@ -1246,6 +1246,14 @@ pub const ZirDriver = struct {
     /// owned by some struct (`zap_struct`) *and* that the linker
     /// will publish the symbol as `main` — the reverse lookup from
     /// `main` then resolves to the original Zap function.
+    ///
+    /// The Zap side is the function's source identity: its struct's
+    /// source name (`Tool.Entry_Point`, `Function.structSourceName`), its
+    /// own source name (`blow_up`, `<>`, `Function.source_name`) and its
+    /// arity — never its packed symbols (`Tool.Entry__Point`,
+    /// `blow__up__0`), which double every underscore and spell operators
+    /// out, so a crash trace and `zap addr2line` print what the source
+    /// says.
     fn recordSymbolMapping(
         self: *ZirDriver,
         mangled: []const u8,
@@ -1254,10 +1262,17 @@ pub const ZirDriver = struct {
         if (self.symbol_table_builder == null) {
             self.symbol_table_builder = zap_symbol_table.Builder.init(self.allocator);
         }
-        const local = if (func.local_name.len > 0) func.local_name else func.name;
-        const stripped = zap_symbol_table.Builder.stripAritySuffix(local);
-        const arity: u32 = stripped.arity orelse func.arity;
-        try self.symbol_table_builder.?.record(mangled, func.struct_name, stripped.base, arity);
+        // A `struct_name` the decoder rejects was never packed by
+        // `ast.structSymbolPrefix`: an IR encoding regression, reported as
+        // the emit failure of this function.
+        const struct_source_name = func.structSourceName(self.allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidStructSymbolPrefix => return error.EmitFailed,
+        };
+        defer if (struct_source_name) |source_name| {
+            if (source_name.ptr != func.struct_name.?.ptr) self.allocator.free(source_name);
+        };
+        try self.symbol_table_builder.?.record(mangled, struct_source_name, func.source_name, func.arity);
     }
 
     /// Encode the accumulated symbol table to its canonical binary
@@ -6603,9 +6618,9 @@ pub const ZirDriver = struct {
         }
         // Phase 0 — DWARF foundation: record the mangled-symbol ↔
         // Zap-symbol mapping for the side table that ships alongside
-        // the binary. Skip when the function has no Zap source
-        // identity (synthetic helpers may have a blank `func.name`).
-        if (func.local_name.len > 0 or func.name.len > 0) {
+        // the binary. Skip a function with no Zap source identity (one
+        // built outside the IR builder has no `source_name`).
+        if (func.source_name.len > 0) {
             const mangled = if (self.current_emit_struct) |s|
                 try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ s, emit_name })
             else
@@ -13126,6 +13141,82 @@ test "stale-symbols: a bare call name finds an imported function by its packed l
     const exact = (try driver.findFunctionByLocalName("begin__test__0")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(ir.FunctionId, 7), exact.id);
     try std.testing.expect((try driver.findFunctionByLocalName("begin")) == null);
+}
+
+test "D1: the symbol table records a function's source struct, source name and arity, not its packed symbols" {
+    // The table took the Zap name by stripping `__<arity>` off the packed
+    // local symbol and kept the packed struct prefix, so a crash trace and
+    // `zap addr2line` printed `Crasher.blow__up/0` for `Crasher.blow_up/0`.
+    // Each function below is shaped as the IR builder lowers it.
+    const Case = struct {
+        mangled: []const u8,
+        function: ir.Function,
+        zap_struct: ?[]const u8,
+        zap_local: []const u8,
+        zap_arity: u32,
+    };
+    const cases = [_]Case{
+        .{
+            .mangled = "Crasher.blow__up__0",
+            .function = .{ .id = 1, .name = "Crasher__blow__up__0", .struct_name = "Crasher", .local_name = "blow__up__0", .source_name = "blow_up", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_struct = "Crasher",
+            .zap_local = "blow_up",
+            .zap_arity = 0,
+        },
+        .{
+            .mangled = "Tool.Entry__Point.run__all__2",
+            .function = .{ .id = 2, .name = "Tool.Entry__Point__run__all__2", .struct_name = "Tool.Entry__Point", .local_name = "run__all__2", .source_name = "run_all", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_struct = "Tool.Entry_Point",
+            .zap_local = "run_all",
+            .zap_arity = 2,
+        },
+        .{
+            .mangled = "Math.Ops._lt_gt__2",
+            .function = .{ .id = 3, .name = "Math.Ops___lt_gt__2", .struct_name = "Math.Ops", .local_name = "_lt_gt__2", .source_name = "<>", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_struct = "Math.Ops",
+            .zap_local = "<>",
+            .zap_arity = 2,
+        },
+        .{
+            .mangled = "Crasher.pick__one__1__try",
+            .function = .{ .id = 4, .name = "Crasher__pick__one__1__try", .struct_name = "Crasher", .local_name = "pick__one__1__try", .source_name = "pick_one", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_struct = "Crasher",
+            .zap_local = "pick_one",
+            .zap_arity = 1,
+        },
+        .{
+            .mangled = "main",
+            .function = .{ .id = 5, .name = "____ZapScriptMain__main__1", .struct_name = "____ZapScriptMain", .local_name = "main__1", .source_name = "main", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_struct = "__ZapScriptMain",
+            .zap_local = "main",
+            .zap_arity = 1,
+        },
+        .{
+            .mangled = "run__script__0",
+            .function = .{ .id = 6, .name = "run__script__0", .local_name = "run__script__0", .source_name = "run_script", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .zap_struct = null,
+            .zap_local = "run_script",
+            .zap_arity = 0,
+        },
+    };
+
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    for (cases) |case| try driver.recordSymbolMapping(case.mangled, case.function);
+    const encoded = (try driver.encodeSymbolTable()) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(encoded);
+    const reader = try zap_symbol_table.Reader.init(encoded);
+    try std.testing.expectEqual(@as(u32, cases.len), reader.entry_count);
+    for (cases) |case| {
+        const view = reader.findByMangled(case.mangled) orelse return error.TestUnexpectedResult;
+        if (case.zap_struct) |zap_struct| {
+            try std.testing.expectEqualStrings(zap_struct, view.zap_struct orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(view.zap_struct == null);
+        }
+        try std.testing.expectEqualStrings(case.zap_local, view.zap_local);
+        try std.testing.expectEqual(case.zap_arity, view.zap_arity);
+    }
 }
 
 test "CD-16: a vtable instance builds its box header as the runtime header type" {

@@ -1001,6 +1001,17 @@ pub const Function = struct {
     struct_name: ?[]const u8 = null,
     /// Function name within its struct, with arity suffix (e.g., "puts__1"). Used for per-struct ZIR emission.
     local_name: []const u8 = "",
+    /// The name of the HIR function group this function lowers, as the group
+    /// spells it: unmangled, so `blow_up` and `<>` rather than the packed
+    /// `blow__up__0` and `_lt_gt__2` of `name` and `local_name`. A group's
+    /// typed-clause entrypoints and its `__try` variant carry the group's name
+    /// too. Anything that shows a function to a person (the `.zap-symbols`
+    /// sidecar behind crash traces and `zap addr2line`) reads this, never a
+    /// decoding of the packed symbol. A monomorphized specialization's group
+    /// is named for its specialization (`Enum_map__i64`), so that is its name
+    /// here. Empty only for a function built outside the IR builder, which has
+    /// no Zap source identity.
+    source_name: []const u8 = "",
     scope_id: scope_mod.ScopeId,
     arity: u32,
     params: []const Param,
@@ -1101,6 +1112,21 @@ pub const Function = struct {
     /// release, so the aggregate-component-release pass excludes them
     /// (`ComponentReleaseCollector.isOwnedBoxExtraction`) to avoid a double-free.
     deep_release_owned_locals: std.AutoHashMapUnmanaged(LocalId, void) = .empty,
+
+    /// The source name (`Foo_Bar`, `Tool.Entry_Point`) of the struct this
+    /// function belongs to, or null for a top-level function. `struct_name`
+    /// is the struct's packed symbol prefix (`Foo__Bar`, `Tool.Entry__Point`),
+    /// which the IR builder derives only through `ast.structSymbolPrefix`, so
+    /// it decodes through that encoder's exact inverse,
+    /// `ast.structSourceNameFromSymbolPrefix`. Returns `struct_name` itself
+    /// when it holds no underscore; otherwise the caller owns the result.
+    pub fn structSourceName(
+        self: Function,
+        allocator: std.mem.Allocator,
+    ) (std.mem.Allocator.Error || error{InvalidStructSymbolPrefix})!?[]const u8 {
+        const struct_prefix = self.struct_name orelse return null;
+        return try ast.structSourceNameFromSymbolPrefix(allocator, struct_prefix);
+    }
 };
 
 fn cloneFunction(allocator: std.mem.Allocator, function: Function) CloneError!Function {
@@ -1114,6 +1140,7 @@ fn cloneFunction(allocator: std.mem.Allocator, function: Function) CloneError!Fu
         .debug_column = function.debug_column,
         .struct_name = try cloneOptionalBytes(allocator, function.struct_name),
         .local_name = try cloneBytes(allocator, function.local_name),
+        .source_name = try cloneBytes(allocator, function.source_name),
         .scope_id = function.scope_id,
         .arity = function.arity,
         .params = try cloneParams(allocator, function.params),
@@ -8694,6 +8721,7 @@ pub const IrBuilder = struct {
             .debug_column = zeroBasedSourceCoordinate(debug_span.col),
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
+            .source_name = self.groupSourceName(group),
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params_typed,
@@ -9087,6 +9115,7 @@ pub const IrBuilder = struct {
             .debug_column = zeroBasedSourceCoordinate(debug_span.col),
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
+            .source_name = self.groupSourceName(group),
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params,
@@ -9237,6 +9266,7 @@ pub const IrBuilder = struct {
                 .debug_column = zeroBasedSourceCoordinate(debug_span.col),
                 .struct_name = self.current_struct_prefix,
                 .local_name = try_local_name,
+                .source_name = self.groupSourceName(group),
                 .scope_id = group.scope_id,
                 .arity = group.arity,
                 // P3-J2: the __try variant of a model specialization must be
@@ -21814,16 +21844,22 @@ pub const IrBuilder = struct {
         return self.groupSymbolName(group, clause_index, null);
     }
 
-    /// `groupLocalSymbolName` qualified by the struct the group is emitted in
-    /// (`struct_prefix`; null: top level): the group's full IR symbol.
-    fn groupSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize, struct_prefix: ?[]const u8) ![]const u8 {
-        const raw_name = if (group.name < self.interner.strings.items.len)
+    /// The name `group` is declared under, unmangled (`blow_up`, `<>`): the
+    /// function name every symbol of the group packs (`groupSymbolName`) and
+    /// the `Function.source_name` of every function the group lowers to.
+    fn groupSourceName(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) []const u8 {
+        return if (group.name < self.interner.strings.items.len)
             self.interner.get(group.name)
         else
             "anonymous";
+    }
+
+    /// `groupLocalSymbolName` qualified by the struct the group is emitted in
+    /// (`struct_prefix`; null: top level): the group's full IR symbol.
+    fn groupSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize, struct_prefix: ?[]const u8) ![]const u8 {
         return qualifiedFunctionSymbol(self.allocator, .{
             .struct_prefix = struct_prefix,
-            .function_name = raw_name,
+            .function_name = self.groupSourceName(group),
             .local_group_id = if (group.is_local) group.id else null,
             .arity = group.arity,
             .clause_index = clause_index,
@@ -30298,6 +30334,49 @@ test "a step into a union-dispatched function wraps its piped argument into the 
     // `h` cannot, so its step is a plain call. Both wrap the piped value.
     try std.testing.expect((try unionDispatchArgumentForTest(try irFunctionByLocalNameForTest(program, "g__1"), .try_call_named)).union_local != null);
     try std.testing.expect((try unionDispatchArgumentForTest(try irFunctionByLocalNameForTest(program, "k__1"), .call_named)).union_local != null);
+}
+
+test "D1: every function lowered from a group carries the group's source name" {
+    // The packed symbols double each underscore (`blow__up__0`), so the
+    // sidecar behind crash traces and `zap addr2line` showed `blow__up`.
+    // The group's own name rides on each function it lowers to -- the plain
+    // function, both entrypoints of a type-only overload and the `__try`
+    // variant a `~>` step calls -- so nothing has to decode a symbol.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const program = try buildIrProgramFromSourceForTest(arena.allocator(),
+        \\pub struct Alpha { value :: i64 }
+        \\pub struct Beta { weight :: i64 }
+        \\pub struct Crasher {
+        \\  pub fn blow_up() -> i64 { 1 }
+        \\
+        \\  pub fn describe_value(value :: i64) -> String { "integer" }
+        \\  pub fn describe_value(value :: String) -> String { "string" }
+        \\
+        \\  pub fn pick_one(%Alpha{value: 0} :: Alpha) -> i64 { 1 }
+        \\  pub fn pick_one(%Beta{weight: weight} :: Beta) -> i64 { weight }
+        \\
+        \\  pub fn run_all(alpha :: Alpha) -> i64 {
+        \\    alpha
+        \\    |> pick_one()
+        \\    ~> {
+        \\      _ -> -1
+        \\    }
+        \\  }
+        \\}
+    );
+    const cases = [_]struct { local_name: []const u8, source_name: []const u8 }{
+        .{ .local_name = "blow__up__0", .source_name = "blow_up" },
+        .{ .local_name = "describe__value__1__clause_0", .source_name = "describe_value" },
+        .{ .local_name = "describe__value__1__clause_1", .source_name = "describe_value" },
+        .{ .local_name = "pick__one__1", .source_name = "pick_one" },
+        .{ .local_name = "pick__one__1__try", .source_name = "pick_one" },
+        .{ .local_name = "run__all__1", .source_name = "run_all" },
+    };
+    for (cases) |case| {
+        const function = try irFunctionByLocalNameForTest(program, case.local_name);
+        try std.testing.expectEqualStrings(case.source_name, function.source_name);
+    }
 }
 
 test "a call placed ahead of a union-dispatched function wraps its argument into the union" {

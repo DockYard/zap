@@ -46,9 +46,9 @@
 //! PackedEntry (24 bytes, fixed):
 //!   mangled_offset:    u32  // byte offset into string_blob
 //!   mangled_length:    u32
-//!   zap_struct_offset: u32  // 0xFFFFFFFF if no struct prefix
+//!   zap_struct_offset: u32  // struct source name; 0xFFFFFFFF if top-level
 //!   zap_struct_length: u32  // 0 if no struct prefix
-//!   zap_local_offset:  u32  // function name without arity suffix
+//!   zap_local_offset:  u32  // function source name, no arity
 //!   zap_local_length:  u32
 //!   zap_arity:         u32
 //! ```
@@ -82,14 +82,15 @@ pub const Entry = struct {
     /// `<struct_path>.<local_name>` (e.g. `IO.puts__1`,
     /// `Zest_Runtime.run__0`). Always non-empty.
     mangled: []const u8,
-    /// The Zap struct that owns the function, or `null` for the
-    /// top-level entry point (`main/1`). Multi-segment struct
-    /// paths use `.` separators (e.g. `Foo.Bar.Baz`).
+    /// The source name of the Zap struct that owns the function, or
+    /// `null` for a top-level function. Multi-segment struct paths use
+    /// `.` separators and keep their underscores (`Tool.Entry_Point`,
+    /// never the packed symbol prefix `Tool.Entry__Point`).
     zap_struct: ?[]const u8,
-    /// The Zap function name **with** Zap's `__N` arity suffix
-    /// stripped. `IO.puts__1` -> `"puts"`. The arity travels in
-    /// its own field so consumers can format
-    /// `Struct.name/arity` without re-parsing.
+    /// The function's source name, unmangled and without arity
+    /// (`blow_up` and `<>`, never the packed `blow__up__0` or
+    /// `_lt_gt__2`). The arity travels in its own field so consumers
+    /// can format `Struct.name/arity` without re-parsing.
     zap_local: []const u8,
     /// The Zap function's declared arity. Required so the printer
     /// can disambiguate overloaded clauses (`Foo.bar/0` vs
@@ -195,24 +196,6 @@ pub const Builder = struct {
             }
             try self.record(view.mangled, view.zap_struct, view.zap_local, view.zap_arity);
         }
-    }
-
-    /// Strip Zap's `__<arity>` suffix from `local_name`. Convenience
-    /// for IR callers which carry the suffixed form. Returns the
-    /// original slice if no suffix is present.
-    pub fn stripAritySuffix(local_name: []const u8) struct {
-        base: []const u8,
-        arity: ?u32,
-    } {
-        if (std.mem.lastIndexOf(u8, local_name, "__")) |pos| {
-            const suffix = local_name[pos + 2 ..];
-            if (suffix.len == 0) return .{ .base = local_name, .arity = null };
-            const parsed = std.fmt.parseUnsigned(u32, suffix, 10) catch {
-                return .{ .base = local_name, .arity = null };
-            };
-            return .{ .base = local_name[0..pos], .arity = parsed };
-        }
-        return .{ .base = local_name, .arity = null };
     }
 
     /// Sort entries by mangled name and serialize to the persistent
@@ -465,22 +448,6 @@ pub const Reader = struct {
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
-
-test "Builder.stripAritySuffix recognises Zap's __N convention" {
-    const stripped = Builder.stripAritySuffix("puts__1");
-    try std.testing.expectEqualStrings("puts", stripped.base);
-    try std.testing.expectEqual(@as(?u32, 1), stripped.arity);
-
-    const noSuffix = Builder.stripAritySuffix("plain");
-    try std.testing.expectEqualStrings("plain", noSuffix.base);
-    try std.testing.expectEqual(@as(?u32, null), noSuffix.arity);
-
-    // A trailing `__` with no digits is not a valid arity suffix —
-    // keep the original name so the caller can decide what to do.
-    const trailingUnderscores = Builder.stripAritySuffix("weird__");
-    try std.testing.expectEqualStrings("weird__", trailingUnderscores.base);
-    try std.testing.expectEqual(@as(?u32, null), trailingUnderscores.arity);
-}
 
 test "Builder.encode + Reader.init round-trip a small table" {
     var builder = Builder.init(std.testing.allocator);
