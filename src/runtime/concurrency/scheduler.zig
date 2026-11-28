@@ -3998,17 +3998,19 @@ pub const Scheduler = struct {
         scheduler.emitTrace(.schedule, pcb.pid);
         scheduler.quantum_total += 1;
         scheduler.current_process = pcb;
-        // Publish this process's PRIVATE manager context (plan item 3.1 /
-        // A.4 OQ1, P3-J1) so the runtime's allocation hot path routes every
-        // cell this quantum allocates — and every message it adopts through
-        // the deep-copy walker — into this process's own heap. Save/restore
-        // the prior value so between-quantum and out-of-quantum allocations
-        // (startup/atexit) keep resolving the runtime's bootstrap context
-        // (seeded by `concurrencyStartupForEntry`).
-        const previous_arc_context = process_module.zap_proc_active_arc_context;
-        process_module.zap_proc_active_arc_context = pcb.manager.manager_state;
+        // Publish this thread's execution context for the quantum (P0-09):
+        // a core quantum of this process, on its fiber's exact segment,
+        // owning its PRIVATE heap. `enterExecution` also publishes the
+        // binding as `zap_proc_active_arc_context` (plan item 3.1 / A.4 OQ1,
+        // P3-J1), so the runtime's allocation hot path routes every cell this
+        // quantum allocates — and every message it adopts through the
+        // deep-copy walker — into this process's own heap. The previous
+        // context comes back after the quantum, so between-quantum and
+        // out-of-quantum allocations on the driver keep resolving the
+        // runtime's bootstrap heap (`zap_proc_publish_driver_execution`).
+        const previous_execution = process_module.enterExecution(.coreQuantum(pcb));
         const outcome = fiber_context.resumeFiber(&scheduler.fiber_scheduler_context, &pcb.fiber);
-        process_module.zap_proc_active_arc_context = previous_arc_context;
+        process_module.leaveExecution(previous_execution);
         scheduler.current_process = null;
         // One watchdog request preempts (at most) one quantum: the
         // quantum just ended, so the request — whether it caused the end
@@ -4171,17 +4173,15 @@ pub const Scheduler = struct {
     /// phase at a time on its own `SchedulerContext`.
     pub fn runBlockingPhase(record: *ProcessRecord, pool_context: *fiber_context.SchedulerContext) void {
         const pcb = &record.pcb;
-        // Publish this process's private manager context on the pool thread so
-        // the op's allocations route into its own heap (mirrors `runQuantum`'s
-        // publish; threadlocals are per-thread, so this never disturbs a core).
-        const previous_arc_context = process_module.zap_proc_active_arc_context;
-        process_module.zap_proc_active_arc_context = pcb.manager.manager_state;
-        // Publish WHICH process this thread is running the blocking op of, so
-        // kernel lookups of the current process's state — its raise record
-        // (P0-01: a raise rescued inside a blocking entry) — resolve here,
-        // where no core is running it.
-        const previous_blocking_process = process_module.blocking_phase_process;
-        process_module.blocking_phase_process = pcb;
+        // Publish this thread's execution context for the phase (P0-09): a
+        // blocking phase of this process, on the SAME fiber segment its core
+        // quanta run on, owning its private heap — so the op's allocations
+        // route into that heap (the binding is published as
+        // `zap_proc_active_arc_context`, mirroring `runQuantum`; threadlocals
+        // are per-thread, so this never disturbs a core), and kernel lookups
+        // of the current process — its raise record (P0-01: a raise rescued
+        // inside a blocking entry) — resolve here, where no core runs it.
+        const previous_execution = process_module.enterExecution(.blockingPhase(pcb));
         // Saturate the reduction counters so the op's compiler-emitted
         // safepoints (`reductionSafepoint`) never reach zero and thus never
         // yield: the dirty op is meant to run to completion off-core.
@@ -4192,8 +4192,7 @@ pub const Scheduler = struct {
 
         const outcome = fiber_context.resumeFiber(pool_context, &pcb.fiber);
 
-        process_module.zap_proc_active_arc_context = previous_arc_context;
-        process_module.blocking_phase_process = previous_blocking_process;
+        process_module.leaveExecution(previous_execution);
         process_module.zap_proc_reductions_budget = previous_budget;
         process_module.zap_proc_reductions_remaining = previous_remaining;
 

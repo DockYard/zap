@@ -138,4 +138,6 @@ test "P0-09 init_options_abi_test.zig: the core ABI 1.2 mirrors match the canoni
     try expectSameRootProviderAbi("src/memory/gc/manager.zig", InitOptionsOf(gc_manager.init));
     try std.testing.expectEqual(abi.ROOT_PROVIDER_V1_VERSION, runtime.AbiV1.ROOT_PROVIDER_V1_VERSION);
     try std.testing.expectEqual(abi.ROOT_PROVIDER_V1_VERSION, kernel_root_provider_abi.root_provider_version);
+    // The runtime's provider reads the kernel's execution-roots answer.
+    try std.testing.expectEqual(kernel_root_provider_abi.execution_roots_resolved, runtime.RootProvider.kernel_execution_roots_resolved);
 }

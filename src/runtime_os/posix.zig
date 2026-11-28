@@ -710,12 +710,9 @@ test "posix backend reports the traced-heap root queries per OS (P0-09)" {
 // P0-09 R2 (spec `p0-09-spec.md` §5.2, §7.4): the thread-stack query's results
 // are parsed by pure functions, so every failure branch is a typed failure
 // (null) and never a substituted stack pointer — the silent fallback the
-// pre-P0-09 collector took (T3). P0-09 CP3 lands the parsers; the cell reaches
-// them through `@hasDecl` so it compiles and fails at the base.
+// pre-P0-09 collector took (T3). Every linux and darwin branch runs on any
+// host, because the parsers take the query's answers as arguments.
 test "P0-09 runtime_os: a thread-stack query failure is a typed failure and never a substituted stack pointer" {
-    if (comptime !(@hasDecl(Backend, "segmentFromPthreadAttributes") and @hasDecl(Backend, "segmentFromDarwinStack"))) {
-        return error.ThreadStackSegmentParsersAbsent;
-    }
     const page: usize = 0x4000;
     const stack_low: usize = 0x7000_0000;
     const stack_size: usize = 8 * 1024 * 1024;

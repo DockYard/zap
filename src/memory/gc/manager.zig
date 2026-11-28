@@ -1599,9 +1599,9 @@ test "conservative scan keeps an object referenced only from the caller's frame 
 // P0-09 manager reds (spec `p0-09-spec.md` §7.2, P0-09-TEST-01;
 // `zig build test -Dtest-filter='P0-09'`). Each cell compiles against the
 // P0-09 base and fails by assertion there; CP4 (the collector's proof) turns
-// them green. The cells that need the CP3 root-provider ABI (G1-G3, G7) and
-// the ones whose base failure is a fault (G5, G8 — they need the
-// child-process harness) are written with that surface.
+// them green. The cells that consume the root-provider ABI (G1-G3, G7; the
+// ABI landed in CP3) and the ones whose base failure is a fault (G5, G8 —
+// they need the child-process harness) are written with CP4's collector.
 // ---------------------------------------------------------------------------
 
 /// Mask applied to an address a cell must hold without the conservative scan

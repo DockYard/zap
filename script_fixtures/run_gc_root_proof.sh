@@ -7,10 +7,11 @@
 # model, before user code runs, and refuses every other selection with one
 # class-based diagnostic.
 #
-# Until P0-09 CP3 publishes the running fiber's stack segment, process fibers
-# (concurrency on) have no execution-stack provider, so every TRACED selection
-# with concurrency on is refused: as the manifest manager, at a per-spawn site
-# and through the warm manifest daemon. With concurrency off, Memory.GC stays
+# Until P0-09 CP4 admits the running fiber's stack segment (the kernel
+# publishes it since CP3) together with the collector that consumes it,
+# process fibers (concurrency on) have no execution-stack provider, so every
+# TRACED selection with concurrency on is refused: as the manifest manager, at
+# a per-spawn site and through the warm manifest daemon. With concurrency off, Memory.GC stays
 # admitted on darwin and linux.
 #
 # Cells:

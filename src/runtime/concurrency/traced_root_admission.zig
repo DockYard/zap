@@ -31,9 +31,10 @@ pub const RootClass = enum(u5) {
 pub const RootClassSet = std.EnumSet(RootClass);
 
 /// The root classes a traced process heap has providers for on
-/// `arch`-`os`-`abi`: the canonical `process_fibers` row. No execution
-/// context publishes a running fiber's stack segment yet (P0-09 CP3 lands
-/// it), so no target provides the execution stack.
+/// `arch`-`os`-`abi`: the canonical `process_fibers` row. The kernel
+/// publishes every running fiber's stack segment (P0-09 CP3), but the class
+/// is admitted only with the collector that consumes it (CP4), so no target
+/// provides the execution stack yet.
 pub fn processFiberRootSupport(arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag, abi: std.Target.Abi) RootClassSet {
     var classes = RootClassSet.initOne(.runtime_roots);
     if (arch == .aarch64 or arch == .x86_64) classes.insert(.registers);

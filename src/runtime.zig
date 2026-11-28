@@ -2030,6 +2030,24 @@ const ImageRaiseRecord = struct {
     fn traceUnavailable() bool {
         return false;
     }
+
+    /// The record's runtime-roots ranges (P0-09): the box, its one reference
+    /// into the image heap. Published once at startup
+    /// (`publishRootRanges`); empty before.
+    var root_ranges: [1]AbiV1.ZapRootRangeV1 = .{AbiV1.ZapRootRangeV1.empty};
+    var root_range_count: usize = 0;
+
+    /// Publish the record's runtime-roots ranges (startup, before user code).
+    fn publishRootRanges() void {
+        const box_low = @intFromPtr(&box);
+        root_ranges[0] = .{ .low = box_low, .high = box_low + @sizeOf(ProtocolBox) };
+        root_range_count = root_ranges.len;
+    }
+
+    /// The published runtime-roots ranges.
+    fn rootRanges() []const AbiV1.ZapRootRangeV1 {
+        return root_ranges[0..root_range_count];
+    }
 };
 
 comptime {
@@ -3626,8 +3644,15 @@ var test_only_arc_context_storage: if (builtin.is_test) struct {
     .{ .slab_pool = TestOnlyArcSlabPool.slabPoolInit() }
 else {};
 
+/// The options the test-only manifest manager's `init` last received (P0-09:
+/// the runtime's init site passes core ABI 1.2 options carrying its root
+/// provider). Test builds only.
+var test_only_arc_init_options_seen: if (builtin.is_test) ?AbiV1.ZapInitOptions else void = if (builtin.is_test) null else {};
+
 fn testOnlyArcInit(options: ?*const AbiV1.ZapInitOptions) callconv(.c) ?*anyopaque {
-    _ = options;
+    if (comptime builtin.is_test) {
+        test_only_arc_init_options_seen = if (options) |init_options| init_options.* else null;
+    }
     return @ptrCast(&test_only_arc_context_storage);
 }
 
@@ -4209,8 +4234,10 @@ pub const TracedRootAdmission = struct {
         if (runtime_concurrency_active) .process_fibers else .image_thread;
 
     /// The classes the runtime itself provides on this binary's target
-    /// under `execution_model`. Process fibers have no execution-stack
-    /// provider until P0-09 CP3 publishes the running fiber's segment.
+    /// under `execution_model`. The kernel publishes every process fiber's
+    /// segment (P0-09 CP3), but no first-party collector consumes it until
+    /// Memory.GC attests the root-provider contract (core ABI 1.2, P0-09
+    /// CP4), so process fibers stay without an execution-stack provider.
     pub fn runtimeProvidedRootClasses(comptime execution_model: ExecutionModel) RootClassSet {
         var classes = RootClassSet.initOne(.runtime_roots);
         switch (execution_model) {
@@ -4276,6 +4303,236 @@ pub const TracedRootAdmission = struct {
     }
 };
 
+/// The image's root-provider facts (P0-09; `docs/memory-manager-abi.md`
+/// §4.8): the exact stack segment of the thread that runs startup (the image
+/// thread with concurrency off, the driver with it on) and the main image's
+/// writable segments. Discovered once at startup, through the runtime_os
+/// seam, only when the binary carries a traced manager; immutable after.
+pub const ImageExecution = struct {
+    /// What a discovery found. A null field is a query that is unavailable
+    /// on this target or that failed; it is never replaced by a guess.
+    pub const Discovery = struct {
+        thread_segment: ?AbiV1.ZapRootRangeV1,
+        image_global_ranges: ?[]const AbiV1.ZapRootRangeV1,
+
+        /// Nothing discovered.
+        pub const none: Discovery = .{ .thread_segment = null, .image_global_ranges = null };
+    };
+
+    /// Whose traced heap a startup refusal is about.
+    pub const StartupSubject = enum {
+        /// The manifest manager: its heaps run on the image or driver thread
+        /// (and, with concurrency on, on process fibers).
+        manifest,
+        /// A per-spawn manager: its heaps run only on process fibers, whose
+        /// segments the kernel publishes.
+        per_spawn,
+    };
+
+    /// The most writable segments a main image may have. A Mach-O main image
+    /// carries a handful (`__DATA`, `__DATA_CONST`, `__DATA_DIRTY`, ...), an
+    /// ELF one or two; more fails the discovery rather than truncating it.
+    const max_image_global_ranges: usize = 32;
+
+    var image_global_storage: [max_image_global_ranges]AbiV1.ZapRootRangeV1 = undefined;
+
+    /// The published discovery: `Discovery.none` until startup discovers.
+    var published: Discovery = .none;
+    var published_once: bool = false;
+
+    /// Query the calling thread's stack segment and the main image's
+    /// writable segments. The ranges land in one static buffer, so a later
+    /// call overwrites the slice an earlier one returned.
+    pub fn discover() Discovery {
+        return .{
+            .thread_segment = RuntimeOs.threadStackSegment(),
+            .image_global_ranges = RuntimeOs.imageWritableRanges(&image_global_storage),
+        };
+    }
+
+    /// Discover once, on the thread running startup, and publish the result.
+    fn discoverAndPublish() Discovery {
+        if (!published_once) {
+            published = discover();
+            published_once = true;
+        }
+        return published;
+    }
+
+    /// The startup refusal (user decision Q6) for a `subject` manager that
+    /// declares `declared_caps`, when `discovery` lacks what its traced heap
+    /// needs, or null. A manager that does not declare TRACED needs nothing.
+    /// Every traced heap needs the image globals; a manifest heap also needs
+    /// the startup thread's segment, because the image heap (concurrency
+    /// off) and the bootstrap heap (concurrency on) are collected there.
+    pub fn startupRefusal(subject: StartupSubject, declared_caps: u64, discovery: Discovery) ?[]const u8 {
+        if (decodeReclamationModel(declared_caps) != .traced) return null;
+        const segment_missing = subject == .manifest and discovery.thread_segment == null;
+        const globals_missing = discovery.image_global_ranges == null;
+        return switch (subject) {
+            .manifest => if (segment_missing and globals_missing)
+                comptime discoveryRefusalMessage("the manifest memory manager", "execution_stack, image_globals")
+            else if (segment_missing)
+                comptime discoveryRefusalMessage("the manifest memory manager", "execution_stack")
+            else if (globals_missing)
+                comptime discoveryRefusalMessage("the manifest memory manager", "image_globals")
+            else
+                null,
+            .per_spawn => if (globals_missing)
+                comptime discoveryRefusalMessage("a per-spawn memory manager", "image_globals")
+            else
+                null,
+        };
+    }
+
+    fn discoveryRefusalMessage(comptime subject: []const u8, comptime classes: []const u8) []const u8 {
+        return "zap runtime: " ++ subject ++ " declares TRACED, but startup could not discover the roots for " ++
+            classes ++ " (the startup thread's stack segment or the main image's writable segments); " ++
+            "select a manager whose reclamation model is not TRACED";
+    }
+};
+
+/// The runtime's root provider (P0-09; core ABI 1.2,
+/// `docs/memory-manager-abi.md` §4.8), passed in `ZapInitOptions` to every
+/// manager `init` the runtime performs. A tracing collector asks it for the
+/// roots of the heap it is collecting, in the current execution context:
+///
+///   * the image globals: the main image's writable segments
+///     (`ImageExecution`), the same for every heap;
+///   * with concurrency on, the execution stack and the runtime roots come
+///     from the kernel (`zap_proc_execution_roots`), which knows the
+///     execution context of the calling thread and refuses one that does not
+///     own the heap;
+///   * with concurrency off, the heap must be the image heap and the thread
+///     the image thread: the execution stack is its segment and the runtime
+///     roots are the image raise record.
+///
+/// A refusal ends the offending execution context through the classified
+/// fault terminus (user decision Q2a): a non-root process exits with reason
+/// `:gc_roots_unavailable` and its heap is reclaimed whole at teardown; the
+/// image, a root process, a blocking phase and a foreign thread end the image
+/// with status 1. The heap is never swept after a refusal.
+pub const RootProvider = struct {
+    /// The provider every `init` the runtime performs receives.
+    pub const provider: AbiV1.ZapRootProviderV1 = .{
+        .size = @sizeOf(AbiV1.ZapRootProviderV1),
+        .version = AbiV1.ROOT_PROVIDER_V1_VERSION,
+        ._reserved = 0,
+        .resolve_roots = resolveRoots,
+        .refuse = refuse,
+    };
+
+    /// Mirror of the kernel's `root_provider_abi.execution_roots_resolved`
+    /// (`zap_proc_execution_roots`' answer when it resolved the roots); every
+    /// other answer is a `ZapRootRefusal` value.
+    /// `src/memory/init_options_abi_test.zig` pins the two.
+    pub const kernel_execution_roots_resolved: u32 = 0;
+
+    /// The core ABI 1.2 options for a manager `init`.
+    pub fn initOptions() AbiV1.ZapInitOptions {
+        return .{
+            .size = @sizeOf(AbiV1.ZapInitOptions),
+            .reserved = 0,
+            .root_provider = &provider,
+            .stress_collection_stride = 0,
+            ._reserved_tail = 0,
+        };
+    }
+
+    /// The `ZapRootSetV1.provided` bit for `class`.
+    pub fn rootClassBit(class: TracedRootAdmission.RootClass) u32 {
+        return @as(u32, 1) << @intFromEnum(class);
+    }
+
+    /// A root set with nothing provided, as a collector hands it over.
+    pub fn emptyRootSet() AbiV1.ZapRootSetV1 {
+        return .{
+            .size = @sizeOf(AbiV1.ZapRootSetV1),
+            .provided = 0,
+            .execution_stack = .empty,
+            .image_globals = &no_ranges,
+            .image_global_count = 0,
+            .runtime_roots = &no_ranges,
+            .runtime_root_count = 0,
+        };
+    }
+
+    const no_ranges = [0]AbiV1.ZapRootRangeV1{};
+
+    /// The image heap's roots with concurrency off. `image_context` is the
+    /// image heap (`active_manager_state.context`), `stack_pointer` the
+    /// collecting thread's. Refuses a heap other than the image heap, and a
+    /// thread whose stack is not the image thread's segment. A class
+    /// `discovery` did not establish stays unprovided, so the collection
+    /// cannot sweep.
+    pub fn resolveImageRoots(
+        discovery: ImageExecution.Discovery,
+        image_context: ?*anyopaque,
+        manager_context: *anyopaque,
+        stack_pointer: usize,
+        roots: *AbiV1.ZapRootSetV1,
+    ) ?AbiV1.ZapRootRefusal {
+        const owned_context = image_context orelse return .foreign_execution_context;
+        if (owned_context != manager_context) return .foreign_execution_context;
+        if (discovery.thread_segment) |segment| {
+            if (!segment.contains(stack_pointer)) return .foreign_execution_context;
+            roots.execution_stack = segment;
+            roots.provided |= rootClassBit(.execution_stack);
+        }
+        const raise_record_roots = ImageRaiseRecord.rootRanges();
+        if (raise_record_roots.len != 0) {
+            roots.runtime_roots = raise_record_roots.ptr;
+            roots.runtime_root_count = raise_record_roots.len;
+            roots.provided |= rootClassBit(.runtime_roots);
+        }
+        addImageGlobals(discovery, roots);
+        return null;
+    }
+
+    fn addImageGlobals(discovery: ImageExecution.Discovery, roots: *AbiV1.ZapRootSetV1) void {
+        const ranges = discovery.image_global_ranges orelse return;
+        roots.image_globals = ranges.ptr;
+        roots.image_global_count = ranges.len;
+        roots.provided |= rootClassBit(.image_globals);
+    }
+
+    fn resolveRoots(manager_context: *anyopaque, roots: *AbiV1.ZapRootSetV1) callconv(.c) void {
+        if (resolve(manager_context, roots)) |refusal| refuse(manager_context, refusal);
+    }
+
+    fn resolve(manager_context: *anyopaque, roots: *AbiV1.ZapRootSetV1) ?AbiV1.ZapRootRefusal {
+        if (comptime runtime_concurrency_active) {
+            const answer = ZapConcurrencyKernel.zap_proc_execution_roots(manager_context, roots);
+            if (answer != kernel_execution_roots_resolved) return refusalFromKernel(answer);
+            addImageGlobals(ImageExecution.published, roots);
+            return null;
+        }
+        var stack_marker: u8 = 0;
+        std.mem.doNotOptimizeAway(&stack_marker);
+        return resolveImageRoots(ImageExecution.published, active_manager_state.context, manager_context, @intFromPtr(&stack_marker), roots);
+    }
+
+    fn refusalFromKernel(answer: u32) AbiV1.ZapRootRefusal {
+        inline for (@typeInfo(AbiV1.ZapRootRefusal).@"enum".fields) |field| {
+            if (answer == field.value) return @field(AbiV1.ZapRootRefusal, field.name);
+        }
+        @panic("kernel invariant: zap_proc_execution_roots returned an answer that is neither resolved nor a root refusal");
+    }
+
+    fn refuse(manager_context: *anyopaque, reason: AbiV1.ZapRootRefusal) callconv(.c) noreturn {
+        _ = manager_context;
+        classifiedFault(.runtime, "gc_roots_unavailable", refusalMessage(reason));
+    }
+
+    fn refusalMessage(reason: AbiV1.ZapRootRefusal) []const u8 {
+        return switch (reason) {
+            .foreign_execution_context => "a traced heap was collected from an execution context that does not own it; the heap was not swept",
+            .stack_pointer_outside_segment => "a traced heap's collector ran with its stack pointer outside its execution context's stack segment; the heap was not swept",
+            .root_class_unavailable => "a traced heap's collection could not establish every root class; the heap was not swept",
+        };
+    }
+};
+
 fn zapMemoryStartup() void {
     if (active_manager_state.started) return;
 
@@ -4316,18 +4573,44 @@ fn zapMemoryStartup() void {
         @panic(refusal);
     }
 
-    // `ZapInitOptions` plumbing: a Phase 5.x build-manifest extension
-    // will carry per-manager configuration into a stack-resident
-    // `ZapInitOptions` whose `size` field reflects the caller's
-    // knowledge of the option layout (spec §4.1). Phase 4 has no
-    // option-bearing manager — both `Memory.ARC` and the test
-    // fallback ignore the parameter — so we pass `null` and the
-    // forward-extension contract is satisfied by the spec's "older
-    // manager / newer compiler" branch (`options == null`).
-    const ctx = core.init(null) orelse {
+    // P0-09: a traced manifest heap is collected on this thread, so its
+    // root provider needs this thread's exact stack segment and the image's
+    // writable segments. Both are discovered here, once, before any context
+    // exists; a failed discovery stops a traced manifest before `init` and
+    // before any user code (user decision Q6). A binary without a traced
+    // manager discovers nothing.
+    const discovery: ImageExecution.Discovery = if (decodeReclamationModel(core.declared_caps) == .traced)
+        ImageExecution.discoverAndPublish()
+    else
+        .none;
+    if (ImageExecution.startupRefusal(.manifest, core.declared_caps, discovery)) |refusal| {
+        @panic(refusal);
+    }
+    if (comptime !runtime_concurrency_active) ImageRaiseRecord.publishRootRanges();
+
+    // Core ABI 1.2 options (spec §4.1): every `init` the runtime performs
+    // carries its root provider. A manager below 1.2 reads only the v1.0
+    // prefix; the options live only for the call.
+    const options = RootProvider.initOptions();
+    const ctx = core.init(&options) orelse {
         @panic("zap runtime: active memory manager's init() returned null");
     };
     active_manager_state.context = ctx;
+
+    // P0-09 §5.3: with concurrency on, this thread is the driver. Publish
+    // its execution context — its OS stack segment (empty when no traced
+    // manager needed one) and the bootstrap binding over the context just
+    // created — before any other allocation, so every out-of-quantum
+    // allocation (the rest of startup, atexit) resolves the bootstrap heap
+    // through `zap_proc_active_arc_context`, and `runQuantum` restores this
+    // context between quanta.
+    if (comptime runtime_concurrency_active) {
+        concurrency_bootstrap_binding = .{ .core = core, .context = ctx };
+        ZapConcurrencyKernel.zap_proc_publish_driver_execution(
+            discovery.thread_segment orelse .empty,
+            @ptrCast(&concurrency_bootstrap_binding),
+        );
+    }
 
     // Phase 4.c: install the unified leak-report renderer as the active
     // manager's report sink, when the manager implements the attribution
@@ -4596,8 +4879,9 @@ const ProcessManagerBinding = extern struct {
 /// process quantum (startup / atexit / driver thread between quanta): the
 /// manifest manager's core over the runtime bootstrap context. Pinned (a
 /// module global) so the published pointer stays valid for the program's life.
-/// Written once by `concurrencyStartupForEntry`; only referenced under the
-/// concurrency gate.
+/// Written once by `zapMemoryStartup`, which publishes it as the driver's
+/// execution context (`zap_proc_publish_driver_execution`, P0-09); only
+/// referenced under the concurrency gate.
 var concurrency_bootstrap_binding: ProcessManagerBinding = undefined;
 
 // ============================================================
@@ -4734,6 +5018,13 @@ const ZapConcurrencyKernel = struct {
     // core into a registry slot, and spawn a process under a chosen slot. Slot
     // 0 is the manifest default (also `zap_proc_bind_manager`/`zap_proc_spawn`).
     extern fn zap_proc_register_manager(manager_index: u32, core_vtable: *const anyopaque) callconv(.c) i32;
+    // P0-09 root provider (kernel half): install the runtime's provider
+    // before any bind or spawn; publish the driver thread's execution
+    // context; resolve a collection's execution stack and runtime roots for
+    // the calling thread's context (`RootProvider`).
+    extern fn zap_proc_install_root_provider(provider: *const AbiV1.ZapRootProviderV1) callconv(.c) i32;
+    extern fn zap_proc_publish_driver_execution(segment: AbiV1.ZapRootRangeV1, bootstrap_binding: *anyopaque) callconv(.c) void;
+    extern fn zap_proc_execution_roots(manager_context: *anyopaque, roots: *AbiV1.ZapRootSetV1) callconv(.c) u32;
     extern fn zap_proc_spawn_at(entry: ProcEntry, argument: ?*anyopaque, manager_index: u32) callconv(.c) u64;
     // P5-J2 ergonomic spawn: atomically link/monitor the caller to the child
     // BEFORE it is admitted (Erlang spawn_link/spawn_monitor atomicity — the
@@ -5162,8 +5453,9 @@ const ZapConcurrencyKernel = struct {
     // quantum entry (`process.zig`); the runtime allocation hot path reads it
     // (via `currentManagerContext`) so each process's cells — and every
     // message it adopts — land in its own private heap, wholesale-freed with
-    // it at teardown. Seeded by `concurrencyStartupForEntry` with the
-    // bootstrap context for out-of-quantum (startup/atexit) allocations.
+    // it at teardown. The driver's execution context publishes the bootstrap
+    // binding here for out-of-quantum (startup/atexit) allocations
+    // (`zap_proc_publish_driver_execution`, P0-09).
     // `threadlocal` (P4-J1): under M:N each scheduler thread publishes its own
     // running process's context here, so the alloc hot path reads THIS core's
     // current process — a shared global would mix two cores' heaps and violate
@@ -5181,6 +5473,12 @@ fn concurrencyStartupForEntry() void {
     if (status != 0) {
         @panic("zap: concurrency runtime failed to initialize");
     }
+    // P0-09: install the root provider before any bind, registration or
+    // spawn, so every process heap is created with it and a traced heap can
+    // be admitted only with it.
+    if (ZapConcurrencyKernel.zap_proc_install_root_provider(&RootProvider.provider) != 0) {
+        @panic("zap: concurrency runtime refused the runtime's root provider");
+    }
 
     // P3-J1: bind the REAL manifest memory manager FACTORY (Phase 3 = the
     // ARC default) — its core vtable — so every `zap_proc_spawn` MINTS ITS
@@ -5194,8 +5492,9 @@ fn concurrencyStartupForEntry() void {
     // design.
     const manager_core = active_manager_state.core orelse
         @panic("zap: concurrency runtime bootstrap ran before the memory manager was bound");
-    const bootstrap_context = active_manager_state.context orelse
+    if (active_manager_state.context == null) {
         @panic("zap: concurrency runtime bootstrap ran before the memory manager context was created");
+    }
     const bind_status = ZapConcurrencyKernel.zap_proc_bind_manager(@ptrCast(manager_core));
     if (bind_status != 0) {
         @panic("zap: concurrency runtime failed to bind the manifest memory manager");
@@ -5208,6 +5507,14 @@ fn concurrencyStartupForEntry() void {
     if (comptime multi_manager_active) {
         const registry = @import("zap_manager_registry");
         inline for (registry.entries) |entry| {
+            // P0-09: a traced per-spawn heap needs the image globals; a
+            // failed discovery stops the image here, before user code (Q6).
+            const entry_core: *const AbiV1.ZapMemoryManagerCoreV1 = @ptrCast(@alignCast(entry.core));
+            if (decodeReclamationModel(entry_core.declared_caps) == .traced) {
+                if (ImageExecution.startupRefusal(.per_spawn, entry_core.declared_caps, ImageExecution.discoverAndPublish())) |refusal| {
+                    @panic(refusal);
+                }
+            }
             const register_status = ZapConcurrencyKernel.zap_proc_register_manager(entry.index, entry.core);
             // P0-09: registration runs here, before user code, so a traced
             // per-spawn manager with no process-fiber root provider stops
@@ -5220,17 +5527,6 @@ fn concurrencyStartupForEntry() void {
             }
         }
     }
-
-    // Seed the scheduler-published current-process BINDING (A.4 OQ1) with a
-    // bootstrap `ProcessManagerBinding {manifest_core, bootstrap_context}` so
-    // allocations OUTSIDE any process quantum — during the remainder of
-    // startup, and in atexit handlers after the root process has exited —
-    // resolve BOTH a valid core and private heap. Once the root process is
-    // scheduled, `runQuantum` overwrites this per quantum with the running
-    // process's own binding and restores this bootstrap value between quanta
-    // (`process.zig`, `zap_proc_active_arc_context`).
-    concurrency_bootstrap_binding = .{ .core = manager_core, .context = bootstrap_context };
-    ZapConcurrencyKernel.zap_proc_active_arc_context = @ptrCast(&concurrency_bootstrap_binding);
 
     // P6-J3 Blob-backed String tier: cache the blob payload page layout for
     // the inline pre-filter on the string-concat hot path (`blobStringConcat`
@@ -36223,7 +36519,8 @@ test "BinaryHelpers.utf8Decode returns strict structured results from frame offs
 test "P0-09 startup: a TRACED manifest without a root provider for its execution model stops before user code" {
     const admission = TracedRootAdmission;
     const traced_caps: u64 = 0x4;
-    // Process fibers have no execution-stack provider until CP3.
+    // Process fibers have no execution-stack provider until CP4 admits the
+    // published fiber segment with the collector that consumes it.
     const fiber_refusal = admission.manifestRefusal(traced_caps, .process_fibers) orelse
         return error.TracedManifestAdmittedOnProcessFibers;
     try std.testing.expect(std.mem.indexOf(u8, fiber_refusal, "execution_stack") != null);
@@ -36247,14 +36544,6 @@ test "P0-09 startup: a TRACED manifest without a root provider for its execution
 // raise record with concurrency off, and from the kernel with it on.
 // ---------------------------------------------------------------------------
 
-/// This file, so the cells below can name CP3 declarations that may not
-/// exist yet.
-const p009_runtime = @This();
-
-fn imageRootProviderPresent() bool {
-    return @hasDecl(p009_runtime, "ImageExecution") and @hasDecl(p009_runtime, "RootProvider");
-}
-
 /// A writable global the image-range cells look for.
 var p009_image_global_probe: usize = 0x0909_0909;
 
@@ -36277,11 +36566,10 @@ const ForeignStackPointerProbe = struct {
 };
 
 test "P0-09 image roots: the gate-off provider resolves the main-thread segment, the image ranges and the image raise record" {
-    if (comptime !imageRootProviderPresent()) return error.ImageRootProviderAbsent;
-    const ImageExecution = p009_runtime.ImageExecution;
-    const RootProvider = p009_runtime.RootProvider;
     const host_has_queries = RuntimeOs.caps.supports_thread_stack_bounds and RuntimeOs.caps.supports_image_global_ranges;
     if (!host_has_queries) return error.SkipZigTest;
+    // Startup publishes the image raise record's root ranges.
+    ensureMemoryStartup();
 
     const discovery = ImageExecution.discover();
     const stack_pointer = p009StackPointer();
@@ -36336,8 +36624,6 @@ test "P0-09 image roots: the gate-off provider resolves the main-thread segment,
 }
 
 test "P0-09 startup: a traced manifest whose stack or global discovery fails stops before user code" {
-    if (comptime !imageRootProviderPresent()) return error.ImageRootProviderAbsent;
-    const ImageExecution = p009_runtime.ImageExecution;
     const traced_caps: u64 = 0x4;
     const some_ranges = [_]AbiV1.ZapRootRangeV1{.{ .low = 0x1000, .high = 0x2000 }};
     const segment: AbiV1.ZapRootRangeV1 = .{ .low = 0x7000_0000, .high = 0x7080_0000 };
@@ -36366,13 +36652,12 @@ test "P0-09 startup: a traced manifest whose stack or global discovery fails sto
 }
 
 test "P0-09 roots: the manifest manager's init receives options carrying the runtime's root provider" {
-    if (comptime !(imageRootProviderPresent() and @hasDecl(p009_runtime, "test_only_arc_init_options_seen"))) return error.ImageRootProviderAbsent;
     ensureMemoryStartup();
-    const seen = p009_runtime.test_only_arc_init_options_seen orelse return error.ManifestInitReceivedNoOptions;
+    const seen = test_only_arc_init_options_seen orelse return error.ManifestInitReceivedNoOptions;
     try std.testing.expectEqual(@as(u32, @sizeOf(AbiV1.ZapInitOptions)), seen.size);
-    try std.testing.expectEqual(@as(?*const AbiV1.ZapRootProviderV1, &p009_runtime.RootProvider.provider), seen.root_provider);
+    try std.testing.expectEqual(@as(?*const AbiV1.ZapRootProviderV1, &RootProvider.provider), seen.root_provider);
     try std.testing.expectEqual(@as(u32, 0), seen.stress_collection_stride);
-    const provider = p009_runtime.RootProvider.provider;
+    const provider = RootProvider.provider;
     try std.testing.expectEqual(@as(u32, @sizeOf(AbiV1.ZapRootProviderV1)), provider.size);
     try std.testing.expectEqual(AbiV1.ROOT_PROVIDER_V1_VERSION, provider.version);
 }

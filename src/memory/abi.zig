@@ -932,7 +932,7 @@ pub fn tracedRootContractAttested(abi_minor: u16) bool {
 ///
 /// | Class           | Provided when |
 /// |-----------------|---------------|
-/// | execution_stack | `image_thread`: darwin, or linux with a gnu or musl libc (the thread-stack query). `process_fibers`: never yet — the fiber-segment publication lands in P0-09 CP3. |
+/// | execution_stack | `image_thread`: darwin, or linux with a gnu or musl libc (the thread-stack query). `process_fibers`: not yet — the kernel publishes every fiber's segment (P0-09 CP3), but the class is admitted only with the collector that consumes it and the core ABI 1.2 requirement (CP4). |
 /// | registers       | aarch64 or x86_64 (the manager's clobber-all spill) |
 /// | image_globals   | darwin, or linux with a gnu or musl libc (the main-image segment walk) |
 /// | runtime_roots   | always |
@@ -946,8 +946,11 @@ pub fn tracedRootSupport(
     const platform_queries = platformRootQueriesAvailable(os, abi);
     switch (execution_model) {
         .image_thread => if (platform_queries) classes.insert(.execution_stack),
-        // No execution context publishes a fiber's stack segment until
-        // P0-09 CP3, so no collector running on a fiber can bound its scan.
+        // The kernel publishes every fiber's stack segment (P0-09 CP3), but
+        // no first-party collector consumes it before Memory.GC attests core
+        // ABI 1.2 (CP4). Admitting the class now would hand fiber heaps to a
+        // collector that still bounds its scan by an OS thread (T1); CP4
+        // flips this entry with the ABI 1.2 requirement.
         .process_fibers => {},
     }
     if (arch == .aarch64 or arch == .x86_64) classes.insert(.registers);

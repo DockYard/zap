@@ -3604,9 +3604,10 @@ test "coffSymbolPresent extracts the .zapmem section from a synthesized COFF" {
 // P0-09 — traced-heap admission (spec `p0-09-spec.md` §5.1, §7.4 D1/D3).
 //
 // A TRACED selection is admitted only for a tuple and execution model whose
-// every root class has a provider. Until CP3 publishes the fiber segment, no
-// tuple has an execution-stack provider under `process_fibers`, so every
-// TRACED selection with concurrency on is refused (user decision Q1).
+// every root class has a provider. Until CP4 admits the published fiber
+// segment with the collector that consumes it, no tuple has an
+// execution-stack provider under `process_fibers`, so every TRACED selection
+// with concurrency on is refused (user decision Q1).
 // ---------------------------------------------------------------------------
 
 /// `declared_caps` for a fully-declared TRACED manager (`Memory.GC`): the
@@ -3638,7 +3639,7 @@ const AdmissionCase = struct {
 };
 
 /// Every fork-supported triple under both execution models. Process fibers
-/// have no execution-stack provider until CP3, so every `process_fibers` row
+/// have no execution-stack provider until CP4, so every `process_fibers` row
 /// names it.
 const p009_admission_cases = [_]AdmissionCase{
     .{ .triple = "x86_64-linux-gnu", .execution_model = .image_thread, .missing_classes = "" },
