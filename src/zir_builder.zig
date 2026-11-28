@@ -4606,12 +4606,13 @@ pub const ZirDriver = struct {
             // when it is CONSTRUCTED as a runtime value (`%ConcreteZero{}`)
             // the emission of the constructing struct references it by
             // `@import`, so it needs a real (empty) `struct_decl` file —
-            // exactly like a fields-only struct. The non-selective path's
-            // Step-2.5 stub registration does not run under selective
-            // emission (`zap test`), so this is the only site that gives a
-            // constructed field-less struct its module. A field-less struct
-            // used purely as a NAMESPACE and never constructed simply gets
-            // an (empty, harmless) canonical file; the `shouldEmitStruct`
+            // exactly like a fields-only struct. Module registration ("ZIR:
+            // registering modules") covers only modules a function names,
+            // and a selective update registers none, so this is the only
+            // site that gives a constructed field-less struct its module. A
+            // field-less struct used purely as a NAMESPACE and never
+            // constructed simply gets an (empty, harmless) canonical file;
+            // the `shouldEmitStruct`
             // selection gate below still limits emission to referenced
             // structs under selective compilation.
             if (self.progress) |progress| progress.stage("ZIR: emitting field-only structs", .{});

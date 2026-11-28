@@ -13070,24 +13070,24 @@ test "P4J2: manifest daemon request reports requested progress setup failure" {
     const allocator = std.testing.allocator;
     const invocation_identity = testBuildCacheDigest(0xd5);
 
-    try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
+    // The request, its response and the blocking file live in a private
+    // temporary directory, so no run shares a fixed path with another.
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(tmp_path);
 
-    const request_path = try manifestDaemonRequestPath(allocator, invocation_identity, 0x1237);
+    const request_path = try std.fs.path.join(allocator, &.{ tmp_path, "progress-setup.req" });
     defer allocator.free(request_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, request_path) catch {};
 
-    const response_path = try manifestDaemonResponsePath(allocator, invocation_identity, 0x1237);
+    const response_path = try std.fs.path.join(allocator, &.{ tmp_path, "progress-setup.resp" });
     defer allocator.free(response_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, response_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, response_path) catch {};
 
-    const blocker_path = try std.fmt.allocPrint(allocator, "{s}/p4j2-progress-blocker-d5", .{MANIFEST_DAEMON_DIR});
+    const blocker_path = try std.fs.path.join(allocator, &.{ tmp_path, "progress-blocker" });
     defer allocator.free(blocker_path);
-    defer std.Io.Dir.cwd().deleteFile(global_io, blocker_path) catch {};
-    std.Io.Dir.cwd().deleteFile(global_io, blocker_path) catch {};
     try writeFile(blocker_path, "not a directory");
 
-    const progress_path = try std.fmt.allocPrint(allocator, "{s}/stream.progress", .{blocker_path});
+    const progress_path = try std.fs.path.join(allocator, &.{ blocker_path, "stream.progress" });
     defer allocator.free(progress_path);
 
     const build_opts: std.StringHashMapUnmanaged([]const u8) = .empty;

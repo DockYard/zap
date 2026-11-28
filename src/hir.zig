@@ -4444,9 +4444,7 @@ pub const HirBuilder = struct {
         // call sites with `Map(K_v, V_v)` propagated as `local_types`
         // — masked downstream by monomorphize but still wrong.
         for (self.graph.structs.items) |mod_entry| {
-            if (mod_entry.name.parts.len == 0) continue;
-            const last_part = self.interner.get(mod_entry.name.parts[mod_entry.name.parts.len - 1]);
-            if (!std.mem.eql(u8, last_part, mod_name)) continue;
+            if (!self.structNameMatchesCallQualifier(mod_entry.name, mod_name)) continue;
             const name_id = self.interner.lookupExisting(func_name) orelse continue;
             const fam_id = self.graph.resolveFamily(mod_entry.scope_id, name_id, arity) orelse continue;
             const family = self.graph.getFamily(fam_id);
@@ -16952,6 +16950,49 @@ test "HIR infers applied TypeId for %Box{...} from function return type" {
     const typ = checker.store.getType(result_expr.type_id);
     try std.testing.expect(typ == .applied);
     try std.testing.expectEqual(types_mod.TypeStore.I64, typ.applied.args[0]);
+}
+
+test "HIR resolves a generic return type through a dotted, underscored call qualifier" {
+    // A named call's qualifier is the struct's packed prefix
+    // (`Util.Pick__Mapper` for `Util.Pick_Mapper`). Comparing it with the
+    // raw last segment (`Pick_Mapper`) never matches, so the generic's
+    // return type was never substituted from the arguments.
+    const source =
+        \\pub struct Util.Pick_Mapper {
+        \\  pub fn pick_first(value :: element, _other :: element) -> element { value }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try types_mod.TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    var builder = HirBuilder.init(alloc, parser.interner, &collector.graph, checker.store);
+    defer builder.deinit();
+    _ = try builder.buildProgram(&program);
+
+    const int_arg = Expr{ .kind = .{ .int_lit = 7 }, .type_id = types_mod.TypeStore.I64, .span = .{ .start = 0, .end = 0 } };
+    const call_args = [_]CallArg{ .{ .expr = &int_arg }, .{ .expr = &int_arg } };
+    const resolved = try builder.resolveGenericReturnType(
+        "Util.Pick__Mapper",
+        "pick_first",
+        2,
+        &call_args,
+        types_mod.TypeStore.UNKNOWN,
+    );
+    try std.testing.expectEqual(types_mod.TypeStore.I64, resolved);
 }
 
 test "HIR substitutes field-access type for applied parametric struct receiver" {
