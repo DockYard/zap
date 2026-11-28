@@ -110,10 +110,9 @@ capture() {
 
 # A compile-error fixture: capture BOTH the text render and the JSON projection.
 # `zap run` on a fixture that fails to compile prints the diagnostics and exits
-# non-zero; we only snapshot the diagnostic text, so trailing post-diagnostic
-# noise (the ZIR-stage "undeclared identifier" follow-on) is dropped by the
-# golden capturing only the rendered diagnostic block. To keep that stable we
-# capture the full stream and let the golden pin it.
+# non-zero with nothing after them: the build stops at the front end, so no
+# root lookup, backend output or internal-compiler-error report follows. The
+# full stream is captured, so any such follow-on output is drift.
 compile_case() { # compile_case <name>
   local name="$1"
   local fixture="${CORPUS_DIR}/${name}.zap"

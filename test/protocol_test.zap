@@ -1,4 +1,4 @@
-pub struct Point {
+pub struct ReturnedPoint {
   x :: i64
   y :: i64
 }
@@ -125,7 +125,7 @@ pub struct ProtocolTest {
     }
   }
 
-  fn make_point(x_val :: i64, y_val :: i64) -> Point {
-    %Point{x: x_val, y: y_val}
+  fn make_point(x_val :: i64, y_val :: i64) -> ReturnedPoint {
+    %ReturnedPoint{x: x_val, y: y_val}
   }
 }
