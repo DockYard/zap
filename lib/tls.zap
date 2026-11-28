@@ -10,18 +10,41 @@
   ## The server surface (Phase S5)
 
   `Tls.listen(address, config, backlog)` binds a TLS listener carrying a
-  `Tls.ServerConfig` (cert chain + private key + ALPN), and `Tls.accept(listener,
-  timeout_ms)` accepts the next connection AND completes its TLS 1.3 server
-  handshake, yielding a TLS `Socket` over which `Socket.recv`/`send`/`chunks`/
-  `fold` transparently decrypt/encrypt via the SAME record layer the client uses.
-  The accepted TLS `Socket` is an ordinary single-owner `Socket`: it composes
-  with the `Socket.Server` acceptor/handler pattern (`Process.send_move` a TLS
-  `Socket` to a per-connection handler exactly like a plaintext one — the session
-  travels with the handle). `Tls.upgrade_server(socket, config, timeout_ms)` is
-  the server-side STARTTLS. A bad cert/key fails `Tls.listen` at bind time with
-  `:tls_config_invalid`; a client with no usable cert/signature scheme fails the
-  handshake with `:tls_no_matching_cert`. The server is TLS 1.3-only (no 1.2
-  fallback, no renegotiation).
+  `Tls.ServerConfig` (cert chain + private key + ALPN). Accepting a client and
+  completing its TLS 1.3 server handshake are TWO steps, so whatever accepts
+  never waits on a client's handshake (Erlang's `ssl:transport_accept` /
+  `ssl:handshake`):
+
+  - `Tls.transport_accept(listener, timeout_ms, handshake_timeout_ms)` accepts
+    the next TCP connection and returns it at once as a PENDING `Socket`: it
+    carries the listener's configuration and its own absolute handshake
+    deadline, `handshake_timeout_ms` after the accept. It refuses
+    `recv`/`send` (`:tls_handshake_pending`) until it is completed.
+  - `Tls.handshake(socket)` completes it — typically in the connection's own
+    process, after a `Process.send_move` — within that deadline, yielding a
+    TLS `Socket` over which `Socket.recv`/`send`/`chunks`/`fold`
+    transparently decrypt/encrypt via the SAME record layer the client uses.
+
+  This is how `Socket.Server` serves TLS: its acceptor only accepts, and each
+  connection's process runs the handshake, so a slow, distant, or silent
+  client holds only its own connection process, for at most
+  `handshake_timeout_ms`. `Tls.accept(listener, timeout_ms)` is the one-call
+  form (both steps, back to back, in the caller) for a process that serves
+  one connection at a time.
+
+  The listener's configuration is SHARED, not copied: the listener and every
+  pending connection it accepted each hold one reference, so closing the
+  listener while a connection is still mid-handshake never pulls the key out
+  from under it, and the private key is scrubbed when the last holder lets go
+  (`Tls.server_config_live_count` observes how many configurations are
+  alive). Both a pending and an established TLS `Socket` are ordinary
+  single-owner `Socket`s: `Process.send_move` one to another process exactly
+  like a plaintext one — the configuration reference or the session travels
+  with the handle. `Tls.upgrade_server(socket, config, timeout_ms)` is the
+  server-side STARTTLS. A bad cert/key fails `Tls.listen` at bind time with
+  `:tls_config_invalid`; a client with no usable cert/signature scheme fails
+  the handshake with `:tls_no_matching_cert`. The server is TLS 1.3-only (no
+  1.2 fallback, no renegotiation).
 
   ## A TLS socket IS a `Socket`
 
@@ -326,6 +349,11 @@ pub struct Tls {
     `upgrade/3` can be handed to another process with `Process.send_move`
     (`controlling_process`) exactly like any other `Socket`.
 
+    Only a PLAINTEXT `Socket` upgrades. One that is already TLS — an
+    established session, or an accepted server connection still pending its
+    handshake — fails with `:einval` (and, consumed, is closed) before any
+    handshake byte is sent.
+
     ## Examples
 
         # After the plaintext protocol negotiates STARTTLS:
@@ -390,14 +418,16 @@ pub struct Tls {
     key-mismatched certificate fails IMMEDIATELY with
     `Result.Error(%Socket.Error{reason: :tls_config_invalid})`, before the socket
     binds, so a mis-configured server never silently accepts connections it
-    cannot serve. Returns `Result.Ok(listener)` — a `Socket.Listener` you `accept`
-    with `Tls.accept/2` — or `Result.Error(%Socket.Error{...})` with a transport
-    reason (`:eaddrinuse`, `:eacces`, …) from the bind.
+    cannot serve. Returns `Result.Ok(listener)` — a `Socket.Listener` you accept
+    from with `Tls.transport_accept/3` (or the one-call `Tls.accept/2`) — or
+    `Result.Error(%Socket.Error{...})` with a transport reason (`:eaddrinuse`,
+    `:eacces`, …) from the bind.
 
-    The returned listener is an ordinary single-owner `Socket.Listener`: close it
-    with `Socket.Listener.close` (which also scrubs + frees the stored private
-    key), and drive it with the `Socket.Server` acceptor/handler pattern exactly
-    like a plaintext listener — only swap `Socket.accept` for `Tls.accept`.
+    The returned listener is an ordinary single-owner `Socket.Listener`. Close it
+    with `Socket.Listener.close`: that drops the listener's reference to the
+    configuration, and the private key is scrubbed and freed as soon as no
+    connection it accepted still needs it for a pending handshake. A
+    `Socket.Server` with a `Tls` transport drives it for you.
 
     ## Examples
 
@@ -420,43 +450,149 @@ pub struct Tls {
   }
 
   @doc = """
-    Accepts the next inbound connection on a TLS `listener` AND completes its
-    TLS 1.3 SERVER handshake, BOUNDED by `timeout_ms` (`0` = infinite; the same
-    bounded-accept the trapping acceptor loop needs to stay shutdown-responsive).
-    Returns `Result.Ok(socket)` — a TLS `Socket` over which `Socket.recv`/`send`/
-    `chunks`/`fold` transparently decrypt/encrypt (the SAME record layer the
-    client uses; there is no separate `Tls.recv`/`send`) — or
-    `Result.Error(%Socket.Error{...})`: `:etimedout` when no connection arrives
-    within the deadline, `:tls_no_matching_cert` when the client offers no
-    signature scheme the configured leaf key can produce,
-    `:tls_handshake_failed` for any other handshake failure (a fatal alert, a
-    malformed/truncated ClientHello, a record-layer failure, or the transport
-    failing mid-handshake), or a transport reason from the accept.
+    Accepts the next inbound connection on a TLS `listener` WITHOUT running its
+    handshake, waiting at most `timeout_ms` for one to arrive (`0` = no
+    deadline; the bounded accept a trapping acceptor loop needs to stay
+    shutdown-responsive). Returns `Result.Ok(socket)` at once — a PENDING TLS
+    `Socket` — or `Result.Error(%Socket.Error{...})`: `:etimedout` when no
+    connection arrives in time, `:tls_config_invalid` for a listener that was
+    not bound with `Tls.listen`, or a transport reason from the accept.
 
-    The whole handshake runs under ONE absolute deadline across its round trips,
-    so a slowloris handshake times out and stays killable (it can never pin a
-    blocking-pool thread). On a handshake failure the accepted fd is CLOSED
-    before returning — a failed TLS accept leaks no socket. The accepted TLS
-    `Socket` is single-owner and move-only: `Process.send_move` it to a
-    per-connection handler (the `Socket.Server` pattern) and the session travels
-    with the handle.
+    The pending `Socket` carries a reference to the listener's configuration and
+    its own ABSOLUTE handshake deadline, `handshake_timeout_ms` after this
+    accept (`0` = none). Complete it with `Tls.handshake/1` before any I/O:
+    until then `Socket.recv`/`send` refuse it with `:tls_handshake_pending`. It is
+    an ordinary single-owner `Socket`, so it can be `Process.send_move`d first —
+    the deadline travels with it and a move never resets it. Because this call
+    reads nothing from the client, a slow or silent client can never hold the
+    process that accepts: that is the `Socket.Server` TLS acceptor's step.
+    Closing a pending `Socket` (or its owner dying) releases its configuration
+    reference; the listener's private key is scrubbed when the last holder lets
+    go.
 
     ## Examples
 
-        case Tls.accept(listener, 50) {
-          Result.Ok(connection)                          -> dispatch(connection)
+        case Tls.transport_accept(listener, 50, 5000) {
+          Result.Ok(pending) ->
+            {
+              handler = Process.spawn(&MyApp.Connection.serve/0)
+              Process.send_move((Pid.of(handler.raw) :: Pid(Socket)), pending)
+            }
           Result.Error(%Socket.Error{reason: :etimedout}) -> keep_serving()
-          Result.Error(_error)                           -> :accept_failed
+          Result.Error(_error) -> :accept_failed
+        }
+    """
+
+  @available_on(:network)
+
+  pub fn transport_accept(listener :: Socket.Listener, timeout_ms :: i64, handshake_timeout_ms :: i64) -> Result(Socket, Socket.Error) {
+    case :zig.SocketRuntime.tls_transport_accept(listener.zap_socket_handle, timeout_ms, handshake_timeout_ms) {
+      0 -> Result(Socket, Socket.Error).Error(Socket.Error.from_code(:zig.SocketRuntime.last_error()))
+      handle_bits -> Result(Socket, Socket.Error).Ok(%Socket{zap_socket_handle: handle_bits})
+    }
+  }
+
+  @doc = """
+    Completes the TLS 1.3 SERVER handshake of a PENDING `Socket` (one
+    `Tls.transport_accept/3` returned), in whichever process owns it now,
+    within the absolute deadline it was given at its accept. Returns
+    `Result.Ok(socket)` — the same connection, now a TLS `Socket` over which
+    `Socket.recv`/`send`/`chunks`/`fold` transparently decrypt/encrypt — or
+    `Result.Error(%Socket.Error{...})`: `:etimedout` when the deadline passes
+    first (including one that had already passed), `:tls_no_matching_cert` when
+    the client offers no signature scheme the configured leaf key can produce,
+    `:tls_handshake_failed` for any other handshake failure (a fatal alert, a
+    malformed/truncated ClientHello, a record-layer failure, or the transport
+    failing mid-handshake), or `:einval` for a `Socket` that is not a pending
+    TLS server connection.
+
+    CONSUMES `socket`: on failure it is CLOSED before returning (its
+    configuration reference released), so a failed or timed-out handshake leaks
+    neither the connection nor the key. The handshake runs under ONE absolute
+    deadline across its round trips and stays killable, so a slowloris client
+    can never pin a blocking-pool thread past the deadline.
+
+    ## Examples
+
+        pending = receive Socket {
+          moved -> moved
+        }
+        case Tls.handshake(pending) {
+          Result.Ok(secure)    -> serve(secure)
+          Result.Error(_error) -> nil
+        }
+    """
+
+  @available_on(:network)
+
+  pub fn handshake(socket :: Socket) -> Result(Socket, Socket.Error) {
+    case :zig.SocketRuntime.tls_server_handshake(socket.zap_socket_handle) {
+      0 -> Result(Socket, Socket.Error).Ok(socket)
+      reason -> {
+        _closed = Socket.close(socket)
+        Result(Socket, Socket.Error).Error(%Socket.Error{reason: Socket.Error.reason_from_code(reason)})
+      }
+    }
+  }
+
+  @doc = """
+    Accepts the next inbound connection on a TLS `listener` AND completes its
+    TLS 1.3 SERVER handshake in the CALLING process: `Tls.transport_accept/3`
+    followed by `Tls.handshake/1`, with `timeout_ms` bounding both the wait for
+    a connection (`0` = no deadline) and, from the accept, the handshake.
+    Returns `Result.Ok(socket)` — a TLS `Socket` over which `Socket.recv`/`send`/
+    `chunks`/`fold` transparently decrypt/encrypt (the SAME record layer the
+    client uses; there is no separate `Tls.recv`/`send`) — or either step's
+    `Result.Error(%Socket.Error{...})` (`:etimedout`, `:tls_no_matching_cert`,
+    `:tls_handshake_failed`, a transport reason). A failed handshake closes the
+    accepted connection before returning.
+
+    The caller waits out the client's handshake, so this suits a process that
+    serves one connection at a time. A server loop accepting many clients uses
+    the two steps apart, running each handshake in the connection's own
+    process — `Socket.Server` does — so no client's handshake ever holds the
+    accept loop. The accepted TLS `Socket` is single-owner and move-only:
+    `Process.send_move` it to another process and the session travels with the
+    handle.
+
+    ## Examples
+
+        case Tls.accept(listener, 5000) {
+          Result.Ok(connection)                           -> serve(connection)
+          Result.Error(%Socket.Error{reason: :etimedout}) -> :no_client
+          Result.Error(_error)                            -> :accept_failed
         }
     """
 
   @available_on(:network)
 
   pub fn accept(listener :: Socket.Listener, timeout_ms :: i64) -> Result(Socket, Socket.Error) {
-    case :zig.SocketRuntime.tls_accept(listener.zap_socket_handle, timeout_ms) {
-      0 -> Result(Socket, Socket.Error).Error(Socket.Error.from_code(:zig.SocketRuntime.last_error()))
-      handle_bits -> Result(Socket, Socket.Error).Ok(%Socket{zap_socket_handle: handle_bits})
+    case Tls.transport_accept(listener, timeout_ms, timeout_ms) {
+      Result.Ok(pending) -> Tls.handshake(pending)
+      Result.Error(error) -> Result(Socket, Socket.Error).Error(error)
     }
+  }
+
+  @doc = """
+    How many TLS server configurations are alive in this program — one per open
+    TLS listener and per `Tls.upgrade_server` in progress, kept alive past its
+    listener's close by any connection it accepted that is still pending its
+    handshake. Each holds a private key, so this is the private-key leak oracle:
+    it returns to its earlier value once every listener is closed and every
+    pending connection has completed its handshake or closed, the moment the
+    last key is scrubbed.
+
+    ## Examples
+
+        before = Tls.server_config_live_count()
+        # … serve, then close the listener and let pending handshakes finish …
+        Tls.server_config_live_count() == before
+    """
+
+  @available_on(:network)
+
+  pub fn server_config_live_count() -> i64 {
+    :zig.SocketRuntime.tls_server_config_live_count()
   }
 
   @doc = """
@@ -477,6 +613,11 @@ pub struct Tls {
     `:tls_handshake_failed` for a handshake failure, or a transport reason — on
     failure, in which case the underlying socket is CLOSED (the argument was
     consumed by the move, so it is torn down rather than leaked).
+
+    Only a PLAINTEXT `Socket` upgrades. One that is already TLS — an
+    established session, or an accepted server connection still pending its
+    handshake (complete that with `Tls.handshake/1`) — fails with `:einval` and
+    is closed, before any configuration is parsed or any handshake byte sent.
 
     ## Examples
 

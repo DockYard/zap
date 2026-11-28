@@ -54,6 +54,20 @@
 //! owns it at that instant: the receiver's ledger sweep, the sender's
 //! dead-letter undo, or the in-flight envelope's reclaim hook.
 //!
+//! ## TLS state binds once, onto a plaintext socket
+//!
+//! A slot's opaque `tls_state` is one of three things, named by its `kind`:
+//! a `*TlsSession` (`.tls_session`), or one reference to a shared
+//! `*TlsServerConfig` (`.tls_listener`, `.tls_server_pending`). Every
+//! operation that binds TLS state — `attachTls`, `attachServerConfig`,
+//! `attachServerPending`, `upgradeToTls` — requires a `.plain` slot and
+//! refuses any other kind, leaving it untouched. Overwriting held state would
+//! orphan it: a session never scrubbed, or a config reference never released,
+//! so its private key would never be scrubbed. The one transition between two
+//! TLS states, a pending connection completing its handshake, is its own
+//! operation (`completeServerHandshake`): it swaps the config reference for the
+//! session and hands the reference back for the bridge to release.
+//!
 //! ## Memory safety: stale/foreign handles PANIC, never corrupt
 //!
 //! Handles are `{slot, generation}` pairs into a segmented, TYPE-STABLE
@@ -151,9 +165,22 @@ pub const SocketKind = enum(u8) {
     /// chain + private key + ALPN list) instead of a session. The socket does
     /// NOT itself carry TLS traffic — each accepted connection runs its own
     /// server handshake — but the tag distinguishes the config from a session on
-    /// the close path, so teardown frees it through `tlsFreeServerConfig` (not
-    /// `tlsFreeSession`).
+    /// the close path, so teardown releases the listener's reference to it
+    /// through `tlsServerConfigRelease` (never `tlsFreeSession`).
     tls_listener = 2,
+    /// An ACCEPTED TLS SERVER CONNECTION whose server handshake has not run
+    /// yet (`Tls.transport_accept`): a connected plaintext socket whose
+    /// `tls_state` holds ONE RETAINED reference to the listener's shared
+    /// `*TlsServerConfig`, and whose `handshake_deadline_ms` is the absolute
+    /// instant its handshake must finish by. It carries no traffic — the
+    /// bridge refuses `recv`/`send` on it — until the handshake
+    /// (`completeServerHandshake`) turns it into a `.tls_session` in place.
+    /// The tag tells the close path to RELEASE that one config reference, so
+    /// a pending connection closed on any path (explicit close, a failed
+    /// handshake, kill/crash sweep, handoff undo, dead-letter reclaim) drops
+    /// exactly the reference it took — and the last release anywhere scrubs
+    /// the private key.
+    tls_server_pending = 3,
 };
 
 /// Reserved generation marking a retired slot (never reissued): a slot
@@ -240,7 +267,17 @@ const Slot = struct {
     /// `upgradeToTls` (STARTTLS), carried across a cross-process move by
     /// `beginHandoff`, and handed back on EVERY close path so the session is
     /// scrubbed + freed exactly once (the no-key-residue / no-leak guarantee).
+    /// For a `.tls_listener` or `.tls_server_pending` slot it is one reference
+    /// to a shared `*TlsServerConfig` instead (see `SocketKind`).
     tls_state: ?*anyopaque,
+    /// The ABSOLUTE monotonic instant (milliseconds; `0` = no deadline) by
+    /// which a `.tls_server_pending` socket's server handshake must finish,
+    /// fixed when the connection was accepted (`attachServerPending`); `0`
+    /// for every other kind. Stored and returned (`handshakeDeadline`) but
+    /// never compared against a clock here — this module reads no clock —
+    /// and carried across a cross-process move by `beginHandoff`, so moving
+    /// a pending connection to its handler never resets its budget.
+    handshake_deadline_ms: i64,
     /// Intrusive free-list link (slot index; guarded by the domain lock).
     next_free: u32,
 };
@@ -358,9 +395,11 @@ pub const SocketDomain = struct {
         acquired.slot.owner_pid_bits = owner_pid_bits;
         acquired.slot.local_port = local_port;
         acquired.slot.kind = socket_kind;
-        // A freshly opened socket carries no TLS session; the handshake path
-        // (`attachTls`) or a STARTTLS `upgradeToTls` sets it later.
+        // A freshly opened socket carries no TLS state and no handshake
+        // deadline; the attach operations (or a STARTTLS `upgradeToTls`) set
+        // them later.
         acquired.slot.tls_state = null;
+        acquired.slot.handshake_deadline_ms = 0;
         // Publish: occupied, this generation. `.release` orders the
         // fd/owner/kind writes above before any acquire-load of the state —
         // a reader that validates the generation is guaranteed to see them.
@@ -417,13 +456,27 @@ pub const SocketDomain = struct {
     /// The bridge calls this AFTER `kind(handle) == .tls_session` to recover
     /// the session pointer it casts back to `*TlsSession`; for a `.tls_session`
     /// slot the pointer is guaranteed non-null (set atomically with the kind
-    /// flip by `attachTls`/`upgradeToTls`). Reads only the type-stable slot —
-    /// never faults, never dereferences the session.
+    /// flip by `attachTls`/`upgradeToTls`). For a `.tls_listener` or
+    /// `.tls_server_pending` slot it is the held `*TlsServerConfig` reference.
+    /// Reads only the type-stable slot — never faults, never dereferences the
+    /// state.
     pub fn tlsState(domain: *SocketDomain, handle: SocketHandle) ?*anyopaque {
         const slot = domain.slotPointer(handle) orelse return null;
         const state: SlotState = @bitCast(slot.state.load(.acquire));
         if (state.occupancy != .occupied or state.generation != handle.generation) return null;
         return slot.tls_state;
+    }
+
+    /// The absolute handshake deadline of a live handle (monotonic ms, `0` =
+    /// none): the instant a `.tls_server_pending` socket's server handshake
+    /// must finish by, `0` for every other kind; null when the handle is
+    /// stale. The bridge reads it when the handshake runs, in whichever
+    /// process owns the connection by then.
+    pub fn handshakeDeadline(domain: *SocketDomain, handle: SocketHandle) ?i64 {
+        const slot = domain.slotPointer(handle) orelse return null;
+        const state: SlotState = @bitCast(slot.state.load(.acquire));
+        if (state.occupancy != .occupied or state.generation != handle.generation) return null;
+        return slot.handshake_deadline_ms;
     }
 
     /// What a successful `close` hands back to the bridge: the fd it must now
@@ -436,10 +489,11 @@ pub const SocketDomain = struct {
     /// socket returns `tls_state == null`.
     ///
     /// `kind` tells the bridge WHAT the opaque `tls_state` is (Phase S5), so it
-    /// can free it correctly: a `.tls_session` connection frees via
-    /// `tlsFreeSession`, a `.tls_listener` frees its `*TlsServerConfig` via
-    /// `tlsFreeServerConfig`, and a `.plain` socket has a null `tls_state`
-    /// (nothing to free). Without the tag the two erased pointer types would be
+    /// can drop it correctly: a `.tls_session` connection frees via
+    /// `tlsFreeSession`, a `.tls_listener` or `.tls_server_pending` socket
+    /// releases its one `*TlsServerConfig` reference via
+    /// `tlsServerConfigRelease`, and a `.plain` socket has a null `tls_state`
+    /// (nothing to drop). Without the tag the erased pointer types would be
     /// indistinguishable on the shared close path.
     pub const ClosedSocket = struct {
         fd: Fd,
@@ -492,10 +546,12 @@ pub const SocketDomain = struct {
     /// generation is NOT bumped — the SAME handle keeps naming the socket, now
     /// TLS (a fresh connect's handle was never used for plaintext I/O, so there
     /// is nothing to invalidate — UNLIKE `upgradeToTls`). Returns true on
-    /// success; false when the handle is stale/forged or not owned by
-    /// `from_pid_bits` (defense in depth over the caller's ledger gate), leaving
-    /// the slot UNTOUCHED. The `.release` re-store of the (unchanged) state word
-    /// orders the `tls_state`/`kind` writes before any later acquire-load.
+    /// success; false when the handle is stale/forged, not owned by
+    /// `from_pid_bits` (defense in depth over the caller's ledger gate), or not
+    /// a `.plain` socket (module doc: TLS state binds once, onto a plaintext
+    /// socket), leaving the slot UNTOUCHED. The `.release` re-store of the
+    /// (unchanged) state word orders the `tls_state`/`kind` writes before any
+    /// later acquire-load.
     pub fn attachTls(
         domain: *SocketDomain,
         handle: SocketHandle,
@@ -508,6 +564,7 @@ pub const SocketDomain = struct {
         const state: SlotState = @bitCast(slot.state.load(.acquire));
         if (state.occupancy != .occupied or state.generation != handle.generation) return false;
         if (slot.owner_pid_bits != from_pid_bits) return false;
+        if (slot.kind != .plain) return false;
         slot.tls_state = tls_state;
         slot.kind = .tls_session;
         slot.state.store(@bitCast(state), .release);
@@ -521,12 +578,12 @@ pub const SocketDomain = struct {
     /// generation is NOT bumped — the SAME listener handle keeps naming the
     /// socket, now a TLS listener (a fresh listener was never used for anything
     /// else, so there is nothing to invalidate — the fresh-connect `attachTls`
-    /// posture). Returns true on success; false when the handle is stale/forged
-    /// or not owned by `from_pid_bits` (defense in depth over the caller's ledger
-    /// gate), leaving the slot UNTOUCHED. The `.release` re-store of the
-    /// (unchanged) state word orders the `tls_state`/`kind` writes before any
-    /// later acquire-load — so the accept path sees the config and the close path
-    /// sees the `.tls_listener` kind.
+    /// posture). Returns true on success; false when the handle is stale/forged,
+    /// not owned by `from_pid_bits` (defense in depth over the caller's ledger
+    /// gate), or not a `.plain` socket, leaving the slot UNTOUCHED. The
+    /// `.release` re-store of the (unchanged) state word orders the
+    /// `tls_state`/`kind` writes before any later acquire-load — so the accept
+    /// path sees the config and the close path sees the `.tls_listener` kind.
     pub fn attachServerConfig(
         domain: *SocketDomain,
         handle: SocketHandle,
@@ -539,10 +596,76 @@ pub const SocketDomain = struct {
         const state: SlotState = @bitCast(slot.state.load(.acquire));
         if (state.occupancy != .occupied or state.generation != handle.generation) return false;
         if (slot.owner_pid_bits != from_pid_bits) return false;
+        if (slot.kind != .plain) return false;
         slot.tls_state = server_config;
         slot.kind = .tls_listener;
         slot.state.store(@bitCast(state), .release);
         return true;
+    }
+
+    /// Make a LIVE, just-accepted plaintext connection a PENDING TLS server
+    /// connection (the `Tls.transport_accept` path): validate generation +
+    /// occupancy + ownership by `from_pid_bits` + `.plain`, then bind the
+    /// caller's already-RETAINED `*TlsServerConfig` reference, record the
+    /// ABSOLUTE `handshake_deadline_ms`, and flip `kind` to
+    /// `.tls_server_pending` as ONE atomic step under `domain_lock`. No
+    /// generation bump: the accepted handle never did I/O, so there is nothing
+    /// to invalidate. On success the slot owns the reference (every close path
+    /// hands it back with the pending kind, `completeServerHandshake` hands it
+    /// back when the handshake succeeds); on failure — a stale/forged handle, a
+    /// foreign owner, a socket that is not `.plain` — the slot is UNTOUCHED and
+    /// the reference is still the caller's to release.
+    pub fn attachServerPending(
+        domain: *SocketDomain,
+        handle: SocketHandle,
+        from_pid_bits: u64,
+        retained_server_config: *anyopaque,
+        handshake_deadline_ms: i64,
+    ) bool {
+        const slot = domain.slotPointer(handle) orelse return false;
+        domain.lockDomain();
+        defer domain.domain_lock.unlock();
+        const state: SlotState = @bitCast(slot.state.load(.acquire));
+        if (state.occupancy != .occupied or state.generation != handle.generation) return false;
+        if (slot.owner_pid_bits != from_pid_bits) return false;
+        if (slot.kind != .plain) return false;
+        slot.tls_state = retained_server_config;
+        slot.handshake_deadline_ms = handshake_deadline_ms;
+        slot.kind = .tls_server_pending;
+        slot.state.store(@bitCast(state), .release);
+        return true;
+    }
+
+    /// Complete a PENDING TLS server connection whose handshake succeeded
+    /// (`Tls.handshake`): validate generation + occupancy + ownership by
+    /// `from_pid_bits` + `.tls_server_pending`, then bind the established
+    /// `session`, clear the handshake deadline, and flip `kind` to
+    /// `.tls_session` as ONE atomic step under `domain_lock`. No generation
+    /// bump: a pending socket can do no I/O (the bridge refuses it), so the
+    /// same handle simply names the established connection from here on.
+    /// Returns the `*TlsServerConfig` reference the slot held — the bridge must
+    /// release it (outside this lock: the last release scrubs and frees) — or
+    /// null when the handle is stale/forged, foreign, or not pending, leaving
+    /// the slot UNTOUCHED (the session is then still the caller's to free).
+    pub fn completeServerHandshake(
+        domain: *SocketDomain,
+        handle: SocketHandle,
+        from_pid_bits: u64,
+        session: *anyopaque,
+    ) ?*anyopaque {
+        const slot = domain.slotPointer(handle) orelse return null;
+        domain.lockDomain();
+        defer domain.domain_lock.unlock();
+        const state: SlotState = @bitCast(slot.state.load(.acquire));
+        if (state.occupancy != .occupied or state.generation != handle.generation) return null;
+        if (slot.owner_pid_bits != from_pid_bits) return null;
+        if (slot.kind != .tls_server_pending) return null;
+        const released_server_config = slot.tls_state.?;
+        slot.tls_state = session;
+        slot.handshake_deadline_ms = 0;
+        slot.kind = .tls_session;
+        slot.state.store(@bitCast(state), .release);
+        return released_server_config;
     }
 
     /// STARTTLS upgrade (the `Tls.upgrade` path): CONSUME the plaintext handle
@@ -554,10 +677,12 @@ pub const SocketDomain = struct {
     /// never accidental plaintext I/O over a now-encrypted socket; the OQ2
     /// consume floor). The owner is UNCHANGED (this is not a cross-process
     /// handoff — no `in_flight`, the same process keeps owning). Returns the
-    /// successor handle, or null when the handle is stale/forged or not owned
-    /// by `from_pid_bits`, leaving the slot UNTOUCHED (the retire-edge carve is
-    /// the only fallible step and runs before ANY mutation — the "did not mutate
-    /// on failure" contract, exactly like `beginHandoff`). At the generation-
+    /// successor handle, or null when the handle is stale/forged, not owned
+    /// by `from_pid_bits`, or not a `.plain` socket (module doc: TLS state
+    /// binds once, onto a plaintext socket), leaving the slot UNTOUCHED (the
+    /// retire-edge carve is the only fallible step and runs before ANY
+    /// mutation — the "did not mutate on failure" contract, exactly like
+    /// `beginHandoff`). At the generation-
     /// exhaustion retire edge the SAME fd is re-homed on a fresh slot (the old
     /// slot retired, never reissued) so a `{slot, generation}` pair is never
     /// reused and the fd never closes. `live_socket_count` is conserved across
@@ -574,6 +699,7 @@ pub const SocketDomain = struct {
         const state: SlotState = @bitCast(slot.state.load(.acquire));
         if (state.occupancy != .occupied or state.generation != handle.generation) return null;
         if (slot.owner_pid_bits != from_pid_bits) return null;
+        if (slot.kind != .plain) return null;
 
         if (state.generation == retired_generation - 1) {
             // Generation space exhausted on this slot: re-home the SAME fd on a
@@ -602,6 +728,8 @@ pub const SocketDomain = struct {
             acquired.slot.local_port = preserved_port;
             acquired.slot.kind = .tls_session;
             acquired.slot.tls_state = tls_state;
+            // The source is `.plain`, so it carried no handshake deadline.
+            acquired.slot.handshake_deadline_ms = 0;
             acquired.slot.state.store(@bitCast(SlotState{
                 .generation = acquired.handle.generation,
                 .occupancy = .occupied,
@@ -705,6 +833,9 @@ pub const SocketDomain = struct {
             // ultimately closes the successor scrubs + frees the one session
             // exactly once (never two processes sharing it).
             const preserved_tls_state = slot.tls_state;
+            // A moved PENDING connection carries its handshake deadline too:
+            // it was fixed at the accept, and a move never resets it.
+            const preserved_handshake_deadline_ms = slot.handshake_deadline_ms;
             slot.state.store(@bitCast(SlotState{
                 .generation = retired_generation,
                 .occupancy = .retired,
@@ -715,6 +846,7 @@ pub const SocketDomain = struct {
             acquired.slot.local_port = preserved_port;
             acquired.slot.kind = preserved_kind;
             acquired.slot.tls_state = preserved_tls_state;
+            acquired.slot.handshake_deadline_ms = preserved_handshake_deadline_ms;
             acquired.slot.state.store(@bitCast(SlotState{
                 .generation = acquired.handle.generation,
                 .occupancy = .occupied,
@@ -830,6 +962,7 @@ pub const SocketDomain = struct {
             .local_port = 0,
             .kind = .plain,
             .tls_state = null,
+            .handshake_deadline_ms = 0,
             .next_free = no_free_slot,
         };
         // Publish the carve AFTER the slot (and its segment pointer) are
@@ -853,8 +986,10 @@ pub const SocketDomain = struct {
         // captured it to hand back, and a recycled/retired slot must never
         // carry a stale session pointer into its next life (a fresh `open`
         // re-nulls it too; this is defense in depth so an inspecting reader
-        // never sees a dangling pointer on a free/retired slot).
+        // never sees a dangling pointer on a free/retired slot). The handshake
+        // deadline goes with it.
         slot.tls_state = null;
+        slot.handshake_deadline_ms = 0;
         const retiring = current_generation == retired_generation - 1;
         if (retiring) {
             // Generation space exhausted: park the slot permanently so the
@@ -1703,4 +1838,213 @@ test "SocketDomain.beginHandoff: the retire edge preserves the TLS session on th
     try testing.expect(domain.completeHandoff(successor, 0xBBBB));
     const closed = domain.close(successor) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?*anyopaque, session), closed.tls_state);
+}
+
+// ---------------------------------------------------------------------------
+// Pending TLS server connections — `attachServerPending` /
+// `completeServerHandshake` / `handshakeDeadline` — and the plaintext-only
+// binding rule every TLS attach enforces. The config and session pointers are
+// opaque markers: the table never dereferences them (the reference counting
+// and the handshake are the bridge's, exercised by the socket_io/abi suites).
+// ---------------------------------------------------------------------------
+
+test "SocketDomain.attachServerPending: binds a retained config and an absolute handshake deadline, kind tls_server_pending, no generation bump; close hands the config back with that kind" {
+    var domain = SocketDomain.init();
+    defer domain.deinit();
+
+    const handle = try domain.open(12, 0xAB, 5555, .plain);
+    try testing.expectEqual(@as(?i64, 0), domain.handshakeDeadline(handle));
+
+    const config = fakeTlsState(21);
+    try testing.expect(domain.attachServerPending(handle, 0xAB, config, 987_654));
+
+    // SAME handle still names the connection — now pending its handshake.
+    try testing.expect(domain.isLive(handle));
+    try testing.expectEqual(@as(?SocketKind, .tls_server_pending), domain.kind(handle));
+    try testing.expectEqual(@as(?*anyopaque, config), domain.tlsState(handle));
+    try testing.expectEqual(@as(?i64, 987_654), domain.handshakeDeadline(handle));
+
+    // A wrong-owner attach is refused; the slot is untouched.
+    try testing.expect(!domain.attachServerPending(handle, 0x99, fakeTlsState(22), 1));
+    try testing.expectEqual(@as(?*anyopaque, config), domain.tlsState(handle));
+    try testing.expectEqual(@as(?i64, 987_654), domain.handshakeDeadline(handle));
+
+    // close hands the retained config back WITH the pending kind, so the bridge
+    // releases one config reference (never frees a session).
+    const closed = domain.close(handle) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(Fd, 12), closed.fd);
+    try testing.expectEqual(@as(?*anyopaque, config), closed.tls_state);
+    try testing.expectEqual(@as(SocketKind, .tls_server_pending), closed.kind);
+    try testing.expectEqual(@as(u32, 0), domain.statistics().live_socket_count);
+    // A stale handle has no deadline.
+    try testing.expectEqual(@as(?i64, null), domain.handshakeDeadline(handle));
+}
+
+test "SocketDomain.completeServerHandshake: swaps the retained config for the session in place, no generation bump, deadline cleared, and returns the config to release" {
+    var domain = SocketDomain.init();
+    defer domain.deinit();
+
+    const handle = try domain.open(13, 0xAB, 0, .plain);
+    const config = fakeTlsState(31);
+    try testing.expect(domain.attachServerPending(handle, 0xAB, config, 4_242));
+
+    // A wrong owner cannot complete it; nothing changes.
+    try testing.expectEqual(@as(?*anyopaque, null), domain.completeServerHandshake(handle, 0x99, fakeTlsState(32)));
+    try testing.expectEqual(@as(?SocketKind, .tls_server_pending), domain.kind(handle));
+
+    const session = fakeTlsState(33);
+    const released = domain.completeServerHandshake(handle, 0xAB, session) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(config, released);
+
+    // The SAME handle (it never did I/O) now names an established session.
+    try testing.expect(domain.isLive(handle));
+    try testing.expectEqual(@as(?SocketKind, .tls_session), domain.kind(handle));
+    try testing.expectEqual(@as(?*anyopaque, session), domain.tlsState(handle));
+    try testing.expectEqual(@as(?i64, 0), domain.handshakeDeadline(handle));
+
+    // Completing again is refused: the socket is no longer pending.
+    try testing.expectEqual(@as(?*anyopaque, null), domain.completeServerHandshake(handle, 0xAB, fakeTlsState(34)));
+    try testing.expectEqual(@as(?*anyopaque, session), domain.tlsState(handle));
+
+    const closed = domain.close(handle) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?*anyopaque, session), closed.tls_state);
+    try testing.expectEqual(@as(SocketKind, .tls_session), closed.kind);
+}
+
+test "SocketDomain.completeServerHandshake: a plain, listener, stale or forged handle is refused, slot untouched" {
+    var domain = SocketDomain.init();
+    defer domain.deinit();
+
+    const plain = try domain.open(14, 0xAB, 0, .plain);
+    try testing.expectEqual(@as(?*anyopaque, null), domain.completeServerHandshake(plain, 0xAB, fakeTlsState(41)));
+    try testing.expectEqual(@as(?SocketKind, .plain), domain.kind(plain));
+    try testing.expectEqual(@as(?*anyopaque, null), domain.tlsState(plain));
+
+    const listener = try domain.open(15, 0xAB, 0, .plain);
+    const listener_config = fakeTlsState(42);
+    try testing.expect(domain.attachServerConfig(listener, 0xAB, listener_config));
+    try testing.expectEqual(@as(?*anyopaque, null), domain.completeServerHandshake(listener, 0xAB, fakeTlsState(43)));
+    try testing.expectEqual(@as(?SocketKind, .tls_listener), domain.kind(listener));
+    try testing.expectEqual(@as(?*anyopaque, listener_config), domain.tlsState(listener));
+
+    try expectClosedFd(14, domain.close(plain));
+    try testing.expectEqual(@as(?*anyopaque, null), domain.completeServerHandshake(plain, 0xAB, fakeTlsState(44)));
+    const forged = SocketHandle{ .slot = 4242, .generation = 5 };
+    try testing.expectEqual(@as(?*anyopaque, null), domain.completeServerHandshake(forged, 0xAB, fakeTlsState(45)));
+
+    try expectClosedFd(15, domain.close(listener));
+}
+
+test "SocketDomain: TLS state binds only onto a plain socket — every attach refuses a socket that already carries TLS state, leaving it untouched" {
+    var domain = SocketDomain.init();
+    defer domain.deinit();
+
+    // One socket of each TLS-bearing kind, each holding its own marker state.
+    const session_socket = try domain.open(21, 0xAB, 0, .plain);
+    const session_state = fakeTlsState(51);
+    try testing.expect(domain.attachTls(session_socket, 0xAB, session_state));
+
+    const listener_socket = try domain.open(22, 0xAB, 0, .plain);
+    const listener_state = fakeTlsState(52);
+    try testing.expect(domain.attachServerConfig(listener_socket, 0xAB, listener_state));
+
+    const pending_socket = try domain.open(23, 0xAB, 0, .plain);
+    const pending_state = fakeTlsState(53);
+    try testing.expect(domain.attachServerPending(pending_socket, 0xAB, pending_state, 77));
+
+    const TlsBearer = struct { handle: SocketHandle, kind: SocketKind, state: *anyopaque };
+    const bearers = [_]TlsBearer{
+        .{ .handle = session_socket, .kind = .tls_session, .state = session_state },
+        .{ .handle = listener_socket, .kind = .tls_listener, .state = listener_state },
+        .{ .handle = pending_socket, .kind = .tls_server_pending, .state = pending_state },
+    };
+    for (bearers) |bearer| {
+        const intruder = fakeTlsState(99);
+        // Overwriting the held state would orphan it: a session never scrubbed,
+        // a config reference never released (its private key never scrubbed).
+        try testing.expect(!domain.attachTls(bearer.handle, 0xAB, intruder));
+        try testing.expect(!domain.attachServerConfig(bearer.handle, 0xAB, intruder));
+        try testing.expect(!domain.attachServerPending(bearer.handle, 0xAB, intruder, 1));
+        try testing.expectEqual(@as(?SocketHandle, null), domain.upgradeToTls(bearer.handle, 0xAB, intruder));
+        // Untouched: same kind, same state, same (live) handle.
+        try testing.expect(domain.isLive(bearer.handle));
+        try testing.expectEqual(@as(?SocketKind, bearer.kind), domain.kind(bearer.handle));
+        try testing.expectEqual(@as(?*anyopaque, bearer.state), domain.tlsState(bearer.handle));
+    }
+
+    const closed_session = domain.close(session_socket) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?*anyopaque, session_state), closed_session.tls_state);
+    const closed_listener = domain.close(listener_socket) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?*anyopaque, listener_state), closed_listener.tls_state);
+    const closed_pending = domain.close(pending_socket) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?*anyopaque, pending_state), closed_pending.tls_state);
+    try testing.expectEqual(@as(u32, 0), domain.statistics().live_socket_count);
+}
+
+test "SocketDomain.beginHandoff: a pending socket carries its retained config and its handshake deadline across a move (in place)" {
+    var domain = SocketDomain.init();
+    defer domain.deinit();
+
+    const handle = try domain.open(16, 0xA, 0, .plain);
+    const config = fakeTlsState(61);
+    try testing.expect(domain.attachServerPending(handle, 0xA, config, 123_456));
+
+    const successor = domain.beginHandoff(handle, 0xA, 0xB) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(!domain.isLive(handle));
+    try testing.expectEqual(@as(?SocketKind, .tls_server_pending), domain.kind(successor));
+    try testing.expectEqual(@as(?*anyopaque, config), domain.tlsState(successor));
+    // The deadline was fixed at the accept: a move never resets the budget.
+    try testing.expectEqual(@as(?i64, 123_456), domain.handshakeDeadline(successor));
+
+    try testing.expect(domain.completeHandoff(successor, 0xB));
+    // The receiver completes the handshake as the new owner.
+    const released = domain.completeServerHandshake(successor, 0xB, fakeTlsState(62)) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(config, released);
+    try expectClosedFd(16, domain.close(successor));
+}
+
+test "SocketDomain.beginHandoff: the retire edge carries a pending socket's config and deadline onto the re-homed slot" {
+    var domain = SocketDomain.init();
+    defer domain.deinit();
+
+    const handle = try domain.open(17, 0xAAAA, 0, .plain);
+    const config = fakeTlsState(71);
+    try testing.expect(domain.attachServerPending(handle, 0xAAAA, config, 654_321));
+
+    const edge_slot = domain.slotPointerUnchecked(handle.slot);
+    edge_slot.state.store(@bitCast(SlotState{
+        .generation = retired_generation - 1,
+        .occupancy = .occupied,
+    }), .release);
+    const edge_handle = SocketHandle{ .slot = handle.slot, .generation = retired_generation - 1 };
+
+    const successor = domain.beginHandoff(edge_handle, 0xAAAA, 0xBBBB) orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(successor.slot != handle.slot);
+    try testing.expectEqual(@as(?SocketKind, .tls_server_pending), domain.kind(successor));
+    try testing.expectEqual(@as(?*anyopaque, config), domain.tlsState(successor));
+    try testing.expectEqual(@as(?i64, 654_321), domain.handshakeDeadline(successor));
+
+    try testing.expect(domain.completeHandoff(successor, 0xBBBB));
+    const closed = domain.close(successor) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?*anyopaque, config), closed.tls_state);
+    try testing.expectEqual(@as(SocketKind, .tls_server_pending), closed.kind);
+}
+
+test "SocketDomain: a recycled slot carries no handshake deadline into its next life" {
+    var domain = SocketDomain.init();
+    defer domain.deinit();
+
+    const handle = try domain.open(18, 0xAB, 0, .plain);
+    try testing.expect(domain.attachServerPending(handle, 0xAB, fakeTlsState(81), 999));
+    try testing.expect(domain.close(handle) != null);
+
+    // The free list hands the same slot back; its deadline starts at zero.
+    const reused = try domain.open(19, 0xAB, 0, .plain);
+    try testing.expectEqual(handle.slot, reused.slot);
+    try testing.expectEqual(@as(?i64, 0), domain.handshakeDeadline(reused));
+    try expectClosedFd(19, domain.close(reused));
 }

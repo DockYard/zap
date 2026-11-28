@@ -8,13 +8,20 @@ pub struct Concurrency.TlsServerTest {
   #   * `Socket.Server.start_link(&handler/0, options)` with a
   #     `Socket.Server.Transport.Tls(config)` transport owns the WHOLE TLS
   #     server: the instance binds the `Tls.listen` listener (the fixture
-  #     ECDSA cert + key parsed once at bind) and every internal accept
-  #     completes the TLS 1.3 SERVER handshake (`Tls.accept`) before handoff;
-  #   * for each accepted TLS `Socket` the instance `spawn_link`s the baked
-  #     handler entry and `send_move`s it the TLS `Socket` — the SESSION
-  #     TRAVELS WITH THE HANDLE across the cross-process move — and the
-  #     handler recv/sends over it, the record layer transparently
-  #     decrypting/encrypting for the new owner;
+  #     ECDSA cert + key parsed once at bind); its acceptor only ACCEPTS
+  #     (`Tls.transport_accept`) and moves each still-pending connection to
+  #     its own connection process, which completes the TLS 1.3 SERVER
+  #     handshake (`Tls.handshake`, under `handshake_timeout_ms`) before
+  #     the handler runs;
+  #   * that process then `send_move`s the established TLS `Socket` to
+  #     itself and calls the baked handler entry, whose `receive Socket`
+  #     adopts it — the SESSION TRAVELS WITH THE HANDLE — and the handler
+  #     recv/sends over it, the record layer transparently
+  #     decrypting/encrypting for its owner;
+  #   * a client whose handshake is slow (past the accept poll) or never
+  #     comes neither holds the acceptor nor outlives its deadline, and a
+  #     drain that closes the listener mid-handshake leaves the shared
+  #     configuration alive for that handshake;
   #   * N clients connect CONCURRENTLY with the proven S4
   #     `Tls.connect_host_insecure` (self-signed fixture), each round-tripping
   #     a DISTINCT payload through its own handler over TLS — all N correct;
@@ -199,6 +206,147 @@ pub struct Concurrency.TlsServerTest {
     }
   }
 
+  # ---- handshake-deadline clients (each in its OWN process, so a nap parks
+  # only that client and its reports reach the coordinator in order) --------
+
+  # Connects PLAIN, reports `-2` (connected), holds its ClientHello back for
+  # the delay it is sent, then completes the TLS handshake over the same
+  # connection (`Tls.upgrade_anchor`, the self-signed fixture as its own
+  # anchor) and echoes: reports `1` on a byte-exact echo, `0` otherwise, `-1`
+  # if the plain connect failed.
+  pub fn delayed_client_entry() -> Nil {
+    port = receive i64 {
+      p -> p
+    }
+    delay_ms = receive i64 {
+      d -> d
+    }
+    report = case Socket.connect(Socket.Address.loopback(port), 5000) {
+      Result.Error(_e) -> (-1 :: i64)
+      Result.Ok(plain) ->
+        {
+          _connected = Process.send(:tls_echo_coordinator, (-2 :: i64))
+          _napped = Concurrency.TlsServerTest.nap_until(Process.monotonic_millis() + delay_ms)
+          Concurrency.TlsServerTest.upgrade_and_echo(plain, "slow-client-echo")
+        }
+    }
+    _reported = Process.send(:tls_echo_coordinator, report)
+    nil
+  }
+
+  # Connects PLAIN, reports `-2` (connected), and never sends a byte: it
+  # reads until the server drops it and reports how many milliseconds after
+  # its connect that happened (a read that idles into its own 5 s timeout
+  # reports ~5000 — the server never dropped it).
+  pub fn silent_client_entry() -> Nil {
+    port = receive i64 {
+      p -> p
+    }
+    report = case Socket.connect(Socket.Address.loopback(port), 5000) {
+      Result.Error(_e) -> (-1 :: i64)
+      Result.Ok(silent) ->
+        {
+          connected_at = Process.monotonic_millis()
+          _connected = Process.send(:tls_echo_coordinator, (-2 :: i64))
+          _observed = Socket.recv(silent, 0, 5000)
+          elapsed = Process.monotonic_millis() - connected_at
+          _closed = Socket.close(silent)
+          elapsed
+        }
+    }
+    _reported = Process.send(:tls_echo_coordinator, report)
+    nil
+  }
+
+  # Park this (unlinked, signal-free) client process until `deadline_ms`.
+  fn nap_until(deadline_ms :: i64) -> Bool {
+    remaining = deadline_ms - Process.monotonic_millis()
+    case remaining <= 0 {
+      true -> true
+      false ->
+        {
+          _signalled = :zig.ProcessRuntime.await_signal_timeout(remaining)
+          Concurrency.TlsServerTest.nap_until(deadline_ms)
+        }
+    }
+  }
+
+  # STARTTLS over an already-connected plain socket against the fixture
+  # server, then one byte-exact echo: `1` on success, `0` otherwise.
+  fn upgrade_and_echo(plain :: Socket, payload :: String) -> i64 {
+    case Tls.upgrade_anchor(plain, Tls.ReferenceIdentity.dns("localhost"), Concurrency.TlsServerTest.cert_pem(), 5000) {
+      Result.Error(_e) -> (0 :: i64)
+      Result.Ok(secure) ->
+        {
+          _sent = Socket.send(secure, payload)
+          verdict = case Socket.recv(secure, String.length(payload), 5000) {
+            Socket.Recv.Chunk(bytes) ->
+              case bytes == payload {
+                true -> (1 :: i64)
+                false -> (0 :: i64)
+              }
+            Socket.Recv.TimedOut(_p) -> (0 :: i64)
+            Socket.Recv.Closed -> (0 :: i64)
+            Socket.Recv.Failed(_e) -> (0 :: i64)
+          }
+          _closed = Socket.close(secure)
+          verdict
+        }
+    }
+  }
+
+  # A synchronous TLS client in the CALLING process: connect, one echo,
+  # close. True on a byte-exact echo.
+  fn insecure_echo(port :: i64, payload :: String) -> Bool {
+    case Tls.connect_host_insecure("localhost", port, 5000) {
+      Result.Error(_e) -> false
+      Result.Ok(client) ->
+        {
+          _sent = Socket.send(client, payload)
+          echoed = case Socket.recv(client, String.length(payload), 5000) {
+            Socket.Recv.Chunk(bytes) -> bytes == payload
+            Socket.Recv.TimedOut(_p) -> false
+            Socket.Recv.Closed -> false
+            Socket.Recv.Failed(_e) -> false
+          }
+          _closed = Socket.close(client)
+          echoed
+        }
+    }
+  }
+
+  # Drains the instance whose raw handle it is sent (`drain` blocks until the
+  # instance is down), then reports `-3` to the coordinator.
+  pub fn drainer_entry() -> Nil {
+    server_raw = receive u64 {
+      raw -> raw
+    }
+    _drained = Socket.Server.drain((Pid.of(server_raw) :: Pid(Call(Socket.Server.Command))))
+    _reported = Process.send(:tls_echo_coordinator, (-3 :: i64))
+    nil
+  }
+
+  # Poll the instance (bounded) until exactly `count` connections are admitted.
+  fn await_admitted(server :: Pid(Call(Socket.Server.Command)), count :: i64, deadline_ms :: i64) -> Bool {
+    case Socket.Server.probe(server).live == count {
+      true -> true
+      false ->
+        case Process.monotonic_millis() >= deadline_ms {
+          true -> false
+          false -> Concurrency.TlsServerTest.await_admitted(server, count, deadline_ms)
+        }
+    }
+  }
+
+  # The next report a client process sent the coordinator (`-100` if none
+  # arrives within 20 s).
+  fn await_report() -> i64 {
+    receive i64 {
+      report -> report
+      after 20000 -> (-100 :: i64)
+    }
+  }
+
   fn await_live_count(target :: i64, deadline_ms :: i64) -> Bool {
     case Socket.live_count() == target {
       true -> true
@@ -278,6 +426,101 @@ pub struct Concurrency.TlsServerTest {
       _drained = Socket.Server.drain(server)
       assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
+      _unreg = Process.unregister(:tls_echo_coordinator)
+    }
+  }
+
+  describe("The TLS server handshake runs in each connection's own process under handshake_timeout_ms, never under the accept poll") {
+    test("a client that holds its ClientHello back past the 50 ms accept poll still completes the handshake and echoes (default options); leak-exact") {
+      assert(Process.register(:tls_echo_coordinator))
+      base = Socket.live_count()
+      server = Concurrency.TlsServerTest.start_tls_server()
+      port = Socket.Server.port(server)
+      assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
+
+      client = Process.spawn(&Concurrency.TlsServerTest.delayed_client_entry/0)
+      _port_sent = Process.send((Pid.of(client.raw) :: Pid(i64)), port)
+      _delay_sent = Process.send((Pid.of(client.raw) :: Pid(i64)), (300 :: i64))
+      assert(Concurrency.TlsServerTest.await_report() == -2)
+      # The ClientHello arrived 300 ms after the accept — six accept polls
+      # later — and the handshake still completed under its own deadline.
+      assert(Concurrency.TlsServerTest.await_report() == 1)
+
+      assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
+      _drained = Socket.Server.drain(server)
+      assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
+      _unreg = Process.unregister(:tls_echo_coordinator)
+    }
+
+    test("a client that never speaks is dropped at handshake_timeout_ms and never holds the acceptor: a client connecting right behind it handshakes and echoes promptly; leak-exact") {
+      assert(Process.register(:tls_echo_coordinator))
+      base = Socket.live_count()
+      config = %Tls.ServerConfig{cert_pem: Concurrency.TlsServerTest.cert_pem(), key_pem: Concurrency.TlsServerTest.key_pem(), alpn: ["http/1.1"]}
+      # A long accept poll and a short handshake deadline, so the two
+      # bounds are unmistakable apart.
+      server = Socket.Server.start_link(&Concurrency.TlsServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), transport: Socket.Server.Transport.Tls(config), accept_poll_ms: 3000, handshake_timeout_ms: 500})
+      port = Socket.Server.port(server)
+      assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
+
+      silent = Process.spawn(&Concurrency.TlsServerTest.silent_client_entry/0)
+      _port_sent = Process.send((Pid.of(silent.raw) :: Pid(i64)), port)
+      assert(Concurrency.TlsServerTest.await_report() == -2)
+
+      # The silent connection was accepted first; a real client behind it is
+      # served at once — the acceptor is not waiting on anyone's handshake.
+      started_at = Process.monotonic_millis()
+      assert(Concurrency.TlsServerTest.insecure_echo(port, "behind-the-silent-client"))
+      assert(Process.monotonic_millis() - started_at < 1500)
+
+      # The silent client is dropped at its 500 ms handshake deadline — not
+      # at the 3000 ms accept poll, and not at the handler's 5000 ms recv.
+      silent_elapsed = Concurrency.TlsServerTest.await_report()
+      assert(silent_elapsed >= 400)
+      assert(silent_elapsed < 2000)
+
+      assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
+      _drained = Socket.Server.drain(server)
+      assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
+      _unreg = Process.unregister(:tls_echo_coordinator)
+    }
+
+    test("draining while a connection's handshake is in flight keeps the shared configuration alive for it: the handshake completes after the listener closed and echoes; the configuration and every fd are freed after") {
+      assert(Process.register(:tls_echo_coordinator))
+      base = Socket.live_count()
+      base_configs = Tls.server_config_live_count()
+      server = Concurrency.TlsServerTest.start_tls_server()
+      port = Socket.Server.port(server)
+      assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
+      assert(Tls.server_config_live_count() == base_configs + 1)
+
+      client = Process.spawn(&Concurrency.TlsServerTest.delayed_client_entry/0)
+      _port_sent = Process.send((Pid.of(client.raw) :: Pid(i64)), port)
+      _delay_sent = Process.send((Pid.of(client.raw) :: Pid(i64)), (1500 :: i64))
+      assert(Concurrency.TlsServerTest.await_report() == -2)
+      # Accepted and admitted: its connection process is now waiting, in its
+      # handshake, for a ClientHello that comes 1500 ms after the connect.
+      assert(Concurrency.TlsServerTest.await_admitted(server, 1, Process.monotonic_millis() + 5000))
+
+      drainer = Process.spawn(&Concurrency.TlsServerTest.drainer_entry/0)
+      _server_sent = Process.send((Pid.of(drainer.raw) :: Pid(u64)), server.raw)
+      # The acceptor closes the listener within one poll (the listener, the
+      # accepted connection and the client's end -> the latter two remain) ...
+      assert(Concurrency.TlsServerTest.await_live_count(base + 2, Process.monotonic_millis() + 5000))
+      # ... dropping its reference; the pending connection still holds the
+      # configuration (and its private key) for its in-flight handshake.
+      assert(Tls.server_config_live_count() == base_configs + 1)
+
+      # The client's handshake ran AFTER the listener closed and echoed (1);
+      # the drain then completed (-3). The two reports may arrive either way
+      # round.
+      first = Concurrency.TlsServerTest.await_report()
+      second = Concurrency.TlsServerTest.await_report()
+      assert((first == 1 and second == -3) or (first == -3 and second == 1))
+
+      # The last holder let go: the configuration is scrubbed and freed, and
+      # every fd was reclaimed exactly once.
+      assert(Tls.server_config_live_count() == base_configs)
+      assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       _unreg = Process.unregister(:tls_echo_coordinator)
     }
   }
