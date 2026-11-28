@@ -550,3 +550,56 @@ test "posix backend nowNanos is monotonic-ish and non-zero" {
     const t = Backend.nowNanos();
     try std.testing.expect(t > 0);
 }
+
+test "posix backend reports the traced-heap root queries per OS (P0-09)" {
+    try std.testing.expect(Backend.caps.rootQueriesAvailable(.macos, .none));
+    try std.testing.expect(Backend.caps.rootQueriesAvailable(.linux, .gnu));
+    try std.testing.expect(Backend.caps.rootQueriesAvailable(.linux, .musl));
+    try std.testing.expect(!Backend.caps.rootQueriesAvailable(.linux, .none));
+    try std.testing.expect(!Backend.caps.rootQueriesAvailable(.freestanding, .none));
+    try std.testing.expect(!Backend.caps.rootQueriesAvailable(.freebsd, .none));
+    const host = Backend.caps.rootQueriesAvailable(builtin.target.os.tag, builtin.target.abi);
+    try std.testing.expectEqual(host, Backend.caps.supports_thread_stack_bounds);
+    try std.testing.expectEqual(host, Backend.caps.supports_image_global_ranges);
+}
+
+// P0-09 R2 (spec `p0-09-spec.md` §5.2, §7.4): the thread-stack query's results
+// are parsed by pure functions, so every failure branch is a typed failure
+// (null) and never a substituted stack pointer — the silent fallback the
+// pre-P0-09 collector took (T3). P0-09 CP3 lands the parsers; the cell reaches
+// them through `@hasDecl` so it compiles and fails at the base.
+test "P0-09 runtime_os: a thread-stack query failure is a typed failure and never a substituted stack pointer" {
+    if (comptime !(@hasDecl(Backend, "segmentFromPthreadAttributes") and @hasDecl(Backend, "segmentFromDarwinStack"))) {
+        return error.ThreadStackSegmentParsersAbsent;
+    }
+    const page: usize = 0x4000;
+    const stack_low: usize = 0x7000_0000;
+    const stack_size: usize = 8 * 1024 * 1024;
+    const inside = stack_low + stack_size - page;
+
+    // Linux `pthread_getattr_np` + `pthread_attr_getstack`: the low address
+    // and the size.
+    const linux_segment = Backend.segmentFromPthreadAttributes(0, stack_low, stack_size, inside) orelse
+        return error.ValidLinuxSegmentRejected;
+    try std.testing.expectEqual(stack_low, linux_segment.low);
+    try std.testing.expectEqual(stack_low + stack_size, linux_segment.high);
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(1, stack_low, stack_size, inside) == null); // query failed
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, 0, stack_size, inside) == null); // no low address
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, stack_low, 0, inside) == null); // empty segment
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, std.math.maxInt(usize) - page, stack_size, inside) == null); // wraps
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, stack_low, stack_size, stack_low - page) == null); // SP below
+    try std.testing.expect(Backend.segmentFromPthreadAttributes(0, stack_low, stack_size, stack_low + stack_size) == null); // SP at the exclusive end
+
+    // Darwin `pthread_get_stackaddr_np` (the HIGH end) +
+    // `pthread_get_stacksize_np`.
+    const stack_high = stack_low + stack_size;
+    const darwin_segment = Backend.segmentFromDarwinStack(stack_high, stack_size, inside) orelse
+        return error.ValidDarwinSegmentRejected;
+    try std.testing.expectEqual(stack_low, darwin_segment.low);
+    try std.testing.expectEqual(stack_high, darwin_segment.high);
+    try std.testing.expect(Backend.segmentFromDarwinStack(0, stack_size, inside) == null); // no base
+    try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, 0, inside) == null); // empty segment
+    try std.testing.expect(Backend.segmentFromDarwinStack(page, stack_size, inside) == null); // base below size
+    try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, stack_size, stack_high) == null); // SP at the exclusive end
+    try std.testing.expect(Backend.segmentFromDarwinStack(stack_high, stack_size, stack_low - page) == null); // SP below
+}

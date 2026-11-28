@@ -1553,3 +1553,177 @@ test "conservative scan keeps an object referenced only from the caller's frame 
     try std.testing.expect(findOwningRecord(ctx, live_addr) != null);
     try std.testing.expectEqual(@as(usize, 0xC0FFEE_1234_5678), live_words[0]);
 }
+
+// ---------------------------------------------------------------------------
+// P0-09 manager reds (spec `p0-09-spec.md` §7.2, P0-09-TEST-01;
+// `zig build test -Dtest-filter='P0-09'`). Each cell compiles against the
+// P0-09 base and fails by assertion there; CP4 (the collector's proof) turns
+// them green. The cells that need the CP3 root-provider ABI (G1-G3, G7) and
+// the ones whose base failure is a fault (G5, G8 — they need the
+// child-process harness) are written with that surface.
+// ---------------------------------------------------------------------------
+
+/// Mask applied to an address a cell must hold without the conservative scan
+/// seeing it (a deliberately hidden pointer: only the test can recover it).
+const p009_hidden_pointer_mask: usize = 0x5A5A_5A5A_5A5A_5A5A;
+
+/// Allocate one cell of exactly `size` bytes, stamp `canary` in every word,
+/// and return its address hidden by `p009_hidden_pointer_mask`. The
+/// allocation runs in its own frame, so no stack slot above the caller's SP
+/// keeps the plain address; a caller holds only the hidden form across a
+/// collection and recovers the address afterwards.
+noinline fn p009AllocateHiddenCell(context: *anyopaque, size: usize, canary: usize) usize {
+    const cell = gcAllocate(context, size, @alignOf(usize)) orelse return 0;
+    const words: [*]usize = @ptrCast(@alignCast(cell));
+    for (0..size / @sizeOf(usize)) |index| words[index] = canary;
+    return @intFromPtr(cell) ^ p009_hidden_pointer_mask;
+}
+
+/// The address `hidden` stands for.
+noinline fn p009RevealCell(hidden: usize) usize {
+    return hidden ^ p009_hidden_pointer_mask;
+}
+
+/// Overwrite the dead stack below the caller and the caller-saved integer
+/// registers, so no stale copy of a dropped cell's address survives into
+/// the next collection's conservative scan.
+noinline fn p009ScrubStaleRoots() void {
+    var scrub: [16 * 1024]usize = undefined;
+    @memset(&scrub, 0);
+    std.mem.doNotOptimizeAway(&scrub);
+    switch (builtin.cpu.arch) {
+        .aarch64 => asm volatile (
+            \\mov x0, #0
+            \\mov x1, #0
+            \\mov x2, #0
+            \\mov x3, #0
+            \\mov x4, #0
+            \\mov x5, #0
+            \\mov x6, #0
+            \\mov x7, #0
+            \\mov x8, #0
+            \\mov x9, #0
+            \\mov x10, #0
+            \\mov x11, #0
+            \\mov x12, #0
+            \\mov x13, #0
+            \\mov x14, #0
+            \\mov x15, #0
+            \\mov x16, #0
+            \\mov x17, #0
+            ::: .{ .x0 = true, .x1 = true, .x2 = true, .x3 = true, .x4 = true, .x5 = true, .x6 = true, .x7 = true, .x8 = true, .x9 = true, .x10 = true, .x11 = true, .x12 = true, .x13 = true, .x14 = true, .x15 = true, .x16 = true, .x17 = true }),
+        .x86_64 => asm volatile (
+            \\xorl %%eax, %%eax
+            \\xorl %%ecx, %%ecx
+            \\xorl %%edx, %%edx
+            \\xorl %%esi, %%esi
+            \\xorl %%edi, %%edi
+            \\xorl %%r8d, %%r8d
+            \\xorl %%r9d, %%r9d
+            \\xorl %%r10d, %%r10d
+            \\xorl %%r11d, %%r11d
+            ::: .{ .rax = true, .rcx = true, .rdx = true, .rsi = true, .rdi = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true }),
+        else => {},
+    }
+}
+
+/// Allocate `count` 64-byte cells nobody keeps, forcing a collection before
+/// each (the threshold is held at zero).
+noinline fn p009ChurnWithCollections(gc: *GcContext, count: usize) void {
+    var allocated: usize = 0;
+    while (allocated < count) : (allocated += 1) {
+        gc.next_collect_bytes = 0;
+        const garbage = gcAllocate(@ptrCast(gc), 64, @alignOf(usize)) orelse return;
+        std.mem.doNotOptimizeAway(garbage);
+    }
+}
+
+test "P0-09 gc: init without a root provider creates no heap" {
+    // A 1.2 TRACED manager's `init` refuses a null, short or provider-less
+    // options block, so the runtime can never create a traced heap without
+    // the root-provider contract (spec §5.2).
+    if (gcInit(null)) |context| {
+        gcDeinit(context);
+        return error.TracedHeapCreatedWithoutRootProvider;
+    }
+}
+
+test "P0-09 gc: a one-past-the-end pointer keeps an exactly-class-sized object alive" {
+    const context = gcInit(null) orelse return error.GcInitReturnedNull;
+    defer gcDeinit(context);
+    const gc: *GcContext = @ptrCast(@alignCast(context));
+
+    // A 48-byte object fills its 48-byte size-class cell exactly, so its
+    // one-past-the-end address is the next cell's base — here a live
+    // neighbour's. That derived pointer, the shape loop strength reduction
+    // leaves behind, is the object's only live form. The mark step is driven
+    // with exactly that one root word, so conservative over-retention from
+    // stale stack or register copies cannot hide the verdict.
+    const object = gcAllocate(context, 48, @alignOf(usize)) orelse return error.AllocFailed;
+    const neighbour = gcAllocate(context, 48, @alignOf(usize)) orelse return error.AllocFailed;
+    try std.testing.expectEqual(@intFromPtr(object) + 48, @intFromPtr(neighbour));
+    const one_past_the_end = [_]usize{@intFromPtr(object) + 48};
+
+    for (gc.records.items) |*record| record.marked = false;
+    ensureRecordsSorted(gc);
+    gc.worklist.clearRetainingCapacity();
+    const root_start = @intFromPtr(&one_past_the_end);
+    scanRange(gc, root_start, root_start + @sizeOf(@TypeOf(one_past_the_end)));
+    drainWorklist(gc);
+
+    const object_index = findOwningRecord(gc, @intFromPtr(object)) orelse return error.ObjectRecordMissing;
+    try std.testing.expect(gc.records.items[object_index].marked);
+}
+
+test "P0-09 gc: freed cells are poisoned in safety-checked builds" {
+    if (!std.debug.runtime_safety) return error.SkipZigTest;
+    const context = gcInit(null) orelse return error.GcInitReturnedNull;
+    defer gcDeinit(context);
+    const gc: *GcContext = @ptrCast(@alignCast(context));
+
+    // `kept` stays reachable from this frame, so the slab it shares with
+    // `dropped` stays mapped and the freed cell can be inspected.
+    const kept = gcAllocate(context, 64, @alignOf(usize)) orelse return error.AllocFailed;
+    std.mem.doNotOptimizeAway(kept);
+    var hidden: usize = p009AllocateHiddenCell(context, 64, 0xD0D0_D0D0_D0D0_D0D0);
+    if (hidden == 0) return error.AllocFailed;
+    std.mem.doNotOptimizeAway(&hidden);
+
+    gc.next_collect_bytes = 0;
+    p009ScrubStaleRoots();
+    collect(gc);
+    ensureRecordsSorted(gc);
+    const dropped = p009RevealCell(hidden);
+    if (findOwningRecord(gc, dropped) != null) return error.DroppedCellNotSwept;
+    const dropped_words: [*]const usize = @ptrFromInt(dropped);
+
+    // The first word may carry the free-list link; every other word of the
+    // swept cell holds the poison word (Zig's `undefined` byte, 0xAA).
+    const poison_word: usize = 0xAAAA_AAAA_AAAA_AAAA;
+    for (1..8) |index| try std.testing.expectEqual(poison_word, dropped_words[index]);
+    std.mem.doNotOptimizeAway(kept);
+}
+
+test "P0-09 gc: STAT reports live bytes that fall after a collection" {
+    const context = gcInit(null) orelse return error.GcInitReturnedNull;
+    defer gcDeinit(context);
+    const gc: *GcContext = @ptrCast(@alignCast(context));
+
+    const stat_tag: u32 = std.mem.readInt(u32, "STAT", builtin.target.cpu.arch.endian());
+    const descriptor = gcGetCapabilityDesc(context, stat_tag) orelse return error.StatCapabilityAbsent;
+    try std.testing.expectEqual(stat_tag, descriptor.id);
+    const StatsVtable = extern struct {
+        heap_byte_count: *const fn (context: *anyopaque) callconv(.c) usize,
+    };
+    const stats: *const StatsVtable = @ptrCast(@alignCast(descriptor.vtable));
+
+    var dropped: usize = 0;
+    while (dropped < 64) : (dropped += 1) {
+        const hidden = p009AllocateHiddenCell(context, 1024, 0x57A7_57A7_57A7_57A7);
+        if (hidden == 0) return error.AllocFailed;
+    }
+    const before = stats.heap_byte_count(context);
+    try std.testing.expect(before >= 64 * 1024);
+    collect(gc);
+    try std.testing.expect(stats.heap_byte_count(context) < before);
+}

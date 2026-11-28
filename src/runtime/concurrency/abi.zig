@@ -12465,3 +12465,151 @@ test "P0-09 admission: the kernel's class set for process_fibers equals the cano
     try testing.expect(classes.contains(.runtime_roots));
     try testing.expect(!admission.tracedHeapAdmittedForProcessFibers(builtin.target.cpu.arch, builtin.target.os.tag, builtin.target.abi));
 }
+
+// ---------------------------------------------------------------------------
+// P0-09 — execution-context publication (spec `p0-09-spec.md` §5.3, §7.3
+// K1, K4, K5). A collector bounds its stack scan by the exact segment of the
+// stack its execution context runs on, so every context publishes that
+// segment in `process.zig`'s `current_execution`: a core quantum the running
+// fiber's usable stack, a foreign thread nothing. P0-09 CP3 lands the
+// publication; until then the cells fail by assertion. They reach the CP3
+// surface through `@hasDecl`, so every commit compiles. K2 (blocking phase),
+// K3 (driver thread), K6 (ownership refusal) and the provider half of K4 are
+// written with CP3's root-provider ABI.
+// ---------------------------------------------------------------------------
+
+/// Whether the CP3 execution-context publication exists.
+fn executionPublicationPresent() bool {
+    return @hasDecl(process_module, "current_execution") and
+        @hasDecl(process_module, "ExecutionContext") and
+        @hasDecl(process_module, "enterExecution") and
+        @hasDecl(process_module, "leaveExecution");
+}
+
+/// What a probe observed of `current_execution` on some thread.
+const ExecutionObservation = struct {
+    observed: bool = false,
+    kind_is_core_quantum: bool = false,
+    kind_is_none: bool = false,
+    segment_low: usize = 0,
+    segment_high: usize = 0,
+    stack_pointer: usize = 0,
+    binding: ?*anyopaque = null,
+};
+
+fn observeCurrentExecution(observation: *ExecutionObservation) void {
+    var stack_marker: usize = 0;
+    observation.stack_pointer = @intFromPtr(&stack_marker);
+    std.mem.doNotOptimizeAway(&stack_marker);
+    if (comptime !executionPublicationPresent()) return;
+    const execution = process_module.current_execution;
+    observation.observed = true;
+    observation.kind_is_core_quantum = execution.kind == .core_quantum;
+    observation.kind_is_none = execution.kind == .none;
+    observation.segment_low = execution.segment.low;
+    observation.segment_high = execution.segment.high;
+    observation.binding = execution.binding;
+}
+
+const CoreQuantumExecutionProbe = struct {
+    during_quantum: ExecutionObservation = .{},
+    fiber_low: usize = 0,
+    fiber_high: usize = 0,
+};
+
+fn coreQuantumExecutionProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *CoreQuantumExecutionProbe = @ptrCast(@alignCast(argument.?));
+    const pcb = contextFromHandle(process).record.pcb;
+    probe.fiber_low = @intFromPtr(pcb.fiber.stack.usable().ptr);
+    probe.fiber_high = pcb.fiber.stack.top();
+    observeCurrentExecution(&probe.during_quantum);
+}
+
+test "P0-09 execution: a core quantum publishes the running fiber's exact usable segment" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var probe = CoreQuantumExecutionProbe{};
+    const pid_bits = zap_proc_spawn(coreQuantumExecutionProbeEntry, &probe);
+    try testing.expect(pid_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(pid_bits));
+
+    const observed = probe.during_quantum;
+    if (!observed.observed) return error.ExecutionContextNotPublished;
+    try testing.expect(observed.kind_is_core_quantum);
+    // The segment is exactly the fiber's usable stack, and it holds the SP.
+    try testing.expectEqual(probe.fiber_low, observed.segment_low);
+    try testing.expectEqual(probe.fiber_high, observed.segment_high);
+    try testing.expect(observed.segment_low <= observed.stack_pointer and observed.stack_pointer < observed.segment_high);
+    // The binding is the process's own heap, the one the allocation hot path reads.
+    try testing.expect(observed.binding != null);
+}
+
+const ForeignThreadExecutionProbe = struct {
+    observation: ExecutionObservation = .{},
+
+    fn run(probe: *ForeignThreadExecutionProbe) void {
+        observeCurrentExecution(&probe.observation);
+    }
+};
+
+test "P0-09 execution: a foreign thread has no execution context" {
+    var probe = ForeignThreadExecutionProbe{};
+    const thread = try std.Thread.spawn(.{}, ForeignThreadExecutionProbe.run, .{&probe});
+    thread.join();
+    if (!probe.observation.observed) return error.ExecutionContextNotPublished;
+    try testing.expect(probe.observation.kind_is_none);
+    try testing.expect(probe.observation.binding == null);
+}
+
+const RestoredExecutionProbe = struct {
+    first_quantum: ExecutionObservation = .{},
+    second_quantum: ExecutionObservation = .{},
+};
+
+/// Sends one message to the parent whose pid bits are its argument.
+fn restoredExecutionWakerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const parent_pid_bits: u64 = @intFromPtr(argument.?);
+    const wake: []const u8 = "wake";
+    std.debug.assert(zap_proc_send(process, parent_pid_bits, wake.ptr, wake.len) == ZapProcStatus.ok);
+}
+
+fn restoredExecutionProbeEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RestoredExecutionProbe = @ptrCast(@alignCast(argument.?));
+    observeCurrentExecution(&probe.first_quantum);
+    // End the quantum: park on an empty mailbox until a child wakes us, so
+    // the core runs the child and resumes this process in a new quantum.
+    const self_pid_bits = zap_proc_self(process);
+    std.debug.assert(zap_proc_spawn(restoredExecutionWakerEntry, @ptrFromInt(self_pid_bits)) != concurrency.Pid.invalid.toBits());
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    zap_proc_envelope_free(process, envelope);
+    observeCurrentExecution(&probe.second_quantum);
+}
+
+test "P0-09 execution: the previous context is restored after a quantum and a park" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    var outside_before = ExecutionObservation{};
+    observeCurrentExecution(&outside_before);
+    var probe = RestoredExecutionProbe{};
+    const pid_bits = zap_proc_spawn(restoredExecutionProbeEntry, &probe);
+    try testing.expect(pid_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_exit(pid_bits));
+    var outside_after = ExecutionObservation{};
+    observeCurrentExecution(&outside_after);
+
+    if (!probe.first_quantum.observed) return error.ExecutionContextNotPublished;
+    // Each quantum of the process publishes the same fiber segment ...
+    try testing.expect(probe.first_quantum.kind_is_core_quantum and probe.second_quantum.kind_is_core_quantum);
+    try testing.expectEqual(probe.first_quantum.segment_low, probe.second_quantum.segment_low);
+    try testing.expectEqual(probe.first_quantum.segment_high, probe.second_quantum.segment_high);
+    // ... and the thread that ran the quanta has its own context back.
+    try testing.expectEqual(outside_before.kind_is_none, outside_after.kind_is_none);
+    try testing.expectEqual(outside_before.kind_is_core_quantum, outside_after.kind_is_core_quantum);
+    try testing.expectEqual(outside_before.segment_low, outside_after.segment_low);
+    try testing.expectEqual(outside_before.segment_high, outside_after.segment_high);
+    try testing.expectEqual(outside_before.binding, outside_after.binding);
+}
