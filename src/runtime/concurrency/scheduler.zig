@@ -5057,6 +5057,26 @@ pub const Scheduler = struct {
         // buffer goes back to the kernel pool now.
         pcb.raise_record.discard(scheduler.options.raise_trace_pool);
 
+        // (4e) Envelope custody (P0-01; ABI §10.7 duty): reclaim the envelope
+        // this process held outside its mailbox when it ended — a receive
+        // whose decode a classified fault, a self-exit or a kill at a walker
+        // safepoint abandoned, or a correlated reply (P5-J4) extracted but not
+        // yet freed. Same reclaim discipline as the drain below (a region
+        // through its witness, a flight through its hook, a signal payload
+        // through the seam) — the envelope already left the mailbox, so the
+        // drain cannot see it. Placed with the other owned-reference releases
+        // (4b, 4b-ii) and BEFORE the exit signals (5b): a monitor or link that
+        // observes this process's exit must observe every reference it held
+        // already released (a monitor reading `Blob.live_count()` on another
+        // core when its `DOWN` arrives sees the held flight reclaimed). The
+        // reclaim does not need the mailbox closed (5): the envelope is not in
+        // the mailbox, and it returns to its sender's origin page.
+        if (record.held_envelope) |held| {
+            record.held_envelope = null;
+            record.held_reply_awaiting_take = false;
+            scheduler.reclaimUndeliveredEnvelope(held);
+        }
+
         // (5) Close the mailbox to cross-core senders and wait out every send
         // that passed lookup before the unregister above (the P4 PCB-lifetime
         // grace period — `pid_table.zig` "Deferred to Phase 4"). unregister (2)
@@ -5077,20 +5097,6 @@ pub const Scheduler = struct {
         // Placed BEFORE `abandon` (7): signal messages are pushed from THIS
         // process's still-live envelope handle to the peers' mailboxes.
         scheduler.propagateExitSignals(record, exit_pid, status);
-
-        // (5c) Envelope custody (P0-01; ABI §10.7 duty): reclaim the envelope
-        // this process held outside its mailbox when it ended — a receive
-        // whose decode a classified fault, a self-exit or a kill at a walker
-        // safepoint abandoned, or a correlated reply (P5-J4) extracted but not
-        // yet freed. Same reclaim discipline as the drain below (a region
-        // through its witness, a flight through its hook, a signal payload
-        // through the seam) — the envelope already left the mailbox, so the
-        // drain cannot see it.
-        if (record.held_envelope) |held| {
-            record.held_envelope = null;
-            record.held_reply_awaiting_take = false;
-            scheduler.reclaimUndeliveredEnvelope(held);
-        }
 
         // (6) Drain the mailbox: every envelope back to its origin page.
         scheduler.drainMailboxForTeardown(&pcb.mailbox);

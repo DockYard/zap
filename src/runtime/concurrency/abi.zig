@@ -10902,6 +10902,100 @@ test "teardown: an envelope held mid-decode is reclaimed when the process exits 
     try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
 }
 
+// -- K6 ordering (P0-01 CP2 critic B1): reclaimed before DOWN -----------------
+//
+// A monitor that observes `DOWN` must observe a fully dead process: every
+// reference the process held is already released, the held envelope included.
+// Otherwise a monitor woken on another core reads `Blob.live_count()` (or any
+// reclaim-observable state) before the dying core has reclaimed the envelope.
+
+/// The monitor's mailbox, published so the flight reclaim hook (which runs on
+/// the dying process's core) can tell whether `DOWN` was already queued.
+var held_reclaim_order_monitor_mailbox: ?*mailbox_module.Mailbox = null;
+/// Flight reclaims observed by `orderingFlightReclaim`.
+var held_reclaim_order_reclaim_count: std.atomic.Value(usize) = .init(0);
+/// Whether a reclaim ran after `DOWN` reached the monitor's mailbox.
+var held_reclaim_order_down_preceded_reclaim: std.atomic.Value(bool) = .init(false);
+
+fn orderingFlightReclaim(payload_pointer: [*]const u8) callconv(.c) void {
+    _ = payload_pointer;
+    if (held_reclaim_order_monitor_mailbox) |monitor_mailbox| {
+        if (monitor_mailbox.depth() != 0) held_reclaim_order_down_preceded_reclaim.store(true, .release);
+    }
+    _ = held_reclaim_order_reclaim_count.fetchAdd(1, .acq_rel);
+}
+
+const HeldReclaimOrderProbe = struct {
+    exit_shape: HeldEnvelopeExit,
+    send_status: i32 = std.math.minInt(i32),
+    down_kind: i64 = -1,
+    reclaim_count_at_down: usize = std.math.maxInt(usize),
+    finished: bool = false,
+};
+
+/// Pop the flight and end while still holding it (`self_exit` or `faulted`).
+fn heldReclaimOrderVictimEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldReclaimOrderProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    _ = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    switch (probe.exit_shape) {
+        .self_exit => zap_proc_exit(process),
+        .faulted => zap_proc_fault_exit(process, raise_cell_fault_reason_term),
+        .killed => unreachable,
+    }
+}
+
+fn heldReclaimOrderMonitorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HeldReclaimOrderProbe = @ptrCast(@alignCast(argument.?));
+    held_reclaim_order_monitor_mailbox = &contextFromHandle(process).record.pcb.mailbox;
+    var monitor_ref: u64 = 0;
+    const victim_bits = zap_proc_spawn_monitor(heldReclaimOrderVictimEntry, probe, &monitor_ref);
+    probe.send_status = zap_proc_send_flight(
+        process,
+        victim_bits,
+        &moved_payload_storage,
+        moved_payload_storage.len,
+        orderingFlightReclaim,
+    );
+    _ = zap_proc_await_signal(process);
+    probe.reclaim_count_at_down = held_reclaim_order_reclaim_count.load(.acquire);
+    probe.down_kind = zap_proc_last_signal_kind(process);
+    held_reclaim_order_monitor_mailbox = null;
+    probe.finished = true;
+}
+
+fn expectHeldEnvelopeReclaimedBeforeDown(exit_shape: HeldEnvelopeExit) !void {
+    // The production pool on two real cores: the monitor and the dying process
+    // may run on different threads, which is where the ordering is observable.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitProductionForTest(.{ .scheduler_count = 2 }));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    zap_proc_set_reason_atoms(0xA1, 0xA2, 0xA3);
+    held_reclaim_order_reclaim_count.store(0, .monotonic);
+    held_reclaim_order_down_preceded_reclaim.store(false, .monotonic);
+
+    var probe = HeldReclaimOrderProbe{ .exit_shape = exit_shape };
+    try testing.expect(zap_proc_spawn(heldReclaimOrderMonitorEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expectEqual(ZapProcStatus.ok, probe.send_status);
+    try testing.expectEqual(@as(i64, 2), probe.down_kind);
+    // The reclaim ran before `DOWN` was queued, so the monitor saw it done.
+    try testing.expect(!held_reclaim_order_down_preceded_reclaim.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), probe.reclaim_count_at_down);
+    try testing.expectEqual(@as(usize, 1), held_reclaim_order_reclaim_count.load(.acquire));
+}
+
+test "teardown: a held envelope is reclaimed before DOWN reaches a monitor on another core (exit)" {
+    try expectHeldEnvelopeReclaimedBeforeDown(.self_exit);
+}
+
+test "teardown: a held envelope is reclaimed before DOWN reaches a monitor on another core (fault)" {
+    try expectHeldEnvelopeReclaimedBeforeDown(.faulted);
+}
+
 // -- K7: the fault exit (CD-05) -----------------------------------------------
 
 const FaultExitProbe = struct {
