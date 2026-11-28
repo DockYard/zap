@@ -14152,6 +14152,12 @@ fn createManifestDaemonFifo(allocator: std.mem.Allocator, endpoint_path: []const
 
 fn openManifestDaemonEndpointForRead(allocator: std.mem.Allocator, endpoint_path: []const u8) !ManifestDaemonEndpoint {
     try std.Io.Dir.cwd().createDirPath(global_io, MANIFEST_DAEMON_DIR);
+    return openManifestDaemonEndpointFifoForRead(allocator, endpoint_path);
+}
+
+/// Create (or reuse) the FIFO at `endpoint_path`, whose directory exists,
+/// and open it as a daemon endpoint.
+fn openManifestDaemonEndpointFifoForRead(allocator: std.mem.Allocator, endpoint_path: []const u8) !ManifestDaemonEndpoint {
     try createManifestDaemonFifo(allocator, endpoint_path);
 
     const read_fd = try std.posix.openat(std.posix.AT.FDCWD, endpoint_path, .{
@@ -15394,15 +15400,30 @@ fn runManifestIncrementalDaemon(allocator: std.mem.Allocator, endpoint_path: []c
     }
 
     // The session links into its private directory until its Zig context
-    // is destroyed: tear the session down, then remove the directory while
-    // this daemon still owns the endpoint, so no successor daemon for the
-    // same identity can have started linking there yet.
+    // is destroyed: tear the session down before removing the directory.
     const session_identity = daemon_state.invocation_identity;
     daemon_state.deinit(allocator);
-    if (session_identity) |identity| try deleteManifestDaemonLinkDirectory(allocator, identity);
+    const link_directory: ?[]const u8 = if (session_identity) |identity|
+        try manifestDaemonLinkDirectoryPath(allocator, identity)
+    else
+        null;
+    defer if (link_directory) |directory| allocator.free(directory);
+    try deleteStoppingManifestDaemonFiles(endpoint, endpoint_path, pid_path, link_directory);
+    if (loop_error) |err| return err;
+}
+
+/// Remove a stopping daemon's endpoint, pid file and, when it served a
+/// session, link directory.
+fn deleteStoppingManifestDaemonFiles(
+    endpoint: ManifestDaemonEndpoint,
+    endpoint_path: []const u8,
+    pid_path: []const u8,
+    link_directory: ?[]const u8,
+) !void {
+    _ = endpoint;
+    if (link_directory) |directory| try std.Io.Dir.cwd().deleteTree(global_io, directory);
     try deleteManifestDaemonFileIfPresent(endpoint_path);
     try deleteManifestDaemonFileIfPresent(pid_path);
-    if (loop_error) |err| return err;
 }
 
 fn establishIncrementalWatchState(
@@ -18598,6 +18619,43 @@ test "manifest daemon links into an identity-keyed private directory" {
     try testing.expect(parseManifestDaemonInvocationIdentityFromEndpointName(link_directory_name) == null);
     try testing.expect(parseManifestDaemonInvocationIdentityFromRequestName(link_directory_name) == null);
     try testing.expect(parseManifestDaemonInvocationIdentityFromAckName(link_directory_name) == null);
+}
+
+test "a stopping manifest daemon removes its endpoint, pid file and link directory only while its FIFO holds the endpoint name" {
+    const allocator = testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const daemon_directory = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(daemon_directory);
+    const endpoint_path = try std.fs.path.join(allocator, &.{ daemon_directory, "identity.fifo" });
+    defer allocator.free(endpoint_path);
+    const pid_path = try std.fs.path.join(allocator, &.{ daemon_directory, "identity.pid" });
+    defer allocator.free(pid_path);
+    const link_directory = try std.fs.path.join(allocator, &.{ daemon_directory, "identity.link" });
+    defer allocator.free(link_directory);
+
+    const stopping_endpoint = try openManifestDaemonEndpointFifoForRead(allocator, endpoint_path);
+    defer stopping_endpoint.deinit();
+    // A successor daemon of the same build identity replaced the endpoint
+    // (the cache directory was removed under the stopping daemon, or a
+    // client restarted the daemon), wrote its pid file and linked into the
+    // identity's link directory: all three names are now the successor's.
+    try tmp_dir.dir.deleteFile(global_io, "identity.fifo");
+    const successor_endpoint = try openManifestDaemonEndpointFifoForRead(allocator, endpoint_path);
+    defer successor_endpoint.deinit();
+    try writeManifestDaemonPidFile(allocator, pid_path, std.c.getpid());
+    try tmp_dir.dir.createDirPath(global_io, "identity.link");
+
+    try deleteStoppingManifestDaemonFiles(stopping_endpoint, endpoint_path, pid_path, link_directory);
+    try tmp_dir.dir.access(global_io, "identity.fifo", .{});
+    try tmp_dir.dir.access(global_io, "identity.pid", .{});
+    try tmp_dir.dir.access(global_io, "identity.link", .{});
+
+    // The successor still holds the name, so it removes all three when it stops.
+    try deleteStoppingManifestDaemonFiles(successor_endpoint, endpoint_path, pid_path, link_directory);
+    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, "identity.fifo", .{}));
+    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, "identity.pid", .{}));
+    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, "identity.link", .{}));
 }
 
 test "watch session links into a directory private to its process, apart from the daemons" {
