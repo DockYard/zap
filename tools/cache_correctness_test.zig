@@ -286,3 +286,205 @@ test "manifest cache invalidates dependency edits consistently with clean test b
     defer incremental_pass.deinit();
     try expectPassed(incremental_pass);
 }
+
+fn writeModuleIdentityProject(tmp_dir: *std.testing.TmpDir) !void {
+    try writeProject(tmp_dir);
+    try tmp_dir.dir.deleteFile(getTestIo(), "test/bool_dep_test.zap");
+    try tmp_dir.dir.createDirPath(getTestIo(), "lib/cache_bug");
+
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "test/dotted_dep_test.zap",
+        .data =
+        \\pub struct DottedDepTest {
+        \\  use Zest.Case
+        \\
+        \\  test("flag negates true") {
+        \\    reject(CacheBug.Flag.negate(true))
+        \\  }
+        \\
+        \\  test("flag negates false") {
+        \\    assert(CacheBug.Flag.negate(false))
+        \\  }
+        \\
+        \\  test("box reads its value") {
+        \\    assert(CacheBug.Box.get(CacheBug.Box.make(41)) == 41)
+        \\  }
+        \\}
+        \\
+        ,
+    });
+}
+
+const FlagSource = enum { correct, broken, correct_with_added_function };
+
+fn writeFlag(tmp_dir: *std.testing.TmpDir, comptime source: FlagSource) !void {
+    const text = switch (source) {
+        .correct =>
+        \\pub struct CacheBug.Flag {
+        \\  pub fn negate(true) -> Bool {
+        \\    false
+        \\  }
+        \\
+        \\  pub fn negate(false) -> Bool {
+        \\    true
+        \\  }
+        \\}
+        \\
+        ,
+        .broken =>
+        \\pub struct CacheBug.Flag {
+        \\  pub fn negate(true) -> Bool {
+        \\    true
+        \\  }
+        \\
+        \\  pub fn negate(false) -> Bool {
+        \\    false
+        \\  }
+        \\}
+        \\
+        ,
+        .correct_with_added_function =>
+        \\pub struct CacheBug.Flag {
+        \\  pub fn negate(true) -> Bool {
+        \\    false
+        \\  }
+        \\
+        \\  pub fn negate(false) -> Bool {
+        \\    true
+        \\  }
+        \\
+        \\  pub fn identity(value :: Bool) -> Bool {
+        \\    value
+        \\  }
+        \\}
+        \\
+        ,
+    };
+    try tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "lib/cache_bug/flag.zap", .data = text });
+}
+
+fn writeNote(tmp_dir: *std.testing.TmpDir, comptime revision: []const u8) !void {
+    try tmp_dir.dir.writeFile(getTestIo(), .{
+        .sub_path = "lib/cache_bug/note.zap",
+        .data =
+        \\pub struct CacheBug.Note {
+        \\  @doc = """
+        \\    A struct nothing calls (
+        ++ revision ++
+        \\).
+        \\    """
+        \\
+        \\  pub fn label() -> i64 {
+        \\    7
+        \\  }
+        \\}
+        \\
+        ,
+    });
+}
+
+const BoxSource = enum { value_only, value_and_bonus };
+
+fn writeBox(tmp_dir: *std.testing.TmpDir, comptime source: BoxSource) !void {
+    const text = switch (source) {
+        .value_only =>
+        \\pub struct CacheBug.Box {
+        \\  value :: i64
+        \\
+        \\  pub fn make(value :: i64) -> CacheBug.Box {
+        \\    %CacheBug.Box{value: value}
+        \\  }
+        \\
+        \\  pub fn get(box :: CacheBug.Box) -> i64 {
+        \\    box.value
+        \\  }
+        \\}
+        \\
+        ,
+        .value_and_bonus =>
+        \\pub struct CacheBug.Box {
+        \\  value :: i64
+        \\  bonus :: i64
+        \\
+        \\  pub fn make(value :: i64) -> CacheBug.Box {
+        \\    %CacheBug.Box{value: value, bonus: 1}
+        \\  }
+        \\
+        \\  pub fn get(box :: CacheBug.Box) -> i64 {
+        \\    box.value + box.bonus
+        \\  }
+        \\}
+        \\
+        ,
+    };
+    try tmp_dir.dir.writeFile(getTestIo(), .{ .sub_path = "lib/cache_bug/box.zap", .data = text });
+}
+
+fn expectFlagFailures(result: RunResult) !void {
+    try expectNonZeroExit(result);
+    try expectOutputContains(result, "3 tests, 2 failures");
+    try expectOutputContains(result, "flag negates true");
+    try expectOutputContains(result, "flag negates false");
+}
+
+fn expectBoxFailureOnly(result: RunResult) !void {
+    try expectNonZeroExit(result);
+    try expectOutputContains(result, "3 tests, 1 failures");
+    try expectOutputContains(result, "box reads its value");
+}
+
+// Every step below is a rebuild by the same manifest daemon, so each one
+// goes through the persistent Zig context: a dotted struct's module is
+// named by its dotted struct name, and a structural edit (a function
+// added, a struct's fields changed) emits the whole program into a fresh
+// context.
+test "manifest daemon rebuilds of dotted structs and structural edits match clean builds" {
+    const allocator = std.testing.allocator;
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+
+    try writeModuleIdentityProject(&tmp_dir);
+    try writeFlag(&tmp_dir, .correct);
+    try writeNote(&tmp_dir, "first");
+    try writeBox(&tmp_dir, .value_only);
+
+    const project_root = try tmp_dir.dir.realPathFileAlloc(getTestIo(), ".", allocator);
+    defer allocator.free(project_root);
+    const repo_lib = try resolveRepoStdlibDir(allocator);
+    defer allocator.free(repo_lib);
+    const zap_binary = try resolveZapBinary(allocator);
+    defer allocator.free(zap_binary);
+    defer shutdownManifestDaemons(allocator, zap_binary, project_root);
+
+    var clean_pass = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer clean_pass.deinit();
+    try expectPassed(clean_pass);
+
+    // A struct nothing calls still emits its own module; editing it
+    // re-emits that module and nothing else.
+    try writeNote(&tmp_dir, "second");
+    var unused_struct_edit = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer unused_struct_edit.deinit();
+    try expectPassed(unused_struct_edit);
+
+    try writeFlag(&tmp_dir, .broken);
+    var dotted_body_edit = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer dotted_body_edit.deinit();
+    try expectFlagFailures(dotted_body_edit);
+
+    try writeFlag(&tmp_dir, .correct_with_added_function);
+    var added_function = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer added_function.deinit();
+    try expectPassed(added_function);
+
+    try writeBox(&tmp_dir, .value_and_bonus);
+    var changed_fields = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer changed_fields.deinit();
+    try expectBoxFailureOnly(changed_fields);
+
+    try tmp_dir.dir.deleteTree(getTestIo(), ".zap-cache");
+    var clean_changed_fields = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer clean_changed_fields.deinit();
+    try expectBoxFailureOnly(clean_changed_fields);
+}
