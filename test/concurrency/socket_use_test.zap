@@ -13,8 +13,10 @@
   `Server.request` Probe consumer form AND the `probe` wrapper
   against the returned handle (`port`/`probe`/`drain`/`stop` stay on
   `Socket.Server` — the host gains no duplicates), the unlinked
-  `start` twin, blocking `drain`/`stop`, and leak-exact fd
-  reclamation.
+  `start` twin, blocking `drain`/`stop`, leak-exact fd reclamation,
+  and the same host served over a `Tls` transport (the connection's
+  process completes the handshake, then the generated entry adopts
+  the established socket).
 
   The macro_error contract path (a host missing
   `handle_connection/1`, or annotating its connection parameter as
@@ -70,6 +72,30 @@ pub struct Concurrency.SocketUseTest {
               _napped = :zig.ProcessRuntime.await_signal_timeout(5)
               Concurrency.SocketUseTest.await_live_count(target, deadline_ms)
             }
+        }
+    }
+  }
+
+  # A synchronous TLS client: connect (verification off — the self-signed
+  # fixture), round-trip `payload`, close. `1` on a correct echo.
+  fn tls_echo_once(port :: i64, payload :: String) -> i64 {
+    case Tls.connect_host_insecure("localhost", port, 5000) {
+      Result.Error(_connect_error) -> (0 :: i64)
+      Result.Ok(client) ->
+        {
+          _sent = Socket.send(client, payload)
+          verdict = case Socket.recv(client, String.length(payload), 5000) {
+            Socket.Recv.Chunk(bytes) ->
+              case bytes == payload {
+                true -> (1 :: i64)
+                false -> (0 :: i64)
+              }
+            Socket.Recv.TimedOut(_partial) -> (0 :: i64)
+            Socket.Recv.Closed -> (0 :: i64)
+            Socket.Recv.Failed(_recv_error) -> (0 :: i64)
+          }
+          _closed = Socket.close(client)
+          verdict
         }
     }
   }
@@ -142,5 +168,53 @@ pub struct Concurrency.SocketUseTest {
       assert(Concurrency.SocketUseTest.await_live_count(base, Process.monotonic_millis() + 5000))
       assert(Socket.live_count() == base)
     }
+
+    test("start_link(options) with a Tls transport serves TLS through the host's handle_connection: the connection's process completes the handshake, then the generated entry adopts the established socket; leak-exact") {
+      base = Socket.live_count()
+      base_configs = Tls.server_config_live_count()
+      config = %Tls.ServerConfig{cert_pem: Concurrency.SocketUseTest.cert_pem(), key_pem: Concurrency.SocketUseTest.key_pem(), alpn: ["http/1.1"]}
+      server = Concurrency.SocketUseTest.Echo.start_link(%Socket.ServerOptions{address: Socket.Address.loopback(0), transport: Socket.Server.Transport.Tls(config)})
+      port = Socket.Server.port(server)
+      assert(port != 0)
+
+      assert(Concurrency.SocketUseTest.tls_echo_once(port, "use-tls-echo-first") == 1)
+      assert(Concurrency.SocketUseTest.tls_echo_once(port, "use-tls-echo-second") == 1)
+      assert(Concurrency.SocketUseTest.await_pool_empty(server, Process.monotonic_millis() + 5000))
+
+      _drained = Socket.Server.drain(server)
+      assert(Concurrency.SocketUseTest.await_live_count(base, Process.monotonic_millis() + 5000))
+      assert(Socket.live_count() == base)
+      # The listener's configuration (and its private key) was released.
+      assert(Tls.server_config_live_count() == base_configs)
+    }
+  }
+
+  # The self-signed P-256 ECDSA leaf for localhost (SAN DNS:localhost,
+  # IP:127.0.0.1) + its SEC1 key (`test/fixtures/tls/ec_cert.pem` /
+  # `ec_key.pem`). The base64 decoder ignores heredoc indentation whitespace.
+  fn cert_pem() -> String {
+    """
+    -----BEGIN CERTIFICATE-----
+    MIIBmjCCAT+gAwIBAgIUMMaoyKUPtk7DddXMceDO4Ct8JHkwCgYIKoZIzj0EAwIw
+    FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDcxODE5Mjc0MFoXDTM2MDcxNTE5
+    Mjc0MFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+    AQcDQgAEB2lsyvra4RAWZq/DqY2o0mxFVhRTYqCNHQepl87hKcH+FvAKtYvMBaeT
+    vEdS1EHOoOmcVGvIPFV3JIf4K4+gTqNvMG0wHQYDVR0OBBYEFLyBFnPNF3GlffBT
+    AixjsBkC5VSvMB8GA1UdIwQYMBaAFLyBFnPNF3GlffBTAixjsBkC5VSvMA8GA1Ud
+    EwEB/wQFMAMBAf8wGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49
+    BAMCA0kAMEYCIQDQKSD7MMuxS+Vr1sRd0xlrZR8QSNSEne+zFc+MVdALoAIhAJQN
+    kxKtmLXPi6qM6KTlgO9hDglv/Qhl4YFCte+fZJAM
+    -----END CERTIFICATE-----
+    """
+  }
+
+  fn key_pem() -> String {
+    """
+    -----BEGIN EC PRIVATE KEY-----
+    MHcCAQEEILFOeSNPKzUGGtZB1xBhwiKdj5ofWZ8eqpouy+3I/h60oAoGCCqGSM49
+    AwEHoUQDQgAEB2lsyvra4RAWZq/DqY2o0mxFVhRTYqCNHQepl87hKcH+FvAKtYvM
+    BaeTvEdS1EHOoOmcVGvIPFV3JIf4K4+gTg==
+    -----END EC PRIVATE KEY-----
+    """
   }
 }

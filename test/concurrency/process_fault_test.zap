@@ -129,6 +129,7 @@ pub struct Concurrency.ProcessFaultTest {
       # `[i64]` layout.
       narrow = List.new_filled(2000, 7 :: i32)
       moves_before = RuntimeInfo.region_move_send_count()
+      adopts_before = RuntimeInfo.region_move_adopt_count()
       _sent = Process.send_move((Pid.of(child.raw) :: Pid([i32])), narrow)
       assert(RuntimeInfo.region_move_send_count() == moves_before + 1)
 
@@ -136,6 +137,9 @@ pub struct Concurrency.ProcessFaultTest {
       assert(reason == :runtime_error)
       assert(Process.last_signal_kind() == 2)
       assert(Process.last_signal_from().raw == child.raw)
+      # The fault came before the adopt: the child never linked the region
+      # into its heap (the teardown reclaimed it through its witness).
+      assert(RuntimeInfo.region_move_adopt_count() == adopts_before)
     }
 
     test("a receive_raw whose payload size differs from the receive type ends only the child") {

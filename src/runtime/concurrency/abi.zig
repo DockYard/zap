@@ -67,9 +67,12 @@
 //!
 //! The ledger is exact: every block is freed by the event that consumes
 //! it (an `zap_proc_envelope_free`, a receiver teardown, a dead-lettered
-//! send undoing its block); `zap_proc_runtime_deinit` sweeps only the
-//! blocks of processes still live at deinit. The kernel test suite asserts
-//! the ledger drains to zero. The ABI contract (opaque bytes in,
+//! send undoing its block). `zap_proc_runtime_deinit` first tears every
+//! process still live at deinit down through that same teardown
+//! (`shutdownAndDeinit`), so each straggler frees its own blocks, and only
+//! then sweeps the ledger: a backstop that meets only blocks no consuming
+//! event reached, of which a correct runtime has none. The kernel test
+//! suite asserts the ledger drains to zero. The ABI contract (opaque bytes in,
 //! borrowed `{pointer,length}` view out, receiver frees via
 //! `zap_proc_envelope_free`) is unchanged by the P2-J5 replacement.
 //!
@@ -226,8 +229,9 @@ pub const ZapProcEntry = *const fn (
 /// Header of one runtime-owned heap block (message payload or spawn
 /// closure), linked into the runtime's ledger: the event that consumes a
 /// block frees it (a receive, a receiver's teardown, a process's first
-/// quantum or its teardown before one), and `zap_proc_runtime_deinit`
-/// sweeps whatever the processes still live at deinit had not consumed.
+/// quantum or its teardown before one). `zap_proc_runtime_deinit` tears
+/// the processes still live at deinit down first, so they free their own
+/// blocks, and then sweeps only what no consuming event reached.
 /// Blocks are the P2-J5 seam described in the module doc. The memory comes
 /// from the ledger's backing allocator (`message_and_process_block_allocator`
 /// in production); the header and body share one allocation.
@@ -3114,22 +3118,28 @@ fn socketConnectBlockingTrampoline(operation_argument: ?*anyopaque) callconv(.c)
 /// then frees the ledger storage. Reached from the node via
 /// `@fieldParentPtr` (the node is embedded in the PCB, so this only ever
 /// closes THIS process's sockets — never a sibling that reused a slot).
-/// Act on a domain-`close` result: close the fd through the I/O seam AND, when
-/// the slot carried a TLS session, scrub + free it (best-effort `close_notify`
-/// inside `tlsFreeSession`). Funnelling EVERY close path through here makes the
-/// no-leak / no-key-residue guarantee structural — a TLS socket closed on any
-/// path (explicit close, kill/crash sweep, handoff-undo, dead-letter reclaim)
-/// frees its session exactly once (the fd is closed exactly once).
+/// Act on a domain-`close` result: close the fd through the I/O seam AND drop
+/// the TLS state the slot carried — scrub + free a session (best-effort
+/// `close_notify` inside `tlsFreeSession`), or release a config reference.
+/// Funnelling EVERY close path through here makes the no-leak / no-key-residue
+/// guarantee structural — a TLS socket closed on any path (explicit close,
+/// kill/crash sweep, handoff-undo, dead-letter reclaim, a failed handshake)
+/// drops its state exactly once (the fd is closed exactly once). The gate-OFF
+/// twin is `SocketRuntime.close` in `runtime.zig`.
 fn closeResolvedSocket(closed: concurrency.socket_table.SocketDomain.ClosedSocket) void {
     concurrency.socket_io.closeFd(closed.fd);
     if (closed.tls_state) |state| switch (closed.kind) {
-        // A TLS SERVER LISTENER's opaque state is a `*TlsServerConfig` (its
-        // long-lived cert chain + private key) — scrub + free it as a config.
-        .tls_listener => concurrency.socket_io.tlsFreeServerConfig(state),
+        // A TLS SERVER LISTENER and an accepted connection still PENDING its
+        // handshake each hold ONE reference to the shared `*TlsServerConfig`
+        // (cert chain + private key): release it. The last release anywhere
+        // scrubs the key and frees the config.
+        .tls_listener, .tls_server_pending => concurrency.socket_io.tlsServerConfigRelease(state),
         // A TLS CONNECTION's opaque state is a `*TlsSession` — scrub + free it
-        // (best-effort `close_notify` inside). `.plain` never reaches here
-        // (null `tls_state`), so `else` is the connection case.
-        else => concurrency.socket_io.tlsFreeSession(state),
+        // (best-effort `close_notify` inside).
+        .tls_session => concurrency.socket_io.tlsFreeSession(state),
+        // A plaintext slot never holds TLS state: every attach binds state and
+        // flips the kind in one step (socket_table.zig module doc).
+        .plain => unreachable,
     };
 }
 
@@ -3891,6 +3901,13 @@ export fn zap_socket_recv(
         const session = runtime_state.socket_domain.tlsState(handle) orelse return -1;
         return socketTlsRecv(context, session, byte_count, timeout_ms, out_chunk_ptr);
     }
+    // An accepted TLS server connection still waiting for its handshake has no
+    // session to decrypt with, and its raw bytes are the client's handshake:
+    // refuse the read without touching the fd (`Tls.handshake` first).
+    if (socket_kind == .tls_server_pending) {
+        context.socketLedger().last_recv_status = @intFromEnum(concurrency.socket_io.Reason.tls_handshake_pending);
+        return 0;
+    }
     const fd = runtime_state.socket_domain.fd(handle) orelse return -1;
     var request = SocketRecvRequest{
         // Captured on-core: the arena pointer (`&pcb.socket_recv_arena`) is
@@ -4019,6 +4036,13 @@ export fn zap_socket_send(
         if (tls_request.outcome.reason != .ok)
             context.socketLedger().last_error = @intFromEnum(tls_request.outcome.reason);
         return @intCast(tls_request.outcome.bytes_sent);
+    }
+    // An accepted TLS server connection still waiting for its handshake has no
+    // session to encrypt with: refuse the write — not one plaintext byte may
+    // reach the client before the session exists (`Tls.handshake` first).
+    if (socket_kind == .tls_server_pending) {
+        context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.tls_handshake_pending);
+        return 0;
     }
     const fd = runtime_state.socket_domain.fd(handle) orelse return -1;
     var request = SocketSendRequest{
@@ -4195,7 +4219,10 @@ export fn zap_socket_tls_handshake_insecure(
 /// `true`) and, on success, bind the session to the SAME handle (`attachTls`,
 /// no generation bump). Returns `0` on success, a positive `Reason` on failure,
 /// or `-1` on a foreign/stale handle. The ledger membership was validated by
-/// the caller.
+/// the caller. A socket that already carries TLS state (a session, a listener
+/// config, a pending server connection) is refused with `invalid_argument`
+/// BEFORE any handshake byte is written over its fd — TLS state binds once,
+/// onto a plaintext socket (socket_table.zig module doc).
 fn tlsHandshakeBind(
     process: *anyopaque,
     handle_bits: u64,
@@ -4206,6 +4233,10 @@ fn tlsHandshakeBind(
 ) i32 {
     const context = contextFromHandle(process);
     const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .plain) {
+        context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+        return @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+    }
     var request: SocketTlsHandshakeRequest = undefined;
     if (!runTlsHandshake(context, handle, identity, anchors_pem, timeout_ms, insecure, &request)) return -1;
     if (request.reason != .ok) {
@@ -4233,7 +4264,12 @@ fn tlsHandshakeBind(
 /// handle bits (never `0`) on success, or `0` on failure with the reason in the
 /// process last-error; returns the invalid handle (`0`) likewise when the
 /// caller does not own the handle. The fd is preserved across the upgrade.
-/// The identity wire form is identical to `zap_socket_tls_handshake`.
+/// The identity wire form is identical to `zap_socket_tls_handshake`. Only a
+/// PLAINTEXT socket upgrades: one that already carries TLS state (an
+/// established session, a listener's config, a pending server connection) is
+/// refused with `invalid_argument` before any handshake byte, so its state is
+/// never overwritten (and a pending connection's config reference never
+/// leaked).
 export fn zap_socket_tls_upgrade(
     process: *anyopaque,
     handle_bits: u64,
@@ -4246,10 +4282,11 @@ export fn zap_socket_tls_upgrade(
 ) callconv(.c) u64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return socketConnectFailed(context, .invalid_argument);
+    const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .plain) return socketConnectFailed(context, .invalid_argument);
     const identity = concurrency.socket_io.tlsIdentityFromWire(identity_kind, identity_payload_ptr[0..identity_payload_len]) orelse
         return socketConnectFailed(context, .invalid_argument);
     const anchors_pem: ?[]const u8 = if (anchors_len == 0) null else anchors_ptr[0..anchors_len];
-    const handle = concurrency.SocketHandle.fromBits(handle_bits);
     var request: SocketTlsHandshakeRequest = undefined;
     if (!runTlsHandshake(context, handle, identity, anchors_pem, timeout_ms, false, &request))
         return socketConnectFailed(context, .invalid_argument);
@@ -4272,25 +4309,45 @@ export fn zap_socket_tls_upgrade(
 }
 
 // ---------------------------------------------------------------------------
-// TLS SERVER surface (Phase S5) — `Tls.listen`/`Tls.accept`/`Tls.upgrade_server`.
-// A listener carries a per-listener `*TlsServerConfig` (its cert chain + private
-// key + ALPN list, parsed ONCE at listen). Each `Tls.accept` accepts a plaintext
-// connection (reusing `socketAcceptImpl`), runs the server handshake off-core
-// under the SAME single-deadline + kill discipline as the client, then attaches
-// the established `.server` session to the accepted handle (`attachTls`, no gen
-// bump — the accepted fd never did plaintext I/O). Mirrors the client bridge with
-// the roles swapped.
+// TLS SERVER surface (Phase S5) — `Tls.listen` / `Tls.transport_accept` /
+// `Tls.handshake` / `Tls.upgrade_server`.
+//
+// A listener holds one reference to a shared `*TlsServerConfig` (its cert
+// chain + private key + ALPN list, parsed ONCE at listen). Accepting and
+// handshaking are SEPARATE steps, so the process that accepts never waits on
+// a client's handshake (Erlang's `ssl:transport_accept`/`ssl:handshake`
+// split, which Ranch's TLS transport uses for the same reason):
+//
+//   * `zap_socket_tls_transport_accept` accepts a plaintext connection
+//     (reusing `socketAcceptImpl`), gives it its own reference to the
+//     listener's config and the ABSOLUTE deadline its handshake must meet,
+//     and returns it as a `.tls_server_pending` socket, which refuses recv
+//     and send;
+//   * `zap_socket_tls_server_handshake`, run by whichever process owns the
+//     connection by then (its handler, after a `send_move`), runs the server
+//     handshake off-core under that deadline and the SAME kill discipline as
+//     the client, then swaps the config reference for the established
+//     `.server` session in place (`completeServerHandshake`, no gen bump — a
+//     pending socket never did I/O) and releases the reference.
+//
+// Closing a listener while connections it accepted are pending, or mid-
+// handshake on a blocking-pool thread, drops only the listener's reference:
+// each pending connection's own reference keeps the config alive until its
+// handshake ends, and the last release scrubs the key. Mirrors the client
+// bridge with the roles swapped.
 // ---------------------------------------------------------------------------
 
-/// A server handshake's blocking request: the raw accepted fd, the erased
-/// `*TlsServerConfig` (cert chain + private key + ALPN), the single
-/// absolute-deadline budget, and the captured kill flag. The pool thread
+/// A server handshake's blocking request: the raw fd, the erased
+/// `*TlsServerConfig` (cert chain + private key + ALPN) — one reference the
+/// requester holds for the whole offload (the pending connection's, or the
+/// one-shot upgrade's) — the ABSOLUTE deadline (monotonic ms, `0` = none) the
+/// whole handshake must finish by, and the captured kill flag. The pool thread
 /// allocates + populates the session box off-core into `session` (opaque) or
 /// records the failure `reason`.
 const SocketTlsServerHandshakeRequest = struct {
     fd: concurrency.socket_io.Fd,
     config: *anyopaque,
-    timeout_ms: i64,
+    deadline_ms: i64,
     kill_flag: ?*std.atomic.Value(bool),
     session: ?*anyopaque,
     reason: concurrency.socket_io.Reason,
@@ -4298,13 +4355,14 @@ const SocketTlsServerHandshakeRequest = struct {
 
 fn socketTlsServerHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) callconv(.c) ?*anyopaque {
     const request: *SocketTlsServerHandshakeRequest = @ptrCast(@alignCast(operation_argument.?));
-    // Allocate the heap-stable session box over the accepted fd, then run the
-    // WHOLE server handshake using the listener's cert chain + private key.
-    const session = concurrency.socket_io.tlsSessionCreate(request.fd, request.timeout_ms, request.kill_flag) orelse {
+    // Allocate the heap-stable session box over the accepted fd (its adapter's
+    // deadline is set by the handshake below), then run the WHOLE server
+    // handshake with the config's cert chain + private key.
+    const session = concurrency.socket_io.tlsSessionCreate(request.fd, 0, request.kill_flag) orelse {
         request.reason = .out_of_memory;
         return null;
     };
-    const reason = concurrency.socket_io.tlsServerHandshake(session, request.config, request.timeout_ms, request.kill_flag);
+    const reason = concurrency.socket_io.tlsServerHandshake(session, request.config, request.deadline_ms, request.kill_flag);
     if (reason != .ok) {
         // Handshake failed (bad ClientHello, timeout, kill, no usable cert):
         // scrub + free the session here (no key residue). The fd is untouched —
@@ -4318,14 +4376,16 @@ fn socketTlsServerHandshakeBlockingTrampoline(operation_argument: ?*anyopaque) c
     return null;
 }
 
-/// Establish a TLS SERVER listener (`Tls.listen`): parse + OWN the certificate
-/// chain + private key + ALPN list up front (a bad cert/key → `tls_config_invalid`
-/// BEFORE any fd is bound), then bind + listen exactly like `zap_socket_listen`,
-/// then bind the config to the listener slot (`attachServerConfig`, no gen bump —
-/// the fd becomes a `.tls_listener`). Returns the listener handle bits on success
-/// (a live handle is never `0`), or `0` on failure with the reason in the
-/// process last-error. Closing the listener (or its owner's death) frees the
-/// config through the shared close funnel.
+/// Establish a TLS SERVER listener (`Tls.listen`): parse the certificate chain
+/// + private key + ALPN list up front into a config holding ONE reference (a
+/// bad cert/key → `tls_config_invalid` BEFORE any fd is bound), then bind +
+/// listen exactly like `zap_socket_listen`, then hand that reference to the
+/// listener slot (`attachServerConfig`, no gen bump — the fd becomes a
+/// `.tls_listener`). Returns the listener handle bits on success (a live
+/// handle is never `0`), or `0` on failure with the reason in the process
+/// last-error. Closing the listener (or its owner's death) releases the
+/// listener's reference through the shared close funnel; connections it
+/// accepted that are still pending keep the config alive with their own.
 export fn zap_socket_tls_listen(
     process: *anyopaque,
     ip0: u8,
@@ -4354,7 +4414,7 @@ export fn zap_socket_tls_listen(
 
     const outcome = concurrency.socket_io.listenIp4(.{ ip0, ip1, ip2, ip3 }, port, @intCast(backlog));
     if (outcome.reason != .ok) {
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, outcome.reason);
     }
     const handle = runtime_state.socket_domain.open(
@@ -4364,23 +4424,24 @@ export fn zap_socket_tls_listen(
         .plain,
     ) catch {
         concurrency.socket_io.closeFd(outcome.fd);
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, .out_of_memory);
     };
     context.socketLedger().append(handle.toBits()) catch {
         // The config is not yet attached (slot is `.plain`), so `close` will NOT
-        // free it — free it explicitly alongside closing the fd.
+        // release it — release it explicitly alongside closing the fd.
         if (runtime_state.socket_domain.close(handle)) |closed| closeResolvedSocket(closed);
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, .out_of_memory);
     };
     context.ensureSocketSweep(socketSweepDestructor);
     // Bind the config → the listener is now a `.tls_listener`; every close path
-    // now frees the config. Ownership was validated on-core and nothing parks
-    // between open and here, so a failure is a kernel invariant breach: free the
-    // (un-attached) config, close the fd, drop the ledger entry, surface it.
+    // now releases its reference. Ownership was validated on-core and nothing
+    // parks between open and here, so a failure is a kernel invariant breach:
+    // release the (un-attached) config, close the fd, drop the ledger entry,
+    // surface it.
     if (!runtime_state.socket_domain.attachServerConfig(handle, context.selfPid().toBits(), config)) {
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         if (runtime_state.socket_domain.close(handle)) |closed| closeResolvedSocket(closed);
         _ = context.socketLedger().removeOne(handle.toBits());
         return socketConnectFailed(context, .other);
@@ -4388,21 +4449,27 @@ export fn zap_socket_tls_listen(
     return handle.toBits();
 }
 
-/// Accept the next connection on a TLS listener and complete its server
-/// handshake (`Tls.accept`): reuse `socketAcceptImpl` for the plaintext accept
-/// (bounded by `timeout_ms`, kill-responsive, crash-safe fd lifetime), fetch the
-/// listener's `*TlsServerConfig`, run the server handshake off-core, and on
-/// success BIND the established `.server` session to the SAME accepted handle
-/// (`attachTls`, no generation bump — the accepted fd never did plaintext I/O).
-/// Returns the accepted handle bits (now a TLS socket, same bits) on success, or
-/// `0` on failure (accept timeout/error OR handshake failure) with the reason in
-/// the process last-error; a handshake failure closes the accepted fd before
-/// returning (no leak). A non-owned listener, or a plaintext (non-TLS) listener,
-/// surfaces the invalid handle with a recorded reason.
-export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout_ms: i64) callconv(.c) u64 {
+/// Accept the next connection on a TLS listener WITHOUT running its handshake
+/// (`Tls.transport_accept`). The plaintext accept is `socketAcceptImpl`'s
+/// (bounded by `accept_timeout_ms`, kill-responsive, crash-safe fd lifetime);
+/// the accepted socket then takes ITS OWN reference to the listener's
+/// `*TlsServerConfig` and the ABSOLUTE deadline `handshake_timeout_ms` after
+/// the accept (`0` = none), becoming a `.tls_server_pending` socket
+/// (`attachServerPending`, no gen bump) that refuses recv/send until
+/// `zap_socket_tls_server_handshake` completes it — in this process or, after a
+/// `send_move`, in another. Returns the accepted handle bits (a live handle is
+/// never `0`), or `0` with the reason in the process last-error: the accept's
+/// own failure (`timed_out` on a quiet poll, a transport error), or
+/// `tls_config_invalid` for a listener that is not a TLS listener; a non-owned
+/// listener records `other` (the runtime panics). The accept reads no byte from
+/// the client, so a slow or silent client can never hold the caller.
+export fn zap_socket_tls_transport_accept(
+    process: *anyopaque,
+    listener_bits: u64,
+    accept_timeout_ms: i64,
+    handshake_timeout_ms: i64,
+) callconv(.c) u64 {
     const context = contextFromHandle(process);
-    // Validate the listener + fetch its config BEFORE accepting (the listener is
-    // single-owner and stays open across the offloaded accept + handshake).
     if (!context.socketLedger().contains(listener_bits)) {
         context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.other);
         return concurrency.SocketHandle.invalid.toBits();
@@ -4410,27 +4477,70 @@ export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout
     const listener_handle = concurrency.SocketHandle.fromBits(listener_bits);
     if (runtime_state.socket_domain.kind(listener_handle) != .tls_listener)
         return socketConnectFailed(context, .tls_config_invalid);
-    const config = runtime_state.socket_domain.tlsState(listener_handle) orelse
-        return socketConnectFailed(context, .other);
 
     // The plaintext accept (reused verbatim): opens the accepted fd as a `.plain`
     // handle owned by this process, appended to its ledger. Failure (timeout or
     // error) already recorded the reason.
-    const accepted_bits = socketAcceptImpl(process, listener_bits, timeout_ms);
+    const accepted_bits = socketAcceptImpl(process, listener_bits, accept_timeout_ms);
     if (accepted_bits == concurrency.SocketHandle.invalid.toBits()) return accepted_bits;
+    // The handshake budget starts now, at the accept — not when some process
+    // later gets around to running the handshake.
+    const handshake_deadline_ms = concurrency.socket_io.absoluteDeadline(handshake_timeout_ms);
 
+    // The listener is this process's own and the process was parked in the
+    // accept, so nothing closed it meanwhile: it still holds its reference, and
+    // the accepted connection takes one of its own from it. Every step from
+    // here is non-parking straight-line code, so a kill cannot land in between.
     const accepted_handle = concurrency.SocketHandle.fromBits(accepted_bits);
-    const fd = runtime_state.socket_domain.fd(accepted_handle) orelse {
-        // A just-opened handle we own resolving to no fd would be a kernel
-        // invariant breach — close it and surface.
+    const config = runtime_state.socket_domain.tlsState(listener_handle) orelse {
         if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
         _ = context.socketLedger().removeOne(accepted_bits);
         return socketConnectFailed(context, .other);
     };
+    concurrency.socket_io.tlsServerConfigRetain(config);
+    if (!runtime_state.socket_domain.attachServerPending(accepted_handle, context.selfPid().toBits(), config, handshake_deadline_ms)) {
+        // A just-accepted handle this process owns refusing the attach is a
+        // kernel invariant breach: drop the new reference, close the socket.
+        concurrency.socket_io.tlsServerConfigRelease(config);
+        if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
+        _ = context.socketLedger().removeOne(accepted_bits);
+        return socketConnectFailed(context, .other);
+    }
+    return accepted_bits;
+}
+
+/// Complete a PENDING TLS server connection's handshake (`Tls.handshake`), in
+/// whichever process owns it now: run the server handshake off-core with the
+/// connection's own config reference, under its own absolute deadline (fixed at
+/// the accept) and this process's kill flag; on success swap the config
+/// reference for the established `.server` session in place
+/// (`completeServerHandshake`, no gen bump — the SAME handle now names a TLS
+/// session) and release the reference. Returns `0` on success, a positive
+/// `Reason` on failure (also recorded in the process last-error), or `-1` when
+/// the caller does not own the handle (the runtime panics). A socket that is not
+/// pending is refused with `invalid_argument` before anything runs. On failure
+/// the socket stays pending, still holding its reference, for the caller to
+/// close (`Tls.handshake` does): the close funnel releases the reference, so a
+/// failed or timed-out handshake leaks neither the fd nor the key.
+export fn zap_socket_tls_server_handshake(process: *anyopaque, handle_bits: u64) callconv(.c) i32 {
+    const context = contextFromHandle(process);
+    if (!context.socketLedger().contains(handle_bits)) return -1;
+    const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .tls_server_pending) {
+        context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+        return @intFromEnum(concurrency.socket_io.Reason.invalid_argument);
+    }
+    // The slot's reference keeps the config alive across the offload, however
+    // the listener fares meanwhile: only this process can close the socket,
+    // and it is parked in the handshake (a kill is deferred until the offload
+    // returns, then tears the process down — the sweep releases it).
+    const config = runtime_state.socket_domain.tlsState(handle) orelse return -1;
+    const handshake_deadline_ms = runtime_state.socket_domain.handshakeDeadline(handle) orelse return -1;
+    const fd = runtime_state.socket_domain.fd(handle) orelse return -1;
     var request = SocketTlsServerHandshakeRequest{
         .fd = fd,
         .config = config,
-        .timeout_ms = timeout_ms,
+        .deadline_ms = handshake_deadline_ms,
         // Captured on-core so the poll-quantum handshake stays kill-responsive.
         .kill_flag = context.pendingKillFlag(),
         .session = null,
@@ -4438,25 +4548,30 @@ export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
     if (request.reason != .ok) {
-        // Handshake failed: the session was scrubbed + freed on the pool thread;
-        // close the accepted handle (reclaims the fd) and drop it from the ledger.
+        // The session was scrubbed + freed on the pool thread; the socket, still
+        // pending with its reference, is the caller's to close.
         context.socketLedger().last_error = @intFromEnum(request.reason);
-        if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
-        _ = context.socketLedger().removeOne(accepted_bits);
-        return concurrency.SocketHandle.invalid.toBits();
+        return @intFromEnum(request.reason);
     }
     const session = request.session.?;
-    // Bind the server session to the SAME accepted handle (no gen bump). Failure
-    // would be a kernel invariant breach — free the session, close the fd, drop
-    // the ledger entry.
-    if (!runtime_state.socket_domain.attachTls(accepted_handle, context.selfPid().toBits(), session)) {
+    const released_config = runtime_state.socket_domain.completeServerHandshake(handle, context.selfPid().toBits(), session) orelse {
+        // An owned pending socket refusing completion is a kernel invariant
+        // breach (only this process could have changed it, and it was parked):
+        // free the session; the socket stays pending for the caller's close.
         concurrency.socket_io.tlsFreeSession(session);
         context.socketLedger().last_error = @intFromEnum(concurrency.socket_io.Reason.other);
-        if (runtime_state.socket_domain.close(accepted_handle)) |closed| closeResolvedSocket(closed);
-        _ = context.socketLedger().removeOne(accepted_bits);
-        return concurrency.SocketHandle.invalid.toBits();
-    }
-    return accepted_bits;
+        return @intFromEnum(concurrency.socket_io.Reason.other);
+    };
+    concurrency.socket_io.tlsServerConfigRelease(released_config);
+    return 0;
+}
+
+/// The number of TLS server configurations alive in the runtime (each holds a
+/// private key) — `Tls.server_config_live_count`, the private-key leak oracle:
+/// it returns to its baseline once every TLS listener has closed and every
+/// connection one accepted has completed its handshake or closed.
+export fn zap_socket_tls_server_config_live_count() callconv(.c) i64 {
+    return concurrency.socket_io.tlsServerConfigLiveCount();
 }
 
 /// Upgrade an OWNED plaintext socket to a TLS SERVER session in place (server
@@ -4464,11 +4579,15 @@ export fn zap_socket_tls_accept(process: *anyopaque, listener_bits: u64, timeout
 /// supplied cert/key/ALPN, run the server handshake off-core, and on success
 /// CONSUME the plaintext handle via `upgradeToTls` (gen-bump — the old handle
 /// goes stale everywhere, so no accidental plaintext I/O over the now-encrypted
-/// socket) and re-record the SUCCESSOR in the ledger. The config is used ONLY for
-/// the handshake and FREED immediately after (the session keeps only the
-/// ephemeral/derived secrets — the long-lived private key never outlives this
-/// call). Returns the successor handle bits (never `0`) on success, or `0` on
-/// failure with the reason in the process last-error. The fd is preserved.
+/// socket) and re-record the SUCCESSOR in the ledger. The config's one
+/// reference is used ONLY for the handshake and RELEASED immediately after (the
+/// session keeps only the ephemeral/derived secrets — the long-lived private key
+/// never outlives this call). Only a PLAINTEXT socket upgrades: one that already
+/// carries TLS state (a session, a listener config, a pending server
+/// connection) is refused with `invalid_argument` before any config is parsed,
+/// so its state is never overwritten. Returns the successor handle bits (never
+/// `0`) on success, or `0` on failure with the reason in the process last-error.
+/// The fd is preserved.
 export fn zap_socket_tls_server_upgrade(
     process: *anyopaque,
     handle_bits: u64,
@@ -4482,6 +4601,8 @@ export fn zap_socket_tls_server_upgrade(
 ) callconv(.c) u64 {
     const context = contextFromHandle(process);
     if (!context.socketLedger().contains(handle_bits)) return socketConnectFailed(context, .invalid_argument);
+    const handle = concurrency.SocketHandle.fromBits(handle_bits);
+    if (runtime_state.socket_domain.kind(handle) != .plain) return socketConnectFailed(context, .invalid_argument);
     const config_outcome = concurrency.socket_io.tlsServerConfigCreate(
         cert_ptr[0..cert_len],
         key_ptr[0..key_len],
@@ -4490,24 +4611,24 @@ export fn zap_socket_tls_server_upgrade(
     if (config_outcome.reason != .ok) return socketConnectFailed(context, config_outcome.reason);
     const config = config_outcome.config.?;
 
-    const handle = concurrency.SocketHandle.fromBits(handle_bits);
     const fd = runtime_state.socket_domain.fd(handle) orelse {
-        concurrency.socket_io.tlsFreeServerConfig(config);
+        concurrency.socket_io.tlsServerConfigRelease(config);
         return socketConnectFailed(context, .invalid_argument);
     };
     var request = SocketTlsServerHandshakeRequest{
         .fd = fd,
         .config = config,
-        .timeout_ms = timeout_ms,
+        .deadline_ms = concurrency.socket_io.absoluteDeadline(timeout_ms),
         .kill_flag = context.pendingKillFlag(),
         .session = null,
         .reason = .ok,
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
     // The handshake is complete (the fiber un-parked): the config's job is done.
-    // Free it NOW — the session holds only the derived secrets, so the long-lived
-    // private key is scrubbed the instant the handshake ends.
-    concurrency.socket_io.tlsFreeServerConfig(config);
+    // Release it NOW — its only reference — so the long-lived private key is
+    // scrubbed the instant the handshake ends; the session holds only the
+    // derived secrets.
+    concurrency.socket_io.tlsServerConfigRelease(config);
     if (request.reason != .ok) return socketConnectFailed(context, request.reason);
     const session = request.session.?;
 
@@ -6612,6 +6733,211 @@ test "abi: a handoff survives the SENDER's death — the receiver adopts and use
     try testing.expectEqual(@as(i32, 1), probe.receiver_is_live);
     // Leak-exact: the fd survived the sender's death (its sweep skipped the
     // relinquished handle) and the receiver closed it exactly once.
+    try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
+    try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+// ---------------------------------------------------------------------------
+// Pending TLS server connections across processes — `zap_socket_tls_transport_
+// accept` in an acceptor, `zap_socket_tls_server_handshake` in the handler the
+// pending socket was moved to. These pin the shared configuration's lifetime
+// where it is hardest to get right: the LISTENER is closed by its own process
+// while a connection it accepted is mid-handshake on a blocking-pool thread in
+// another process. Evidence is the live-configuration counter plus the
+// production allocator itself: a configuration freed early is UNMAPPED (page
+// allocator), so a handshake still reading it would fault.
+// ---------------------------------------------------------------------------
+
+/// Observations shared by the acceptor process, the handler process (whose
+/// handshake runs on a blocking-pool thread), the plain TLS client thread and
+/// the test thread — atomics, since all four touch it concurrently.
+const PendingHandshakeProbe = struct {
+    handler_pid_bits: std.atomic.Value(u64) = .init(0),
+    acceptor_pid_bits: std.atomic.Value(u64) = .init(0),
+    listener_port: std.atomic.Value(u16) = .init(0),
+    /// Set by the acceptor once it has closed the listener.
+    listener_closed: std.atomic.Value(bool) = .init(false),
+    configs_live_before_listener_close: std.atomic.Value(i64) = .init(-1),
+    configs_live_after_listener_close: std.atomic.Value(i64) = .init(-1),
+    /// The handler's `recv` on the still-pending socket (the refusal status).
+    pending_recv_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    handshake_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    configs_live_after_handshake: std.atomic.Value(i64) = .init(-1),
+    client_reason: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+};
+
+/// The acceptor: bind the fixture TLS listener, accept ONE connection pending,
+/// move it to the handler, wait for the handler's word that its handshake is
+/// starting, then close the listener — while that handshake waits, on a
+/// blocking-pool thread, for a ClientHello the client holds back.
+fn pendingHandshakeAcceptorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PendingHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    probe.acceptor_pid_bits.store(zap_proc_self(process), .release);
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.listener_port.store(@intCast(zap_socket_local_port(process, listener_bits)), .release);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    if (pending_bits == concurrency.SocketHandle.invalid.toBits()) {
+        _ = zap_socket_close(process, listener_bits);
+        return;
+    }
+    _ = zap_socket_handoff_send(process, probe.handler_pid_bits.load(.acquire), pending_bits);
+    // The handler's "handshake starting" message: after it, the handler's next
+    // act is the offloaded handshake.
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    zap_proc_envelope_free(process, zap_proc_receive_park(process, &payload_pointer, &payload_len));
+    probe.configs_live_before_listener_close.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    _ = zap_socket_close(process, listener_bits);
+    probe.configs_live_after_listener_close.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    probe.listener_closed.store(true, .release);
+}
+
+/// The handler: adopt the pending socket, check that a `recv` on it is refused,
+/// tell the acceptor the handshake is starting, run it (offloaded), and record
+/// the outcome and the live-configuration count after it.
+fn pendingHandshakeHandlerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PendingHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    const moved_root = zap_proc_envelope_take_flight(envelope) orelse
+        @panic("pending-handshake handler expected a socket FLIGHT envelope");
+    const adopted = zap_socket_adopt(process, moved_root);
+    zap_proc_envelope_free(process, envelope);
+
+    var chunk_pointer: ?[*]const u8 = null;
+    _ = zap_socket_recv(process, adopted, 0, 100, &chunk_pointer);
+    probe.pending_recv_status.store(zap_socket_recv_status(process), .release);
+
+    const handshake_starting: u8 = 1;
+    _ = zap_proc_send(process, probe.acceptor_pid_bits.load(.acquire), @ptrCast(&handshake_starting), 1);
+    probe.handshake_status.store(zap_socket_tls_server_handshake(process, adopted), .release);
+    probe.configs_live_after_handshake.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    _ = zap_socket_close(process, adopted);
+}
+
+/// The client (a plain thread): connect, hold the ClientHello back until the
+/// acceptor has closed the listener and the handler's handshake has had time to
+/// park on its pool thread, then complete a TLS handshake (verification off —
+/// the self-signed fixture) and close.
+fn pendingHandshakeClient(probe: *PendingHandshakeProbe) void {
+    var port = probe.listener_port.load(.acquire);
+    while (port == 0) : (port = probe.listener_port.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    const connected = concurrency.socket_io.connectIp4(.{ 127, 0, 0, 1 }, port, 5000, null);
+    if (connected.reason != .ok) {
+        probe.client_reason.store(@intFromEnum(connected.reason), .release);
+        return;
+    }
+    defer concurrency.socket_io.closeFd(connected.fd);
+    while (!probe.listener_closed.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    abiSleepNanoseconds(100 * std.time.ns_per_ms);
+    const session = concurrency.socket_io.tlsSessionCreate(connected.fd, 5000, null) orelse {
+        probe.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.out_of_memory), .release);
+        return;
+    };
+    defer concurrency.socket_io.tlsFreeSession(session);
+    const reason = concurrency.socket_io.tlsHandshake(session, .{ .dns = "localhost" }, null, 5000, null, true);
+    probe.client_reason.store(@intFromEnum(reason), .release);
+}
+
+test "abi: a TLS listener closed while a connection it accepted is mid-handshake on a blocking-pool thread keeps the shared configuration alive for that handshake, which completes; the last release frees it" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    const fd_baseline = abiCountOpenFds();
+    const live_baseline = runtime_state.socket_domain.statistics().live_socket_count;
+    const configs_baseline = concurrency.socket_io.tlsServerConfigLiveCount();
+
+    var probe = PendingHandshakeProbe{};
+    const handler_bits = zap_proc_spawn(pendingHandshakeHandlerEntry, &probe);
+    try testing.expect(handler_bits != concurrency.Pid.invalid.toBits());
+    probe.handler_pid_bits.store(handler_bits, .release);
+    const acceptor_bits = zap_proc_spawn(pendingHandshakeAcceptorEntry, &probe);
+    try testing.expect(acceptor_bits != concurrency.Pid.invalid.toBits());
+    const client = try std.Thread.spawn(.{}, pendingHandshakeClient, .{&probe});
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    client.join();
+
+    // A recv on the pending socket was refused (no session, no byte read).
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.tls_handshake_pending)), probe.pending_recv_status.load(.acquire));
+    // One configuration, shared by the listener and the pending connection;
+    // closing the listener dropped only the listener's reference.
+    try testing.expectEqual(configs_baseline + 1, probe.configs_live_before_listener_close.load(.acquire));
+    try testing.expectEqual(configs_baseline + 1, probe.configs_live_after_listener_close.load(.acquire));
+    // The handshake ran AFTER the listener closed (the ClientHello was held back
+    // until then) against the still-live configuration, and completed on both
+    // ends; completing released the last reference.
+    try testing.expectEqual(@as(i32, 0), probe.handshake_status.load(.acquire));
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.ok)), probe.client_reason.load(.acquire));
+    try testing.expectEqual(configs_baseline, probe.configs_live_after_handshake.load(.acquire));
+    try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
+    try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
+    try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+/// A handler that adopts a pending socket and exits WITHOUT completing or
+/// closing it: its teardown's socket sweep must close it and release its
+/// configuration reference.
+fn pendingDropperEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    _ = argument;
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    const moved_root = zap_proc_envelope_take_flight(envelope) orelse
+        @panic("pending dropper expected a socket FLIGHT envelope");
+    _ = zap_socket_adopt(process, moved_root);
+    zap_proc_envelope_free(process, envelope);
+}
+
+/// The acceptor of the sweep cell: listen, accept one connection pending, move
+/// it to the dropper, close the listener, and record the live-configuration
+/// count once the listener is gone.
+fn pendingSweepAcceptorEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PendingHandshakeProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    const port: u16 = @intCast(zap_socket_local_port(process, listener_bits));
+    // Connect from this process (the backlog completes it), then accept pending.
+    const client_bits = zap_socket_connect(process, 127, 0, 0, 1, port, 5000);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    _ = zap_socket_handoff_send(process, probe.handler_pid_bits.load(.acquire), pending_bits);
+    _ = zap_socket_close(process, listener_bits);
+    probe.configs_live_after_listener_close.store(concurrency.socket_io.tlsServerConfigLiveCount(), .release);
+    _ = zap_socket_close(process, client_bits);
+}
+
+test "abi: a pending TLS server connection whose owner dies without completing it is closed by the owner's teardown, releasing the configuration's last reference" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    const fd_baseline = abiCountOpenFds();
+    const live_baseline = runtime_state.socket_domain.statistics().live_socket_count;
+    const configs_baseline = concurrency.socket_io.tlsServerConfigLiveCount();
+
+    var probe = PendingHandshakeProbe{};
+    const dropper_bits = zap_proc_spawn(pendingDropperEntry, null);
+    try testing.expect(dropper_bits != concurrency.Pid.invalid.toBits());
+    probe.handler_pid_bits.store(dropper_bits, .release);
+    const acceptor_bits = zap_proc_spawn(pendingSweepAcceptorEntry, &probe);
+    try testing.expect(acceptor_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // The listener closed while the dropper still held the pending socket, so
+    // the configuration was still alive then; the dropper's teardown sweep
+    // closed the socket and released the last reference.
+    try testing.expectEqual(configs_baseline + 1, probe.configs_live_after_listener_close.load(.acquire));
+    try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
     try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
     try testing.expectEqual(fd_baseline, abiCountOpenFds());
 }

@@ -40,6 +40,11 @@
     unparseable or unsupported private key, or a private key that does not match
     the leaf certificate's public key. A mis-configured server fails loudly at
     bind time rather than mysteriously at handshake time.
+  * `:tls_handshake_pending` — a `recv` or `send` ran on an accepted TLS server
+    connection whose handshake has not completed yet (the socket
+    `Tls.transport_accept` returns). No application byte crosses such a socket
+    until `Tls.handshake` establishes its session, so the operation is refused
+    without touching the connection.
   * `:closed` — a config op (`set_options`) ran against a socket this program
     no longer owns (a closed or foreign handle): the ownership gate, surfaced
     as a recoverable error rather than a panic. It comes from that gate, NOT
@@ -103,7 +108,10 @@ pub error Socket.Error {
     path produces: `mapTlsServerInitError` maps "no usable cert/signature scheme
     for this client" to `:tls_no_matching_cert`, and `tlsServerConfigCreate` (at
     `Tls.listen`) plus a bad-config handshake map an unusable cert/key
-    configuration to `:tls_config_invalid`.
+    configuration to `:tls_config_invalid`. `18 -> :tls_handshake_pending`
+    decodes the refusal of a `recv`/`send` on an accepted TLS server connection
+    that has not completed its handshake (`Tls.transport_accept` before
+    `Tls.handshake`).
 
     ## Examples
 
@@ -112,6 +120,7 @@ pub error Socket.Error {
         Socket.Error.reason_from_code(15)   # => :tls_handshake_failed
         Socket.Error.reason_from_code(16)   # => :tls_no_matching_cert
         Socket.Error.reason_from_code(17)   # => :tls_config_invalid
+        Socket.Error.reason_from_code(18)   # => :tls_handshake_pending
     """
 
   pub fn reason_from_code(code :: i64) -> Atom {
@@ -133,6 +142,7 @@ pub error Socket.Error {
       15 -> :tls_handshake_failed
       16 -> :tls_no_matching_cert
       17 -> :tls_config_invalid
+      18 -> :tls_handshake_pending
       _ -> :unknown
     }
   }
