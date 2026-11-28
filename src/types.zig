@@ -2415,61 +2415,6 @@ pub const SubstitutionMap = struct {
 
 // ============================================================
 
-/// Apply the same Zig-identifier mangling that `ir.mangleSymbolForZig` uses.
-/// Kept here (rather than imported) to avoid cyclic dep between types.zig
-/// and ir.zig — the type checker queries the analysis IR by name, so it
-/// needs to reproduce the same mangling at lookup time.
-fn mangleNameForIr(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    if (name.len == 0) return try allocator.dupe(u8, name);
-    var needs_mangle = false;
-    for (name) |c| {
-        switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '_', '?', '!' => {},
-            else => {
-                needs_mangle = true;
-                break;
-            },
-        }
-    }
-    if (!needs_mangle) return try allocator.dupe(u8, name);
-
-    var buf: std.ArrayListUnmanaged(u8) = .empty;
-    defer buf.deinit(allocator);
-    for (name) |c| {
-        const piece: []const u8 = switch (c) {
-            'a'...'z', 'A'...'Z', '0'...'9', '_', '?', '!' => &.{c},
-            '+' => "_plus",
-            '-' => "_minus",
-            '*' => "_star",
-            '/' => "_slash",
-            '<' => "_lt",
-            '>' => "_gt",
-            '=' => "_eq",
-            '|' => "_pipe",
-            '&' => "_amp",
-            '^' => "_caret",
-            '~' => "_tilde",
-            '%' => "_pct",
-            '@' => "_at",
-            '#' => "_hash",
-            '$' => "_dollar",
-            '.' => "_dot",
-            ':' => "_colon",
-            else => "_x",
-        };
-        try buf.appendSlice(allocator, piece);
-    }
-    return try buf.toOwnedSlice(allocator);
-}
-
-/// Join a multi-segment struct name with `_` (single underscore), matching
-/// `IrBuilder.structNameToPrefix`.
-fn joinStructNameWithUnderscore(allocator: std.mem.Allocator, interner: *const ast.StringInterner, name: ast.StructName) !?[]u8 {
-    if (name.parts.len == 0) return null;
-    const joined = try name.joinedWith(allocator, interner, "_");
-    return @constCast(joined);
-}
-
 /// Extract the OS atom name from a `arch-os[-abi]` target-triple label for the
 /// `target_capability` diagnostic's guard hint (`if @target.os != :<os>`). The
 /// labels the gate carries are always full triples (the compile pipeline
@@ -5370,23 +5315,17 @@ pub const TypeChecker = struct {
         return false;
     }
 
-    /// Resolve a Zap function `bare_name` of given `arity` to its IR FunctionId.
-    /// IR function names are `{struct_prefix}__{mangled_name}__{arity}` (or
-    /// `{mangled_name}__{arity}` for top-level), so we match by the full
-    /// suffix `{name}__{arity}`. We always require an arity match — the
-    /// previous heuristic matched any `__{name}` regardless of arity, which
-    /// silently picked the wrong overload (e.g. `f/1` vs `f/2`).
+    /// Resolve a Zap function `bare_name` of given `arity` to its IR FunctionId:
+    /// the function of the enclosing struct, else the top-level function, each
+    /// named by the IR's own packer (`ir.qualifiedFunctionSymbol`). The arity
+    /// always matches, so `f/1` never resolves to `f/2`.
     fn analysisFunctionIdByName(self: *const TypeChecker, bare_name: []const u8, arity: u32) !?ir.FunctionId {
         const program = self.analysis_program orelse return null;
-        const mangled = try mangleNameForIr(self.allocator, bare_name);
-        defer self.allocator.free(mangled);
-        const arity_suffix = try std.fmt.allocPrint(self.allocator, "__{s}__{d}", .{ mangled, arity });
-        defer self.allocator.free(arity_suffix);
 
         if (self.current_scope) |scope_id| {
             if (try self.enclosingStructIrPrefix(scope_id)) |prefix| {
                 defer self.allocator.free(prefix);
-                const full = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, arity_suffix });
+                const full = try ir.qualifiedFunctionSymbol(self.allocator, .{ .struct_prefix = prefix, .function_name = bare_name, .arity = arity });
                 defer self.allocator.free(full);
                 for (program.functions) |func| {
                     if (std.mem.eql(u8, func.name, full)) return func.id;
@@ -5394,7 +5333,7 @@ pub const TypeChecker = struct {
             }
         }
 
-        const top_level = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ mangled, arity });
+        const top_level = try ir.qualifiedFunctionSymbol(self.allocator, .{ .function_name = bare_name, .arity = arity });
         defer self.allocator.free(top_level);
         for (program.functions) |func| {
             if (std.mem.eql(u8, func.name, top_level)) return func.id;
@@ -5406,12 +5345,12 @@ pub const TypeChecker = struct {
     /// Multi-segment struct names join with `_` (single underscore) to match
     /// IR's `structNameToPrefix` — distinct from `enclosingStructQualifiedName`
     /// which joins with `__` for type-system display.
-    fn enclosingStructIrPrefix(self: *const TypeChecker, scope_id: scope_mod.ScopeId) !?[]u8 {
+    fn enclosingStructIrPrefix(self: *const TypeChecker, scope_id: scope_mod.ScopeId) !?[]const u8 {
         var current: ?scope_mod.ScopeId = scope_id;
         while (current) |sid| {
             for (self.graph.structs.items) |struct_decl| {
                 if (struct_decl.scope_id != sid) continue;
-                return try joinStructNameWithUnderscore(self.allocator, self.interner, struct_decl.name);
+                return try struct_decl.name.symbolPrefix(self.allocator, self.interner);
             }
             current = self.graph.getScope(sid).parent;
         }
@@ -9380,7 +9319,7 @@ pub const TypeChecker = struct {
     }
 
     fn isAnonymousFunctionDecl(self: *const TypeChecker, func: *const ast.FunctionDecl) bool {
-        return std.mem.startsWith(u8, self.interner.get(func.name), "__anon_fn_");
+        return std.mem.startsWith(u8, self.interner.get(func.name), ast.anonymous_function_name_prefix);
     }
 
     fn isStringListType(self: *const TypeChecker, type_id: TypeId) bool {

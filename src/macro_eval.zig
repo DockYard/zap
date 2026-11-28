@@ -3651,31 +3651,16 @@ fn evalCompiledQualifiedFunction(
     return result;
 }
 
+/// The IR symbol of the function the qualified name `segments` names
+/// (`Math.Ops.<>` is `.{ "Math", "Ops", "<>" }`) at `arity`, packed by the
+/// IR's `structFunctionSymbol`.
 fn compiledFunctionName(
     allocator: Allocator,
     segments: []const []const u8,
     arity: usize,
 ) MacroEvalError![]const u8 {
-    var struct_prefix: std.ArrayListUnmanaged(u8) = .empty;
-    defer struct_prefix.deinit(allocator);
-
-    for (segments[0 .. segments.len - 1], 0..) |segment, index| {
-        if (index > 0) try struct_prefix.append(allocator, '_');
-        try struct_prefix.appendSlice(allocator, segment);
-    }
-
-    const raw_function_name = segments[segments.len - 1];
-    const mangled_function_name = ir.mangleSymbolForZig(allocator, raw_function_name) catch
+    return ir.structFunctionSymbol(allocator, segments[0 .. segments.len - 1], segments[segments.len - 1], arity) catch
         return MacroEvalError.OutOfMemory;
-    defer if (!std.mem.eql(u8, mangled_function_name, raw_function_name)) {
-        allocator.free(mangled_function_name);
-    };
-
-    return std.fmt.allocPrint(
-        allocator,
-        "{s}__{s}__{d}",
-        .{ struct_prefix.items, mangled_function_name, arity },
-    ) catch return MacroEvalError.OutOfMemory;
 }
 
 fn isCompileTimeIntrinsicExpansion(value: CtValue) bool {
@@ -6170,7 +6155,7 @@ fn exerciseCompiledFunctionNameAllocationFailures(allocator: Allocator) !void {
     const compiled_name = try compiledFunctionName(allocator, segments[0..], 2);
     defer allocator.free(compiled_name);
 
-    try std.testing.expectEqualStrings("Math_Ops___lt_gt__2", compiled_name);
+    try std.testing.expectEqualStrings("Math.Ops___lt_gt__2", compiled_name);
 }
 
 test "P4J2: compiledFunctionName frees intermediate allocations on failure" {

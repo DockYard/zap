@@ -9099,7 +9099,17 @@ fn resolveRootEntry(
     root_origin_path: []const u8,
     kind: zap.builder.BuildConfig.Kind,
 ) (std.mem.Allocator.Error || error{RootEntryUnresolved})!void {
-    const entry_symbol = try rootEntryIrSymbol(alloc, root_spec);
+    const entry_symbol = rootEntryIrSymbol(alloc, root_spec) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NonNumericRootArity => {
+            if (kind != .bin) return;
+            try zap.diagnostics.emitStderrFmtChecked(
+                "error: root `{s}` (declared in {s}) names no function: `{s}` is not an arity\n",
+                .{ root_spec, root_origin_path, rootSpecArityText(root_spec) },
+            );
+            return error.RootEntryUnresolved;
+        },
+    };
     defer alloc.free(entry_symbol);
     for (program.functions) |function| {
         if (std.mem.eql(u8, function.name, entry_symbol)) {
@@ -9124,27 +9134,30 @@ fn rootSpecOriginPath(alloc: std.mem.Allocator, project_root: []const u8, source
     return std.fs.path.join(alloc, &.{ project_root, "build.zap" });
 }
 
+/// The arity text of a root spec (`Struct.Path.function/arity`): the text
+/// after the last `/`, or `0` for a spec without one.
+fn rootSpecArityText(root_spec: []const u8) []const u8 {
+    return if (std.mem.findScalarLast(u8, root_spec, '/')) |slash| root_spec[slash + 1 ..] else "0";
+}
+
 /// The IR symbol of the function a root spec (`Struct.Path.function/arity`)
-/// names, in the IR builder's injective encoding:
-/// `{ast.structSymbolPrefix(struct segments)}__{ir.mangleSymbolForZig(function)}__{arity}`.
-/// A spec without `/arity` names arity 0; a spec without a struct path names
-/// a top-level function (`{mangled function}__{arity}`).
-fn rootEntryIrSymbol(alloc: std.mem.Allocator, root_spec: []const u8) std.mem.Allocator.Error![]const u8 {
-    const arity_text = if (std.mem.findScalarLast(u8, root_spec, '/')) |slash| root_spec[slash + 1 ..] else "0";
+/// names, packed by the IR's `qualifiedFunctionSymbol` (`structFunctionSymbol`
+/// derives the struct prefix through `ast.structSymbolPrefix`). A spec
+/// without `/arity` names arity 0; a spec without a struct path names a
+/// top-level function. A spec whose arity is not a number names no function
+/// (`error.NonNumericRootArity`).
+fn rootEntryIrSymbol(alloc: std.mem.Allocator, root_spec: []const u8) (std.mem.Allocator.Error || error{NonNumericRootArity})![]const u8 {
+    const arity = std.fmt.parseInt(usize, rootSpecArityText(root_spec), 10) catch return error.NonNumericRootArity;
     const qualified_name = if (std.mem.findScalarLast(u8, root_spec, '/')) |slash| root_spec[0..slash] else root_spec;
     const last_dot = std.mem.findScalarLast(u8, qualified_name, '.');
     const function_name = if (last_dot) |dot_index| qualified_name[dot_index + 1 ..] else qualified_name;
-    const mangled_function_name = try zap.ir.mangleSymbolForZig(alloc, function_name);
-    defer if (mangled_function_name.ptr != function_name.ptr) alloc.free(mangled_function_name);
 
-    const struct_path_end = last_dot orelse return std.fmt.allocPrint(alloc, "{s}__{s}", .{ mangled_function_name, arity_text });
+    const struct_path_end = last_dot orelse return zap.ir.qualifiedFunctionSymbol(alloc, .{ .function_name = function_name, .arity = arity });
     var struct_segments: std.ArrayListUnmanaged([]const u8) = .empty;
     defer struct_segments.deinit(alloc);
     var segment_iterator = std.mem.splitScalar(u8, qualified_name[0..struct_path_end], '.');
     while (segment_iterator.next()) |segment| try struct_segments.append(alloc, segment);
-    const struct_prefix = try zap.ast.structSymbolPrefix(alloc, struct_segments.items);
-    defer alloc.free(struct_prefix);
-    return std.fmt.allocPrint(alloc, "{s}__{s}__{s}", .{ struct_prefix, mangled_function_name, arity_text });
+    return zap.ir.structFunctionSymbol(alloc, struct_segments.items, function_name, arity);
 }
 
 fn compileProjectFrontend(
@@ -23071,6 +23084,18 @@ test "zap-run critic 2: an executable root naming an unknown function fails clos
     try std.testing.expect(std.mem.indexOf(u8, rendered, "/project/build.zap") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "App.mian/1") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "App__mian__1") != null);
+}
+
+test "stale-symbols: an executable root with a non-numeric arity fails closed naming the arity" {
+    // The entry symbol is packed by the IR's qualifiedFunctionSymbol, which
+    // takes a numeric arity: a spec whose arity is not a number names no
+    // function, and the diagnostic says why.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rendered = try expectUnresolvedRootEntryForTest(arena.allocator(), "App.main/one");
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "/project/build.zap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "App.main/one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "`one` is not an arity") != null);
 }
 
 test "zap-run critic 2: an executable root naming an unknown struct fails closed with a located diagnostic" {

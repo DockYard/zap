@@ -1940,8 +1940,11 @@ pub const ZirDriver = struct {
         // extracts the boxed error's kind/message through the `Error`
         // protocol, a Zap-level concern, then aborts via `do_raise`). Emit a
         // cross-struct call to its monomorphized symbol rather than a Zig
-        // runtime sink, so the protocol dispatch stays in Zap.
-        return try self.emitCrossStructCall("Kernel", "abort_recoverable_raise__0", &[_]u32{});
+        // runtime sink, so the protocol dispatch stays in Zap. Its local symbol
+        // is packed exactly as the IR packs it (`abort__recoverable__raise__0`).
+        const local_symbol = try ir.qualifiedFunctionSymbol(self.allocator, .{ .function_name = "abort_recoverable_raise", .arity = 0 });
+        defer self.allocator.free(local_symbol);
+        return try self.emitCrossStructCall("Kernel", local_symbol, &[_]u32{});
     }
 
     /// Reify an arbitrary-width integer type `@Type(.{ .int = ... })` in the
@@ -3316,7 +3319,7 @@ pub const ZirDriver = struct {
     /// Resolution mirrors the adapter's own callee reference: the impl
     /// function is published in `impl_module` (parametric-target impls'
     /// monomorphized methods) or the target's own module (concrete impls),
-    /// under `impl_local_symbol` or the `<method>__<arity>` convention.
+    /// under `implMethodLocalSymbol`.
     /// Conventions are inferred program-wide before ZIR emission
     /// (`arc_param_convention.inferConventions`), so `self.program`'s
     /// function table carries the final answer. An unresolved symbol
@@ -3325,17 +3328,12 @@ pub const ZirDriver = struct {
         self: *const ZirDriver,
         inst_def: ir.ProtocolVTableInstanceDef,
         method: ir.ProtocolVTableInstanceMethod,
-    ) bool {
+    ) BuildError!bool {
         const program = self.program orelse return false;
         const module_name: []const u8 = inst_def.impl_module orelse inst_def.target_type_name;
 
-        var local_symbol_buf: [256]u8 = undefined;
-        const local_symbol: []const u8 = method.impl_local_symbol orelse blk: {
-            break :blk std.fmt.bufPrint(&local_symbol_buf, "{s}__{d}", .{
-                method.method_name,
-                method.arity,
-            }) catch return false;
-        };
+        const local_symbol = try implMethodLocalSymbol(self.allocator, method);
+        defer self.allocator.free(local_symbol);
 
         for (program.functions) |function| {
             const function_struct_name = function.struct_name orelse continue;
@@ -3359,16 +3357,22 @@ pub const ZirDriver = struct {
         return import_ref;
     }
 
-    /// Emit a reference to the impl method inside its publishing module —
-    /// the monomorphized local symbol for parametric-target impls, the
-    /// `<method>__<arity>` convention for concrete impls.
+    /// The local symbol an impl method is published under in its module:
+    /// the monomorphized `impl_local_symbol` of a parametric-target impl,
+    /// else the method's own local symbol as the IR packs it
+    /// (`ir.qualifiedFunctionSymbol`; `to_label/1` is `to__label__1`). The
+    /// caller owns the returned slice.
+    fn implMethodLocalSymbol(allocator: std.mem.Allocator, method: ir.ProtocolVTableInstanceMethod) std.mem.Allocator.Error![]const u8 {
+        if (method.impl_local_symbol) |impl_local_symbol| return allocator.dupe(u8, impl_local_symbol);
+        return ir.qualifiedFunctionSymbol(allocator, .{ .function_name = method.method_name, .arity = method.arity });
+    }
+
+    /// Emit a reference to the impl method inside its publishing module
+    /// (`implMethodLocalSymbol`).
     fn emitVTableImplMethodRef(self: *ZirDriver, impl_mod_ref: u32, method: ir.ProtocolVTableInstanceMethod) BuildError!u32 {
-        if (method.impl_local_symbol) |impl_local_symbol| {
-            return self.emitFieldValOf(impl_mod_ref, impl_local_symbol);
-        }
-        const local_name = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ method.method_name, method.arity });
-        defer self.allocator.free(local_name);
-        return self.emitFieldValOf(impl_mod_ref, local_name);
+        const local_symbol = try implMethodLocalSymbol(self.allocator, method);
+        defer self.allocator.free(local_symbol);
+        return self.emitFieldValOf(impl_mod_ref, local_symbol);
     }
 
     /// Emit the impl target's CONCRETE TYPE as a type ref. A
@@ -3563,7 +3567,7 @@ pub const ZirDriver = struct {
         if (method.receiver_consuming and !glue_reuses_cell) {
             const arc_runtime = try self.emitZapRuntimeField("ArcRuntime");
             const page_allocator = try self.emitStdPageAllocator();
-            if (self.implMethodReceiverConventionIsOwned(inst_def, method)) {
+            if (try self.implMethodReceiverConventionIsOwned(inst_def, method)) {
                 const free_fn = try self.emitFieldValOf(arc_runtime, "freeAnyConsumedCell");
                 const free_args = [_]u32{ page_allocator, inner };
                 _ = try self.emitCallRefOf(free_fn, &free_args);
@@ -13070,6 +13074,29 @@ pub fn buildAndInjectSelected(
         if (progress) |reporter| reporter.stage("ZIR: injecting selected modules", .{});
         driver.deinit();
     }
+}
+
+test "stale-symbols: a vtable adapter names a concrete impl method by the IR's packed local symbol" {
+    // The adapter retyped `<method>__<arity>`, so a method whose name has an
+    // underscore (`display_label/1`, published as `display__label__1`) was
+    // referenced as `display_label__1` — "struct has no member named".
+    const allocator = std.testing.allocator;
+    const concrete = ir.ProtocolVTableInstanceMethod{
+        .method_name = "display_label",
+        .impl_function_name = "",
+        .arity = 1,
+        .extra_param_types = &.{},
+        .return_type = .string,
+    };
+    const concrete_symbol = try ZirDriver.implMethodLocalSymbol(allocator, concrete);
+    defer allocator.free(concrete_symbol);
+    try std.testing.expectEqualStrings("display__label__1", concrete_symbol);
+
+    var parametric = concrete;
+    parametric.impl_local_symbol = "List__next____i64__1";
+    const parametric_symbol = try ZirDriver.implMethodLocalSymbol(allocator, parametric);
+    defer allocator.free(parametric_symbol);
+    try std.testing.expectEqualStrings("List__next____i64__1", parametric_symbol);
 }
 
 test "mapBinopTag: per-mode integer overflow policy (checked vs wrapping)" {

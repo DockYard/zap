@@ -8655,8 +8655,8 @@ pub const IrBuilder = struct {
         const local_name = try self.groupLocalSymbolName(group, clause_index);
         var local_name_owner: ?[]const u8 = local_name;
         errdefer if (local_name_owner) |owned_local_name| self.allocator.free(owned_local_name);
-        const name_str = if (self.current_struct_prefix) |prefix|
-            try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ prefix, local_name })
+        const name_str = if (self.current_struct_prefix != null)
+            try self.groupSymbolName(group, clause_index, self.current_struct_prefix)
         else
             local_name;
         var name_str_owner: ?[]const u8 = if (name_str.ptr == local_name.ptr) null else name_str;
@@ -9006,8 +9006,8 @@ pub const IrBuilder = struct {
         const local_name = try self.groupLocalSymbolName(group, null);
         var local_name_owner: ?[]const u8 = local_name;
         errdefer if (local_name_owner) |owned_local_name| self.allocator.free(owned_local_name);
-        const name_str = if (self.current_struct_prefix) |prefix|
-            try std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ prefix, local_name })
+        const name_str = if (self.current_struct_prefix != null)
+            try self.groupSymbolName(group, null, self.current_struct_prefix)
         else
             local_name;
         var name_str_owner: ?[]const u8 = if (name_str.ptr == local_name.ptr) null else name_str;
@@ -14061,10 +14061,11 @@ pub const IrBuilder = struct {
     /// instruction), and a cross-fn propagating raise ends in `ret_raise`; in
     /// both of those the tail is NOT a recoverable-raise call, so this returns
     /// false and the genuine-noreturn path is taken.
-    fn instructionsEndInRecoverableRaise(instrs: []const Instruction) bool {
+    /// `recoverable_raise_sink` is `recoverableRaiseSinkSymbol`.
+    fn instructionsEndInRecoverableRaise(instrs: []const Instruction, recoverable_raise_sink: []const u8) bool {
         if (instrs.len == 0) return false;
         return switch (instrs[instrs.len - 1]) {
-            .call_named => |cn| callNameIsRecoverableRaiseSink(cn.name),
+            .call_named => |cn| std.mem.eql(u8, cn.name, recoverable_raise_sink),
             // A struct-pattern rescue arm lowers its body inside a `case_block`
             // (decision-tree match on the unboxed concrete value); the
             // recoverable `raise` then lives in the matched leaf, followed by a
@@ -14075,8 +14076,8 @@ pub const IrBuilder = struct {
             // (e.g. `%IOError{m} -> raise %IOError{m}`) is classified as the
             // recoverable dead edge it is — not a ZIR-noreturn branch (the
             // nested struct-pattern variant of the Gap C crash).
-            .case_break => instrs.len >= 2 and instructionsEndInRecoverableRaise(instrs[0 .. instrs.len - 1]),
-            .case_block => |cb| instructionsEndInRecoverableRaise(cb.pre_instrs),
+            .case_break => instrs.len >= 2 and instructionsEndInRecoverableRaise(instrs[0 .. instrs.len - 1], recoverable_raise_sink),
+            .case_block => |cb| instructionsEndInRecoverableRaise(cb.pre_instrs, recoverable_raise_sink),
             else => false,
         };
     }
@@ -14502,7 +14503,9 @@ pub const IrBuilder = struct {
         handler_dest: LocalId,
         joined_type: types_mod.TypeId,
     ) anyerror!RescueArmOutcome {
-        if (!instructionsEndInRecoverableRaise(self.current_instrs.items)) {
+        const recoverable_raise_sink = try recoverableRaiseSinkSymbol(self.allocator);
+        defer self.allocator.free(recoverable_raise_sink);
+        if (!instructionsEndInRecoverableRaise(self.current_instrs.items, recoverable_raise_sink)) {
             // Genuine ZIR-noreturn tail (abort / ret_raise / ret / match_fail).
             return .{ .result = null, .diverges = true };
         }
@@ -21833,30 +21836,23 @@ pub const IrBuilder = struct {
     /// doubles every underscore of a source name, so `_<id>` never collides
     /// with one.
     fn groupLocalSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize) ![]const u8 {
-        const raw_name = if (group.name < self.interner.strings.items.len)
-            self.interner.get(group.name)
-        else
-            "anonymous";
-        const mangled_name = try mangleSymbolForZig(self.allocator, raw_name);
-        defer if (mangled_name.ptr != raw_name.ptr) self.allocator.free(mangled_name);
-        const scoped_name = if (group.is_local)
-            try std.fmt.allocPrint(self.allocator, "{s}__local_{d}", .{ mangled_name, group.id })
-        else
-            mangled_name;
-        defer if (scoped_name.ptr != mangled_name.ptr) self.allocator.free(scoped_name);
-        return if (clause_index) |index|
-            std.fmt.allocPrint(self.allocator, "{s}__{d}__clause_{d}", .{ scoped_name, group.arity, index })
-        else
-            std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ scoped_name, group.arity });
+        return self.groupSymbolName(group, clause_index, null);
     }
 
     /// `groupLocalSymbolName` qualified by the struct the group is emitted in
     /// (`struct_prefix`; null: top level): the group's full IR symbol.
     fn groupSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize, struct_prefix: ?[]const u8) ![]const u8 {
-        const local_name = try self.groupLocalSymbolName(group, clause_index);
-        const prefix = struct_prefix orelse return local_name;
-        defer self.allocator.free(local_name);
-        return std.fmt.allocPrint(self.allocator, "{s}__{s}", .{ prefix, local_name });
+        const raw_name = if (group.name < self.interner.strings.items.len)
+            self.interner.get(group.name)
+        else
+            "anonymous";
+        return qualifiedFunctionSymbol(self.allocator, .{
+            .struct_prefix = struct_prefix,
+            .function_name = raw_name,
+            .local_group_id = if (group.is_local) group.id else null,
+            .arity = group.arity,
+            .clause_index = clause_index,
+        });
     }
 
     /// Resolve a call to `name` in struct `struct_name` with `arity`
@@ -21864,15 +21860,13 @@ pub const IrBuilder = struct {
     /// arity, else one at a higher arity whose trailing parameters have
     /// defaults (the backend fills them), else the exact-arity name.
     fn resolveQualifiedCall(self: *IrBuilder, struct_name: []const u8, name: []const u8, arity: usize) ![]const u8 {
-        const mangled_name = try mangleSymbolForZig(self.allocator, name);
-        defer if (mangled_name.ptr != name.ptr) self.allocator.free(mangled_name);
         var candidate_arity: usize = arity;
         while (candidate_arity <= arity + 4) : (candidate_arity += 1) {
-            const candidate = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ struct_name, mangled_name, candidate_arity });
+            const candidate = try qualifiedFunctionSymbol(self.allocator, .{ .struct_prefix = struct_name, .function_name = name, .arity = candidate_arity });
             if (self.known_function_names.contains(candidate)) return candidate;
             self.allocator.free(candidate);
         }
-        return try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ struct_name, mangled_name, arity });
+        return qualifiedFunctionSymbol(self.allocator, .{ .struct_prefix = struct_name, .function_name = name, .arity = arity });
     }
 
     /// The symbol a named call with arguments `args` calls. A
@@ -21886,17 +21880,22 @@ pub const IrBuilder = struct {
     fn resolveNamedCallSymbol(self: *IrBuilder, named_call: hir_mod.NamedCall, args: []const hir_mod.CallArg) ![]const u8 {
         const call_arity = args.len;
         const struct_name = named_call.struct_name orelse return self.resolveBareCall(named_call.name, @intCast(call_arity));
-        const mangled_call_name = try mangleSymbolForZig(self.allocator, named_call.name);
         if (try self.selectTypeOnlyNamedClause(struct_name, named_call.name, call_arity, args, named_call.clause_index)) |selected_clause| {
-            const candidate = try std.fmt.allocPrint(
-                self.allocator,
-                "{s}__{s}__{d}__clause_{d}",
-                .{ struct_name, mangled_call_name, selected_clause.declared_arity, selected_clause.clause_index },
-            );
+            const candidate = try qualifiedFunctionSymbol(self.allocator, .{
+                .struct_prefix = struct_name,
+                .function_name = named_call.name,
+                .arity = selected_clause.declared_arity,
+                .clause_index = selected_clause.clause_index,
+            });
             if (self.known_function_names.contains(candidate)) return candidate;
         }
         if (named_call.clause_index) |clause_index| {
-            const candidate = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}__clause_{d}", .{ struct_name, mangled_call_name, call_arity, clause_index });
+            const candidate = try qualifiedFunctionSymbol(self.allocator, .{
+                .struct_prefix = struct_name,
+                .function_name = named_call.name,
+                .arity = call_arity,
+                .clause_index = clause_index,
+            });
             if (self.known_function_names.contains(candidate)) return candidate;
         }
         return self.resolveQualifiedCall(struct_name, named_call.name, call_arity);
@@ -21906,23 +21905,21 @@ pub const IrBuilder = struct {
     /// Resolution order: current struct → Kernel → top-level → bare name.
     /// Also checks higher arities for functions with default parameters.
     fn resolveBareCall(self: *IrBuilder, name: []const u8, arity: u32) ![]const u8 {
-        // Names containing operator characters are mangled before lookup so the
-        // qualified candidates match the entries registered in
-        // known_function_names (which are also mangled).
-        const mangled_name = try mangleSymbolForZig(self.allocator, name);
-        defer if (mangled_name.ptr != name.ptr) self.allocator.free(mangled_name);
+        // Candidates are packed by qualifiedFunctionSymbol, so an
+        // operator-named function matches the mangled entries registered in
+        // known_function_names.
         // Try exact arity first, then higher arities (for default params)
         var try_arity: u32 = arity;
         while (try_arity <= arity + 4) : (try_arity += 1) {
             // 1. Current struct function
             if (self.current_struct_prefix) |prefix| {
-                const qualified = try std.fmt.allocPrint(self.allocator, "{s}__{s}__{d}", .{ prefix, mangled_name, try_arity });
+                const qualified = try qualifiedFunctionSymbol(self.allocator, .{ .struct_prefix = prefix, .function_name = name, .arity = try_arity });
                 if (self.known_function_names.contains(qualified)) return qualified;
                 self.allocator.free(qualified);
             }
             // 2. Top-level function (bare name with arity)
             {
-                const top_name = try std.fmt.allocPrint(self.allocator, "{s}__{d}", .{ mangled_name, try_arity });
+                const top_name = try qualifiedFunctionSymbol(self.allocator, .{ .function_name = name, .arity = try_arity });
                 if (self.known_function_names.contains(top_name)) return top_name;
                 self.allocator.free(top_name);
             }
@@ -21934,30 +21931,10 @@ pub const IrBuilder = struct {
         return name;
     }
 
-    /// Convert an ast.StructName to a prefix string for function naming.
-    /// Single-part: "IO". Multi-part: "IO_File".
+    /// The packed symbol prefix of struct `name` (`ast.StructName.symbolPrefix`,
+    /// the P1-02-A struct encoding): `IO`, `IO.File`, `Tool.Entry__Point`.
     fn structNameToPrefix(self: *IrBuilder, name: ast.StructName) std.mem.Allocator.Error![]const u8 {
-        if (name.parts.len == 1) return ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(name.parts[0]));
-        // Injective prefix: parts join with "." (legal in native symbols —
-        // the fork emits dotted symbols such as `Io.Terminal.setColor`)
-        // and each part's underscores escape to `__`, so distinct parts
-        // lists never share a prefix AND the prefix can never collide
-        // with the mangled function-name component of the packed symbol
-        // (the P1-02-A owner-collision class, both directions: struct
-        // `Foo.Bar` vs struct `Foo_Bar`, and struct `S__a` fn `b` vs
-        // struct `S` fn `a_b`).
-        var escaped_parts = try self.allocator.alloc([]const u8, name.parts.len);
-        defer self.allocator.free(escaped_parts);
-        for (name.parts, 0..) |part, i| {
-            escaped_parts[i] = try ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(part));
-        }
-        var prefix: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer prefix.deinit(self.allocator);
-        for (escaped_parts, 0..) |part, i| {
-            if (i > 0) try prefix.append(self.allocator, '.');
-            try prefix.appendSlice(self.allocator, part);
-        }
-        return try prefix.toOwnedSlice(self.allocator);
+        return name.symbolPrefix(self.allocator, self.interner);
     }
 
     fn allocSlice(self: *IrBuilder, comptime T: type, items: []const T) ![]const T {
@@ -22103,8 +22080,9 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     // Injective encoding (P1-02-A): identifier `_` escapes to `__` so an
     // operator mangle (`+` → `_plus`) can never collide with a literal
     // identifier that spells the mangle form (`a_plus` → `a__plus` vs
-    // `a+` → `a_plus`). Operator words never begin with `_`, so the
-    // decode is unambiguous.
+    // `a+` → `a_plus`): an escaped underscore is a run of two, an operator
+    // mangle a single `_` before a letter, so underscore-run parity decodes
+    // it (see `ast.escapeUnderscoresForSymbol`).
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
@@ -22135,23 +22113,126 @@ pub fn mangleSymbolForZig(allocator: std.mem.Allocator, name: []const u8) ![]con
     return try buf.toOwnedSlice(allocator);
 }
 
-/// The mangled `call_named` name the rescue/raise lowering emits for the
-/// *recoverable* raise sink, `Kernel.recoverable_raise/1` (struct `Kernel`,
-/// function `recoverable_raise`, arity 1 → `Mod__name__N`). Unlike the abort
-/// sink `Kernel.do_raise/1` (`noreturn`) and the cross-fn propagating
-/// `ret_raise`, this sink RETURNS `Nil` after stashing the boxed `Error` into
-/// the side-channel, so a branch ending in it falls through and is NOT
-/// ZIR-noreturn. The lowering recognizes its own emitted control-flow
-/// intrinsic by this canonical name — the single source of truth, mirroring
-/// the runtime's `isRaisePlumbingSymbol` classifier for the same sink.
-const recoverable_raise_sink_call_name = "Kernel__recoverable_raise__1";
+/// The components of a function's native symbol.
+pub const FunctionSymbolParts = struct {
+    /// The packed prefix of the struct that declares the function
+    /// (`ast.structSymbolPrefix`); null for a top-level function, and for
+    /// the struct-local symbol (`ir.Function.local_name`) a struct's own
+    /// module publishes the function under.
+    struct_prefix: ?[]const u8 = null,
+    /// The source function name, unmangled.
+    function_name: []const u8,
+    /// The group id of a local (nested or anonymous) function, which is
+    /// visible only in its enclosing scope; null for a struct-level
+    /// function.
+    local_group_id: ?u32 = null,
+    arity: usize,
+    /// The clause entry point of a type-only overload group; null for the
+    /// function itself.
+    clause_index: ?usize = null,
+};
 
-/// True when a `call_named.name` is the recoverable-raise sink (see
-/// `recoverable_raise_sink_call_name`). Used by the rescue-arm divergence
-/// verdict to treat a recoverable re-raise as a value-producing dead merge
-/// edge rather than a ZIR-noreturn branch.
-fn callNameIsRecoverableRaiseSink(name: []const u8) bool {
-    return std.mem.eql(u8, name, recoverable_raise_sink_call_name);
+/// The ONE packer of function native symbols in the P1-02-A injective
+/// encoding:
+/// `[{struct_prefix}__]{mangled}[__local_{id}]__{arity}[__clause_{index}]`,
+/// where `mangled` is `mangleSymbolForZig(function_name)`. Every symbol the
+/// IR names a function by, and every place outside the IR builder that must
+/// name the same function (the root entry, the backend's calls into stdlib
+/// sinks, CTFE, the crash-report plumbing table), derives it here; nothing
+/// retypes the packing. The caller owns the returned slice.
+pub fn qualifiedFunctionSymbol(allocator: std.mem.Allocator, parts: FunctionSymbolParts) std.mem.Allocator.Error![]const u8 {
+    const mangled_name = try mangleSymbolForZig(allocator, parts.function_name);
+    defer if (mangled_name.ptr != parts.function_name.ptr) allocator.free(mangled_name);
+    var symbol: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer symbol.deinit(allocator);
+    if (parts.struct_prefix) |struct_prefix| {
+        try symbol.appendSlice(allocator, struct_prefix);
+        try symbol.appendSlice(allocator, "__");
+    }
+    try symbol.appendSlice(allocator, mangled_name);
+    if (parts.local_group_id) |group_id| try symbol.print(allocator, "__local_{d}", .{group_id});
+    try symbol.print(allocator, "__{d}", .{parts.arity});
+    if (parts.clause_index) |clause_index| try symbol.print(allocator, "__clause_{d}", .{clause_index});
+    return try symbol.toOwnedSlice(allocator);
+}
+
+/// `qualifiedFunctionSymbol` for a function of the struct whose name
+/// segments are `struct_segments` (`Kernel` is `.{"Kernel"}`): the struct
+/// prefix is derived through `ast.structSymbolPrefix`.
+pub fn structFunctionSymbol(
+    allocator: std.mem.Allocator,
+    struct_segments: []const []const u8,
+    function_name: []const u8,
+    arity: usize,
+) std.mem.Allocator.Error![]const u8 {
+    const struct_prefix = try ast.structSymbolPrefix(allocator, struct_segments);
+    defer allocator.free(struct_prefix);
+    return qualifiedFunctionSymbol(allocator, .{ .struct_prefix = struct_prefix, .function_name = function_name, .arity = arity });
+}
+
+test "P1-02-A: qualifiedFunctionSymbol packs every symbol form in the injective encoding" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { parts: FunctionSymbolParts, symbol: []const u8 }{
+        .{ .parts = .{ .function_name = "main", .arity = 1 }, .symbol = "main__1" },
+        .{ .parts = .{ .struct_prefix = "Kernel", .function_name = "recoverable_raise", .arity = 1 }, .symbol = "Kernel__recoverable__raise__1" },
+        .{ .parts = .{ .function_name = "abort_recoverable_raise", .arity = 0 }, .symbol = "abort__recoverable__raise__0" },
+        .{ .parts = .{ .struct_prefix = "Math.Ops", .function_name = "<>", .arity = 2 }, .symbol = "Math.Ops___lt_gt__2" },
+        .{ .parts = .{ .struct_prefix = "App", .function_name = "helper", .local_group_id = 7, .arity = 2 }, .symbol = "App__helper__local_7__2" },
+        .{ .parts = .{ .struct_prefix = "App", .function_name = "pick", .arity = 1, .clause_index = 3 }, .symbol = "App__pick__1__clause_3" },
+    };
+    for (cases) |case| {
+        const symbol = try qualifiedFunctionSymbol(allocator, case.parts);
+        defer allocator.free(symbol);
+        try std.testing.expectEqualStrings(case.symbol, symbol);
+    }
+    const kernel_symbol = try structFunctionSymbol(allocator, &.{"Kernel"}, "do_raise", 1);
+    defer allocator.free(kernel_symbol);
+    try std.testing.expectEqualStrings("Kernel__do__raise__1", kernel_symbol);
+    const dotted_symbol = try structFunctionSymbol(allocator, &.{ "Tool", "Entry_Point" }, "run_all", 0);
+    defer allocator.free(dotted_symbol);
+    try std.testing.expectEqualStrings("Tool.Entry__Point__run__all__0", dotted_symbol);
+}
+
+test "stale-symbols: the runtime's raise plumbing table spells the Kernel sinks the way the IR packs them" {
+    // runtime.zig ships as standalone source and cannot import this file, so
+    // its plumbing table spells the linkage names (`<module>.<local symbol>`)
+    // itself. Each must be what qualifiedFunctionSymbol packs.
+    const runtime = @import("runtime.zig");
+    const allocator = std.testing.allocator;
+    const sinks = [_]struct { function_name: []const u8, arity: usize }{
+        .{ .function_name = "raise", .arity = 1 },
+        .{ .function_name = "do_raise", .arity = 1 },
+        .{ .function_name = "recoverable_raise", .arity = 1 },
+        .{ .function_name = "abort_recoverable_raise", .arity = 0 },
+    };
+    try std.testing.expectEqual(sinks.len, runtime.raise_plumbing_linkage_names.len);
+    for (sinks, runtime.raise_plumbing_linkage_names) |sink, linkage_name| {
+        const local_symbol = try qualifiedFunctionSymbol(allocator, .{ .function_name = sink.function_name, .arity = sink.arity });
+        defer allocator.free(local_symbol);
+        const expected = try std.fmt.allocPrint(allocator, "Kernel.{s}", .{local_symbol});
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, linkage_name);
+    }
+}
+
+test "P1-02-A: qualifiedFunctionSymbol frees its intermediates on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn exercise(allocator: std.mem.Allocator) !void {
+            const symbol = try structFunctionSymbol(allocator, &.{ "Tool", "Entry_Point" }, "run_all", 2);
+            allocator.free(symbol);
+        }
+    }.exercise, .{});
+}
+
+/// The `call_named` symbol of the *recoverable* raise sink,
+/// `Kernel.recoverable_raise/1`, derived through `structFunctionSymbol`.
+/// Unlike the abort sink `Kernel.do_raise/1` (`noreturn`) and the cross-fn
+/// propagating `ret_raise`, this sink RETURNS `Nil` after stashing the boxed
+/// `Error` into the side-channel, so a branch ending in it falls through and
+/// is NOT ZIR-noreturn. The lowering recognizes its own emitted control-flow
+/// intrinsic by this symbol. The caller owns the returned slice.
+fn recoverableRaiseSinkSymbol(allocator: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+    return structFunctionSymbol(allocator, &.{"Kernel"}, "recoverable_raise", 1);
 }
 
 /// Map a ZigType to a canonical short name for generic container encoding.
@@ -28975,6 +29056,92 @@ test "try rescue recovered error local is tracked for protocol-box release rewri
 
     try std.testing.expect(saw_direct);
     try std.testing.expect(saw_call);
+}
+
+test "stale-symbols: a rescue arm that re-raises inside an enclosing try is a recoverable dead edge, not a noreturn branch" {
+    // A `raise` lexically inside an enclosing `try` lowers to the RETURNING
+    // `Kernel.recoverable_raise/1` sink. The rescue lowering recognized that
+    // sink by a hardcoded `Kernel__recoverable_raise__1`, a spelling that
+    // predates the injective encoding (`Kernel__recoverable__raise__1`), so
+    // it never matched and the arm was flagged ZIR-noreturn.
+    const source =
+        \\pub protocol Error {
+        \\  fn message(e) -> String
+        \\}
+        \\pub struct Boom {
+        \\  message :: String = "boom"
+        \\}
+        \\pub impl Error for Boom {
+        \\  pub fn message(e :: Boom) -> String { e.message }
+        \\}
+        \\pub struct Kernel {
+        \\  pub fn do_raise(e :: Error) -> Never {
+        \\    :zig.Kernel.raise_with_kind("error", Error.message(e))
+        \\  }
+        \\  pub fn recoverable_raise(e :: Error) -> Nil { nil }
+        \\  pub fn raise_occurred() -> Bool { false }
+        \\  pub fn take_recoverable_raise() -> Error {
+        \\    %Boom{message: "recovered"}
+        \\  }
+        \\}
+        \\pub struct NestedRescue {
+        \\  pub fn nested() -> i64 {
+        \\    try {
+        \\      try { raise %Boom{message: "inner"} } rescue {
+        \\        e :: Boom -> raise %Boom{message: "again"}
+        \\      }
+        \\    } rescue {
+        \\      e :: Boom -> 2
+        \\    }
+        \\  }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    const Context = struct {
+        recoverable_raise_calls: usize = 0,
+        noreturn_branches_ending_in_recoverable_raise: usize = 0,
+
+        fn endsInRecoverableRaise(instrs: []const Instruction) bool {
+            if (instrs.len == 0) return false;
+            return switch (instrs[instrs.len - 1]) {
+                .call_named => |call| std.mem.endsWith(u8, call.name, "__recoverable__raise__1"),
+                else => false,
+            };
+        }
+
+        fn visit(self: *@This(), instr: *const Instruction) void {
+            switch (instr.*) {
+                .call_named => |call| {
+                    if (std.mem.endsWith(u8, call.name, "__recoverable__raise__1")) self.recoverable_raise_calls += 1;
+                },
+                .if_expr => |branch| {
+                    if (branch.then_is_noreturn and endsInRecoverableRaise(branch.then_instrs)) self.noreturn_branches_ending_in_recoverable_raise += 1;
+                    if (branch.else_is_noreturn and endsInRecoverableRaise(branch.else_instrs)) self.noreturn_branches_ending_in_recoverable_raise += 1;
+                },
+                else => {},
+            }
+        }
+    };
+
+    var context = Context{};
+    var saw_nested = false;
+    for (program.functions, 0..) |_, index| {
+        const function = &program.functions[index];
+        if (std.mem.indexOf(u8, function.name, "nested") == null) continue;
+        saw_nested = true;
+        try forEachInstruction(std.testing.allocator, function, &context, Context.visit);
+    }
+    try std.testing.expect(saw_nested);
+    try std.testing.expect(context.recoverable_raise_calls > 0);
+    try std.testing.expectEqual(@as(usize, 0), context.noreturn_branches_ending_in_recoverable_raise);
 }
 
 test "findProtocolImplVTable resolves parametric specialization" {
@@ -35979,11 +36146,8 @@ test "P1-02-A: the packed prefix+name+arity symbol is injective across struct/fu
 
     const prefix_s = try builder.structNameToPrefix(.{ .parts = &.{s_id}, .span = .{ .start = 0, .end = 0 } });
     const prefix_s_a = try builder.structNameToPrefix(.{ .parts = &.{s_a_id}, .span = .{ .start = 0, .end = 0 } });
-    const mangled_b = try mangleSymbolForZig(alloc, "b");
-    const mangled_a_b = try mangleSymbolForZig(alloc, "a_b");
-
-    const packed_a = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s_a, mangled_b, 1 });
-    const packed_b = try std.fmt.allocPrint(alloc, "{s}__{s}__{d}", .{ prefix_s, mangled_a_b, 1 });
+    const packed_a = try qualifiedFunctionSymbol(alloc, .{ .struct_prefix = prefix_s_a, .function_name = "b", .arity = 1 });
+    const packed_b = try qualifiedFunctionSymbol(alloc, .{ .struct_prefix = prefix_s, .function_name = "a_b", .arity = 1 });
     try std.testing.expect(!std.mem.eql(u8, packed_a, packed_b));
 }
 

@@ -17612,29 +17612,36 @@ fn stripSymbolUnderscore(name: []const u8) []const u8 {
     return name;
 }
 
-/// True when a (underscore-stripped) mangled name is the runtime's abort
-/// plumbing — the `Kernel` sinks every unrecoverable abort funnels into on
-/// its way to `crashReport`: `Kernel.raise__N`/`Kernel.do_raise__N` (the
-/// `raise` string/Error forms), `Kernel.match_fail__N` (pattern-match
-/// exhaustion), `Kernel.nil_access__N` (nil-value use), and `Kernel.panic__N`
-/// (the generic sink). These Zap frames sit between the user's faulting frame
-/// and the `:zig.` runtime entry; they are correct but noise, so the crash
-/// report suppresses them to begin the trace at the genuine user frame.
+/// The linkage names (`<module>.<local symbol>`) of the Zap `Kernel` raise
+/// sinks every `raise` funnels through on its way to `crashReport`:
+/// `Kernel.raise/1` and `Kernel.do_raise/1` (the `raise` string and Error
+/// forms), `Kernel.recoverable_raise/1` (a `raise` inside a `try`, which
+/// sits between the raising frame and the error-return-trace capture
+/// point) and `Kernel.abort_recoverable_raise/0` (the unhandled-raise
+/// terminus between `main` and `do_raise`). The local symbols are the
+/// compiler's injective packing (`ir.qualifiedFunctionSymbol`: underscores
+/// double, then `__<arity>`); this file ships standalone and cannot import
+/// the compiler, so `ir.zig`'s drift test holds the two in step.
+pub const raise_plumbing_linkage_names = [_][]const u8{
+    "Kernel.raise__1",
+    "Kernel.do__raise__1",
+    "Kernel.recoverable__raise__1",
+    "Kernel.abort__recoverable__raise__0",
+};
+
+/// True when a (underscore-stripped) linkage name is the runtime's raise
+/// plumbing: one of the Zap `Kernel` sinks (`raise_plumbing_linkage_names`)
+/// or the runtime Zig sink `Kernel.recoverable_raise` that the Zap wrapper
+/// calls (the actual error-return-trace capture frame; matched as a
+/// substring so the `zap_runtime.` module prefix is tolerated). These frames
+/// sit between the user's faulting frame and the `:zig.` runtime entry; they
+/// are correct but noise, so the crash report and the error-return trace
+/// suppress them to begin at the genuine user frame (e.g. `Chain.c`).
 fn isRaisePlumbingSymbol(stripped_mangled: []const u8) bool {
-    return std.mem.eql(u8, stripped_mangled, "Kernel.do_raise__1") or
-        std.mem.eql(u8, stripped_mangled, "Kernel.raise__1") or
-        std.mem.eql(u8, stripped_mangled, "Kernel.match_fail__1") or
-        std.mem.eql(u8, stripped_mangled, "Kernel.nil_access__1") or
-        std.mem.eql(u8, stripped_mangled, "Kernel.panic__1") or
-        // Phase 4.a: the recoverable-raise sink sits between the user's
-        // raising frame and the ERT capture point; suppress BOTH the Zap
-        // wrapper (`Kernel.recoverable_raise__1`) and the runtime Zig sink it
-        // tail-calls (`zap_runtime.Kernel.recoverable_raise`, the actual
-        // capture frame) so the error-return trace begins at the user frame
-        // that raised (e.g. `Chain.c`), not the Zap/runtime plumbing. Matched
-        // as a substring so the `zap_runtime.` module prefix is tolerated.
-        std.mem.eql(u8, stripped_mangled, "Kernel.recoverable_raise__1") or
-        std.mem.indexOf(u8, stripped_mangled, "Kernel.recoverable_raise") != null;
+    for (raise_plumbing_linkage_names) |linkage_name| {
+        if (std.mem.eql(u8, stripped_mangled, linkage_name)) return true;
+    }
+    return std.mem.indexOf(u8, stripped_mangled, "Kernel.recoverable_raise") != null;
 }
 
 /// True when a (underscore-stripped) linkage name belongs to the Phase 2.b
@@ -34959,10 +34966,26 @@ test "ERT state machine: a rescued raise (take) clears the trace, peek does not"
 
 test "ERT plumbing-symbol suppression includes recoverable_raise" {
     // The error-return trace must begin at the USER frame that raised, not the
-    // `Kernel.recoverable_raise` plumbing frame just below it.
-    try std.testing.expect(isRaisePlumbingSymbol("Kernel.recoverable_raise__1"));
+    // `Kernel.recoverable_raise` plumbing frames just below it: the Zap
+    // wrapper (its encoded linkage name) and the runtime sink it calls.
+    try std.testing.expect(isRaisePlumbingSymbol("Kernel.recoverable__raise__1"));
+    try std.testing.expect(isRaisePlumbingSymbol("zap_runtime.Kernel.recoverable_raise"));
     // A genuine user frame is NOT suppressed.
     try std.testing.expect(!isRaisePlumbingSymbol("Chain.c__0"));
+}
+
+test "stale-symbols: the raise plumbing frames are recognized by their encoded linkage names" {
+    // The Kernel raise sinks link under `Kernel.<mangled name>__<arity>`,
+    // whose underscores the injective encoding doubles. The table predated
+    // the encoding (`Kernel.do_raise__1`), so no plumbing frame was hidden.
+    try std.testing.expect(isRaisePlumbingSymbol("Kernel.raise__1"));
+    try std.testing.expect(isRaisePlumbingSymbol("Kernel.do__raise__1"));
+    try std.testing.expect(isRaisePlumbingSymbol("Kernel.recoverable__raise__1"));
+    try std.testing.expect(isRaisePlumbingSymbol("Kernel.abort__recoverable__raise__0"));
+    // The old spellings name no function.
+    try std.testing.expect(!isRaisePlumbingSymbol("Kernel.do_raise__1"));
+    try std.testing.expect(!isRaisePlumbingSymbol("Kernel.match_fail__1"));
+    try std.testing.expect(!isRaisePlumbingSymbol("Kernel.nil_access__1"));
 }
 
 // ---------------------------------------------------------------------------

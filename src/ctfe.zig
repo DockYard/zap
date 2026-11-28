@@ -7420,11 +7420,11 @@ fn evaluateConstExpr(
         .unary_op => |u| try evaluateConstUnaryOp(temp_scope, interp, u, mod_name, interner),
         .type_annotated => |ta| try evaluateConstExpr(temp_scope, interp, ta.expr, mod_name, interner),
         .call => |call| blk: {
-            const callee_name = (try resolveCalleeName(alloc, call.callee, mod_name, interner)) orelse
+            const callee_name = (try resolveCalleeName(alloc, call.callee, call.args.len, mod_name, interner)) orelse
                 return error.NotComputable;
-            defer callee_name.deinit(alloc);
+            defer alloc.free(callee_name);
 
-            const func_id = interp.function_by_name.get(callee_name.bytes) orelse
+            const func_id = interp.function_by_name.get(callee_name) orelse
                 return error.NotComputable;
 
             var ct_args: std.ArrayListUnmanaged(CtValue) = .empty;
@@ -7640,84 +7640,33 @@ fn attrTraversalFailure(interp: *Interpreter, err: ValueTraversalError) AttrEval
     }
 }
 
-/// Resolve a callee AST expression to a mangled IR function name.
-/// Handles: bare `func()` and `Struct.func()` forms.
+/// The IR function symbol a constant call names, packed by
+/// `ir.qualifiedFunctionSymbol` exactly as the IR builder names the function:
+/// a bare `func(...)` resolves in `mod_name` (or at the top level when there
+/// is no current struct), `Struct.func(...)` in `Struct`. Null for any other
+/// callee shape. The caller owns the returned slice.
 fn resolveCalleeName(
     alloc: std.mem.Allocator,
     callee: *const ast.Expr,
+    arity: usize,
     mod_name: ?ast.StructName,
     interner: *const ast.StringInterner,
-) std.mem.Allocator.Error!?ResolvedCalleeName {
-    switch (callee.*) {
-        // Bare call: func() → Struct__func
-        .var_ref => |vr| {
-            const func_name = interner.get(vr.name);
-            if (mod_name) |mn| {
-                const prefix = try structNameToPrefix(alloc, mn, interner);
-                defer prefix.deinit(alloc);
-                return .{
-                    .bytes = try std.fmt.allocPrint(alloc, "{s}__{s}", .{ prefix.bytes, func_name }),
-                    .owned = true,
-                };
-            }
-            return .{ .bytes = func_name, .owned = false };
-        },
-        // Qualified call: Struct.func() → Struct__func
-        .field_access => |fa| {
-            // object should be a struct_ref or var_ref
-            const field_name = interner.get(fa.field);
-            switch (fa.object.*) {
-                .struct_ref => |mr| {
-                    const prefix = try structNameToPrefix(alloc, mr.name, interner);
-                    defer prefix.deinit(alloc);
-                    return .{
-                        .bytes = try std.fmt.allocPrint(alloc, "{s}__{s}", .{ prefix.bytes, field_name }),
-                        .owned = true,
-                    };
-                },
-                .var_ref => |vr| {
-                    const obj_name = interner.get(vr.name);
-                    return .{
-                        .bytes = try std.fmt.allocPrint(alloc, "{s}__{s}", .{ obj_name, field_name }),
-                        .owned = true,
-                    };
-                },
-                else => return null,
-            }
+) std.mem.Allocator.Error!?[]const u8 {
+    const struct_name: ?ast.StructName, const function_name: ast.StringId = switch (callee.*) {
+        .var_ref => |vr| .{ mod_name, vr.name },
+        .field_access => |fa| switch (fa.object.*) {
+            .struct_ref => |mr| .{ mr.name, fa.field },
+            else => return null,
         },
         else => return null,
-    }
-}
-
-const ResolvedCalleeName = struct {
-    bytes: []const u8,
-    owned: bool,
-
-    fn deinit(self: ResolvedCalleeName, alloc: std.mem.Allocator) void {
-        if (self.owned) alloc.free(self.bytes);
-    }
-};
-
-const StructNamePrefix = struct {
-    bytes: []const u8,
-    owned: bool,
-
-    fn deinit(self: StructNamePrefix, alloc: std.mem.Allocator) void {
-        if (self.owned) alloc.free(self.bytes);
-    }
-};
-
-/// Convert an ast.StructName to a prefix string, matching IR builder convention.
-/// Single-part: "IO". Multi-part: "IO_File".
-fn structNameToPrefix(
-    alloc: std.mem.Allocator,
-    name: ast.StructName,
-    interner: *const ast.StringInterner,
-) std.mem.Allocator.Error!StructNamePrefix {
-    if (name.parts.len == 1) {
-        return .{ .bytes = interner.get(name.parts[0]), .owned = false };
-    }
-    return .{ .bytes = try name.joinedWith(alloc, interner, "_"), .owned = true };
+    };
+    const struct_prefix: ?[]const u8 = if (struct_name) |name| try name.symbolPrefix(alloc, interner) else null;
+    defer if (struct_prefix) |prefix| alloc.free(prefix);
+    return try ir.qualifiedFunctionSymbol(alloc, .{
+        .struct_prefix = struct_prefix,
+        .function_name = interner.get(function_name),
+        .arity = arity,
+    });
 }
 
 fn structNameToString(
@@ -11385,7 +11334,7 @@ test "P4J2: constant-call evalFunction releases temporary argument backing stora
 
     const compute_fn = ir.Function{
         .id = 0,
-        .name = "App__compute",
+        .name = "App__compute__1",
         .scope_id = 0,
         .arity = 1,
         .params = &.{.{ .name = "values", .type_expr = .any }},
@@ -11411,6 +11360,62 @@ test "P4J2: constant-call evalFunction releases temporary argument backing stora
     const result = try evaluateConstExpr(&temp_scope, &interp, call_expr, app_name, &interner);
     try testing.expect(result == .list);
     try testing.expectEqual(@as(usize, 2), result.list.elems.len);
+}
+
+test "stale-symbols: a constant call to a dotted struct's underscored function folds through the injective symbol" {
+    // `resolveCalleeName` joined struct segments with `_`, never escaped
+    // underscores, and omitted the mangling and the `__arity` suffix, so it
+    // could not name any IR function and every constant call was
+    // NotComputable. It derives the symbol through the IR's packer now.
+    var arena = testArena();
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    const span = ast.SourceSpan{ .start = 0, .end = 0 };
+    const struct_name = ast.StructName{
+        .parts = &.{ try interner.intern("Tool"), try interner.intern("Doc_Kit") },
+        .span = span,
+    };
+
+    const struct_ref_expr = try alloc.create(ast.Expr);
+    struct_ref_expr.* = .{ .struct_ref = .{ .meta = .{ .span = span }, .name = struct_name } };
+    const callee_expr = try alloc.create(ast.Expr);
+    callee_expr.* = .{ .field_access = .{
+        .meta = .{ .span = span },
+        .object = struct_ref_expr,
+        .field = try interner.intern("answer_value"),
+    } };
+    const call_expr = try alloc.create(ast.Expr);
+    call_expr.* = .{ .call = .{ .meta = .{ .span = span }, .callee = callee_expr, .args = &.{} } };
+
+    const answer_fn = ir.Function{
+        .id = 0,
+        .name = "Tool.Doc__Kit__answer__value__0",
+        .scope_id = 0,
+        .arity = 0,
+        .params = &.{},
+        .return_type = .i64,
+        .body = &.{ir.Block{
+            .label = 0,
+            .instructions = &.{
+                .{ .const_int = .{ .dest = 0, .value = 42 } },
+                .{ .ret = .{ .value = 0 } },
+            },
+        }},
+        .is_closure = false,
+        .captures = &.{},
+        .local_count = 1,
+    };
+    const functions = [_]ir.Function{answer_fn};
+    const program = makeTestProgram(&functions);
+    var interp = try Interpreter.init(alloc, &program);
+    defer interp.deinit();
+
+    var temp_scope = ConstExprTempScope.init(alloc);
+    defer temp_scope.deinit();
+    const result = try evaluateConstExpr(&temp_scope, &interp, call_expr, null, &interner);
+    try testing.expectEqual(@as(i64, 42), result.int);
 }
 
 test "interpreter: make_closure and call_closure" {
@@ -12145,7 +12150,7 @@ test "evaluateConstExpr: constant-call evalFunction OOM propagates" {
 
     const func = ir.Function{
         .id = 0,
-        .name = "App__compute",
+        .name = "App__compute__0",
         .scope_id = 0,
         .arity = 0,
         .params = &.{},
@@ -12196,7 +12201,7 @@ test "evaluateConstExpr: constant-call semantic failure maps to CtfeFailed" {
 
     const func = ir.Function{
         .id = 0,
-        .name = "App__compute",
+        .name = "App__compute__0",
         .scope_id = 0,
         .arity = 0,
         .params = &.{},

@@ -402,6 +402,16 @@ pub const StructName = struct {
         return buf.toOwnedSlice(alloc);
     }
 
+    /// The packed native symbol prefix of this struct
+    /// (`structSymbolPrefix` over the part texts): `Tool.Entry_Point` is
+    /// `Tool.Entry__Point`. The caller owns the returned slice.
+    pub fn symbolPrefix(self: StructName, alloc: std.mem.Allocator, interner: *const StringInterner) std.mem.Allocator.Error![]const u8 {
+        const segments = try alloc.alloc([]const u8, self.parts.len);
+        defer alloc.free(segments);
+        for (self.parts, segments) |part, *segment| segment.* = interner.get(part);
+        return structSymbolPrefix(alloc, segments);
+    }
+
     /// Intern the dotted spelling of this name (`Foo.Bar`). A one-part name is
     /// its part's own id, so only a dotted name allocates.
     pub fn internDotted(self: StructName, alloc: std.mem.Allocator, interner: *StringInterner) !StringId {
@@ -2006,10 +2016,19 @@ test "RESIDUAL-05: string interner mints fresh names that were never interned be
 }
 
 /// Escape a name component's underscores for the packed native symbol
-/// form: `_` → `__`. Injective by construction — operator mangles never
-/// begin with `_` and part segments never contain `.`, so a packed
-/// `{prefix}__{mangled}__{arity}` decodes to exactly one (prefix,
-/// mangled, arity) triple (P1-02-A injective encoding).
+/// form: `_` → `__`. A packed `{prefix}__{mangled}__{arity}` decodes to
+/// exactly one (prefix, mangled, arity) triple (P1-02-A injective
+/// encoding) because:
+///   - every escaped `_` is a run of two, while an operator mangle
+///     (`+` → `_plus`) contributes a single `_` followed by a letter, so
+///     after the `__` separator an underscore run's parity tells an escaped
+///     underscore from the start of an operator word (operator words begin
+///     with a letter and none is a prefix of another);
+///   - a struct name segment never ends in `_` (the collector rejects it)
+///     and segments join with `.`, so the prefix ends in a non-underscore
+///     character and the separator cannot be confused with a trailing
+///     escaped underscore;
+///   - the arity is the digits after the last `__`.
 pub fn escapeUnderscoresForSymbol(allocator: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
     var has_underscore = false;
     for (text) |c| {

@@ -75,13 +75,19 @@ fn run(allocator: std.mem.Allocator, argv: []const []const u8, env: ?*const std.
 /// The first invocation compiles+publishes; the second is a guaranteed cache
 /// hit whose stderr names the binary. The binary's sibling `<p>.dSYM` and
 /// `<p>.zap-symbols` live in the same directory.
+///
+/// The crasher is ordinary Zap that every host can build, so a script that
+/// does not build (no published binary, no cache-hit marker) is a compiler
+/// regression and fails the test with the build's output. It is never a
+/// skip: a skip here once hid a link failure of the unhandled-raise terminus
+/// for months.
 fn buildCrasherAndGetBinary(
     allocator: std.mem.Allocator,
     zap_binary: []const u8,
     script_path: []const u8,
     optimize: []const u8,
     repo_lib: []const u8,
-) !?[]u8 {
+) ![]u8 {
     var env = try std.testing.environ.createMap(allocator);
     defer env.deinit();
     _ = env.swapRemove("ZAP_LIB_DIR");
@@ -110,18 +116,31 @@ fn buildCrasherAndGetBinary(
 
     // First run: compile + publish (the script itself aborts non-zero — fine).
     var first = try run(allocator, &.{ zap_binary, "run", opt_flag, script_path }, &env);
-    first.deinit();
+    defer first.deinit();
 
     // Second run: cache hit, stderr names the published binary.
     var second = try run(allocator, &.{ zap_binary, "run", opt_flag, script_path }, &env);
     defer second.deinit();
 
     const marker = "[script-cache hit] ";
-    const idx = std.mem.indexOf(u8, second.stderr, marker) orelse return null;
-    const after = second.stderr[idx + marker.len ..];
-    const end = std.mem.indexOfScalar(u8, after, '\n') orelse after.len;
-    const path = std.mem.trim(u8, after[0..end], " \t\r");
-    if (path.len == 0) return null;
+    const published_path: ?[]const u8 = blk: {
+        const idx = std.mem.indexOf(u8, second.stderr, marker) orelse break :blk null;
+        const after = second.stderr[idx + marker.len ..];
+        const end = std.mem.indexOfScalar(u8, after, '\n') orelse after.len;
+        const path = std.mem.trim(u8, after[0..end], " \t\r");
+        break :blk if (path.len == 0) null else path;
+    };
+    const path = published_path orelse {
+        std.debug.print(
+            \\the crasher script did not build under -Doptimize={s}: no `{s}<binary>` line on the second run
+            \\first run (exit {d}) stdout:
+            \\{s}
+            \\first run stderr:
+            \\{s}
+            \\
+        , .{ optimize, marker, first.exit_code, first.stdout, first.stderr });
+        return error.CrasherScriptFailedToBuild;
+    };
     return try allocator.dupe(u8, path);
 }
 
@@ -152,10 +171,9 @@ fn staticAddressOf(allocator: std.mem.Allocator, binary: []const u8, mangled: []
     return null;
 }
 
-/// Skip-or-assert helper: a missing `nm` / unbuildable fixture on an exotic
-/// host shouldn't hard-fail the suite, but a built fixture that fails to
-/// symbolize MUST. We treat "could not even produce the binary/address" as a
-/// skip and everything past that as a hard assertion.
+/// Assert helper: a built fixture that fails to symbolize hard-fails. Only a
+/// missing `nm` on an exotic host stays a skip; a fixture that does not build
+/// already failed in `buildCrasherAndGetBinary`.
 fn expectResolves(result: RunResult, must_contain: []const []const u8) !void {
     for (must_contain) |needle| {
         if (!result.combinedContains(needle)) {
@@ -211,10 +229,7 @@ test "zap addr2line resolves a stripped ReleaseFast binary from its dSYM + sidec
     const script_path = try tmp.dir.realPathFileAlloc(getTestIo(), rel_script, allocator);
     defer allocator.free(script_path);
 
-    const binary = (try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "ReleaseFast", repo_lib)) orelse {
-        std.debug.print("skip: could not locate published ReleaseFast crasher binary\n", .{});
-        return error.SkipZigTest;
-    };
+    const binary = try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "ReleaseFast", repo_lib);
     defer allocator.free(binary);
 
     // Resolve `Crasher.blow_up/0`, NOT `Crasher.deeper/0`: in ReleaseFast the
@@ -253,10 +268,7 @@ test "zap addr2line resolves a Debug binary from embedded DWARF" {
     const script_path = try tmp.dir.realPathFileAlloc(getTestIo(), rel_script, allocator);
     defer allocator.free(script_path);
 
-    const binary = (try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "Debug", repo_lib)) orelse {
-        std.debug.print("skip: could not locate published Debug crasher binary\n", .{});
-        return error.SkipZigTest;
-    };
+    const binary = try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "Debug", repo_lib);
     defer allocator.free(binary);
 
     const addr = (try staticAddressOf(allocator, binary, "Crasher.blow_up__0")) orelse {
@@ -285,10 +297,7 @@ test "zap addr2line falls back to mangled names when the sidecar is absent" {
     const script_path = try tmp.dir.realPathFileAlloc(getTestIo(), rel_script, allocator);
     defer allocator.free(script_path);
 
-    const published = (try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "Debug", repo_lib)) orelse {
-        std.debug.print("skip: could not locate published Debug crasher binary\n", .{});
-        return error.SkipZigTest;
-    };
+    const published = try buildCrasherAndGetBinary(allocator, zap_binary, script_path, "Debug", repo_lib);
     defer allocator.free(published);
 
     const addr = (try staticAddressOf(allocator, published, "Crasher.deeper__0")) orelse {

@@ -3,6 +3,7 @@ const ast = @import("ast.zig");
 const hir = @import("hir.zig");
 const types_mod = @import("types.zig");
 const scope_mod = @import("scope.zig");
+const ir = @import("ir.zig");
 
 const TypeId = types_mod.TypeId;
 const TypeStore = types_mod.TypeStore;
@@ -1511,17 +1512,16 @@ const MonomorphContext = struct {
 
         // A parametric impl whose particular method is already concrete
         // (mentions none of the impl's type variables) is published under
-        // its ordinary `<name>__<arity>` local symbol — no clone needed.
+        // its ordinary local symbol — no clone needed.
         if (!self.generic_groups.contains(group.id)) {
             return .{
                 .method_name = try self.allocator.dupe(u8, self.interner.get(group.name)),
                 .arity = group.arity,
                 .impl_module = try self.allocator.dupe(u8, located.struct_name),
-                .local_symbol = try std.fmt.allocPrint(
-                    self.allocator,
-                    "{s}__{d}",
-                    .{ self.interner.get(group.name), group.arity },
-                ),
+                .local_symbol = try ir.qualifiedFunctionSymbol(self.allocator, .{
+                    .function_name = self.interner.get(group.name),
+                    .arity = group.arity,
+                }),
                 .return_type_id = substituted_return,
             };
         }
@@ -1594,11 +1594,10 @@ const MonomorphContext = struct {
             .method_name = try self.allocator.dupe(u8, self.interner.get(group.name)),
             .arity = group.arity,
             .impl_module = try self.allocator.dupe(u8, located.struct_name),
-            .local_symbol = try std.fmt.allocPrint(
-                self.allocator,
-                "{s}__{d}",
-                .{ specialized_name, group.arity },
-            ),
+            .local_symbol = try ir.qualifiedFunctionSymbol(self.allocator, .{
+                .function_name = specialized_name,
+                .arity = group.arity,
+            }),
             .return_type_id = substituted_return,
         };
     }
@@ -5865,8 +5864,8 @@ test "a boxed instantiation of a type-only impl specializes the one clause its b
     var integer_clause = false;
     for (result.boxed_impl_specs) |spec| {
         for (spec.methods) |method| {
-            if (std.mem.find(u8, method.local_symbol, "kind__clause_1__f64") != null) float_clause = true;
-            if (std.mem.find(u8, method.local_symbol, "kind__clause_0__i64") != null) integer_clause = true;
+            if (std.mem.find(u8, method.local_symbol, "kind____clause__1____f64") != null) float_clause = true;
+            if (std.mem.find(u8, method.local_symbol, "kind____clause__0____i64") != null) integer_clause = true;
         }
     }
     try std.testing.expect(float_clause);

@@ -2448,9 +2448,7 @@ fn frontendAstFunctionKey(
     interner: *const ast.StringInterner,
 ) FrontendFingerprintBuildError!zap.incremental_graph.FunctionKey {
     const arity = try functionDeclArity(function_decl);
-    const raw_name = interner.get(function_decl.name);
-    const mangled_name = try ir.mangleSymbolForZig(alloc, raw_name);
-    const local_name = try std.fmt.allocPrint(alloc, "{s}__{d}", .{ mangled_name, arity });
+    const local_name = try ir.qualifiedFunctionSymbol(alloc, .{ .function_name = interner.get(function_decl.name), .arity = arity });
     return .{
         .owner = owner,
         .declaration_kind = declaration_kind,

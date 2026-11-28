@@ -3587,7 +3587,7 @@ pub const Parser = struct {
         const start = self.currentSpan();
         _ = try self.expect(.keyword_fn);
 
-        const synthesized_name = try std.fmt.allocPrint(self.allocator, "__anon_fn_{d}", .{self.anon_function_counter});
+        const synthesized_name = try std.fmt.allocPrint(self.allocator, ast.anonymous_function_name_prefix ++ "{d}", .{self.anon_function_counter});
         self.anon_function_counter += 1;
         const name = try self.interner.intern(synthesized_name);
 

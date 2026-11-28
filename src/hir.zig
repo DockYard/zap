@@ -90,8 +90,9 @@ pub const BoxedImplMethodSpec = struct {
     /// method symbol (the impl's defining struct — `List`).
     impl_module: []const u8,
     /// The specialized method's published local symbol inside
-    /// `impl_module`'s file (`List_next__i64__1` — the
-    /// specialization-mangled group name plus the arity suffix).
+    /// `impl_module`'s file: the specialization-mangled group name packed
+    /// by `ir.qualifiedFunctionSymbol` (`List_next__i64` at arity 1 is
+    /// `List__next____i64__1`), exactly as the IR names the group.
     local_symbol: []const u8,
     /// The specialized method's concrete return TypeId — the impl
     /// side of the adapter's return-bridging comparison.
@@ -10531,24 +10532,10 @@ pub const HirBuilder = struct {
         return true;
     }
 
+    /// The packed symbol prefix of struct `name` — the same encoding the IR
+    /// builder's `structNameToPrefix` uses (`ast.StructName.symbolPrefix`).
     fn structNameToString(self: *const HirBuilder, name: ast.StructName) ![]const u8 {
-        if (name.parts.len == 1) return ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(name.parts[0]));
-        // Injective dotted+escaped form — matches structNameToPrefix in
-        // ir.zig (P1-02-A owner-collision fix): segment names can
-        // contain "_" but never ".", and their underscores escape, so
-        // distinct names never share a symbol prefix or a packed symbol.
-        var escaped_parts = try self.allocator.alloc([]const u8, name.parts.len);
-        defer self.allocator.free(escaped_parts);
-        for (name.parts, 0..) |part, i| {
-            escaped_parts[i] = try ast.escapeUnderscoresForSymbol(self.allocator, self.interner.get(part));
-        }
-        var joined: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer joined.deinit(self.allocator);
-        for (escaped_parts, 0..) |part, i| {
-            if (i > 0) try joined.append(self.allocator, '.');
-            try joined.appendSlice(self.allocator, part);
-        }
-        return try joined.toOwnedSlice(self.allocator);
+        return name.symbolPrefix(self.allocator, self.interner);
     }
 
     fn structNameMatchesText(self: *const HirBuilder, name: ast.StructName, text: []const u8) !bool {
