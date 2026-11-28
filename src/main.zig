@@ -17854,11 +17854,10 @@ test "incremental backend selection identifies changed modules and root" {
     try current_hashes.modules.put("Bool", 101);
     try current_hashes.modules.put("TestRunner", 200);
 
+    const baseline = testEmittedBaseline(true, 300, &previous_modules);
     const changed_bool = try selectChangedIncrementalModulesFromHashes(
         testing.allocator,
-        true,
-        300,
-        &previous_modules,
+        baseline,
         &current_hashes,
     );
     defer testing.allocator.free(changed_bool.struct_names);
@@ -17870,9 +17869,7 @@ test "incremental backend selection identifies changed modules and root" {
     current_hashes.modules.getPtr("Bool").?.* = 100;
     const changed_root = try selectChangedIncrementalModulesFromHashes(
         testing.allocator,
-        true,
-        300,
-        &previous_modules,
+        baseline,
         &current_hashes,
     );
     defer testing.allocator.free(changed_root.struct_names);
@@ -17919,34 +17916,55 @@ fn expectIncrementalModulesExactly(
     }
 }
 
-const OwnedPreparedIncrementalBackendPlan = struct {
-    selection: IncrementalModuleSelection,
-    invalidation: zir_backend.SelectedUpdateInvalidationPolicy,
+/// A baseline whose type definitions hash to 0, like a program without any.
+fn testEmittedBaseline(
+    root_present: bool,
+    root_hash: u64,
+    modules: *const std.StringHashMap(u64),
+) IncrementalEmittedBaseline {
+    return .{
+        .root_present = root_present,
+        .root_hash = root_hash,
+        .modules = modules,
+        .type_definitions_hash = 0,
+    };
+}
 
-    fn deinit(self: OwnedPreparedIncrementalBackendPlan, allocator: std.mem.Allocator) void {
-        allocator.free(self.selection.struct_names);
-    }
-};
-
-fn preparedBackendPlanForTest(
+/// Plan an update against an unchanged type layout and return its module
+/// selection; a plan that takes a fresh context fails the test. The caller
+/// frees the selection's names.
+fn selectedBackendModulesForTest(
     result: *const compiler.CompileResult,
     previous_root_present: bool,
     previous_root_hash: u64,
     previous_modules: *const std.StringHashMap(u64),
     current_hashes: *const ComputedIncrementalHashes,
-) !OwnedPreparedIncrementalBackendPlan {
-    const plan = try selectPreparedIncrementalBackendPlan(
+) !IncrementalModuleSelection {
+    const plan = try planIncrementalBackendUpdate(
         testing.allocator,
         result,
-        previous_root_present,
-        previous_root_hash,
-        previous_modules,
+        testEmittedBaseline(previous_root_present, previous_root_hash, previous_modules),
         current_hashes,
     );
-    return .{
-        .selection = plan.selection,
-        .invalidation = plan.invalidation,
+    return switch (plan) {
+        .selected => |selection| selection,
+        .fresh_context => error.TestUnexpectedResult,
     };
+}
+
+fn expectFreshContextPlan(
+    result: *const compiler.CompileResult,
+    baseline: IncrementalEmittedBaseline,
+    current_hashes: *const ComputedIncrementalHashes,
+) !void {
+    const plan = try planIncrementalBackendUpdate(testing.allocator, result, baseline, current_hashes);
+    switch (plan) {
+        .selected => |selection| {
+            testing.allocator.free(selection.struct_names);
+            return error.TestUnexpectedResult;
+        },
+        .fresh_context => {},
+    }
 }
 
 test "prepared incremental backend selection keeps Bool body changes precise" {
@@ -17976,12 +17994,11 @@ test "prepared incremental backend selection keeps Bool body changes precise" {
         .incremental_backend_affected_function_ids = &affected_functions,
     };
 
-    const backend_plan = try preparedBackendPlanForTest(&result, false, 0, &previous_modules, &current_hashes);
-    defer backend_plan.deinit(testing.allocator);
+    const selection = try selectedBackendModulesForTest(&result, false, 0, &previous_modules, &current_hashes);
+    defer testing.allocator.free(selection.struct_names);
 
-    try testing.expectEqual(zir_backend.SelectedUpdateInvalidationPolicy.compare_source_hashes, backend_plan.invalidation);
-    try testing.expect(!backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{"Bool"});
+    try testing.expect(!selection.include_root);
+    try expectIncrementalModulesExactly(selection.struct_names, &.{"Bool"});
 }
 
 test "prepared incremental backend selection keeps caller modules precise" {
@@ -18008,15 +18025,14 @@ test "prepared incremental backend selection keeps caller modules precise" {
         .incremental_backend_affected_function_ids = &affected_functions,
     };
 
-    const backend_plan = try preparedBackendPlanForTest(&result, false, 0, &previous_modules, &current_hashes);
-    defer backend_plan.deinit(testing.allocator);
+    const selection = try selectedBackendModulesForTest(&result, false, 0, &previous_modules, &current_hashes);
+    defer testing.allocator.free(selection.struct_names);
 
-    try testing.expectEqual(zir_backend.SelectedUpdateInvalidationPolicy.compare_source_hashes, backend_plan.invalidation);
-    try testing.expect(!backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{"Zap.BoolTest"});
+    try testing.expect(!selection.include_root);
+    try expectIncrementalModulesExactly(selection.struct_names, &.{"Zap.BoolTest"});
 }
 
-test "prepared incremental backend force full selects all current modules and root" {
+test "a frontend structural rebuild emits the whole program into a fresh context" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Bool", 100);
@@ -18041,12 +18057,109 @@ test "prepared incremental backend force full selects all current modules and ro
         .incremental_backend_force_full = true,
     };
 
-    const backend_plan = try preparedBackendPlanForTest(&result, true, 299, &previous_modules, &current_hashes);
-    defer backend_plan.deinit(testing.allocator);
+    try expectFreshContextPlan(&result, testEmittedBaseline(true, 299, &previous_modules), &current_hashes);
+}
 
-    try testing.expectEqual(zir_backend.SelectedUpdateInvalidationPolicy.force_all_source_hashes, backend_plan.invalidation);
-    try testing.expect(backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{ "Bool", "Zap.BoolTest" });
+test "a function module the previous rebuild did not emit takes a fresh context" {
+    var previous_modules = std.StringHashMap(u64).init(testing.allocator);
+    defer previous_modules.deinit();
+    try previous_modules.put("Bool", 100);
+
+    var current_hashes: ComputedIncrementalHashes = .{
+        .allocator = testing.allocator,
+        .modules = std.StringHashMap(u64).init(testing.allocator),
+    };
+    defer current_hashes.modules.deinit();
+    try current_hashes.modules.put("Bool", 100);
+    try current_hashes.modules.put("Probe.Box", 200);
+
+    const functions = [_]ir.Function{
+        testIncrementalFunction(1, "Bool__negate__1", "Bool"),
+        testIncrementalFunction(2, "Probe.Box__get__1", "Probe.Box"),
+    };
+    const affected_functions = [_]ir.FunctionId{2};
+    const result: compiler.CompileResult = .{
+        .ir_program = .{ .functions = &functions, .type_defs = &.{}, .entry = null },
+        .incremental_backend_affected_function_ids = &affected_functions,
+    };
+
+    try expectFreshContextPlan(&result, testEmittedBaseline(false, 0, &previous_modules), &current_hashes);
+}
+
+test "a function module the previous rebuild emitted that is gone takes a fresh context" {
+    var previous_modules = std.StringHashMap(u64).init(testing.allocator);
+    defer previous_modules.deinit();
+    try previous_modules.put("Bool", 100);
+    try previous_modules.put("Probe.Box", 200);
+
+    var current_hashes: ComputedIncrementalHashes = .{
+        .allocator = testing.allocator,
+        .modules = std.StringHashMap(u64).init(testing.allocator),
+    };
+    defer current_hashes.modules.deinit();
+    try current_hashes.modules.put("Bool", 101);
+
+    const functions = [_]ir.Function{
+        testIncrementalFunction(1, "Bool__negate__1", "Bool"),
+    };
+    const affected_functions = [_]ir.FunctionId{1};
+    const result: compiler.CompileResult = .{
+        .ir_program = .{ .functions = &functions, .type_defs = &.{}, .entry = null },
+        .incremental_backend_affected_function_ids = &affected_functions,
+    };
+
+    try expectFreshContextPlan(&result, testEmittedBaseline(false, 0, &previous_modules), &current_hashes);
+}
+
+test "a changed type definition takes a fresh context" {
+    var previous_modules = std.StringHashMap(u64).init(testing.allocator);
+    defer previous_modules.deinit();
+    try previous_modules.put("Probe.Box", 200);
+
+    var current_hashes: ComputedIncrementalHashes = .{
+        .allocator = testing.allocator,
+        .modules = std.StringHashMap(u64).init(testing.allocator),
+        .type_definitions_hash = 401,
+    };
+    defer current_hashes.modules.deinit();
+    try current_hashes.modules.put("Probe.Box", 201);
+
+    const functions = [_]ir.Function{
+        testIncrementalFunction(1, "Probe.Box__get__1", "Probe.Box"),
+    };
+    const affected_functions = [_]ir.FunctionId{1};
+    const result: compiler.CompileResult = .{
+        .ir_program = .{ .functions = &functions, .type_defs = &.{}, .entry = null },
+        .incremental_backend_affected_function_ids = &affected_functions,
+    };
+
+    var baseline = testEmittedBaseline(false, 0, &previous_modules);
+    baseline.type_definitions_hash = 400;
+    try expectFreshContextPlan(&result, baseline, &current_hashes);
+}
+
+test "a program that no longer emits root functions takes a fresh context" {
+    var previous_modules = std.StringHashMap(u64).init(testing.allocator);
+    defer previous_modules.deinit();
+    try previous_modules.put("App", 100);
+
+    var current_hashes: ComputedIncrementalHashes = .{
+        .allocator = testing.allocator,
+        .modules = std.StringHashMap(u64).init(testing.allocator),
+    };
+    defer current_hashes.modules.deinit();
+    try current_hashes.modules.put("App", 101);
+
+    const functions = [_]ir.Function{
+        testIncrementalFunction(1, "App__run__0", "App"),
+    };
+    const affected_functions = [_]ir.FunctionId{1};
+    const result: compiler.CompileResult = .{
+        .ir_program = .{ .functions = &functions, .type_defs = &.{}, .entry = null },
+        .incremental_backend_affected_function_ids = &affected_functions,
+    };
+
+    try expectFreshContextPlan(&result, testEmittedBaseline(true, 300, &previous_modules), &current_hashes);
 }
 
 test "prepared incremental backend entry functions include root" {
@@ -18072,12 +18185,11 @@ test "prepared incremental backend entry functions include root" {
         .incremental_backend_affected_function_ids = &affected_functions,
     };
 
-    const backend_plan = try preparedBackendPlanForTest(&result, true, 200, &previous_modules, &current_hashes);
-    defer backend_plan.deinit(testing.allocator);
+    const selection = try selectedBackendModulesForTest(&result, true, 200, &previous_modules, &current_hashes);
+    defer testing.allocator.free(selection.struct_names);
 
-    try testing.expectEqual(zir_backend.SelectedUpdateInvalidationPolicy.compare_source_hashes, backend_plan.invalidation);
-    try testing.expect(backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{});
+    try testing.expect(selection.include_root);
+    try expectIncrementalModulesExactly(selection.struct_names, &.{});
 }
 
 test "prepared incremental backend selection names a dotted struct by the module the backend emits" {
@@ -18108,11 +18220,11 @@ test "prepared incremental backend selection names a dotted struct by the module
         .incremental_backend_affected_function_ids = &affected_functions,
     };
 
-    const backend_plan = try preparedBackendPlanForTest(&result, false, 0, &previous_modules, &current_hashes);
-    defer backend_plan.deinit(testing.allocator);
+    const selection = try selectedBackendModulesForTest(&result, false, 0, &previous_modules, &current_hashes);
+    defer testing.allocator.free(selection.struct_names);
 
-    try testing.expect(!backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{"OptimizeProbe.Note"});
+    try testing.expect(!selection.include_root);
+    try expectIncrementalModulesExactly(selection.struct_names, &.{"OptimizeProbe.Note"});
 }
 
 test "incremental module hashes never name a dotted type's namespace prefix as a module" {
@@ -18156,12 +18268,11 @@ test "prepared incremental backend direct root hash changes use compare-hash inv
         .ir_program = .{ .functions = &functions, .type_defs = &.{}, .entry = null },
     };
 
-    const backend_plan = try preparedBackendPlanForTest(&result, true, 300, &previous_modules, &current_hashes);
-    defer backend_plan.deinit(testing.allocator);
+    const selection = try selectedBackendModulesForTest(&result, true, 300, &previous_modules, &current_hashes);
+    defer testing.allocator.free(selection.struct_names);
 
-    try testing.expectEqual(zir_backend.SelectedUpdateInvalidationPolicy.compare_source_hashes, backend_plan.invalidation);
-    try testing.expect(backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{});
+    try testing.expect(selection.include_root);
+    try expectIncrementalModulesExactly(selection.struct_names, &.{});
 }
 
 test "manifest daemon build requests recheck sources even without watcher hits" {
