@@ -1665,15 +1665,18 @@ pub const ZapRootExitCategory = struct {
     /// The root ended abnormally: killed, ended by a linked process's
     /// abnormal exit signal, or self-exited with an abnormal reason.
     pub const abnormal: u8 = 1;
-    /// No root exit was observed: no join ran yet, or the root was already
-    /// dead when the join began.
+    /// No root exit was observed: no join ran yet, the root was already dead
+    /// when the join began, or the run stopped without the root exiting (a
+    /// deadlock the seeded simulator, or the pool under
+    /// `ZAP_DEADLOCK_ACTION=stop`, detected and stopped on).
     pub const unjoined: u8 = 2;
 };
 
 /// The exit category of the root joined by the most recent
 /// `zap_proc_run_until_exit` (`ZapRootExitCategory`). P0-01 T8: the
-/// generated bootstrap turns an abnormal root into a non-zero image status,
-/// so a root ended by a signal never reports success. Driver thread only.
+/// generated bootstrap turns every category but `normal` into a non-zero
+/// image status, so neither a root ended by a signal nor a deadlocked run
+/// reports success. Driver thread only.
 export fn zap_proc_root_exit_category() callconv(.c) u8 {
     return runtime_state.root_exit_category;
 }

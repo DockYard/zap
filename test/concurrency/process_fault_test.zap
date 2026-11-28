@@ -2,7 +2,7 @@
   P0-01 CP1a cells P5, P6 and P10 (spec section 7.4, CD-05 folded into
   P0-01): a classified fault in a child process ends ONLY that process.
 
-  A failed `case` match, an explicit `panic` and a receive kind fault are
+  A failed `case` match, an explicit `panic` and a receive kind or shape fault are
   classified faults (assumed decision Q1: they are not rescuable). In a
   non-root process each one renders its report and then exits the process
   abnormally with the fault's kind atom as the reason, through the same
@@ -99,6 +99,38 @@ pub struct Concurrency.ProcessFaultTest {
       # reclaimed the flight through the PCB's envelope custody, exactly once.
       assert(Blob.live_count() == base)
     }
+
+    test("a copied payload that does not decode as the receive type ends only the child") {
+      child = Process.spawn(&Concurrency.ProcessFaultTest.list_receiver_entry/0)
+      _channel = Process.send(child, Process.self())
+      _ready = receive Atom { :ready -> :ready }
+      _ref = Process.monitor(child)
+
+      # An `i64` reaches a `[i64]` receive through a retyped pid: eight
+      # copied bytes that are not a serialized list.
+      _sent = Process.send((Pid.of(child.raw) :: Pid(i64)), 7)
+
+      reason = Process.await_signal()
+      assert(reason == :runtime_error)
+      assert(Process.last_signal_kind() == 2)
+      assert(Process.last_signal_from().raw == child.raw)
+    }
+
+    test("a receive_raw whose payload size differs from the receive type ends only the child") {
+      child = Process.spawn(&Concurrency.ProcessFaultTest.raw_integer_receiver_entry/0)
+      _channel = Process.send(child, Process.self())
+      _ready = receive Atom { :ready -> :ready }
+      _ref = Process.monitor(child)
+
+      # An `Atom` (four bytes) reaches an `i64` raw receive through a
+      # retyped pid.
+      _sent = Process.send((Pid.of(child.raw) :: Pid(Atom)), :not_an_integer)
+
+      reason = Process.await_signal()
+      assert(reason == :runtime_error)
+      assert(Process.last_signal_kind() == 2)
+      assert(Process.last_signal_from().raw == child.raw)
+    }
   }
 
   @doc = """
@@ -151,6 +183,20 @@ pub struct Concurrency.ProcessFaultTest {
     }
     _after = Process.send(parent, :continued_after_kind_fault)
     _length = List.length(received)
+    nil
+  }
+
+  @doc = """
+    Child for the raw receive size fault: take the parent's pid, report
+    ready, then raw-receive an `i64` (the parent sends an `Atom` instead).
+    """
+
+  pub fn raw_integer_receiver_entry() -> Nil {
+    parent = (Pid.of(Process.receive_raw(u64)) :: Pid(Atom))
+    _ready = Process.send(parent, :ready)
+    value = Process.receive_raw(i64)
+    _after = Process.send(parent, :continued_after_size_fault)
+    _successor = value + 1
     nil
   }
 

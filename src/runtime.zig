@@ -4403,8 +4403,8 @@ const ZapConcurrencyKernel = struct {
     /// How the root joined by the last `zap_proc_run_until_exit` ended
     /// (`root_exit_category_*` below; P0-01 T8).
     extern fn zap_proc_root_exit_category() callconv(.c) u8;
-    /// `ZapRootExitCategory` mirror.
-    const root_exit_category_abnormal: u8 = 1;
+    /// `ZapRootExitCategory` mirror: the one category that is success.
+    const root_exit_category_normal: u8 = 0;
     extern fn zap_proc_current() callconv(.c) ?*anyopaque;
     // P0-01 raise record transport: the CURRENT process's raise record,
     // resolved by the kernel (a core's running process, or the process whose
@@ -7338,7 +7338,8 @@ pub const ProcessRuntime = struct {
     /// reconstructs from the type-checked result type). Atoms and payload-free
     /// unions arrive here as their `u32` id, byte-identical to `receive_atom`.
     /// A payload whose bytes do not decode to a whole `MessageType` (a
-    /// size/shape mismatch between sender and receiver) aborts rather than
+    /// size/shape mismatch between sender and receiver) ends the receiving
+    /// process with a classified fault (`copiedPayloadShapeFault`) rather than
     /// fabricating a value — the raw-receive trust contract.
     pub fn receiveMessage(comptime MessageType: type) MessageType {
         comptime std.debug.assert(isTopLevelSendable(MessageType));
@@ -7470,11 +7471,7 @@ pub const ProcessRuntime = struct {
             error.OutOfMemory => @panic(
                 "zap: Process.receive out of memory reconstructing the message",
             ),
-            error.CorruptMessage => @panic(
-                "zap: Process.receive payload does not match the receive type — the sender's " ++
-                    "message type differs in size/shape from the receive type (raw typed receive " ++
-                    "trusts the caller; the receive construct's message-union check narrows this)",
-            ),
+            error.CorruptMessage => copiedPayloadShapeFault(receive_type_name, payload_len),
         };
     }
 
@@ -7571,6 +7568,27 @@ pub const ProcessRuntime = struct {
                 "and receiver message types disagree; nothing was adopted)",
             .{ what, receive_type_name },
         ) catch "zap: Process.receive got a moved payload of the wrong kind for the receive type (protocol violation)";
+        classifiedFault(.panic, "runtime_error", message);
+    }
+
+    /// The located fault for a COPIED payload whose bytes do not fit the
+    /// receive type: the sender's message type differs in size or shape from
+    /// the receiver's (a `Pid.of`-retyped send, or a raw typed receive, which
+    /// trusts the caller; the receive construct's message-union check narrows
+    /// this). Shared by the walker decode (`decodeReceivedEnvelope`) and the
+    /// raw scalar receive (`receiveScalarMessage`). A classified fault
+    /// (`classifiedFault`): it ends only the receiving process, never the
+    /// image, and that process's teardown reclaims the held envelope (envelope
+    /// custody) and any partly decoded cells with its heap.
+    fn copiedPayloadShapeFault(receive_type_name: []const u8, payload_len: usize) noreturn {
+        @branchHint(.cold);
+        var buffer: [region_fault_message_capacity]u8 = undefined;
+        const message = std.fmt.bufPrint(
+            &buffer,
+            "zap: Process.receive got {d} copied payload bytes that do not decode as `{s}` (protocol " ++
+                "violation — the sender's message type differs in size or shape from the receive type)",
+            .{ payload_len, receive_type_name },
+        ) catch "zap: Process.receive got a copied payload that does not fit the receive type (protocol violation)";
         classifiedFault(.panic, "runtime_error", message);
     }
 
@@ -9732,7 +9750,8 @@ threadlocal var pending_spawn_monitor_ref: u64 = 0;
 /// envelope free would release the reference behind the receiver's back.
 /// The payload byte length must then match `@sizeOf(Scalar)` exactly — a
 /// mismatch means sender and receiver disagreed about the message type
-/// through the RAW typed receive, which panics rather than truncating or
+/// through the RAW typed receive, which ends the receiving process with a
+/// classified fault (`copiedPayloadShapeFault`) rather than truncating or
 /// fabricating bytes. The P2-J3 `receive` construct replaces this
 /// trust-the-caller shape with compiler-checked per-process message unions.
 fn receiveScalarMessage(comptime Scalar: type, receive_type_name: []const u8) Scalar {
@@ -9746,11 +9765,7 @@ fn receiveScalarMessage(comptime Scalar: type, receive_type_name: []const u8) Sc
         ProcessRuntime.movedPayloadKindFault(receive_type_name, envelope);
     }
     if (payload_len != @sizeOf(Scalar)) {
-        @panic(
-            "zap: Process.receive_raw payload size mismatch — the sender's message type does not match " ++
-                "the receive type (raw typed receive trusts the caller; the P2-J3 receive construct adds " ++
-                "checked message unions)",
-        );
+        ProcessRuntime.copiedPayloadShapeFault(receive_type_name, payload_len);
     }
     var message_value: Scalar = undefined;
     @memcpy(std.mem.asBytes(&message_value), payload_pointer.?[0..payload_len]);
@@ -9809,21 +9824,26 @@ pub fn runRootProcessMain(comptime root_main: anytype) RootProcessMainResult(@Ty
     if (ZapConcurrencyKernel.zap_proc_run_until_exit(root_pid_bits) != 0) {
         @panic("zap: the concurrency runtime failed while driving the root process");
     }
-    // P0-01 T8: a root that did not finish its entry — killed, or ended by a
-    // linked process's abnormal exit signal — must never report success. The
-    // image exits through the ordinary exit path (atexit runs, as when user
-    // main returns a status), with the abnormal-root status.
-    if (ZapConcurrencyKernel.zap_proc_root_exit_category() == ZapConcurrencyKernel.root_exit_category_abnormal) {
+    // P0-01 T8: only a root that ended normally is success. A root ended
+    // abnormally (killed, ended by a linked process's abnormal exit signal,
+    // or self-exited with an abnormal reason) and a root whose exit the join
+    // never observed (a deadlock the scheduler detected and stopped on: the
+    // seeded simulator always stops, the production pool under
+    // `ZAP_DEADLOCK_ACTION=stop`) must never report success, or a CI run or a
+    // seed sweep reads a hung program as green. The image exits through the
+    // ordinary exit path (atexit runs, as when user main returns a status),
+    // with the abnormal-root status.
+    if (ZapConcurrencyKernel.zap_proc_root_exit_category() != ZapConcurrencyKernel.root_exit_category_normal) {
         std.process.exit(abnormal_root_exit_status);
     }
     if (Result == void) return;
     return root_state.exit_status;
 }
 
-/// The image exit status when the root process ends abnormally without
-/// faulting itself (a root that faults keeps the crash report's status 1):
-/// the same non-zero status, so a CI run never reads an abnormal root as
-/// success.
+/// The image exit status when the root process did not end normally and did
+/// not fault itself (a root that faults keeps the crash report's status 1):
+/// it ended abnormally, or the join never observed its exit. The same
+/// non-zero status, so a CI run never reads either as success.
 const abnormal_root_exit_status: u8 = 1;
 
 /// The root process's raw pid bits, set by `runRootProcessMain` before the
@@ -19110,7 +19130,8 @@ fn renderCrashReport(domain: CrashDomain, kind: []const u8, message: []const u8,
 /// The classified-fault terminus (P0-01, CD-05 folded in): the one sink of a
 /// failed `case`/clause match (`Kernel.match_fail`), an explicit `panic` or
 /// `unreachable` (`Kernel.panic`), a nil access (`Kernel.nil_access`) and the
-/// receive kind/domain faults (`regionReceiveFault`, `movedPayloadKindFault`).
+/// receive kind/domain/shape faults (`regionReceiveFault`,
+/// `movedPayloadKindFault`, `copiedPayloadShapeFault`).
 ///
 /// In a NON-ROOT process the fault ends only that process: the report renders
 /// (same text as an image-ending crash), then the process exits abnormally
