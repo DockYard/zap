@@ -483,6 +483,9 @@ test "manifest daemon rebuilds of dotted structs and structural edits match clea
     defer changed_fields.deinit();
     try expectBoxFailureOnly(changed_fields);
 
+    // The daemon is found through `.zap-cache`; stop it before deleting
+    // the cache so the clean build below does not orphan it.
+    shutdownManifestDaemons(allocator, zap_binary, project_root);
     try tmp_dir.dir.deleteTree(getTestIo(), ".zap-cache");
     var clean_changed_fields = try runZapTest(allocator, zap_binary, project_root, repo_lib);
     defer clean_changed_fields.deinit();
