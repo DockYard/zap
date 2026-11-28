@@ -8244,7 +8244,7 @@ pub const SocketRuntime = struct {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_set_option(requireCurrentProcessHandle(), handle_bits, option_code, value);
         } else {
-            const fd = gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits)) orelse return -1;
+            const fd = gateOffOwnedFd(handle_bits) orelse return -1;
             const option = socket_io.optionFromCode(option_code) orelse
                 return @intFromEnum(socket_io.Reason.invalid_argument);
             const reason = socket_io.setOption(fd, option, value);
@@ -8274,7 +8274,7 @@ pub const SocketRuntime = struct {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_get_option(requireCurrentProcessHandle(), handle_bits, option_code);
         } else {
-            const fd = gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits)) orelse return -1;
+            const fd = gateOffOwnedFd(handle_bits) orelse return -1;
             const option = socket_io.optionFromCode(option_code) orelse return -1;
             const outcome = socket_io.getOption(fd, option);
             if (outcome.reason != .ok) return -1;
@@ -8688,11 +8688,21 @@ pub const SocketRuntime = struct {
     /// stream chunks stay in the ordinary String tier.
     const default_recv_chunk_len: usize = 16384;
 
+    /// Resolve a handle to its fd in the gate-OFF domain, or null when
+    /// `handle_bits` names no open socket there (closed, or stale after its
+    /// slot was reused). The one gate-OFF fd lookup: the operations that answer
+    /// an unowned handle with a result (`set_option`, `get_option`, the
+    /// endpoint accessors through `gateOffOwnedEndpoint`) use it directly, and
+    /// `gateOffFd` panics on its null.
+    fn gateOffOwnedFd(handle_bits: u64) ?socket_io.Fd {
+        return gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits));
+    }
+
     /// Resolve a handle to its fd in the gate-OFF domain, panicking on a
     /// closed/stale handle (the single-owner gate-OFF discipline; gate-ON the
     /// kernel's ledger gate handles ownership).
     fn gateOffFd(handle_bits: u64) socket_io.Fd {
-        return gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits)) orelse
+        return gateOffOwnedFd(handle_bits) orelse
             @panic("zap: Socket operation on a closed or stale Socket handle");
     }
 
@@ -8940,8 +8950,7 @@ pub const SocketRuntime = struct {
     /// gives (`-1`, or an empty path), so `Socket.Address.of_handle` reports
     /// `:unavailable` in both gates.
     fn gateOffOwnedEndpoint(handle_bits: u64, kind: i64) ?socket_io.SocketEndpoint {
-        const fd = gateOffDomain().fd(socket_table.SocketHandle.fromBits(handle_bits)) orelse
-            return null;
+        const fd = gateOffOwnedFd(handle_bits) orelse return null;
         return socket_io.endpointOfKind(fd, kind);
     }
 

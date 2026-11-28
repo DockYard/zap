@@ -17,7 +17,9 @@
 
   Move-only ownership is the same as `Socket`: a listener travels between
   processes only by `Process.send_move`, and a stale/foreign handle panics
-  loudly (generation-validated, never memory-unsafe).
+  loudly (generation-validated, never memory-unsafe). The endpoint read
+  `local_address` is the exception: it reports a closed or stale handle as
+  `:unavailable`.
 
   ## Availability
 
@@ -59,7 +61,8 @@ pub struct Socket.Listener {
 
   @doc = """
     Returns the local (bound) `Socket.Address` of the listener via
-    `getsockname`. Panics on a closed or stale handle.
+    `getsockname`, or `:unavailable` when `listener` is a closed or stale
+    handle.
 
     ## Examples
 

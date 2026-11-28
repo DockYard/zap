@@ -9,8 +9,9 @@
   travels between processes only by `Process.send_move` (S1/S3) — never a
   plain copy — and using a closed or stale handle **panics loudly** (the
   generation check makes it memory-safe, never corrupting). The endpoint reads
-  (`local_address`, `peer_address`, `peer_port`) are the exception: they report
-  a closed or stale handle as `:unavailable`.
+  (`local_address`, `local_port`, `peer_address`, `peer_port`) are the
+  exception: they report a closed or stale handle as `:unavailable`, whose port
+  is `0`.
 
   Sockets work in BOTH concurrent (gate-ON) and plain-script (gate-OFF)
   programs: an HTTP-client script needs no `spawn`. Under the hood a blocking
@@ -244,8 +245,8 @@ pub struct Socket {
     Returns the LOCAL port of a connected data `Socket` via `getsockname` — the
     ephemeral source port the OS assigned to an outbound `connect` (a thin read
     of `local_address(socket).port`, the symmetric companion to `peer_port`).
-    For a LISTENER's bound port use `Socket.Listener.local_port`. Panics on a
-    closed or stale handle.
+    For a LISTENER's bound port use `Socket.Listener.local_port`. A closed or
+    stale handle reads as the `:unavailable` address's port, `0`.
 
     ## Examples
 
@@ -925,7 +926,8 @@ pub struct Socket {
     the ABI contract with the runtime's `socket_io.SocketOption`. Returns the
     OS-applied value (a `0`/`1` bool, a byte count, or `linger` milliseconds),
     or `-1` when the socket is not a live handle this program owns or the
-    option could not be read. Lets a program CONFIRM that, say,
+    option could not be read. A code outside `0..7` names no option and also
+    returns `-1`. Lets a program CONFIRM that, say,
     `set_options(_, %Socket.Options{nodelay: true})` actually took effect
     (`get_option(socket, 0) == 1`), not merely that the call was accepted.
 
