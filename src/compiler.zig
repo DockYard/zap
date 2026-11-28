@@ -3559,8 +3559,25 @@ fn frontendStructReflectionNodeKey(struct_name: []const u8) zap.incremental_grap
     } };
 }
 
-fn frontendFunctionOwnerKey(function: ir.Function) zap.incremental_graph.DeclarationOwnerKey {
-    if (function.struct_name) |struct_name| {
+/// The source name (`Foo_Bar`, `Tool.Entry_Point`) of the struct an IR
+/// function belongs to, or null for a top-level function. Every struct key
+/// of the frontend graph (struct surfaces, declaration owners, the
+/// invalidated-struct sets) uses the source name, while an IR function
+/// carries its struct's packed symbol prefix (`Foo__Bar`), so the IR side
+/// decodes it through the inverse of `ast.structSymbolPrefix`. Without
+/// this, a struct with an underscore in a segment had IR function nodes no
+/// declaration root reached, and an edit to one of its bodies compiled
+/// nothing.
+fn frontendFunctionStructSourceName(alloc: std.mem.Allocator, function: ir.Function) CompileError!?[]const u8 {
+    const struct_prefix = function.struct_name orelse return null;
+    return ast.structSourceNameFromSymbolPrefix(alloc, struct_prefix) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidStructSymbolPrefix => error.IrFailed,
+    };
+}
+
+fn frontendFunctionOwnerKey(alloc: std.mem.Allocator, function: ir.Function) CompileError!zap.incremental_graph.DeclarationOwnerKey {
+    if (try frontendFunctionStructSourceName(alloc, function)) |struct_name| {
         return .{
             .package = frontendPackageKey(),
             .kind = .@"struct",
@@ -3575,9 +3592,9 @@ fn frontendFunctionOwnerKey(function: ir.Function) zap.incremental_graph.Declara
     };
 }
 
-fn frontendFunctionKey(function: ir.Function) CompileError!zap.incremental_graph.FunctionKey {
+fn frontendFunctionKey(alloc: std.mem.Allocator, function: ir.Function) CompileError!zap.incremental_graph.FunctionKey {
     return .{
-        .owner = frontendFunctionOwnerKey(function),
+        .owner = try frontendFunctionOwnerKey(alloc, function),
         .declaration_kind = if (function.struct_name != null) .struct_method else .free,
         .local_name = if (function.local_name.len > 0) function.local_name else function.name,
         .arity = std.math.cast(u16, function.arity) orelse return error.IrFailed,
@@ -3586,12 +3603,12 @@ fn frontendFunctionKey(function: ir.Function) CompileError!zap.incremental_graph
     };
 }
 
-fn frontendFunctionBodyNodeKey(function: ir.Function) CompileError!zap.incremental_graph.NodeKey {
-    return .{ .function_body = try frontendFunctionKey(function) };
+fn frontendFunctionBodyNodeKey(alloc: std.mem.Allocator, function: ir.Function) CompileError!zap.incremental_graph.NodeKey {
+    return .{ .function_body = try frontendFunctionKey(alloc, function) };
 }
 
-fn frontendFunctionSignatureNodeKey(function: ir.Function) CompileError!zap.incremental_graph.NodeKey {
-    return .{ .function_signature = try frontendFunctionKey(function) };
+fn frontendFunctionSignatureNodeKey(alloc: std.mem.Allocator, function: ir.Function) CompileError!zap.incremental_graph.NodeKey {
+    return .{ .function_signature = try frontendFunctionKey(alloc, function) };
 }
 
 fn buildFrontendIncrementalGraph(
@@ -3819,11 +3836,11 @@ fn augmentFrontendGraphWithFunctions(
     program: ir.Program,
 ) CompileError!void {
     for (program.functions) |function| {
-        const body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(function));
-        const signature_id = try dependency_graph.getOrPutNode(try frontendFunctionSignatureNodeKey(function));
+        const body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(alloc, function));
+        const signature_id = try dependency_graph.getOrPutNode(try frontendFunctionSignatureNodeKey(alloc, function));
         try dependency_graph.addEdge(body_id, signature_id, .surface);
 
-        if (function.struct_name) |struct_name| {
+        if (try frontendFunctionStructSourceName(alloc, function)) |struct_name| {
             const struct_id = try dependency_graph.getOrPutNode(frontendStructSurfaceNodeKey(struct_name));
             try dependency_graph.addEdge(body_id, struct_id, .surface);
             try dependency_graph.addEdge(signature_id, struct_id, .surface);
@@ -3850,10 +3867,10 @@ fn augmentFrontendGraphWithFunctions(
     var callee_iter = callers_by_callee.iterator();
     while (callee_iter.next()) |entry| {
         const callee = functionById(program, entry.key_ptr.*) orelse continue;
-        const callee_signature_id = try dependency_graph.getOrPutNode(try frontendFunctionSignatureNodeKey(callee.*));
+        const callee_signature_id = try dependency_graph.getOrPutNode(try frontendFunctionSignatureNodeKey(alloc, callee.*));
         for (entry.value_ptr.items) |caller_id| {
             const caller = functionById(program, caller_id) orelse continue;
-            const caller_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(caller.*));
+            const caller_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(alloc, caller.*));
             // Normal calls depend on the callee signature. Callee-body semantic summaries
             // must be represented by a separate .analysis_summary edge.
             try dependency_graph.addEdge(caller_body_id, callee_signature_id, .call_edge);
@@ -3892,10 +3909,10 @@ fn augmentFrontendGraphWithAnalysisSummaryEdges(
         const callee = functionById(program, entry.key_ptr.*) orelse continue;
         if (!calleeBodyMayAffectCallerFinalIr(callee.*, policy)) continue;
 
-        const callee_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(callee.*));
+        const callee_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(alloc, callee.*));
         for (entry.value_ptr.items) |caller_id| {
             const caller = functionById(program, caller_id) orelse continue;
-            const caller_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(caller.*));
+            const caller_body_id = try dependency_graph.getOrPutNode(try frontendFunctionBodyNodeKey(alloc, caller.*));
             // These edges are deliberately separate from `.call_edge`: normal
             // calls depend on signatures, while body-derived analysis summaries
             // only flow to callers for passes whose summaries can change caller IR.
@@ -7802,13 +7819,12 @@ fn seedAffectedFunctionsFromStructs(
     invalidated_structs: *const std.StringHashMap(void),
     affected_functions: *std.AutoHashMap(ir.FunctionId, void),
 ) CompileError!void {
-    _ = alloc;
     for (program.functions) |function| {
-        const struct_name = function.struct_name orelse {
+        const struct_name = (try frontendFunctionStructSourceName(alloc, function)) orelse {
             if (invalidated_structs.contains("")) try affected_functions.put(function.id, {});
             continue;
         };
-        if (structSetContainsIncrementalName(invalidated_structs, struct_name)) {
+        if (invalidated_structs.contains(struct_name)) {
             try affected_functions.put(function.id, {});
         }
     }
@@ -7826,7 +7842,7 @@ fn selectAffectedFunctionsFromGraph(
     defer body_node_to_function.deinit();
 
     for (program.functions) |function| {
-        const body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(function))) orelse {
+        const body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, function))) orelse {
             incrementalTrace(
                 "function-selection missing-node kind=function_body function={s}",
                 .{function.name},
@@ -7941,27 +7957,6 @@ fn selectAffectedFunctionsFromGraph(
         try affected_functions.put(function_id.*, {});
     }
     return .graph;
-}
-
-fn incrementalStructNameByte(byte: u8) u8 {
-    return if (byte == '.') '_' else byte;
-}
-
-fn incrementalStructNamesEqual(left: []const u8, right: []const u8) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |left_byte, right_byte| {
-        if (incrementalStructNameByte(left_byte) != incrementalStructNameByte(right_byte)) return false;
-    }
-    return true;
-}
-
-fn structSetContainsIncrementalName(struct_names: *const std.StringHashMap(void), struct_name: []const u8) bool {
-    if (struct_names.contains(struct_name)) return true;
-    var iter = struct_names.iterator();
-    while (iter.next()) |entry| {
-        if (incrementalStructNamesEqual(entry.key_ptr.*, struct_name)) return true;
-    }
-    return false;
 }
 
 fn seedAffectedFunctionsFromStructNames(
@@ -8382,14 +8377,14 @@ test "incremental frontend function graph follows dispatch source clause call si
     defer dependency_graph.deinit();
     try augmentFrontendGraphWithFunctions(std.testing.allocator, &dependency_graph, program);
 
-    const caller_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(functions[0]))).?;
-    const clause_signature_id = (try dependency_graph.getNode(try frontendFunctionSignatureNodeKey(functions[2]))).?;
+    const caller_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(std.testing.allocator, functions[0]))).?;
+    const clause_signature_id = (try dependency_graph.getNode(try frontendFunctionSignatureNodeKey(std.testing.allocator, functions[2]))).?;
     const affected = try dependency_graph.affectedFrom(std.testing.allocator, &.{clause_signature_id});
     defer std.testing.allocator.free(affected);
 
     try std.testing.expect(nodeIdSliceContains(affected, caller_id));
 
-    const clause_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(functions[2]))).?;
+    const clause_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(std.testing.allocator, functions[2]))).?;
     const body_affected = try dependency_graph.affectedFrom(std.testing.allocator, &.{clause_body_id});
     defer std.testing.allocator.free(body_affected);
 
@@ -8525,7 +8520,7 @@ test "incremental graph affected function selection keeps body-only roots functi
     var invalidated_structs = std.StringHashMap(void).init(std.testing.allocator);
     defer invalidated_structs.deinit();
 
-    const body_root = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(functions[1]))).?;
+    const body_root = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(std.testing.allocator, functions[1]))).?;
     var affected_functions = std.AutoHashMap(ir.FunctionId, void).init(std.testing.allocator);
     defer affected_functions.deinit();
 
@@ -8606,7 +8601,7 @@ test "incremental graph affected function selection reaches callers from signatu
     var invalidated_structs = std.StringHashMap(void).init(std.testing.allocator);
     defer invalidated_structs.deinit();
 
-    const signature_root = (try dependency_graph.getNode(try frontendFunctionSignatureNodeKey(functions[1]))).?;
+    const signature_root = (try dependency_graph.getNode(try frontendFunctionSignatureNodeKey(std.testing.allocator, functions[1]))).?;
     var affected_functions = std.AutoHashMap(ir.FunctionId, void).init(std.testing.allocator);
     defer affected_functions.deinit();
 
@@ -8697,8 +8692,8 @@ test "incremental graph analysis summary edges select callers for callee body-de
         FrontendOptimizeMode.debug.passPolicy(),
     );
 
-    const callee_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(functions[1]))).?;
-    const caller_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(functions[0]))).?;
+    const callee_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(std.testing.allocator, functions[1]))).?;
+    const caller_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(std.testing.allocator, functions[0]))).?;
     const affected_trace = try dependency_graph.affectedTraceFrom(std.testing.allocator, &.{callee_body_id});
     defer std.testing.allocator.free(affected_trace);
     try std.testing.expectEqual(@as(usize, 1), affected_trace.len);
@@ -10216,8 +10211,8 @@ test "incremental frontend commit stores function body nodes" {
     try prepared.commit();
     prepared.deinit();
 
-    try std.testing.expect((try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(alpha_function.*))) != null);
-    try std.testing.expect((try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(beta_function.*))) != null);
+    try std.testing.expect((try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, alpha_function.*))) != null);
+    try std.testing.expect((try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, beta_function.*))) != null);
 }
 
 test "incremental frontend function call edge reaches caller body from callee signature" {
@@ -10269,14 +10264,14 @@ test "incremental frontend function call edge reaches caller body from callee si
     try prepared.commit();
     prepared.deinit();
 
-    const callee_signature_id = (try state.dependency_graph.getNode(try frontendFunctionSignatureNodeKey(alpha_function.*))).?;
-    const caller_body_id = (try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(beta_function.*))).?;
+    const callee_signature_id = (try state.dependency_graph.getNode(try frontendFunctionSignatureNodeKey(alloc, alpha_function.*))).?;
+    const caller_body_id = (try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, beta_function.*))).?;
     const affected = try state.dependency_graph.affectedFrom(std.testing.allocator, &.{callee_signature_id});
     defer std.testing.allocator.free(affected);
 
     try std.testing.expect(nodeIdSliceContains(affected, caller_body_id));
 
-    const callee_body_id = (try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(alpha_function.*))).?;
+    const callee_body_id = (try state.dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, alpha_function.*))).?;
     const body_affected = try state.dependency_graph.affectedFrom(std.testing.allocator, &.{callee_body_id});
     defer std.testing.allocator.free(body_affected);
 
@@ -17444,8 +17439,8 @@ test "P4J2: analysis summary graph handles deep guard and if child streams" {
         FrontendOptimizeMode.debug.passPolicy(),
     );
 
-    const callee_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(functions[1]))).?;
-    const caller_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(functions[0]))).?;
+    const callee_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, functions[1]))).?;
+    const caller_body_id = (try dependency_graph.getNode(try frontendFunctionBodyNodeKey(alloc, functions[0]))).?;
     const affected_trace = try dependency_graph.affectedTraceFrom(alloc, &.{callee_body_id});
     defer alloc.free(affected_trace);
 

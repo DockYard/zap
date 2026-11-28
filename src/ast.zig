@@ -2067,6 +2067,56 @@ pub fn structSymbolPrefix(allocator: std.mem.Allocator, segments: []const []cons
     return try prefix.toOwnedSlice(allocator);
 }
 
+/// The dotted source name (`Tool.Entry_Point`) of the struct whose packed
+/// symbol prefix is `prefix` (`Tool.Entry__Point`): the inverse of
+/// `structSymbolPrefix`. Segments never contain `.`, and the escape doubles
+/// every underscore, so a prefix splits on `.` and each run of underscores
+/// halves; a run of odd length was never produced by `structSymbolPrefix`
+/// and is rejected. Returns `prefix` itself when it holds no underscore;
+/// otherwise the caller owns the returned slice.
+pub fn structSourceNameFromSymbolPrefix(
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+) (std.mem.Allocator.Error || error{InvalidStructSymbolPrefix})![]const u8 {
+    if (std.mem.indexOfScalar(u8, prefix, '_') == null) return prefix;
+    var source_name: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer source_name.deinit(allocator);
+    var index: usize = 0;
+    while (index < prefix.len) {
+        if (prefix[index] != '_') {
+            try source_name.append(allocator, prefix[index]);
+            index += 1;
+            continue;
+        }
+        if (index + 1 >= prefix.len or prefix[index + 1] != '_') return error.InvalidStructSymbolPrefix;
+        try source_name.append(allocator, '_');
+        index += 2;
+    }
+    return try source_name.toOwnedSlice(allocator);
+}
+
+test "P1-02-A: structSourceNameFromSymbolPrefix inverts structSymbolPrefix" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { segments: []const []const u8, source_name: []const u8 }{
+        .{ .segments = &.{"App"}, .source_name = "App" },
+        .{ .segments = &.{"__ZapScriptMain"}, .source_name = "__ZapScriptMain" },
+        .{ .segments = &.{ "Zap", "Doc", "Runner" }, .source_name = "Zap.Doc.Runner" },
+        .{ .segments = &.{ "Tool", "Entry_Point" }, .source_name = "Tool.Entry_Point" },
+        .{ .segments = &.{"Foo_Bar"}, .source_name = "Foo_Bar" },
+        .{ .segments = &.{ "Foo", "Bar" }, .source_name = "Foo.Bar" },
+        .{ .segments = &.{"Double__Underscore"}, .source_name = "Double__Underscore" },
+    };
+    for (cases) |case| {
+        const prefix = try structSymbolPrefix(allocator, case.segments);
+        defer allocator.free(prefix);
+        const source_name = try structSourceNameFromSymbolPrefix(allocator, prefix);
+        defer if (source_name.ptr != prefix.ptr) allocator.free(source_name);
+        try std.testing.expectEqualStrings(case.source_name, source_name);
+    }
+    try std.testing.expectError(error.InvalidStructSymbolPrefix, structSourceNameFromSymbolPrefix(allocator, "Foo_Bar"));
+    try std.testing.expectError(error.InvalidStructSymbolPrefix, structSourceNameFromSymbolPrefix(allocator, "Foo___Bar"));
+}
+
 test "P1-02-A: structSymbolPrefix escapes every segment's underscores and joins the segments with dots" {
     const allocator = std.testing.allocator;
     const cases = [_]struct { segments: []const []const u8, prefix: []const u8 }{
