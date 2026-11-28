@@ -7188,29 +7188,29 @@ pub const ProcessRuntime = struct {
     /// decode the oldest message as `i64`. See `receiveScalarMessage`
     /// for the raw-receive contract shared by the whole set.
     pub fn receive_i64() i64 {
-        return receiveScalarMessage(i64);
+        return receiveScalarMessage(i64, "i64");
     }
 
     /// Blocking typed receive for `u64` payloads (including raw pid
     /// bits — the Phase 2 way to hand a reply channel to a child).
     pub fn receive_u64() u64 {
-        return receiveScalarMessage(u64);
+        return receiveScalarMessage(u64, "u64");
     }
 
     /// Blocking typed receive for `f64` payloads.
     pub fn receive_f64() f64 {
-        return receiveScalarMessage(f64);
+        return receiveScalarMessage(f64, "f64");
     }
 
     /// Blocking typed receive for `Bool` payloads.
     pub fn receive_bool() bool {
-        return receiveScalarMessage(bool);
+        return receiveScalarMessage(bool, "Bool");
     }
 
     /// Blocking typed receive for `Atom` payloads (binary-global `u32`
     /// atom-table ids — valid across processes within one binary).
     pub fn receive_atom() u32 {
-        return receiveScalarMessage(u32);
+        return receiveScalarMessage(u32, "Atom");
     }
 
     /// Blocking GENERIC receive: park until a USER message is queued (signal
@@ -7242,11 +7242,12 @@ pub const ProcessRuntime = struct {
     /// caller owns the envelope and frees it after this returns (the
     /// payload view borrows from it until then).
     ///
-    /// The envelope's transfer kind (`zap_proc_envelope_transfer_kind`) picks
-    /// the arm, so a payload is only ever interpreted as what it is:
+    /// A payload is only ever interpreted as what it travelled as:
     ///
     ///   * a FLIGHT (a Blob or Socket reference) is taken only by the Blob,
-    ///     large-String and Socket arms (`zap_proc_envelope_take_flight`);
+    ///     large-String and Socket arms (`zap_proc_envelope_take_flight`). The
+    ///     Blob and Socket arms take it directly — the take refuses anything
+    ///     else — so they read the transfer kind only on the fault path;
     ///   * a REGION (a detached manager block, P3-J5 / P6-J1) is received only
     ///     by a flat `List`/`Map` receive, transactionally (P1-PROG-03a):
     ///     begin (kind + relocation domain checked by the kernel), validate
@@ -7256,17 +7257,18 @@ pub const ProcessRuntime = struct {
     ///     `movableFlatMapCell`);
     ///   * a COPIED payload is reconstructed by the walker.
     ///
-    /// Every other pairing is a located fault (`regionReceiveFault` /
-    /// `movedPayloadKindFault`): a whole-image panic naming the receive type,
-    /// raised before anything is adopted, so the reclaim obligation stays with
-    /// the envelope.
+    /// Every arm other than Blob and Socket picks its path from the envelope's
+    /// transfer kind (`zap_proc_envelope_transfer_kind`). Every other pairing
+    /// is a located fault (`regionReceiveFault` / `movedPayloadKindFault`): a
+    /// whole-image panic naming the receive type, raised before anything is
+    /// adopted, so the reclaim obligation stays with the envelope.
     fn decodeReceivedEnvelope(
         comptime MessageType: type,
         envelope: *anyopaque,
         payload_pointer: ?[*]const u8,
         payload_len: usize,
     ) MessageType {
-        const transfer = ZapConcurrencyKernel.zap_proc_envelope_transfer_kind(envelope);
+        const receive_type_name = comptime receiveTypeDisplayName(MessageType);
 
         // `Zap.Blob` receive (P6-J2): a blob message always arrives as a
         // FLIGHT carrying the SHARED payload pointer (zero bytes copied).
@@ -7276,7 +7278,7 @@ pub const ProcessRuntime = struct {
         // a sender/receiver type disagreement.
         if (comptime isBlobHandleStruct(MessageType)) {
             const flight_root = ZapConcurrencyKernel.zap_proc_envelope_take_flight(envelope) orelse
-                movedPayloadKindFault(MessageType, transfer);
+                movedPayloadKindFault(receive_type_name, envelope);
             const handle_bits = ZapConcurrencyKernel.zap_blob_adopt(
                 requireCurrentProcessHandle(),
                 flight_root,
@@ -7287,29 +7289,6 @@ pub const ProcessRuntime = struct {
             var blob_message: MessageType = undefined;
             @field(blob_message, blob_handle_field_name) = handle_bits;
             return blob_message;
-        }
-
-        // Large blob-backed `String` receive (P6-J3): the envelope carries
-        // the shared payload pointer plus the STRING length as a FLIGHT.
-        // Adopt the flight reference into this process's ledger (drained at
-        // teardown — the same process-lifetime discipline adopted walker
-        // strings already have) and return the payload view ITSELF as the
-        // string: zero bytes copied, the received string's pointer IS the
-        // sender's. A copied (sub-threshold) string payload takes the walker
-        // decode below unchanged; a region is never a string.
-        if (comptime MessageType == []const u8) {
-            if (transfer == ZapConcurrencyKernel.envelope_transfer_flight) {
-                const flight_root = ZapConcurrencyKernel.zap_proc_envelope_take_flight(envelope) orelse
-                    movedPayloadKindFault(MessageType, transfer);
-                const handle_bits = ZapConcurrencyKernel.zap_blob_adopt(
-                    requireCurrentProcessHandle(),
-                    flight_root,
-                );
-                if (handle_bits == 0) @panic(
-                    "zap: Process.receive out of memory recording the received String's blob reference",
-                );
-                return flight_root[0..payload_len];
-            }
         }
 
         // `Socket`/`SocketListener` receive (S3 cross-process handoff): a socket
@@ -7324,7 +7303,7 @@ pub const ProcessRuntime = struct {
         // move-only twin of the Blob receive arm above.
         if (comptime isSocketHandleStruct(MessageType)) {
             const flight_root = ZapConcurrencyKernel.zap_proc_envelope_take_flight(envelope) orelse
-                movedPayloadKindFault(MessageType, transfer);
+                movedPayloadKindFault(receive_type_name, envelope);
             const handle_bits = ZapConcurrencyKernel.zap_socket_adopt(
                 requireCurrentProcessHandle(),
                 flight_root,
@@ -7337,12 +7316,37 @@ pub const ProcessRuntime = struct {
             return socket_message;
         }
 
+        const transfer = ZapConcurrencyKernel.zap_proc_envelope_transfer_kind(envelope);
+
+        // Large blob-backed `String` receive (P6-J3): the envelope carries
+        // the shared payload pointer plus the STRING length as a FLIGHT.
+        // Adopt the flight reference into this process's ledger (drained at
+        // teardown — the same process-lifetime discipline adopted walker
+        // strings already have) and return the payload view ITSELF as the
+        // string: zero bytes copied, the received string's pointer IS the
+        // sender's. A copied (sub-threshold) string payload takes the walker
+        // decode below unchanged; a region is never a string.
+        if (comptime MessageType == []const u8) {
+            if (transfer == ZapConcurrencyKernel.envelope_transfer_flight) {
+                const flight_root = ZapConcurrencyKernel.zap_proc_envelope_take_flight(envelope) orelse
+                    movedPayloadKindFault(receive_type_name, envelope);
+                const handle_bits = ZapConcurrencyKernel.zap_blob_adopt(
+                    requireCurrentProcessHandle(),
+                    flight_root,
+                );
+                if (handle_bits == 0) @panic(
+                    "zap: Process.receive out of memory recording the received String's blob reference",
+                );
+                return flight_root[0..payload_len];
+            }
+        }
+
         if (transfer != ZapConcurrencyKernel.envelope_transfer_copied) {
             if (comptime movableContainerCell(MessageType)) |Cell| {
-                if (transfer != ZapConcurrencyKernel.envelope_transfer_region) movedPayloadKindFault(MessageType, transfer);
+                if (transfer != ZapConcurrencyKernel.envelope_transfer_region) movedPayloadKindFault(receive_type_name, envelope);
                 return adoptReceivedRegion(MessageType, Cell, envelope, payload_len);
             }
-            movedPayloadKindFault(MessageType, transfer);
+            movedPayloadKindFault(receive_type_name, envelope);
         }
 
         const blob: []const u8 = if (payload_pointer) |pointer| pointer[0..payload_len] else &.{};
@@ -7425,12 +7429,17 @@ pub const ProcessRuntime = struct {
         @panic(renderRegionDomainMismatch(&buffer, receive_type_name, witness_domain, receiver_domain));
     }
 
-    /// The located fault for a moved payload of the wrong KIND for the receive
-    /// type: a flight at a container receive, a region at a Blob/String/Socket
-    /// or non-movable receive, or a copied payload at a Blob/Socket receive.
-    fn movedPayloadKindFault(comptime MessageType: type, transfer: u8) noreturn {
+    /// The located fault for a payload of the wrong KIND for the receive type:
+    /// a flight at a container or raw scalar receive, a region at a
+    /// Blob/String/Socket, raw scalar or non-movable receive, or a copied
+    /// payload at a Blob/Socket receive. One non-generic cold function for
+    /// every receive type: the caller passes the receive type's Zap spelling
+    /// (`receiveTypeDisplayName`), and the envelope's transfer kind is read
+    /// here, so a receive arm that does not otherwise need the kind reads it
+    /// only on this fault path.
+    fn movedPayloadKindFault(receive_type_name: []const u8, envelope: *anyopaque) noreturn {
         @branchHint(.cold);
-        const what: []const u8 = switch (transfer) {
+        const what: []const u8 = switch (ZapConcurrencyKernel.zap_proc_envelope_transfer_kind(envelope)) {
             ZapConcurrencyKernel.envelope_transfer_region => "a moved manager REGION",
             ZapConcurrencyKernel.envelope_transfer_flight => "a moved Blob/Socket FLIGHT",
             else => "a COPIED payload",
@@ -7440,7 +7449,7 @@ pub const ProcessRuntime = struct {
             &buffer,
             "zap: Process.receive got {s} for a `{s}` receive (protocol violation — the sender " ++
                 "and receiver message types disagree; nothing was adopted)",
-            .{ what, comptime receiveTypeDisplayName(MessageType) },
+            .{ what, receive_type_name },
         ) catch "zap: Process.receive got a moved payload of the wrong kind for the receive type (protocol violation)";
         @panic(message);
     }
@@ -9594,19 +9603,28 @@ threadlocal var pending_spawn_monitor_ref: u64 = 0;
 
 /// The raw-receive contract shared by the `ProcessRuntime.receive_*`
 /// set: park until the mailbox is nonempty, then decode the oldest
-/// message as `Scalar` and free its envelope. The payload byte length
-/// must match `@sizeOf(Scalar)` exactly — a mismatch means sender and
-/// receiver disagreed about the message type through the RAW typed
-/// receive, which panics rather than truncating or fabricating bytes.
-/// The P2-J3 `receive` construct replaces this trust-the-caller shape
-/// with compiler-checked per-process message unions.
-fn receiveScalarMessage(comptime Scalar: type) Scalar {
+/// message as `Scalar` and free its envelope. A scalar only ever travels
+/// as a COPIED payload: a moved region or Blob/Socket flight is refused
+/// first, with the same located kind fault the `receive` construct raises
+/// (`receive_type_name` is the receive type's Zap spelling), even when its
+/// byte length happens to equal the scalar's — otherwise the size check
+/// alone would hand back a Blob's bytes or a socket's handle bits and the
+/// envelope free would release the reference behind the receiver's back.
+/// The payload byte length must then match `@sizeOf(Scalar)` exactly — a
+/// mismatch means sender and receiver disagreed about the message type
+/// through the RAW typed receive, which panics rather than truncating or
+/// fabricating bytes. The P2-J3 `receive` construct replaces this
+/// trust-the-caller shape with compiler-checked per-process message unions.
+fn receiveScalarMessage(comptime Scalar: type, receive_type_name: []const u8) Scalar {
     requireConcurrencyRuntimeGate();
     const process = requireCurrentProcessHandle();
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = ZapConcurrencyKernel.zap_proc_receive_park(process, &payload_pointer, &payload_len);
     defer ZapConcurrencyKernel.zap_proc_envelope_free(envelope);
+    if (ZapConcurrencyKernel.zap_proc_envelope_transfer_kind(envelope) != ZapConcurrencyKernel.envelope_transfer_copied) {
+        ProcessRuntime.movedPayloadKindFault(receive_type_name, envelope);
+    }
     if (payload_len != @sizeOf(Scalar)) {
         @panic(
             "zap: Process.receive_raw payload size mismatch — the sender's message type does not match " ++
