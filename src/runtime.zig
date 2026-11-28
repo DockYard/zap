@@ -19152,7 +19152,7 @@ fn renderCrashReport(domain: CrashDomain, kind: []const u8, message: []const u8,
 /// The classified-fault terminus (P0-01, CD-05 folded in): the one sink of a
 /// failed `case`/clause match (`Kernel.match_fail`), an explicit `panic` or
 /// `unreachable` (`Kernel.panic`), a nil access (`Kernel.nil_access`) and the
-/// receive kind/domain/shape faults (`regionReceiveFault`,
+/// receive kind/domain/shape faults (`regionReceiveFault`, `regionShapeFault`,
 /// `movedPayloadKindFault`, `copiedPayloadShapeFault`).
 ///
 /// In a NON-ROOT process the fault ends only that process: the report renders

@@ -178,9 +178,13 @@
 //! ## Exit and crash teardown (plan Phase 1 item 1.4 "spawn/exit/
 //! teardown" — the wholesale-free guarantee)
 //!
-//! Normal exit (entry function returns) and kill run ONE teardown path:
+//! Normal exit (entry function returns) and kill run ONE teardown path
+//! (`teardownProcess`; the step labels below are the ones its comments
+//! carry):
 //!
-//! 1. transition to `.exiting`;
+//! 1. transition to `.exiting` (after cancelling a live `receive … after`
+//!    timer and capturing the crash report, both of which need the state
+//!    the later steps destroy), and release the registered name (1b);
 //! 2. unregister the pid — the generation bump dead-letters every
 //!    outstanding copy INSTANTLY, before any resource is torn down (the
 //!    order `process.zig` documents: no lookup may resolve to a process
@@ -191,15 +195,30 @@
 //!    before unregister, so a recycled record can never be reached
 //!    through the wake stack;
 //! 4. run the drop-list destructors, LIFO (newest-first, the `defer`
-//!    ordering; `process.registerDropResource`);
-//! 5. drain the mailbox and free every envelope to its ORIGIN page
+//!    ordering; `process.registerDropResource`), then release every
+//!    reference the process holds outside its own heap: its Blob
+//!    references (4b) and RuntimeInfo snapshots (4b-ii), its
+//!    received-chunk arena (4c), a pending raise record (4d), and the
+//!    envelope held in custody (4e — reclaimed like a queued one, step
+//!    5a);
+//!    4f. reclaim the spawn argument of a process that never ran (killed
+//!    before its first quantum, or a straggler still unstarted at
+//!    shutdown) through `SpawnOptions.reclaim_unstarted_argument` — only
+//!    while the fiber is still `.ready`, the one state that means its
+//!    entry never took ownership of the argument;
+//! 5. close the mailbox to cross-core senders and wait out every send
+//!    that passed lookup before the unregister (`closeAndQuiesce`), so no
+//!    push can land behind the drain;
+//!    5a. drain the mailbox and free every envelope to its ORIGIN page
 //!    (`envelope_pool.free`) — foreign senders' envelopes go back to
 //!    their pages, reclaiming abandoned ones — after reclaiming each
 //!    payload nobody received: a moved one through its witness or hook,
 //!    a copied one through the payload seam (`reclaimUndeliveredEnvelope`;
-//!    the envelope held in custody gets the same reclaim). Both run before
-//!    the exit signals go out, so a monitor that sees `DOWN` sees every
-//!    payload sent to the dead process already freed;
+//!    the envelope held in custody got the same reclaim at 4e);
+//!    5b. propagate exit signals to links and fire `DOWN` to monitors
+//!    (`propagateExitSignals`). It runs after 4e, 4f and 5a, so a monitor
+//!    that sees `DOWN` sees every payload sent to the dead process, the
+//!    envelope it held and an unstarted spawn argument already freed;
 //! 6. abandon the process's envelope-pool handle — own pages with
 //!    still-in-flight envelopes flip to `.abandoned` and are reclaimed by
 //!    whichever receiver frees their last envelope (J3 semantics);
@@ -5231,6 +5250,12 @@ pub const Scheduler = struct {
         if (envelope.fragment.transfer != .copied) {
             envelope.fragment.reclaimUntakenMove();
         } else if (envelope.fragment.payload_pointer) |payload| {
+            // P2-J1 transport invariant, asserted on this free path exactly as
+            // the receiver's `freeReceivedEnvelope` asserts it on the other: a
+            // non-null copied payload with a null origin page is one payload-seam
+            // block. P2-J5's pool-carved fragments set `payload_origin_page` and
+            // need their own reclaim here, so one reaching this free is a bug.
+            std.debug.assert(envelope.fragment.payload_origin_page == null);
             if (scheduler.signalRuntimePtr()) |sr| {
                 if (sr.payload_seam.free) |free_payload| {
                     free_payload(sr.payload_seam.context, payload, envelope.fragment.payload_byte_length);

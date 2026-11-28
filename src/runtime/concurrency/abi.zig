@@ -67,9 +67,12 @@
 //!
 //! The ledger is exact: every block is freed by the event that consumes
 //! it (an `zap_proc_envelope_free`, a receiver teardown, a dead-lettered
-//! send undoing its block); `zap_proc_runtime_deinit` sweeps only the
-//! blocks of processes still live at deinit. The kernel test suite asserts
-//! the ledger drains to zero. The ABI contract (opaque bytes in,
+//! send undoing its block). `zap_proc_runtime_deinit` first tears every
+//! process still live at deinit down through that same teardown
+//! (`shutdownAndDeinit`), so each straggler frees its own blocks, and only
+//! then sweeps the ledger: a backstop that meets only blocks no consuming
+//! event reached, of which a correct runtime has none. The kernel test
+//! suite asserts the ledger drains to zero. The ABI contract (opaque bytes in,
 //! borrowed `{pointer,length}` view out, receiver frees via
 //! `zap_proc_envelope_free`) is unchanged by the P2-J5 replacement.
 //!
@@ -226,8 +229,9 @@ pub const ZapProcEntry = *const fn (
 /// Header of one runtime-owned heap block (message payload or spawn
 /// closure), linked into the runtime's ledger: the event that consumes a
 /// block frees it (a receive, a receiver's teardown, a process's first
-/// quantum or its teardown before one), and `zap_proc_runtime_deinit`
-/// sweeps whatever the processes still live at deinit had not consumed.
+/// quantum or its teardown before one). `zap_proc_runtime_deinit` tears
+/// the processes still live at deinit down first, so they free their own
+/// blocks, and then sweeps only what no consuming event reached.
 /// Blocks are the P2-J5 seam described in the module doc. The memory comes
 /// from the ledger's backing allocator (`message_and_process_block_allocator`
 /// in production); the header and body share one allocation.
