@@ -23,6 +23,7 @@ bench/map-instrumentation-data/fixtures/aggregate.md
 # the source and README are checked in, the binary is per-run output).
 bench/concurrency-kernel/bench
 bench/concurrency-kernel/*.o
+bench/concurrency-kernel/.kernel-bench-build/
 
 # Concurrency-copy / move benchmark build outputs (P2-J9 E6 + P6-J1 re-run;
 # sources, runners, and READMEs are checked in, builds are per-run output).

@@ -24,6 +24,15 @@
 //!   * **small mode** — a slab-backed (15-entry) map through `send_move`:
 //!     the honest degradation row. The move counters must stay at zero (the
 //!     detach declines, the send transparently copies).
+//!   * **raw mode** — the raw scalar receive cell: an `i64` ping-pong through
+//!     `send_message` (the scalar bit-copy fast path) and
+//!     `ProcessRuntime.receive_i64` (the `Process.receive_raw(i64)` expansion
+//!     target), so the per-op cost is two copied scalar sends + two raw
+//!     receives — every kernel call the raw receive makes per message
+//!     (receive-park, the transfer-kind refusal check, envelope free) is on
+//!     the measured path. Verified per run: the echo increments the value, so
+//!     the final value must equal the total round-trip count, and the move
+//!     counters must stay at zero.
 //!
 //! Per (shape, size): one unrecorded warmup pass, then `reps` timed
 //! repetitions; each repetition times ONE batch of `ops` round trips with a
@@ -266,9 +275,78 @@ fn oneRoundTrip(comptime Message: type, echo_pid: u64, value: Message, move_mode
     return back;
 }
 
+// -- the raw scalar receive cell ----------------------------------------------
+
+/// Round trips per timed repetition of the raw scalar cell (the E1
+/// kernel-bench ping-pong batch size).
+const raw_scalar_ops: usize = 100_000;
+
+/// Echo for the raw scalar cell: receive through the raw typed receive,
+/// reply with the value incremented so the root can prove every round trip
+/// went through this process.
+fn rawScalarEchoRun() void {
+    var remaining = echo_total_rounds;
+    while (remaining > 0) : (remaining -= 1) {
+        const value = zap.ProcessRuntime.receive_i64();
+        _ = zap.ProcessRuntime.send_message(root_pid_bits, value +% 1);
+    }
+}
+
+fn rawScalarRoundTrip(echo_pid: u64, value: i64) i64 {
+    _ = zap.ProcessRuntime.send_message(echo_pid, value);
+    return zap.ProcessRuntime.receive_i64();
+}
+
+fn runRawScalarRow() void {
+    const warmup_ops = raw_scalar_ops / 10;
+    echo_total_rounds = warmup_ops + repetition_count * raw_scalar_ops;
+    root_pid_bits = zap.ProcessRuntime.self_pid_bits();
+    const echo_pid = zap.ProcessRuntime.spawn_process(rawScalarEchoRun);
+
+    const move_sends_before = zap.region_move_sends_total;
+    const move_adopts_before = zap.region_move_adopts_total;
+
+    // Warmup (unrecorded).
+    var value: i64 = 0;
+    var index: usize = 0;
+    while (index < warmup_ops) : (index += 1) {
+        value = rawScalarRoundTrip(echo_pid, value);
+    }
+
+    var rep_per_op: [max_repetition_count]u64 = undefined;
+    var rep: usize = 0;
+    while (rep < repetition_count) : (rep += 1) {
+        const t0 = nowNanoseconds();
+        var op: usize = 0;
+        while (op < raw_scalar_ops) : (op += 1) {
+            value = rawScalarRoundTrip(echo_pid, value);
+        }
+        const t1 = nowNanoseconds();
+        rep_per_op[rep] = (t1 - t0) / raw_scalar_ops;
+    }
+
+    // PROOF, not assumption: the echo added one per round trip, and a scalar
+    // only ever travels as a copy.
+    if (value != @as(i64, @intCast(echo_total_rounds)))
+        @panic("move-bench: raw scalar round-trip count disagrees with the echoed value");
+    const move_sends = zap.region_move_sends_total - move_sends_before;
+    const move_adopts = zap.region_move_adopts_total - move_adopts_before;
+    if (move_sends != 0 or move_adopts != 0)
+        @panic("move-bench: raw scalar run bumped the move counters");
+    elision_sink +%= @bitCast(value);
+
+    std.mem.sort(u64, rep_per_op[0..repetition_count], {}, std.sort.asc(u64));
+    const median = rep_per_op[repetition_count / 2];
+    const minimum = rep_per_op[0];
+    std.debug.print(
+        "RESULT shape=i64 size=8B elems=1 mode=raw reps={d} ops={d} rtt_median_ns={d} rtt_min_ns={d} per_direction_median_ns={d} moved_sends={d} moved_adopts={d}\n",
+        .{ repetition_count, raw_scalar_ops, median, minimum, median / 2, move_sends, move_adopts },
+    );
+}
+
 // -- root process -----------------------------------------------------------
 
-const Mode = enum { move, copy, small, all };
+const Mode = enum { move, copy, small, raw, all };
 
 var selected_mode: Mode = .all;
 
@@ -290,6 +368,9 @@ fn benchRoot() u8 {
             .ops = 20_000,
         }, true, false);
     }
+    if (selected_mode == .raw or selected_mode == .all) {
+        runRawScalarRow();
+    }
     std.debug.print("elision_sink={d}\n", .{elision_sink});
     std.mem.doNotOptimizeAway(elision_sink);
     return 0;
@@ -300,7 +381,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = arguments.next(); // program name
     const mode_text = arguments.next() orelse "all";
     selected_mode = std.meta.stringToEnum(Mode, mode_text) orelse {
-        std.debug.print("usage: move-bench <move|copy|small|all> [reps]\n", .{});
+        std.debug.print("usage: move-bench <move|copy|small|raw|all> [reps]\n", .{});
         return error.UnknownMode;
     };
     if (arguments.next()) |reps_text| {

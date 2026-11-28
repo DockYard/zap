@@ -41,11 +41,51 @@ silently drops the aarch64 x30 asm clobber of `std.Io.fiber.contextSwitch`
 and miscompiles every optimized fiber build (E9 FORK BUG,
 `docs/concurrency-bench-results.md`).
 
+The image MUST also be built with `-fstack-check`: the kernel's spawn
+admission refuses a fiber stack in an image compiled without stack probes
+(`fiber_context.zig`, `stackCheckPolicyOfRunningImage` — the same policy
+`build.zig` sets on the production kernel), so without it every mode panics
+with "fiber admission refused".
+
 ```sh
-~/projects/zig/zig-out/bin/zig build-exe -OReleaseFast --name bench \
+~/projects/zig/zig-out/bin/zig build-exe -OReleaseFast -fstack-check --name bench \
   --dep concurrency -Mmain=bench.zig \
   -Mconcurrency=../../src/runtime/concurrency/concurrency.zig
 ```
+
+`run-kernel-bench.sh` builds and then runs the requested modes (default
+`pingpong spawn spawn-serial wake`), each preceded by `uptime`:
+
+```sh
+./run-kernel-bench.sh [mode ...]
+```
+
+The bench manager is admitted through the kernel's own
+`ManagerAdmission.withoutRelocation(.refcounted)` constructor, like the
+kernel's test managers: it declares no capability descriptors, so it is never
+relocation-admitted.
+
+## Measuring an arbitrary zap tree or commit
+
+`run-kernel-bench.sh` takes two environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ZAP_TREE` | the checkout holding the script | the zap tree whose `src/runtime/concurrency/` kernel is MEASURED |
+| `BENCH_BUILD_DIR` | `.kernel-bench-build` here | where the Zig cache and the `bench` binary go (wiped first) |
+
+The harness source (`bench.zig`) always comes from this directory, so the same
+instrument measures any commit's kernel:
+
+```sh
+mkdir -p /tmp/zap-base && git archive <base-commit> src | tar -x -C /tmp/zap-base
+ZAP_TREE=/tmp/zap-base BENCH_BUILD_DIR=/tmp/bench-base/kernel ./run-kernel-bench.sh pingpong
+BENCH_BUILD_DIR=/tmp/bench-change/kernel ./run-kernel-bench.sh pingpong
+```
+
+A kernel older than P1-PROG-03a has no `ManagerContext.admission` field; to
+measure one, drop the `.admission = …` initializer in `managerContext` (the
+only harness line that depends on it) in a scratch copy of this directory.
 
 ## Run
 
@@ -53,7 +93,7 @@ One measurement at a time, foreground; record `uptime` immediately before
 every timed invocation (ledger convention):
 
 ```sh
-uptime && ./bench <spawn|spawn-serial|spawn-lifecycle|pingpong|wake> [ops]
+uptime && ./.kernel-bench-build/bench <spawn|spawn-serial|spawn-lifecycle|pingpong|pingpong-pool|wake> [ops]
 ```
 
 Defaults: 102,400 ops for the spawn modes (400 batches of 256), 100,000

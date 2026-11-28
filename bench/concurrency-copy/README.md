@@ -83,9 +83,51 @@ sed 's/const RUNTIME_ACTIVE_MANAGER_SOURCE_DEFAULT: bool = false;/const RUNTIME_
   --dep zapruntime \
   -Mmain=bench.zig \
   --dep zap_active_manager \
+  --dep zap_atom_interner \
+  --dep zap_binary_utf8 \
   -Mzapruntime=.copy-bench-build/runtime_bound.zig \
-  -Mzap_active_manager=../../src/memory/arc/manager.zig
+  -Mzap_active_manager=../../src/memory/arc/manager.zig \
+  -Mzap_atom_interner=../../src/runtime/atom_interner.zig \
+  -Mzap_binary_utf8=../../src/runtime/binary_utf8.zig \
+  -femit-bin=.copy-bench-build/bench
 ```
+
+The runtime imports the atom interner and the UTF-8 validator as sibling
+modules (`zap_atom_interner`, `zap_binary_utf8`), which the compiler
+registers for every user binary; every bench here registers them the same
+way. `bench` and `string-blob-bench` run no fibers and need no stack probes;
+`move-bench` runs the real kernel's processes on fibers, so it is built with
+`-fstack-check` — the kernel's spawn admission refuses a fiber in an image
+compiled without stack probes (`fiber_context.zig`,
+`stackCheckPolicyOfRunningImage`).
+
+## Measuring an arbitrary zap tree or commit
+
+Every runner takes two environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ZAP_TREE` | the checkout holding the script | the zap tree whose `src/` runtime (and kernel, ARC manager, blob domain) is MEASURED |
+| `BENCH_BUILD_DIR` | `.copy-bench-build`, `.move-bench-build`, `.string-blob-bench-build` here | where the rewritten runtime copy, the Zig cache and the binary go (wiped first) |
+
+The harness source (`bench.zig`, `move-bench.zig`, `string-blob-bench.zig`)
+always comes from the script's own directory, so one harness — the measuring
+instrument — measures any commit's runtime unchanged. To compare two commits,
+extract the older commit's `src/` and point `ZAP_TREE` at it, building each
+variant into its own `BENCH_BUILD_DIR`:
+
+```sh
+mkdir -p /tmp/zap-base && git archive <base-commit> src | tar -x -C /tmp/zap-base
+ZAP_TREE=/tmp/zap-base BENCH_BUILD_DIR=/tmp/bench-base/move ./run-move-bench.sh all 1
+BENCH_BUILD_DIR=/tmp/bench-change/move ./run-move-bench.sh all 1
+# then interleave the two binaries for paired samples:
+ZAP_SCHED_CORES=1 /tmp/bench-base/move/move-bench all 7
+ZAP_SCHED_CORES=1 /tmp/bench-change/move/move-bench all 7
+```
+
+The runner's marker rewrites fail loudly if the measured tree's
+`src/runtime.zig` no longer carries a marker, rather than measuring an
+unrewritten runtime.
 
 ## The P6-J1 move bench (`move-bench.zig`)
 
@@ -103,8 +145,20 @@ discipline). Results: `docs/concurrency-bench-results.md` § E6, "P6-J1
 Map-move re-run".
 
 ```sh
-./run-move-bench.sh [move|copy|small|all] [reps]
+./run-move-bench.sh [move|copy|small|raw|all] [reps]
 ```
+
+The `raw` mode is the **raw scalar receive cell**: an `i64` ping-pong through
+`ProcessRuntime.send_message` (the scalar bit-copy fast path) and
+`ProcessRuntime.receive_i64` (the `Process.receive_raw(i64)` expansion
+target), 100,000 round trips per repetition. Its `RESULT` line is
+`shape=i64 size=8B mode=raw` with the same `rtt_median_ns`/`rtt_min_ns`
+fields as the other rows. It is the copy-path control for per-envelope and
+per-receive kernel costs: the payload is 8 bytes, so any fixed per-message
+cost (envelope size, an extra kernel call on the receive path) is most of
+what it measures. The echo increments the value, and the run panics unless
+the final value equals the round-trip count and the move counters stay at
+zero.
 
 ## Run
 
@@ -119,7 +173,7 @@ modes with uptime stamps:
 Or individually:
 
 ```sh
-uptime && ./bench <list|map|string|clock|all> [reps]
+uptime && ./.copy-bench-build/bench <list|map|string|clock|all> [reps]
 ```
 
 Defaults: 7 repetitions (≥5 per the ledger; the per-rep median buffer is fixed

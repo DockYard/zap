@@ -116,8 +116,12 @@ const BenchManager = struct {
     arena: std.heap.ArenaAllocator,
     live_heap_bytes: usize = 0,
 
+    /// Like the kernel's own test managers, the bench manager has no
+    /// capability descriptors, so it is admitted through the kernel's
+    /// `ManagerAdmission.withoutRelocation` constructor (never
+    /// relocation-admitted; every move to or from it copies).
     fn managerContext(manager: *BenchManager) process_module.ManagerContext {
-        return .{ .manager_state = manager, .vtable = &vtable };
+        return .{ .manager_state = manager, .vtable = &vtable, .admission = .withoutRelocation(.refcounted) };
     }
 
     const vtable = process_module.ManagerVTable{
