@@ -8052,8 +8052,11 @@ fn compileFailureDisposition(err: anyerror, diagnostics_rendered: bool) CompileF
 /// a structured `domain=ice` diagnostic and the process exits — instead of a
 /// bare `error: OutOfMemory` + Zig stack trace escaping `main`, or (worse) a
 /// silent exit (Phase 4.b: "nothing internal ever reaches the user as a bare
-/// string"). A failure that DID reach the user propagates unchanged. `ice_code`
-/// is the stable `Z9xxx` band code identifying the call site.
+/// string"). A failure that DID reach the user exits with status 1 and adds
+/// nothing, exactly as a reported front-end failure does inside
+/// `compileAndLink`: returned instead, it would escape `main` as Zig's own
+/// `error: <Name>` line plus an error-return trace. `ice_code` is the stable
+/// `Z9xxx` band code identifying the call site.
 ///
 /// This is the single boundary that emits the last-resort report. Inner failure
 /// sites record what they know (see `failure_attribution`) and return the error;
@@ -8070,7 +8073,7 @@ fn compileAndLinkOrIce(
     return compileAndLink(allocator, alloc, inputs, &failure_attribution) catch |err| {
         const rendered = zap.diagnostics.renderedFlushCount() > rendered_before;
         switch (compileFailureDisposition(err, rendered)) {
-            .already_reported => return err,
+            .already_reported => std.process.exit(1),
             .internal_compiler_error => {
                 try compiler.emitIceFromError(
                     alloc,
