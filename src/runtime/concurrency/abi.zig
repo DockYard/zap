@@ -622,7 +622,7 @@ fn mintRelocationAdmission(core: *const ZapMemoryManagerCoreV1, context: *anyopa
     const refcount = discoverCapabilityVtable(ZapRefcountCapabilityV1, core, context, REFC_TAG) orelse return null;
     const relocation = discoverCapabilityVtable(ZapRelocationCapabilityV1, core, context, RLOC_TAG) orelse return null;
     const domain = relocation.domain;
-    if (domain.high == 0 and domain.low == 0) return null;
+    if (domain.isZero()) return null;
     return .{ .domain = domain, .free_detached_region = refcount.free_detached_region };
 }
 

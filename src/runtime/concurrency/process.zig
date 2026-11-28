@@ -349,7 +349,7 @@ pub const ManagerAdmission = struct {
 /// including another zero domain (I6). Used by the authoritative enqueue and
 /// the receive-side begin-adopt.
 pub fn relocationAdmissible(witness_domain: mailbox_module.RelocationDomainId, receiver: ManagerAdmission) bool {
-    if (witness_domain.high == 0 and witness_domain.low == 0) return false;
+    if (witness_domain.isZero()) return false;
     const receiver_relocation = receiver.relocation orelse return false;
     return receiver_relocation.domain.high == witness_domain.high and
         receiver_relocation.domain.low == witness_domain.low;

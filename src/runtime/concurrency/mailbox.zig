@@ -238,6 +238,12 @@ pub const Fragment = struct {
 pub const RelocationDomainId = extern struct {
     high: u64,
     low: u64,
+
+    /// Whether this is the reserved all-zero id ("not relocation-admitted"),
+    /// which never matches anything (I6).
+    pub fn isZero(domain: RelocationDomainId) bool {
+        return domain.high == 0 and domain.low == 0;
+    }
 };
 
 /// A manager's static, context-free reclaim function for a detached region

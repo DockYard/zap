@@ -4418,6 +4418,29 @@ const ZapConcurrencyKernel = struct {
         witness_domain: AbiV1.ZapRelocationDomainIdV1,
         receiver_domain: AbiV1.ZapRelocationDomainIdV1,
     };
+    // The kernel writes this view through a pointer, so the mirror must stay
+    // layout-identical to `ZapRegionAdoptView`: the root pointer, then the two
+    // 16-byte domain ids at the domain id's natural alignment — 40 bytes with
+    // offsets 0, 8 and 24 on a 64-bit target. Both `@sizeOf` and each
+    // `@offsetOf` are checked, so a reordered or retyped field fails here.
+    comptime {
+        const domain_offset = std.mem.alignForward(usize, @sizeOf(?[*]const u8), @alignOf(AbiV1.ZapRelocationDomainIdV1));
+        if (@offsetOf(RegionAdoptView, "root") != 0) @compileError(
+            "RegionAdoptView.root must sit at offset 0 (kernel ZapRegionAdoptView layout)",
+        );
+        if (@offsetOf(RegionAdoptView, "witness_domain") != domain_offset) @compileError(
+            "RegionAdoptView.witness_domain must follow the root at the domain id's alignment (offset 8 on 64-bit)",
+        );
+        if (@offsetOf(RegionAdoptView, "receiver_domain") != domain_offset + @sizeOf(AbiV1.ZapRelocationDomainIdV1)) @compileError(
+            "RegionAdoptView.receiver_domain must follow witness_domain (offset 24 on 64-bit)",
+        );
+        if (@sizeOf(RegionAdoptView) != domain_offset + 2 * @sizeOf(AbiV1.ZapRelocationDomainIdV1)) @compileError(
+            "RegionAdoptView must be the root plus two 16-byte domain ids (40 bytes on 64-bit)",
+        );
+        if (@sizeOf(AbiV1.ZapRelocationDomainIdV1) != 16) @compileError(
+            "RegionAdoptView: ZapRelocationDomainIdV1 must be 16 bytes",
+        );
+    }
     /// `zap_proc_envelope_transfer_kind` results (kernel `ZapEnvelopeTransfer`).
     pub const envelope_transfer_copied: u8 = 0;
     pub const envelope_transfer_region: u8 = 1;
@@ -7011,20 +7034,22 @@ pub const ProcessRuntime = struct {
         };
     }
 
-    /// Send `message` to `target_pid_bits` by MOVE — the same-model O(1)
-    /// region-move send (plan item 6.1, P3-J5). CONSUMES `message` (the
+    /// Send `message` to `target_pid_bits` by MOVE — the O(1) region-move send
+    /// (plan item 6.1, P3-J5). CONSUMES `message` (the
     /// `Process.send_move` surface passes it by a consuming convention, so a use
     /// after this call is a use-after-move compile error). Returns `true` on
     /// delivery, `false` on dead-letter (Erlang semantics).
     ///
     /// The move is attempted only for the value shape it is SOUND for — a flat
-    /// `List(scalar)` whose backing is a single relocatable (large/page-backed)
-    /// cell — sent to a SAME-MODEL (refcounted) receiver, with the value proven
+    /// `List(scalar)` or `Map(scalar, scalar)` whose backing is a single
+    /// relocatable (large/page-backed) cell — sent to a receiver admitted to
+    /// the sender's relocation domain, with the value proven
     /// uniquely owned (rc == 1, the runtime gate paired with the compile-time
     /// region-closure verifier). When eligible, the sender DETACHES the cell from
     /// its own heap and transports it by pointer with ZERO byte copy; the
     /// receiver adopts it (see `receiveMessage`). Every other case — a non-flat
-    /// or `Map`/`String` payload, a cross-model receiver, an aliased or
+    /// or `String` payload, a receiver not admitted to the sender's relocation
+    /// domain, an aliased or
     /// slab-backed cell — transparently DEGRADES to the deep-copy send (the
     /// honest R4 fallback), still consuming the argument.
     pub fn send_message_moved(target_pid_bits: u64, message: anytype) bool {
@@ -7089,7 +7114,8 @@ pub const ProcessRuntime = struct {
 
         // Move-eligible shapes: a flat List(scalar) (P3-J5) or a flat
         // Map(scalar, scalar) (P6-J1, plan item 6.1a) whose backing is
-        // relocatable, sent to a same-model receiver, uniquely owned. Only
+        // relocatable, sent to a receiver admitted to the sender's relocation
+        // domain (the region publish decides), uniquely owned. Only
         // reached when the sender itself is refcounted (`refcount_v1_active`).
         // An iteration-cursor cell aliased as its container type is a SMALL
         // fixed struct that BORROWS its source cell — structurally excluded
@@ -11014,8 +11040,9 @@ pub const ArcRuntime = struct {
     }
 
     /// Detach a container buffer from the CURRENT (sender) process's heap so a
-    /// same-model receiver can adopt it without copying — the sender side of the
-    /// same-model O(1) region-move send (plan item 6.1, P3-J5). Returns `true`
+    /// receiver admitted to the sender's relocation domain can adopt it without
+    /// copying — the sender side of the O(1) region-move send (plan item 6.1,
+    /// P3-J5). Returns `true`
     /// when the buffer is RELOCATABLE (a standalone large/page-backed block now
     /// orphaned, owned by neither heap — safe to transport by pointer and hand
     /// to `adoptRegion`) and `false` when it is slab-interleaved and the send

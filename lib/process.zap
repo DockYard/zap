@@ -426,7 +426,9 @@ pub struct Process {
     as an `i64`. Tokens cover the fixed scalar transport (`i64`, `u64`,
     `f64`, `Bool`, `Atom`). RAW primitive — the type is trusted, not
     checked (struct doc); a payload whose size does not match the token
-    aborts the program. RICH messages (`String`, `List`/`Map`, structs)
+    aborts the program, and so does a moved payload (a `Blob`, a
+    `Socket`, or a `send_move`d container) whatever its size, because a
+    scalar only ever travels as a copy. RICH messages (`String`, `List`/`Map`, structs)
     are received through the `receive`/`after` LANGUAGE CONSTRUCT — the
     checked surface — which decodes any sendable message type through
     the deep-copy walker and dispatches by pattern (`receive <t> {

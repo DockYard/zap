@@ -1049,7 +1049,7 @@ If a manager does not declare `REFCOUNT_V1`, the compiler statically elides ever
 
 ### 8.6 The v1.2 relocate extension (`detach_region` / `adopt_region` / `free_detached_region`)
 
-The three slots appended at `desc.size = 72` implement the **same-model O(1) region-move send** (concurrency P3-J5). When a process sends a message to a same-model peer, the runtime may relocate a large, uniquely-owned container buffer between the two per-process heaps by re-parenting it, instead of deep-copying it through the cross-model walker (10.6). This is the mechanism behind `Process.send_move`.
+The three slots appended at `desc.size = 72` implement the **O(1) region-move send** (concurrency P3-J5). When a process sends a message to a receiver admitted to the sender's relocation domain (see **Relocation domain** below), the runtime may relocate a large, uniquely-owned container buffer between the two per-process heaps by re-parenting it, instead of deep-copying it through the cross-model walker (10.6). This is the mechanism behind `Process.send_move`.
 
 Applicability. A buffer is relocatable only when it is a **standalone, page-backed block** — a `core.allocate` allocation large enough (`> 4096 B` under the first-party ARC/ORC slab geometry) to be an independent `page_allocator`/`mmap` region tracked purely by intrusive membership in the owning context's large-block list. A **slab-interleaved** buffer (`≤ 4096 B`, sharing a 64-KiB slab with unrelated cells) cannot be re-parented per-cell; for such buffers `detach_region` returns `false` and the caller copies instead. The move is therefore an *optimization for large payloads*; small payloads transparently degrade to copy and still deliver.
 
@@ -1061,7 +1061,7 @@ The slot contracts:
 - **`adopt_region(ctx, object, size, alignment) -> void`** — Relink a detached buffer into `ctx` so `ctx`'s teardown and the buffer's eventual free reclaim it. Called on the receiver's heap after a successful `detach_region` on the sender's. O(1): a single relink. The refcount is untouched.
 - **`free_detached_region(object) -> void`** — Reclaim a detached-but-never-adopted buffer: an **undelivered move** (dead-lettered because the target exited, or still sitting in a mailbox drained at receiver teardown). Deliberately **context-free** — it takes no `ctx` and performs no tracking-list surgery, recovering the size/alignment from the block header itself — so it is safe to call from any thread that holds no process quantum. This is the leak-safety valve: every detached block is eventually either adopted or freed here.
 
-Both endpoints of a move MUST advertise `desc.size >= 72`. A same-model pair where either side is only v1.1 (`desc.size = 48`) has no relocate slots to call, so the runtime uses the copy send for that traffic. Cross-model traffic (different reclamation models) is ALWAYS a copy regardless of `desc.size` (10.6); the relocate path is same-model only.
+Both endpoints of a move MUST advertise `desc.size >= 72`. A pair where either side is only v1.1 (`desc.size = 48`) has no relocate slots to call and is never relocation-admitted, so the runtime uses the copy send for that traffic. A receiver that is not admitted to the sender's relocation domain ALWAYS gets a copy regardless of `desc.size` — this includes every receiver under a different reclamation model (10.6), but sharing a reclamation model is not enough either; the relocate path runs only for a receiver admitted to the sender's relocation domain.
 
 **Relocation domain.** The relocate slots alone do not make two managers' regions interchangeable: `adopt_region` and `free_detached_region` read the block format the DETACHING manager wrote. "Refcounted" is therefore never a stand-in for "same region format". A region moves only between two processes whose managers attest the **same relocation domain** through the descriptor-only `RLOC` capability (section 8.9); every other receiver gets an identical copy. Concretely, a process is **relocation-admitted** only when its manager declares `REFCOUNT_V1`, advertises a REFC descriptor with `version == 1` and `desc.size >= 72`, and answers `RLOC` with `version == 1`, `size >= 16`, and a non-zero domain. The concurrency kernel mints this fact once per spawn (section 10.5) and records the manager's `free_detached_region` with it: an orphan is reclaimed by the **detaching** manager's context-free free function, never by whichever manager happens to own the binary's manifest. A v1.2 manager that does not attest `RLOC` keeps working; every move to or from its processes copies.
 
@@ -1784,23 +1784,31 @@ manager's static, context-free free function, an orphan is reclaimed correctly
 after the sender has exited, from any thread, and never by the binary's
 manifest manager or the receiver's manager.
 
-**The five steps.** Exactly one of "adopt and commit" or "reclaim" happens for
+**The four steps.** Exactly one of "adopt and commit" or "reclaim" happens for
 every region.
 
-1. **Prepare** — `zap_proc_region_move_admissible(process, target)`: the target
-   is resolved generation-checked under pin and its admission compared with the
-   sender's. Advisory: a "no" sends a copy instead.
-2. **Detach** — the sender's manager runs `detach_region` on the sender's own
+1. **Detach** — once the runtime has proven the container uniquely owned
+   (`rc == 1`), the sender's manager runs `detach_region` on the sender's own
    context. Only the sender can undo it (by re-adopting into its own heap).
-3. **Publish** — `zap_proc_send_region(process, target, root, len)`: under pin,
-   after the liveness check, the kernel refuses the enqueue with
-   `relocation_domain_mismatch` (status 3) unless the target's admitted domain
-   equals the witness domain; nothing is allocated on refusal. The domain is
-   immutable per pid generation and generations are never reissued, so this
-   check cannot race. On `relocation_domain_mismatch` the sender re-adopts and
-   sends a copy (the `Process.send_move` contract); on `dead_lettered` or
-   out-of-memory it re-adopts and releases.
-4. **Receive** — `zap_proc_envelope_begin_region_adopt(process, envelope, &view)`
+   There is no admissibility query before the detach: the publish is the one
+   authority, it allocates nothing when it refuses, and a refusal costs the
+   sender one constant-time re-adopt into its own heap. A separate query would
+   resolve the target a second time, so a send to a dead pid would count two
+   dead letters and fire the dead-letter hook twice.
+2. **Publish** — `zap_proc_send_region(process, target, root, len)`: a sender
+   that is not relocation-admitted is refused with `relocation_domain_mismatch`
+   (status 3) without resolving the target. Otherwise the target is resolved
+   once, generation-checked under pin, and after the liveness check the kernel
+   refuses the enqueue with `relocation_domain_mismatch` unless the target's
+   admitted domain equals the witness domain; nothing is allocated on refusal.
+   The domain is immutable per pid generation and generations are never
+   reissued, so this check cannot race. On `relocation_domain_mismatch` the
+   sender re-adopts and sends a copy (rollback-then-copy, the
+   `Process.send_move` contract); on `dead_lettered` or out-of-memory it
+   re-adopts and releases. A dead-lettered publish is one dead letter — one
+   count, one hook call — and is forwarded to the dead-letter sink exactly like
+   a copy send's (so is a dead-lettered flight publish).
+3. **Receive** — `zap_proc_envelope_begin_region_adopt(process, envelope, &view)`
    refuses a non-region fragment (`not_a_region`) or a witness from another
    domain (`relocation_domain_mismatch`, with both domain ids in the view) and
    in both cases KEEPS the reclaim obligation. On `ready` the runtime validates
@@ -1810,11 +1818,23 @@ every region.
    manager runs `adopt_region` on the receiver's own context, then
    `zap_proc_envelope_commit_region_adopt(envelope)` clears the witness. No
    safepoint may fall between adopt and commit.
-5. **Abort** — any refusal or validation failure is a located fault. Interim
-   (before process-local faults, P0-01): a whole-image panic whose message names
-   the receive type and, for a domain refusal, both domain ids, with the
-   runtime's symbolized trace to the receive site. Either way the envelope free
-   still reclaims through the witness.
+4. **Abort** — any refusal or validation failure is a located fault, raised
+   before anything is adopted, so the reclaim obligation is still on the
+   envelope. Interim (before process-local faults, P0-01): a whole-image panic
+   whose message names the receive type and, for a domain refusal, both domain
+   ids, with the runtime's symbolized trace to the receive site. Nothing is
+   reclaimed on this path, because the image ends: the receive frees its
+   envelope in a `defer`, which a panic skips, and the envelope has already left
+   the mailbox, so no teardown drain sees it either.
+
+**Duty for P0-01 (process-local faults).** Once a fault ends only the faulting
+process, the image no longer ends with it, and the envelope a faulting receive
+holds would leak its region or flight. The P0-01 fault path MUST therefore
+reclaim that envelope: either free it with `zap_proc_envelope_free` (which runs
+the witness reclaim for a region and the flight's hook for a flight), or park it
+on the PCB so the process teardown drain reclaims it. This covers every receive
+that holds an envelope while it can fault: the `receive` construct's decode, the
+correlated reply decode, and the raw scalar receive (`Process.receive_raw`).
 
 **What reaches a receive, and what is defense in depth.** A program can still
 send a payload of the wrong KIND to a receive (for example a `Blob`
@@ -1822,8 +1842,14 @@ send a payload of the wrong KIND to a receive (for example a `Blob`
 transfer kind routes it to a located fault at the receive line — "got a moved
 Blob/Socket FLIGHT for a `[i64]` receive ... nothing was adopted" — and it is
 never handed to a manager as a region. The relocation proof's S6 case pins that
-end to end. The receive-side DOMAIN refusal, by contrast, is unreachable by
-construction once step 3 exists: a region from another domain is refused at
+end to end. The raw scalar receive (`Process.receive_raw`) refuses every payload
+that did not travel as a copy with the same located kind fault, even when the
+moved payload's byte length matches the scalar (relocation proof S7: an 8-byte
+Blob at a `Process.receive_raw(u64)`). The rollback-then-copy branch of step 2 is
+reachable too: it runs whenever a large, uniquely-owned container is
+`send_move`d to a receiver outside the sender's domain (relocation proof S1, S2
+and S5). The receive-side DOMAIN refusal, by contrast, is unreachable by
+construction once step 2 exists: a region from another domain is refused at
 the enqueue (and copied), and both the witness and the receiver's admission
 are immutable per pid generation, so no kernel path can put one in front of a
 receive. It stays as defense in depth, covered by the kernel cell K6 (the
@@ -1836,6 +1862,26 @@ Flights are taken with `zap_proc_envelope_take_flight(envelope)`, which hands
 out a flight and refuses (returns null, obligation intact) anything else, so a
 region can never be mistaken for a Blob, String or Socket reference, and a
 flight can never reach `adopt_region`.
+
+**Known gap, owned by P0-02: a Blob flight and a Socket flight are not told
+apart.** `Transfer.flight` records that a payload is a flight, not which
+resource it carries, and `zap_proc_envelope_take_flight` hands any flight to any
+flight arm. A program reaches this from safe Zap through a `Pid.of` re-typed
+pid:
+
+- a `Socket` `send_move`d to a `receive Blob` reaches `zap_blob_adopt`, which
+  treats the bytes in front of the socket's 8-byte ledger cell as a
+  `BlobHeader`, and the socket's reclaim obligation is dropped;
+- a `Blob` `send_move`d to a `receive Socket` reaches `zap_socket_adopt`, which
+  reads the Blob's bytes as socket handle bits, runs the socket-domain close on
+  them, frees the Blob payload through the payload ledger, and only then panics.
+
+Both shapes are memory-unsafe. P0-02 closes the gap by recording the resource
+kind in `Transfer.flight` and making the take kind-specific: a Blob take refuses
+a Socket flight and a Socket take refuses a Blob flight, each with the
+obligation intact and a located kind fault at the receive. No test drives
+either shape today, because running one corrupts the heap of the process that
+runs it.
 
 **Invariants.** I1: a region is linked into at most one heap at any time.
 I2: only the binding's admission produces domain claims. I3: the reclaim
