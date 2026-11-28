@@ -495,7 +495,12 @@ pub fn compilerIdentityDigestForPath(
 pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationInputs) !InvocationIdentity {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const identity_magic: u32 = 0x5a_49_44_32; // "ZID2"
-    // v7 (P1-02-A): symbol mangling and struct prefixes became
+    // v8 (module naming): every native module — a struct's type and
+    // functions, a vtable, a vtable instance, a specialization — is named by
+    // one injective encoding (`ast.nativeModuleName`: `_` doubles, `.`
+    // stays), raises-row keys use the packed struct prefix, and composed
+    // type names keep their leaves' dots; every artifact keyed by the
+    // dot-flattened module names is retired. v7 (P1-02-A): symbol mangling and struct prefixes became
     // injective end to end (identifier `_` escapes to `__`, so `a+` and
     // `a_plus` and struct `S__a` fn `b` vs struct `S` fn `a_b` never
     // share a native symbol) — every artifact with the pre-escape
@@ -504,7 +509,7 @@ pub fn hashInvocationIdentity(allocator: std.mem.Allocator, inputs: InvocationIn
     // v5 (P0-08): the synthetic-source boundary was removed. v4
     // (P2-R1/D6) folded the `-Ddebug-info=` and `-Dframe-pointers=`
     // tags; v3 (P2-J1) added the `-Druntime-concurrency=` tri-state.
-    const identity_version: u16 = 7;
+    const identity_version: u16 = 8;
     hashBytes(&hasher, std.mem.asBytes(&identity_magic));
     hashBytes(&hasher, std.mem.asBytes(&identity_version));
     hashBytes(&hasher, inputs.build_source);

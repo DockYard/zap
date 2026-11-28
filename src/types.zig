@@ -814,43 +814,28 @@ pub const TypeStore = struct {
     }
 
     /// Phase 3.b — the canonical `inferred_raises` key for a function
-    /// identified by its owning struct prefix (null for a top-level
-    /// function), method name, and arity: the stable string
-    /// `"<Struct>.<method>/<arity>"` (or `"<method>/<arity>"` when no
+    /// identified by its owning struct's packed symbol prefix
+    /// (`ast.StructName.symbolPrefix`: `Zap.ListTest`, `Foo__Bar`; null for
+    /// a top-level function), method name, and arity: the stable string
+    /// `"<prefix>.<method>/<arity>"` (or `"<method>/<arity>"` when no
     /// struct). Interned to a `StringId`. SINGLE source of truth for the
     /// key format so the type checker (which stores the row) and the IR
-    /// backend (which queries it) cannot drift. Returns `OutOfMemory` when
-    /// key text formatting or interning fails.
+    /// backend (which queries it) cannot drift; every producer and
+    /// consumer passes the packed prefix, the one struct-name encoding, so
+    /// `Foo.Bar` and `Foo_Bar` never share a key. Returns `OutOfMemory`
+    /// when key text formatting or interning fails.
     pub fn raisesRowKeyString(
         self: *const TypeStore,
         struct_prefix: ?[]const u8,
         method_name: []const u8,
         arity: u32,
     ) !ast.StringId {
-        // Canonicalize the struct-prefix separator so producer and consumer
-        // land on ONE key. The prefix reaches this function spelled two ways
-        // depending on the caller: the type checker walks scope-graph struct
-        // names and DOT-joins nested parts (`Zap.ListTest`), while the IR
-        // backend derives its query prefix via `structNameToPrefix`, which
-        // UNDERSCORE-joins them (`Zap_ListTest`) so the result is a legal Zig
-        // identifier. Both spellings MUST map to the same `inferred_raises`
-        // key — otherwise the type checker's stored/fixpoint-flipped row is
-        // invisible to the codegen ABI query for any nested (dotted) struct,
-        // which silently drops the `error{ZapRaise}!T` return and turns a
-        // caught cross-function `raise` into an `expected T, found
-        // error{ZapRaise}` compile error (single-part stdlib structs like
-        // `List` have no separator, so they were unaffected and the mismatch
-        // stayed latent until nested test structs exercised it). Normalize to
-        // the underscore form — the codegen identity, which cannot change
-        // because it must be a Zig identifier — so both callers converge.
-        // Method names never contain `.`, so the prefix/method boundary `.`
-        // stays an unambiguous separator.
-        const key_text = if (struct_prefix) |prefix| blk: {
-            const normalized_prefix = try self.allocator.alloc(u8, prefix.len);
-            defer self.allocator.free(normalized_prefix);
-            for (prefix, 0..) |ch, i| normalized_prefix[i] = if (ch == '.') '_' else ch;
-            break :blk try std.fmt.allocPrint(self.allocator, "{s}.{s}/{d}", .{ normalized_prefix, method_name, arity });
-        } else try std.fmt.allocPrint(self.allocator, "{s}/{d}", .{ method_name, arity });
+        // Method names never contain `.`, so the prefix/method boundary
+        // `.` (the last `.` before the `/`) stays an unambiguous separator.
+        const key_text = if (struct_prefix) |prefix|
+            try std.fmt.allocPrint(self.allocator, "{s}.{s}/{d}", .{ prefix, method_name, arity })
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}/{d}", .{ method_name, arity });
         defer self.allocator.free(key_text);
         const interner_mut: *ast.StringInterner = @constCast(self.interner);
         return try interner_mut.intern(key_text);
@@ -2476,16 +2461,6 @@ const TypeMangleBudget = struct {
 /// exhaustion. Every current `Type` tag has an explicit component
 /// spelling; new tags must be added here rather than silently falling
 /// back to a placeholder.
-/// Append `name` with every `.` replaced by `_` — the single rule that
-/// makes a (possibly dotted) nominal type name identifier-safe inside a
-/// mangled/composed name. Kept textually identical to the leaf rule in
-/// `ir.mangledNameForArgZigType` so the two manglers can never drift.
-fn appendDotSanitized(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), name: []const u8) !void {
-    for (name) |ch| {
-        try buf.append(allocator, if (ch == '.') '_' else ch);
-    }
-}
-
 pub fn typeIdMangledName(
     allocator: std.mem.Allocator,
     store: *const TypeStore,
@@ -2605,15 +2580,17 @@ fn appendTypeIdMangledName(
         },
         .unknown => try buf.appendSlice(allocator, "Any"),
         .error_type => try buf.appendSlice(allocator, "Error"),
-        // Nominal names may be DOTTED (the lib namespacing convention:
-        // `Socket.Error`, `Stream.Transform`); a mangled name is a Zig
-        // identifier / generated-module component, so the dots become
-        // underscores HERE, at the leaf, keeping every composed name
-        // (`Result_String_Socket_Error`) identifier-safe and consistent
-        // with `ir.mangledNameForArgZigType`'s identical leaf rule.
-        .struct_type => |st| try appendDotSanitized(allocator, buf, @constCast(store).interner.get(st.name)),
-        .tagged_union => |tu| try appendDotSanitized(allocator, buf, @constCast(store).interner.get(tu.name)),
-        .opaque_type => |ot| try appendDotSanitized(allocator, buf, @constCast(store).interner.get(ot.name)),
+        // A nominal leaf is the type's name as written, dots kept (the
+        // lib namespacing convention: `Socket.Error`,
+        // `Stream.Transform`), the same leaf rule as
+        // `ir.mangledNameForArgZigType`. A composed name
+        // (`Result_String_Socket.Error`) becomes a module name only
+        // through `ast.nativeModuleName`, so its dots need not be
+        // identifier-safe; flattening them made `Option(Foo.Bar)` and
+        // `Option(Foo_Bar)` one name.
+        .struct_type => |st| try buf.appendSlice(allocator, @constCast(store).interner.get(st.name)),
+        .tagged_union => |tu| try buf.appendSlice(allocator, @constCast(store).interner.get(tu.name)),
+        .opaque_type => |ot| try buf.appendSlice(allocator, @constCast(store).interner.get(ot.name)),
         // A protocol existential mangles to the protocol's bare name —
         // so `Option(Error)` joins to `Option_Error`, matching the
         // per-instantiation TypeDef the IR emits for it (Phase 1.2.5.b).
@@ -2631,7 +2608,7 @@ fn appendTypeIdMangledName(
         .protocol_constraint => |pc| blk: {
             const proto_name = @constCast(store).interner.get(pc.protocol_name);
             if (pc.type_params.len == 0) {
-                try appendDotSanitized(allocator, buf, proto_name);
+                try buf.appendSlice(allocator, proto_name);
                 break :blk;
             }
             try buf.appendSlice(allocator, proto_name);
@@ -9553,9 +9530,9 @@ pub const TypeChecker = struct {
         var scope_cursor: ?scope_mod.ScopeId = family.scope_id;
         while (scope_cursor) |sid| {
             if (self.graph.findStructByScope(sid)) |entry| {
-                const joined = try entry.name.joinedWith(self.allocator, self.interner, ".");
-                struct_prefix_buf = joined;
-                struct_prefix = joined;
+                const packed_prefix = try entry.name.symbolPrefix(self.allocator, self.interner);
+                struct_prefix_buf = packed_prefix;
+                struct_prefix = packed_prefix;
                 break;
             }
             // A method declared in a top-level `impl P for T` (the synthesized
@@ -9567,9 +9544,9 @@ pub const TypeChecker = struct {
             // here so producer (this key) and consumer (`functionRaises`,
             // queried with `current_struct_prefix`) agree.
             if (self.graph.findImplByScope(sid)) |impl_entry| {
-                const joined = try impl_entry.target_type.joinedWith(self.allocator, self.interner, ".");
-                struct_prefix_buf = joined;
-                struct_prefix = joined;
+                const packed_prefix = try impl_entry.target_type.symbolPrefix(self.allocator, self.interner);
+                struct_prefix_buf = packed_prefix;
+                struct_prefix = packed_prefix;
                 break;
             }
             scope_cursor = self.graph.getScope(sid).parent;
@@ -11551,8 +11528,10 @@ pub const TypeChecker = struct {
     /// `"<struct>.call/2"` — the same key the IR backend reads. Returns null
     /// when the struct has no recorded row (a pure closure).
     fn closureStructCallRaisesRow(self: *const TypeChecker, struct_name_id: ast.StringId) !?[]const TypeId {
-        const struct_text = self.interner.get(struct_name_id);
-        const key = try self.store.raisesRowKeyString(struct_text, "call", 2);
+        const struct_name = ast.StructName{ .parts = &.{struct_name_id}, .span = .{ .start = 0, .end = 0 } };
+        const struct_prefix = try struct_name.symbolPrefix(self.allocator, self.interner);
+        defer self.allocator.free(struct_prefix);
+        const key = try self.store.raisesRowKeyString(struct_prefix, "call", 2);
         return self.store.inferred_raises.get(key);
     }
 
@@ -26099,6 +26078,53 @@ test "storeRaisesRow propagates OOM from raises-row key formatting" {
         error.OutOfMemory,
         checker.storeRaisesRow(found.decl, &found.decl.clauses[0], &.{alpha}),
     );
+}
+
+test "module-naming: a raises row is keyed by its struct's packed symbol prefix" {
+    // The type checker stored a row under the struct's dotted name and the
+    // key folded every `.` into `_`, while the IR backend queries with the
+    // struct's packed symbol prefix (`Foo__Bar` for `Foo_Bar`). So the IR
+    // never found an underscored struct's row, and `Foo.Bar` and `Foo_Bar`
+    // shared one key: `Foo.Bar.classify/1` reported `Foo_Bar`'s raise.
+    const source =
+        \\pub struct AlphaError {}
+        \\pub struct Foo_Bar {
+        \\  pub fn classify(n :: i64) -> i64 { n }
+        \\}
+        \\pub struct Foo.Bar {
+        \\  pub fn classify(n :: i64) -> i64 { n }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc, source);
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    defer collector.deinit();
+    try collector.collectProgram(&program);
+
+    var checker = try TypeChecker.init(alloc, parser.interner, &collector.graph);
+    defer checker.deinit();
+    try checker.checkProgram(&program);
+
+    const alpha = resolveErrorTypeByName(&collector.graph, parser.interner, "AlphaError").?;
+
+    var classify_decls: std.ArrayListUnmanaged(*const ast.FunctionDecl) = .empty;
+    defer classify_decls.deinit(alloc);
+    const owner = (try collectStructFunctions(parser.interner, &program, "classify", &classify_decls, alloc)).?;
+    try std.testing.expectEqualStrings("Foo_Bar", parser.interner.get(owner.name.parts[0]));
+
+    enterStructScope(&checker, owner);
+    try checker.storeRaisesRow(classify_decls.items[0], &classify_decls.items[0].clauses[0], &.{alpha});
+
+    try std.testing.expect(try checker.store.functionRaises("Foo__Bar", "classify", 1));
+    try std.testing.expect(!(try checker.store.functionRaises("Foo.Bar", "classify", 1)));
+    try std.testing.expect(!(try checker.store.functionRaises("Foo_Bar", "classify", 1)));
 }
 
 test "storeRaisesRow unions a function's clauses instead of overwriting (types-2--02 / TY-04)" {

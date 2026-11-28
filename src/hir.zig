@@ -4003,16 +4003,16 @@ pub const HirBuilder = struct {
     /// the diagnostic, or null when the qualifier is qualified (has an
     /// exact full-name match) or matches at most one leaf.
     fn ambiguousBareStructReference(self: *const HirBuilder, qualifier: []const u8) !?[]const u8 {
-        // A qualifier that exactly names a struct OR protocol by its
-        // full canonical name is unambiguous — the reference targets
-        // that entity, not the leaf matches (e.g. the `Error` protocol
-        // named exactly "Error", distinct from structs `Framer.Error`
-        // and `Socket.Error`).
+        // `qualifier` is a packed symbol prefix (`structNameToString`). A
+        // qualifier that exactly names a struct OR protocol by its full
+        // name is unambiguous — the reference targets that entity, not the
+        // leaf matches (e.g. the `Error` protocol named exactly "Error",
+        // distinct from structs `Framer.Error` and `Socket.Error`).
         for (self.graph.structs.items) |struct_entry| {
-            if ((try self.structNameMatchesText(struct_entry.name, qualifier))) return null;
+            if (struct_entry.name.symbolPrefixEquals(self.interner, qualifier)) return null;
         }
         for (self.graph.protocols.items) |protocol_entry| {
-            if ((try self.structNameMatchesText(protocol_entry.name, qualifier))) return null;
+            if (protocol_entry.name.symbolPrefixEquals(self.interner, qualifier)) return null;
         }
         var matches: std.ArrayListUnmanaged(u8) = .empty;
         defer matches.deinit(self.allocator);
@@ -4020,7 +4020,7 @@ pub const HirBuilder = struct {
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
             const last_part = self.interner.get(struct_entry.name.parts[struct_entry.name.parts.len - 1]);
-            if (!std.mem.eql(u8, last_part, qualifier)) continue;
+            if (!ast.isNativeModuleNameOf(qualifier, last_part)) continue;
             count += 1;
             if (count > 1) {
                 if (matches.items.len == 0) {
@@ -4028,7 +4028,7 @@ pub const HirBuilder = struct {
                     for (self.graph.structs.items) |first_entry| {
                         if (first_entry.name.parts.len == 0) continue;
                         const first_leaf = self.interner.get(first_entry.name.parts[first_entry.name.parts.len - 1]);
-                        if (!std.mem.eql(u8, first_leaf, qualifier)) continue;
+                        if (!ast.isNativeModuleNameOf(qualifier, first_leaf)) continue;
                         const first_full = try first_entry.name.joinedWith(self.allocator, self.interner, ".");
                         try matches.appendSlice(self.allocator, first_full);
                         break;
@@ -4606,7 +4606,7 @@ pub const HirBuilder = struct {
         }
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
-            if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_simple))) continue;
+            if (!self.structNameMatchesCallQualifier(struct_entry.name, struct_simple)) continue;
             const struct_scope = self.graph.getScope(struct_entry.scope_id);
             const fam_id = struct_scope.function_families.get(key) orelse continue;
             const family = self.graph.getFamily(fam_id);
@@ -4637,7 +4637,7 @@ pub const HirBuilder = struct {
             return types_mod.TypeStore.UNKNOWN;
         }
         for (self.graph.protocols.items) |protocol_entry| {
-            if (!(try self.structNameMatchesCallQualifier(protocol_entry.name, protocol_simple))) continue;
+            if (!self.structNameMatchesCallQualifier(protocol_entry.name, protocol_simple)) continue;
             for (protocol_entry.decl.functions) |*signature| {
                 if (signature.name != func_name_id or signature.params.len != arity) continue;
                 return try self.substituteProtocolReturnTypeFromArgs(signature, call_args);
@@ -4756,7 +4756,8 @@ pub const HirBuilder = struct {
         arity: u32,
     ) anyerror!?[]const Ownership {
         for (self.graph.protocols.items) |entry| {
-            if (!(try self.structNameMatchesText(entry.name, protocol_name))) continue;
+            // `protocol_name` is a call qualifier: a packed symbol prefix.
+            if (!entry.name.symbolPrefixEquals(self.interner, protocol_name)) continue;
             for (entry.decl.functions) |function_sig| {
                 if (!std.mem.eql(u8, self.interner.get(function_sig.name), function_name)) continue;
                 if (function_sig.params.len != arity) continue;
@@ -4917,7 +4918,7 @@ pub const HirBuilder = struct {
         }
         for (self.graph.structs.items) |struct_entry| {
             if (struct_entry.name.parts.len == 0) continue;
-            if (!(try self.structNameMatchesCallQualifier(struct_entry.name, struct_name))) continue;
+            if (!self.structNameMatchesCallQualifier(struct_entry.name, struct_name)) continue;
             return struct_entry.scope_id;
         }
         return null;
@@ -7628,8 +7629,11 @@ pub const HirBuilder = struct {
                     else
                         rhs_expr.type_id;
                     if (operand_type != types_mod.TypeStore.UNKNOWN) {
-                        if (self.type_store.typeToStructName(operand_type, self.interner)) |struct_name| {
-                            if ((try self.hasImplByText(op_meta.protocol, struct_name)) != null) {
+                        if (self.type_store.typeToStructName(operand_type, self.interner)) |operand_type_name| {
+                            if (try self.hasImplByText(op_meta.protocol, operand_type_name)) |impl_target| {
+                                // A call qualifier is the struct's packed
+                                // symbol prefix, like every other named call.
+                                const struct_name = try self.structNameToString(impl_target);
                                 var args: std.ArrayList(CallArg) = .empty;
                                 try args.append(self.allocator, .{ .expr = lhs_expr, .mode = .share });
                                 try args.append(self.allocator, .{ .expr = rhs_expr, .mode = .share });
@@ -9461,9 +9465,9 @@ pub const HirBuilder = struct {
             // raising closure aborted at the raise instead of returning
             // `error.ZapRaise` for the enclosing `rescue` to discharge.
             if (self.containerStructNameForScope(sid)) |struct_name| {
-                const joined = try struct_name.joinedWith(self.allocator, self.interner, ".");
-                struct_prefix_buf = joined;
-                struct_prefix = joined;
+                const packed_prefix = try struct_name.symbolPrefix(self.allocator, self.interner);
+                struct_prefix_buf = packed_prefix;
+                struct_prefix = packed_prefix;
                 break;
             }
             scope_cursor = self.graph.getScope(sid).parent;
@@ -10547,18 +10551,14 @@ pub const HirBuilder = struct {
         return std.mem.eql(u8, dotted, text);
     }
 
-    fn structNameMatchesCallQualifier(self: *const HirBuilder, name: ast.StructName, qualifier: []const u8) !bool {
+    /// True when `qualifier` — a call qualifier, which the builder stamps
+    /// as a packed symbol prefix (`structNameToString`) — addresses `name`:
+    /// it is the packed prefix of the whole name (`Foo.Bar`, `Foo__Bar`) or
+    /// of its bare last segment (`Bar`), the one struct-name encoding.
+    fn structNameMatchesCallQualifier(self: *const HirBuilder, name: ast.StructName, qualifier: []const u8) bool {
         if (name.parts.len == 0) return false;
-
         const last_part = self.interner.get(name.parts[name.parts.len - 1]);
-        if (std.mem.eql(u8, last_part, qualifier)) return true;
-        if (name.parts.len == 1) return false;
-
-        const prefix = try name.joinedWith(self.allocator, self.interner, "_");
-        defer self.allocator.free(prefix);
-        if (std.mem.eql(u8, prefix, qualifier)) return true;
-
-        return try self.structNameMatchesText(name, qualifier);
+        return ast.isNativeModuleNameOf(qualifier, last_part) or name.symbolPrefixEquals(self.interner, qualifier);
     }
 
     /// Build the canonical `.applied { base, args }` TypeId for a

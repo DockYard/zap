@@ -383,7 +383,7 @@ fn writeNote(tmp_dir: *std.testing.TmpDir, comptime revision: []const u8) !void 
     });
 }
 
-const BoxSource = enum { value_only, value_and_bonus };
+const BoxSource = enum { value_only, value_off_by_one, value_and_bonus };
 
 fn writeBox(tmp_dir: *std.testing.TmpDir, comptime source: BoxSource) !void {
     const text = switch (source) {
@@ -397,6 +397,20 @@ fn writeBox(tmp_dir: *std.testing.TmpDir, comptime source: BoxSource) !void {
         \\
         \\  pub fn get(box :: CacheBug.Box) -> i64 {
         \\    box.value
+        \\  }
+        \\}
+        \\
+        ,
+        .value_off_by_one =>
+        \\pub struct CacheBug.Box {
+        \\  value :: i64
+        \\
+        \\  pub fn make(value :: i64) -> CacheBug.Box {
+        \\    %CacheBug.Box{value: value}
+        \\  }
+        \\
+        \\  pub fn get(box :: CacheBug.Box) -> i64 {
+        \\    box.value + 1
         \\  }
         \\}
         \\
@@ -477,6 +491,14 @@ test "manifest daemon rebuilds of dotted structs and structural edits match clea
     var added_function = try runZapTest(allocator, zap_binary, project_root, repo_lib);
     defer added_function.deinit();
     try expectPassed(added_function);
+
+    // A body edit in a dotted struct with fields re-emits the one module
+    // holding both its type and its functions (`CacheBug.Box`, the module
+    // name `ast.nativeModuleName` gives every module kind).
+    try writeBox(&tmp_dir, .value_off_by_one);
+    var dotted_typed_body_edit = try runZapTest(allocator, zap_binary, project_root, repo_lib);
+    defer dotted_typed_body_edit.deinit();
+    try expectBoxFailureOnly(dotted_typed_body_edit);
 
     try writeBox(&tmp_dir, .value_and_bonus);
     var changed_fields = try runZapTest(allocator, zap_binary, project_root, repo_lib);
