@@ -9,7 +9,8 @@
 #   3) a top-level `main/1` that calls the stdlib `Process` struct
 #   4) a `raise` nothing rescues, propagated into the top-level `main/1`: the
 #      script must build, abort non-zero and print the raised error's crash
-#      header (`Kernel.abort_recoverable_raise/0` must link)
+#      header, `** (<kind atom>) <message>` (`Kernel.abort_recoverable_raise/0`
+#      must link), and its trace must not show the Kernel raise plumbing frame
 #
 # Usage: script_fixtures/run_script_mode_acceptance.sh
 #
@@ -41,14 +42,19 @@ run_fixture() {
 }
 
 run_abort_fixture() {
-  # run_abort_fixture <description> <fixture.zap> <expected output line>
+  # run_abort_fixture <description> <fixture.zap> <expected output line> [forbidden fragment]
   # The script must compile, then abort with a non-zero exit and print the
   # expected crash-header line. A build failure also exits non-zero, so the
-  # header line is what tells an abort from a compile error.
-  local description=$1 fixture=$2 expected=$3 output code
+  # header line is what tells an abort from a compile error. When a forbidden
+  # fragment is given, no output line may contain it.
+  local description=$1 fixture=$2 expected=$3 forbidden=${4:-} output code
   output=$("$ZAP" run "script_fixtures/$fixture" 2>&1)
   code=$?
-  if [ "$code" -ne 0 ] && printf '%s\n' "$output" | grep -qxF -- "$expected"; then
+  if [ -n "$forbidden" ] && printf '%s\n' "$output" | grep -qF -- "$forbidden"; then
+    echo "  FAIL: $description (output contains the forbidden fragment \"$forbidden\")"
+    printf '%s\n' "$output" | sed 's/^/    | /'
+    fail=1
+  elif [ "$code" -ne 0 ] && printf '%s\n' "$output" | grep -qxF -- "$expected"; then
     echo "  PASS: $description"
   else
     echo "  FAIL: $description (exit $code, expected a non-zero exit and a line \"$expected\")"
@@ -61,7 +67,7 @@ echo "== script mode =="
 run_fixture "trivial top-level main/1"            script_mode_trivial_main.zap    "script mode runs"
 run_fixture "for comprehension in main/1"         script_mode_for_in_main.zap     "2,4,6"
 run_fixture "stdlib Process call in main/1"       script_mode_process_in_main.zap "process self is stable"
-run_abort_fixture "uncaught raise in main/1"      script_mode_uncaught_raise_in_main.zap "** (RuntimeError) uncaught from explode"
+run_abort_fixture "uncaught raise in main/1"      script_mode_uncaught_raise_in_main.zap "** (runtime_error) uncaught from explode" "Kernel.do_"
 
 if [ "$fail" -ne 0 ]; then
   echo "script-mode acceptance: FAIL"
