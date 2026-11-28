@@ -21629,8 +21629,17 @@ pub const IrBuilder = struct {
                 });
                 owned_capture_locals = null;
             },
-            else => {
-                // Emit a nil placeholder for unhandled expressions
+            .match => {
+                // HIR lowers every pattern match to `case` (or a function
+                // group's decision tree); a bare `match` here was produced
+                // by no HIR builder path. Fail closed instead of lowering it
+                // to a value it never had: the recorded error fails the
+                // compile, and the placeholder only keeps `dest` defined.
+                try self.errors.append(self.allocator, .{
+                    .message = "internal compiler error: a `match` expression reached IR lowering, which only lowers `case`",
+                    .span = expr.span,
+                    .help = "this is a compiler bug: HIR must lower pattern matches to `case` before IR is built",
+                });
                 try self.current_instrs.append(self.allocator, .{ .const_nil = dest });
             },
         }

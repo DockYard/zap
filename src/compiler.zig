@@ -5798,7 +5798,7 @@ fn stagedMacroExpandAndDesugar(
     // Shared monotonic closure counter for the WHOLE staged compilation, so
     // synthesized `__closure_N` names stay globally unique across every
     // per-struct pass + the top-level program (no cross-file collisions).
-    var shared_closure_counter: u32 = 0;
+    var shared_desugar_counters: zap.Desugarer.SharedCounters = .{};
 
     var staged_timer = ZapTimer.start();
     for (struct_order, 0..) |struct_name, struct_index| {
@@ -5814,7 +5814,7 @@ fn stagedMacroExpandAndDesugar(
             &compiled_executor,
             null,
             alloc,
-            &shared_closure_counter,
+            &shared_desugar_counters,
         );
         const expand_ms = staged_timer.lapMs();
         try expanded_structs.append(alloc, .{ .name = original.name, .program = desugared });
@@ -5864,7 +5864,7 @@ fn stagedMacroExpandAndDesugar(
             &compiled_executor,
             null,
             alloc,
-            &shared_closure_counter,
+            &shared_desugar_counters,
         );
         try expanded_structs.append(alloc, .{ .name = original.name, .program = desugared });
     }
@@ -5880,7 +5880,7 @@ fn stagedMacroExpandAndDesugar(
             &compiled_executor,
             null,
             alloc,
-            &shared_closure_counter,
+            &shared_desugar_counters,
         );
         break :blk expanded;
     } else null;
@@ -5969,7 +5969,7 @@ fn stagedMacroExpandAndDesugarCached(
     // get globally-unique `__closure_N` names (no cross-file collisions).
     // Cache-HIT structs keep their already-baked closure names (they are not
     // re-desugared), so this counter only sequences the re-expanded ones.
-    var shared_closure_counter: u32 = 0;
+    var shared_desugar_counters: zap.Desugarer.SharedCounters = .{};
 
     var staged_timer = ZapTimer.start();
     for (ordered_structs.items, 0..) |original, struct_index| {
@@ -6000,7 +6000,7 @@ fn stagedMacroExpandAndDesugarCached(
             diag_engine,
             &compiled_executor,
             cache,
-            &shared_closure_counter,
+            &shared_desugar_counters,
         );
         const desugared = expanded.program;
         const expand_ms = staged_timer.lapMs();
@@ -6058,7 +6058,7 @@ fn stagedMacroExpandAndDesugarCached(
         diag_engine,
         &compiled_executor,
         cache,
-        &shared_closure_counter,
+        &shared_desugar_counters,
     );
 
     const extra_top_level_count: usize = if (top_level_program != null) 1 else 0;
@@ -6192,7 +6192,7 @@ fn cachedOrExpandTopLevelProgram(
     diag_engine: *zap.DiagnosticEngine,
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: *ExpansionCacheWork,
-    shared_closure_counter: *u32,
+    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!?ast.Program {
     if (top_level_items.len == 0) return null;
 
@@ -6218,7 +6218,7 @@ fn cachedOrExpandTopLevelProgram(
             compiled_executor,
             cache,
             alloc,
-            shared_closure_counter,
+            shared_desugar_counters,
         );
         try updateImplDeclsInProgram(collector, &expanded);
         return expanded;
@@ -6245,7 +6245,7 @@ fn cachedOrExpandTopLevelProgram(
         compiled_executor,
         cache,
         artifact_alloc,
-        shared_closure_counter,
+        shared_desugar_counters,
     );
     artifact.macro_expansion_dependencies = try cloneMacroExpansionDependencySlice(
         artifact_alloc,
@@ -6265,7 +6265,7 @@ fn cachedOrExpandStagedStruct(
     diag_engine: *zap.DiagnosticEngine,
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: *ExpansionCacheWork,
-    shared_closure_counter: *u32,
+    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!StagedExpansionResult {
     const cached = cache.state.expanded_structs.get(original.name);
     if (!cache.invalidated_structs.contains(original.name) and
@@ -6306,7 +6306,7 @@ fn cachedOrExpandStagedStruct(
         compiled_executor,
         cache,
         artifact_alloc,
-        shared_closure_counter,
+        shared_desugar_counters,
     );
     artifact.macro_expansion_dependencies = try cloneMacroExpansionDependencySlice(
         artifact_alloc,
@@ -6352,7 +6352,7 @@ fn expandAndDesugarTopLevelProgram(
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
-    shared_closure_counter: *u32,
+    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!ast.Program {
     const top_program = ast.Program{ .structs = &.{}, .top_items = top_items };
     const error_baseline = diag_engine.errorCount();
@@ -6382,7 +6382,7 @@ fn expandAndDesugarTopLevelProgram(
         );
     }
 
-    var desugarer = zap.Desugarer.initWithSharedClosureCounter(alloc, interner, &collector.graph, shared_closure_counter);
+    var desugarer = zap.Desugarer.initWithSharedCounters(alloc, interner, &collector.graph, shared_desugar_counters);
     const desugared = desugarer.desugarProgram(&expanded) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         diag_engine.err("Error during top-level desugaring", .{ .start = 0, .end = 0 }) catch return error.OutOfMemory;
@@ -6404,7 +6404,7 @@ fn expandAndDesugarStagedStruct(
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
-    shared_closure_counter: *u32,
+    shared_desugar_counters: *zap.Desugarer.SharedCounters,
 ) CompileError!ast.Program {
     const error_baseline = diag_engine.errorCount();
 
@@ -6455,7 +6455,7 @@ fn expandAndDesugarStagedStruct(
     try reCollectFunctionsInProgram(diag_engine, collector, &expanded);
     try updateImplDeclsInProgram(collector, &expanded);
 
-    var desugarer = zap.Desugarer.initWithSharedClosureCounter(alloc, interner, &collector.graph, shared_closure_counter);
+    var desugarer = zap.Desugarer.initWithSharedCounters(alloc, interner, &collector.graph, shared_desugar_counters);
     const desugared = desugarer.desugarProgram(&expanded) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         diag_engine.err("Error during desugaring", .{ .start = 0, .end = 0 }) catch return error.OutOfMemory;
@@ -6469,6 +6469,7 @@ fn expandAndDesugarStagedStruct(
     try registerSynthesizedClosureTypes(collector, &desugared);
     try reCollectFunctionsInProgram(diag_engine, collector, &desugared);
     try updateImplDeclsInProgram(collector, &desugared);
+    var graph_impl_closures: SynthesizedClosureItems = .{};
     try expandGraphImplsForProgram(
         alloc,
         &desugared,
@@ -6478,8 +6479,45 @@ fn expandAndDesugarStagedStruct(
         compiled_executor,
         cache,
         dependency_key_allocator,
+        shared_desugar_counters,
+        &graph_impl_closures,
     );
-    return desugared;
+    if (graph_impl_closures.structs.items.len == 0 and graph_impl_closures.impls.items.len == 0) return desugared;
+    const with_closures = ast.Program{
+        .structs = try concatSlices(ast.StructDecl, alloc, desugared.structs, graph_impl_closures.structs.items),
+        .top_items = try concatSlices(ast.TopItem, alloc, desugared.top_items, graph_impl_closures.impls.items),
+    };
+    try registerSynthesizedClosureTypes(collector, &with_closures);
+    try reCollectFunctionsInProgram(diag_engine, collector, &with_closures);
+    try updateImplDeclsInProgram(collector, &with_closures);
+    return with_closures;
+}
+
+/// The `__closure_N` structs and their `impl Callable` items a graph impl's
+/// desugar synthesized, which belong to the struct program the impl was
+/// expanded for.
+const SynthesizedClosureItems = struct {
+    structs: std.ArrayListUnmanaged(ast.StructDecl) = .empty,
+    impls: std.ArrayListUnmanaged(ast.TopItem) = .empty,
+};
+
+fn concatSlices(comptime T: type, alloc: std.mem.Allocator, first: []const T, second: []const T) error{OutOfMemory}![]const T {
+    const combined = try alloc.alloc(T, first.len + second.len);
+    @memcpy(combined[0..first.len], first);
+    @memcpy(combined[first.len..], second);
+    return combined;
+}
+
+/// True when `decl` is one of `program`'s own impl items: the struct pass
+/// that produced `program` has already expanded and desugared it.
+fn programDeclaresImpl(program: *const ast.Program, decl: *const ast.ImplDecl) bool {
+    for (program.top_items) |item| {
+        switch (item) {
+            .impl_decl, .priv_impl_decl => |program_decl| if (program_decl == decl) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn expandGraphImplsForProgram(
@@ -6491,6 +6529,8 @@ fn expandGraphImplsForProgram(
     compiled_executor: *@import("macro.zig").CompiledMacroExecutor,
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
+    shared_desugar_counters: *zap.Desugarer.SharedCounters,
+    synthesized_closures: *SynthesizedClosureItems,
 ) CompileError!void {
     for (collector.graph.impls.items) |*entry| {
         var target_in_program = false;
@@ -6501,6 +6541,10 @@ fn expandGraphImplsForProgram(
             }
         }
         if (!target_in_program) continue;
+        // An impl the struct pass carried in its own program was expanded
+        // and desugared with it (and the collector refreshed to it);
+        // desugaring it again would lift its helpers a second time.
+        if (programDeclaresImpl(program, entry.decl)) continue;
 
         const top_item: ast.TopItem = if (entry.is_private)
             .{ .priv_impl_decl = entry.decl }
@@ -6534,23 +6578,37 @@ fn expandGraphImplsForProgram(
             );
         }
 
-        var desugarer = zap.Desugarer.init(alloc, interner, &collector.graph);
+        var desugarer = zap.Desugarer.initWithSharedCounters(alloc, interner, &collector.graph, shared_desugar_counters);
         const desugared_impl_program = desugarer.desugarProgram(&expanded) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             diag_engine.err("Error during impl desugaring", .{ .start = 0, .end = 0 }) catch return error.OutOfMemory;
             return error.DesugarFailed;
         };
-        if (desugared_impl_program.top_items.len > 0) {
-            const desugared_impl = switch (desugared_impl_program.top_items[0]) {
-                .impl_decl => |decl| decl,
-                .priv_impl_decl => |decl| decl,
-                else => entry.decl,
-            };
-            entry.protocol_name = desugared_impl.protocol_name;
-            entry.target_type = desugared_impl.target_type;
-            entry.decl = desugared_impl;
+        // The impl comes back first; the desugar appends the closure
+        // structs and `impl Callable` items its methods synthesized.
+        const desugared_impl = switch (desugared_impl_program.top_items[0]) {
+            .impl_decl, .priv_impl_decl => |decl| decl,
+            else => unreachable,
+        };
+        // The desugared methods (and any `__for_N` helpers lifted into the
+        // impl) are new declarations: re-collect them so calls inside the
+        // impl resolve against what will be lowered.
+        const collector_error_start = collector.errors.items.len;
+        collector.refreshImplDeclaration(entry, desugared_impl) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                reportCollectorErrorsSince(diag_engine, collector, collector_error_start) catch return error.OutOfMemory;
+                return error.CollectFailed;
+            },
+        };
+        if (collector.errors.items.len > collector_error_start) {
+            reportCollectorErrorsSince(diag_engine, collector, collector_error_start) catch return error.OutOfMemory;
+            return error.CollectFailed;
         }
+        try synthesized_closures.structs.appendSlice(alloc, desugared_impl_program.structs);
+        try synthesized_closures.impls.appendSlice(alloc, desugared_impl_program.top_items[1..]);
     }
+    collector.registerImplFunctionsInTargetScopes() catch return error.OutOfMemory;
 }
 
 fn compileStagedStructHir(
@@ -6706,6 +6764,7 @@ fn findUndesugaredMacroFormInExpr(expr: *const ast.Expr) ?UndesugaredMacroForm {
         .cond_expr => |cond_expr| .{ .name = "cond", .span = cond_expr.meta.span },
         .receive_expr => |receive_expr| .{ .name = "receive", .span = receive_expr.meta.span },
         .pipe => |pipe| .{ .name = "|>", .span = pipe.meta.span },
+        .for_expr => |for_expr| .{ .name = "for", .span = for_expr.meta.span },
         .binary_op => |binary| findUndesugaredMacroFormInExpr(binary.lhs) orelse findUndesugaredMacroFormInExpr(binary.rhs),
         .unary_op => |unary| findUndesugaredMacroFormInExpr(unary.operand),
         .call => |call| blk: {
@@ -11660,10 +11719,7 @@ fn applyErrorDeclDesugar(
     program: *ast.Program,
 ) CompileError!void {
     var desugarer = zap.Desugarer.init(alloc, interner_arg, null);
-    desugarer.desugarErrorDecls(program) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.DesugarFailed,
-    };
+    try desugarer.desugarErrorDecls(program);
 }
 
 fn mergePrograms(alloc: std.mem.Allocator, programs: []const ast.Program) !ast.Program {

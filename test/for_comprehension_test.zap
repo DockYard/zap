@@ -1,3 +1,35 @@
+@doc = """
+  A protocol whose implementation builds its results with `for`
+  comprehensions, so each comprehension is lowered inside a user-written
+  impl method rather than a struct function.
+  """
+
+pub protocol ForComprehensionScaling {
+  fn scaled(scaling) -> [i64]
+  fn crossed(scaling) -> [i64]
+}
+
+@doc = """
+  The values an impl of `ForComprehensionScaling` iterates over.
+  """
+
+pub struct ForComprehensionFactor {
+  values :: [i64]
+  rows :: [[i64]]
+}
+
+pub impl ForComprehensionScaling for ForComprehensionFactor {
+  pub fn scaled(scaling :: ForComprehensionFactor) -> [i64] {
+    for element <- scaling.values { element * 10 }
+  }
+
+  pub fn crossed(scaling :: ForComprehensionFactor) -> [i64] {
+    for row <- scaling.rows {
+      List.last(for column <- row { column * 2 })
+    }
+  }
+}
+
 pub struct ForComprehensionTest {
   use Zest.Case
 
@@ -66,6 +98,22 @@ pub struct ForComprehensionTest {
       result = for x :: i64 <- [1, 2, 3] { x + 100 }
       assert(List.length(result) == 3)
       assert(List.head(result) == 101)
+    }
+  }
+
+  describe("for comprehension in an impl method") {
+    test("the impl method returns the comprehension's list") {
+      result = ForComprehensionScaling.scaled(%ForComprehensionFactor{values: [1, 2], rows: [[5]]})
+      assert(List.length(result) == 2)
+      assert(List.at(result, 0) == 10)
+      assert(List.at(result, 1) == 20)
+    }
+
+    test("a nested comprehension in an impl method lowers both levels") {
+      result = ForComprehensionScaling.crossed(%ForComprehensionFactor{values: [7], rows: [[10, 20], [20, 40]]})
+      assert(List.length(result) == 2)
+      assert(List.at(result, 0) == 40)
+      assert(List.at(result, 1) == 80)
     }
   }
 

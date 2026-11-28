@@ -8981,44 +8981,81 @@ pub const HirBuilder = struct {
                 if (try self.resolveTypeReferenceName(mr.name)) |type_name| {
                     return try self.buildTypeValueExpr(type_name, mr.meta.span);
                 }
-                return try self.create(Expr, .{
-                    .kind = .nil_lit,
-                    .type_id = types_mod.TypeStore.UNKNOWN,
-                    .span = mr.meta.span,
-                });
+                // Type checking reports a struct reference it cannot
+                // resolve, so an unresolved one here slipped past it.
+                return try self.reportUnloweredExpression(expr);
             },
             .attr_ref => |ar| {
                 // Bare `@target` (no field) used in a runtime body is a
                 // misuse: `@target` is a struct of atoms — code must read
                 // a field (`@target.os`/`.arch`/`.abi`). Emit a clear
-                // diagnostic. Any other `@attr` reference in a body keeps
-                // the pre-existing nil fallthrough (these never resolved to
-                // a value in body position; the attribute-value CTFE path
-                // handles `@attr` references separately).
-                if (std.mem.eql(u8, self.interner.get(ar.name), "target")) {
-                    try self.errors.append(self.allocator, .{
-                        .message = try self.allocator.dupe(
-                            u8,
-                            "`@target` is a comptime struct of atoms — access a field: `@target.os`, `@target.arch`, or `@target.abi`",
-                        ),
-                        .span = ar.meta.span,
-                    });
+                // diagnostic. Any other `@attr` reference is replaced by
+                // its value before macro expansion (`attr_substitute`), so
+                // one that reaches HIR was never substituted.
+                if (!std.mem.eql(u8, self.interner.get(ar.name), "target")) {
+                    return try self.reportUnloweredExpression(expr);
                 }
+                try self.errors.append(self.allocator, .{
+                    .message = try self.allocator.dupe(
+                        u8,
+                        "`@target` is a comptime struct of atoms — access a field: `@target.os`, `@target.arch`, or `@target.abi`",
+                    ),
+                    .span = ar.meta.span,
+                });
                 return try self.create(Expr, .{
                     .kind = .nil_lit,
                     .type_id = types_mod.TypeStore.UNKNOWN,
                     .span = ar.meta.span,
                 });
             },
-            else => {
-                const meta = expr.getMeta();
-                return try self.create(Expr, .{
-                    .kind = .nil_lit,
-                    .type_id = types_mod.TypeStore.UNKNOWN,
-                    .span = meta.span,
-                });
-            },
+            // A parse-error placeholder: the parser already recorded the
+            // diagnostic at this site and the compile is failing, so the
+            // node lowers to a value of the poison type without a second
+            // report.
+            .poison => |poison| try self.create(Expr, .{
+                .kind = .nil_lit,
+                .type_id = types_mod.TypeStore.ERROR,
+                .span = poison.meta.span,
+            }),
+            // Every other form is rewritten before HIR (macro expansion and
+            // desugar) or has no runtime lowering. Reaching here means an
+            // earlier pass let it through: fail closed with a located
+            // diagnostic instead of lowering it to a value it never had.
+            .string_interpolation,
+            .cond_expr,
+            .for_expr,
+            .with_expr,
+            .quote_expr,
+            .unquote_expr,
+            .unquote_splicing_expr,
+            .intrinsic,
+            .binary_literal,
+            => try self.reportUnloweredExpression(expr),
         };
+    }
+
+    /// Record a located internal-compiler diagnostic for an expression that
+    /// reached HIR lowering in a form HIR does not lower, and return a
+    /// placeholder of the poison type so lowering can continue to collect
+    /// further diagnostics. The recorded error fails the compile: the
+    /// placeholder never reaches code generation.
+    fn reportUnloweredExpression(self: *HirBuilder, expr: *const ast.Expr) !*const Expr {
+        const span = expr.getMeta().span;
+        try self.errors.append(self.allocator, .{
+            .message = try std.fmt.allocPrint(
+                self.allocator,
+                "internal compiler error: a `{s}` expression reached HIR lowering without being lowered",
+                .{@tagName(expr.*)},
+            ),
+            .span = span,
+            .label = "not lowered before HIR",
+            .help = "this is a compiler bug: macro expansion and desugaring must rewrite this form before HIR is built",
+        });
+        return try self.create(Expr, .{
+            .kind = .nil_lit,
+            .type_id = types_mod.TypeStore.ERROR,
+            .span = span,
+        });
     }
 
     // ============================================================
@@ -12952,6 +12989,77 @@ test "callable accessor recovery distinguishes no accessor from buildExpr failur
         error.OutOfMemory,
         failing_builder.callableTypeFromContainerAccessor(&accessor_call),
     );
+}
+
+test "impl-for-silent-nil: a for comprehension that reaches HIR fails closed with a located diagnostic" {
+    // A `for` the desugar never lowered (it sat in a user impl method) used
+    // to become `nil` of an unknown type here, so the program compiled and
+    // returned the wrong value. HIR must refuse it, naming the form and
+    // pointing at it.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = try types_mod.TypeStore.init(alloc, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+    var builder = HirBuilder.init(alloc, &interner, &graph, &store);
+    defer builder.deinit();
+
+    const span = ast.SourceSpan{ .start = 12, .end = 40, .line = 2, .col = 5 };
+    const element_name = try interner.intern("element");
+    const pattern = try alloc.create(ast.Pattern);
+    pattern.* = .{ .bind = .{ .meta = .{ .span = span }, .name = element_name } };
+    const iterable = try alloc.create(ast.Expr);
+    iterable.* = .{ .list = .{ .meta = .{ .span = span }, .elements = &.{} } };
+    const body = try alloc.create(ast.Expr);
+    body.* = .{ .int_literal = .{ .meta = .{ .span = span }, .value = 1 } };
+    const comprehension = ast.Expr{ .for_expr = .{
+        .meta = .{ .span = span },
+        .var_pattern = pattern,
+        .iterable = iterable,
+        .filter = null,
+        .body = body,
+    } };
+
+    const lowered = try builder.buildExpr(&comprehension);
+
+    try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
+    const recorded = builder.errors.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, recorded.message, "internal compiler error") != null);
+    try std.testing.expect(std.mem.indexOf(u8, recorded.message, "`for_expr`") != null);
+    try std.testing.expectEqual(span, recorded.span);
+    try std.testing.expect(recorded.help != null);
+    try std.testing.expectEqual(types_mod.TypeStore.ERROR, lowered.type_id);
+}
+
+test "impl-for-silent-nil: an attribute reference left in a body fails closed in HIR" {
+    // `attr_substitute` replaces every `@name` in a body with its value
+    // before macro expansion; one that reaches HIR was never substituted
+    // and must not lower to `nil`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = try types_mod.TypeStore.init(alloc, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+    var builder = HirBuilder.init(alloc, &interner, &graph, &store);
+    defer builder.deinit();
+
+    const span = ast.SourceSpan{ .start = 3, .end = 9, .line = 1, .col = 4 };
+    const reference = ast.Expr{ .attr_ref = .{ .meta = .{ .span = span }, .name = try interner.intern("limit") } };
+
+    const lowered = try builder.buildExpr(&reference);
+
+    try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, builder.errors.items[0].message, "`attr_ref`") != null);
+    try std.testing.expectEqual(span, builder.errors.items[0].span);
+    try std.testing.expectEqual(types_mod.TypeStore.ERROR, lowered.type_id);
 }
 
 test "bodyContainsRaise scans deeply nested HIR iteratively" {

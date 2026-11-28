@@ -18,27 +18,19 @@ pub const Desugarer = struct {
     allocator: std.mem.Allocator,
     interner: *ast.StringInterner,
     graph: ?*const scope_mod.ScopeGraph = null,
-    for_counter: u32 = 0,
-    /// Monotonic counter for eta-expanded function-reference wrappers
-    /// (`etaExpandFunctionRefArg`). Every `&Struct.fn/arity` argument
-    /// gets its own uniquely-named forwarding wrapper: a shared constant
-    /// name would make every wrapper in a struct collide into one
-    /// function-group name at HIR/IR level, silently collapsing all
-    /// function-reference arguments in that struct onto whichever
-    /// reference was processed last (a wrong-code bug, not a
-    /// diagnostic).
-    fnref_eta_counter: u32 = 0,
-    /// Uniquifying counter for parser-synthesized anonymous-function names
-    /// (`__anon_fn_N`). The parser's own counter is per-PARSE, so a MACRO
-    /// whose quote body contains an anonymous function (e.g. `Task.async`'s
-    /// worker wrapper in `lib/task.zap`) clones ONE parsed decl — and ONE
-    /// name — into every expansion site. Without a per-expansion rename,
-    /// every expansion in a struct emits an identically-named function and
-    /// the ZIR builder's name-keyed deduplication silently fuses them —
-    /// every `Task.async` in a file would spawn the FIRST expansion's
-    /// worker (a wrong-code bug, not a diagnostic). Same discipline as
-    /// `fnref_eta_counter` above.
-    anon_fn_unique_counter: u32 = 0,
+    /// This instance's synthesized-name counters, used ONLY when
+    /// `shared_counters` is null (the single-pass / unit-test path).
+    own_counters: SharedCounters = .{},
+    /// Optional SHARED synthesized-name counters that persist ACROSS the
+    /// staged desugar passes of one compilation. In the project/daemon
+    /// (`zap test`) pipeline a fresh `Desugarer` is created per struct,
+    /// per graph impl and for the top-level program; without shared
+    /// counters each pass restarts at 0, so two passes that each
+    /// synthesize a name both emit `__closure_0` / `__for_0` / ... — a
+    /// NAME COLLISION across the shared compilation. When non-null,
+    /// `counters` hands out THESE so every synthesized name stays unique
+    /// program-wide.
+    shared_counters: ?*SharedCounters = null,
     /// The `__for_N` helper functions lifted out of the functions of the
     /// container being desugared: a struct, the struct a `pub error`
     /// generates, or the program's top level. Each container opens its own
@@ -60,22 +52,6 @@ pub const Desugarer = struct {
     /// `list_at`, etc.), tripping spurious "function not found"
     /// diagnostics during type-checking.
     in_macro_body: bool = false,
-    /// Monotonic counter for synthesized closure structs (`__closure_N`).
-    /// Program-wide so every generated `Callable` impl target name is
-    /// globally unique regardless of which struct/function the closure
-    /// literal appeared in. Used ONLY when `shared_closure_counter` is null
-    /// (the single-pass / unit-test path).
-    closure_counter: u32 = 0,
-    /// Optional SHARED closure counter that persists ACROSS staged
-    /// per-struct desugar passes. In the project/daemon (`zap test`)
-    /// pipeline a fresh `Desugarer` is created per struct + for the
-    /// top-level program; without a shared counter each pass restarts at
-    /// `__closure_0`, so two files that each synthesize a closure both emit
-    /// `__closure_0` — a NAME COLLISION across the shared compilation (one
-    /// file's capturing `__closure_0{n}` then mismatches another's empty
-    /// `__closure_0{}`). When non-null, `nextClosureIndex` reads + bumps
-    /// THIS counter so closure names stay globally unique program-wide.
-    shared_closure_counter: ?*u32 = null,
     /// Synthesized `struct __closure_N { <captures> }` declarations,
     /// produced when a capturing closure literal appears in an escaping
     /// position (struct-field value, collection element, or `fn`-typed
@@ -144,6 +120,43 @@ pub const Desugarer = struct {
     /// parameter annotations and from typed `name :: T = v` bindings.
     capture_type_env: std.AutoHashMapUnmanaged(ast.StringId, *const ast.TypeExpr) = .empty,
 
+    /// The monotonic counters behind every name desugar synthesizes. Each
+    /// name must be unique program-wide, so one compilation threads ONE
+    /// instance through all of its staged `Desugarer`s
+    /// (`initWithSharedCounters`).
+    pub const SharedCounters = struct {
+        /// Synthesized closure structs (`__closure_N`): every generated
+        /// `Callable` impl target name must be globally unique regardless
+        /// of which struct/function the closure literal appeared in (one
+        /// file's capturing `__closure_0{n}` would otherwise mismatch
+        /// another's empty `__closure_0{}`).
+        closure: u32 = 0,
+        /// Lifted comprehension helpers (`__for_N`): the struct, its
+        /// impls and the top level are desugared by different passes, and
+        /// two helpers of one name and arity in one container would fuse
+        /// into one function.
+        for_comprehension: u32 = 0,
+        /// Eta-expanded function-reference wrappers
+        /// (`etaExpandFunctionRefArg`). Every `&Struct.fn/arity` argument
+        /// gets its own uniquely-named forwarding wrapper: a shared
+        /// constant name would make every wrapper in a struct collide into
+        /// one function-group name at HIR/IR level, silently collapsing all
+        /// function-reference arguments in that struct onto whichever
+        /// reference was processed last (a wrong-code bug, not a
+        /// diagnostic).
+        function_reference_wrapper: u32 = 0,
+        /// Parser-synthesized anonymous-function renames (`__anon_fn_N`).
+        /// The parser's own counter is per-PARSE, so a MACRO whose quote
+        /// body contains an anonymous function (e.g. `Task.async`'s worker
+        /// wrapper in `lib/task.zap`) clones ONE parsed decl — and ONE
+        /// name — into every expansion site. Without a per-expansion
+        /// rename, every expansion emits an identically-named function and
+        /// the ZIR builder's name-keyed deduplication silently fuses them —
+        /// every `Task.async` in a file would spawn the FIRST expansion's
+        /// worker (a wrong-code bug, not a diagnostic).
+        anonymous_function: u32 = 0,
+    };
+
     pub fn init(allocator: std.mem.Allocator, interner: *ast.StringInterner, graph: ?*const scope_mod.ScopeGraph) Desugarer {
         return .{
             .allocator = allocator,
@@ -152,37 +165,38 @@ pub const Desugarer = struct {
         };
     }
 
-    /// Like `init`, but threads a SHARED closure counter that persists
-    /// across staged per-struct desugar passes so synthesized
-    /// `__closure_N` names stay globally unique program-wide (no cross-file
-    /// collisions in the project/daemon pipeline). The caller owns the
-    /// `*u32` and reuses it for every staged `Desugarer` of one compilation.
-    pub fn initWithSharedClosureCounter(
+    /// Like `init`, but threads SHARED synthesized-name counters that
+    /// persist across the staged desugar passes of one compilation so
+    /// every synthesized name stays globally unique program-wide (no
+    /// cross-pass collisions in the project/daemon pipeline). The caller
+    /// owns the counters and reuses them for every staged `Desugarer` of
+    /// one compilation.
+    pub fn initWithSharedCounters(
         allocator: std.mem.Allocator,
         interner: *ast.StringInterner,
         graph: ?*const scope_mod.ScopeGraph,
-        shared_closure_counter: *u32,
+        shared_counters: *SharedCounters,
     ) Desugarer {
         return .{
             .allocator = allocator,
             .interner = interner,
             .graph = graph,
-            .shared_closure_counter = shared_closure_counter,
+            .shared_counters = shared_counters,
         };
     }
 
-    /// Return the next synthesized-closure index and advance the counter.
-    /// Uses the SHARED counter when present (the project/daemon staged
-    /// pipeline, where each struct gets a fresh `Desugarer`), else the
-    /// per-instance counter (single-pass / unit-test path).
-    fn nextClosureIndex(self: *Desugarer) u32 {
-        if (self.shared_closure_counter) |counter| {
-            const index = counter.*;
-            counter.* += 1;
-            return index;
-        }
-        const index = self.closure_counter;
-        self.closure_counter += 1;
+    /// The synthesized-name counters in effect: the SHARED ones when
+    /// present (the project/daemon staged pipeline, where each pass gets a
+    /// fresh `Desugarer`), else this instance's own (single-pass /
+    /// unit-test path).
+    fn counters(self: *Desugarer) *SharedCounters {
+        return self.shared_counters orelse &self.own_counters;
+    }
+
+    /// Return the current value of `counter` and advance it.
+    fn takeNextIndex(counter: *u32) u32 {
+        const index = counter.*;
+        counter.* += 1;
         return index;
     }
 
@@ -206,8 +220,12 @@ pub const Desugarer = struct {
     /// the broader desugar must run AFTER macro expansion (a macro
     /// could synthesize pipes or interpolations that desugar handles);
     /// the error rewrite runs BEFORE collect so the scope-graph
-    /// surface matches the canonical struct/impl form. Splitting the
-    /// two phases keeps each desugar idempotent on its own surface.
+    /// surface matches the canonical struct/impl form. The rewrite is
+    /// purely structural: the error's methods and overrides keep their
+    /// bodies as written, and the post-expansion `desugarProgram`
+    /// desugars them in their containers (the generated struct and the
+    /// generated impl), so a `for` a macro expansion produces inside an
+    /// override is lowered like any other.
     pub fn desugarErrorDecls(self: *Desugarer, program: *ast.Program) !void {
         var new_top_items: std.ArrayList(ast.TopItem) = .empty;
         var new_structs: std.ArrayList(ast.StructDecl) = .empty;
@@ -268,7 +286,12 @@ pub const Desugarer = struct {
             switch (item) {
                 .error_decl, .priv_error_decl => |err_decl| {
                     const pending_code = try self.takePendingCodeAttribute(&new_top_items);
-                    try self.desugarErrorDecl(err_decl, item == .priv_error_decl, pending_code, &new_top_items, null);
+                    var generated_items: std.ArrayList(ast.TopItem) = .empty;
+                    defer generated_items.deinit(self.allocator);
+                    try self.desugarErrorDecl(err_decl, item == .priv_error_decl, pending_code, &generated_items, null);
+                    for (generated_items.items) |generated_item| {
+                        try new_top_items.append(self.allocator, try self.desugarGeneratedErrorItem(generated_item));
+                    }
                 },
                 else => try new_top_items.append(self.allocator, try self.desugarTopItem(item)),
             }
@@ -296,6 +319,19 @@ pub const Desugarer = struct {
         return .{
             .structs = try new_structs.toOwnedSlice(self.allocator),
             .top_items = try new_top_items.toOwnedSlice(self.allocator),
+        };
+    }
+
+    /// Desugar one item `desugarErrorDecl` generated for a `pub error` that
+    /// reached `desugarProgram`: the generated struct as a struct (the
+    /// container of the error's own methods) and the generated impl as an
+    /// impl (the container of the overrides). Generated attributes pass
+    /// through.
+    fn desugarGeneratedErrorItem(self: *Desugarer, item: ast.TopItem) !ast.TopItem {
+        return switch (item) {
+            .struct_decl => |decl| .{ .struct_decl = try self.create(ast.StructDecl, try self.desugarStruct(decl)) },
+            .priv_struct_decl => |decl| .{ .priv_struct_decl = try self.create(ast.StructDecl, try self.desugarStruct(decl)) },
+            else => try self.desugarTopItem(item),
         };
     }
 
@@ -379,11 +415,6 @@ pub const Desugarer = struct {
     ) !void {
         const interner_mut: *ast.StringInterner = self.interner;
 
-        // The generated struct is the container of the error's own methods:
-        // the `__for_N` helpers lifted out of them become its items.
-        const enclosing_helpers = self.openHelperContainer();
-        defer self.closeHelperContainer(enclosing_helpers);
-
         // ----- 1. Identify which protocol methods the user overrode.
         const proto_method_names = [_][]const u8{ "message", "kind", "source", "code" };
         var user_overrides: [proto_method_names.len]?*const ast.FunctionDecl = .{ null, null, null, null };
@@ -394,22 +425,15 @@ pub const Desugarer = struct {
                     if (matchedProtocolMethod(&proto_method_names, func, interner_mut)) |idx| {
                         user_overrides[idx] = func;
                     } else {
-                        try non_proto_items.append(self.allocator, .{ .function = try self.desugarFunctionDecl(func) });
+                        try non_proto_items.append(self.allocator, .{ .function = func });
                     }
                 },
-                .priv_function => |func| {
-                    if (matchedProtocolMethod(&proto_method_names, func, interner_mut)) |_| {
-                        // Private function with a protocol-method name
-                        // does not override the protocol method (the
-                        // impl expects a `pub fn`). Keep it as a struct
-                        // member; the user explicitly opted out of
-                        // visibility. The matching auto-generated impl
-                        // method still fires.
-                        try non_proto_items.append(self.allocator, .{ .priv_function = try self.desugarFunctionDecl(func) });
-                    } else {
-                        try non_proto_items.append(self.allocator, .{ .priv_function = try self.desugarFunctionDecl(func) });
-                    }
-                },
+                // A private function with a protocol-method name does not
+                // override the protocol method (the impl expects a
+                // `pub fn`): the user explicitly opted out of visibility,
+                // so it stays a struct member and the matching
+                // auto-generated impl method still fires.
+                .priv_function => |func| try non_proto_items.append(self.allocator, .{ .priv_function = func }),
                 .attribute => |attr| try non_proto_items.append(self.allocator, .{ .attribute = attr }),
                 else => {
                     // The parser already rejected nested struct / union /
@@ -486,9 +510,6 @@ pub const Desugarer = struct {
         }
 
         // ----- 3. Emit the generated struct declaration.
-        for (self.pending_helpers.items) |helper| {
-            try non_proto_items.append(self.allocator, .{ .priv_function = helper });
-        }
         const generated_items = try non_proto_items.toOwnedSlice(self.allocator);
         const generated_fields = try fields.toOwnedSlice(self.allocator);
         const struct_value: ast.StructDecl = .{
@@ -510,13 +531,7 @@ pub const Desugarer = struct {
             try list.append(self.allocator, struct_value);
         }
 
-        // ----- 4. Build the four protocol-method bodies. The generated
-        // impl is the container of these methods: a user override's body
-        // can lift `__for_N` helpers, and its bare `__for_N(...)` call
-        // resolves in the impl's scope, so the helpers become private
-        // functions of the impl.
-        const enclosing_struct_helpers = self.openHelperContainer();
-        defer self.closeHelperContainer(enclosing_struct_helpers);
+        // ----- 4. Build the four protocol-method bodies.
         var impl_fns: std.ArrayList(*const ast.FunctionDecl) = .empty;
         try impl_fns.append(self.allocator, try self.buildErrorImplMethod(
             err_decl,
@@ -548,7 +563,6 @@ pub const Desugarer = struct {
             user_overrides[3],
             ErrorImplMethodKind{ .return_code_option = code_attr },
         ));
-        try impl_fns.appendSlice(self.allocator, self.pending_helpers.items);
 
         // ----- 5. Emit the generated impl declaration. The `Error`
         // protocol has no type-parameter header, so `protocol_type_args`
@@ -677,7 +691,7 @@ pub const Desugarer = struct {
                     .return_type = user_clause.return_type orelse return_type,
                     .refinement = user_clause.refinement,
                     .type_bounds = user_clause.type_bounds,
-                    .body = try self.desugarBlock(user_clause.body.?),
+                    .body = user_clause.body.?,
                 };
                 return try self.create(ast.FunctionDecl, .{
                     .meta = meta,
@@ -1068,10 +1082,29 @@ pub const Desugarer = struct {
         return switch (item) {
             .function => |func| .{ .function = try self.desugarFunctionDecl(func) },
             .priv_function => |func| .{ .priv_function = try self.desugarFunctionDecl(func) },
+            .impl_decl => |impl| .{ .impl_decl = try self.desugarImplDecl(impl) },
+            .priv_impl_decl => |impl| .{ .priv_impl_decl = try self.desugarImplDecl(impl) },
             .macro => |mac| .{ .macro = try self.desugarMacroDecl(mac) },
             .priv_macro => |mac| .{ .priv_macro = try self.desugarMacroDecl(mac) },
             else => item,
         };
+    }
+
+    /// Desugar an `impl` block. The impl is the container of its methods:
+    /// the `__for_N` helpers lifted out of them become private functions
+    /// of the impl, where their bare `__for_N(...)` calls resolve (the
+    /// impl's scope, not the target struct's).
+    fn desugarImplDecl(self: *Desugarer, impl: *const ast.ImplDecl) !*const ast.ImplDecl {
+        const enclosing_helpers = self.openHelperContainer();
+        defer self.closeHelperContainer(enclosing_helpers);
+        var functions: std.ArrayList(*const ast.FunctionDecl) = .empty;
+        for (impl.functions) |function| {
+            try functions.append(self.allocator, try self.desugarFunctionDecl(function));
+        }
+        try functions.appendSlice(self.allocator, self.pending_helpers.items);
+        var desugared = impl.*;
+        desugared.functions = try functions.toOwnedSlice(self.allocator);
+        return self.create(ast.ImplDecl, desugared);
     }
 
     fn desugarStructItem(self: *Desugarer, item: ast.StructItem) !ast.StructItem {
@@ -2337,7 +2370,7 @@ pub const Desugarer = struct {
         const return_type = clause.return_type orelse try self.anyTypeExpr(span);
 
         // ----- 3. Synthesize the closure struct name `__closure_N`.
-        const closure_index = self.nextClosureIndex();
+        const closure_index = takeNextIndex(&self.counters().closure);
         const struct_name_text = try std.fmt.allocPrint(self.allocator, "__closure_{d}", .{closure_index});
         const struct_name_id = try interner_mut.intern(struct_name_text);
         const struct_name: ast.StructName = .{
@@ -3225,8 +3258,7 @@ pub const Desugarer = struct {
     fn desugarForEnumerable(self: *Desugarer, fe: *const ast.ForExpr) !*const ast.Expr {
         const meta = ast.NodeMeta{ .span = .{ .start = 0, .end = 0 } };
 
-        const name_str = try std.fmt.allocPrint(self.allocator, "__for_{d}", .{self.for_counter});
-        self.for_counter += 1;
+        const name_str = try std.fmt.allocPrint(self.allocator, "__for_{d}", .{takeNextIndex(&self.counters().for_comprehension)});
         const helper_name = try self.interner.intern(name_str);
         const state_name = try self.interner.intern("__state");
         const next_state_name = try self.interner.intern("__next_state");
@@ -3730,16 +3762,16 @@ pub const Desugarer = struct {
             .raises = clause.raises,
         };
         // The wrapper name must be UNIQUE PER REFERENCE (see
-        // `fnref_eta_counter`): the referenced function's name is folded
-        // in (identifier-safe characters only) for debuggability, and the
-        // counter guarantees uniqueness even for operator references or
-        // repeated references to the same target.
+        // `SharedCounters.function_reference_wrapper`): the referenced
+        // function's name is folded in (identifier-safe characters only)
+        // for debuggability, and the counter guarantees uniqueness even
+        // for operator references or repeated references to the same
+        // target.
         const wrapper_name_text = blk: {
             var buffer: std.ArrayListUnmanaged(u8) = .empty;
             errdefer buffer.deinit(self.allocator);
             try buffer.appendSlice(self.allocator, "__fnref_eta_");
-            try buffer.print(self.allocator, "{d}_", .{self.fnref_eta_counter});
-            self.fnref_eta_counter += 1;
+            try buffer.print(self.allocator, "{d}_", .{takeNextIndex(&self.counters().function_reference_wrapper)});
             for (self.interner.get(fr.function)) |character| {
                 if (std.ascii.isAlphanumeric(character) or character == '_') {
                     try buffer.append(self.allocator, character);
@@ -3777,7 +3809,7 @@ pub const Desugarer = struct {
     /// the same decl — and the same name — into every expansion site; two
     /// expansions in one struct would then emit two functions under one
     /// symbol and the ZIR builder's name-keyed deduplication silently fuses
-    /// them (see `anon_fn_unique_counter`). The rename keeps the
+    /// them (see `SharedCounters.anonymous_function`). The rename keeps the
     /// `__anon_fn_` prefix (the anonymous-function recognizers key on it)
     /// and is safe because downstream references to the closure are by
     /// function-group ID; the name only becomes the emitted symbol. A decl
@@ -3789,10 +3821,9 @@ pub const Desugarer = struct {
         const unique_name_text = try std.fmt.allocPrint(
             self.allocator,
             "{s}__x{d}",
-            .{ original_name, self.anon_fn_unique_counter },
+            .{ original_name, takeNextIndex(&self.counters().anonymous_function) },
         );
         defer self.allocator.free(unique_name_text);
-        self.anon_fn_unique_counter += 1;
         // Copy the whole declaration so every field the rename does not
         // touch — provenance included — survives.
         var renamed_decl = decl.*;
@@ -4177,10 +4208,10 @@ test "P1-02-A critic: each struct keeps its own lifted __for_N helpers and none 
 }
 
 test "P1-02-A critic: a for comprehension in a pub error method keeps its lifted __for_N helper in the generated struct" {
-    // `desugarErrorDecls` desugars the error's own methods while it rewrites
-    // `pub error` into a struct + impl. The comprehension becomes a call to a
-    // lifted helper; the generated struct is the method's container, so the
-    // helper belongs in it.
+    // `desugarErrorDecls` rewrites `pub error` into a struct + impl without
+    // touching method bodies; the post-expansion `desugarProgram` then
+    // desugars the error's own methods in the generated struct, which is
+    // their container, so the lifted helper belongs in it.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -4197,19 +4228,25 @@ test "P1-02-A critic: a for comprehension in a pub error method keeps its lifted
 
     var desugarer = Desugarer.init(alloc, parser.interner, null);
     try desugarer.desugarErrorDecls(&program);
-
+    // The pre-collect rewrite is structural: nothing is lifted yet.
     try std.testing.expectEqual(@as(usize, 1), program.structs.len);
-    try std.testing.expectEqual(@as(usize, 1), try countLiftedForHelpersForTest(parser.interner, program.structs[0].items));
-    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, program.top_items));
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, program.structs[0].items));
+
+    const desugared = try desugarer.desugarProgram(&program);
+    try std.testing.expectEqual(@as(usize, 1), desugared.structs.len);
+    try std.testing.expectEqual(@as(usize, 1), try countLiftedForHelpersForTest(parser.interner, desugared.structs[0].items));
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, desugared.top_items));
+    try std.testing.expectEqual(@as(usize, 0), try countImplLiftedForHelpersForTest(parser.interner, try onlyImplForTest(desugared.top_items)));
 }
 
 test "zap-run critic 1: a for comprehension in a user override of an Error method keeps its lifted helper in the generated impl" {
     // A user override of `message`/`kind`/`source`/`code` becomes a method
-    // of the generated `impl Error`; desugaring its body lifts a `__for_N`
-    // helper, which used to be dropped. The impl is the override's
-    // container: its bare `__for_N(...)` call resolves in the impl's scope
-    // (not the struct's), so the helper must be a private function of the
-    // impl. End to end, `Error.message(%E{})` then prints `1`.
+    // of the generated `impl Error`. The pre-collect rewrite keeps its body
+    // as written (a macro expansion may still produce a `for` in it); the
+    // post-expansion `desugarProgram` desugars it in the impl, which is the
+    // override's container: its bare `__for_N(...)` call resolves in the
+    // impl's scope (not the struct's), so the helper must be a private
+    // function of the impl.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -4226,24 +4263,171 @@ test "zap-run critic 1: a for comprehension in a user override of an Error metho
 
     var desugarer = Desugarer.init(alloc, parser.interner, null);
     try desugarer.desugarErrorDecls(&program);
+    try std.testing.expectEqual(@as(usize, 0), try countImplLiftedForHelpersForTest(parser.interner, try onlyImplForTest(program.top_items)));
 
-    try std.testing.expectEqual(@as(usize, 1), program.structs.len);
-    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, program.structs[0].items));
-    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, program.top_items));
-    var impl_helper_count: usize = 0;
-    var saw_impl = false;
-    for (program.top_items) |item| {
-        if (item != .impl_decl) continue;
-        saw_impl = true;
-        for (item.impl_decl.functions) |function| {
-            if (!std.mem.startsWith(u8, parser.interner.get(function.name), "__for_")) continue;
-            try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, function.origin);
-            try std.testing.expectEqual(ast.FunctionDecl.Visibility.private, function.visibility);
-            impl_helper_count += 1;
+    const desugared = try desugarer.desugarProgram(&program);
+    try std.testing.expectEqual(@as(usize, 1), desugared.structs.len);
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, desugared.structs[0].items));
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, desugared.top_items));
+    try std.testing.expectEqual(@as(usize, 1), try countImplLiftedForHelpersForTest(parser.interner, try onlyImplForTest(desugared.top_items)));
+}
+
+test "impl-for-silent-nil: a pub error that reaches desugarProgram is desugared through its struct and impl containers" {
+    // A `pub error` that survives to `desugarProgram` (script mode, or one
+    // a macro emits) is rewritten there and its pieces desugared in their
+    // containers: the error's own method's helper in the generated struct,
+    // the override's helper in the generated impl.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc,
+        \\pub error E {
+        \\  pub fn message(e :: E) -> String {
+        \\    String.join(for v <- [1] { Integer.to_string(v) }, ",")
+        \\  }
+        \\  pub fn doubled(values :: [i64]) -> [i64] {
+        \\    for value <- values { value * 2 }
+        \\  }
+        \\}
+    );
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var desugarer = Desugarer.init(alloc, parser.interner, null);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    var struct_helper_count: usize = 0;
+    for (desugared.top_items) |item| {
+        const struct_decl = switch (item) {
+            .struct_decl, .priv_struct_decl => |decl| decl,
+            else => continue,
+        };
+        struct_helper_count += try countLiftedForHelpersForTest(parser.interner, struct_decl.items);
+    }
+    try std.testing.expectEqual(@as(usize, 1), struct_helper_count);
+    try std.testing.expectEqual(@as(usize, 1), try countImplLiftedForHelpersForTest(parser.interner, try onlyImplForTest(desugared.top_items)));
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, desugared.top_items));
+}
+
+/// Count the compiler-generated private `__for_N` helpers among an impl's
+/// functions, failing when one lacks compiler provenance.
+fn countImplLiftedForHelpersForTest(interner: *const ast.StringInterner, impl: *const ast.ImplDecl) !usize {
+    var helper_count: usize = 0;
+    for (impl.functions) |function| {
+        if (!std.mem.startsWith(u8, interner.get(function.name), "__for_")) continue;
+        try std.testing.expectEqual(ast.FunctionDecl.Origin.compiler_generated, function.origin);
+        try std.testing.expectEqual(ast.FunctionDecl.Visibility.private, function.visibility);
+        helper_count += 1;
+    }
+    return helper_count;
+}
+
+/// The single impl among `top_items`.
+fn onlyImplForTest(top_items: []const ast.TopItem) !*const ast.ImplDecl {
+    var found: ?*const ast.ImplDecl = null;
+    for (top_items) |item| {
+        const impl = switch (item) {
+            .impl_decl, .priv_impl_decl => |decl| decl,
+            else => continue,
+        };
+        try std.testing.expect(found == null);
+        found = impl;
+    }
+    return found orelse error.TestExpectedImpl;
+}
+
+test "impl-for-silent-nil: a for comprehension in a user impl method is lifted into a private helper of the impl" {
+    // `desugarTopItem` used to pass an impl through untouched, so the
+    // comprehension reached HIR raw and lowered to a silent `nil`. The impl
+    // is its methods' container: the bare `__for_N(...)` call resolves in
+    // the impl's scope, so the helper must be a private function of the
+    // impl, and the method must call it instead of holding the `for`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc,
+        \\pub protocol Scaling {
+        \\  fn scaled(scaling) -> [i64]
+        \\}
+        \\
+        \\pub struct Factor {
+        \\  factor :: i64
+        \\}
+        \\
+        \\pub impl Scaling for Factor {
+        \\  pub fn scaled(scaling :: Factor) -> [i64] {
+        \\    for element <- [1, 2] {
+        \\      for column <- [10, 20] { element * column * scaling.factor }
+        \\    }
+        \\  }
+        \\}
+    );
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var desugarer = Desugarer.init(alloc, parser.interner, null);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    const impl = try onlyImplForTest(desugared.top_items);
+    // The nested comprehension lifts two helpers, both into the impl.
+    try std.testing.expectEqual(@as(usize, 2), try countImplLiftedForHelpersForTest(parser.interner, impl));
+    try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, desugared.top_items));
+    for (desugared.structs) |struct_decl| {
+        try std.testing.expectEqual(@as(usize, 0), try countLiftedForHelpersForTest(parser.interner, struct_decl.items));
+    }
+    const method = impl.functions[0];
+    try std.testing.expectEqualStrings("scaled", parser.interner.get(method.name));
+    const tail = method.clauses[0].body.?[method.clauses[0].body.?.len - 1];
+    try std.testing.expect(tail == .expr and tail.expr.* == .call);
+}
+
+test "impl-for-silent-nil: two staged desugarers sharing counters never mint the same __for_N helper name" {
+    // The staged pipeline gives each struct, graph impl and the top level
+    // its own `Desugarer`. A per-instance counter restarts at 0, so a
+    // struct and an impl of it desugared by different passes would both
+    // own a `__for_0/1`, and two functions of one name and arity in one
+    // container fuse into one.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc,
+        \\pub struct First {
+        \\  pub fn run(values :: [i64]) -> [i64] {
+        \\    for value <- values { value + 1 }
+        \\  }
+        \\}
+        \\
+        \\pub struct Second {
+        \\  pub fn run(values :: [i64]) -> [i64] {
+        \\    for value <- values { value + 2 }
+        \\  }
+        \\}
+    );
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    const first_program = ast.Program{ .structs = program.structs[0..1], .top_items = &.{} };
+    const second_program = ast.Program{ .structs = program.structs[1..2], .top_items = &.{} };
+
+    var shared_counters: Desugarer.SharedCounters = .{};
+    var first_desugarer = Desugarer.initWithSharedCounters(alloc, parser.interner, null, &shared_counters);
+    const first_desugared = try first_desugarer.desugarProgram(&first_program);
+    var second_desugarer = Desugarer.initWithSharedCounters(alloc, parser.interner, null, &shared_counters);
+    const second_desugared = try second_desugarer.desugarProgram(&second_program);
+
+    var helper_names: std.ArrayList([]const u8) = .empty;
+    for ([_]ast.Program{ first_desugared, second_desugared }) |desugared| {
+        for (desugared.structs[0].items) |item| {
+            if (item != .priv_function) continue;
+            const name = parser.interner.get(item.priv_function.name);
+            if (!std.mem.startsWith(u8, name, "__for_")) continue;
+            try helper_names.append(alloc, name);
         }
     }
-    try std.testing.expect(saw_impl);
-    try std.testing.expectEqual(@as(usize, 1), impl_helper_count);
+    try std.testing.expectEqual(@as(usize, 2), helper_names.items.len);
+    try std.testing.expect(!std.mem.eql(u8, helper_names.items[0], helper_names.items[1]));
 }
 
 /// A one-clause compiler-generated anonymous-function expression for the
