@@ -80,10 +80,16 @@
   connection to a fresh `Socket.Server`-owned connection process, which
   completes the TLS handshake there — within `handshake_timeout_ms` of
   the accept — then moves the established `Socket` to itself and calls
-  the handler, whose `receive Socket` adopts it. A slow, distant, or
-  silent client therefore holds only its own connection process, never
-  the acceptor; one whose handshake fails or times out is closed before
-  any handler code runs.
+  the handler, whose `receive Socket` adopts it. The acceptor therefore
+  never waits on a client's handshake: a slow, distant, or silent client
+  holds its own connection process; one whose handshake fails or times
+  out is closed before any handler code runs. Each in-flight handshake
+  does occupy one thread of the runtime's shared blocking pool (64 by
+  default, `ZAP_BLOCKING_MAX_THREADS`), which also runs every socket
+  accept, `recv` and `send` — so more simultaneous slow or silent
+  handshakes than the pool has threads delay the acceptor's next accept,
+  and all other socket I/O, until handshakes finish or reach
+  `handshake_timeout_ms`.
 
   Handlers do NOT trap: a handler crash arrives at its acceptor as an
   EXIT signal and is reaped into a retirement — one bad connection can
@@ -659,8 +665,10 @@ pub struct Socket.Server {
     `Tls`, which accepts the TCP connection WITHOUT its handshake and
     returns it pending, carrying its own deadline `handshake_timeout_ms`
     from now — the handshake runs later, in the connection's own process
-    (`tls_connection_main`), so no client's handshake ever holds the
-    acceptor or is bounded by its poll. An `:etimedout` on a quiet poll is
+    (`tls_connection_main`), so the acceptor never waits on a client's
+    handshake and no handshake is bounded by its poll (each in-flight
+    handshake does hold a thread of the shared blocking pool, which this
+    accept also needs — see the module doc). An `:etimedout` on a quiet poll is
     the loop's heartbeat; any other accept failure is an error the loop
     simply re-loops past (a failed accept leaks no fd).
     """

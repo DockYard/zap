@@ -739,7 +739,9 @@ consumer surface is `probe`/`port`/`drain`/`stop` (thin wrappers over
   `Socket.Server.port` (bounded request-poll). TLS rides an options
   transport union (`Socket.Server.Transport.Tcp | Tls(Tls.ServerConfig)`,
   a UNION-CONSTRUCTION field DEFAULT — works) dispatching the
-  bind/accept pair to `Tls.listen`/`Tls.accept`; TLS + pool > 1 exits
+  bind/accept pair to `Tls.listen`/`Tls.transport_accept` (each
+  connection's own process then completes the handshake with
+  `Tls.handshake`, under `handshake_timeout_ms`); TLS + pool > 1 exits
   `:tls_pool_unsupported` (the tls_listen ABI carries no reuse_port).
 - **API delta.** Deleted: `Socket.ServerState` (the handle is the
   typed manager pid), `init`, `admitted`, `reap_signals`, `draining?`,
