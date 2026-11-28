@@ -21,7 +21,9 @@ pub struct Concurrency.TlsServerTest {
   #   * a client whose handshake is slow (past the accept poll) or never
   #     comes neither holds the acceptor nor outlives its deadline, and a
   #     drain that closes the listener mid-handshake leaves the shared
-  #     configuration alive for that handshake;
+  #     configuration alive for that handshake, and one whose grace runs out
+  #     first kills the handshaking connection process, which releases its
+  #     reference with its socket;
   #   * N clients connect CONCURRENTLY with the proven S4
   #     `Tls.connect_host_insecure` (self-signed fixture), each round-tripping
   #     a DISTINCT payload through its own handler over TLS — all N correct;
@@ -519,6 +521,44 @@ pub struct Concurrency.TlsServerTest {
 
       # The last holder let go: the configuration is scrubbed and freed, and
       # every fd was reclaimed exactly once.
+      assert(Tls.server_config_live_count() == base_configs)
+      assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
+      _unreg = Process.unregister(:tls_echo_coordinator)
+    }
+
+    test("a drain whose grace is shorter than the handshake deadline kills a connection process mid-handshake: its configuration reference and its socket are released, and the client is dropped at once") {
+      assert(Process.register(:tls_echo_coordinator))
+      base = Socket.live_count()
+      base_configs = Tls.server_config_live_count()
+      config = %Tls.ServerConfig{cert_pem: Concurrency.TlsServerTest.cert_pem(), key_pem: Concurrency.TlsServerTest.key_pem(), alpn: ["http/1.1"]}
+      # A 30 s handshake deadline and a 200 ms drain grace: only the drain's
+      # force-close can end the silent client's handshake within this test.
+      server = Socket.Server.start_link(&Concurrency.TlsServerTest.handler_entry/0, %Socket.ServerOptions{address: Socket.Address.loopback(0), transport: Socket.Server.Transport.Tls(config), handshake_timeout_ms: 30000, shutdown_timeout_ms: 200})
+      port = Socket.Server.port(server)
+      assert(Concurrency.TlsServerTest.await_live_count(base + 1, Process.monotonic_millis() + 5000))
+
+      silent = Process.spawn(&Concurrency.TlsServerTest.silent_client_entry/0)
+      _port_sent = Process.send((Pid.of(silent.raw) :: Pid(i64)), port)
+      assert(Concurrency.TlsServerTest.await_report() == -2)
+      # Admitted: its connection process is parked in the offloaded handshake,
+      # waiting for a ClientHello that never comes.
+      assert(Concurrency.TlsServerTest.await_admitted(server, 1, Process.monotonic_millis() + 5000))
+      assert(Tls.server_config_live_count() == base_configs + 1)
+
+      # The drain closes the listener, waits out the 200 ms grace, and kills
+      # the straggler mid-offload; it returns once the instance is down.
+      drain_started_at = Process.monotonic_millis()
+      _drained = Socket.Server.drain(server)
+      assert(Process.monotonic_millis() - drain_started_at < 5000)
+
+      # The kill aborted the handshake and the teardown closed the pending
+      # socket: the client read EOF long before its own 5 s recv timeout.
+      silent_elapsed = Concurrency.TlsServerTest.await_report()
+      assert(silent_elapsed >= 0)
+      assert(silent_elapsed < 4000)
+
+      # The killed connection's configuration reference went with its socket:
+      # the configuration is scrubbed and freed, and every fd was reclaimed.
       assert(Tls.server_config_live_count() == base_configs)
       assert(Concurrency.TlsServerTest.await_live_count(base, Process.monotonic_millis() + 5000))
       _unreg = Process.unregister(:tls_echo_coordinator)

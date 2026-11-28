@@ -26,9 +26,14 @@
     transparently decrypt/encrypt via the SAME record layer the client uses.
 
   This is how `Socket.Server` serves TLS: its acceptor only accepts, and each
-  connection's process runs the handshake, so a slow, distant, or silent
-  client holds only its own connection process, for at most
-  `handshake_timeout_ms`. `Tls.accept(listener, timeout_ms)` is the one-call
+  connection's process runs the handshake, so the acceptor never waits on a
+  client's handshake: a slow, distant, or silent client holds its own
+  connection process, for at most `handshake_timeout_ms`. Each in-flight
+  handshake does occupy one thread of the runtime's shared blocking pool (64
+  by default, `ZAP_BLOCKING_MAX_THREADS`), which also runs every socket
+  accept, `recv` and `send`, so more simultaneous slow or silent handshakes
+  than the pool has threads delay the next accept, and all other socket I/O,
+  until handshakes finish or reach their deadlines. `Tls.accept(listener, timeout_ms)` is the one-call
   form (both steps, back to back, in the caller) for a process that serves
   one connection at a time.
 
@@ -451,16 +456,16 @@ pub struct Tls {
 
   @doc = """
     Accepts the next inbound connection on a TLS `listener` WITHOUT running its
-    handshake, waiting at most `timeout_ms` for one to arrive (`0` = no
-    deadline; the bounded accept a trapping acceptor loop needs to stay
-    shutdown-responsive). Returns `Result.Ok(socket)` at once — a PENDING TLS
+    handshake, waiting at most `timeout_ms` for one to arrive (`0` or a
+    negative value = no deadline; the bounded accept a trapping acceptor loop
+    needs to stay shutdown-responsive). Returns `Result.Ok(socket)` at once — a PENDING TLS
     `Socket` — or `Result.Error(%Socket.Error{...})`: `:etimedout` when no
     connection arrives in time, `:tls_config_invalid` for a listener that was
     not bound with `Tls.listen`, or a transport reason from the accept.
 
     The pending `Socket` carries a reference to the listener's configuration and
     its own ABSOLUTE handshake deadline, `handshake_timeout_ms` after this
-    accept (`0` = none). Complete it with `Tls.handshake/1` before any I/O:
+    accept (`0` or a negative value = none). Complete it with `Tls.handshake/1` before any I/O:
     until then `Socket.recv`/`send` refuse it with `:tls_handshake_pending`. It is
     an ordinary single-owner `Socket`, so it can be `Process.send_move`d first —
     the deadline travels with it and a move never resets it. Because this call
@@ -550,8 +555,9 @@ pub struct Tls {
     The caller waits out the client's handshake, so this suits a process that
     serves one connection at a time. A server loop accepting many clients uses
     the two steps apart, running each handshake in the connection's own
-    process — `Socket.Server` does — so no client's handshake ever holds the
-    accept loop. The accepted TLS `Socket` is single-owner and move-only:
+    process — `Socket.Server` does — so the accept loop never waits on a
+    client's handshake (within the shared blocking pool's capacity — see the
+    module doc). The accepted TLS `Socket` is single-owner and move-only:
     `Process.send_move` it to another process and the session travels with the
     handle.
 

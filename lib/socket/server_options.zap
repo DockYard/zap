@@ -47,11 +47,19 @@
     of being ACCEPTED, or it is closed before any handler code runs. The
     deadline is fixed at the accept and travels with the connection
     (`Tls.transport_accept`), and the handshake runs in the connection's
-    own process, so a slow, distant, or silent client holds only its own
-    connection process, for at most this long — never the acceptor, and
-    never bounded by `accept_poll_ms`. `0` means no deadline: a client that
-    never speaks then holds its connection process (still never the
-    acceptor) until it disconnects.
+    own process, so the acceptor never waits on a client's handshake: a
+    slow, distant, or silent client holds its own connection process, for
+    at most this long, and its handshake is never cut short by
+    `accept_poll_ms`. `0` (or any negative value) means no deadline: a
+    client that never speaks then holds its connection process until it
+    disconnects.
+    The handshake itself occupies one thread of the runtime's shared
+    blocking pool (64 threads by default, `ZAP_BLOCKING_MAX_THREADS`) for
+    as long as it runs, and that pool also runs every socket accept,
+    `recv` and `send`: while more handshakes are in flight than the pool
+    has threads — many slow or silent clients at once — the acceptor's
+    next accept, and all other socket I/O in the program, wait behind
+    them until handshakes finish or reach their deadlines.
 
   It lives in its own file per one-struct-per-file, and the file
   graph stays acyclic by rule: `Socket.Server` (a `use Server` struct

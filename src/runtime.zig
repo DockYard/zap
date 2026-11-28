@@ -8480,21 +8480,21 @@ pub const SocketRuntime = struct {
     }
 
     /// The gate-OFF close funnel — the twin of `abi.zig`'s
-    /// `closeResolvedSocket`, and the one place a gate-OFF domain `close`
-    /// result is acted on: close the fd, then drop the TLS state the slot
-    /// carried. A `.tls_listener` or a `.tls_server_pending` connection
-    /// releases its one `*TlsServerConfig` reference (the last release scrubs
-    /// the private key); a `.tls_session` scrubs + frees its `*TlsSession`; a
-    /// `.plain` socket carries none.
+    /// `closeResolvedSocket`: drop the TLS state the slot carried, then close
+    /// the fd, in that order (`socket_io.closeSocketWithTlsState` — a
+    /// session's `close_notify` must leave over this fd before it closes). A
+    /// `.tls_listener` or a `.tls_server_pending` connection releases its one
+    /// `*TlsServerConfig` reference (the last release scrubs the private key);
+    /// a `.tls_session` scrubs + frees its `*TlsSession`; a `.plain` socket
+    /// carries none.
     fn gateOffCloseResolved(closed: socket_table.SocketDomain.ClosedSocket) void {
-        socket_io.closeFd(closed.fd);
-        if (closed.tls_state) |state| switch (closed.kind) {
-            .tls_listener, .tls_server_pending => socket_io.tlsServerConfigRelease(state),
-            .tls_session => socket_io.tlsFreeSession(state),
+        socket_io.closeSocketWithTlsState(closed.fd, if (closed.tls_state) |state| switch (closed.kind) {
+            .tls_listener, .tls_server_pending => .{ .server_config_reference = state },
+            .tls_session => .{ .session = state },
             // A plaintext slot never holds TLS state (socket_table.zig: every
             // attach binds the state and flips the kind in one step).
             .plain => unreachable,
-        };
+        } else .none);
     }
 
     /// `Socket.close`: close a socket this program owns — recycles the
@@ -8732,7 +8732,7 @@ pub const SocketRuntime = struct {
             };
             if (!gateOffDomain().attachServerConfig(handle, 0, config)) {
                 socket_io.tlsServerConfigRelease(config);
-                if (gateOffDomain().close(handle)) |closed| socket_io.closeFd(closed.fd);
+                if (gateOffDomain().close(handle)) |closed| gateOffCloseResolved(closed);
                 gate_off_last_error = @intFromEnum(socket_io.Reason.other);
                 return 0;
             }
@@ -8844,14 +8844,16 @@ pub const SocketRuntime = struct {
 
     /// `Tls.upgrade_server`'s handshake leg (server STARTTLS, Phase S5): parse a
     /// one-shot config from the supplied cert/key/ALPN, run the server handshake
-    /// over an OWNED plaintext socket, RELEASE the config's only reference
-    /// immediately after (the session keeps only the derived secrets — the
-    /// long-lived key never outlives the call), and on success CONSUME the
-    /// plaintext handle (`upgradeToTls`, gen bumped) returning the TLS successor
-    /// bits (never `0`). Returns `0` on failure with the reason in the
+    /// over an OWNED plaintext socket, and on success CONSUME the handle (gen
+    /// bumped) returning the TLS successor bits (never `0`); the session keeps
+    /// only the derived secrets. Returns `0` on failure with the reason in the
     /// last-error slot. A socket that already carries TLS state is refused with
-    /// `invalid_argument` before any config is parsed. Gate-ON offloads;
-    /// gate-OFF runs inline.
+    /// `invalid_argument` before any config is parsed. Gate-ON offloads the
+    /// handshake, so the socket holds the config's only reference while it runs
+    /// (`zap_socket_tls_server_upgrade`: pending, then `completeServerUpgrade`)
+    /// — a kill during it releases the reference with the socket, and after a
+    /// failed handshake the caller's close does. Gate-OFF runs it inline and
+    /// releases the reference the moment it ends (`upgradeToTls` on success).
     pub fn tls_server_upgrade(handle_bits: u64, cert_pem: []const u8, key_pem: []const u8, alpn_wire: []const u8, timeout_ms: i64) u64 {
         if (comptime runtime_concurrency_active) {
             return ZapConcurrencyKernel.zap_socket_tls_server_upgrade(

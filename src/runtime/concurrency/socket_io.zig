@@ -2918,6 +2918,13 @@ pub const SocketStream = struct {
     /// The owning process's `pending_kill` atomic (captured on-core before the
     /// offload), observed once per poll quantum; `null` = not kill-bounded.
     kill_flag: ?*std.atomic.Value(bool),
+    /// Whether a fill or drain may WAIT for the socket to become ready: `true`
+    /// for every operation armed by `init`/`rearm`/`rearmUntil` (each wait is
+    /// bounded by `deadline_ms` and `kill_flag`); `false` after
+    /// `rearmWithoutWaiting`, when every fill and drain makes only the progress
+    /// the socket allows at once and fails with `timed_out` the moment it would
+    /// have to wait.
+    waits_for_readiness: bool,
     /// The encrypted-from-server reader interface handed to `Client.init` as
     /// `input`. Its buffer MUST be `>= tls_min_buffer_len`.
     reader_interface: std.Io.Reader,
@@ -2948,6 +2955,7 @@ pub const SocketStream = struct {
             .handle = handle,
             .deadline_ms = absoluteDeadline(timeout_ms),
             .kill_flag = kill_flag,
+            .waits_for_readiness = true,
             .reader_interface = .{
                 .buffer = read_buffer,
                 .vtable = &.{
@@ -3001,6 +3009,25 @@ pub const SocketStream = struct {
     pub fn rearmUntil(self: *SocketStream, deadline_ms: i64, kill_flag: ?*std.atomic.Value(bool)) void {
         self.deadline_ms = deadline_ms;
         self.kill_flag = kill_flag;
+        self.waits_for_readiness = true;
+        self.read_reason = .ok;
+        self.write_reason = .ok;
+    }
+
+    /// Re-arm for an operation that must NEVER WAIT on the peer: every later
+    /// fill and drain makes only the progress the socket allows at once (one
+    /// zero-timeout readiness check per attempt) and fails with `timed_out`
+    /// the moment it would have to wait. No kill flag is observed: an
+    /// operation that cannot wait needs none, and the one captured for an
+    /// earlier operation may belong to a previous owner. `tlsFreeSession`'s
+    /// `close_notify` uses it: the close funnels run on a scheduler core (an
+    /// explicit close inline, a teardown sweep), so however full the peer
+    /// leaves its receive window, the alert either leaves at once or is given
+    /// up.
+    pub fn rearmWithoutWaiting(self: *SocketStream) void {
+        self.deadline_ms = 0;
+        self.kill_flag = null;
+        self.waits_for_readiness = false;
         self.read_reason = .ok;
         self.write_reason = .ok;
     }
@@ -3034,7 +3061,7 @@ pub const SocketStream = struct {
                     return error.ReadFailed;
                 }
             }
-            var quantum: i32 = poll_quantum_ms;
+            var quantum: i32 = if (self.waits_for_readiness) poll_quantum_ms else 0;
             if (has_deadline) {
                 const remaining = self.deadline_ms - monotonicMillis();
                 if (remaining <= 0) {
@@ -3044,7 +3071,15 @@ pub const SocketStream = struct {
                 if (remaining < quantum) quantum = @intCast(remaining);
             }
             switch (waitReadable(handle, quantum)) {
-                .timeout => continue, // re-check deadline + kill
+                .timeout => {
+                    // Not readable now: an operation that may not wait gives
+                    // up; any other re-checks its deadline + kill and waits on.
+                    if (!self.waits_for_readiness) {
+                        self.read_reason = .timed_out;
+                        return error.ReadFailed;
+                    }
+                    continue;
+                },
                 .failed => {
                     self.read_reason = .other;
                     return error.ReadFailed;
@@ -3188,7 +3223,7 @@ pub const SocketStream = struct {
                     return error.WriteFailed;
                 }
             }
-            var quantum: i32 = poll_quantum_ms;
+            var quantum: i32 = if (self.waits_for_readiness) poll_quantum_ms else 0;
             if (has_deadline) {
                 const remaining = self.deadline_ms - monotonicMillis();
                 if (remaining <= 0) {
@@ -3198,7 +3233,15 @@ pub const SocketStream = struct {
                 if (remaining < quantum) quantum = @intCast(remaining);
             }
             switch (waitWritable(handle, quantum)) {
-                .timeout => continue, // re-check deadline + kill
+                .timeout => {
+                    // No room now: an operation that may not wait gives up;
+                    // any other re-checks its deadline + kill and waits on.
+                    if (!self.waits_for_readiness) {
+                        self.write_reason = .timed_out;
+                        return error.WriteFailed;
+                    }
+                    continue;
+                },
                 .failed => {
                     self.write_reason = .other;
                     return error.WriteFailed;
@@ -3601,6 +3644,7 @@ pub const TlsSession = struct {
             .allocator = allocator,
             .handshake_complete = false,
         };
+        _ = tls_session_live_total.fetchAdd(1, .monotonic);
         return session;
     }
 
@@ -3682,16 +3726,20 @@ pub const TlsSession = struct {
         allocator.free(session.plaintext_in);
         allocator.free(session.plaintext_out);
         allocator.destroy(session);
+        _ = tls_session_live_total.fetchSub(1, .release);
     }
 };
 
-/// Best-effort budget (ms) for the graceful `close_notify` write on teardown.
-/// A single small alert record almost always leaves in the first non-blocking
-/// `send(2)` (the OS send buffer has room), so this bounds only the rare
-/// full-window case — it must NEVER hang a teardown, so `tlsFreeSession`
-/// re-arms this tight deadline with NO kill flag (the handshake-era flag may
-/// dangle after a move) and the fd is closed immediately after regardless.
-const close_notify_budget_ms: i64 = 250;
+/// How many `TlsSession` boxes are alive in this runtime: created and not yet
+/// scrubbed and freed (`deinit`). Each holds one connection's traffic secrets,
+/// so this is the session-leak oracle: once every TLS connection has closed it
+/// is back at its baseline, on every exit path (`tlsSessionLiveCount`).
+var tls_session_live_total: std.atomic.Value(i64) = .init(0);
+
+/// The number of `TlsSession`s currently alive (see `tls_session_live_total`).
+pub fn tlsSessionLiveCount() i64 {
+    return tls_session_live_total.load(.acquire);
+}
 
 /// Allocate a heap-stable `TlsSession` over `fd` (already `O_NONBLOCK`) from
 /// the page allocator (the kernel-memory convention), returning it ERASED to
@@ -3983,16 +4031,21 @@ pub fn tlsSend(
 
 /// SECURITY: free a TLS session on ANY teardown path (explicit close, kill/
 /// crash sweep, handoff-undo, dead-letter reclaim). Best-effort graceful
-/// `close_notify` FIRST (only if the handshake completed) — re-armed with a
-/// tight deadline and NO kill flag so it can NEVER hang teardown and never
-/// dereferences a possibly-dangling handshake-era kill flag — then scrub the
-/// key material and free (`TlsSession.deinit` → `secureZero` + free). Called
-/// EXACTLY ONCE per session because the fd is closed exactly once (the
-/// single-owner invariant), so the session is freed exactly once.
+/// `close_notify` FIRST (only if the handshake completed), over the session's
+/// fd — which must still be OPEN: the close funnel (`closeSocketWithTlsState`)
+/// frees the session before it closes the fd, because a closed fd's number is
+/// handed to the next socket any thread opens. The alert is pushed WITHOUT
+/// WAITING (`rearmWithoutWaiting`): this runs on a scheduler core, so a peer
+/// that leaves no room in its receive window can never stall it (the alert is
+/// then given up), and the possibly-dangling kill flag of an earlier operation
+/// is never read. Then the key material is scrubbed and the box freed
+/// (`TlsSession.deinit` → `secureZero` + free). Called EXACTLY ONCE per
+/// session because the fd is closed exactly once (the single-owner
+/// invariant), so the session is freed exactly once.
 pub fn tlsFreeSession(session_opaque: *anyopaque) void {
     const session: *TlsSession = @ptrCast(@alignCast(session_opaque));
     if (session.handshake_complete) {
-        session.stream.rearm(close_notify_budget_ms, null);
+        session.stream.rearmWithoutWaiting();
         // `client.end`/`server.end` flush buffered plaintext + append the
         // `close_notify` alert into the adapter's output buffer; the adapter
         // flush pushes it to the wire (the same double-flush). Best-effort —
@@ -4001,6 +4054,39 @@ pub fn tlsFreeSession(session_opaque: *anyopaque) void {
         session.stream.outputWriter().flush() catch {};
     }
     session.deinit();
+}
+
+/// The TLS state a closing socket's slot carried, as a close funnel hands it
+/// to `closeSocketWithTlsState` (the funnels map the socket domain's
+/// `SocketKind` onto it).
+pub const SocketTlsState = union(enum) {
+    /// A plaintext socket: no TLS state.
+    none,
+    /// One reference to a shared `*TlsServerConfig`: a TLS listener's, or an
+    /// accepted connection's that is still pending its handshake.
+    server_config_reference: *anyopaque,
+    /// A `*TlsSession`.
+    session: *anyopaque,
+};
+
+/// SECURITY: close a socket's fd together with the TLS state its slot carried
+/// — the one close order both close funnels share (gate-ON `closeResolvedSocket`
+/// in `abi.zig`, gate-OFF `gateOffCloseResolved` in `runtime.zig`). The TLS
+/// state is dropped FIRST, while the fd is still open: a session's
+/// `close_notify` must reach THIS connection's peer, and the moment the fd is
+/// closed its number is the lowest free one, which the next socket any thread
+/// opens receives — an alert written after the close would land in that
+/// unrelated connection. A config reference is released (the last release
+/// scrubs the private key); a session is scrubbed and freed after its
+/// best-effort, non-waiting `close_notify` (`tlsFreeSession`). Then the fd is
+/// closed, exactly once.
+pub fn closeSocketWithTlsState(fd: Fd, tls_state: SocketTlsState) void {
+    switch (tls_state) {
+        .none => {},
+        .server_config_reference => |server_config| tlsServerConfigRelease(server_config),
+        .session => |session| tlsFreeSession(session),
+    }
+    closeFd(fd);
 }
 
 // ---------------------------------------------------------------------------
@@ -4016,7 +4102,9 @@ pub fn tlsFreeSession(session_opaque: *anyopaque) void {
 //
 // SECURITY: the long-lived private key lives ONLY in the shared
 // `TlsServerConfig` and is NEVER copied into a session — a `TlsSession` holds
-// only the ephemeral/derived secrets (scrubbed by `zeroizeSecrets`). The
+// only the ephemeral/derived secrets (scrubbed by `zeroizeSecrets`) — nor into
+// the handshake's `tls.Server.Options`, which holds it by reference
+// (`tlsServerHandshake`). The
 // config is reference counted (`tlsServerConfigRetain`/`Release`, the rustls
 // `Arc<ServerConfig>` shape) and scrubs the private key when its LAST
 // reference drops — never while a listener or a pending connection still
@@ -4060,10 +4148,14 @@ pub fn mapTlsServerInitError(err: tls.Server.InitError) Reason {
 /// shape): after construction nothing writes any field but `reference_count`,
 /// so any number of server handshakes may read it at once, on any threads.
 /// Every holder owns exactly one reference — the listener slot
-/// (`SocketKind.tls_listener`), each accepted connection still waiting for its
-/// handshake (`SocketKind.tls_server_pending`), or the one-shot STARTTLS
-/// upgrade — and drops it exactly once through `tlsServerConfigRelease`, on
-/// whichever path ends that holder. The LAST release scrubs and frees the
+/// (`SocketKind.tls_listener`), or a socket whose server handshake has not
+/// completed (`SocketKind.tls_server_pending`: an accepted connection, or,
+/// gate-ON, a server STARTTLS's socket holding its one-shot config while the
+/// offloaded handshake runs), or a gate-OFF server STARTTLS for the length of
+/// its inline handshake — and drops it exactly once through
+/// `tlsServerConfigRelease`, on whichever path ends that holder. A reference
+/// held by a socket slot is released by every close path that socket can
+/// take, a killed owner's teardown sweep included. The LAST release scrubs and frees the
 /// config, so closing a listener while a connection it accepted is mid-
 /// handshake (on a blocking-pool thread, in another process) leaves the
 /// config alive for that handshake, and the key is scrubbed the moment the
@@ -4391,8 +4483,10 @@ pub fn tlsServerConfigRetain(config_opaque: *anyopaque) void {
 /// SECURITY: drop one reference to a `TlsServerConfig`; the release that drops
 /// the LAST one scrubs the private key and frees the config. Every holder calls
 /// it exactly once, on whichever path ends it: a listener's close (explicit
-/// close, kill/crash sweep, handoff undo), a pending connection's close or its
-/// completed handshake, or the end of a one-shot STARTTLS upgrade. `.acq_rel`
+/// close, kill/crash sweep, handoff undo), a pending socket's close (the same
+/// paths) or its completed handshake (an accepted connection's, or a gate-ON
+/// server STARTTLS's), or the end of a gate-OFF server STARTTLS's inline
+/// handshake. `.acq_rel`
 /// makes every holder's reads of the config happen before the free: each
 /// release publishes its holder's reads, and the final one acquires them all.
 pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
@@ -4412,9 +4506,10 @@ pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
 /// (§8 DoS), exactly like the client path. The deadline is absolute because a
 /// pending connection's was fixed when it was ACCEPTED: one that has already
 /// passed fails at the first read instead of being granted a fresh budget. The
-/// caller holds a reference to the config for the whole call (the pending
-/// connection's, or the one-shot upgrade's), so it outlives the handshake even
-/// if the listener closes meanwhile. On success the session's `.server`
+/// caller holds a reference to the config for the whole call (a pending
+/// socket's — an accepted connection's, or a gate-ON server STARTTLS's — or a
+/// gate-OFF server STARTTLS's own), so it outlives the handshake even if the
+/// listener closes meanwhile. On success the session's `.server`
 /// arm is populated, `handshake_complete` is set, and `.ok` is returned. On
 /// failure returns a mapped `Reason`: a transport timeout/kill → the stashed
 /// transport reason; no usable cert/sig for the client → `tls_no_matching_cert`;
@@ -4427,8 +4522,14 @@ pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
 /// salt + signing blinding are drawn from a ChaCha DRBG SEEDED from the OS
 /// CSPRNG (also fail-closed) — a sound, non-failing randomness source for the
 /// in-place CertificateVerify signing — and the DRBG state is scrubbed too. The
-/// long-lived private key is read from the config to sign in place; only the
-/// signature bytes leave, never the key.
+/// long-lived private key is read from the config IN PLACE: the
+/// `tls.Server.Options` value this function builds on its stack — a pooled
+/// fiber stack under the M:N runtime, reused by later processes and never
+/// zeroed — holds a pointer to `config.private_key`, not a copy of it, and
+/// `tls.Server.init` signs through that pointer. Only the signature bytes
+/// leave, never the key. (`std.crypto`'s signing routines below `init` can
+/// still leave transient key-derived values in their own frames; nothing
+/// here scrubs those.)
 pub fn tlsServerHandshake(
     session_opaque: *anyopaque,
     config_opaque: *anyopaque,
@@ -4458,7 +4559,7 @@ pub fn tlsServerHandshake(
     const now = std.Io.Clock.now(.real, io());
     const server = tls.Server.init(session.stream.inputReader(), session.stream.outputWriter(), .{
         .cert_chain = config.cert_chain,
-        .private_key = config.private_key,
+        .private_key = &config.private_key,
         .alpn_protocols = config.alpn_protocols,
         .write_buffer = session.plaintext_out,
         .read_buffer = session.plaintext_in,
@@ -4533,6 +4634,93 @@ pub const test_ec_key_pem =
     \\BaeTvEdS1EHOoOmcVGvIPFV3JIf4K4+gTg==
     \\-----END EC PRIVATE KEY-----
 ;
+/// TEST FIXTURE (the TLS teardown cells in this file and in `abi.zig`): an
+/// ESTABLISHED TLS 1.3 session pair over one connected, non-blocking
+/// `socketpair(2)`. The server end is handshaken with the embedded fixture
+/// certificate and key, the client end insecurely (the fixture is
+/// self-signed). Both sessions are production heap boxes (`tlsSessionCreate`),
+/// so `tlsFreeSession` and the close funnels free them exactly as they free a
+/// real connection's. The caller owns both fds and both sessions.
+pub const EstablishedTlsPairForTest = struct {
+    server_fd: Fd,
+    client_fd: Fd,
+    server_session: *anyopaque,
+    client_session: *anyopaque,
+};
+
+/// TEST FIXTURE: build an `EstablishedTlsPairForTest`. The handshake is a
+/// request/response exchange, so the client end runs on a helper thread while
+/// the calling thread runs the server end.
+pub fn establishTlsPairForTest() !EstablishedTlsPairForTest {
+    const pair = try testSocketpairNonblocking();
+    errdefer closeFd(pair.a);
+    errdefer closeFd(pair.b);
+    const config_outcome = tlsServerConfigCreate(test_ec_cert_pem, test_ec_key_pem, "");
+    if (config_outcome.reason != .ok) return error.TlsFixtureConfigFailed;
+    const config = config_outcome.config.?;
+    defer tlsServerConfigRelease(config);
+    const server_session = tlsSessionCreate(pair.a, 5000, null) orelse return error.OutOfMemory;
+    errdefer tlsFreeSession(server_session);
+    const client_session = tlsSessionCreate(pair.b, 5000, null) orelse return error.OutOfMemory;
+    errdefer tlsFreeSession(client_session);
+
+    const ClientHandshake = struct {
+        fn run(session: *anyopaque, reason: *Reason) void {
+            reason.* = tlsHandshake(session, .{ .dns = "localhost" }, null, 5000, null, true);
+        }
+    };
+    var client_reason: Reason = .other;
+    const client_thread = try std.Thread.spawn(.{}, ClientHandshake.run, .{ client_session, &client_reason });
+    const server_reason = tlsServerHandshake(server_session, config, absoluteDeadline(5000), null);
+    client_thread.join();
+    if (server_reason != .ok or client_reason != .ok) return error.TlsFixtureHandshakeFailed;
+    return .{
+        .server_fd = pair.a,
+        .client_fd = pair.b,
+        .server_session = server_session,
+        .client_session = client_session,
+    };
+}
+
+/// TEST FIXTURE: how an established TLS endpoint's next read saw its peer end
+/// the connection (`observePeerCloseForTest`).
+pub const PeerCloseObservation = enum {
+    /// A `close_notify` alert arrived: the peer ended the session gracefully.
+    close_notify,
+    /// The transport ended at a record boundary with no `close_notify`.
+    truncated,
+    /// Application data arrived instead of an end of session.
+    data,
+    /// The read failed some other way: a bad record, a transport error, or
+    /// the deadline.
+    failed,
+};
+
+/// TEST FIXTURE: read the next record of an ESTABLISHED session (either role),
+/// waiting at most `timeout_ms`, and report how the peer ended the connection.
+pub fn observePeerCloseForTest(session_opaque: *anyopaque, timeout_ms: i64) PeerCloseObservation {
+    const session: *TlsSession = @ptrCast(@alignCast(session_opaque));
+    session.stream.rearm(timeout_ms, null);
+    _ = session.establishedReader().peekGreedy(1) catch |err| return switch (err) {
+        error.EndOfStream => .close_notify,
+        error.ReadFailed => if (session.establishedReadErr()) |record_layer_error|
+            (if (record_layer_error == error.TlsConnectionTruncated) .truncated else .failed)
+        else
+            .failed,
+    };
+    return .data;
+}
+
+/// TEST FIXTURE: fill the send direction of the non-blocking socket `fd` until
+/// the kernel takes no more (`EAGAIN`), as a peer that never reads leaves it.
+pub fn fillSendBufferForTest(fd: Fd) void {
+    const filler = [_]u8{0x5a} ** 4096;
+    while (true) {
+        const rc = std.posix.system.send(fdFromBits(fd), &filler, filler.len, std.posix.MSG.NOSIGNAL);
+        if (std.posix.errno(rc) != .SUCCESS) return;
+    }
+}
+
 const test_ec_key_other_pem =
     \\-----BEGIN EC PRIVATE KEY-----
     \\MHcCAQEEIP5hU4QR/m6RPjPegL1e87Te38LT+GSOvoPcwhhLD/DuoAoGCCqGSM49
@@ -5061,6 +5249,16 @@ test "socket_io/tls: SERVER handshake completes against an in-process insecure c
     defer testing.allocator.free(client_recv.buffer);
     try testing.expectEqual(recv_status_chunk, client_recv.status);
     try testing.expectEqualStrings(message, client_recv.buffer[0..client_recv.bytes_filled]);
+}
+
+test "socket_io/tls: the server handshake hands tls.Server.init the config's private key by reference — the options value on the handshake's stack holds no key bytes" {
+    // `tlsServerHandshake` builds a `tls.Server.Options` on the stack it runs
+    // on — a pooled fiber stack under the M:N runtime, reused by later
+    // processes and never zeroed. Holding the key by value would leave a copy
+    // of the long-lived secret there (and compiler temporaries of it) after the
+    // handshake; by reference, the key stays in the one place that scrubs it,
+    // the shared `TlsServerConfig`.
+    try testing.expect(@FieldType(tls.Server.Options, "private_key") == *const tls.Server.PrivateKey);
 }
 
 test "socket_io/tls: tlsServerHandshake runs under an ABSOLUTE deadline — one already past fails timed_out at once, even with the client's bytes waiting" {
@@ -7078,6 +7276,36 @@ test "socket_io/tls: tlsFreeSession scrubs + frees a failed-handshake session on
     tlsFreeSession(@ptrCast(session)); // scrub + free (no close_notify — not complete)
     // No `defer deinit` — `tlsFreeSession` already freed it; a double free would
     // trip the testing allocator.
+}
+
+test "socket_io/tls: tlsFreeSession never waits on the peer — a close_notify a full send buffer cannot take is given up at once" {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
+    const pair = try establishTlsPairForTest();
+    defer closeFd(pair.client_fd);
+    defer tlsFreeSession(pair.client_session);
+    defer closeFd(pair.server_fd);
+
+    // The client never reads, so the server's send direction is full: the
+    // close_notify cannot leave without waiting for the peer. The close funnels
+    // run `tlsFreeSession` on a scheduler core (an explicit close inline, a
+    // teardown sweep), so it must give up at once rather than poll.
+    fillSendBufferForTest(pair.server_fd);
+    const started_ms = monotonicMillis();
+    tlsFreeSession(pair.server_session);
+    try testing.expect(monotonicMillis() - started_ms < poll_quantum_ms);
+}
+
+test "socket_io/tls: closeSocketWithTlsState sends the session's close_notify over the still-open fd, then closes the fd" {
+    if (builtin.os.tag == .wasi or builtin.os.tag == .windows) return error.SkipZigTest;
+    const pair = try establishTlsPairForTest();
+    defer closeFd(pair.client_fd);
+    defer tlsFreeSession(pair.client_session);
+
+    // The one close order both gates' close funnels share.
+    closeSocketWithTlsState(pair.server_fd, .{ .session = pair.server_session });
+    try testing.expectEqual(PeerCloseObservation.close_notify, observePeerCloseForTest(pair.client_session, 2000));
+    const rc = std.posix.system.fcntl(fdFromBits(pair.server_fd), std.posix.F.GETFD, @as(usize, 0));
+    try testing.expectEqual(std.posix.E.BADF, std.posix.errno(rc));
 }
 
 // ---------------------------------------------------------------------------
