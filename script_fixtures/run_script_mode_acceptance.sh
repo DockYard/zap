@@ -11,6 +11,12 @@
 #      script must build, abort non-zero and print the raised error's crash
 #      header, `** (<kind atom>) <message>` (`Kernel.abort_recoverable_raise/0`
 #      must link), and its trace must not show the Kernel raise plumbing frame
+#   5) a script that declares its own `use Server` struct (the generated
+#      starters' `&zap_server_entry/0` callable must type-check)
+#
+# Every fixture compiles cleanly: an output line that starts a compiler
+# diagnostic (`error:` or `error[<code>]:`) fails the fixture even when the
+# expected line is printed and the exit status is right.
 #
 # Usage: script_fixtures/run_script_mode_acceptance.sh
 #
@@ -27,12 +33,22 @@ export ZAP_SCRIPT_CACHE_DIR="$script_cache_dir"
 
 fail=0
 
+has_diagnostic_error_line() {
+  # has_diagnostic_error_line <output>: true when a line starts a compiler
+  # error diagnostic (`error: ...` or `error[Z9100]: ...`).
+  printf '%s\n' "$1" | grep -qE '^error(\[[A-Za-z0-9]+\])?:'
+}
+
 run_fixture() {
   # run_fixture <description> <fixture.zap> <expected stdout line>
   local description=$1 fixture=$2 expected=$3 output code
   output=$("$ZAP" run "script_fixtures/$fixture" 2>&1)
   code=$?
-  if [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qxF -- "$expected"; then
+  if has_diagnostic_error_line "$output"; then
+    echo "  FAIL: $description (output has a compiler error line)"
+    printf '%s\n' "$output" | sed 's/^/    | /'
+    fail=1
+  elif [ "$code" -eq 0 ] && printf '%s\n' "$output" | grep -qxF -- "$expected"; then
     echo "  PASS: $description"
   else
     echo "  FAIL: $description (exit $code, expected a line \"$expected\")"
@@ -50,7 +66,11 @@ run_abort_fixture() {
   local description=$1 fixture=$2 expected=$3 forbidden=${4:-} output code
   output=$("$ZAP" run "script_fixtures/$fixture" 2>&1)
   code=$?
-  if [ -n "$forbidden" ] && printf '%s\n' "$output" | grep -qF -- "$forbidden"; then
+  if has_diagnostic_error_line "$output"; then
+    echo "  FAIL: $description (output has a compiler error line)"
+    printf '%s\n' "$output" | sed 's/^/    | /'
+    fail=1
+  elif [ -n "$forbidden" ] && printf '%s\n' "$output" | grep -qF -- "$forbidden"; then
     echo "  FAIL: $description (output contains the forbidden fragment \"$forbidden\")"
     printf '%s\n' "$output" | sed 's/^/    | /'
     fail=1
@@ -68,6 +88,7 @@ run_fixture "trivial top-level main/1"            script_mode_trivial_main.zap  
 run_fixture "for comprehension in main/1"         script_mode_for_in_main.zap     "2,4,6"
 run_fixture "stdlib Process call in main/1"       script_mode_process_in_main.zap "process self is stable"
 run_abort_fixture "uncaught raise in main/1"      script_mode_uncaught_raise_in_main.zap "** (runtime_error) uncaught from explode" "Kernel.do_"
+run_fixture "script-declared use Server struct"   script_mode_use_server_struct.zap "use server script runs"
 
 if [ "$fail" -ne 0 ]; then
   echo "script-mode acceptance: FAIL"
