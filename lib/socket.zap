@@ -270,6 +270,14 @@ pub struct Socket {
     crash (the drop-list). Panics on a closed or stale handle
     (use-after-close), never corrupting memory.
 
+    On a TLS socket the close first sends the TLS `close_notify` alert, best
+    effort: it never waits for the peer, so when the peer has left no room in
+    the connection's send buffer (the usual case right after a large `send`
+    it has not read yet) the alert is dropped and the peer sees the
+    connection end without one, as a truncated close. Nothing already sent is
+    lost. After a failed `send` on a TLS socket no alert is sent at all (see
+    `send/3`).
+
     ## Examples
 
         case Socket.connect(Socket.Address.loopback(8080), 5000) {
@@ -561,6 +569,14 @@ pub struct Socket {
     reporting how much of the payload committed before the failure or timeout
     (the Erlang `RestData` lesson — no silent partial-send loss). Binary-safe.
     Panics on a stale handle.
+
+    On a TLS socket a failed send cannot be retried: the encrypted records it
+    produced may be cut off partway, so it ends the socket's sending side for
+    good. It reports `bytes_sent: 0` (whole records that left before the
+    failure may already have reached the peer, but no byte of the payload
+    leaves after it), every later `send` fails with the same reason without
+    writing, and `recv` keeps working. Close the socket after a failed TLS
+    send.
 
     ## Examples
 

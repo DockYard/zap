@@ -369,6 +369,8 @@ pub const SchedulerPool = struct {
         /// Committed stack bytes released to the OS at hibernate parks, summed
         /// across cores.
         hibernate_stack_bytes_released: u64,
+        /// Dead stack bytes discarded after deep calls, summed across cores.
+        dead_stack_bytes_discarded: u64,
     };
 
     pub fn statistics(pool: *const SchedulerPool) Statistics {
@@ -386,6 +388,7 @@ pub const SchedulerPool = struct {
             .blocking_reattach_total = 0,
             .hibernate_park_total = 0,
             .hibernate_stack_bytes_released = 0,
+            .dead_stack_bytes_discarded = 0,
         };
         for (pool.cores) |*core| {
             const core_stats = core.statistics();
@@ -401,6 +404,7 @@ pub const SchedulerPool = struct {
             totals.blocking_reattach_total += core_stats.blocking_reattach_total;
             totals.hibernate_park_total += core_stats.hibernate_park_total;
             totals.hibernate_stack_bytes_released += core_stats.hibernate_stack_bytes_released;
+            totals.dead_stack_bytes_discarded += core_stats.dead_stack_bytes_discarded;
         }
         return totals;
     }
