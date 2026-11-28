@@ -4237,17 +4237,22 @@ fn copyTreeCwd(
     }
 }
 
+/// Install the identity-keyed cached artifact at `cached_artifact_path`
+/// (and its debug-symbol bundle when `debug_symbols_required`) at the
+/// installed path `output_path`.
 fn installCachedManifestArtifact(
     allocator: std.mem.Allocator,
-    snapshot: build_cache.Snapshot,
+    cached_artifact_path: []const u8,
+    output_path: []const u8,
+    debug_symbols_required: bool,
 ) !void {
-    if (!std.mem.eql(u8, snapshot.cached_artifact_path, snapshot.output_path)) {
-        try copyFileCwd(snapshot.cached_artifact_path, snapshot.output_path);
+    if (!std.mem.eql(u8, cached_artifact_path, output_path)) {
+        try copyFileCwd(cached_artifact_path, output_path);
     }
-    if (snapshot.debug_symbols_required) {
-        const cached_dsym_path = try debugSymbolBundlePath(allocator, snapshot.cached_artifact_path);
+    if (debug_symbols_required) {
+        const cached_dsym_path = try debugSymbolBundlePath(allocator, cached_artifact_path);
         defer allocator.free(cached_dsym_path);
-        const output_dsym_path = try debugSymbolBundlePath(allocator, snapshot.output_path);
+        const output_dsym_path = try debugSymbolBundlePath(allocator, output_path);
         defer allocator.free(output_dsym_path);
         try copyTreeCwd(allocator, cached_dsym_path, output_dsym_path);
     }
@@ -5067,7 +5072,12 @@ fn tryManifestSnapshotHit(
         },
     }
 
-    installCachedManifestArtifact(scratch_allocator, stable_snapshot.snapshot) catch |err| {
+    installCachedManifestArtifact(
+        scratch_allocator,
+        stable_snapshot.snapshot.cached_artifact_path,
+        stable_snapshot.snapshot.output_path,
+        stable_snapshot.snapshot.debug_symbols_required,
+    ) catch |err| {
         incrementalTrace(
             "manifest-snapshot result=error reason=install_failed:{s} path={s}",
             .{ @errorName(err), snapshot_path },
@@ -8435,17 +8445,7 @@ fn compileAndLink(
         if (cache_valid) {
             const cached_path = cached_manifest_artifact_path.?;
             artifact_cache_node.cacheHit("artifact", cached_path);
-            const snapshot_for_install: build_cache.Snapshot = .{
-                .invocation_identity = inputs.manifest_cache.?.invocation_identity,
-                .cache_key_hex = cache_key_hex,
-                .cached_artifact_path = cached_path,
-                .output_path = output_path,
-                .kind = buildCacheKindFromConfig(config.kind),
-                .target = config.target,
-                .debug_symbols_required = needsDarwinDebugSymbols(config),
-                .pipeline = try buildCachePipelineFromConfig(alloc, config.pipeline),
-            };
-            installCachedManifestArtifact(alloc, snapshot_for_install) catch |err| {
+            installCachedManifestArtifact(alloc, cached_path, output_path, needsDarwinDebugSymbols(config)) catch |err| {
                 std.debug.print("Error: could not install cached artifact: {s}\n", .{@errorName(err)});
                 std.process.exit(1);
             };
@@ -10709,43 +10709,11 @@ test "incremental watch init propagates allocator OOM" {
             .{},
             false,
             null,
-            .installed_output,
+            WATCH_SESSION_DIR ++ "/1.link",
             null,
             &.{},
         ),
     );
-}
-
-/// Where an incremental session's persistent Zig context links its
-/// artifact.
-const IncrementalLinkLocation = union(enum) {
-    /// Link in place at the installed `zap-out/<kind>/<file>` path. Only the
-    /// interactive watch session uses this: it is the foreground process,
-    /// and it runs exactly what it links.
-    installed_output,
-    /// Link under this directory, private to one build identity (a manifest
-    /// daemon's `manifestDaemonLinkDirectoryPath`). The session then never
-    /// writes the installed path: it publishes to the identity-keyed artifact
-    /// cache, and only a foreground build of the same identity installs from
-    /// there. A daemon that linked in place could otherwise overwrite the
-    /// binary a foreground build of another identity had just installed, or
-    /// publish that binary under its own cache key.
-    private_directory: []const u8,
-};
-
-/// The path an incremental session's persistent Zig context links to, for
-/// an artifact installed at `installed_output_path` under the file name
-/// `output_filename`. Allocated in `alloc`.
-fn incrementalLinkOutputPath(
-    alloc: std.mem.Allocator,
-    link_location: IncrementalLinkLocation,
-    installed_output_path: []const u8,
-    output_filename: []const u8,
-) error{OutOfMemory}![]const u8 {
-    return switch (link_location) {
-        .installed_output => alloc.dupe(u8, installed_output_path),
-        .private_directory => |link_directory| std.fs.path.join(alloc, &.{ link_directory, output_filename }),
-    };
 }
 
 /// Persistent state for incremental watch-mode compilation.
@@ -10769,13 +10737,25 @@ const IncrementalWatchState = struct {
     /// Duped backend compile options that outlive buildTarget's arena.
     zig_lib_dir: []const u8,
     /// The installed artifact path (`zap-out/<kind>/<file>`): what the
-    /// manifest snapshot and the daemon response name, and what a
-    /// foreground build installs and runs.
+    /// manifest snapshot and the daemon response name, and where the
+    /// artifact is installed from the identity-keyed artifact cache (by a
+    /// foreground build, or by the watch session through
+    /// `installPublishedArtifact`). The session never links here.
     output_path: []const u8,
-    /// Where the persistent Zig context links (`IncrementalLinkLocation`):
-    /// `output_path` itself for the interactive watch session, the
-    /// identity-private daemon path otherwise.
+    /// Where the persistent Zig context links: `<link directory>/<file>`,
+    /// in a directory private to the session that owns this state (a
+    /// manifest daemon's `manifestDaemonLinkDirectoryPath`, a watch
+    /// session's `watchSessionLinkDirectoryPath`). Nothing else writes
+    /// there, so what `rebuild` publishes from it, even after a rebuild
+    /// with nothing to relink, is always this session's own link output. A
+    /// session that linked at the shared `output_path` would publish
+    /// whatever binary another build identity had last installed there
+    /// into its own identity's cache entry.
     link_output_path: []const u8,
+    /// The identity-keyed artifact cache path the last successful `rebuild`
+    /// published `link_output_path` to; null until then. Owned by
+    /// `allocator`.
+    published_artifact_path: ?[]const u8 = null,
     output_name: []const u8,
     output_mode: u8,
     optimize_mode: u8,
@@ -10873,6 +10853,7 @@ const IncrementalWatchState = struct {
         self.allocator.free(self.zig_lib_dir);
         self.allocator.free(self.output_path);
         self.allocator.free(self.link_output_path);
+        if (self.published_artifact_path) |published_artifact_path| self.allocator.free(published_artifact_path);
         self.allocator.free(self.output_name);
         if (self.target) |target| self.allocator.free(target);
         self.allocator.free(self.active_manager_source_path);
@@ -10900,7 +10881,9 @@ const IncrementalWatchState = struct {
         build_overrides: BuildOverrides,
         collect_arc_stats: bool,
         zap_lib_dir_override: ?[]const u8,
-        link_location: IncrementalLinkLocation,
+        // The directory, private to the calling session, the persistent
+        // context links into (see `link_output_path`). Created if missing.
+        link_directory: []const u8,
         progress: ?*zap.progress.Reporter,
         // P3-J3: the NON-manifest per-spawn managers to bake into the persistent
         // context (empty on first creation; populated by a prior `rebuild`'s
@@ -11095,11 +11078,8 @@ const IncrementalWatchState = struct {
             .obj => std.fmt.allocPrint(alloc, "{s}.o", .{output_name_raw}) catch return error.OutOfMemory,
         };
         const output_path = std.fs.path.join(alloc, &.{ out_dir, output_filename }) catch return error.OutOfMemory;
-        switch (link_location) {
-            .installed_output => {},
-            .private_directory => |link_directory| std.Io.Dir.cwd().createDirPath(global_io, link_directory) catch |err|
-                return incrementalInitErrorOrStatus(err, error.BackendError),
-        }
+        std.Io.Dir.cwd().createDirPath(global_io, link_directory) catch |err|
+            return incrementalInitErrorOrStatus(err, error.BackendError);
 
         const output_mode_val: u8 = switch (config.kind) {
             .bin => 0,
@@ -11114,7 +11094,7 @@ const IncrementalWatchState = struct {
         errdefer allocator.free(zig_lib_duped);
         const output_path_duped = allocator.dupe(u8, output_path) catch return error.OutOfMemory;
         errdefer allocator.free(output_path_duped);
-        const link_output_path_duped = incrementalLinkOutputPath(allocator, link_location, output_path, output_filename) catch return error.OutOfMemory;
+        const link_output_path_duped = std.fs.path.join(allocator, &.{ link_directory, output_filename }) catch return error.OutOfMemory;
         errdefer allocator.free(link_output_path_duped);
         const output_name_duped = allocator.dupe(u8, output_name_raw) catch return error.OutOfMemory;
         errdefer allocator.free(output_name_duped);
@@ -11683,7 +11663,26 @@ const IncrementalWatchState = struct {
             return incrementalErrorOrStatus(err, error.CacheMetadataError);
         profileLap(&profile_timer, "manifest metadata", .{});
 
+        const published_artifact_path = self.allocator.dupe(u8, cached_artifact_path) catch return error.OutOfMemory;
+        if (self.published_artifact_path) |previous_artifact_path| self.allocator.free(previous_artifact_path);
+        self.published_artifact_path = published_artifact_path;
         self.baseline_established = true;
+    }
+
+    /// Install the artifact the last successful `rebuild` published into
+    /// the identity-keyed artifact cache at the installed path
+    /// `output_path`, exactly as a foreground build installs a cache hit.
+    /// The interactive watch session runs that installed copy. A manifest
+    /// daemon never installs: its client does, after validating the
+    /// snapshot against its own build identity.
+    fn installPublishedArtifact(self: *const IncrementalWatchState) !void {
+        const published_artifact_path = self.published_artifact_path orelse return error.ArtifactNotPublished;
+        try installCachedManifestArtifact(
+            self.allocator,
+            published_artifact_path,
+            self.output_path,
+            needsDarwinDebugSymbols(self.manifest_config),
+        );
     }
 };
 
@@ -12295,7 +12294,7 @@ fn manifestDaemonPidPathFromEndpointPath(alloc: std.mem.Allocator, endpoint_path
 
 /// The directory a manifest daemon's persistent Zig context links into,
 /// private to the daemon's build identity (one daemon per identity). It is
-/// never the installed `zap-out/` path: see `IncrementalLinkLocation`.
+/// never the installed `zap-out/` path: see `IncrementalWatchState.link_output_path`.
 fn manifestDaemonLinkDirectoryPath(alloc: std.mem.Allocator, invocation_identity: build_cache.InvocationIdentity) ![]const u8 {
     const identity_hex = try manifestDaemonIdentityHexAlloc(alloc, invocation_identity);
     defer alloc.free(identity_hex);
@@ -14448,7 +14447,9 @@ fn readManifestDaemonPid(allocator: std.mem.Allocator, pid_path: []const u8) !st
     return std.fmt.parseInt(std.posix.pid_t, trimmed, 10) catch error.InvalidDaemonPid;
 }
 
-fn manifestDaemonProcessIsAlive(pid: std.posix.pid_t) !bool {
+/// Whether a process with id `pid` exists (a manifest daemon, or the owner
+/// of a watch-session link directory).
+fn processIsAlive(pid: std.posix.pid_t) !bool {
     if (pid <= 0) return false;
     const no_signal: std.posix.SIG = @enumFromInt(0);
     std.posix.kill(pid, no_signal) catch |err| switch (err) {
@@ -14467,7 +14468,7 @@ fn manifestDaemonEndpointIsLive(allocator: std.mem.Allocator, endpoint_path: []c
         error.FileNotFound, error.NotDir, error.InvalidDaemonPid => return false,
         else => |read_pid_err| return read_pid_err,
     };
-    if (!try manifestDaemonProcessIsAlive(pid)) return false;
+    if (!try processIsAlive(pid)) return false;
 
     const write_fd = openManifestDaemonEndpointForWrite(endpoint_path) catch |err| {
         if (isBenignManifestDaemonEndpointOpenError(err)) return false;
@@ -14502,10 +14503,10 @@ const ManifestDaemonSignalFn = *const fn (std.posix.pid_t, std.posix.SIG) anyerr
 fn waitForManifestDaemonProcessExit(pid: std.posix.pid_t) !bool {
     var attempts: usize = 0;
     while (attempts < 80) : (attempts += 1) {
-        if (!try manifestDaemonProcessIsAlive(pid)) return true;
+        if (!try processIsAlive(pid)) return true;
         try global_io.sleep(std.Io.Duration.fromMilliseconds(25), .awake);
     }
-    return !(try manifestDaemonProcessIsAlive(pid));
+    return !(try processIsAlive(pid));
 }
 
 fn terminateManifestDaemonEndpoint(
@@ -14532,7 +14533,7 @@ fn terminateManifestDaemonEndpointWithSignal(
         else => |read_pid_err| return read_pid_err,
     };
 
-    if (try manifestDaemonProcessIsAlive(pid)) {
+    if (try processIsAlive(pid)) {
         try signal_process(pid, .TERM);
         if (!try waitForManifestDaemonProcessExit(pid)) {
             try signal_process(pid, .KILL);
@@ -15093,7 +15094,7 @@ fn ensureManifestDaemonState(
             request.build_overrides,
             request.collect_arc_stats,
             request.zap_lib_dir_override,
-            .{ .private_directory = link_directory },
+            link_directory,
             progress_reporter,
         );
         const extra_watch_path = daemon_state.incremental_state.?.active_manager_source_path;
@@ -15414,7 +15415,7 @@ fn establishIncrementalWatchState(
     build_overrides: BuildOverrides,
     collect_arc_stats: bool,
     zap_lib_dir_override: ?[]const u8,
-    link_location: IncrementalLinkLocation,
+    link_directory: []const u8,
     progress_reporter: ?*zap.progress.Reporter,
 ) InteractiveWatchSetupError!IncrementalWatchState {
     // P3-J3: the manager family we (re)create the persistent context with. A
@@ -15432,7 +15433,7 @@ fn establishIncrementalWatchState(
     // second change would be a bug and propagates as a hard failure.
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        var state = try IncrementalWatchState.init(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_location, progress_reporter, attempt_spawn_managers);
+        var state = try IncrementalWatchState.init(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, progress_reporter, attempt_spawn_managers);
         state.rebuild(allocator, project_root, target_name, build_opts, build_overrides, &.{}, zap_lib_dir_override, progress_reporter) catch |err| {
             if (err == error.SpawnManagerSetChanged and attempt == 0) {
                 const discovered = dupeSpawnManagerRegistrations(allocator, state.discovered_spawn_managers) catch {
@@ -15452,12 +15453,146 @@ fn establishIncrementalWatchState(
     }
 }
 
-/// Watch source files for changes and rebuild (and optionally re-run) on change.
-/// This function loops forever until the process is killed (e.g. Ctrl+C).
+/// Where interactive watch sessions keep their private link directories.
+const WATCH_SESSION_DIR = ".zap-cache/watch";
+
+/// The directory an interactive watch session's persistent Zig context links
+/// into (`IncrementalWatchState.link_output_path`). It is private to the
+/// session's process, so neither another watch session nor a manifest daemon
+/// of the same build identity links there. The session removes it when it
+/// stops (`watchAndRebuild`); a later session removes it if its owner exited
+/// without doing so (`deleteAbandonedWatchSessionLinkDirectoriesIn`).
+/// Allocated in `alloc`.
+fn watchSessionLinkDirectoryPath(alloc: std.mem.Allocator, session_pid: std.posix.pid_t) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "{s}/{d}.link", .{ WATCH_SESSION_DIR, session_pid });
+}
+
+/// The process that owns the watch-session link directory named
+/// `entry_name` (`<pid>.link`, the pid in canonical decimal), or null when
+/// the name is not a watch-session link directory's.
+fn watchSessionLinkDirectoryOwner(entry_name: []const u8) ?std.posix.pid_t {
+    if (!std.mem.endsWith(u8, entry_name, ".link")) return null;
+    const pid_text = entry_name[0 .. entry_name.len - ".link".len];
+    if (pid_text.len == 0 or pid_text[0] == '0') return null;
+    for (pid_text) |character| {
+        if (!std.ascii.isDigit(character)) return null;
+    }
+    return std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch null;
+}
+
+/// Delete each watch-session link directory in `watch_directory_path` whose
+/// owning process exited without removing it (it was killed, or stopped by
+/// a repeated signal in the middle of a build). A live session's directory,
+/// and any entry that is not a link directory, is left alone.
+fn deleteAbandonedWatchSessionLinkDirectoriesIn(watch_directory_path: []const u8) !void {
+    var watch_directory = std.Io.Dir.cwd().openDir(global_io, watch_directory_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return,
+        else => |open_err| return open_err,
+    };
+    defer watch_directory.close(global_io);
+
+    var iterator = watch_directory.iterate();
+    while (try iterator.next(global_io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const owner_pid = watchSessionLinkDirectoryOwner(entry.name) orelse continue;
+        if (try processIsAlive(owner_pid)) continue;
+        try watch_directory.deleteTree(global_io, entry.name);
+    }
+}
+
+/// The signals that stop an interactive watch session: Ctrl+C (`INT`), a
+/// plain `kill` (`TERM`) and a closed terminal (`HUP`).
+const watch_session_stop_signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+
+/// The first stop signal the running watch session received; 0 until one
+/// arrives. Set only by `handleWatchSessionStopSignal`.
+var watch_session_stop_signal: std.atomic.Value(std.meta.Tag(std.posix.SIG)) = .init(0);
+
+/// Handler for the watch session's stop signals. The first one asks the
+/// session to stop at its next step boundary, so it can destroy its Zig
+/// context and remove its link directory. A repeat, while the session is
+/// still finishing a build or a program run, takes the signal's default
+/// action at once. Makes only async-signal-safe calls.
+fn handleWatchSessionStopSignal(signal: std.posix.SIG) callconv(.c) void {
+    if (watch_session_stop_signal.cmpxchgStrong(0, @intFromEnum(signal), .seq_cst, .seq_cst) == null) {
+        const notice = "\n[stopping the watch session; repeat the signal to stop at once]\n";
+        _ = std.posix.system.write(std.posix.STDERR_FILENO, notice.ptr, notice.len);
+        return;
+    }
+    const default_action: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(signal, &default_action, null);
+    std.posix.raise(signal) catch {};
+}
+
+/// The stop signal the running watch session received, or null.
+fn receivedWatchSessionStopSignal() ?std.posix.SIG {
+    const signal_number = watch_session_stop_signal.load(.seq_cst);
+    if (signal_number == 0) return null;
+    return @enumFromInt(signal_number);
+}
+
+/// The dispositions the watch session's stop signals had before `install`
+/// routed them to `handleWatchSessionStopSignal`.
+const WatchSessionStopSignalHandlers = struct {
+    previous_actions: [watch_session_stop_signals.len]std.posix.Sigaction,
+
+    /// Route each stop signal to `handleWatchSessionStopSignal`, except one
+    /// the process inherited as ignored (`INT` in a shell's background job,
+    /// `HUP` under `nohup`), which stays ignored.
+    fn install() WatchSessionStopSignalHandlers {
+        watch_session_stop_signal.store(0, .seq_cst);
+        var handlers: WatchSessionStopSignalHandlers = undefined;
+        const stop_action: std.posix.Sigaction = .{
+            .handler = .{ .handler = handleWatchSessionStopSignal },
+            .mask = std.posix.sigemptyset(),
+            // System calls the signal interrupts (in the compiler, or while
+            // waiting on the program) resume instead of failing.
+            .flags = std.posix.SA.RESTART,
+        };
+        for (watch_session_stop_signals, &handlers.previous_actions) |signal, *previous_action| {
+            std.posix.sigaction(signal, null, previous_action);
+            if (previous_action.handler.handler == std.posix.SIG.IGN) continue;
+            std.posix.sigaction(signal, &stop_action, null);
+        }
+        return handlers;
+    }
+
+    fn restore(self: *const WatchSessionStopSignalHandlers) void {
+        for (watch_session_stop_signals, &self.previous_actions) |signal, *previous_action| {
+            std.posix.sigaction(signal, previous_action, null);
+        }
+    }
+};
+
+/// Install the watch session's freshly published artifact at its installed
+/// path (`IncrementalWatchState.installPublishedArtifact`), then run it as
+/// `run_mode` asks.
+fn installAndRunWatchArtifact(
+    allocator: std.mem.Allocator,
+    target_name: []const u8,
+    state: *const IncrementalWatchState,
+    run_mode: WatchRunMode,
+    run_args: []const []const u8,
+) void {
+    state.installPublishedArtifact() catch |err| {
+        std.debug.print("Error: could not install {s} from the artifact cache: {s}\n", .{ state.output_path, @errorName(err) });
+        return;
+    };
+    runWatchArtifact(allocator, target_name, state, run_mode, run_args);
+}
+
+/// Watch source files for changes and rebuild (and optionally re-run) on
+/// change until a stop signal (`watch_session_stop_signals`) arrives.
 ///
-/// Uses Zig 0.16's Io.Timestamp for portable mtime comparison. Watch mode
-/// establishes the persistent incremental context before the first user-visible
-/// build, so the next edit can immediately diff against that baseline.
+/// The session links into its own directory (`watchSessionLinkDirectoryPath`),
+/// publishes every build into the identity-keyed artifact cache, and installs
+/// `zap-out/` from there before running it, like a foreground build. On a
+/// stop signal it destroys its Zig context, removes the directory, and then
+/// ends the process by that signal, so the parent sees how it ended.
 fn watchAndRebuild(
     allocator: std.mem.Allocator,
     project_root: []const u8,
@@ -15468,6 +15603,52 @@ fn watchAndRebuild(
     run_args: []const []const u8,
     collect_arc_stats: bool,
     zap_lib_dir_override: ?[]const u8,
+) !void {
+    const stop_signal_handlers = WatchSessionStopSignalHandlers.install();
+    defer stop_signal_handlers.restore();
+
+    try deleteAbandonedWatchSessionLinkDirectoriesIn(WATCH_SESSION_DIR);
+    const link_directory = try watchSessionLinkDirectoryPath(allocator, std.c.getpid());
+    defer allocator.free(link_directory);
+
+    const session_result = watchAndRebuildUntilStopped(
+        allocator,
+        project_root,
+        target_name,
+        build_opts,
+        build_overrides,
+        run_mode,
+        run_args,
+        collect_arc_stats,
+        zap_lib_dir_override,
+        link_directory,
+    );
+    // The session has destroyed its Zig context: nothing links there any more.
+    const cleanup_result = std.Io.Dir.cwd().deleteTree(global_io, link_directory);
+    try session_result;
+    try cleanup_result;
+
+    const stop_signal = receivedWatchSessionStopSignal() orelse return;
+    stop_signal_handlers.restore();
+    std.posix.raise(stop_signal) catch {};
+}
+
+/// The body of `watchAndRebuild`: returns once a stop signal has arrived,
+/// with every Zig context it created destroyed. Uses Zig 0.16's
+/// Io.Timestamp for portable mtime comparison. Watch mode establishes the
+/// persistent incremental context before the first user-visible build, so
+/// the next edit can immediately diff against that baseline.
+fn watchAndRebuildUntilStopped(
+    allocator: std.mem.Allocator,
+    project_root: []const u8,
+    target_name: []const u8,
+    build_opts: std.StringHashMapUnmanaged([]const u8),
+    build_overrides: BuildOverrides,
+    run_mode: WatchRunMode,
+    run_args: []const []const u8,
+    collect_arc_stats: bool,
+    zap_lib_dir_override: ?[]const u8,
+    link_directory: []const u8,
 ) !void {
     const poll_duration = std.Io.Duration.fromMilliseconds(500);
 
@@ -15493,22 +15674,24 @@ fn watchAndRebuild(
         var initial_progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
         defer initial_progress.finish();
         const initial_progress_reporter: ?*zap.progress.Reporter = if (initial_progress.enabled) &initial_progress else null;
-        incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, .installed_output, initial_progress_reporter) catch |err| blk: {
+        incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, initial_progress_reporter) catch |err| blk: {
             std.debug.print("Initial incremental setup failed ({s})\n", .{@errorName(err)});
             try failInteractiveWatchSetupOnSevereError(err);
             break :blk null;
         };
     }
     defer if (incr_state) |*s| s.deinit();
+    if (receivedWatchSessionStopSignal() != null) return;
 
     if (incr_state) |*state| {
-        runWatchArtifact(allocator, target_name, state, run_mode, run_args);
+        installAndRunWatchArtifact(allocator, target_name, state, run_mode, run_args);
         try refreshWatchSnapshot(&watch_snapshot, allocator, project_root, target_name, build_opts, build_overrides, zap_lib_dir_override, state.active_manager_source_path);
     }
     std.debug.print("\n[watching for changes...]\n", .{});
 
-    while (true) {
+    while (receivedWatchSessionStopSignal() == null) {
         global_io.sleep(poll_duration, .awake) catch {};
+        if (receivedWatchSessionStopSignal() != null) return;
 
         const changed_paths = watch_snapshot.changedPaths(allocator) catch |err| {
             std.debug.print("Error: watch change detection failed: {s}\n", .{@errorName(err)});
@@ -15574,7 +15757,7 @@ fn watchAndRebuild(
                     var progress = zap.progress.Reporter.init("Compiling", stderrProgressEnabled());
                     defer progress.finish();
                     const progress_reporter: ?*zap.progress.Reporter = if (progress.enabled) &progress else null;
-                    incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, .installed_output, progress_reporter) catch |err| blk: {
+                    incr_state = establishIncrementalWatchState(allocator, project_root, target_name, build_opts, build_overrides, collect_arc_stats, zap_lib_dir_override, link_directory, progress_reporter) catch |err| blk: {
                         std.debug.print("Incremental setup failed ({s})\n", .{@errorName(err)});
                         try failInteractiveWatchSetupOnSevereError(err);
                         break :blk null;
@@ -15582,10 +15765,11 @@ fn watchAndRebuild(
                 }
                 rebuild_succeeded = incr_state != null;
             }
+            if (receivedWatchSessionStopSignal() != null) return;
 
             if (rebuild_succeeded) {
                 if (incr_state) |*state| {
-                    runWatchArtifact(allocator, target_name, state, run_mode, run_args);
+                    installAndRunWatchArtifact(allocator, target_name, state, run_mode, run_args);
                 }
             }
             if (rebuild_succeeded or incr_state != null) {
@@ -18203,7 +18387,7 @@ test "P4J2: manifest daemon signal treats ESRCH as an exited-process race" {
     const pid = try reapedChildPidForManifestDaemonTest();
 
     try signalManifestDaemonProcess(pid, .TERM);
-    try testing.expect(!(try manifestDaemonProcessIsAlive(pid)));
+    try testing.expect(!(try processIsAlive(pid)));
 }
 
 test "P4J2: manifest daemon endpoint removal wait treats true absence as removed" {
@@ -18393,7 +18577,7 @@ test "P4J2: manifest daemon build propagates path allocation failure" {
     );
 }
 
-test "manifest daemon links into an identity-keyed private directory, never the installed output" {
+test "manifest daemon links into an identity-keyed private directory" {
     const allocator = testing.allocator;
     const debug_identity = testBuildCacheDigest(0xd5);
     const release_small_identity = testBuildCacheDigest(0xd6);
@@ -18416,23 +18600,75 @@ test "manifest daemon links into an identity-keyed private directory, never the 
     try testing.expect(parseManifestDaemonInvocationIdentityFromEndpointName(link_directory_name) == null);
     try testing.expect(parseManifestDaemonInvocationIdentityFromRequestName(link_directory_name) == null);
     try testing.expect(parseManifestDaemonInvocationIdentityFromAckName(link_directory_name) == null);
+}
 
-    // A daemon session links under its private directory; only the
-    // foreground watch session links in place at the installed path.
-    const daemon_link_path = try incrementalLinkOutputPath(
-        allocator,
-        .{ .private_directory = debug_link_directory },
-        "zap-out/bin/app",
-        "app",
-    );
-    defer allocator.free(daemon_link_path);
-    const expected_daemon_link_path = try std.fs.path.join(allocator, &.{ debug_link_directory, "app" });
-    defer allocator.free(expected_daemon_link_path);
-    try testing.expectEqualStrings(expected_daemon_link_path, daemon_link_path);
+test "watch session links into a directory private to its process, apart from the daemons" {
+    const allocator = testing.allocator;
 
-    const watch_link_path = try incrementalLinkOutputPath(allocator, .installed_output, "zap-out/bin/app", "app");
-    defer allocator.free(watch_link_path);
-    try testing.expectEqualStrings("zap-out/bin/app", watch_link_path);
+    const session_link_directory = try watchSessionLinkDirectoryPath(allocator, 4242);
+    defer allocator.free(session_link_directory);
+    const other_session_link_directory = try watchSessionLinkDirectoryPath(allocator, 4243);
+    defer allocator.free(other_session_link_directory);
+
+    // One directory per session process, never inside the daemon directory,
+    // so a daemon of the same build identity never shares it.
+    try testing.expectEqualStrings(WATCH_SESSION_DIR ++ "/4242.link", session_link_directory);
+    try testing.expect(!std.mem.eql(u8, session_link_directory, other_session_link_directory));
+    try testing.expect(!std.mem.startsWith(u8, session_link_directory, MANIFEST_DAEMON_DIR));
+
+    // Only a canonical `<pid>.link` name names an owner.
+    try testing.expectEqual(@as(?std.posix.pid_t, 4242), watchSessionLinkDirectoryOwner(std.fs.path.basename(session_link_directory)));
+    const daemon_link_directory = try manifestDaemonLinkDirectoryPath(allocator, testBuildCacheDigest(0xd5));
+    defer allocator.free(daemon_link_directory);
+    for ([_][]const u8{
+        std.fs.path.basename(daemon_link_directory),
+        "4242",
+        ".link",
+        "0.link",
+        "042.link",
+        "+42.link",
+        "-42.link",
+        "42.link.tmp",
+        "99999999999999999999.link",
+    }) |entry_name| {
+        try testing.expectEqual(@as(?std.posix.pid_t, null), watchSessionLinkDirectoryOwner(entry_name));
+    }
+}
+
+test "an abandoned watch session link directory is deleted; a live session's is kept" {
+    const allocator = testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const watch_directory_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+    defer allocator.free(watch_directory_path);
+
+    const exited_pid = try reapedChildPidForManifestDaemonTest();
+    const live_entry = try std.fmt.allocPrint(allocator, "{d}.link", .{std.c.getpid()});
+    defer allocator.free(live_entry);
+    const abandoned_entry = try std.fmt.allocPrint(allocator, "{d}.link", .{exited_pid});
+    defer allocator.free(abandoned_entry);
+    for ([_][]const u8{ live_entry, abandoned_entry, "notes.link" }) |directory_name| {
+        try tmp_dir.dir.createDirPath(global_io, directory_name);
+        const artifact_path = try std.fs.path.join(allocator, &.{ directory_name, "app" });
+        defer allocator.free(artifact_path);
+        try tmp_dir.dir.writeFile(global_io, .{ .sub_path = artifact_path, .data = "linked artifact" });
+    }
+    // A file with a link directory's name is not a link directory.
+    const abandoned_file_entry = try std.fmt.allocPrint(allocator, "{d}.link", .{std.math.maxInt(std.posix.pid_t)});
+    defer allocator.free(abandoned_file_entry);
+    try tmp_dir.dir.writeFile(global_io, .{ .sub_path = abandoned_file_entry, .data = "" });
+
+    try deleteAbandonedWatchSessionLinkDirectoriesIn(watch_directory_path);
+
+    try tmp_dir.dir.access(global_io, live_entry, .{});
+    try testing.expectError(error.FileNotFound, tmp_dir.dir.access(global_io, abandoned_entry, .{}));
+    try tmp_dir.dir.access(global_io, "notes.link", .{});
+    try tmp_dir.dir.access(global_io, abandoned_file_entry, .{});
+
+    // No watch directory yet: nothing to delete.
+    const missing_watch_directory_path = try std.fs.path.join(allocator, &.{ watch_directory_path, "missing" });
+    defer allocator.free(missing_watch_directory_path);
+    try deleteAbandonedWatchSessionLinkDirectoriesIn(missing_watch_directory_path);
 }
 
 // ---------------------------------------------------------------------------
