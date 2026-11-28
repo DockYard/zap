@@ -9742,3 +9742,182 @@ test "abi: relocation — flight take refuses a region and keeps its reclaim obl
     try testing.expectEqual(@as(usize, 1), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
 }
+
+/// The region-move send exactly as the runtime runs it for a move-eligible
+/// container (`ProcessRuntime.attemptRegionMoveSend` plus `send_message_moved`'s
+/// copy fallback), minus the manager detach/re-adopt the kernel never sees —
+/// the test payload is a static buffer. Returns the status the runtime's send
+/// reports. K13 drives it at a dead target.
+fn relocationMoveSendAsTheRuntimeRunsIt(process: *anyopaque, target_pid_bits: u64) i32 {
+    if (!zap_proc_region_move_admissible(process, target_pid_bits)) {
+        return zap_proc_send(process, target_pid_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
+    }
+    const status = zap_proc_send_region(
+        process,
+        target_pid_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+    );
+    if (status != ZapProcStatus.relocation_domain_mismatch) return status;
+    return zap_proc_send(process, target_pid_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
+}
+
+/// K13 probe: one move-eligible send to a target that has already exited.
+const RelocationDeadTargetProbe = struct {
+    dead_target_bits: u64 = 0,
+    send_status: i32 = std.math.minInt(i32),
+};
+
+/// Counts pid-table dead-letter hook invocations (K13): one failed send must
+/// be one dead letter, however many protocol steps the send has.
+var relocation_dead_letter_hook_count: std.atomic.Value(usize) = .init(0);
+
+fn countingRelocationDeadLetterHook(context: ?*anyopaque, stale_pid: pid_table.Pid, reason: pid_table.DeadLetterReason) void {
+    _ = context;
+    _ = stale_pid;
+    _ = reason;
+    _ = relocation_dead_letter_hook_count.fetchAdd(1, .monotonic);
+}
+
+fn relocationDeadTargetMoveSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *RelocationDeadTargetProbe = @ptrCast(@alignCast(argument.?));
+    probe.send_status = relocationMoveSendAsTheRuntimeRunsIt(process, probe.dead_target_bits);
+}
+
+test "abi: relocation — a move-eligible send to a dead pid dead-letters exactly once" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    // A domain-A target runs to exit, so its pid is stale.
+    var alloc_probe = PerProcessAllocProbe{ .byte_length = 8 };
+    const dead_bits = zap_proc_spawn_at(perProcessAllocatingEntry, &alloc_probe, 1);
+    try testing.expect(dead_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    runtime_state.pid_table.dead_letter_hook = countingRelocationDeadLetterHook;
+    relocation_dead_letter_hook_count.store(0, .monotonic);
+    const dead_letters_before = runtime_state.pid_table.statistics().dead_letter_count;
+
+    var probe = RelocationDeadTargetProbe{ .dead_target_bits = dead_bits };
+    const sender_bits = zap_proc_spawn_at(relocationDeadTargetMoveSenderEntry, &probe, 1);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // One send, one dead letter: the target is resolved once, so the counter
+    // and the hook (the sink forwarding and debug log ride on it) move by
+    // exactly one, and the kernel reclaimed nothing (the sender re-owns).
+    try testing.expectEqual(ZapProcStatus.dead_lettered, probe.send_status);
+    try testing.expectEqual(@as(u64, 1), runtime_state.pid_table.statistics().dead_letter_count - dead_letters_before);
+    try testing.expectEqual(@as(usize, 1), relocation_dead_letter_hook_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+}
+
+// ---------------------------------------------------------------------------
+// Dead-letter sink forwarding for the moved publishes (plan item 5.3). Every
+// user send that dead-letters forwards one `{target, reason}` record to the
+// installed sink: the region and flight publishes exactly as the copy send.
+// ---------------------------------------------------------------------------
+
+/// The reason atoms the sink cell installs, in `pid_table.DeadLetterReason`
+/// order plus the trailing teardown-race slot.
+const sink_forwarding_reason_atoms = [6]u32{ 501, 502, 503, 504, 505, 506 };
+
+const SinkForwardingProbe = struct {
+    sender_pid_bits: u64 = 0,
+    dead_target_bits: u64 = 0,
+    region_status: i32 = std.math.minInt(i32),
+    flight_status: i32 = std.math.minInt(i32),
+    forwarded_count: usize = 0,
+    forwarded_targets: [2]u64 = .{ 0, 0 },
+    forwarded_reason_atoms: [2]u32 = .{ 0, 0 },
+    sink_finished: bool = false,
+};
+
+/// The sink: install itself, release the parked sender by sending it the
+/// sink's own pid, then record every forwarded dead letter until the sender's
+/// marker (pairwise FIFO: the sender's forwards precede its marker).
+fn sinkForwardingSinkEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *SinkForwardingProbe = @ptrCast(@alignCast(argument.?));
+    _ = zap_proc_install_dead_letter_sink(process, &sink_forwarding_reason_atoms, sink_forwarding_reason_atoms.len);
+    var self_bits = zap_proc_self(process);
+    _ = zap_proc_send(process, probe.sender_pid_bits, @ptrCast(&self_bits), @sizeOf(u64));
+    while (true) {
+        var payload_pointer: ?[*]const u8 = null;
+        var payload_len: usize = 0;
+        const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+        defer zap_proc_envelope_free(envelope);
+        if (payload_len != @sizeOf(u64) + @sizeOf(u32)) break;
+        if (probe.forwarded_count < probe.forwarded_targets.len) {
+            probe.forwarded_targets[probe.forwarded_count] = std.mem.readInt(u64, payload_pointer.?[0..8], .little);
+            probe.forwarded_reason_atoms[probe.forwarded_count] = std.mem.readInt(u32, payload_pointer.?[8..12], .little);
+        }
+        probe.forwarded_count += 1;
+    }
+    _ = zap_proc_release_dead_letter_sink(process);
+    probe.sink_finished = true;
+}
+
+/// The sender (domain A, so the region publish reaches the target lookup):
+/// wait for the sink's pid, publish a region and a flight to the dead target,
+/// then mark the end for the sink.
+fn sinkForwardingSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *SinkForwardingProbe = @ptrCast(@alignCast(argument.?));
+    var payload_pointer: ?[*]const u8 = null;
+    var payload_len: usize = 0;
+    const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
+    var sink_bits: u64 = 0;
+    @memcpy(std.mem.asBytes(&sink_bits), payload_pointer.?[0..@sizeOf(u64)]);
+    zap_proc_envelope_free(envelope);
+    probe.region_status = zap_proc_send_region(
+        process,
+        probe.dead_target_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+    );
+    probe.flight_status = zap_proc_send_flight(
+        process,
+        probe.dead_target_bits,
+        &relocation_payload_storage,
+        relocation_payload_storage.len,
+        countingRelocationCallerHook,
+    );
+    _ = zap_proc_send(process, sink_bits, relocation_marker_payload.ptr, relocation_marker_payload.len);
+}
+
+test "abi: dead-lettered region and flight publishes are forwarded to the dead-letter sink" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+    resetRelocationCounters();
+
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_register_manager(1, @ptrCast(&RelocationCoreDomainA.core)));
+    var alloc_probe = PerProcessAllocProbe{ .byte_length = 8 };
+    const dead_bits = zap_proc_spawn(perProcessAllocatingEntry, &alloc_probe);
+    try testing.expect(dead_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    var probe = SinkForwardingProbe{ .dead_target_bits = dead_bits };
+    probe.sender_pid_bits = zap_proc_spawn_at(sinkForwardingSenderEntry, &probe, 1);
+    try testing.expect(probe.sender_pid_bits != concurrency.Pid.invalid.toBits());
+    const sink_bits = zap_proc_spawn(sinkForwardingSinkEntry, &probe);
+    try testing.expect(sink_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    // Both publishes dead-lettered (nothing enqueued, nothing reclaimed by the
+    // kernel), and each one reached the sink once, naming the dead target and
+    // the precise reason.
+    try testing.expect(probe.sink_finished);
+    try testing.expectEqual(ZapProcStatus.dead_lettered, probe.region_status);
+    try testing.expectEqual(ZapProcStatus.dead_lettered, probe.flight_status);
+    try testing.expectEqual(@as(usize, 2), probe.forwarded_count);
+    const generation_mismatch_atom = sink_forwarding_reason_atoms[@intFromEnum(pid_table.DeadLetterReason.generation_mismatch)];
+    for (probe.forwarded_targets, probe.forwarded_reason_atoms) |target_bits, reason_atom| {
+        try testing.expectEqual(dead_bits, target_bits);
+        try testing.expectEqual(generation_mismatch_atom, reason_atom);
+    }
+    try testing.expectEqual(@as(usize, 0), relocation_caller_hook_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), RelocationCoreDomainA.free_detached_region_count.load(.monotonic));
+}

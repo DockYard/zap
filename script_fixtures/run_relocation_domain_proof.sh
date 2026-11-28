@@ -25,10 +25,21 @@
 #                                  reclaimed by ForeignRc, never the manifest
 #   S5  LegacyRc -> LegacyRc and   copy (no domain is never admitted)
 #       ARC -> LegacyRc
+#
+# S1, S2 and S5 also run the sender's rollback: the region publish is the one
+# authority (there is no admissibility query before the detach), so a sender
+# detaches, the publish refuses the receiver outside its domain, and the
+# sender re-adopts the block into its own heap before copying. S2 and S5 pin
+# that through the fixture manager's counters (one detach, one adopt, no
+# orphan).
 #   S6  a Blob send_moved to a     located kind fault at the receive line
 #       `receive [i64]` through    ("got a moved Blob/Socket FLIGHT for a
 #       a Pid.of re-typed pid      `[i64]` receive"), nothing adopted, never
 #                                  the ARC magic panic
+#   S7  an 8-byte Blob send_moved  the same located kind fault at the raw
+#       to `Process.receive_raw    receive line ("got a moved Blob/Socket
+#       (u64)`                     FLIGHT for a `u64` receive"), never the
+#                                  Blob's bytes returned as a `u64`
 #
 # The receive-side relocation-DOMAIN refusal is not reachable from a program
 # once the enqueue check exists (a foreign-domain region is copied, never
@@ -46,6 +57,7 @@ cd "$(dirname "$0")/.."
 ZAP=${ZAP:-$(pwd)/zig-out/bin/zap}
 PROOF_DIR=$(pwd)/script_fixtures/relocation_domain_proof
 S6_SOURCE=lib/relocation_proof/wrong_kind_receive.zap
+S7_SOURCE=lib/relocation_proof/raw_receive_flight.zap
 
 fail=0
 check() { # check "<desc>" "<haystack>" "<needle>"
@@ -104,6 +116,7 @@ run_case s2
 expect_exit "S2 exits cleanly" "$RC" 0
 check  "S2 data verified, copied (no region move)" "$OUT" "S2 verified=true moves=0"
 refute "S2 ARC never adopted a foreign block" "$OUT" "corrupt LargeHeader magic"
+check  "S2 the refused publish was rolled back by the sender's own re-adopt" "$(last_counters "$OUT" Custom.ForeignRc)" "region_detaches=1 region_adopts=1 orphan_reclaims=0 foreign_regions=0 foreign_contexts=0"
 
 echo
 echo "== S3: Custom.ForeignRc -> Custom.ForeignRc (one domain: moves) =="
@@ -125,7 +138,7 @@ echo "== S5: Custom.LegacyRc (no relocation domain: never admitted) =="
 run_case s5_legacy
 expect_exit "S5 LegacyRc -> LegacyRc exits cleanly" "$RC" 0
 check  "S5 LegacyRc -> LegacyRc copied (a zero domain never matches)" "$OUT" "S5 ready=true total=6000 moves=0"
-check  "S5 LegacyRc -> LegacyRc detached no region" "$(last_counters "$OUT" Custom.LegacyRc)" "region_detaches=0 region_adopts=0"
+check  "S5 LegacyRc -> LegacyRc rolled its refused publish back (own re-adopt, no orphan)" "$(last_counters "$OUT" Custom.LegacyRc)" "region_detaches=1 region_adopts=1 orphan_reclaims=0 foreign_regions=0"
 run_case s5_arc
 expect_exit "S5 ARC -> LegacyRc exits cleanly" "$RC" 0
 check  "S5 ARC -> LegacyRc copied, data verified" "$OUT" "S5 verified=true moves=0"
@@ -143,6 +156,18 @@ check  "S6 says nothing was adopted" "$OUT" "nothing was adopted"
 check  "S6 points at the receive site" "$OUT" "wrong_kind_receive.zap:$S6_LINE"
 refute "S6 never fabricated a list from the Blob" "$OUT" "S6 received="
 refute "S6 is not the bare ARC magic panic" "$OUT" "corrupt LargeHeader magic"
+
+echo
+echo "== S7: an 8-byte Blob at a \`Process.receive_raw(u64)\` (located kind fault) =="
+run_case s7
+S7_LINE=$(grep -n 'relocation-proof: S7 receive site' "$PROOF_DIR/$S7_SOURCE" | cut -d: -f1)
+S7_LINE=$((S7_LINE + 1))
+if [ "$RC" -eq 0 ]; then echo "  FAIL: S7 must fault, but exited 0"; fail=1; else echo "  PASS: S7 faulted (exit $RC)"; fi
+check  "S7 names the wrong kind that arrived" "$OUT" "Process.receive got a moved Blob/Socket FLIGHT"
+check  "S7 names the receive type" "$OUT" '`u64` receive'
+check  "S7 says nothing was adopted" "$OUT" "nothing was adopted"
+check  "S7 points at the receive site" "$OUT" "raw_receive_flight.zap:$S7_LINE"
+refute "S7 never returned the Blob's bytes as a u64" "$OUT" "S7 received="
 
 ( cd "$PROOF_DIR" && rm -rf zap-out .zap-cache zap.lock )
 

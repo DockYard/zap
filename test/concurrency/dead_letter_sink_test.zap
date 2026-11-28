@@ -41,6 +41,44 @@ pub struct Concurrency.DeadLetterSinkTest {
       assert(Process.release_dead_letter_sink())
     }
 
+    test("a send_move of a Blob to a dead pid forwards DeadLetter metadata to the sink") {
+      _installed = Process.dead_letter_sink()
+      {dead_bits, _ref} = Process.spawn_monitor(&Concurrency.DeadLetterSinkTest.immediate_exit_entry/0)
+      _down = Process.await_signal()
+      blob = Blob.new("a blob with no receiver")
+      sent = Process.send_move((Pid.of(dead_bits.raw) :: Pid(Blob)), blob)
+      assert(sent == false)
+      # The Blob rides a FLIGHT publish; its dead letter reaches the sink like
+      # a copy send's does.
+      forwarded_target = receive Process.DeadLetter {
+        letter -> letter.target.raw
+      after
+        0 -> 0 :: u64
+      }
+      assert(forwarded_target == dead_bits.raw)
+      assert(Process.release_dead_letter_sink())
+    }
+
+    test("a LARGE List send_move to a dead pid forwards exactly one DeadLetter") {
+      _installed = Process.dead_letter_sink()
+      {dead_bits, _ref} = Process.spawn_monitor(&Concurrency.DeadLetterSinkTest.immediate_exit_entry/0)
+      _down = Process.await_signal()
+      # 1000 i64s is page-backed: the region-move path runs (not a copy), and
+      # one failed send is one dead letter, whichever path it took.
+      data = List.new_filled(1000, 42 :: i64)
+      sent = Process.send_move((Pid.of(dead_bits.raw) :: Pid([i64])), data)
+      assert(sent == false)
+      forwarded_target = receive Process.DeadLetter {
+        letter -> letter.target.raw
+      after
+        0 -> 0 :: u64
+      }
+      assert(forwarded_target == dead_bits.raw)
+      second = receive Process.DeadLetter { _ -> :letter after 0 -> :silent }
+      assert(second == :silent)
+      assert(Process.release_dead_letter_sink())
+    }
+
     test("a dead-lettered send with NO sink installed stays silent (returns false only)") {
       # Prior tests released their registrations; with no sink installed a
       # dead send returns false and NOTHING lands in any mailbox.
