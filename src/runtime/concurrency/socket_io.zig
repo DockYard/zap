@@ -4556,8 +4556,11 @@ pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
 /// zeroed — holds a pointer to `config.private_key`, not a copy of it, and
 /// `tls.Server.init` signs through that pointer. Only the signature bytes
 /// leave, never the key. (`std.crypto`'s signing routines below `init` can
-/// still leave transient key-derived values in their own frames; nothing
-/// here scrubs those.)
+/// still leave transient key-derived values in their own frames. Under the
+/// M:N runtime the handshake's process discards its whole dead stack once the
+/// handshake has returned — `Scheduler.ProcessContext.discardDeadStack` — so
+/// none of it outlives the call; the gate-OFF runtime runs the handshake on
+/// the program's own thread stack, which nothing discards.)
 pub fn tlsServerHandshake(
     session_opaque: *anyopaque,
     config_opaque: *anyopaque,

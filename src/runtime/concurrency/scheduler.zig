@@ -798,6 +798,12 @@ const YieldReason = enum(u8) {
     /// re-attach the process onto a core. Observed only by the blocking-pool
     /// worker's `runBlockingPhase`, never by a core's `runQuantum`.
     blocking_complete,
+    /// The process asked its core to DISCARD its dead stack below the saved SP
+    /// (`ProcessContext.discardDeadStack`) after a deep call returned: the
+    /// core discards it (`discardDeadStackOf`) while the fiber is suspended and
+    /// still exclusively its own, then re-enqueues the process exactly like
+    /// `.reenqueue`.
+    discarding_dead_stack,
 };
 
 /// Release a hibernating process's committed stack pages below its saved
@@ -812,6 +818,18 @@ const YieldReason = enum(u8) {
 fn shrinkHibernatedStack(record: *ProcessRecord) u64 {
     const saved = fiber_context.savedRegisters(&record.pcb.fiber) orelse return 0;
     return stack_pool_module.decommitBelowStackPointer(record.pcb.fiber.stack, saved.stack_pointer);
+}
+
+/// Discard a process's dead stack below its saved stack pointer
+/// (`stack_pool.discardBelowStackPointer`: contents gone, pages no longer
+/// resident) — the `.discarding_dead_stack` dispatch arm's work. Called ONLY
+/// from that arm, where the fiber is `.suspended` and exclusively owned by
+/// this core (it is re-enqueued only after the discard), so no execution can
+/// be on the discarded range. Returns the bytes discarded; a fiber not in
+/// `.suspended` (impossible here; defensive) discards nothing.
+fn discardDeadStackOf(record: *ProcessRecord) u64 {
+    const saved = fiber_context.savedRegisters(&record.pcb.fiber) orelse return 0;
+    return stack_pool_module.discardBelowStackPointer(record.pcb.fiber.stack, saved.stack_pointer);
 }
 
 /// The cross-thread wake handshake state of a process (P4-J1). Under M:N a
@@ -2380,6 +2398,29 @@ pub const ProcessContext = struct {
         return result;
     }
 
+    /// Discard this process's DEAD STACK — every committed page below its
+    /// current frame, less the cushion `stack_pool.discardBelowStackPointer`
+    /// keeps — after a deep call has returned. Probing commits every page a
+    /// deep call descends through, so without this an idle process keeps the
+    /// deepest call it ever made resident for its whole life, and the frames
+    /// of the call it just finished keep whatever they held: a TLS handshake
+    /// (`tls.Server.init`'s frame is ~544 KiB) leaves key-derived values from
+    /// `std.crypto`'s signing routines there. The discarded range reads back
+    /// as zero pages and recommits by fault on the next deep call.
+    ///
+    /// The discard must run with no execution on this stack, so it is done by
+    /// this process's CORE: the process yields `.discarding_dead_stack`, the
+    /// core discards below the saved stack pointer while the fiber is
+    /// suspended and still its own, and re-enqueues it (a voluntary yield: the
+    /// process resumes after the core's other runnable processes). Call it
+    /// ON A CORE only — after `blocking` has returned, never inside a blocking
+    /// operation. A kill that lands at the yield tears the process down before
+    /// the discard, as at any other yield.
+    pub fn discardDeadStack(context: *ProcessContext) void {
+        context.record.yield_reason = .discarding_dead_stack;
+        context.execution.yield();
+    }
+
     /// Route a mailbox message that matched no `receive` arm to the
     /// dead-letter path (plan item 2.3 unexpected-message posture): record
     /// non-silent telemetry (`unexpected_message_total`) and terminate THIS
@@ -2830,6 +2871,10 @@ pub const Scheduler = struct {
     /// parks (`shrinkHibernatedStack`; scheduler-thread only). The P1-J5
     /// observability surface for the plan item 6.4 idle-footprint shrink.
     hibernate_stack_bytes_released: u64,
+    /// Dead stack bytes this core discarded for processes that asked after a
+    /// deep call (`ProcessContext.discardDeadStack`; scheduler-thread only —
+    /// counted in the `.discarding_dead_stack` dispatch).
+    dead_stack_bytes_discarded: u64,
 
     // -- deadlock + starvation detection (P6-J6, plan item 6.5) ----------------
     /// One standalone deadlock report per run episode (reset at run-loop
@@ -3063,6 +3108,9 @@ pub const Scheduler = struct {
         hibernate_park_total: u64,
         /// Committed stack bytes released to the OS at hibernate parks.
         hibernate_stack_bytes_released: u64,
+        /// Dead stack bytes discarded after deep calls
+        /// (`ProcessContext.discardDeadStack`).
+        dead_stack_bytes_discarded: u64,
     };
 
     /// Create a scheduler over a shared pid table and envelope reservoir.
@@ -3119,6 +3167,7 @@ pub const Scheduler = struct {
             .blocking_reattach_total = 0,
             .hibernate_park_total = 0,
             .hibernate_stack_bytes_released = 0,
+            .dead_stack_bytes_discarded = 0,
             .deadlock_reported = false,
             .observed_head_record = null,
             .observed_head_since_quantum = 0,
@@ -3952,6 +4001,7 @@ pub const Scheduler = struct {
             .blocking_reattach_total = scheduler.blocking_reattach_total,
             .hibernate_park_total = scheduler.hibernate_park_total,
             .hibernate_stack_bytes_released = scheduler.hibernate_stack_bytes_released,
+            .dead_stack_bytes_discarded = scheduler.dead_stack_bytes_discarded,
         };
     }
 
@@ -4038,6 +4088,17 @@ pub const Scheduler = struct {
                 switch (record.yield_reason) {
                     .reenqueue => {
                         scheduler.emitTrace(.yield, pcb.pid);
+                        pcb.transitionTo(.runnable);
+                        scheduler.readyEnqueue(record);
+                    },
+                    .discarding_dead_stack => {
+                        // `ProcessContext.discardDeadStack`: the fiber is
+                        // suspended and this core still owns it — it becomes
+                        // visible to any other thread only at the enqueue
+                        // below — so the discard runs with no execution on
+                        // the range. Then it is an ordinary voluntary yield.
+                        scheduler.emitTrace(.yield, pcb.pid);
+                        scheduler.dead_stack_bytes_discarded += discardDeadStackOf(record);
                         pcb.transitionTo(.runnable);
                         scheduler.readyEnqueue(record);
                     },

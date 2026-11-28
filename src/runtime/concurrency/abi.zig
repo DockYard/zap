@@ -4188,6 +4188,12 @@ fn runTlsHandshake(
         .reason = .ok,
     };
     _ = context.blocking(socketTlsHandshakeBlockingTrampoline, request);
+    // The handshake was the deepest call this process makes, and its frames
+    // hold key-derived values: discard them now that it has returned, on
+    // success and failure alike, rather than leave them resident for the
+    // connection's whole life. An established session stays in the
+    // teardown-visible slot across this yield.
+    context.discardDeadStack();
     return true;
 }
 
@@ -4588,6 +4594,13 @@ fn runPendingServerHandshake(
         .reason = .ok,
     };
     _ = context.blocking(socketTlsServerHandshakeBlockingTrampoline, &request);
+    // `tls.Server.init`'s ~544 KiB of probed frames, with whatever
+    // std.crypto's signing left in them, are dead stack now: discard them,
+    // on success and failure alike, rather than keep them resident for the
+    // connection's whole life. An established session stays in the
+    // teardown-visible slot across this yield, and the socket's slot still
+    // holds the configuration reference.
+    context.discardDeadStack();
     if (request.reason != .ok) return .{ .failed = request.reason };
     return .{ .established = takeEstablishedSession(request.established_session_slot) };
 }
@@ -7014,6 +7027,137 @@ test "abi: a pending TLS server connection whose owner dies without completing i
     try testing.expectEqual(configs_baseline, concurrency.socket_io.tlsServerConfigLiveCount());
     try testing.expectEqual(live_baseline, runtime_state.socket_domain.statistics().live_socket_count);
     try testing.expectEqual(fd_baseline, abiCountOpenFds());
+}
+
+// ---------------------------------------------------------------------------
+// What a TLS handshake leaves on its process's fiber stack. The server
+// handshake is the deepest call a process makes (`tls.Server.init`'s frame is
+// ~544 KiB, every page of it touched by stack probing) and std.crypto's
+// signing routines leave key-derived values in their frames. Once the
+// handshake returns, all of that is dead stack below the process's stack
+// pointer: it must neither stay resident for the connection's whole life nor
+// keep a copy of the private key.
+// ---------------------------------------------------------------------------
+
+/// Observations of the handshake-residue cells, shared by the TLS server
+/// process and the plain TLS client thread.
+const HandshakeStackResidueProbe = struct {
+    listener_port: std.atomic.Value(u16) = .init(0),
+    handshake_status: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    client_reason: std.atomic.Value(i32) = .init(std.math.minInt(i32)),
+    /// How many bytes of dead stack the server process scanned below its
+    /// stack pointer after its handshake.
+    scanned_bytes: std.atomic.Value(usize) = .init(0),
+    /// How many of those bytes were resident.
+    resident_bytes: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    /// How many copies of the private key's secret scalar they held.
+    key_copies: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+};
+
+/// The P-256 secret scalar of the fixture key (`socket_io.test_ec_key_pem`;
+/// bytes 7..39 of its SEC1 DER): the bytes a scan of dead stack looks for.
+const fixture_private_key_scalar = [32]u8{
+    0xb1, 0x4e, 0x79, 0x23, 0x4f, 0x2b, 0x35, 0x06, 0x1a, 0xd6, 0x41, 0xd7, 0x10, 0x61, 0xc2, 0x22,
+    0x9d, 0x8f, 0x9a, 0x1f, 0x59, 0x9f, 0x1e, 0xaa, 0x9a, 0x2e, 0xcb, 0xed, 0xc8, 0xfe, 0x1e, 0xb4,
+};
+
+/// How far below the measuring frame the dead-stack scan stops: room for the
+/// shallow frames the handshake's caller and the measurement itself still use
+/// (the scan must see dead stack only), far less than the handshake's depth.
+const dead_stack_scan_margin: usize = 128 * 1024;
+
+/// Measure the dead stack below the CALLING process's current frame, as the
+/// process itself sees it right after a handshake returned: first how much of
+/// it is resident (`mincore`, which faults nothing in), then how many copies
+/// of the fixture key's secret scalar it holds (the read faults untouched
+/// pages in as zero pages, so it runs second).
+noinline fn measureDeadStackForTest(process: *anyopaque, probe: *HandshakeStackResidueProbe) void {
+    const usable = contextFromHandle(process).record.pcb.fiber.stack.usable();
+    const page = std.heap.pageSize();
+    const usable_start = @intFromPtr(usable.ptr);
+    const region_end = std.mem.alignBackward(usize, @frameAddress(), page) - dead_stack_scan_margin;
+    if (region_end <= usable_start) return;
+    const region = usable[0 .. region_end - usable_start];
+    probe.scanned_bytes.store(region.len, .release);
+
+    var residency: [1024]u8 = undefined;
+    const page_count = region.len / page;
+    if (page_count > residency.len) return;
+    const mincore_status = switch (builtin.os.tag) {
+        .linux => std.os.linux.mincore(@ptrCast(@alignCast(region.ptr)), region.len, &residency),
+        else => @as(usize, @bitCast(@as(isize, std.c.mincore(@ptrCast(@alignCast(region.ptr)), region.len, &residency)))),
+    };
+    if (mincore_status != 0) return;
+    var resident_pages: usize = 0;
+    for (residency[0..page_count]) |page_state| resident_pages += page_state & 1;
+    probe.resident_bytes.store(resident_pages * page, .release);
+
+    var copies: usize = 0;
+    var search_from: usize = 0;
+    while (std.mem.indexOfPos(u8, region, search_from, &fixture_private_key_scalar)) |found| {
+        copies += 1;
+        search_from = found + 1;
+    }
+    probe.key_copies.store(copies, .release);
+}
+
+/// The server process: bind the fixture TLS listener, accept one connection
+/// pending, complete its handshake HERE, then measure the dead stack it left.
+fn handshakeStackResidueServerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *HandshakeStackResidueProbe = @ptrCast(@alignCast(argument.?));
+    const cert_pem = concurrency.socket_io.test_ec_cert_pem;
+    const key_pem = concurrency.socket_io.test_ec_key_pem;
+    const no_alpn: []const u8 = "";
+    const listener_bits = zap_socket_tls_listen(process, 127, 0, 0, 1, 0, 4, cert_pem.ptr, cert_pem.len, key_pem.ptr, key_pem.len, no_alpn.ptr, no_alpn.len);
+    if (listener_bits == concurrency.SocketHandle.invalid.toBits()) return;
+    probe.listener_port.store(@intCast(zap_socket_local_port(process, listener_bits)), .release);
+    const pending_bits = zap_socket_tls_transport_accept(process, listener_bits, 5000, 5000);
+    if (pending_bits != concurrency.SocketHandle.invalid.toBits()) {
+        probe.handshake_status.store(zap_socket_tls_server_handshake(process, pending_bits), .release);
+        measureDeadStackForTest(process, probe);
+        _ = zap_socket_close(process, pending_bits);
+    }
+    _ = zap_socket_close(process, listener_bits);
+}
+
+/// The client (a plain thread): connect and complete a TLS handshake
+/// (verification off — the self-signed fixture), then close.
+fn handshakeStackResidueClient(probe: *HandshakeStackResidueProbe) void {
+    var port = probe.listener_port.load(.acquire);
+    while (port == 0) : (port = probe.listener_port.load(.acquire)) abiSleepNanoseconds(std.time.ns_per_ms);
+    const connected = concurrency.socket_io.connectIp4(.{ 127, 0, 0, 1 }, port, 5000, null);
+    if (connected.reason != .ok) {
+        probe.client_reason.store(@intFromEnum(connected.reason), .release);
+        return;
+    }
+    defer concurrency.socket_io.closeFd(connected.fd);
+    const session = concurrency.socket_io.tlsSessionCreate(connected.fd, 5000, null) orelse {
+        probe.client_reason.store(@intFromEnum(concurrency.socket_io.Reason.out_of_memory), .release);
+        return;
+    };
+    defer concurrency.socket_io.tlsFreeSession(session);
+    probe.client_reason.store(@intFromEnum(concurrency.socket_io.tlsHandshake(session, .{ .dns = "localhost" }, null, 5000, null, true)), .release);
+}
+
+test "abi: a TLS server handshake leaves its process's dead stack neither resident nor holding a copy of the private key" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = HandshakeStackResidueProbe{};
+    const server_bits = zap_proc_spawn(handshakeStackResidueServerEntry, &probe);
+    try testing.expect(server_bits != concurrency.Pid.invalid.toBits());
+    const client = try std.Thread.spawn(.{}, handshakeStackResidueClient, .{&probe});
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+    client.join();
+
+    try testing.expectEqual(@as(i32, 0), probe.handshake_status.load(.acquire));
+    try testing.expectEqual(@as(i32, @intFromEnum(concurrency.socket_io.Reason.ok)), probe.client_reason.load(.acquire));
+    // The scan reached well into the handshake's ~544 KiB of frames.
+    try testing.expect(probe.scanned_bytes.load(.acquire) >= 256 * 1024);
+    try testing.expectEqual(@as(usize, 0), probe.resident_bytes.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), probe.key_copies.load(.acquire));
 }
 
 // ---------------------------------------------------------------------------
