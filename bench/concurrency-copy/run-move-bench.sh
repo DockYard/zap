@@ -17,7 +17,7 @@
 # discipline every E6/E5/E1 number in the ledger uses — and keeps the plain
 # `u64` stat counters single-threaded (their documented Phase-3 shape).
 #
-# Usage: ./run-move-bench.sh [mode] [reps]     (mode: move|copy|small|raw|all)
+# Usage: ./run-move-bench.sh [mode] [reps]     (mode: move|copy|small|raw|spawn|all)
 #        ZAP_TREE=/path/to/zap-checkout BENCH_BUILD_DIR=/path/to/out ./run-move-bench.sh
 #
 # ZAP_TREE (default: the checkout holding this script) is the zap tree whose
