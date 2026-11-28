@@ -240,7 +240,8 @@ fn printUsage() void {
         \\                    zero trace instructions in the kernel; requires
         \\                    runtime-concurrency on; overrides
         \\                    Zap.Manifest.runtime_tracing)
-        \\  -D<key>=<value>   Custom build option (read via System.get_build_opt)
+        \\  -D<key>=<value>   Custom build option (read via System.get_build_opt;
+        \\                    manifest builds only)
         \\
         \\Options:
         \\  --build-file <path>  Use a specific build file (default: build.zap)
@@ -260,7 +261,8 @@ fn printUsage() void {
         \\
         \\Single-file test mode (zap test <file.zap>): flags and options may
         \\precede or follow the test path; only the tokens after -- reach the
-        \\test binary.
+        \\test binary. As in script mode there is no manifest, so a custom
+        \\-D option is rejected.
         \\
         \\Examples:
         \\  zap build
@@ -1018,8 +1020,8 @@ const ParsedBuildOverrides = union(enum) {
     /// Every recognized `-D` token is well formed, and at least one `-D`
     /// token names a custom build option (a key outside
     /// `BUILD_FLAG_KEYS`). The manifest path accepts custom options (they
-    /// reach the manifest through `System.get_build_opt`); script mode has
-    /// no manifest and rejects them.
+    /// reach the manifest through `System.get_build_opt`); script mode and
+    /// single-file `zap test` have no manifest and reject them.
     with_custom_options: BuildOverridesWithCustomOptions,
     /// An owned, fully-formatted diagnostic (no trailing newline) for the
     /// first malformed recognized flag: no value, an empty value, or an
@@ -1072,9 +1074,10 @@ fn isBuildFlagKey(key: []const u8) bool {
     return false;
 }
 
-/// The script-mode rejection of a custom `-D` option: script mode has no
-/// manifest to read it through `System.get_build_opt`, so its key is
-/// unknown. Lists the supported keys. Allocated in `alloc`.
+/// The rejection of a custom `-D` option by script mode and single-file
+/// `zap test`: neither has a manifest to read it through
+/// `System.get_build_opt`, so its key is unknown. Lists the supported keys.
+/// Allocated in `alloc`.
 fn unknownBuildFlagKeyDiagnostic(alloc: std.mem.Allocator, custom_flag: []const u8) error{OutOfMemory}![]const u8 {
     const key_and_value = custom_flag[2..];
     const key = key_and_value[0 .. std.mem.indexOfScalar(u8, key_and_value, '=') orelse key_and_value.len];
@@ -2011,12 +2014,16 @@ fn singleFileTestInfo(
 }
 
 /// The `zap test <file.zap>` command line parsed by the shared
-/// `parseTargetArgs`, or a static diagnostic naming the first option the
-/// single-file test mode rejects. `ok.run_args` holds exactly the
-/// arguments forwarded to the test binary.
+/// `parseTargetArgs`, or the first option the single-file test mode
+/// rejects. `ok.run_args` holds exactly the arguments forwarded to the test
+/// binary.
 const SingleFileTestArgs = union(enum) {
     ok: ParsedArgs,
+    /// A static diagnostic naming a rejected manifest-only option.
     err: []const u8,
+    /// The first custom `-D` option, verbatim (reported through
+    /// `unknownBuildFlagKeyDiagnostic`, exactly like script mode).
+    custom_build_option: []const u8,
 };
 
 /// Parse the `zap test <file.zap>` command line and apply the single-file
@@ -2027,7 +2034,9 @@ const SingleFileTestArgs = union(enum) {
 /// path is therefore an "unexpected argument" usage error from
 /// `parseTargetArgs`, never forwarded to a test binary that would ignore
 /// it. There is no manifest, so `--build-file`, `--watch` and `--no-deps`
-/// are rejected. Filesystem-free.
+/// are rejected, and so is a custom `-D` option (as in script mode: nothing
+/// could read it, so it can only be a mistake such as a misspelled build
+/// flag). Filesystem-free.
 fn parseSingleFileTestArgs(allocator: std.mem.Allocator, args: []const []const u8) !SingleFileTestArgs {
     var parsed = try parseTargetArgs(allocator, args);
     const rejection: ?[]const u8 = if (parsed.build_file != null)
@@ -2041,6 +2050,10 @@ fn parseSingleFileTestArgs(allocator: std.mem.Allocator, args: []const []const u
     if (rejection) |message| {
         parsed.deinit(allocator);
         return .{ .err = message };
+    }
+    if (parsed.first_custom_build_flag) |custom_flag| {
+        parsed.deinit(allocator);
+        return .{ .custom_build_option = custom_flag };
     }
     return .{ .ok = parsed };
 }
@@ -2058,6 +2071,14 @@ fn cmdTestScript(
         .ok => |parsed_args| parsed_args,
         .err => |message| {
             std.debug.print("Error: {s}\n", .{message});
+            std.process.exit(1);
+        },
+        .custom_build_option => |custom_flag| {
+            const diagnostic = unknownBuildFlagKeyDiagnostic(alloc, custom_flag) catch {
+                std.debug.print("Error: out of memory parsing build flags\n", .{});
+                std.process.exit(1);
+            };
+            std.debug.print("Error: {s}\n", .{diagnostic});
             std.process.exit(1);
         },
     };
@@ -2233,7 +2254,10 @@ fn cmdTestScript(
         .manifest_result_hash = 0,
         .cache_source = cache_source,
         .target_name = "test",
-        .build_opts = parsed.build_opts,
+        // Like script mode: with no manifest there is no build-option
+        // consumer, and every recognized `-D` flag already reached `config`
+        // (and so the content key) through `applyBuildOverrides`.
+        .build_opts = .empty,
         .zap_lib_dir = zap_lib_dir,
         .zig_lib_dir = zig_lib_dir,
         .compiler_identity_digest = compiler_identity_digest,
@@ -15619,6 +15643,11 @@ const ParsedArgs = struct {
     /// `BuildConfig` after `build.zap` CTFE so the CLI is the ultimate
     /// source of truth (an unset flag preserves the manifest value).
     build_overrides: BuildOverrides = .{},
+    /// The first custom `-D` option (a key outside the recognized build
+    /// flags), verbatim, or null. The manifest reads custom options through
+    /// `System.get_build_opt`; single-file `zap test` has no manifest and
+    /// rejects them.
+    first_custom_build_flag: ?[]const u8 = null,
     run_args: []const []const u8,
     seed: ?[]const u8 = null,
     timings: bool = false,
@@ -15733,7 +15762,10 @@ fn parseTargetArgs(allocator: std.mem.Allocator, args: []const []const u8) !Pars
         return error.OutOfMemory;
     switch (parsed_overrides) {
         .ok => |ov| result.build_overrides = ov,
-        .with_custom_options => |parsed| result.build_overrides = parsed.overrides,
+        .with_custom_options => |parsed| {
+            result.build_overrides = parsed.overrides;
+            result.first_custom_build_flag = parsed.first_custom_flag;
+        },
         .err => |msg| {
             std.debug.print("Error: {s}\n", .{msg});
             std.process.exit(1);
@@ -18880,6 +18912,10 @@ fn expectSingleFileTestArgsAccepted(result: SingleFileTestArgs) !ParsedArgs {
             std.debug.print("unexpected single-file test argument rejection: {s}\n", .{message});
             return error.TestUnexpectedResult;
         },
+        .custom_build_option => |custom_flag| {
+            std.debug.print("unexpected single-file test rejection of {s}\n", .{custom_flag});
+            return error.TestUnexpectedResult;
+        },
     };
 }
 
@@ -18933,6 +18969,7 @@ test "parseSingleFileTestArgs: a custom -D build option is rejected like script 
                 std.debug.print("single-file test rejected {s} with an unrelated diagnostic: {s}\n", .{ rejection_case.custom_flag, message });
                 return error.TestUnexpectedResult;
             },
+            .custom_build_option => |custom_flag| try testing.expectEqualStrings(rejection_case.custom_flag, custom_flag),
         }
     }
 }
@@ -18989,6 +19026,10 @@ test "parseSingleFileTestArgs: manifest-only options are rejected on either side
                 return error.TestUnexpectedResult;
             },
             .err => |message| try testing.expect(std.mem.indexOf(u8, message, "single-file zap test") != null),
+            .custom_build_option => |custom_flag| {
+                std.debug.print("single-file test reported {s} instead of the manifest-only option\n", .{custom_flag});
+                return error.TestUnexpectedResult;
+            },
         }
     }
 }
