@@ -3060,20 +3060,6 @@ pub const ZirDriver = struct {
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
 
-    /// `if (<condition>) { <then_insts> }` where `condition` is a runtime
-    /// value and `then_insts` (captured) end in a `ret`: a runtime block +
-    /// condbr (`emit_if_else_bodies`) whose then body is noreturn and whose
-    /// empty else body falls through. The inline forms
-    /// (`cond_branch_with_bodies`, `cond_return`) emit `condbr_inline`,
-    /// which Sema rejects for a runtime condition ("inline loop condition
-    /// must be comptime-known").
-    fn emitRuntimeReturningIf(self: *ZirDriver, condition: u32, then_insts: []const u32) BuildError!void {
-        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
-        const empty = [_]u32{};
-        if (zir_builder_emit_if_else_bodies(self.handle, condition, then_insts.ptr, @intCast(then_insts.len), void_ref, &empty, 0, void_ref, 1, 0) == error_ref)
-            return error.EmitFailed;
-    }
-
     /// `clone(box)` — deep-clone the box's inner value into a NEW box
     /// that owns the independent inner and reuses the same (static
     /// `.rodata`) vtable pointer. `None` boxes clone to themselves.
@@ -3105,7 +3091,7 @@ pub const ZirDriver = struct {
             defer null_return_insts.deinit(self.allocator);
             try self.endCaptureOwned(&null_return_insts);
             capture_open = false;
-            try self.emitRuntimeReturningIf(data_is_null, null_return_insts.items);
+            try self.emitStatementIf(data_is_null, null_return_insts.items, true);
         }
 
         // if (box.vtable) |vt_erased| { return .{ ... }; }
@@ -3132,7 +3118,7 @@ pub const ZirDriver = struct {
             defer vtable_return_insts.deinit(self.allocator);
             try self.endCaptureOwned(&vtable_return_insts);
             capture_open = false;
-            try self.emitRuntimeReturningIf(vtable_non_null, vtable_return_insts.items);
+            try self.emitStatementIf(vtable_non_null, vtable_return_insts.items, true);
         }
 
         // return box;
