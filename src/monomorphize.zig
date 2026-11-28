@@ -3537,6 +3537,7 @@ const MonomorphContext = struct {
             .captures = group.captures,
             .clauses = try new_clauses.toOwnedSlice(self.allocator),
             .fallback_parent = group.fallback_parent,
+            .source_name = group.source_name orelse group.name,
         };
     }
 
@@ -7639,6 +7640,42 @@ fn findGroupById(program: *const hir.Program, id: u32) ?*const hir.FunctionGroup
         }
     }
     return null;
+}
+
+test "sidecar-names: a memory-model clone carries its origin group's source name" {
+    // A clone is named `<origin>__mm_<model>` so its symbol is distinct, but
+    // its source identity is the origin's: a crash trace through a worker
+    // spawned under a non-default model must print `worker`, not
+    // `worker__mm_bulk_or_never`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var interner = ast.StringInterner.init(allocator);
+    var store = try TypeStore.init(allocator, &interner);
+
+    const helper = try spawnTestGroup(allocator, &interner, 2, "helper", try emptyBlock(allocator));
+    const entry = try spawnTestGroup(allocator, &interner, 1, "worker", try directCallBody(allocator, 2));
+    const groups = try allocator.alloc(hir.FunctionGroup, 2);
+    groups[0] = entry;
+    groups[1] = helper;
+    const program = hir.Program{ .structs = &.{}, .top_functions = groups };
+
+    var next_group_id: u32 = 3;
+    const plan = SpawnManagerPlan{
+        .manifest_model = .refcounted,
+        .specs = &[_]SpawnManagerSpec{.{ .entry_group_id = 1, .model = .bulk_or_never }},
+    };
+    const result = try specializeSpawnManagers(allocator, &program, &store, &next_group_id, &interner, plan);
+    try std.testing.expectEqual(@as(usize, 1), result.entry_specializations.len);
+
+    const entry_clone = findGroupById(&result.program, result.entry_specializations[0].specialized_group_id).?;
+    try std.testing.expect(std.mem.endsWith(u8, interner.get(entry_clone.name), "__mm_bulk_or_never"));
+    try std.testing.expectEqualStrings("worker", interner.get(entry_clone.source_name orelse return error.TestUnexpectedResult));
+    const helper_clone = findGroupById(&result.program, entry_clone.clauses[0].body.stmts[0].expr.kind.call.target.direct.function_group_id).?;
+    try std.testing.expectEqualStrings("helper", interner.get(helper_clone.source_name orelse return error.TestUnexpectedResult));
+    // An origin group is named by its source.
+    try std.testing.expectEqual(@as(?ast.StringId, null), findGroupById(&result.program, 1).?.source_name);
 }
 
 test "specializeSpawnManagers clones, tags, and redirects a two-function subgraph" {

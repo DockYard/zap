@@ -139,6 +139,13 @@ pub const FunctionGroup = struct {
     /// function, so a program with no per-spawn model specializations lowers
     /// byte-for-byte as today.
     reclamation_model: ?ReclamationModel = null,
+    /// The source function name of a group the monomorphizer derived from
+    /// another group — a type specialization (`Mapper_pick_first__i64`) or a
+    /// memory-model clone (`worker__mm_bulk_or_never`): the origin group's
+    /// source name (`pick_first`, `worker`), which crash traces and the
+    /// symbol sidecar print. `name` stays the derived name, which the group's
+    /// native symbol is packed from. Null for a group named by its source.
+    source_name: ?ast.StringId = null,
 };
 
 pub const Capture = struct {

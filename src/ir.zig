@@ -21810,11 +21810,20 @@ pub const IrBuilder = struct {
     /// The name `group` is declared under, unmangled (`blow_up`, `<>`): the
     /// function name every symbol of the group packs (`groupSymbolName`) and
     /// the `Function.source_name` of every function the group lowers to.
-    fn groupSourceName(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) []const u8 {
-        return if (group.name < self.interner.strings.items.len)
-            self.interner.get(group.name)
+    /// The text of the interned group name `name`; "anonymous" for an id
+    /// outside the interner.
+    fn groupNameText(self: *const IrBuilder, name: ast.StringId) []const u8 {
+        return if (name < self.interner.strings.items.len)
+            self.interner.get(name)
         else
             "anonymous";
+    }
+
+    /// The source function name of `group`, the name crash traces and the
+    /// symbol sidecar print: its origin group's for a specialization or a
+    /// memory-model clone (`hir.FunctionGroup.source_name`), else its own.
+    fn groupSourceName(self: *const IrBuilder, group: *const hir_mod.FunctionGroup) []const u8 {
+        return self.groupNameText(group.source_name orelse group.name);
     }
 
     /// `groupLocalSymbolName` qualified by the struct the group is emitted in
@@ -21822,7 +21831,7 @@ pub const IrBuilder = struct {
     fn groupSymbolName(self: *IrBuilder, group: *const hir_mod.FunctionGroup, clause_index: ?usize, struct_prefix: ?[]const u8) ![]const u8 {
         return qualifiedFunctionSymbol(self.allocator, .{
             .struct_prefix = struct_prefix,
-            .function_name = self.groupSourceName(group),
+            .function_name = self.groupNameText(group.name),
             .local_group_id = if (group.is_local) group.id else null,
             .arity = group.arity,
             .clause_index = clause_index,
@@ -28118,6 +28127,37 @@ test "module-naming: a boxed parametric target of a dotted struct names its defi
             return error.MissingVTableInstance;
         }
     }
+}
+
+test "sidecar-names: a monomorphized specialization carries its generic group's source name" {
+    // A specialization is named by its mangled specialization name so its
+    // symbol is distinct, but its source identity is the generic function's:
+    // a crash trace through `Mapper.pick_first` at `i64` must print
+    // `pick_first`, not `Mapper_pick_first__i64`.
+    const source =
+        \\pub struct Mapper {
+        \\  pub fn pick_first(value :: element, _other :: element) -> element { value }
+        \\}
+        \\pub struct UseSite {
+        \\  pub fn use_int() -> i64 { Mapper.pick_first(7, 8) }
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner: *ast.StringInterner = undefined;
+    var graph: *const scope_mod.ScopeGraph = undefined;
+    const program = try buildIrProgramForProtocolTest(alloc, source, &interner, &graph);
+
+    var specialization_found = false;
+    for (program.functions) |function| {
+        if (std.mem.indexOf(u8, function.name, "pick") == null) continue;
+        if (std.mem.indexOf(u8, function.name, "i64") != null) specialization_found = true;
+        try std.testing.expectEqualStrings("pick_first", function.source_name);
+    }
+    try std.testing.expect(specialization_found);
 }
 
 test "IR vtable emission survives Program.clone (deep-copy correctness)" {
