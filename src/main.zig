@@ -5993,11 +5993,22 @@ fn deinitOwnedStringSliceMap(
     map.deinit();
 }
 
+/// The emitted-program identity an incremental rebuild compares against the
+/// previous successful rebuild's.
 const ComputedIncrementalHashes = struct {
     allocator: std.mem.Allocator,
+    /// One hash per module the ZIR backend emits functions into, keyed by
+    /// that module's name: the functions' `struct_name` verbatim, exactly as
+    /// the backend names the module (a dotted struct's module is
+    /// `Probe.Box`, never `Probe_Box`). Keys are owned by `allocator`.
     modules: std.StringHashMap(u64),
     root_present: bool = false,
     root_hash: u64 = 0,
+    /// One hash over every type definition. The backend lays type
+    /// definitions out in modules of their own (and in each function
+    /// module that uses them), so a change to any of them is structural:
+    /// it is not tied to the function modules above.
+    type_definitions_hash: u64 = 0,
 
     fn deinit(self: *ComputedIncrementalHashes) void {
         freeOwnedModuleHashKeys(self.allocator, &self.modules);
@@ -6034,16 +6045,6 @@ const PreparedIncrementalBackendPlan = struct {
     invalidation: zir_backend.SelectedUpdateInvalidationPolicy,
 };
 
-const OwnedIncrementalModuleSelection = struct {
-    struct_names: []const []const u8,
-    include_root: bool,
-
-    fn deinit(self: OwnedIncrementalModuleSelection, allocator: std.mem.Allocator) void {
-        for (self.struct_names) |struct_name| allocator.free(struct_name);
-        allocator.free(self.struct_names);
-    }
-};
-
 fn traceIncrementalModuleSelection(
     comptime label: []const u8,
     selection: IncrementalModuleSelection,
@@ -6058,94 +6059,13 @@ fn traceIncrementalModuleSelection(
     }
 }
 
-fn traceOwnedIncrementalModuleSelection(
-    comptime label: []const u8,
-    selection: OwnedIncrementalModuleSelection,
-) void {
-    if (!incrementalTraceEnabled()) return;
-    incrementalTrace(
-        "backend-selection label={s} modules={d} include_root={}",
-        .{ label, selection.struct_names.len, selection.include_root },
-    );
-    for (selection.struct_names) |struct_name| {
-        incrementalTrace("backend-selection-item label={s} module={s}", .{ label, struct_name });
-    }
-}
-
-fn incrementalModuleNameByte(byte: u8) u8 {
-    return if (byte == '.') '_' else byte;
-}
-
-fn incrementalModuleNamesEqual(left: []const u8, right: []const u8) bool {
-    if (left.len != right.len) return false;
-    for (left, right) |left_byte, right_byte| {
-        if (incrementalModuleNameByte(left_byte) != incrementalModuleNameByte(right_byte)) return false;
-    }
-    return true;
-}
-
-fn moduleMapContainsIncrementalName(module_names: *std.StringHashMap(void), struct_name: []const u8) bool {
-    if (module_names.contains(struct_name)) return true;
-    var iter = module_names.iterator();
-    while (iter.next()) |entry| {
-        if (incrementalModuleNamesEqual(entry.key_ptr.*, struct_name)) return true;
-    }
-    return false;
-}
-
-fn moduleHashesContainIncrementalName(module_hashes: *const std.StringHashMap(u64), struct_name: []const u8) bool {
-    if (module_hashes.contains(struct_name)) return true;
-    var iter = module_hashes.iterator();
-    while (iter.next()) |entry| {
-        if (incrementalModuleNamesEqual(entry.key_ptr.*, struct_name)) return true;
-    }
-    return false;
-}
-
-fn normalizeIncrementalModuleName(allocator: std.mem.Allocator, struct_name: []const u8) ![]const u8 {
-    const normalized = try allocator.dupe(u8, struct_name);
-    for (normalized) |*byte| {
-        byte.* = incrementalModuleNameByte(byte.*);
-    }
-    return normalized;
-}
-
-fn normalizeIncrementalSelectionForBackend(
-    allocator: std.mem.Allocator,
-    selection: IncrementalModuleSelection,
-) !OwnedIncrementalModuleSelection {
-    var seen = std.StringHashMap(void).init(allocator);
-    defer seen.deinit();
-    var normalized_names: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer {
-        for (normalized_names.items) |name| allocator.free(name);
-        normalized_names.deinit(allocator);
-    }
-
-    for (selection.struct_names) |struct_name| {
-        const normalized = try normalizeIncrementalModuleName(allocator, struct_name);
-        errdefer allocator.free(normalized);
-        if (seen.contains(normalized)) {
-            allocator.free(normalized);
-            continue;
-        }
-        try normalized_names.append(allocator, normalized);
-        try seen.put(normalized, {});
-    }
-
-    return .{
-        .struct_names = try normalized_names.toOwnedSlice(allocator),
-        .include_root = selection.include_root,
-    };
-}
-
 fn appendIncrementalSelectionStruct(
     allocator: std.mem.Allocator,
     selected_structs: *std.StringHashMap(void),
     ordered_structs: *std.ArrayListUnmanaged([]const u8),
     struct_name: []const u8,
 ) !void {
-    if (moduleMapContainsIncrementalName(selected_structs, struct_name)) return;
+    if (selected_structs.contains(struct_name)) return;
     try selected_structs.put(struct_name, {});
     try ordered_structs.append(allocator, struct_name);
 }
@@ -6184,7 +6104,7 @@ fn filterIncrementalSelectionToCurrentModules(
     errdefer ordered_structs.deinit(allocator);
 
     for (selection.struct_names) |struct_name| {
-        if (!moduleHashesContainIncrementalName(&current_hashes.modules, struct_name)) continue;
+        if (!current_hashes.modules.contains(struct_name)) continue;
         try appendIncrementalSelectionStruct(allocator, &selected_structs, &ordered_structs, struct_name);
     }
 
@@ -6707,29 +6627,6 @@ fn moduleHashSlot(
     return modules.getPtr(owned_name) orelse unreachable;
 }
 
-const TypeDefOwnerName = struct {
-    name: []const u8,
-    owned: bool,
-
-    fn deinit(self: TypeDefOwnerName, allocator: std.mem.Allocator) void {
-        if (self.owned) allocator.free(self.name);
-    }
-};
-
-fn typeDefOwnerName(
-    allocator: std.mem.Allocator,
-    type_name: []const u8,
-) !TypeDefOwnerName {
-    if (std.mem.lastIndexOf(u8, type_name, ".")) |dot_index| {
-        const owner = try allocator.dupe(u8, type_name[0..dot_index]);
-        for (owner) |*ch| {
-            if (ch.* == '.') ch.* = '_';
-        }
-        return .{ .name = owner, .owned = true };
-    }
-    return .{ .name = type_name, .owned = false };
-}
-
 fn computeIncrementalHashes(
     allocator: std.mem.Allocator,
     program: ir.Program,
@@ -6756,10 +6653,7 @@ fn computeIncrementalHashes(
     }
 
     for (program.type_defs) |type_def| {
-        const owner = try typeDefOwnerName(allocator, type_def.name);
-        defer owner.deinit(allocator);
-        const slot = try moduleHashSlot(allocator, &hashes.modules, owner.name);
-        slot.* = mixStableIrHash(slot.*, "type", type_def, &stable_ctx);
+        hashes.type_definitions_hash = mixStableIrHash(hashes.type_definitions_hash, "type", type_def, &stable_ctx);
     }
 
     return hashes;
@@ -11646,10 +11540,7 @@ const IncrementalWatchState = struct {
                 .selection = .{ .struct_names = &.{}, .include_root = false },
                 .invalidation = .compare_source_hashes,
             };
-        const backend_selection = backend_plan.selection;
-        const backend_module_selection = normalizeIncrementalSelectionForBackend(alloc, backend_selection) catch |err|
-            return incrementalErrorOrStatus(err, error.ContextInvalidated);
-        defer backend_module_selection.deinit(alloc);
+        const backend_module_selection = backend_plan.selection;
         const needs_backend_update = !prepared_update or
             backend_module_selection.include_root or
             backend_module_selection.struct_names.len > 0;
@@ -11663,8 +11554,7 @@ const IncrementalWatchState = struct {
                     result.incremental_backend_affected_function_ids.len,
                 },
             );
-            traceIncrementalModuleSelection("final-filtered", backend_selection);
-            traceOwnedIncrementalModuleSelection("normalized-backend", backend_module_selection);
+            traceIncrementalModuleSelection("final-filtered", backend_module_selection);
             incrementalTrace(
                 "rebuild-summary changed_paths={d} frontend_changed_structs={d} frontend_invalidated_structs={d} changed_roots={d} affected_functions={d} force_full={} selected_modules={d} include_root={} invalidation={s} backend_update={}",
                 .{
@@ -18030,11 +17920,11 @@ fn expectIncrementalModulesExactly(
 }
 
 const OwnedPreparedIncrementalBackendPlan = struct {
-    selection: OwnedIncrementalModuleSelection,
+    selection: IncrementalModuleSelection,
     invalidation: zir_backend.SelectedUpdateInvalidationPolicy,
 
     fn deinit(self: OwnedPreparedIncrementalBackendPlan, allocator: std.mem.Allocator) void {
-        self.selection.deinit(allocator);
+        allocator.free(self.selection.struct_names);
     }
 };
 
@@ -18053,9 +17943,8 @@ fn preparedBackendPlanForTest(
         previous_modules,
         current_hashes,
     );
-    defer testing.allocator.free(plan.selection.struct_names);
     return .{
-        .selection = try normalizeIncrementalSelectionForBackend(testing.allocator, plan.selection),
+        .selection = plan.selection,
         .invalidation = plan.invalidation,
     };
 }
@@ -18064,7 +17953,7 @@ test "prepared incremental backend selection keeps Bool body changes precise" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Bool", 100);
-    try previous_modules.put("Zap_BoolTest", 200);
+    try previous_modules.put("Zap.BoolTest", 200);
     try previous_modules.put("CompileAfterRunner", 300);
 
     var current_hashes: ComputedIncrementalHashes = .{
@@ -18073,12 +17962,12 @@ test "prepared incremental backend selection keeps Bool body changes precise" {
     };
     defer current_hashes.modules.deinit();
     try current_hashes.modules.put("Bool", 101);
-    try current_hashes.modules.put("Zap_BoolTest", 200);
+    try current_hashes.modules.put("Zap.BoolTest", 200);
     try current_hashes.modules.put("CompileAfterRunner", 300);
 
     const functions = [_]ir.Function{
         testIncrementalFunction(1, "Bool__negate__1", "Bool"),
-        testIncrementalFunction(2, "Zap_BoolTest__test_negate__0", "Zap.BoolTest"),
+        testIncrementalFunction(2, "Zap.BoolTest__test_negate__0", "Zap.BoolTest"),
         testIncrementalFunction(3, "CompileAfterRunner__run__0", "CompileAfterRunner"),
     };
     const affected_functions = [_]ir.FunctionId{1};
@@ -18099,7 +17988,7 @@ test "prepared incremental backend selection keeps caller modules precise" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Bool", 100);
-    try previous_modules.put("Zap_BoolTest", 200);
+    try previous_modules.put("Zap.BoolTest", 200);
 
     var current_hashes: ComputedIncrementalHashes = .{
         .allocator = testing.allocator,
@@ -18107,11 +17996,11 @@ test "prepared incremental backend selection keeps caller modules precise" {
     };
     defer current_hashes.modules.deinit();
     try current_hashes.modules.put("Bool", 100);
-    try current_hashes.modules.put("Zap_BoolTest", 200);
+    try current_hashes.modules.put("Zap.BoolTest", 200);
 
     const functions = [_]ir.Function{
         testIncrementalFunction(1, "Bool__negate__1", "Bool"),
-        testIncrementalFunction(2, "Zap_BoolTest__test_negate__0", "Zap.BoolTest"),
+        testIncrementalFunction(2, "Zap.BoolTest__test_negate__0", "Zap.BoolTest"),
     };
     const affected_functions = [_]ir.FunctionId{2};
     const result: compiler.CompileResult = .{
@@ -18124,14 +18013,14 @@ test "prepared incremental backend selection keeps caller modules precise" {
 
     try testing.expectEqual(zir_backend.SelectedUpdateInvalidationPolicy.compare_source_hashes, backend_plan.invalidation);
     try testing.expect(!backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{"Zap_BoolTest"});
+    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{"Zap.BoolTest"});
 }
 
 test "prepared incremental backend force full selects all current modules and root" {
     var previous_modules = std.StringHashMap(u64).init(testing.allocator);
     defer previous_modules.deinit();
     try previous_modules.put("Bool", 100);
-    try previous_modules.put("Zap_BoolTest", 200);
+    try previous_modules.put("Zap.BoolTest", 200);
 
     var current_hashes: ComputedIncrementalHashes = .{
         .allocator = testing.allocator,
@@ -18141,11 +18030,11 @@ test "prepared incremental backend force full selects all current modules and ro
     };
     defer current_hashes.modules.deinit();
     try current_hashes.modules.put("Bool", 101);
-    try current_hashes.modules.put("Zap_BoolTest", 201);
+    try current_hashes.modules.put("Zap.BoolTest", 201);
 
     const functions = [_]ir.Function{
         testIncrementalFunction(1, "Bool__negate__1", "Bool"),
-        testIncrementalFunction(2, "Zap_BoolTest__test_negate__0", "Zap.BoolTest"),
+        testIncrementalFunction(2, "Zap.BoolTest__test_negate__0", "Zap.BoolTest"),
     };
     const result: compiler.CompileResult = .{
         .ir_program = .{ .functions = &functions, .type_defs = &.{}, .entry = null },
@@ -18157,7 +18046,7 @@ test "prepared incremental backend force full selects all current modules and ro
 
     try testing.expectEqual(zir_backend.SelectedUpdateInvalidationPolicy.force_all_source_hashes, backend_plan.invalidation);
     try testing.expect(backend_plan.selection.include_root);
-    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{ "Bool", "Zap_BoolTest" });
+    try expectIncrementalModulesExactly(backend_plan.selection.struct_names, &.{ "Bool", "Zap.BoolTest" });
 }
 
 test "prepared incremental backend entry functions include root" {
