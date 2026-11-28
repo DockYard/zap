@@ -153,7 +153,18 @@ fn buildCrasherAndGetBinary(
 /// is matched as a suffix (Mach-O prefixes a leading underscore that `nm`
 /// prints).
 fn staticAddressOf(allocator: std.mem.Allocator, binary: []const u8, mangled: []const u8) !?[]u8 {
-    var nm = run(allocator, &.{ "nm", binary }, null) catch return null;
+    var nm = run(allocator, &.{ "nm", binary }, null) catch |err| switch (err) {
+        // `nm` is missing or cannot execute on this host: the callers skip.
+        // Anything else (out of memory, output past the limit, a read
+        // failure) is a failure of the test, never "nm unavailable".
+        error.FileNotFound,
+        error.OperationUnsupported,
+        error.AccessDenied,
+        error.PermissionDenied,
+        error.InvalidExe,
+        => return null,
+        else => return err,
+    };
     defer nm.deinit();
     if (nm.exit_code != 0) {
         std.debug.print(

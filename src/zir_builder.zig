@@ -1923,23 +1923,10 @@ pub const ZirDriver = struct {
     /// as a no-op (where `@as(ProtocolBox, undefined)` would deref a garbage
     /// inner pointer).
     fn emitZeroedProtocolBox(self: *ZirDriver) BuildError!u32 {
-        const box_ty = try self.emitProtocolBoxTypeRef();
-        const field_names = [_][*]const u8{ "data_ptr".ptr, "vtable".ptr };
-        const field_lens = [_]u32{ "data_ptr".len, "vtable".len };
-        const field_values = [_]u32{
+        return self.emitProtocolBoxValue(
             @intFromEnum(Zir.Inst.Ref.null_value),
             @intFromEnum(Zir.Inst.Ref.null_value),
-        };
-        const ref = zir_builder_emit_struct_init_typed(
-            self.handle,
-            box_ty,
-            &field_names,
-            &field_lens,
-            &field_values,
-            field_values.len,
         );
-        if (ref == error_ref) return error.EmitFailed;
-        return ref;
     }
 
     /// Phase 3.b — emit a call to `Kernel.abort_recoverable_raise()` and
@@ -3073,6 +3060,20 @@ pub const ZirDriver = struct {
         if (zir_builder_end_func(self.handle) != 0) return error.EmitFailed;
     }
 
+    /// `if (<condition>) { <then_insts> }` where `condition` is a runtime
+    /// value and `then_insts` (captured) end in a `ret`: a runtime block +
+    /// condbr (`emit_if_else_bodies`) whose then body is noreturn and whose
+    /// empty else body falls through. The inline forms
+    /// (`cond_branch_with_bodies`, `cond_return`) emit `condbr_inline`,
+    /// which Sema rejects for a runtime condition ("inline loop condition
+    /// must be comptime-known").
+    fn emitRuntimeReturningIf(self: *ZirDriver, condition: u32, then_insts: []const u32) BuildError!void {
+        const void_ref = @intFromEnum(Zir.Inst.Ref.void_value);
+        const empty = [_]u32{};
+        if (zir_builder_emit_if_else_bodies(self.handle, condition, then_insts.ptr, @intCast(then_insts.len), void_ref, &empty, 0, void_ref, 1, 0) == error_ref)
+            return error.EmitFailed;
+    }
+
     /// `clone(box)` — deep-clone the box's inner value into a NEW box
     /// that owns the independent inner and reuses the same (static
     /// `.rodata`) vtable pointer. `None` boxes clone to themselves.
@@ -3095,41 +3096,44 @@ pub const ZirDriver = struct {
         const data_ptr = try self.emitFieldValOf(box_ref, "data_ptr");
         const data_is_null = zir_builder_emit_binop(self.handle, @intFromEnum(Zir.Inst.Tag.cmp_eq), data_ptr, @intFromEnum(Zir.Inst.Ref.null_value));
         if (data_is_null == error_ref) return error.EmitFailed;
-        if (zir_builder_emit_cond_return(self.handle, data_is_null, box_ref) != 0)
-            return error.EmitFailed;
+        {
+            try self.beginCapture();
+            var capture_open = true;
+            errdefer if (capture_open) self.discardCapture();
+            if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
+            var null_return_insts: std.ArrayListUnmanaged(u32) = .empty;
+            defer null_return_insts.deinit(self.allocator);
+            try self.endCaptureOwned(&null_return_insts);
+            capture_open = false;
+            try self.emitRuntimeReturningIf(data_is_null, null_return_insts.items);
+        }
 
         // if (box.vtable) |vt_erased| { return .{ ... }; }
         const box_vtable = try self.emitFieldValOf(box_ref, "vtable");
         const vtable_non_null = zir_builder_emit_is_non_null(self.handle, box_vtable);
         if (vtable_non_null == error_ref) return error.EmitFailed;
+        {
+            try self.beginCapture();
+            var capture_open = true;
+            errdefer if (capture_open) self.discardCapture();
 
-        try self.beginCapture();
-        var capture_open = true;
-        errdefer if (capture_open) self.discardCapture();
+            const vt_erased = zir_builder_emit_optional_payload(self.handle, box_vtable);
+            if (vt_erased == error_ref) return error.EmitFailed;
+            const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
+            const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
+            const header = try self.emitFieldValOf(vt, "__box_header__");
+            const clone_fn = try self.emitFieldValOf(header, "clone");
+            const cloned_inner = try self.emitCallRefOf(clone_fn, &.{data_ptr});
+            const vtable_again = try self.emitFieldValOf(box_ref, "vtable");
+            const new_box = try self.emitProtocolBoxValue(cloned_inner, vtable_again);
+            if (zir_builder_emit_ret(self.handle, new_box) != 0) return error.EmitFailed;
 
-        const vt_erased = zir_builder_emit_optional_payload(self.handle, box_vtable);
-        if (vt_erased == error_ref) return error.EmitFailed;
-        const vtable_ptr_type = try self.emitConstPtrToDeclType(module_name);
-        const vt = try self.emitPtrAlignCast(vtable_ptr_type, vt_erased);
-        const header = try self.emitFieldValOf(vt, "__box_header__");
-        const clone_fn = try self.emitFieldValOf(header, "clone");
-        const cloned_inner = try self.emitCallRefOf(clone_fn, &.{data_ptr});
-        const vtable_again = try self.emitFieldValOf(box_ref, "vtable");
-        const init_names = [_][*]const u8{ "data_ptr".ptr, "vtable".ptr };
-        const init_lens = [_]u32{ 8, 6 };
-        const init_values = [_]u32{ cloned_inner, vtable_again };
-        const new_box = zir_builder_emit_struct_init_anon(self.handle, &init_names, &init_lens, &init_values, 2);
-        if (new_box == error_ref) return error.EmitFailed;
-        if (zir_builder_emit_ret(self.handle, new_box) != 0) return error.EmitFailed;
-
-        var then_insts: std.ArrayListUnmanaged(u32) = .empty;
-        defer then_insts.deinit(self.allocator);
-        try self.endCaptureOwned(&then_insts);
-        capture_open = false;
-
-        const empty = [_]u32{};
-        if (zir_builder_emit_cond_branch_with_bodies(self.handle, vtable_non_null, then_insts.items.ptr, @intCast(then_insts.items.len), &empty, 0) != 0)
-            return error.EmitFailed;
+            var vtable_return_insts: std.ArrayListUnmanaged(u32) = .empty;
+            defer vtable_return_insts.deinit(self.allocator);
+            try self.endCaptureOwned(&vtable_return_insts);
+            capture_open = false;
+            try self.emitRuntimeReturningIf(vtable_non_null, vtable_return_insts.items);
+        }
 
         // return box;
         if (zir_builder_emit_ret(self.handle, box_ref) != 0) return error.EmitFailed;
@@ -3471,12 +3475,7 @@ pub const ZirDriver = struct {
                 if (box_glue.reuse_receiver_cell) {
                     // zap_runtime.ProtocolBox{ .data_ptr = data_ptr, .vtable = vtable_addr() }
                     const addr = try self.emitSelfVTableAddrCall();
-                    const init_names = [_][*]const u8{ "data_ptr".ptr, "vtable".ptr };
-                    const init_lens = [_]u32{ 8, 6 };
-                    const init_values = [_]u32{ data_ptr_ref, addr };
-                    const ref = zir_builder_emit_struct_init_anon(self.handle, &init_names, &init_lens, &init_values, 2);
-                    if (ref == error_ref) return error.EmitFailed;
-                    return ref;
+                    return self.emitProtocolBoxValue(data_ptr_ref, addr);
                 }
                 // zap_runtime.ArcRuntime.boxAsProtocol(
                 //     zap_runtime.ArcRuntime.allocAny(@TypeOf(<src>), std.heap.page_allocator, <src>),
@@ -4406,43 +4405,6 @@ pub const ZirDriver = struct {
         return null;
     }
 
-    /// Locate a monomorphized impl function compiled into the caller
-    /// struct's emitted Zig namespace. The IR call name has the shape
-    /// `<TargetStruct>__<func>__<arity>` (e.g. `List__member?__2`); the
-    /// monomorphizer emits the specialized copy with a `local_name` of
-    /// `<TargetStruct>_<func>__<typeArg>__<arity>` (one underscore
-    /// between the target struct and the function name, two as the
-    /// outer separators). We rebuild the prefix `<TargetStruct>_<func>__`
-    /// and the suffix `__<arity>` from the call name and scan the
-    /// program for a matching `local_name` whose `struct_name` (the
-    /// emitted Zig namespace, which the IR field still calls a
-    /// "struct") is the caller struct.
-    fn findMonomorphizedImplFor(self: *const ZirDriver, caller_struct: []const u8, call_name: []const u8) BuildError!?ir.Function {
-        const sep = std.mem.indexOf(u8, call_name, "__") orelse return null;
-        const target_struct = call_name[0..sep];
-        const rest = call_name[sep + 2 ..];
-        const arity_sep = std.mem.lastIndexOf(u8, rest, "__") orelse return null;
-        const func_base = rest[0..arity_sep];
-        const arity_suffix = rest[arity_sep..];
-        const prog = self.program orelse return null;
-        var expected_prefix_buf: ?[]u8 = null;
-        defer if (expected_prefix_buf) |buf| self.allocator.free(buf);
-
-        for (prog.functions) |func| {
-            const emit_ns = func.struct_name orelse continue;
-            if (!std.mem.eql(u8, emit_ns, caller_struct)) continue;
-            const expected_prefix = expected_prefix_buf orelse blk: {
-                const buf = try std.fmt.allocPrint(self.allocator, "{s}_{s}__", .{ target_struct, func_base });
-                expected_prefix_buf = buf;
-                break :blk buf;
-            };
-            if (!std.mem.startsWith(u8, func.local_name, expected_prefix)) continue;
-            if (!std.mem.endsWith(u8, func.local_name, arity_suffix)) continue;
-            return func;
-        }
-        return null;
-    }
-
     /// Emit a cross-struct function reference: @import("TargetStruct").local_name
     fn emitCrossStructRef(self: *ZirDriver, target_struct: []const u8, local_name: []const u8) BuildError!u32 {
         const import_ref = zir_builder_emit_import(self.handle, target_struct.ptr, @intCast(target_struct.len));
@@ -5302,11 +5264,29 @@ pub const ZirDriver = struct {
     /// being typed. The dispatch-time vtable cast belongs to Phase
     /// 1.2.5.d's consumption-site lowering, not the type plumbing.
     fn emitProtocolBoxTypeRef(self: *ZirDriver) BuildError!u32 {
-        const rt_import = zir_builder_emit_import(self.handle, "zap_runtime", 11);
-        if (rt_import == error_ref) return error.EmitFailed;
-        const box_ref = zir_builder_emit_field_val(self.handle, rt_import, "ProtocolBox", 11);
-        if (box_ref == error_ref) return error.EmitFailed;
-        return box_ref;
+        return self.emitZapRuntimeField("ProtocolBox");
+    }
+
+    /// `zap_runtime.ProtocolBox{ .data_ptr = <data_ptr>, .vtable = <vtable> }`,
+    /// built as the runtime box type itself (`emitProtocolBoxTypeRef`): an
+    /// anonymous struct literal has its own struct type, which does not
+    /// coerce to `ProtocolBox` (the CD-16 rule), so every box value a
+    /// helper returns or places in a box-typed slot is built here.
+    fn emitProtocolBoxValue(self: *ZirDriver, data_ptr_ref: u32, vtable_ref: u32) BuildError!u32 {
+        const box_type = try self.emitProtocolBoxTypeRef();
+        const field_names = [_][*]const u8{ "data_ptr".ptr, "vtable".ptr };
+        const field_lens = [_]u32{ "data_ptr".len, "vtable".len };
+        const field_values = [_]u32{ data_ptr_ref, vtable_ref };
+        const ref = zir_builder_emit_struct_init_typed(
+            self.handle,
+            box_type,
+            &field_names,
+            &field_lens,
+            &field_values,
+            field_values.len,
+        );
+        if (ref == error_ref) return error.EmitFailed;
+        return ref;
     }
 
     /// Emit a reference to the canonical zero-element tuple type
@@ -8379,22 +8359,8 @@ pub const ZirDriver = struct {
                     // macro-expanded code (e.g. functions imported via
                     // `use SomeStruct`) only carry the unmangled identifier;
                     // the local_name lookup recovers the right target.
-                    var target_func = self.findFunctionByName(resolved_call_name) orelse
+                    const target_func = self.findFunctionByName(resolved_call_name) orelse
                         try self.findFunctionByLocalName(resolved_call_name);
-                    // Generic-impl monomorphization places the specialized
-                    // copy in the caller struct's emitted Zig namespace and
-                    // names it `<TargetStruct>_<func>__<type>__<arity>`
-                    // (one underscore between target struct and func, two
-                    // as the outer separators). Recover those entries by
-                    // scanning the caller's namespace for a `local_name`
-                    // whose `<TargetStruct>_<func>__` prefix matches the
-                    // call's `<TargetStruct>__<func>__` prefix and whose
-                    // `__<arity>` suffix matches.
-                    if (target_func == null) {
-                        if (self.current_emit_struct) |caller_struct| {
-                            target_func = try self.findMonomorphizedImplFor(caller_struct, resolved_call_name);
-                        }
-                    }
                     const target_struct = if (target_func) |tf| tf.struct_name else null;
                     const is_cross_struct = blk: {
                         if (target_struct == null and self.current_emit_struct == null) break :blk false;
@@ -13243,18 +13209,69 @@ test "CD-16: a vtable instance builds its box header as the runtime header type"
     };
     try driver.emitVTableInstanceConst(inst_def, "LabelVTable_for_Badge");
 
-    var typed_struct_init_count: usize = 0;
-    var anonymous_struct_init_count: usize = 0;
+    try std.testing.expect(zirInstructionCountForTest(driver.handle) > 0);
+    try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .struct_init_anon));
+    try std.testing.expectEqual(@as(usize, 2), zirInstructionTagCountForTest(driver.handle, .struct_init));
+}
+
+/// How many instructions the builder behind `handle` holds.
+fn zirInstructionCountForTest(handle: ?*ZirBuilderHandle) usize {
+    var instruction_index: u32 = 0;
+    while (P007ZirInspection.zir_builder_get_inst_tag(handle, instruction_index) != error_ref) instruction_index += 1;
+    return instruction_index;
+}
+
+/// How many instructions tagged `tag` the builder behind `handle` holds.
+fn zirInstructionTagCountForTest(handle: ?*ZirBuilderHandle, tag: Zir.Inst.Tag) usize {
+    var count: usize = 0;
     var instruction_index: u32 = 0;
     while (true) : (instruction_index += 1) {
-        const tag = P007ZirInspection.zir_builder_get_inst_tag(driver.handle, instruction_index);
-        if (tag == error_ref) break;
-        if (tag == @intFromEnum(Zir.Inst.Tag.struct_init)) typed_struct_init_count += 1;
-        if (tag == @intFromEnum(Zir.Inst.Tag.struct_init_anon)) anonymous_struct_init_count += 1;
+        const instruction_tag = P007ZirInspection.zir_builder_get_inst_tag(handle, instruction_index);
+        if (instruction_tag == error_ref) break;
+        if (instruction_tag == @intFromEnum(tag)) count += 1;
     }
-    try std.testing.expect(instruction_index > 0);
-    try std.testing.expectEqual(@as(usize, 0), anonymous_struct_init_count);
-    try std.testing.expectEqual(@as(usize, 2), typed_struct_init_count);
+    return count;
+}
+
+test "CD-16b: the clone helper builds its box as the runtime box type and branches at runtime" {
+    // `clone` (which `share` calls under an individually-reclaiming memory
+    // model) returned an anonymous `.{ .data_ptr, .vtable }` where
+    // `zap_runtime.ProtocolBox` is declared, and tested `box.data_ptr` and
+    // `box.vtable` with `condbr_inline`, which needs a comptime condition:
+    // a second owner of any boxed value failed to build.
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    try driver.emitVTableCloneHelper("LabelVTable");
+
+    try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .struct_init_anon));
+    try std.testing.expectEqual(@as(usize, 1), zirInstructionTagCountForTest(driver.handle, .struct_init));
+    try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .condbr_inline));
+    try std.testing.expectEqual(@as(usize, 2), zirInstructionTagCountForTest(driver.handle, .condbr));
+}
+
+test "CD-16b: a reused receiver cell is re-wrapped as the runtime box type" {
+    // The adapter of a consuming-receiver method returning its protocol
+    // re-wraps the receiver's cell; an anonymous `.{ .data_ptr, .vtable }`
+    // does not coerce to the slot's `zap_runtime.ProtocolBox`, bare or as a
+    // tuple element.
+    const reuse_glue = ir.VTableReturnGlue{ .box = .{
+        .vtable_instance_name = "TickerVTable_for_Countdown",
+        .reuse_receiver_cell = true,
+    } };
+    const tuple_elements = [_]ir.VTableReturnGlue{ .direct, reuse_glue };
+    const glues = [_]ir.VTableReturnGlue{ reuse_glue, .{ .tuple = &tuple_elements } };
+    for (glues) |glue| {
+        var driver = try ZirDriver.init(std.testing.allocator);
+        defer driver.deinit();
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_begin_func(driver.handle, "adapter".ptr, 7, 0));
+        const data_ptr_ref = try driver.emitErasedDataPtrParam();
+        const glued_ref = try driver.emitVTableGlueExpr(glue, data_ptr_ref, data_ptr_ref, "TickerVTable_for_Countdown");
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_emit_ret(driver.handle, glued_ref));
+        try std.testing.expectEqual(@as(i32, 0), zir_builder_end_func(driver.handle));
+
+        try std.testing.expectEqual(@as(usize, 0), zirInstructionTagCountForTest(driver.handle, .struct_init_anon));
+        try std.testing.expectEqual(@as(usize, 1), zirInstructionTagCountForTest(driver.handle, .struct_init));
+    }
 }
 
 test "mapBinopTag: per-mode integer overflow policy (checked vs wrapping)" {
@@ -15838,104 +15855,6 @@ test "ZirDriver local ref materialization propagates emission failures" {
 
         try std.testing.expect(false);
     }
-}
-
-test "ZirDriver monomorphized impl lookup distinguishes allocation failure from semantic absence" {
-    const matching_function = ir.Function{
-        .id = 1,
-        .name = "List__member?__2",
-        .struct_name = "Caller",
-        .local_name = "List_member?__i64__2",
-        .scope_id = 0,
-        .arity = 2,
-        .params = &.{},
-        .return_type = .bool_type,
-        .body = &.{},
-        .is_closure = false,
-        .captures = &.{},
-    };
-    const unrelated_function = ir.Function{
-        .id = 2,
-        .name = "Map__member?__2",
-        .struct_name = "Caller",
-        .local_name = "Map_member?__i64__2",
-        .scope_id = 0,
-        .arity = 2,
-        .params = &.{},
-        .return_type = .bool_type,
-        .body = &.{},
-        .is_closure = false,
-        .captures = &.{},
-    };
-    const functions = [_]ir.Function{ unrelated_function, matching_function };
-    const program = ir.Program{
-        .functions = &functions,
-        .type_defs = &.{},
-        .entry = null,
-    };
-    var driver = ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = std.testing.allocator,
-        .program = program,
-    };
-    defer driver.deinitOwnedState();
-
-    const found = (try driver.findMonomorphizedImplFor("Caller", "List__member?__2")) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(@as(ir.FunctionId, 1), found.id);
-
-    const semantic_missing = try driver.findMonomorphizedImplFor("Caller", "Set__member?__2");
-    try std.testing.expectEqual(@as(?ir.Function, null), semantic_missing);
-
-    const other_namespace_function = ir.Function{
-        .id = 3,
-        .name = "List__member?__2",
-        .struct_name = "Other",
-        .local_name = "List_member?__i64__2",
-        .scope_id = 0,
-        .arity = 2,
-        .params = &.{},
-        .return_type = .bool_type,
-        .body = &.{},
-        .is_closure = false,
-        .captures = &.{},
-    };
-    const other_namespace_functions = [_]ir.Function{other_namespace_function};
-    const other_namespace_program = ir.Program{
-        .functions = &other_namespace_functions,
-        .type_defs = &.{},
-        .entry = null,
-    };
-    var no_namespace_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var no_namespace_driver = ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = no_namespace_allocator.allocator(),
-        .program = other_namespace_program,
-    };
-    defer no_namespace_driver.deinitOwnedState();
-
-    const no_namespace_match = try no_namespace_driver.findMonomorphizedImplFor("Caller", "List__member?__2");
-    try std.testing.expectEqual(@as(?ir.Function, null), no_namespace_match);
-    try std.testing.expect(!no_namespace_allocator.has_induced_failure);
-
-    var failing_allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var failing_driver = ZirDriver{
-        .handle = undefined,
-        .local_refs = .empty,
-        .param_refs = .empty,
-        .allocator = failing_allocator.allocator(),
-        .program = program,
-    };
-    defer failing_driver.deinitOwnedState();
-
-    try std.testing.expectError(
-        error.OutOfMemory,
-        failing_driver.findMonomorphizedImplFor("Caller", "List__member?__2"),
-    );
-    try std.testing.expect(failing_allocator.has_induced_failure);
 }
 
 test "ZirDriver tuple type emission helpers propagate failures at source level" {

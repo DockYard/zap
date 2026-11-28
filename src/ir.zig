@@ -295,11 +295,13 @@ pub const ProtocolVTableInstanceMethod = struct {
     /// shallowly after the impl call moved the value out.
     receiver_consuming: bool = false,
     /// Complete published local symbol of the impl function inside the
-    /// impl module's emitted file, when it differs from the
-    /// `<method>__<arity>` convention — the monomorphized
-    /// parametric-target case (`List_next__i64__1` inside `List.zig`).
-    /// Null selects the concrete-impl convention
-    /// (`TargetMod.<method>__<arity>`).
+    /// impl module's emitted file, when it is not the packed local symbol
+    /// of `method_name` at `arity` (`ir.qualifiedFunctionSymbol`:
+    /// `display_label/1` is `display__label__1`) — the monomorphized
+    /// parametric-target case, whose specialization-mangled group name is
+    /// packed the same way (`List_next__i64` at arity 1 is
+    /// `List__next____i64__1` inside `List`). Null selects the method's
+    /// own packed local symbol.
     impl_local_symbol: ?[]const u8 = null,
     /// Bridge plan from the impl method's concrete return value to the
     /// slot's boxed return shape. `.direct` (the default) preserves the
