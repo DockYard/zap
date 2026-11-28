@@ -60,7 +60,7 @@ pub const OverrideIdentity = struct {
     /// and any split-debug sibling, so the manifest-snapshot fast path
     /// must MISS on a flip rather than reinstalling an artifact built
     /// under a different debug-info policy. Both this and `frame_pointers`
-    /// are live `-D` keys in `main.BUILD_FLAG_KEYS`; the script/run cache
+    /// are live `-D` keys in `main.BuildFlagKey`; the script/run cache
     /// already keys on them via `BuildCacheOptions.debug_info_tag` /
     /// `frame_pointers_tag`, and folding them here closes the same gap on
     /// the manifest invocation identity.

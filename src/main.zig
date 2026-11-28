@@ -1019,7 +1019,7 @@ const ParsedBuildOverrides = union(enum) {
     ok: BuildOverrides,
     /// Every recognized `-D` token is well formed, and at least one `-D`
     /// token names a custom build option (a key outside
-    /// `BUILD_FLAG_KEYS`). The manifest path accepts custom options (they
+    /// `BuildFlagKey`). The manifest path accepts custom options (they
     /// reach the manifest through `System.get_build_opt`); script mode and
     /// single-file `zap test` have no manifest and reject them.
     with_custom_options: BuildOverridesWithCustomOptions,
@@ -1036,42 +1036,34 @@ const BuildOverridesWithCustomOptions = struct {
     first_custom_flag: []const u8,
 };
 
-/// The recognized `-D` keys. Mirroring Zig's build-system standard
-/// flags (`-Doptimize`, `-Dtarget`, `-Dcpu`) plus Zap's `-Dmemory`.
-/// Single source of truth shared by the parser and the unknown-key
-/// diagnostic so adding a Zig flag is one array entry. The full
-/// human-readable list (used in the unknown-key error) is derived from
-/// this so it can never drift.
-const BUILD_FLAG_KEYS = [_][]const u8{
-    "optimize",
-    "memory",
-    "target",
-    "cpu",
-    "debug-info",
-    "frame-pointers",
-    "error-format",
-    "leaks-fatal",
-    "runtime-concurrency",
-    "runtime-tracing",
+/// The recognized `-D` keys, each tag spelled exactly as its key.
+/// Mirroring Zig's build-system standard flags (`-Doptimize`, `-Dtarget`,
+/// `-Dcpu`) plus Zap's own. Single source of truth for the parser, which
+/// dispatches on it with an exhaustive `switch` (a key added here without
+/// its parse branch fails to compile), and for the unknown-key diagnostic,
+/// whose supported-keys list is derived from it and so can never drift.
+const BuildFlagKey = enum {
+    optimize,
+    memory,
+    target,
+    cpu,
+    @"debug-info",
+    @"frame-pointers",
+    @"error-format",
+    @"leaks-fatal",
+    @"runtime-concurrency",
+    @"runtime-tracing",
 };
 
 /// Format the supported-keys list for diagnostics straight from
-/// `BUILD_FLAG_KEYS` (no drift possible). Allocated in `alloc`.
+/// `BuildFlagKey` (no drift possible). Allocated in `alloc`.
 fn supportedBuildKeysList(alloc: std.mem.Allocator) error{OutOfMemory}![]const u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
-    for (BUILD_FLAG_KEYS, 0..) |key, idx| {
+    for (std.enums.values(BuildFlagKey), 0..) |key, idx| {
         if (idx != 0) try buf.appendSlice(alloc, ", ");
-        try buf.appendSlice(alloc, key);
+        try buf.appendSlice(alloc, @tagName(key));
     }
     return buf.toOwnedSlice(alloc);
-}
-
-/// True iff `key` is one of the recognized build-flag keys.
-fn isBuildFlagKey(key: []const u8) bool {
-    for (BUILD_FLAG_KEYS) |recognized| {
-        if (std.mem.eql(u8, key, recognized)) return true;
-    }
-    return false;
 }
 
 /// The rejection of a custom `-D` option by script mode and single-file
@@ -1120,7 +1112,7 @@ fn buildFlagScanSkip(args: []const []const u8, i: usize, end: usize) ?usize {
 /// `-D`-looking ones). Each `-D` flag is a single self-contained token
 /// `-D<key>=<value>`. A recognized key with no `=`, an empty value, or
 /// an invalid value yields a precise `.err` (allocated in `alloc`). A
-/// key outside `BUILD_FLAG_KEYS` is a custom build option: it is
+/// key outside `BuildFlagKey` is a custom build option: it is
 /// recorded and the scan continues, so it never hides or discards a
 /// recognized flag, and the caller decides whether custom options are
 /// allowed. Non-`-D` tokens are ignored here (other flags/positionals are
@@ -1147,12 +1139,12 @@ fn parseBuildOverrides(
         const eq_index = std.mem.indexOfScalar(u8, kv, '=');
         const key = kv[0 .. eq_index orelse kv.len];
 
-        if (!isBuildFlagKey(key)) {
+        const build_flag_key = std.meta.stringToEnum(BuildFlagKey, key) orelse {
             // A custom build option (Zig `b.option` parity): the manifest
             // reads it through `System.get_build_opt`. Keep scanning.
             if (first_custom_flag == null) first_custom_flag = a;
             continue;
-        }
+        };
 
         const value = if (eq_index) |eq| kv[eq + 1 ..] else {
             // Phase 4.c: `-Dleaks-fatal` is a boolean *presence* flag — the
@@ -1162,7 +1154,7 @@ fn parseBuildOverrides(
             // (handled in the key dispatch below). Allowing the valueless
             // form is the one deliberate exception to the otherwise-mandatory
             // `-D<key>=<value>` syntax, and only for this boolean toggle.
-            if (std.mem.eql(u8, key, "leaks-fatal")) {
+            if (build_flag_key == .@"leaks-fatal") {
                 overrides.leaks_fatal = true;
                 continue;
             }
@@ -1181,105 +1173,112 @@ fn parseBuildOverrides(
             ) };
         }
 
-        if (std.mem.eql(u8, key, "optimize")) {
-            overrides.optimize = parseScriptOptimizeMode(value) orelse {
-                return .{ .err = try std.fmt.allocPrint(
-                    alloc,
-                    "unknown optimize mode '{s}' (valid modes: Debug, ReleaseSafe, ReleaseFast, ReleaseSmall)",
-                    .{value},
-                ) };
-            };
-        } else if (std.mem.eql(u8, key, "memory")) {
-            overrides.memory = value;
-        } else if (std.mem.eql(u8, key, "target")) {
-            overrides.target = value;
-        } else if (std.mem.eql(u8, key, "cpu")) {
-            overrides.cpu = value;
-        } else if (std.mem.eql(u8, key, "debug-info")) {
-            // Phase 0 — DWARF foundation: explicit override of the
-            // per-mode debug-info policy.
-            overrides.debug_info = if (std.mem.eql(u8, value, "full"))
-                .full
-            else if (std.mem.eql(u8, value, "split"))
-                .split
-            else if (std.mem.eql(u8, value, "none"))
-                .none
-            else
-                return .{ .err = try std.fmt.allocPrint(
-                    alloc,
-                    "unknown -Ddebug-info value '{s}' (valid: full, split, none)",
-                    .{value},
-                ) };
-        } else if (std.mem.eql(u8, key, "frame-pointers")) {
-            // Phase 0 — DWARF foundation: explicit override of the
-            // per-mode frame-pointer policy.
-            overrides.frame_pointers = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
-                true
-            else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
-                false
-            else
-                return .{ .err = try std.fmt.allocPrint(
-                    alloc,
-                    "unknown -Dframe-pointers value '{s}' (valid: on, off)",
-                    .{value},
-                ) };
-        } else if (std.mem.eql(u8, key, "error-format")) {
-            // Phase 4.a — unified diagnostics: select the human text renderer
-            // or the stable LSP-projectable JSON schema.
-            overrides.error_format = if (std.mem.eql(u8, value, "text"))
-                .text
-            else if (std.mem.eql(u8, value, "json"))
-                .json
-            else
-                return .{ .err = try std.fmt.allocPrint(
-                    alloc,
-                    "unknown -Derror-format value '{s}' (valid: text, json)",
-                    .{value},
-                ) };
-        } else if (std.mem.eql(u8, key, "leaks-fatal")) {
-            // Phase 4.c: the `-Dleaks-fatal=on|off` value form (the bare
-            // `-Dleaks-fatal` presence form is handled above before the
-            // `=` split).
-            overrides.leaks_fatal = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
-                true
-            else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
-                false
-            else
-                return .{ .err = try std.fmt.allocPrint(
-                    alloc,
-                    "unknown -Dleaks-fatal value '{s}' (valid: on, off)",
-                    .{value},
-                ) };
-        } else if (std.mem.eql(u8, key, "runtime-concurrency")) {
-            // P2-J1: per-build override of the manifest's comptime
-            // concurrency gate.
-            overrides.runtime_concurrency = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
-                true
-            else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
-                false
-            else
-                return .{ .err = try std.fmt.allocPrint(
-                    alloc,
-                    "unknown -Druntime-concurrency value '{s}' (valid: on, off)",
-                    .{value},
-                ) };
-        } else if (std.mem.eql(u8, key, "runtime-tracing")) {
-            // P6-J6: per-build override of the manifest's comptime
-            // message-flow trace gate.
-            overrides.runtime_tracing = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
-                true
-            else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
-                false
-            else
-                return .{ .err = try std.fmt.allocPrint(
-                    alloc,
-                    "unknown -Druntime-tracing value '{s}' (valid: on, off)",
-                    .{value},
-                ) };
-        } else {
-            // `isBuildFlagKey` admitted the key, and every entry of
-            // `BUILD_FLAG_KEYS` has a branch above.
-            unreachable;
+        switch (build_flag_key) {
+            .optimize => {
+                overrides.optimize = parseScriptOptimizeMode(value) orelse {
+                    return .{ .err = try std.fmt.allocPrint(
+                        alloc,
+                        "unknown optimize mode '{s}' (valid modes: Debug, ReleaseSafe, ReleaseFast, ReleaseSmall)",
+                        .{value},
+                    ) };
+                };
+            },
+            .memory => {
+                overrides.memory = value;
+            },
+            .target => {
+                overrides.target = value;
+            },
+            .cpu => {
+                overrides.cpu = value;
+            },
+            .@"debug-info" => {
+                // Phase 0 — DWARF foundation: explicit override of the
+                // per-mode debug-info policy.
+                overrides.debug_info = if (std.mem.eql(u8, value, "full"))
+                    .full
+                else if (std.mem.eql(u8, value, "split"))
+                    .split
+                else if (std.mem.eql(u8, value, "none"))
+                    .none
+                else
+                    return .{ .err = try std.fmt.allocPrint(
+                        alloc,
+                        "unknown -Ddebug-info value '{s}' (valid: full, split, none)",
+                        .{value},
+                    ) };
+            },
+            .@"frame-pointers" => {
+                // Phase 0 — DWARF foundation: explicit override of the
+                // per-mode frame-pointer policy.
+                overrides.frame_pointers = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
+                    true
+                else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
+                    false
+                else
+                    return .{ .err = try std.fmt.allocPrint(
+                        alloc,
+                        "unknown -Dframe-pointers value '{s}' (valid: on, off)",
+                        .{value},
+                    ) };
+            },
+            .@"error-format" => {
+                // Phase 4.a — unified diagnostics: select the human text renderer
+                // or the stable LSP-projectable JSON schema.
+                overrides.error_format = if (std.mem.eql(u8, value, "text"))
+                    .text
+                else if (std.mem.eql(u8, value, "json"))
+                    .json
+                else
+                    return .{ .err = try std.fmt.allocPrint(
+                        alloc,
+                        "unknown -Derror-format value '{s}' (valid: text, json)",
+                        .{value},
+                    ) };
+            },
+            .@"leaks-fatal" => {
+                // Phase 4.c: the `-Dleaks-fatal=on|off` value form (the bare
+                // `-Dleaks-fatal` presence form is handled above before the
+                // `=` split).
+                overrides.leaks_fatal = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
+                    true
+                else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
+                    false
+                else
+                    return .{ .err = try std.fmt.allocPrint(
+                        alloc,
+                        "unknown -Dleaks-fatal value '{s}' (valid: on, off)",
+                        .{value},
+                    ) };
+            },
+            .@"runtime-concurrency" => {
+                // P2-J1: per-build override of the manifest's comptime
+                // concurrency gate.
+                overrides.runtime_concurrency = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
+                    true
+                else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
+                    false
+                else
+                    return .{ .err = try std.fmt.allocPrint(
+                        alloc,
+                        "unknown -Druntime-concurrency value '{s}' (valid: on, off)",
+                        .{value},
+                    ) };
+            },
+            .@"runtime-tracing" => {
+                // P6-J6: per-build override of the manifest's comptime
+                // message-flow trace gate.
+                overrides.runtime_tracing = if (std.mem.eql(u8, value, "on") or std.mem.eql(u8, value, "true"))
+                    true
+                else if (std.mem.eql(u8, value, "off") or std.mem.eql(u8, value, "false"))
+                    false
+                else
+                    return .{ .err = try std.fmt.allocPrint(
+                        alloc,
+                        "unknown -Druntime-tracing value '{s}' (valid: on, off)",
+                        .{value},
+                    ) };
+            },
         }
     }
 
