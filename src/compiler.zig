@@ -4888,7 +4888,7 @@ pub fn compileForCtfe(
     try pipeline.runReCollectFunctions(&expanded);
     try updateImplDeclsInProgram(&ctx.collector, &expanded);
     const desugared = try pipeline.runDesugar(&expanded);
-    try registerSynthesizedClosureTypes(&ctx.collector, &desugared);
+    try registerSynthesizedClosureTypes(&ctx.diag_engine, &ctx.collector, &desugared);
     try pipeline.runReCollectFunctions(&desugared);
     try updateImplDeclsInProgram(&ctx.collector, &desugared);
 
@@ -5780,6 +5780,13 @@ fn legacyMacroExpandAndDesugar(
     }
     if (diag_engine.hasErrors()) return error.MacroExpansionFailed;
 
+    // The desugar resolves function references (`&name/arity` eta-expansion)
+    // through the scope graph, so the functions and impl bodies the macros
+    // generated must be registered first, exactly as the staged struct path
+    // does in `expandAndDesugarStagedStruct`.
+    try reCollectFunctionsInProgram(diag_engine, collector, &expanded_program);
+    try updateImplDeclsInProgram(collector, &expanded_program);
+
     var desugarer = zap.Desugarer.init(alloc, interner, &collector.graph);
     return desugarer.desugarProgram(&expanded_program) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -6415,7 +6422,7 @@ fn expandAndDesugarTopLevelProgram(
     // A closure literal at the top level (a script `main/1` body) also
     // synthesizes `__closure_N` structs; register them so the top-level
     // program's own type-check + IR can resolve them in project mode.
-    try registerSynthesizedClosureTypes(collector, &desugared);
+    try registerSynthesizedClosureTypes(diag_engine, collector, &desugared);
     return desugared;
 }
 
@@ -6490,7 +6497,7 @@ fn expandAndDesugarStagedStruct(
     // this struct (and every later one in the staged order) is type-checked
     // against it. Without this the per-struct type-check fails to resolve
     // `__closure_N` in project mode (see `registerSynthesizedClosureTypes`).
-    try registerSynthesizedClosureTypes(collector, &desugared);
+    try registerSynthesizedClosureTypes(diag_engine, collector, &desugared);
     try reCollectFunctionsInProgram(diag_engine, collector, &desugared);
     try updateImplDeclsInProgram(collector, &desugared);
     // The program first, then the closure structs and `impl Callable`
@@ -6512,7 +6519,7 @@ fn expandAndDesugarStagedStruct(
     );
     if (programs.items.len == 1) return desugared;
     const with_closures = try mergePrograms(alloc, programs.items);
-    try registerSynthesizedClosureTypes(collector, &with_closures);
+    try registerSynthesizedClosureTypes(diag_engine, collector, &with_closures);
     try reCollectFunctionsInProgram(diag_engine, collector, &with_closures);
     try updateImplDeclsInProgram(collector, &with_closures);
     return with_closures;
@@ -7019,7 +7026,11 @@ fn reCollectFunctionsInProgram(
 /// Idempotent: a `__closure_N` already registered (the same struct
 /// re-desugared in the staged + "extra" loops) is skipped. The unique
 /// program-wide counter guarantees names never collide across structs.
-fn registerSynthesizedClosureTypes(collector: *zap.Collector, program: *const ast.Program) CompileError!void {
+fn registerSynthesizedClosureTypes(
+    diag_engine: *zap.diagnostics.DiagnosticEngine,
+    collector: *zap.Collector,
+    program: *const ast.Program,
+) CompileError!void {
     var new_structs: std.ArrayList(ast.StructDecl) = .empty;
     for (program.structs) |mod| {
         if (mod.name.parts.len != 1) continue;
@@ -7055,10 +7066,31 @@ fn registerSynthesizedClosureTypes(collector: *zap.Collector, program: *const as
         .structs = new_structs.items,
         .top_items = closure_impls.items,
     };
-    collector.collectProgramSurface(&closure_program) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CollectFailed,
-    };
+    // The closure desugar moves the literal's own nodes into the synthesized
+    // declarations: its parameter patterns become the `call` prelude's
+    // assignment patterns and its non-captured references stay in the body.
+    // The struct's earlier (pre-desugar) collection already recorded those
+    // nodes as the literal's bindings and references, a walk the desugared
+    // program supersedes. This walk therefore replaces those records, the
+    // same way a staged refresh re-collects a substituted declaration.
+    const previous_refresh = collector.occurrence_refresh;
+    collector.occurrence_refresh = true;
+    defer collector.occurrence_refresh = previous_refresh;
+    // A failure here is reported, located at the collector's diagnostic,
+    // like every other collection phase: a bare `CollectFailed` would leave
+    // the CLI nothing to render.
+    const error_start_index = collector.errors.items.len;
+    try collectProgramSurfaceForProject(
+        collector.allocator,
+        diag_engine,
+        collector,
+        &closure_program,
+        "closure type registration",
+    );
+    if (collector.errors.items.len > error_start_index) {
+        reportCollectorErrorsSince(diag_engine, collector, error_start_index) catch return error.OutOfMemory;
+        return error.CollectFailed;
+    }
     collector.registerImplFunctionsInTargetScopes() catch return error.OutOfMemory;
 }
 
@@ -7144,17 +7176,49 @@ test "silent-nil N1: a later closure registration collects only the impls of the
     // closure bodies reuse the source's pattern nodes, which the source
     // collection already recorded in other scopes.
     var registering_collector = try zap.Collector.init(alloc, parser.interner, null);
+    var registering_diagnostics = zap.DiagnosticEngine.init(alloc);
     const first_program = ast.Program{ .structs = first_closure_structs.items, .top_items = first_closure_impls.items };
-    try registerSynthesizedClosureTypes(&registering_collector, &first_program);
+    try registerSynthesizedClosureTypes(&registering_diagnostics, &registering_collector, &first_program);
     try std.testing.expectEqual(@as(usize, 1), countImplsTargetingForTest(&registering_collector, first_closure_name.?));
 
-    try registerSynthesizedClosureTypes(&registering_collector, &desugared);
+    try registerSynthesizedClosureTypes(&registering_diagnostics, &registering_collector, &desugared);
     try std.testing.expectEqual(@as(usize, 1), countImplsTargetingForTest(&registering_collector, first_closure_name.?));
     for (desugared.structs) |struct_decl| {
         const name = parser.interner.get(struct_decl.name.parts[0]);
         if (!std.mem.startsWith(u8, name, "__closure_")) continue;
         try std.testing.expectEqual(@as(usize, 1), countImplsTargetingForTest(&registering_collector, name));
     }
+}
+
+test "desugar closure type registration reports the collector's located diagnostic instead of a silent collect failure" {
+    // A collector error while registering synthesized closure types must
+    // reach the diagnostic engine at its source location; a bare
+    // `CollectFailed` leaves the CLI nothing to render but an ICE.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    const closure_name_id = try interner.intern("__closure_9");
+    const closure_name_parts = [_]ast.StringId{closure_name_id};
+    const first_span: ast.SourceSpan = .{ .start = 10, .end = 20, .line = 1, .col = 1 };
+    const duplicate_span: ast.SourceSpan = .{ .start = 40, .end = 50, .line = 3, .col = 1 };
+    const closure_structs = [_]ast.StructDecl{
+        .{ .meta = .{ .span = first_span }, .name = .{ .parts = &closure_name_parts, .span = first_span } },
+        .{ .meta = .{ .span = duplicate_span }, .name = .{ .parts = &closure_name_parts, .span = duplicate_span } },
+    };
+    const closure_program = ast.Program{ .structs = &closure_structs, .top_items = &.{} };
+
+    var collector = try zap.Collector.init(alloc, &interner, null);
+    var diag_engine = zap.DiagnosticEngine.init(alloc);
+    try std.testing.expectError(
+        error.CollectFailed,
+        registerSynthesizedClosureTypes(&diag_engine, &collector, &closure_program),
+    );
+    try std.testing.expectEqual(@as(usize, 1), diag_engine.errorCount());
+    const diagnostic = diag_engine.diagnostics.items[0];
+    try std.testing.expectEqualStrings("struct '__closure_9' is already defined", diagnostic.message);
+    try std.testing.expectEqual(duplicate_span.start, diagnostic.span.start);
 }
 
 fn updateImplDeclsInProgram(collector: *zap.Collector, program: *const ast.Program) CompileError!void {
@@ -16898,6 +16962,115 @@ test "staged use macro expansion can call previously compiled Zap functions" {
 
     try std.testing.expect(value == .int);
     try std.testing.expectEqual(@as(i64, 1), value.int);
+}
+
+test "script-mode macro expand: a use-generated function referenced as a callable is re-collected before desugar" {
+    // Script mode compiles without a struct order, so the whole program is
+    // macro-expanded and desugared at once. The desugar eta-expands
+    // `&generated_entry/0` into a callable only when the reference resolves
+    // through the struct's scope, so the functions the `use` macro generated
+    // must be in that scope before desugaring. Otherwise the reference stays
+    // a reflective `Function` value and fails against `fn() -> Nil` (the
+    // shape `use Server`'s `&zap_server_entry/0` hit in every script). The
+    // `Type` and `Function` structs are the stdlib's reflective shapes: with
+    // them present an unexpanded reference types as `Function`.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/type.zap",
+            .source = "pub struct Type {\n" ++
+                "  name :: Atom\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/function.zap",
+            .source = "pub struct Function {\n" ++
+                "  struct :: Type\n" ++
+                "  name :: Atom\n" ++
+                "  arity :: u8\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/entry_provider.zap",
+            .source = "pub struct EntryProvider {\n" ++
+                "  pub macro __using__(_opts :: Expr) -> Expr {\n" ++
+                "    quote {\n" ++
+                "      pub fn generated_entry() -> Nil { nil }\n" ++
+                "      pub fn start() -> Nil { EntryProvider.invoke(&generated_entry/0) }\n" ++
+                "    }\n" ++
+                "  }\n" ++
+                "  pub fn invoke(callback :: fn() -> Nil) -> Nil { callback() }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/entry_consumer.zap",
+            .source = "pub struct EntryConsumer {\n" ++
+                "  use EntryProvider\n" ++
+                "}\n",
+        },
+    };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, .{ .show_progress = false });
+    var compile_order: std.ArrayListUnmanaged([]const u8) = .empty;
+    try appendStructCompileOrderNames(alloc, &compile_order, null, ctx.struct_programs);
+    _ = try compileStructByStruct(alloc, &ctx, compile_order.items, .{ .show_progress = false });
+
+    for (ctx.diag_engine.diagnostics.items) |diagnostic| {
+        std.debug.print("unexpected diagnostic: {s}\n", .{diagnostic.message});
+    }
+    try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
+}
+
+test "staged desugar: an escaping capturing closure registers its closure type over the reused parameter pattern" {
+    // The closure-literal desugar moves the literal's parameter pattern into
+    // the synthesized `__closure_N.call` prelude, so the shared graph already
+    // holds that node's occurrence from the expanded struct's re-collection.
+    // Registering the closure type must supersede that record rather than
+    // fail on it.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source_units = [_]SourceUnit{
+        .{
+            .file_path = "lib/callable.zap",
+            .source = "pub protocol Callable(args, result) {\n" ++
+                "  fn call(self, arguments :: args) -> result\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/adder_maker.zap",
+            .source = "pub struct AdderMaker {\n" ++
+                "  pub fn make_adder(n :: i64) -> fn(i64) -> i64 {\n" ++
+                "    fn(x :: i64) -> i64 { x + n }\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "lib/adder_user.zap",
+            .source = "pub struct AdderUser {\n" ++
+                "  pub fn run() -> i64 {\n" ++
+                "    add_two = AdderMaker.make_adder(2)\n" ++
+                "    add_two(40)\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+    };
+    const struct_order = [_][]const u8{ "Callable", "AdderMaker", "AdderUser" };
+
+    var ctx = try collectAllFromUnits(alloc, &source_units, .{
+        .show_progress = false,
+        .struct_order = &struct_order,
+    });
+    _ = try compileStructByStruct(alloc, &ctx, &struct_order, .{ .show_progress = false });
+
+    for (ctx.diag_engine.diagnostics.items) |diagnostic| {
+        std.debug.print("unexpected diagnostic: {s}\n", .{diagnostic.message});
+    }
+    try std.testing.expectEqual(@as(usize, 0), ctx.diag_engine.errorCount());
 }
 
 test "staged macro provider rejects direct underscore-prefixed call before compilation" {
