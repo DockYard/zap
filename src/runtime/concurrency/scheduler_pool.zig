@@ -76,6 +76,7 @@ const resolver_pool_module = @import("resolver_pool.zig");
 const pid_table_module = @import("pid_table.zig");
 const envelope_pool_module = @import("envelope_pool.zig");
 const process_module = @import("process.zig");
+const signal_module = @import("signal.zig");
 
 const Scheduler = scheduler_module.Scheduler;
 const ProcessRecord = scheduler_module.ProcessRecord;
@@ -154,6 +155,11 @@ pub const SchedulerPool = struct {
     /// The root process's raw pid bits in root mode (0 ⇒ quiescent mode). When a
     /// process with these bits completes teardown the pool stops (Erlang halt).
     root_target_bits: u64,
+    /// The exit status of the root process, recorded by `onProcessExitHook`
+    /// when the root completes teardown in root mode; null until then (and
+    /// when the root was already dead before the run). P0-01 T8: the driver
+    /// reads it so an abnormally ended root yields a non-zero image status.
+    root_exit_status: ?signal_module.ExitStatus,
     /// P6-J6 deadlock-detector bracket, part 1: bumped every time a worker
     /// DEREGISTERS from idle (`parkWorker`'s `idle_count` decrement). The
     /// detector's scan is valid only if this is unchanged across it — an
@@ -245,6 +251,7 @@ pub const SchedulerPool = struct {
             .idle_count = .init(0),
             .stopping = .init(false),
             .root_target_bits = 0,
+            .root_exit_status = null,
             .idle_exit_epoch = .init(0),
             .steal_bracket = .init(0),
             .deadlock_reported = .init(false),
@@ -344,6 +351,8 @@ pub const SchedulerPool = struct {
         spawn_total: u64,
         normal_exit_total: u64,
         kill_total: u64,
+        /// Classified-fault teardowns (P0-01 / CD-05), summed across cores.
+        faulted_exit_total: u64,
         quantum_total: u64,
         unexpected_message_total: u64,
         park_count: u64,
@@ -368,6 +377,7 @@ pub const SchedulerPool = struct {
             .spawn_total = 0,
             .normal_exit_total = 0,
             .kill_total = 0,
+            .faulted_exit_total = 0,
             .quantum_total = 0,
             .unexpected_message_total = 0,
             .park_count = 0,
@@ -382,6 +392,7 @@ pub const SchedulerPool = struct {
             totals.spawn_total += core_stats.spawn_total;
             totals.normal_exit_total += core_stats.normal_exit_total;
             totals.kill_total += core_stats.kill_total;
+            totals.faulted_exit_total += core_stats.faulted_exit_total;
             totals.quantum_total += core_stats.quantum_total;
             totals.unexpected_message_total += core_stats.unexpected_message_total;
             totals.park_count += core_stats.park_count;
@@ -423,10 +434,13 @@ pub const SchedulerPool = struct {
     /// the workers, and reap every straggler (Erlang halt model). The driver
     /// thread runs core 0; `root` may run on any core (stealing) — whichever
     /// core completes its teardown signals the stop. Returns with the pool
-    /// quiescent and `deinit`-able.
-    pub fn runUntilRootExits(pool: *SchedulerPool, root: Pid) void {
+    /// quiescent and `deinit`-able, and with the root's exit status — null when
+    /// the root was already dead (its teardown happened before this run).
+    pub fn runUntilRootExits(pool: *SchedulerPool, root: Pid) ?signal_module.ExitStatus {
         pool.root_target_bits = root.toBits();
+        pool.root_exit_status = null;
         pool.drive();
+        return pool.root_exit_status;
     }
 
     /// Run every core until the pool is quiescent (no live process), then stop,
@@ -866,9 +880,12 @@ pub const SchedulerPool = struct {
         pool.wakeOneIdle();
     }
 
-    fn onProcessExitHook(context: ?*anyopaque, exited_pid_bits: u64) void {
+    fn onProcessExitHook(context: ?*anyopaque, exited_pid_bits: u64, status: signal_module.ExitStatus) void {
         const pool: *SchedulerPool = @ptrCast(@alignCast(context.?));
         if (pool.root_target_bits != 0 and exited_pid_bits == pool.root_target_bits) {
+            // Published before the stop: the driver reads it only after every
+            // worker has joined (`drive`), which orders this write before it.
+            pool.root_exit_status = status;
             pool.stopping.store(true, .release);
             pool.wakeAll();
         }

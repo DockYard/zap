@@ -138,6 +138,16 @@ pub struct Process {
     by sending messages. Aborts the program if the process table is
     exhausted or the runtime is out of memory.
 
+    A classified fault in the child — a `case` or clause set that matches
+    nothing, a `panic` or `unreachable`, a nil access, or a receive that
+    gets a payload of the wrong kind for its type — ends ONLY the child:
+    its report is printed, it exits abnormally with the fault's kind as its
+    reason (`:match_error`, `:runtime_error`, `:nil_error`), every resource
+    it held is reclaimed, and links and monitors are told exactly once.
+    Faults are not rescuable by `try`/`rescue`. In the root process (the
+    program's `main`) the same faults still end the whole program with
+    status 1.
+
     Scope: `entry` must be a named (or capture-less) zero-parameter
     function; closures with captured environments are rejected at
     compile time (see the struct doc). This single-argument form runs
@@ -230,7 +240,11 @@ pub struct Process {
 
     Because the link is bidirectional, an abnormal child exit cascades to a
     non-trapping parent (both die), and a trapping parent instead receives an
-    `{'EXIT', Child, Reason}` message. `entry` is the same named/capture-less
+    `{'EXIT', Child, Reason}` message. A child that ends at a classified fault
+    exits abnormally with the fault's kind as the reason (`:match_error`,
+    `:runtime_error`, `:nil_error`; see `Process.spawn/1`), so it cascades the
+    same way. When the cascade ends the root process, the program exits with
+    a non-zero status. `entry` is the same named/capture-less
     zero-parameter function `Process.spawn/1` accepts. This is the ergonomic
     layer over the raw `Process.link` primitive.
     """
@@ -255,8 +269,11 @@ pub struct Process {
     is the child's raw bits (type them with an ascribed `Pid.of`).
 
     Unlike a link, a monitor is unidirectional and never kills the monitoring
-    process — it only delivers the `DOWN` message. `entry` is the same
-    named/capture-less zero-parameter function `Process.spawn/1` accepts.
+    process — it only delivers the `DOWN` message. A child that ends at a
+    classified fault delivers exactly one `DOWN` whose reason is the fault's
+    kind (`:match_error`, `:runtime_error`, `:nil_error`; see
+    `Process.spawn/1`). `entry` is the same named/capture-less zero-parameter
+    function `Process.spawn/1` accepts.
     """
 
   pub fn spawn_monitor(entry :: fn() -> Nil) -> {Pid, Process.Ref} {
@@ -620,7 +637,9 @@ pub struct Process {
     link, a monitor never propagates an exit to the monitoring process — it only
     delivers a message. Monitoring an already-dead process fires a `:noproc`
     `DOWN` immediately. Drop a monitor with `demonitor(ref)`. The raw-bits
-    surface; `spawn_monitor` (J2) wraps it.
+    surface; `spawn_monitor` (J2) wraps it. A monitored process that ends at a
+    classified fault delivers its `DOWN` with the fault's kind as the reason
+    (`:match_error`, `:runtime_error`, `:nil_error`; see `Process.spawn/1`).
     """
 
   pub fn monitor(target :: Pid(message_type)) -> Process.Ref {

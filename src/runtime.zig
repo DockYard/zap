@@ -1774,53 +1774,103 @@ fn recursiveStructBoxHashSeeded(comptime Struct: type, seed: u64, box: *const St
     return state;
 }
 
-/// Thread-local raise side-channel (Phase 3.a). `Kernel.recoverable_raise`
-/// stashes the raised `Error` value (a `ProtocolBox` fat pointer) here, then
-/// the IR `try_rescue` lowering emits an `error.ZapRaise` return that unwinds
-/// to the nearest enclosing `try` handler; that handler's landing pad calls
-/// `Kernel.take_recoverable_raise` to read the value back and pattern-match it
-/// against the `rescue` arms. Thread-local because each thread unwinds its own
-/// stack independently; one slot suffices because the effect is one-shot
-/// abortive — a single in-flight raise per thread between the `recoverable_raise`
-/// and the catching handler. Reset to `none` on take so a stale value never
-/// leaks into a sibling `try`.
-threadlocal var current_recoverable_raise: ProtocolBox = ProtocolBox.none;
-
-/// Companion pending-flag for `current_recoverable_raise` (Phase 3.a). Set by
-/// `Kernel.recoverable_raise` when a `raise` fires inside a `try` body, tested
-/// by the handler landing pad via `Kernel.raise_occurred`, and cleared by
-/// `Kernel.take_recoverable_raise`. A separate flag (rather than testing the
-/// box for `none`) keeps the "a raise happened" signal unambiguous even if a
-/// future error value is legitimately the absent box.
-threadlocal var current_recoverable_raise_pending: bool = false;
-
-/// Thread-local error-return-trace buffer (Phase 4.a, ERT display / #201).
+/// The raise record (P0-01): where a raised `Error` value (a `ProtocolBox` fat
+/// pointer) and its origin trace wait while the raise crosses an abnormal
+/// return — stashed by `Kernel.recoverable_raise` in the raising frame, taken
+/// by the catching `try`'s landing pad (`Kernel.take_recoverable_raise`), or
+/// read by the unhandled-raise report (`Kernel.peek_recoverable_raise`).
 ///
-/// Captured at the RAISE ORIGIN — inside `Kernel.recoverable_raise`, when the
-/// raising thread's stack is at full depth (`main → a → b → c →
-/// recoverable_raise`). That is the only moment the c→b→a propagation chain is
-/// live on the stack: by the time the propagated `error.ZapRaise` reaches the
-/// top-level abort terminus (`Kernel.abort_recoverable_raise`), every
-/// intervening frame has already returned, so a backtrace captured there shows
-/// only `abort_recoverable_raise → main` (the bug #201 documented).
+/// The record belongs to the PROCESS, never to the OS thread: processes
+/// multiplex on threads and migrate between cores, so a per-thread slot let
+/// another process on the same core observe, take and release a box owned by
+/// a different process's private heap (threat T5). With the concurrency
+/// runtime the record lives in the running process's PCB and the kernel
+/// resolves it (`zap_proc_raise_*`: a core's running process, or the process
+/// whose `Process.blocking` operation this pool thread runs); without it the
+/// image is the one process and the record is image state.
 ///
-/// This is the genuine error-return trace — recorded where the error is born,
-/// rendered where it aborts — and it is a Zap/runtime-native solution: it does
-/// NOT depend on `@errorReturnTrace()` or the fork's AIR error-trace-frame
-/// push (which the injected-ZIR path does not wire). The error value already
-/// flows through the `current_recoverable_raise` side-channel; this captures
-/// the *trace* through the same side-channel at the same instant.
-///
-/// Thread-local for the same reason as the value side-channel: each thread
-/// unwinds independently. One slot suffices (one in-flight raise per thread).
-/// Reset when the raise is consumed by a handler (`take_recoverable_raise`) so
-/// a rescued raise leaves no stale trace for a later unrelated abort.
-threadlocal var current_error_return_trace: Backtrace = .{ .addresses = undefined, .len = 0 };
+/// One raise is pending at most: a stash into an occupied record, a take from
+/// an empty one and a peek at an empty one are kernel invariant faults, never
+/// absorbed (a silent overwrite leaked the first box — threat T3). The kernel
+/// enforces this for process records (`process.zig` `RaiseRecord`); the image
+/// record below enforces the same contract with the same diagnostics.
+const RaiseRecordAccess = if (runtime_concurrency_active) ProcessRaiseRecord else ImageRaiseRecord;
 
-/// Companion pending-flag for `current_error_return_trace`. True between the
-/// raise-origin capture and either the abort (rendered) or a `rescue`
-/// (cleared). A separate flag keeps "an ERT was captured" unambiguous.
-threadlocal var current_error_return_trace_pending: bool = false;
+/// The process-owned record, through the kernel's raise transport.
+const ProcessRaiseRecord = struct {
+    fn stash(error_box: ProtocolBox, trace: *const Backtrace) void {
+        ZapConcurrencyKernel.zap_proc_raise_stash(error_box.data_ptr, error_box.vtable, &trace.addresses, trace.len);
+    }
+
+    fn take() ProtocolBox {
+        return ZapConcurrencyKernel.zap_proc_raise_take();
+    }
+
+    fn pending() bool {
+        return ZapConcurrencyKernel.zap_proc_raise_pending();
+    }
+
+    fn peek() ProtocolBox {
+        return ZapConcurrencyKernel.zap_proc_raise_peek();
+    }
+
+    /// The pending raise's origin trace (empty when none). Total, because
+    /// every crash report reads it.
+    fn traceView() []const usize {
+        var addresses: ?[*]const usize = null;
+        const length = ZapConcurrencyKernel.zap_proc_raise_trace(&addresses);
+        const start = addresses orelse return &.{};
+        return start[0..length];
+    }
+};
+
+/// The image's record when the concurrency runtime is compiled out: the image
+/// is the one process, so its one record is image state owned by the driver
+/// thread. Same contract and diagnostics as the kernel's `RaiseRecord`.
+const ImageRaiseRecord = struct {
+    var box: ProtocolBox = ProtocolBox.none;
+    var is_pending: bool = false;
+    var trace: Backtrace = .{ .addresses = undefined, .len = 0 };
+
+    fn stash(error_box: ProtocolBox, origin_trace: *const Backtrace) void {
+        if (is_pending) {
+            @branchHint(.cold);
+            @panic("kernel invariant: raise record stash into an occupied record — a second raise while one is pending");
+        }
+        box = error_box;
+        trace = origin_trace.*;
+        is_pending = true;
+    }
+
+    fn take() ProtocolBox {
+        if (!is_pending) {
+            @branchHint(.cold);
+            @panic("kernel invariant: raise record take from an empty record — no raise is pending");
+        }
+        const taken = box;
+        box = ProtocolBox.none;
+        trace.len = 0;
+        is_pending = false;
+        return taken;
+    }
+
+    fn pending() bool {
+        return is_pending;
+    }
+
+    fn peek() ProtocolBox {
+        if (!is_pending) {
+            @branchHint(.cold);
+            @panic("kernel invariant: raise record peek at an empty record — no raise is pending");
+        }
+        return box;
+    }
+
+    fn traceView() []const usize {
+        if (!is_pending) return &.{};
+        return trace.addresses[0..trace.len];
+    }
+};
 
 comptime {
     // Layout invariants. The runtime ABI for protocol existentials
@@ -4335,7 +4385,28 @@ const ZapConcurrencyKernel = struct {
     extern fn zap_proc_runtime_deinit() callconv(.c) void;
     extern fn zap_proc_run_until_quiescent() callconv(.c) i32;
     extern fn zap_proc_run_until_exit(target_pid_bits: u64) callconv(.c) i32;
+    /// How the root joined by the last `zap_proc_run_until_exit` ended
+    /// (`root_exit_category_*` below; P0-01 T8).
+    extern fn zap_proc_root_exit_category() callconv(.c) u8;
+    /// `ZapRootExitCategory` mirror.
+    const root_exit_category_abnormal: u8 = 1;
     extern fn zap_proc_current() callconv(.c) ?*anyopaque;
+    // P0-01 raise record transport: the CURRENT process's raise record,
+    // resolved by the kernel (a core's running process, or the process whose
+    // blocking operation this pool thread runs) — never thread state.
+    // `ProtocolBox` is layout-identical to the kernel's `ZapRaisedBox`.
+    extern fn zap_proc_raise_stash(
+        box_data: ?*anyopaque,
+        box_vtable: ?*const anyopaque,
+        trace_addresses: ?[*]const usize,
+        trace_len: usize,
+    ) callconv(.c) void;
+    extern fn zap_proc_raise_take() callconv(.c) ProtocolBox;
+    extern fn zap_proc_raise_pending() callconv(.c) bool;
+    extern fn zap_proc_raise_peek() callconv(.c) ProtocolBox;
+    extern fn zap_proc_raise_trace(out_addresses: *?[*]const usize) callconv(.c) usize;
+    /// End the calling (non-root) process at a classified fault (CD-05).
+    extern fn zap_proc_fault_exit(process: *anyopaque, reason_term: u64) callconv(.c) noreturn;
     extern fn zap_proc_spawn(entry: ProcEntry, argument: ?*anyopaque) callconv(.c) u64;
     // P3-J3 per-spawn manager registry (plan item 3.1/3.3): register a manager
     // core into a registry slot, and spawn a process under a chosen slot. Slot
@@ -4409,7 +4480,9 @@ const ZapConcurrencyKernel = struct {
     /// Take a FLIGHT (Blob/Socket reference) out of the envelope and own it;
     /// null — obligation untouched — for a copied payload or a region.
     extern fn zap_proc_envelope_take_flight(envelope_handle: *anyopaque) callconv(.c) ?[*]const u8;
-    extern fn zap_proc_envelope_free(envelope_handle: *anyopaque) callconv(.c) void;
+    /// Free a received envelope, releasing the holder's envelope custody
+    /// (P0-01): `process` must be the process holding it.
+    extern fn zap_proc_envelope_free(process: *anyopaque, envelope_handle: *anyopaque) callconv(.c) void;
     /// Mirror of the kernel's `ZapRegionAdoptView` (signature-identical; see the
     /// module cross-reference): the root on `ready`, and the witness domain plus
     /// this process's admitted domain (all-zero when not relocation-admitted).
@@ -4894,7 +4967,7 @@ fn concurrencySmokeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) cal
         probe.received_payload_matches =
             std.mem.eql(u8, pointer[0..payload_len], ConcurrencySmokeProbe.payload);
     }
-    ZapConcurrencyKernel.zap_proc_envelope_free(envelope);
+    ZapConcurrencyKernel.zap_proc_envelope_free(process, envelope);
     probe.receiver_finished = true;
     // Returning is the normal-exit path.
 }
@@ -7258,7 +7331,7 @@ pub const ProcessRuntime = struct {
         var payload_pointer: ?[*]const u8 = null;
         var payload_len: usize = 0;
         const envelope = ZapConcurrencyKernel.zap_proc_receive_park(process, &payload_pointer, &payload_len);
-        defer ZapConcurrencyKernel.zap_proc_envelope_free(envelope);
+        defer ZapConcurrencyKernel.zap_proc_envelope_free(process, envelope);
         return decodeReceivedEnvelope(MessageType, envelope, payload_pointer, payload_len);
     }
 
@@ -7286,8 +7359,9 @@ pub const ProcessRuntime = struct {
     /// Every arm other than Blob and Socket picks its path from the envelope's
     /// transfer kind (`zap_proc_envelope_transfer_kind`). Every other pairing
     /// is a located fault (`regionReceiveFault` / `movedPayloadKindFault`): a
-    /// whole-image panic naming the receive type, raised before anything is
-    /// adopted, so the reclaim obligation stays with the envelope.
+    /// classified fault naming the receive type, raised before anything is
+    /// adopted, so the reclaim obligation stays with the envelope — which the
+    /// faulting process's teardown reclaims through its envelope custody.
     fn decodeReceivedEnvelope(
         comptime MessageType: type,
         envelope: *anyopaque,
@@ -7441,10 +7515,12 @@ pub const ProcessRuntime = struct {
     }
 
     /// The located fault for a region whose witness domain is not this
-    /// process's admitted domain (interim, before process-local faults:
-    /// a whole-image panic; the crash handler's symbolized trace points at the
-    /// receive site). Unreachable through the kernel's enqueue check unless
-    /// something is broken — this is the defense-in-depth half.
+    /// process's admitted domain: a classified fault (`classifiedFault`), so
+    /// it ends only the receiving process (the whole image in the root), and
+    /// the report's symbolized trace points at the receive site. The held
+    /// envelope is reclaimed by the process's teardown (envelope custody).
+    /// Unreachable through the kernel's enqueue check unless something is
+    /// broken — this is the defense-in-depth half.
     fn regionReceiveFault(
         receive_type_name: []const u8,
         witness_domain: AbiV1.ZapRelocationDomainIdV1,
@@ -7452,7 +7528,7 @@ pub const ProcessRuntime = struct {
     ) noreturn {
         @branchHint(.cold);
         var buffer: [region_fault_message_capacity]u8 = undefined;
-        @panic(renderRegionDomainMismatch(&buffer, receive_type_name, witness_domain, receiver_domain));
+        classifiedFault(.panic, "runtime_error", renderRegionDomainMismatch(&buffer, receive_type_name, witness_domain, receiver_domain));
     }
 
     /// The located fault for a payload of the wrong KIND for the receive type:
@@ -7462,7 +7538,9 @@ pub const ProcessRuntime = struct {
     /// every receive type: the caller passes the receive type's Zap spelling
     /// (`receiveTypeDisplayName`), and the envelope's transfer kind is read
     /// here, so a receive arm that does not otherwise need the kind reads it
-    /// only on this fault path.
+    /// only on this fault path. A classified fault (`classifiedFault`): it
+    /// ends only the receiving process, whose teardown reclaims the held
+    /// envelope's payload exactly once (envelope custody).
     fn movedPayloadKindFault(receive_type_name: []const u8, envelope: *anyopaque) noreturn {
         @branchHint(.cold);
         const what: []const u8 = switch (ZapConcurrencyKernel.zap_proc_envelope_transfer_kind(envelope)) {
@@ -7477,7 +7555,7 @@ pub const ProcessRuntime = struct {
                 "and receiver message types disagree; nothing was adopted)",
             .{ what, receive_type_name },
         ) catch "zap: Process.receive got a moved payload of the wrong kind for the receive type (protocol violation)";
-        @panic(message);
+        classifiedFault(.panic, "runtime_error", message);
     }
 
     /// Terminate the calling process at this point (the kernel's
@@ -7862,7 +7940,7 @@ pub const ProcessRuntime = struct {
         var payload_pointer: ?[*]const u8 = null;
         var payload_len: usize = 0;
         const envelope = ZapConcurrencyKernel.zap_proc_take_correlated(process, &payload_pointer, &payload_len);
-        defer ZapConcurrencyKernel.zap_proc_envelope_free(envelope);
+        defer ZapConcurrencyKernel.zap_proc_envelope_free(process, envelope);
         return decodeReceivedEnvelope(MessageType, envelope, payload_pointer, payload_len);
     }
 
@@ -9647,7 +9725,7 @@ fn receiveScalarMessage(comptime Scalar: type, receive_type_name: []const u8) Sc
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = ZapConcurrencyKernel.zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    defer ZapConcurrencyKernel.zap_proc_envelope_free(envelope);
+    defer ZapConcurrencyKernel.zap_proc_envelope_free(process, envelope);
     if (ZapConcurrencyKernel.zap_proc_envelope_transfer_kind(envelope) != ZapConcurrencyKernel.envelope_transfer_copied) {
         ProcessRuntime.movedPayloadKindFault(receive_type_name, envelope);
     }
@@ -9708,12 +9786,33 @@ pub fn runRootProcessMain(comptime root_main: anytype) RootProcessMainResult(@Ty
     if (root_pid_bits == 0) {
         @panic("zap: failed to spawn the root process");
     }
+    // Published before the run starts any core thread (thread creation orders
+    // it before every read), so the classified-fault terminus can tell the
+    // root — whose faults keep ending the image — from every other process.
+    root_process_pid_bits = root_pid_bits;
     if (ZapConcurrencyKernel.zap_proc_run_until_exit(root_pid_bits) != 0) {
         @panic("zap: the concurrency runtime failed while driving the root process");
+    }
+    // P0-01 T8: a root that did not finish its entry — killed, or ended by a
+    // linked process's abnormal exit signal — must never report success. The
+    // image exits through the ordinary exit path (atexit runs, as when user
+    // main returns a status), with the abnormal-root status.
+    if (ZapConcurrencyKernel.zap_proc_root_exit_category() == ZapConcurrencyKernel.root_exit_category_abnormal) {
+        std.process.exit(abnormal_root_exit_status);
     }
     if (Result == void) return;
     return root_state.exit_status;
 }
+
+/// The image exit status when the root process ends abnormally without
+/// faulting itself (a root that faults keeps the crash report's status 1):
+/// the same non-zero status, so a CI run never reads an abnormal root as
+/// success.
+const abnormal_root_exit_status: u8 = 1;
+
+/// The root process's raw pid bits, set by `runRootProcessMain` before the
+/// scheduler starts; 0 before that. Read by the classified-fault terminus.
+var root_process_pid_bits: u64 = 0;
 
 /// Driver-frame slot the root trampoline writes the root process's
 /// exit status into (the driver's `runRootProcessMain` frame outlives
@@ -17637,6 +17736,9 @@ pub const raise_plumbing_linkage_names = [_][]const u8{
 /// sit between the user's faulting frame and the `:zig.` runtime entry; they
 /// are correct but noise, so the crash report and the error-return trace
 /// suppress them to begin at the genuine user frame (e.g. `Chain.c`).
+/// (The classified-fault sinks `match_fail`, `nil_access` and `panic` are
+/// runtime Zig functions, never Zap frames: `classifiedFault` skips them by
+/// its fixed capture count.)
 fn isRaisePlumbingSymbol(stripped_mangled: []const u8) bool {
     for (raise_plumbing_linkage_names) |linkage_name| {
         if (std.mem.eql(u8, stripped_mangled, linkage_name)) return true;
@@ -17916,8 +18018,8 @@ fn crashReportSourceLocation(loc: std.debug.SourceLocation) void {
 /// frame render with the IDENTICAL symbol + `file:line` format — one visual
 /// language. Pure `write`(2); allocation-free; async-signal-safe.
 fn emitErrorReturnTraceSection() void {
-    if (!current_error_return_trace_pending) return;
-    if (current_error_return_trace.len == 0) return;
+    const origin_trace = RaiseRecordAccess.traceView();
+    if (origin_trace.len == 0) return;
     if (crash_reporter_config.verbosity == .off) return;
 
     const color_on = crash_reporter_config.use_color;
@@ -17929,12 +18031,12 @@ fn emitErrorReturnTraceSection() void {
     const max_shown: usize = switch (crash_reporter_config.verbosity) {
         .off => 0,
         .short => CRASH_SHORT_FRAME_LIMIT,
-        .full => current_error_return_trace.len,
+        .full => origin_trace.len,
     };
     var shown: usize = 0;
     var i: usize = 0;
-    while (i < current_error_return_trace.len and shown < max_shown) : (i += 1) {
-        switch (crashReportFrame(current_error_return_trace.addresses[i])) {
+    while (i < origin_trace.len and shown < max_shown) : (i += 1) {
+        switch (crashReportFrame(origin_trace[i])) {
             .emitted => shown += 1,
             .skipped => {},
             .stop => break,
@@ -18075,19 +18177,17 @@ fn emitBacktraceArrayJson(bt: Backtrace) void {
 /// absence.
 fn emitErrorReturnTraceArrayJson() void {
     posixWrite(STDERR_FD, "[");
-    if (current_error_return_trace_pending and
-        current_error_return_trace.len != 0 and
-        crash_reporter_config.verbosity != .off)
-    {
+    const origin_trace = RaiseRecordAccess.traceView();
+    if (origin_trace.len != 0 and crash_reporter_config.verbosity != .off) {
         const max_shown: usize = switch (crash_reporter_config.verbosity) {
             .off => 0,
             .short => CRASH_SHORT_FRAME_LIMIT,
-            .full => current_error_return_trace.len,
+            .full => origin_trace.len,
         };
         var shown: usize = 0;
         var i: usize = 0;
-        while (i < current_error_return_trace.len and shown < max_shown) : (i += 1) {
-            switch (crashReportFrameJson(current_error_return_trace.addresses[i], shown > 0)) {
+        while (i < origin_trace.len and shown < max_shown) : (i += 1) {
+            switch (crashReportFrameJson(origin_trace[i], shown > 0)) {
                 .emitted => shown += 1,
                 .skipped => {},
                 .stop => break,
@@ -18903,6 +19003,22 @@ fn emitCrashReportWithBacktrace(domain: CrashDomain, kind: []const u8, message: 
     // second fatal signal), abort minimally instead of recursing.
     if (!enterCrashReport()) doubleFaultAbort();
 
+    renderCrashReport(domain, kind, message, bt);
+
+    // Async-signal-safe immediate termination through the seam (POSIX
+    // `_exit`, Windows `ExitProcess`, WASI `proc_exit`) — runs no `atexit`.
+    RuntimeOs.abortProcess(1);
+}
+
+/// The render-only half of the crash report: `** (<kind>) <message>`, the
+/// symbolized backtrace and the error-return trace (or the schema-v1 JSON
+/// record under `--error-format=json`), written to stderr. No re-entrancy
+/// guard and no exit — `emitCrashReportWithBacktrace` adds both for an
+/// image-ending crash, and the classified-fault terminus (P0-01 / CD-05)
+/// renders through this before ending only the faulting process.
+/// Allocation-free beyond the symbolizer's page-backed arena;
+/// async-signal-safe.
+fn renderCrashReport(domain: CrashDomain, kind: []const u8, message: []const u8, bt: Backtrace) void {
     // Make sure any buffered stdout is flushed before the error text so the
     // report does not race ahead of the program's own output. `flushStdoutBuf`
     // is a plain `write`(2) — no allocation, no atexit.
@@ -18917,7 +19033,7 @@ fn emitCrashReportWithBacktrace(domain: CrashDomain, kind: []const u8, message: 
     // the cached flag here is async-signal-safe.
     if (crash_report_format == .json) {
         emitCrashReportJson(domain, kind, message, bt);
-        RuntimeOs.abortProcess(1);
+        return;
     }
 
     // Header: ** (<kind>) <message>\n — using the SHARED visual-format
@@ -18961,11 +19077,67 @@ fn emitCrashReportWithBacktrace(domain: CrashDomain, kind: []const u8, message: 
     // this is the c→b→a chain the abort-site backtrace cannot show (those
     // frames already unwound). No-op for a direct abort (no ERT captured).
     emitErrorReturnTraceSection();
-
-    // Async-signal-safe immediate termination through the seam (POSIX
-    // `_exit`, Windows `ExitProcess`, WASI `proc_exit`) — runs no `atexit`.
-    RuntimeOs.abortProcess(1);
 }
+
+/// The classified-fault terminus (P0-01, CD-05 folded in): the one sink of a
+/// failed `case`/clause match (`Kernel.match_fail`), an explicit `panic` or
+/// `unreachable` (`Kernel.panic`), a nil access (`Kernel.nil_access`) and the
+/// receive kind/domain faults (`regionReceiveFault`, `movedPayloadKindFault`).
+///
+/// In a NON-ROOT process the fault ends only that process: the report renders
+/// (same text as an image-ending crash), then the process exits abnormally
+/// with the fault's kind interned as its reason atom (`:match_error`,
+/// `:runtime_error`, `:nil_error`) through the kernel's yield-then-teardown
+/// path (`zap_proc_fault_exit`). Links and monitors are told once, its frames
+/// are abandoned without unwinding (`after` does not run — assumed decision
+/// Q5), and teardown reclaims everything it held, including an envelope a
+/// faulted decode still holds. The fault is not rescuable (assumed decision
+/// Q1). Everywhere else the fault keeps ending the image with status 1 and no
+/// atexit (assumed decision Q6): in the root process, with the concurrency
+/// runtime compiled out (the image is the process), and off-core on a
+/// blocking pool thread (a kernel invariant fault until P0-04 makes it
+/// process-local after re-attach).
+///
+/// `noinline` so its frame is the stable single frame the capture skip counts:
+/// (0) `captureBacktraceInto`, (1) this frame, (2) the sink that called it;
+/// the faulting frame is next, as in `crashReport`.
+noinline fn classifiedFault(domain: CrashDomain, kind: []const u8, message: []const u8) noreturn {
+    zapCrashReporterInit();
+    resolveCrashReportFormat();
+    const skip: usize = 3;
+    const bt = Backtrace.capture(skip);
+    if (comptime runtime_concurrency_active) {
+        if (ProcessFaultTerminus.faultingNonRootProcess()) |process| {
+            ProcessFaultTerminus.renderSerialized(domain, kind, message, bt);
+            const reason_atom = atomIntern(kind.ptr, @intCast(kind.len));
+            ZapConcurrencyKernel.zap_proc_fault_exit(process, @as(u64, reason_atom));
+        }
+    }
+    emitCrashReportWithBacktrace(domain, kind, message, bt);
+}
+
+/// The process-local half of `classifiedFault` (concurrency runtime only).
+const ProcessFaultTerminus = struct {
+    /// Serializes process-local fault reports, so two processes faulting on
+    /// two cores never interleave their report lines. Held only while
+    /// rendering, which neither yields nor allocates from a process heap.
+    var report_lock: std.atomic.Mutex = .unlocked;
+
+    /// The calling process when it may end process-locally: a process is
+    /// running on this core (null on a blocking pool thread or the driver
+    /// thread) and it is not the root process.
+    fn faultingNonRootProcess() ?*anyopaque {
+        const process = ZapConcurrencyKernel.zap_proc_current() orelse return null;
+        if (ZapConcurrencyKernel.zap_proc_self(process) == root_process_pid_bits) return null;
+        return process;
+    }
+
+    fn renderSerialized(domain: CrashDomain, kind: []const u8, message: []const u8, bt: Backtrace) void {
+        while (!report_lock.tryLock()) std.atomic.spinLoopHint();
+        defer report_lock.unlock();
+        renderCrashReport(domain, kind, message, bt);
+    }
+};
 
 /// The async-signal-safe crash report for the direct `raise` path. Prints
 /// `** (<kind>) <message>` followed by the symbolized Zap backtrace, then
@@ -20139,7 +20311,7 @@ pub const Kernel = struct {
     /// is no longer a bare `panic:`+`exit(1)` path that bypasses the crash
     /// report; every unrecoverable abort goes through one path.
     pub fn panic(message: []const u8) noreturn {
-        crashReport("runtime_error", message);
+        classifiedFault(.runtime, "runtime_error", message);
     }
 
     /// Unrecoverable abort for a pattern-match exhaustion — a `case`/function
@@ -20150,7 +20322,7 @@ pub const Kernel = struct {
     /// `match_error` is the canonical kind for pattern-match exhaustion,
     /// distinct from `nil_error` (nil access) and `runtime_error` (generic).
     pub fn match_fail(message: []const u8) noreturn {
-        crashReport("match_error", message);
+        classifiedFault(.runtime, "match_error", message);
     }
 
     /// Unrecoverable abort for an attempt to use a nil value where a present
@@ -20159,7 +20331,7 @@ pub const Kernel = struct {
     /// sink, so it prints `** (nil_error) <message>` plus a symbolized Zap
     /// backtrace that begins at the user frame that touched the nil value.
     pub fn nil_access(message: []const u8) noreturn {
-        crashReport("nil_error", message);
+        classifiedFault(.runtime, "nil_error", message);
     }
 
     pub fn halt(message: []const u8) noreturn {
@@ -20326,29 +20498,29 @@ pub const Kernel = struct {
     ///
     /// Stashes the raised `Error` value (a `ProtocolBox` fat pointer — the
     /// boxed existential the monomorphizer passes for an `Error`-typed
-    /// argument) into the thread-local raise side-channel, where the
-    /// enclosing `try` handler's landing pad reads it back. It does NOT
-    /// abort: control transfers to the handler via the Zig error-union the
-    /// IR `try_rescue` lowering emits at the call site (a `ret_error` of
-    /// `error.ZapRaise` from the synthesized try-body region). This
-    /// function only performs the side-channel stash; the actual non-local
-    /// exit is the `ret_error` the IR emits immediately after the call.
+    /// argument) and its origin trace into the current process's raise record
+    /// (`RaiseRecordAccess`, P0-01), where the enclosing `try` handler's
+    /// landing pad takes it back. It does NOT abort: control transfers to the
+    /// handler via the Zig error-union the IR `try_rescue` lowering emits at
+    /// the call site (a `ret_error` of `error.ZapRaise` from the synthesized
+    /// try-body region). This function only performs the stash; the actual
+    /// non-local exit is the `ret_error` the IR emits immediately after.
+    ///
+    /// The record must be empty: a second raise while one is pending is a
+    /// kernel invariant fault, never a silent overwrite (P0-01 K1).
     ///
     /// Returns `void` (not `noreturn`): unlike `do_raise`, the diverging
     /// behavior lives in the IR-emitted error-return, not in this runtime
     /// helper, so it can run, store the value, and let the emitted
     /// `ret_error` perform the unwind.
     pub fn recoverable_raise(error_box: ProtocolBox) void {
-        current_recoverable_raise = error_box;
-        current_recoverable_raise_pending = true;
-
         // Phase 4.a (ERT display / #201): capture the error-return trace HERE,
         // at the raise origin, while the full c→b→a propagation chain is still
-        // live on the stack. If this raise is later rescued, the handler clears
-        // it (`take_recoverable_raise`); if it propagates unrescued to the
-        // top-level abort, the crash report renders it as the `error return
-        // trace:` section. Allocation-free (fixed-capacity `Backtrace`), so it
-        // adds only a frame-pointer walk on the raise path.
+        // live on the stack. If this raise is later rescued, the take discards
+        // it; if it propagates unrescued to the top-level abort, the crash
+        // report renders it as the `error return trace:` section.
+        // Allocation-free (fixed-capacity `Backtrace`), so it adds only a
+        // frame-pointer walk on the raise path.
         //
         // `skip = 1` drops `captureBacktraceInto` (frame 0 of the walk); the
         // `Kernel.recoverable_raise` Zap-plumbing frame just below the user's
@@ -20357,46 +20529,41 @@ pub const Kernel = struct {
         // frame that raised (the `c` in `a→b→c`). Cache the reporter config so
         // the trace can be symbolized later even though capture is here.
         zapCrashReporterInit();
-        current_error_return_trace = Backtrace.capture(1);
-        current_error_return_trace_pending = true;
+        const origin_trace = Backtrace.capture(1);
+        RaiseRecordAccess.stash(error_box, &origin_trace);
     }
 
     /// True iff a `recoverable_raise` has fired in the dynamic extent of the
-    /// current `try` body and has not yet been consumed by a handler. The
-    /// `try` handler's landing pad (the `if` the HIR `try_rescue` lowering
-    /// emits right after the body) tests this to decide whether to run the
-    /// `rescue` arms (a raise occurred) or yield the body's normal value.
+    /// current `try` body and has not yet been consumed by a handler — the
+    /// current process's raise record is pending. The `try` handler's landing
+    /// pad (the `if` the HIR `try_rescue` lowering emits right after the body)
+    /// tests this to decide whether to run the `rescue` arms (a raise
+    /// occurred) or yield the body's normal value.
     pub fn raise_occurred() bool {
-        return current_recoverable_raise_pending;
+        return RaiseRecordAccess.pending();
     }
 
-    /// Read and clear the thread-local raise side-channel. Called from the
-    /// `try` handler's landing pad to recover the `Error` value an enclosed
-    /// `recoverable_raise` stashed, then pattern-match it against the
-    /// `rescue` arms. Clears both the value and the pending flag so a stale
-    /// raise never leaks into a sibling `try` or a subsequent handler.
+    /// Take the pending raise out of the current process's raise record.
+    /// Called from the `try` handler's landing pad to recover the `Error` value
+    /// an enclosed `recoverable_raise` stashed, then pattern-match it against
+    /// the `rescue` arms. Empties the record and discards its origin trace, so
+    /// a rescued raise leaves nothing for a sibling `try` or a later, unrelated
+    /// abort. A take from an empty record is a kernel invariant fault (P0-01
+    /// K2).
     pub fn take_recoverable_raise() ProtocolBox {
-        const box = current_recoverable_raise;
-        current_recoverable_raise = ProtocolBox.none;
-        current_recoverable_raise_pending = false;
-        // Phase 4.a: a rescued raise must NOT leave its error-return trace
-        // behind — a later, unrelated abort would otherwise render this stale
-        // chain. Clear it when the handler consumes the raise.
-        current_error_return_trace_pending = false;
-        current_error_return_trace.len = 0;
-        return box;
+        return RaiseRecordAccess.take();
     }
 
-    /// Read the pending recoverable-raise `Error` value WITHOUT clearing the
-    /// side-channel or the error-return trace (Phase 4.a). Used ONLY by the
-    /// top-level abort terminus (`Kernel.abort_recoverable_raise`): it needs
-    /// the boxed value for the crash header BUT must leave the ERT intact so
-    /// the crash printer can still render the propagation chain captured at the
-    /// raise origin. The process aborts immediately after, so there is no
-    /// stale-trace concern that would require clearing (the rescue path uses
-    /// `take_recoverable_raise`, which DOES clear).
+    /// Read the pending raise's `Error` value WITHOUT emptying the record or
+    /// discarding its origin trace (Phase 4.a). Used ONLY by the top-level
+    /// abort terminus (`Kernel.abort_recoverable_raise`): it needs the boxed
+    /// value for the crash header BUT must leave the trace in place so the
+    /// crash printer can still render the propagation chain captured at the
+    /// raise origin. The image or process ends immediately after (the rescue
+    /// path uses `take_recoverable_raise`, which empties the record). A peek
+    /// at an empty record is a kernel invariant fault.
     pub fn peek_recoverable_raise() ProtocolBox {
-        return current_recoverable_raise;
+        return RaiseRecordAccess.peek();
     }
 
     // Operator primitives backing the generic `pub fn ==`/`!=`/`<`/`>`/
@@ -34912,56 +35079,60 @@ test "double-fault exit code is a documented distinct sentinel" {
     try std.testing.expect(ZAP_DOUBLE_FAULT_EXIT_CODE != 1);
 }
 
+/// Test-only: empty the image raise record so a cell starts (and leaves) it
+/// empty even when an earlier expectation failed mid-cell.
+fn resetImageRaiseRecordForTesting() void {
+    comptime std.debug.assert(builtin.is_test);
+    ImageRaiseRecord.box = ProtocolBox.none;
+    ImageRaiseRecord.is_pending = false;
+    ImageRaiseRecord.trace.len = 0;
+}
+
 test "ERT state machine: recoverable_raise captures a trace at the raise origin" {
-    // Reset the side-channel + ERT thread-locals for a deterministic start.
-    current_recoverable_raise = ProtocolBox.none;
-    current_recoverable_raise_pending = false;
-    current_error_return_trace_pending = false;
-    current_error_return_trace.len = 0;
-    defer {
-        current_recoverable_raise = ProtocolBox.none;
-        current_recoverable_raise_pending = false;
-        current_error_return_trace_pending = false;
-        current_error_return_trace.len = 0;
-    }
+    // Host tests build with the concurrency runtime compiled out, so the
+    // record under test is the image record (P0-01).
+    comptime std.debug.assert(!runtime_concurrency_active);
+    resetImageRaiseRecordForTesting();
+    defer resetImageRaiseRecordForTesting();
 
     // A raise fires: the error box is stashed AND an error-return trace is
     // captured at this (raise-origin) call site.
     Kernel.recoverable_raise(ProtocolBox.none);
-    try std.testing.expect(current_recoverable_raise_pending);
-    try std.testing.expect(current_error_return_trace_pending);
+    try std.testing.expect(Kernel.raise_occurred());
     // The capture must have recorded at least this test frame (allocation-free,
     // fixed-capacity). Stack tracing is enabled in the test build.
     if (std.options.allow_stack_tracing) {
-        try std.testing.expect(current_error_return_trace.len > 0);
+        try std.testing.expect(RaiseRecordAccess.traceView().len > 0);
     }
+    _ = Kernel.take_recoverable_raise();
+    try std.testing.expect(!Kernel.raise_occurred());
 }
 
-test "ERT state machine: a rescued raise (take) clears the trace, peek does not" {
-    current_recoverable_raise = ProtocolBox.none;
-    current_recoverable_raise_pending = false;
-    current_error_return_trace_pending = false;
-    current_error_return_trace.len = 0;
-    defer {
-        current_recoverable_raise = ProtocolBox.none;
-        current_recoverable_raise_pending = false;
-        current_error_return_trace_pending = false;
-        current_error_return_trace.len = 0;
+test "raise transport: the image record releases the origin trace at take; peek leaves it" {
+    // P0-01 R2, runtime half (adapts the Phase 4.a ERT cells to the record).
+    comptime std.debug.assert(!runtime_concurrency_active);
+    resetImageRaiseRecordForTesting();
+    defer resetImageRaiseRecordForTesting();
+
+    var marker: u8 = 0;
+    const raised = ProtocolBox{ .data_ptr = &marker, .vtable = &marker };
+    Kernel.recoverable_raise(raised);
+
+    // PEEK (the abort-terminus path): the record and its trace survive, so the
+    // crash report can still render the propagation chain.
+    const peeked = Kernel.peek_recoverable_raise();
+    try std.testing.expectEqual(raised.data_ptr, peeked.data_ptr);
+    try std.testing.expect(Kernel.raise_occurred());
+    if (std.options.allow_stack_tracing) {
+        try std.testing.expect(RaiseRecordAccess.traceView().len > 0);
     }
 
-    // Raise, then PEEK (the abort-terminus path): the ERT must survive so the
-    // crash report can still render the propagation chain.
-    Kernel.recoverable_raise(ProtocolBox.none);
-    _ = Kernel.peek_recoverable_raise();
-    try std.testing.expect(current_error_return_trace_pending);
-
-    // Raise again, then TAKE (the rescue-landing-pad path): the ERT must be
-    // cleared so a later unrelated abort does not render this stale chain.
-    Kernel.recoverable_raise(ProtocolBox.none);
-    try std.testing.expect(current_error_return_trace_pending);
-    _ = Kernel.take_recoverable_raise();
-    try std.testing.expect(!current_error_return_trace_pending);
-    try std.testing.expectEqual(@as(usize, 0), current_error_return_trace.len);
+    // TAKE (the rescue landing pad): the exact box comes back, and the record
+    // is empty with no trace left for a later, unrelated abort to render.
+    const taken = Kernel.take_recoverable_raise();
+    try std.testing.expectEqual(raised.data_ptr, taken.data_ptr);
+    try std.testing.expect(!Kernel.raise_occurred());
+    try std.testing.expectEqual(@as(usize, 0), RaiseRecordAccess.traceView().len);
 }
 
 test "ERT plumbing-symbol suppression includes recoverable_raise" {

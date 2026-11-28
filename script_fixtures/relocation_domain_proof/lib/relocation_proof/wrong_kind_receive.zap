@@ -14,20 +14,24 @@ covered by the kernel cell K6 and the runtime located-fault renderer test.
 
 pub struct RelocationProof.WrongKindReceive {
   @doc = """
-    Run the case: hand the `list_receiver` child the reply channel, then
-    `send_move` a Blob to it through a `Pid([i64])`-shaped re-typed pid. The
-    child's receive faults, so `S6 receiver finished=` never prints.
+    Run the case: monitor the `list_receiver` child and hand it the reply
+    channel, then `send_move` a Blob to it through a `Pid([i64])`-shaped
+    re-typed pid. The child's receive faults, which ends only the child
+    (a classified fault, P0-01 / CD-05): `S6 receiver finished=` never
+    prints; this process sees the child's `DOWN` with reason
+    `:runtime_error`, and the child's teardown has reclaimed the Blob flight
+    its faulted receive still held, so no blob is left live.
     """
 
   pub fn run() -> u8 {
     receiver = Process.spawn(&RelocationProof.WrongKindReceive.list_receiver/0)
+    _ref = Process.monitor(receiver)
     _channel = Process.send(receiver, Process.self())
     blob = Blob.new("a blob is not a list of integers")
     _sent = Process.send_move((Pid.of(receiver.raw) :: Pid(Blob)), blob)
-    finished = receive Bool {
-      ok -> ok
-    }
-    IO.puts("S6 receiver finished=" <> RelocationProof.Support.bool_text(finished))
+    reason = Process.await_signal()
+    IO.puts("S6 receiver ended reason=" <> Atom.to_string(reason))
+    IO.puts("S6 blobs live after=" <> Integer.to_string(Blob.live_count()))
     0
   }
 

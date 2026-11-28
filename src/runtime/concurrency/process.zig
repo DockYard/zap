@@ -412,6 +412,266 @@ pub const DropListNode = struct {
     destructor: *const fn (node: *DropListNode) void,
 };
 
+// ---------------------------------------------------------------------------
+// The raise record (P0-01)
+//
+// A raised `Error` box crosses an abnormal return — from the raising frame to
+// the frame that catches it (or to the process terminus) — through ONE record
+// per process. The record lives in the PCB, never in thread state: processes
+// multiplex on OS threads and migrate between cores, so a per-thread slot let a
+// second process on the same core observe, take and release a box owned by
+// another process's private heap (threat T5). In the PCB the record follows its
+// process across every yield and migration and starts empty in every
+// incarnation of a recycled record.
+//
+// The record is pending only inside the transport window (between the stash in
+// the raising frame and the take in the catching frame). That window holds no
+// user code, no process-heap allocation and no yield, so two raises can never
+// both be pending: a stash into an occupied record, a take from an empty one,
+// and a take by any process other than the raise origin are kernel invariant
+// faults, never absorbed (a silent overwrite was threat T3).
+// ---------------------------------------------------------------------------
+
+/// The diagnostic of a stash into an occupied record (P0-01 K1).
+pub const raise_record_stash_occupied_panic_message =
+    "kernel invariant: raise record stash into an occupied record — a second raise while one is pending";
+/// The diagnostic of a take from an empty record (P0-01 K2).
+pub const raise_record_take_empty_panic_message =
+    "kernel invariant: raise record take from an empty record — no raise is pending";
+/// The diagnostic of a peek at an empty record.
+pub const raise_record_peek_empty_panic_message =
+    "kernel invariant: raise record peek at an empty record — no raise is pending";
+/// The diagnostic of a take whose origin differs from the stash's (P0-01 R1).
+pub const raise_record_take_foreign_origin_panic_message =
+    "kernel invariant: raise record take by a process other than the raise origin";
+
+/// A raised `Error` value as the runtime passes it: the `ProtocolBox` fat
+/// pointer (`runtime.zig`), layout-identical so it crosses the C ABI by value.
+/// The kernel never dereferences either pointer.
+pub const RaisedBox = extern struct {
+    data_ptr: ?*anyopaque,
+    vtable: ?*const anyopaque,
+
+    /// The absent box (an empty record holds it).
+    pub const none: RaisedBox = .{ .data_ptr = null, .vtable = null };
+};
+
+/// Who raised: the process (pid bits, generation included) and the manager
+/// binding whose heap owns the box. A take must present the same origin.
+pub const RaiseOrigin = struct {
+    pid_bits: u64,
+    manager: ?*anyopaque,
+
+    /// The origin of an empty record.
+    pub const none: RaiseOrigin = .{ .pid_bits = 0, .manager = null };
+
+    fn eql(left: RaiseOrigin, right: RaiseOrigin) bool {
+        return left.pid_bits == right.pid_bits and left.manager == right.manager;
+    }
+};
+
+/// The capacity of a raise's origin trace, in return addresses. Equal to the
+/// runtime's `BACKTRACE_MAX_FRAMES`, whose captured backtrace the stash copies
+/// in; a longer capture is truncated to this many frames.
+pub const raise_trace_capacity: usize = 64;
+
+/// One pooled origin trace: the return addresses captured where a raise was
+/// born, rendered as the `error return trace:` section if the raise reaches a
+/// terminus. Pooled rather than embedded so the ~520 bytes are not carried by
+/// every PCB.
+pub const RaiseTraceBuffer = struct {
+    addresses: [raise_trace_capacity]usize,
+    length: usize,
+    /// Free-list link while the buffer sits in its pool.
+    next_free: ?*RaiseTraceBuffer,
+
+    /// The recorded addresses.
+    pub fn view(buffer: *const RaiseTraceBuffer) []const usize {
+        return buffer.addresses[0..buffer.length];
+    }
+};
+
+/// The kernel pool of origin-trace buffers. Backed by the page allocator (like
+/// the envelope pool), so taking a buffer at stash is not a process-heap
+/// allocation, never ticks a reduction and never yields — the transport
+/// window stays free of both. Bounded: an exhausted pool hands out no buffer,
+/// and that raise simply carries no trace (diagnostics degrade, semantics do
+/// not). Thread-safe: raising processes on every core stash concurrently.
+pub const RaiseTracePool = struct {
+    backing_allocator: std.mem.Allocator,
+    lock: std.atomic.Mutex,
+    free_head: ?*RaiseTraceBuffer,
+    /// Every chunk carved so far, for `deinit`.
+    chunks: std.ArrayList([]RaiseTraceBuffer),
+    created_count: usize,
+    outstanding_count: usize,
+    capacity: usize,
+
+    /// Buffers carved per backing allocation.
+    pub const buffers_per_chunk: usize = 16;
+    /// The default bound on live buffers (about 540 KiB of traces).
+    pub const default_capacity: usize = 1024;
+
+    pub fn init(backing_allocator: std.mem.Allocator, capacity: usize) RaiseTracePool {
+        return .{
+            .backing_allocator = backing_allocator,
+            .lock = .unlocked,
+            .free_head = null,
+            .chunks = .empty,
+            .created_count = 0,
+            .outstanding_count = 0,
+            .capacity = capacity,
+        };
+    }
+
+    /// Free every chunk. Every buffer must have been released (each record is
+    /// discarded at teardown before the pool goes away).
+    pub fn deinit(pool: *RaiseTracePool) void {
+        std.debug.assert(pool.outstanding_count == 0);
+        for (pool.chunks.items) |chunk| pool.backing_allocator.free(chunk);
+        pool.chunks.deinit(pool.backing_allocator);
+        pool.* = undefined;
+    }
+
+    /// A buffer holding a copy of `addresses` (truncated to the capacity), or
+    /// null when the pool is exhausted or cannot grow.
+    pub fn acquireWith(pool: *RaiseTracePool, addresses: []const usize) ?*RaiseTraceBuffer {
+        const buffer = pool.acquire() orelse return null;
+        const length = @min(addresses.len, raise_trace_capacity);
+        @memcpy(buffer.addresses[0..length], addresses[0..length]);
+        buffer.length = length;
+        return buffer;
+    }
+
+    fn acquire(pool: *RaiseTracePool) ?*RaiseTraceBuffer {
+        while (!pool.lock.tryLock()) std.atomic.spinLoopHint();
+        defer pool.lock.unlock();
+        if (pool.free_head == null) pool.grow();
+        const buffer = pool.free_head orelse return null;
+        pool.free_head = buffer.next_free;
+        buffer.next_free = null;
+        pool.outstanding_count += 1;
+        return buffer;
+    }
+
+    /// Carve one more chunk onto the free list, unless the pool is at its
+    /// bound or the backing allocator refuses. Caller holds the lock.
+    fn grow(pool: *RaiseTracePool) void {
+        if (pool.created_count >= pool.capacity) return;
+        const count = @min(buffers_per_chunk, pool.capacity - pool.created_count);
+        pool.chunks.ensureUnusedCapacity(pool.backing_allocator, 1) catch return;
+        const chunk = pool.backing_allocator.alloc(RaiseTraceBuffer, count) catch return;
+        pool.chunks.appendAssumeCapacity(chunk);
+        pool.created_count += count;
+        for (chunk) |*buffer| {
+            buffer.length = 0;
+            buffer.next_free = pool.free_head;
+            pool.free_head = buffer;
+        }
+    }
+
+    /// Return a buffer taken by `acquireWith`.
+    pub fn release(pool: *RaiseTracePool, buffer: *RaiseTraceBuffer) void {
+        while (!pool.lock.tryLock()) std.atomic.spinLoopHint();
+        defer pool.lock.unlock();
+        std.debug.assert(pool.outstanding_count > 0);
+        buffer.length = 0;
+        buffer.next_free = pool.free_head;
+        pool.free_head = buffer;
+        pool.outstanding_count -= 1;
+    }
+
+    /// Buffers currently held by records.
+    pub fn outstandingCount(pool: *RaiseTracePool) usize {
+        while (!pool.lock.tryLock()) std.atomic.spinLoopHint();
+        defer pool.lock.unlock();
+        return pool.outstanding_count;
+    }
+};
+
+/// One process's raise record (see the section comment above).
+pub const RaiseRecord = struct {
+    box: RaisedBox,
+    origin: RaiseOrigin,
+    /// The origin trace, when the stash got a pooled buffer.
+    trace: ?*RaiseTraceBuffer,
+    pending: bool,
+
+    /// The record of a process with no raise in flight.
+    pub const empty: RaiseRecord = .{
+        .box = .none,
+        .origin = .none,
+        .trace = null,
+        .pending = false,
+    };
+
+    /// Record a raise. The record must be empty: a second pending raise is a
+    /// kernel invariant fault, never an overwrite.
+    pub fn stash(record: *RaiseRecord, box: RaisedBox, origin: RaiseOrigin, trace: ?*RaiseTraceBuffer) void {
+        if (record.pending) {
+            @branchHint(.cold);
+            @panic(raise_record_stash_occupied_panic_message);
+        }
+        record.* = .{ .box = box, .origin = origin, .trace = trace, .pending = true };
+    }
+
+    /// Take the pending raise for the catching frame: clear the record, return
+    /// its trace buffer to `trace_pool`, and hand the box over. The record must
+    /// be pending and `origin` must be the stash's.
+    pub fn take(record: *RaiseRecord, origin: RaiseOrigin, trace_pool: ?*RaiseTracePool) RaisedBox {
+        if (!record.pending) {
+            @branchHint(.cold);
+            @panic(raise_record_take_empty_panic_message);
+        }
+        if (!record.origin.eql(origin)) {
+            @branchHint(.cold);
+            @panic(raise_record_take_foreign_origin_panic_message);
+        }
+        const box = record.box;
+        record.discard(trace_pool);
+        return box;
+    }
+
+    /// The pending box, left in place (the unhandled-raise report reads it
+    /// before the record is torn down). The record must be pending.
+    pub fn peek(record: *const RaiseRecord) RaisedBox {
+        if (!record.pending) {
+            @branchHint(.cold);
+            @panic(raise_record_peek_empty_panic_message);
+        }
+        return record.box;
+    }
+
+    /// The pending raise's origin trace; empty when no raise is pending or the
+    /// stash got no buffer.
+    pub fn traceView(record: *const RaiseRecord) []const usize {
+        if (!record.pending) return &.{};
+        const buffer = record.trace orelse return &.{};
+        return buffer.view();
+    }
+
+    /// Empty the record, returning its trace buffer to `trace_pool`. The take
+    /// path and process teardown both end here; a box still held at teardown
+    /// is reclaimed with the process's heap.
+    pub fn discard(record: *RaiseRecord, trace_pool: ?*RaiseTracePool) void {
+        if (record.trace) |buffer| {
+            // A trace buffer only ever comes from a pool, so a record holding
+            // one always has a pool to return it to.
+            trace_pool.?.release(buffer);
+        }
+        record.* = .empty;
+    }
+};
+
+/// The process whose `Process.blocking` operation this thread is running, or
+/// null. Published by the blocking pool thread for the duration of one
+/// blocking phase (`Scheduler.runBlockingPhase`), next to the manager context
+/// it already publishes: on a pool thread no core is running the process, so
+/// this is how kernel lookups of "the current process" (the raise record)
+/// resolve there. Per-thread by construction — each pool thread runs one
+/// blocking phase at a time.
+pub threadlocal var blocking_phase_process: ?*ProcessControlBlock = null;
+
 /// The process control block (plan §3). One per process; owned by the
 /// kernel. Field order groups the scheduler-hot fields (state, budget,
 /// fiber) ahead of exit-path fields.
@@ -572,6 +832,13 @@ pub const ProcessControlBlock = struct {
     /// `recv_from`.
     socket_last_recv_datagram_len: i64,
 
+    /// This process's raise record (P0-01; see `RaiseRecord`). Empty at
+    /// `init`, so every incarnation of a recycled record starts with no raise
+    /// pending; owner-only (the running process, or the blocking pool thread
+    /// running its blocking phase, alone touches it); discarded at teardown,
+    /// which returns its trace buffer to the pool.
+    raise_record: RaiseRecord,
+
     /// Assemble a PCB IN PLACE — at its final address, which the mailbox
     /// pins from this call on (its empty state references its embedded
     /// stub envelope; `register` already required the same pinning) —
@@ -606,6 +873,7 @@ pub const ProcessControlBlock = struct {
         process.socket_last_recv_peer = socket_io.SocketEndpoint.none;
         process.socket_last_recv_truncated = 0;
         process.socket_last_recv_datagram_len = 0;
+        process.raise_record = .empty;
     }
 
     /// Creation seam (Phase 1.4 spawn path): acquire a pid-table slot

@@ -419,6 +419,9 @@ const TeardownTally = struct {
     killed_mailbox_depth_total: usize = 0,
     normal_count: usize = 0,
     normal_mailbox_depth_total: usize = 0,
+    /// Classified-fault teardowns (P0-01). No stress process faults; the
+    /// campaign asserts this stays zero.
+    faulted_count: usize = 0,
 
     fn hook(report_context: ?*anyopaque, report: *const crash_report_module.CrashReport) void {
         const tally: *TeardownTally = @ptrCast(@alignCast(report_context.?));
@@ -431,6 +434,7 @@ const TeardownTally = struct {
                 tally.normal_count += 1;
                 tally.normal_mailbox_depth_total += report.mailbox_depth_at_death;
             },
+            .faulted => tally.faulted_count += 1,
         }
     }
 };
@@ -739,6 +743,7 @@ fn runOneRound(
         consumer_count_per_round + 1, // consumers + controller
         kernel.teardown_tally.normal_count - tally_normal_at_start,
     );
+    try testing.expectEqual(@as(usize, 0), kernel.teardown_tally.faulted_count);
     try testing.expectEqual(@as(usize, 0), kernel.teardown_tally.normal_mailbox_depth_total);
     kernel.teardown_tally.killed_mailbox_depth_total = 0;
 

@@ -11,20 +11,24 @@ located kind fault the `receive` construct raises, before anything is taken.
 
 pub struct RelocationProof.RawReceiveFlight {
   @doc = """
-    Run the case: hand the `raw_receiver` child the reply channel, then
-    `send_move` an 8-byte Blob to it through a `Pid(Blob)`-shaped re-typed pid.
-    The child's raw receive faults, so `S7 receiver finished=` never prints.
+    Run the case: monitor the `raw_receiver` child and hand it the reply
+    channel, then `send_move` an 8-byte Blob to it through a `Pid(Blob)`-shaped
+    re-typed pid. The child's raw receive faults, which ends only the child
+    (a classified fault, P0-01 / CD-05): `S7 receiver finished=` never prints;
+    this process sees the child's `DOWN` with reason `:runtime_error`, and the
+    child's teardown has reclaimed the held Blob flight, so no blob is left
+    live.
     """
 
   pub fn run() -> u8 {
     receiver = Process.spawn(&RelocationProof.RawReceiveFlight.raw_receiver/0)
+    _ref = Process.monitor(receiver)
     _channel = Process.send(receiver, Process.self())
     blob = Blob.new("8 bytes!")
     _sent = Process.send_move((Pid.of(receiver.raw) :: Pid(Blob)), blob)
-    finished = receive Bool {
-      ok -> ok
-    }
-    IO.puts("S7 receiver finished=" <> RelocationProof.Support.bool_text(finished))
+    reason = Process.await_signal()
+    IO.puts("S7 receiver ended reason=" <> Atom.to_string(reason))
+    IO.puts("S7 blobs live after=" <> Integer.to_string(Blob.live_count()))
     0
   }
 

@@ -846,6 +846,15 @@ const RuntimeState = struct {
     /// `zap_proc_runtime_deinit` (its `deinit` releases the registry's
     /// references and asserts zero live blobs).
     blob_domain: concurrency.BlobDomain,
+    /// The kernel pool of raise origin-trace buffers (P0-01): a stash copies
+    /// the raise's captured backtrace into one, the take or the raising
+    /// process's teardown returns it. Page-allocator backed and bounded; no
+    /// allocation until the first traced raise.
+    raise_trace_pool: process_module.RaiseTracePool,
+    /// The exit category of the root joined by the most recent
+    /// `zap_proc_run_until_exit` (`ZapRootExitCategory`), read through
+    /// `zap_proc_root_exit_category` (P0-01 T8).
+    root_exit_category: u8,
     /// The `Socket` allocation domain (Phase S0, `socket_table.zig`): the
     /// FOURTH kernel-owned allocation domain — single-owner, move-only
     /// generational socket handles mapping to `{fd, owner, kind, state}`.
@@ -943,12 +952,15 @@ const SchedulerBackend = union(enum) {
         }
     }
 
-    /// Drive until `root` exits (Erlang halt model).
-    fn runUntilRootExits(backend: *SchedulerBackend, root: concurrency.Pid) void {
-        switch (backend.*) {
+    /// Drive until `root` exits (Erlang halt model). Returns the root's exit
+    /// status, or null when the root was already dead before the run — or,
+    /// for a seeded run, when the scenario deadlocked before the root exited
+    /// (the seed reproduces the deadlock; stragglers are reaped at deinit).
+    fn runUntilRootExits(backend: *SchedulerBackend, root: concurrency.Pid) ?concurrency.ExitStatus {
+        return switch (backend.*) {
             .production_pool => |*pool| pool.runUntilRootExits(root),
-            .seeded_simulator => |simulator| simulator.runUntilRootExits(root) catch {},
-        }
+            .seeded_simulator => |simulator| simulator.runUntilRootExits(root) catch null,
+        };
     }
 
     /// Reap every straggler and tear the backend down (`runtime_deinit`).
@@ -1262,6 +1274,7 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
                 .registry = &runtime_state.registry,
                 .blob_domain = &runtime_state.blob_domain,
                 .observability = &runtime_state.observability_store_refs,
+                .raise_trace_pool = &runtime_state.raise_trace_pool,
             },
         ) catch {
             destroyObservabilityStoresAtInit();
@@ -1297,6 +1310,8 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
                     // P0-12: PCB teardown drains each dying process's
                     // snapshot ledgers into the generation stores.
                     .observability = &runtime_state.observability_store_refs,
+                    // P0-01: teardown returns discarded raise traces here.
+                    .raise_trace_pool = &runtime_state.raise_trace_pool,
                     // P6-J6: the deadlock detector's post-report action
                     // (default: report to stderr once, keep parking).
                     .deadlock_action = readDeadlockAction(),
@@ -1336,6 +1351,7 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
             return ZapProcStatus.out_of_memory;
         };
     }
+    initializeRaiseState();
     runtime_initialized = true;
     return ZapProcStatus.ok;
 }
@@ -1391,6 +1407,7 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
             .registry = &runtime_state.registry,
             .blob_domain = &runtime_state.blob_domain,
             .observability = &runtime_state.observability_store_refs,
+            .raise_trace_pool = &runtime_state.raise_trace_pool,
         },
     ) catch {
         destroyObservabilityStoresAtInit();
@@ -1403,6 +1420,7 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
         return ZapProcStatus.out_of_memory;
     };
     runtime_state.backend = .{ .seeded_simulator = simulator };
+    initializeRaiseState();
     runtime_initialized = true;
     return ZapProcStatus.ok;
 }
@@ -1456,6 +1474,7 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
     options.core_options.registry = &runtime_state.registry;
     options.core_options.blob_domain = &runtime_state.blob_domain;
     options.core_options.observability = &runtime_state.observability_store_refs;
+    options.core_options.raise_trace_pool = &runtime_state.raise_trace_pool;
     runtime_state.backend = .{ .production_pool = undefined };
     concurrency.SchedulerPool.init(
         &runtime_state.backend.production_pool,
@@ -1473,6 +1492,7 @@ fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options)
         runtime_state.pid_table.deinit();
         return ZapProcStatus.out_of_memory;
     };
+    initializeRaiseState();
     runtime_initialized = true;
     return ZapProcStatus.ok;
 }
@@ -1535,6 +1555,9 @@ export fn zap_proc_runtime_deinit() callconv(.c) void {
     runtime_state.envelope_pool.deinit();
     runtime_state.pid_table.deinit();
     runtime_state.ledger.sweep();
+    // Every process's raise record was discarded at its teardown (above),
+    // returning its trace buffer — `deinit` asserts none is outstanding.
+    runtime_state.raise_trace_pool.deinit();
     // Every process's signal sets were drained at its teardown (above), so no
     // signal node is live — `deinit` asserts that and returns the pool's blocks.
     runtime_state.signal_runtime.deinit();
@@ -1591,8 +1614,35 @@ export fn zap_proc_run_until_quiescent() callconv(.c) i32 {
 export fn zap_proc_run_until_exit(target_pid_bits: u64) callconv(.c) i32 {
     if (!runtime_initialized) return ZapProcStatus.not_initialized;
     const target = concurrency.Pid.fromBits(target_pid_bits);
-    runtime_state.backend.runUntilRootExits(target);
+    runtime_state.root_exit_category = if (runtime_state.backend.runUntilRootExits(target)) |status|
+        switch (status.category) {
+            .normal => ZapRootExitCategory.normal,
+            .abnormal => ZapRootExitCategory.abnormal,
+        }
+    else
+        ZapRootExitCategory.unjoined;
     return ZapProcStatus.ok;
+}
+
+/// How the root joined by the most recent `zap_proc_run_until_exit` ended
+/// (`zap_proc_root_exit_category`).
+pub const ZapRootExitCategory = struct {
+    /// The root returned from its entry, or exited with a normal reason.
+    pub const normal: u8 = 0;
+    /// The root ended abnormally: killed, ended by a linked process's
+    /// abnormal exit signal, or self-exited with an abnormal reason.
+    pub const abnormal: u8 = 1;
+    /// No root exit was observed: no join ran yet, or the root was already
+    /// dead when the join began.
+    pub const unjoined: u8 = 2;
+};
+
+/// The exit category of the root joined by the most recent
+/// `zap_proc_run_until_exit` (`ZapRootExitCategory`). P0-01 T8: the
+/// generated bootstrap turns an abnormal root into a non-zero image status,
+/// so a root ended by a signal never reports success. Driver thread only.
+export fn zap_proc_root_exit_category() callconv(.c) u8 {
+    return runtime_state.root_exit_category;
 }
 
 /// The current process's opaque handle — the same value the kernel
@@ -2093,11 +2143,22 @@ export fn zap_proc_receive_park(
     return @ptrCast(envelope);
 }
 
-/// Release an envelope returned by `zap_proc_receive_park`: frees the
-/// payload ledger block (when present) and returns the envelope header
-/// to the shared pool. Exactly-once per received envelope.
-export fn zap_proc_envelope_free(envelope_handle: *anyopaque) callconv(.c) void {
+/// Release an envelope returned by `zap_proc_receive_park` or
+/// `zap_proc_take_correlated`: take it out of the calling process's envelope
+/// custody (P0-01 — it must be the envelope the process holds), free the
+/// payload ledger block (when present) and return the envelope header to
+/// the shared pool. Exactly-once per received envelope.
+export fn zap_proc_envelope_free(process: *anyopaque, envelope_handle: *anyopaque) callconv(.c) void {
     const envelope: *mailbox_module.Envelope = @ptrCast(@alignCast(envelope_handle));
+    contextFromHandle(process).releaseHeldEnvelope(envelope);
+    freeReceivedEnvelope(envelope);
+}
+
+/// Free an envelope this process took off its mailbox: run an untaken moved
+/// payload's reclaim obligation or free its payload ledger block, then return
+/// the header to the pool. Shared by the receiver free above and the mailbox
+/// flush, whose envelopes never leave the kernel (so never enter custody).
+fn freeReceivedEnvelope(envelope: *mailbox_module.Envelope) void {
     if (envelope.fragment.transfer != .copied) {
         // A MOVED payload the receiver did NOT take (a committed region adopt
         // or a taken flight clears the fragment, so this branch sees only
@@ -5237,6 +5298,126 @@ export fn zap_proc_exit_reason(process: *anyopaque, reason_kind: u8, reason_term
     unreachable;
 }
 
+/// End the calling process at a classified fault (P0-01 / CD-05): the
+/// runtime's fault terminus — a failed match, a `panic`, a nil access or a
+/// receive kind/domain fault in a non-root process — has rendered the report
+/// and ends only this process, abnormally, with `reason_term` (the fault's
+/// kind atom). Links and monitors are told exactly once, frames are abandoned
+/// without unwinding, and teardown reclaims everything the process held,
+/// including an envelope a faulted decode still holds. Never returns.
+export fn zap_proc_fault_exit(process: *anyopaque, reason_term: u64) callconv(.c) noreturn {
+    contextFromHandle(process).exitFaulted(reason_term);
+    unreachable;
+}
+
+// ---------------------------------------------------------------------------
+// The raise record transport (P0-01; `process.zig` `RaiseRecord`)
+//
+// The runtime's raise functions (`runtime.zig`) reach the CURRENT process's
+// raise record only through these intrinsics, which resolve it here
+// (`currentRaiseRecord`) — never through thread state. No process handle is
+// passed: on a blocking pool thread the running blocking operation's process
+// is not a core's current process, and the record must still resolve.
+// ---------------------------------------------------------------------------
+
+/// A raised `Error` box across the C ABI (`runtime.zig` passes and receives
+/// its layout-identical `ProtocolBox`).
+pub const ZapRaisedBox = process_module.RaisedBox;
+
+/// The diagnostic of a raise-transport call with no current process.
+pub const raise_transport_outside_process_panic_message =
+    "kernel invariant: raise transport outside a process (no running process and no blocking phase on this thread)";
+
+/// The raise record of the process this thread is running, and that
+/// process's identity as a raise origin.
+const CurrentRaiseRecord = struct {
+    record: *process_module.RaiseRecord,
+    origin: process_module.RaiseOrigin,
+};
+
+/// Resolve the current process's raise record: the process this core is
+/// running a quantum for, else the process whose blocking operation this
+/// pool thread is running (`blocking_phase_process`), else null.
+fn currentRaiseRecord() ?CurrentRaiseRecord {
+    if (!runtime_initialized) return null;
+    const pcb: *process_module.ProcessControlBlock = blk: {
+        if (concurrency.Scheduler.currentThreadScheduler()) |core| {
+            if (core.currentProcessContext()) |context| break :blk &context.record.pcb;
+        }
+        break :blk process_module.blocking_phase_process orelse return null;
+    };
+    return .{
+        .record = &pcb.raise_record,
+        .origin = .{ .pid_bits = pcb.pid.toBits(), .manager = pcb.manager.manager_state },
+    };
+}
+
+/// `currentRaiseRecord`, where a missing current process is a kernel
+/// invariant fault (every raise runs inside a process).
+fn requireCurrentRaiseRecord() CurrentRaiseRecord {
+    return currentRaiseRecord() orelse @panic(raise_transport_outside_process_panic_message);
+}
+
+/// Bring the runtime's raise state up for a fresh runtime cycle: an empty
+/// trace pool and no root exit observed yet.
+fn initializeRaiseState() void {
+    runtime_state.raise_trace_pool = process_module.RaiseTracePool.init(
+        std.heap.page_allocator,
+        process_module.RaiseTracePool.default_capacity,
+    );
+    runtime_state.root_exit_category = ZapRootExitCategory.unjoined;
+}
+
+/// Stash a raise into the current process's record: the raised box, and the
+/// origin trace (`trace_len` return addresses captured at the raise site,
+/// copied into a pooled buffer; no buffer when the pool is exhausted). The
+/// record must be empty (a second pending raise is a kernel invariant fault).
+export fn zap_proc_raise_stash(
+    box_data: ?*anyopaque,
+    box_vtable: ?*const anyopaque,
+    trace_addresses: ?[*]const usize,
+    trace_len: usize,
+) callconv(.c) void {
+    const current = requireCurrentRaiseRecord();
+    const trace = if (trace_addresses) |addresses|
+        runtime_state.raise_trace_pool.acquireWith(addresses[0..trace_len])
+    else
+        null;
+    current.record.stash(.{ .data_ptr = box_data, .vtable = box_vtable }, current.origin, trace);
+}
+
+/// Take the current process's pending raise for the catching frame: the
+/// record is cleared and its trace buffer returned; the box is handed over.
+/// The record must be pending and stashed by this process.
+export fn zap_proc_raise_take() callconv(.c) ZapRaisedBox {
+    const current = requireCurrentRaiseRecord();
+    return current.record.take(current.origin, &runtime_state.raise_trace_pool);
+}
+
+/// Whether the current process has a raise pending.
+export fn zap_proc_raise_pending() callconv(.c) bool {
+    return requireCurrentRaiseRecord().record.pending;
+}
+
+/// The current process's pending box, left in place for the unhandled-raise
+/// report. The record must be pending.
+export fn zap_proc_raise_peek() callconv(.c) ZapRaisedBox {
+    return requireCurrentRaiseRecord().record.peek();
+}
+
+/// The current process's pending origin trace: writes the address array to
+/// `out_addresses` and returns its length. Total — 0 (and null) when no raise
+/// is pending, the raise carries no trace, or no process is current — because
+/// the crash renderer calls it on every report path.
+export fn zap_proc_raise_trace(out_addresses: *?[*]const usize) callconv(.c) usize {
+    out_addresses.* = null;
+    const current = currentRaiseRecord() orelse return 0;
+    const view = current.record.traceView();
+    if (view.len == 0) return 0;
+    out_addresses.* = view.ptr;
+    return view.len;
+}
+
 /// Blocking receive of the next SIGNAL message (raw J1 surface): extracts the
 /// oldest exit/`DOWN` envelope — ordinary user messages are SKIPPED and stay
 /// queued, in order, for the steady-state receive (P5-R1) — caches its fields,
@@ -5298,7 +5479,7 @@ export fn zap_proc_mailbox_flush(process: *anyopaque) callconv(.c) u64 {
     const context = contextFromHandle(process);
     var discarded: u64 = 0;
     while (context.flushMailboxPop()) |envelope| {
-        zap_proc_envelope_free(@ptrCast(envelope));
+        freeReceivedEnvelope(envelope);
         discarded += 1;
     }
     return discarded;
@@ -6176,7 +6357,7 @@ fn handoffAdoptReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callcon
     const adopted = zap_socket_adopt(process, moved_root);
     probe.receiver_adopted_bits = adopted;
     probe.receiver_is_live = zap_socket_is_live(process, adopted);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     _ = zap_socket_close(process, adopted);
     probe.receiver_ran = true;
 }
@@ -6221,7 +6402,7 @@ fn handoffDrainReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callcon
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
 }
 
 /// Sender for the teardown-drain window: send a plain marker FIRST (pairwise
@@ -6739,7 +6920,7 @@ fn smokeReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) v
         probe.received_payload_matches =
             std.mem.eql(u8, pointer[0..payload_len], RoundTripProbe.payload);
     }
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.receiver_finished = true;
     // Returning is the normal-exit path.
 }
@@ -7089,7 +7270,7 @@ fn seededConsumerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) 
         const bytes = payload_pointer.?[0..payload_len];
         const producer_index = bytes[0];
         const sequence = bytes[1];
-        zap_proc_envelope_free(envelope);
+        zap_proc_envelope_free(process, envelope);
         probe.arrival_order[probe.received] = producer_index;
         if (sequence != probe.per_producer_next[producer_index]) probe.pairwise_fifo_violation = true;
         probe.per_producer_next[producer_index] += 1;
@@ -7156,7 +7337,7 @@ fn ambientRootEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) voi
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     probe.received_payload_len = payload_len;
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     // The park suspended and resumed the fiber: the ambient handle must
     // still resolve to this process's own context.
     probe.current_matched_after_park = zap_proc_current() == process;
@@ -7687,7 +7868,7 @@ fn movedTeardownReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callco
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
 }
 
 fn movedTeardownSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
@@ -7744,7 +7925,7 @@ fn movedAdoptReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(
     // Take ownership of the moved graph (clears the fragment), then free the
     // envelope header — which must NOT invoke the reclaim.
     probe.taken_root = zap_proc_envelope_take_flight(envelope);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
 }
 
 fn movedAdoptSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
@@ -7851,7 +8032,7 @@ fn oneShotReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c)
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     // Exit after ONE receive: a second pending message stays in the
     // mailbox and is dead-lettered by teardown.
 }
@@ -7940,7 +8121,7 @@ fn deadLetterReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.received = true;
     // The message matched no arm: dead-letter it (telemetry) and terminate
     // THIS process — the scheduler and any other process survive.
@@ -8052,14 +8233,14 @@ fn blobShareReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.
     std.debug.assert(payload_len == @sizeOf(u64));
     var sender_bits: u64 = undefined;
     @memcpy(std.mem.asBytes(&sender_bits), payload_pointer.?[0..@sizeOf(u64)]);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
 
     // (2) The blob envelope: adopt the flight reference as our own.
     envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     const moved_root = zap_proc_envelope_take_flight(envelope).?;
     const handle_bits = zap_blob_adopt(process, moved_root);
     std.debug.assert(handle_bits != 0);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
 
     // (3) Wait for the sender to be FULLY dead (its teardown drains its
     // blob ledger BEFORE exit signals propagate — scheduler.zig steps 4b
@@ -8466,14 +8647,14 @@ fn stringSendReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(
     std.debug.assert(payload_len == @sizeOf(u64));
     var sender_bits: u64 = undefined;
     @memcpy(std.mem.asBytes(&sender_bits), payload_pointer.?[0..@sizeOf(u64)]);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
 
     // (2) The string envelope: adopt the flight reference; the received
     // string is the payload view itself — zero bytes copied.
     envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     const moved_root = zap_proc_envelope_take_flight(envelope).?;
     std.debug.assert(zap_blob_adopt(process, moved_root) != 0);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     const received: []const u8 = moved_root[0..payload_len];
 
     // (3) Wait for the sender to be FULLY dead.
@@ -8810,7 +8991,7 @@ fn hibernateMarkerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c)
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     for (0..64) |_| zap_proc_yield_check(process);
 }
 
@@ -8850,7 +9031,7 @@ fn hibernateEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void 
     if (payload_pointer) |pointer| {
         probe.payload_matches = std.mem.eql(u8, pointer[0..payload_len], HibernateProbe.payload);
     }
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
 
     // Recommit-by-fault integrity: the same deep excursion after the shrink
     // must work and compute the same checksum.
@@ -9229,7 +9410,7 @@ fn relocationFirstEnvelopeReceiverEntry(process: *anyopaque, argument: ?*anyopaq
     probe.first_envelope_was_marker = !is_region and payload_len == relocation_marker_payload.len and
         std.mem.eql(u8, payload_pointer.?[0..payload_len], relocation_marker_payload);
     if (is_region) relocationBeginAndCommitRegion(process, envelope, probe);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.receiver_finished = true;
 }
 
@@ -9385,7 +9566,7 @@ fn relocationRegionTakeReceiverEntry(process: *anyopaque, argument: ?*anyopaque)
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     relocationBeginAndCommitRegion(process, envelope, probe);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.receiver_finished = true;
 }
 
@@ -9433,8 +9614,11 @@ fn relocationForeignWitnessReceiverEntry(process: *anyopaque, argument: ?*anyopa
             .reclaim = RelocationCoreDomainB.countingFreeDetachedRegion,
         } },
     };
+    // The forged envelope stands in for a received one, so it enters this
+    // process's envelope custody exactly as a receive's pop puts it there.
+    context.holdEnvelope(envelope);
     relocationBeginAndCommitRegion(process, @ptrCast(envelope), probe);
-    zap_proc_envelope_free(@ptrCast(envelope));
+    zap_proc_envelope_free(process, @ptrCast(envelope));
     probe.receiver_finished = true;
 }
 
@@ -9472,7 +9656,7 @@ fn relocationMarkerOnlyReceiverEntry(process: *anyopaque, argument: ?*anyopaque)
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     probe.first_envelope_was_marker = payload_pointer != null and payload_len == relocation_marker_payload.len and
         std.mem.eql(u8, payload_pointer.?[0..payload_len], relocation_marker_payload);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.receiver_finished = true;
 }
 
@@ -9697,7 +9881,7 @@ fn relocationFreeWithoutAdoptReceiverEntry(process: *anyopaque, argument: ?*anyo
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     probe.first_envelope_was_marker = false;
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.receiver_finished = true;
 }
 
@@ -9746,7 +9930,7 @@ fn relocationFlightTakeReceiverEntry(process: *anyopaque, argument: ?*anyopaque)
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     probe.taken_root = zap_proc_envelope_take_flight(envelope);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.receiver_finished = true;
 }
 
@@ -9878,7 +10062,7 @@ fn sinkForwardingSinkEntry(process: *anyopaque, argument: ?*anyopaque) callconv(
         var payload_pointer: ?[*]const u8 = null;
         var payload_len: usize = 0;
         const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-        defer zap_proc_envelope_free(envelope);
+        defer zap_proc_envelope_free(process, envelope);
         if (payload_len != @sizeOf(u64) + @sizeOf(u32)) break;
         if (probe.forwarded_count < probe.forwarded_targets.len) {
             probe.forwarded_targets[probe.forwarded_count] = std.mem.readInt(u64, payload_pointer.?[0..8], .little);
@@ -9900,7 +10084,7 @@ fn sinkForwardingSenderEntry(process: *anyopaque, argument: ?*anyopaque) callcon
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     var sink_bits: u64 = 0;
     @memcpy(std.mem.asBytes(&sink_bits), payload_pointer.?[0..@sizeOf(u64)]);
-    zap_proc_envelope_free(envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.region_status = zap_proc_send_region(
         process,
         probe.dead_target_bits,
@@ -9986,16 +10170,6 @@ var raise_cell_box_a_vtable: u8 = 0xA2;
 var raise_cell_box_b_data: u8 = 0xB1;
 var raise_cell_box_b_vtable: u8 = 0xB2;
 
-/// Free a test-received envelope. CP2 makes the free release the holding
-/// process's envelope custody, so the free names the holder.
-fn raiseCellFreeEnvelope(process: *anyopaque, envelope: *anyopaque) void {
-    if (comptime @typeInfo(@TypeOf(zap_proc_envelope_free)).@"fn".params.len == 2) {
-        zap_proc_envelope_free(process, envelope);
-    } else {
-        zap_proc_envelope_free(envelope);
-    }
-}
-
 // -- K3: independence across a yield on one core ------------------------------
 
 const RaiseIndependenceProbe = struct {
@@ -10022,7 +10196,7 @@ fn raiseIndependenceFirstEntry(process: *anyopaque, argument: ?*anyopaque) callc
     probe.first_pending_after_resume = abi_self.zap_proc_raise_pending();
     probe.first_taken_data = abi_self.zap_proc_raise_take().data_ptr;
     probe.first_pending_after_take = abi_self.zap_proc_raise_pending();
-    raiseCellFreeEnvelope(process, envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.first_finished = true;
 }
 
@@ -10031,7 +10205,7 @@ fn raiseIndependenceSecondEntry(process: *anyopaque, argument: ?*anyopaque) call
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    raiseCellFreeEnvelope(process, envelope);
+    zap_proc_envelope_free(process, envelope);
     // The first process is parked with ITS raise pending; this process's
     // record must be empty.
     probe.second_pending_on_entry = abi_self.zap_proc_raise_pending();
@@ -10311,7 +10485,7 @@ fn heldEnvelopeKillerEntry(process: *anyopaque, argument: ?*anyopaque) callconv(
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    raiseCellFreeEnvelope(process, envelope);
+    zap_proc_envelope_free(process, envelope);
     _ = zap_proc_kill(process, probe.receiver_pid_bits);
 }
 
@@ -10423,7 +10597,7 @@ fn faultingChildEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) v
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    raiseCellFreeEnvelope(process, envelope);
+    zap_proc_envelope_free(process, envelope);
     abi_self.zap_proc_fault_exit(process, raise_cell_fault_reason_term);
 }
 
@@ -10432,7 +10606,7 @@ fn faultSiblingEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) vo
     var payload_pointer: ?[*]const u8 = null;
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
-    raiseCellFreeEnvelope(process, envelope);
+    zap_proc_envelope_free(process, envelope);
     const pong: []const u8 = "pong";
     std.debug.assert(zap_proc_send(process, probe.watcher_pid_bits, pong.ptr, pong.len) == ZapProcStatus.ok);
 }
@@ -10462,7 +10636,7 @@ fn faultWatcherEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) vo
     var payload_len: usize = 0;
     const envelope = zap_proc_receive_park(process, &payload_pointer, &payload_len);
     probe.sibling_reply_len = payload_len;
-    raiseCellFreeEnvelope(process, envelope);
+    zap_proc_envelope_free(process, envelope);
     probe.finished = true;
 }
 
@@ -10484,7 +10658,7 @@ fn expectFaultedProcessExitsAbnormallyAlone() !void {
     try testing.expectEqual(ZapProcSignalWaitOutcome.timed_out, probe.extra_signal_outcome);
     try testing.expectEqual(@as(usize, 4), probe.sibling_reply_len);
     // The teardown classified the exit as a fault, not a kill.
-    try testing.expectEqual(@as(u64, 1), runtime_state.backend.production_pool.faultedExitCount());
+    try testing.expectEqual(@as(u64, 1), runtime_state.backend.production_pool.statistics().faulted_exit_total);
 }
 
 test "teardown: a faulted process exits abnormally; links and monitors fire once; siblings run" {

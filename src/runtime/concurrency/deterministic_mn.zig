@@ -88,6 +88,7 @@ const pid_table_module = @import("pid_table.zig");
 const envelope_pool_module = @import("envelope_pool.zig");
 const mailbox_module = @import("mailbox.zig");
 const process_module = @import("process.zig");
+const signal_module = @import("signal.zig");
 const timing_wheel_module = @import("timing_wheel.zig");
 const deterministic_module = @import("deterministic.zig");
 
@@ -342,6 +343,9 @@ pub const MnSimulator = struct {
     live_count: i64,
     /// Root process pid bits in root-exit mode (0 ⇒ quiescent mode).
     root_target_bits: u64,
+    /// The root's exit status, recorded by `onProcessExitHook` when the root
+    /// completes teardown in root-exit mode; null until then (P0-01 T8).
+    root_exit_status: ?signal_module.ExitStatus,
 
     /// Construction options.
     pub const Options = struct {
@@ -381,6 +385,9 @@ pub const MnSimulator = struct {
         /// (observability-free scenarios). The ABI's seeded backend passes
         /// the runtime's pair so PCB teardown drains snapshot ledgers.
         observability: ?*@import("observability.zig").Stores = null,
+        /// Forwarded to every core's `Scheduler.Options.raise_trace_pool`
+        /// (P0-01: teardown returns a discarded raise record's trace there).
+        raise_trace_pool: ?*process_module.RaiseTracePool = null,
     };
 
     /// Build a seeded M:N simulator for `seed` over a BORROWED pid table and
@@ -407,6 +414,7 @@ pub const MnSimulator = struct {
         simulator.process_managers = .empty;
         simulator.live_count = 0;
         simulator.root_target_bits = 0;
+        simulator.root_exit_status = null;
 
         simulator.core_taps = try allocator.alloc(CoreTraceTap, options.core_count);
         errdefer allocator.free(simulator.core_taps);
@@ -459,6 +467,7 @@ pub const MnSimulator = struct {
                 .registry = options.registry,
                 .blob_domain = options.blob_domain,
                 .observability = options.observability,
+                .raise_trace_pool = options.raise_trace_pool,
             });
         }
         return simulator;
@@ -532,10 +541,13 @@ pub const MnSimulator = struct {
     /// Drive the simulation until process `root` exits (Erlang halt model), then
     /// reap any stragglers. The multi-scheduler analogue of
     /// `Scheduler.runUntilProcessExits`; the ABI seeded backend drives this.
-    pub fn runUntilRootExits(simulator: *MnSimulator, root: Pid) scheduler_module.RunError!void {
+    /// Returns the root's exit status — null when the root was already dead.
+    pub fn runUntilRootExits(simulator: *MnSimulator, root: Pid) scheduler_module.RunError!?signal_module.ExitStatus {
         simulator.root_target_bits = root.toBits();
+        simulator.root_exit_status = null;
         defer simulator.root_target_bits = 0;
-        return simulator.drive(.{ .until_root = root });
+        try simulator.drive(.{ .until_root = root });
+        return simulator.root_exit_status;
     }
 
     const RunMode = union(enum) {
@@ -783,12 +795,13 @@ pub const MnSimulator = struct {
         _ = context;
     }
 
-    fn onProcessExitHook(context: ?*anyopaque, exited_pid_bits: u64) void {
-        // Root-exit termination is polled by the driver via the pid table
-        // (`until_root`), so this hook needs no state; kept for the `PoolHooks`
-        // contract (a standalone `Scheduler` requires the full seam).
-        _ = context;
-        _ = exited_pid_bits;
+    fn onProcessExitHook(context: ?*anyopaque, exited_pid_bits: u64, status: signal_module.ExitStatus) void {
+        // Root-exit TERMINATION is polled by the driver via the pid table
+        // (`until_root`); the hook only records the root's exit status for it.
+        const simulator: *MnSimulator = @ptrCast(@alignCast(context.?));
+        if (simulator.root_target_bits != 0 and exited_pid_bits == simulator.root_target_bits) {
+            simulator.root_exit_status = status;
+        }
     }
 };
 

@@ -347,6 +347,12 @@ pub const ExitReason = enum {
     /// The process was killed (`Scheduler.kill` / shutdown) — the Phase 1
     /// simulation of crash teardown from a non-cooperative point.
     killed,
+    /// The process ended itself at a classified fault (P0-01 / CD-05): a
+    /// failed match, a `panic`, a nil access or a receive kind/domain fault
+    /// reached in a non-root process (`ProcessContext.exitFaulted`). The
+    /// process exits abnormally with the fault's kind as its reason; nothing
+    /// else in the program is affected.
+    faulted,
 };
 
 /// One scheduler event for the trace seam (plan 1.5 trace recording).
@@ -381,6 +387,8 @@ pub const TraceEvent = struct {
         exit,
         /// A process was killed (teardown complete).
         kill,
+        /// A process ended at a classified fault (teardown complete).
+        fault,
     };
 };
 
@@ -648,6 +656,16 @@ pub const RegionSendOutcome = enum {
 // delivery matches it. These diagnostics are `pub` so the expect-panic guard
 // tests (`panic_guards.zig`) assert the exact messages.
 // ---------------------------------------------------------------------------
+
+/// Diagnostic for a receive that would put a second envelope in a process's
+/// custody (P0-01; `ProcessContext.holdEnvelope`).
+pub const envelope_custody_occupied_panic_message =
+    "kernel invariant: a process received an envelope while already holding one outside its mailbox";
+
+/// Diagnostic for an envelope free by a process that does not hold that
+/// envelope (P0-01; `ProcessContext.releaseHeldEnvelope`).
+pub const envelope_custody_foreign_free_panic_message =
+    "kernel invariant: a process freed an envelope it does not hold";
 
 /// Diagnostic for an exit/`DOWN` payload-block allocation failure inside
 /// `pushSignalMessage` (the payload seam returned null).
@@ -920,15 +938,30 @@ pub const ProcessRecord = struct {
     last_signal: signal_module.SignalPayload,
     /// Kind of the cached `last_signal` (`.none` before the first consumed).
     last_signal_kind: signal_module.SignalKind,
-    /// The correlated user REPLY stashed by a `.reply_ready`
-    /// `awaitCorrelated`, held for the immediately-following typed decode
-    /// (`takeCorrelatedStash` — the two-call `zap_proc_receive_correlated`
-    /// → `zap_proc_take_correlated` ABI protocol, P5-J4). Owner-only.
-    /// Per-PROCESS (never thread-local): a safepoint yield between the two
-    /// ABI calls may interleave another process on this OS thread, and its
-    /// own correlated receive must not clobber this one's stash. Freed at
-    /// teardown if the process dies between the two calls.
-    pending_correlated_envelope: ?*mailbox_module.Envelope,
+    /// Envelope custody (P0-01; ABI §10.7 duty): the ONE envelope this process
+    /// holds outside its mailbox, or null. An envelope enters custody the
+    /// moment it leaves the mailbox for Zap code — a user receive's pop
+    /// (`holdEnvelope` in `receiveUser`), or the correlated REPLY a
+    /// `.reply_ready` `awaitCorrelated` extracts for the following typed
+    /// decode (the two-call `zap_proc_receive_correlated` →
+    /// `zap_proc_take_correlated` protocol, P5-J4) — and leaves it only when
+    /// the holder frees it (`releaseHeldEnvelope`, behind
+    /// `zap_proc_envelope_free`). Teardown reclaims whatever the slot still
+    /// holds: a process that dies mid-decode — a classified fault, a self-exit,
+    /// or a kill observed at a walker allocation safepoint, none of which runs
+    /// the decode's `defer` free — leaks neither the envelope nor its payload
+    /// (a region through its witness, a flight through its hook, a signal
+    /// payload through the seam). Owner-only; per-PROCESS (never thread-local:
+    /// a yield inside a decode may interleave another process on this thread).
+    held_envelope: ?*mailbox_module.Envelope,
+    /// Whether `held_envelope` is a correlated reply that `awaitCorrelated`
+    /// extracted and `takeCorrelatedStash` has not yet handed to its decode
+    /// (the two-call protocol's pairing check). Owner-only; reset at spawn.
+    held_reply_awaiting_take: bool,
+    /// Whether this incarnation is ending at a classified fault
+    /// (`ProcessContext.exitFaulted`): teardown then classifies the exit as
+    /// `ExitReason.faulted` instead of `killed`. Owner-only; reset at spawn.
+    exit_faulted: bool,
     /// The cross-thread wake handshake state (P4-J1; see `ParkState`). A
     /// spawned process is `.running`; the scheduler suspending it publishes
     /// `.parked`; the unique `.parked → .running` CAS winner (a producer that
@@ -1382,9 +1415,14 @@ pub const ProcessContext = struct {
     /// it). The head-is-a-user-message common case extracts the head exactly
     /// as `pop` delivers it. If the process is killed while waiting, the
     /// suspension never returns.
+    /// The popped envelope enters this process's custody (`holdEnvelope`)
+    /// until Zap code frees it (`releaseHeldEnvelope`).
     pub fn receiveUser(context: *ProcessContext) *mailbox_module.Envelope {
         switch (context.receiveCorrelated(0, .user_any, null)) {
-            .matched => |envelope| return envelope,
+            .matched => |envelope| {
+                context.holdEnvelope(envelope);
+                return envelope;
+            },
             .timed_out => unreachable, // no deadline was armed
         }
     }
@@ -1707,10 +1745,10 @@ pub const ProcessContext = struct {
 
     /// The `call`/`Task.await` wait (the ABI surface behind
     /// `zap_proc_receive_correlated`): block for the message correlated
-    /// with `ref`, then classify it. A user REPLY is stashed on the record
-    /// for the immediately-following typed decode
-    /// (`takeCorrelatedStash` ← `zap_proc_take_correlated`); the monitor
-    /// `DOWN` is consumed here — its fields cached exactly like
+    /// with `ref`, then classify it. A user REPLY enters this process's
+    /// envelope custody, marked as awaiting the immediately-following typed
+    /// decode (`takeCorrelatedStash` ← `zap_proc_take_correlated`); the
+    /// monitor `DOWN` is consumed here — its fields cached exactly like
     /// `awaitSignal` (read via `lastSignal*`/`lastSignalReason`), its
     /// payload and envelope freed.
     pub fn awaitCorrelated(
@@ -1729,21 +1767,45 @@ pub const ProcessContext = struct {
                     context.scheduler.freeSignalEnvelope(envelope);
                     return .down_consumed;
                 }
-                std.debug.assert(context.record.pending_correlated_envelope == null);
-                context.record.pending_correlated_envelope = envelope;
+                context.holdEnvelope(envelope);
+                context.record.held_reply_awaiting_take = true;
                 return .reply_ready;
             },
         }
     }
 
-    /// Take the reply envelope stashed by the last `.reply_ready`
-    /// `awaitCorrelated`. Aborts on a protocol violation (no stash) —
-    /// the internal call/await machinery always pairs the two.
+    /// Hand over the reply envelope held by the last `.reply_ready`
+    /// `awaitCorrelated` for its typed decode. It stays in custody until the
+    /// decode frees it. Aborts on a protocol violation (no reply awaiting the
+    /// take) — the internal call/await machinery always pairs the two.
     pub fn takeCorrelatedStash(context: *ProcessContext) *mailbox_module.Envelope {
-        const envelope = context.record.pending_correlated_envelope orelse
+        if (!context.record.held_reply_awaiting_take) {
             @panic("takeCorrelatedStash: no correlated reply is pending (kernel protocol violation)");
-        context.record.pending_correlated_envelope = null;
-        return envelope;
+        }
+        context.record.held_reply_awaiting_take = false;
+        return context.record.held_envelope.?;
+    }
+
+    /// Put `envelope`, just taken off this process's mailbox for Zap code, in
+    /// the process's envelope custody (`ProcessRecord.held_envelope`). A
+    /// process holds at most one: Zap code frees each received envelope
+    /// before its next receive, so an occupied slot is a kernel bug.
+    pub fn holdEnvelope(context: *ProcessContext, envelope: *mailbox_module.Envelope) void {
+        if (context.record.held_envelope != null) {
+            @branchHint(.cold);
+            @panic(envelope_custody_occupied_panic_message);
+        }
+        context.record.held_envelope = envelope;
+    }
+
+    /// Release `envelope` from this process's custody before it is freed: it
+    /// must be exactly the envelope the process holds.
+    pub fn releaseHeldEnvelope(context: *ProcessContext, envelope: *mailbox_module.Envelope) void {
+        if (context.record.held_envelope != envelope or context.record.held_reply_awaiting_take) {
+            @branchHint(.cold);
+            @panic(envelope_custody_foreign_free_panic_message);
+        }
+        context.record.held_envelope = null;
     }
 
     /// The reason term of the most recently cached signal (`awaitSignal`
@@ -2126,6 +2188,20 @@ pub const ProcessContext = struct {
         context.yieldNow();
     }
 
+    /// End this process at a classified fault (P0-01 / CD-05): the runtime's
+    /// fault terminus has rendered the report and calls this instead of ending
+    /// the image. The process exits abnormally with `reason_term` (the fault's
+    /// kind atom) through the same yield-then-teardown path as `exitSelf`, so
+    /// links and monitors are told exactly once, its frames are abandoned
+    /// without unwinding, and teardown reclaims everything it held (its heap,
+    /// mailbox, sockets, blob and snapshot ledgers, and the envelope a faulted
+    /// decode still holds). Teardown classifies the exit as
+    /// `ExitReason.faulted`. The yield never returns.
+    pub fn exitFaulted(context: *ProcessContext, reason_term: u64) void {
+        context.record.exit_faulted = true;
+        context.exitSelf(.abnormal, reason_term);
+    }
+
     /// Whether this process traps exits.
     pub fn trapsExits(context: *const ProcessContext) bool {
         return context.record.pcb.signal_state.trapsExits();
@@ -2498,10 +2574,12 @@ pub const PoolHooks = struct {
     /// idle (parked) worker so it can steal and run the surplus (netpoller
     /// wakeup; research.md §6.1). At most one wake per admission.
     notifyWork: *const fn (context: ?*anyopaque) void,
-    /// A process completed teardown (its raw pid bits) — the pool checks whether
-    /// it was the root process and, if so, signals every core to stop (Erlang
-    /// halt model: the program's lifetime is the root's lifetime).
-    onProcessExit: *const fn (context: ?*anyopaque, exited_pid_bits: u64) void,
+    /// A process completed teardown (its raw pid bits and exit status) — the
+    /// pool checks whether it was the root process and, if so, records the
+    /// root's exit status (so an abnormally ended root yields a non-zero image
+    /// status — P0-01 T8) and signals every core to stop (Erlang halt model:
+    /// the program's lifetime is the root's lifetime).
+    onProcessExit: *const fn (context: ?*anyopaque, exited_pid_bits: u64, status: signal_module.ExitStatus) void,
 };
 
 /// The blocking / dirty-scheduler handoff seam (P4-J3, research.md §6.1
@@ -2684,6 +2762,8 @@ pub const Scheduler = struct {
     normal_exit_total: u64,
     /// Kill teardowns (scheduler-thread only).
     kill_total: u64,
+    /// Classified-fault teardowns (P0-01 / CD-05; scheduler-thread only).
+    faulted_exit_total: u64,
     /// Quanta executed (process switch-ins; scheduler-thread only —
     /// plan item 1.6 "quanta executed").
     quantum_total: u64,
@@ -2849,6 +2929,11 @@ pub const Scheduler = struct {
         /// a standalone scheduler with no blob usage (its processes' ledgers
         /// are empty, asserted at teardown).
         blob_domain: ?*blob_module.BlobDomain = null,
+        /// The kernel pool of raise origin-trace buffers (P0-01), into which
+        /// teardown returns a discarded raise record's trace. Null for a
+        /// scheduler whose processes never raise through the runtime (kernel
+        /// unit tests); a record only ever holds a buffer taken from it.
+        raise_trace_pool: ?*process_module.RaiseTracePool = null,
         /// The runtime-global observability generation stores (P0-12,
         /// `observability.zig`): the immutable-snapshot pair behind
         /// `RuntimeInfo`. Shared across every core exactly like the blob
@@ -2906,6 +2991,8 @@ pub const Scheduler = struct {
         normal_exit_total: u64,
         /// Kill teardowns.
         kill_total: u64,
+        /// Classified-fault teardowns (P0-01 / CD-05).
+        faulted_exit_total: u64,
         /// Quanta executed (process switch-ins).
         quantum_total: u64,
         /// Mailbox messages routed to the dead-letter path for matching no
@@ -2972,6 +3059,7 @@ pub const Scheduler = struct {
             .spawn_total = 0,
             .normal_exit_total = 0,
             .kill_total = 0,
+            .faulted_exit_total = 0,
             .quantum_total = 0,
             .unexpected_message_total = 0,
             .blocking_offload_total = 0,
@@ -3044,7 +3132,9 @@ pub const Scheduler = struct {
         record.pending_kill.store(false, .monotonic);
         record.last_signal = .{};
         record.last_signal_kind = .none;
-        record.pending_correlated_envelope = null;
+        record.held_envelope = null;
+        record.held_reply_awaiting_take = false;
+        record.exit_faulted = false;
         // Preserve the record's park epoch across recycle (it is monotonic for
         // the record's whole life so a stale timer can never alias a reused
         // record's new episode); only reset the state bits to `.running`.
@@ -3799,6 +3889,7 @@ pub const Scheduler = struct {
             .spawn_total = scheduler.spawn_total,
             .normal_exit_total = scheduler.normal_exit_total,
             .kill_total = scheduler.kill_total,
+            .faulted_exit_total = scheduler.faulted_exit_total,
             .quantum_total = scheduler.quantum_total,
             .unexpected_message_total = scheduler.unexpected_message_total,
             .park_count = scheduler.park_count.load(.monotonic),
@@ -4031,6 +4122,12 @@ pub const Scheduler = struct {
         // publish; threadlocals are per-thread, so this never disturbs a core).
         const previous_arc_context = process_module.zap_proc_active_arc_context;
         process_module.zap_proc_active_arc_context = pcb.manager.manager_state;
+        // Publish WHICH process this thread is running the blocking op of, so
+        // kernel lookups of the current process's state — its raise record
+        // (P0-01: a raise rescued inside a blocking entry) — resolve here,
+        // where no core is running it.
+        const previous_blocking_process = process_module.blocking_phase_process;
+        process_module.blocking_phase_process = pcb;
         // Saturate the reduction counters so the op's compiler-emitted
         // safepoints (`reductionSafepoint`) never reach zero and thus never
         // yield: the dirty op is meant to run to completion off-core.
@@ -4042,6 +4139,7 @@ pub const Scheduler = struct {
         const outcome = fiber_context.resumeFiber(pool_context, &pcb.fiber);
 
         process_module.zap_proc_active_arc_context = previous_arc_context;
+        process_module.blocking_phase_process = previous_blocking_process;
         process_module.zap_proc_reductions_budget = previous_budget;
         process_module.zap_proc_reductions_remaining = previous_remaining;
 
@@ -4853,9 +4951,16 @@ pub const Scheduler = struct {
         const pcb = &record.pcb;
         const exit_pid = pcb.pid; // captured: unregister resets it
         // The crash-report label and exit-counter classification (the legacy
-        // `ExitReason` enum): a `normal` category is a clean exit, everything
-        // else a kill/crash. The reason TERM lives in `status` for propagation.
-        const reason: ExitReason = if (status.category == .normal) .normal else .killed;
+        // `ExitReason` enum): a `normal` category is a clean exit; an abnormal
+        // exit the process took at a classified fault (`exitFaulted`) is a
+        // fault; everything else a kill/crash. The reason TERM lives in
+        // `status` for propagation.
+        const reason: ExitReason = if (status.category == .normal)
+            .normal
+        else if (record.exit_faulted)
+            .faulted
+        else
+            .killed;
 
         // (0) Cancel any live `receive … after` timer and END its park episode
         // (bump the epoch) BEFORE the record can recycle. This is mandatory for
@@ -4945,6 +5050,13 @@ pub const Scheduler = struct {
         // `ProcessControlBlock.init` when the PCB is next reused.
         pcb.socket_recv_arena.deinit();
 
+        // (4d) Discard the raise record (P0-01): a process can end with a raise
+        // still pending only if the terminus that would have taken it never ran
+        // (a kill or an exit observed with the record full). The box lives in
+        // this process's heap, reclaimed wholesale at (9); the origin trace
+        // buffer goes back to the kernel pool now.
+        pcb.raise_record.discard(scheduler.options.raise_trace_pool);
+
         // (5) Close the mailbox to cross-core senders and wait out every send
         // that passed lookup before the unregister above (the P4 PCB-lifetime
         // grace period — `pid_table.zig` "Deferred to Phase 4"). unregister (2)
@@ -4966,15 +5078,18 @@ pub const Scheduler = struct {
         // process's still-live envelope handle to the peers' mailboxes.
         scheduler.propagateExitSignals(record, exit_pid, status);
 
-        // (5c) Free a correlated reply stashed between the two calls of the
-        // await protocol (P5-J4, `pending_correlated_envelope`): the process
-        // died after `awaitCorrelated` extracted the reply but before the
-        // typed decode took it. Same reclaim discipline as the drain below —
-        // the envelope was already popped from the mailbox, so the drain
-        // cannot see it.
-        if (record.pending_correlated_envelope) |stashed| {
-            record.pending_correlated_envelope = null;
-            scheduler.reclaimUndeliveredEnvelope(stashed);
+        // (5c) Envelope custody (P0-01; ABI §10.7 duty): reclaim the envelope
+        // this process held outside its mailbox when it ended — a receive
+        // whose decode a classified fault, a self-exit or a kill at a walker
+        // safepoint abandoned, or a correlated reply (P5-J4) extracted but not
+        // yet freed. Same reclaim discipline as the drain below (a region
+        // through its witness, a flight through its hook, a signal payload
+        // through the seam) — the envelope already left the mailbox, so the
+        // drain cannot see it.
+        if (record.held_envelope) |held| {
+            record.held_envelope = null;
+            record.held_reply_awaiting_take = false;
+            scheduler.reclaimUndeliveredEnvelope(held);
         }
 
         // (6) Drain the mailbox: every envelope back to its origin page.
@@ -5004,6 +5119,7 @@ pub const Scheduler = struct {
         scheduler.emitTrace(switch (reason) {
             .normal => .exit,
             .killed => .kill,
+            .faulted => .fault,
         }, exit_pid);
         // P6-J6 flow-trace point (plan item 6.5): comptime-gated.
         if (comptime trace_module.runtime_trace_active) {
@@ -5013,6 +5129,7 @@ pub const Scheduler = struct {
                 switch (reason) {
                     .normal => 0,
                     .killed => 1,
+                    .faulted => 2,
                 },
                 exit_pid.toBits(),
                 0,
@@ -5021,6 +5138,7 @@ pub const Scheduler = struct {
         switch (reason) {
             .normal => scheduler.normal_exit_total += 1,
             .killed => scheduler.kill_total += 1,
+            .faulted => scheduler.faulted_exit_total += 1,
         }
         // Live count: pool-authoritative under M:N, per-scheduler standalone
         // (see `spawn`). The record recycles to THIS (tearing-down) core's own
@@ -5037,7 +5155,7 @@ pub const Scheduler = struct {
         // to reuse): the pool checks whether this was the root process and, if
         // so, signals every core to stop.
         if (scheduler.pool_hooks) |hooks| {
-            hooks.onProcessExit(hooks.context, exit_pid.toBits());
+            hooks.onProcessExit(hooks.context, exit_pid.toBits(), status);
         }
     }
 

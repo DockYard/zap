@@ -35,11 +35,15 @@
 #   S6  a Blob send_moved to a     located kind fault at the receive line
 #       `receive [i64]` through    ("got a moved Blob/Socket FLIGHT for a
 #       a Pid.of re-typed pid      `[i64]` receive"), nothing adopted, never
-#                                  the ARC magic panic
+#                                  the ARC magic panic; the fault ends only
+#                                  the receiving child (P0-01 / CD-05): the
+#                                  parent sees DOWN :runtime_error and no
+#                                  blob is left live (envelope custody)
 #   S7  an 8-byte Blob send_moved  the same located kind fault at the raw
 #       to `Process.receive_raw    receive line ("got a moved Blob/Socket
 #       (u64)`                     FLIGHT for a `u64` receive"), never the
-#                                  Blob's bytes returned as a `u64`
+#                                  Blob's bytes returned as a `u64`; ends
+#                                  only the child, as S6
 #
 # The receive-side relocation-DOMAIN refusal is not reachable from a program
 # once the enqueue check exists (a foreign-domain region is copied, never
@@ -149,7 +153,10 @@ echo "== S6: a Blob at a \`receive [i64]\` (located kind fault) =="
 run_case s6
 S6_LINE=$(grep -n 'relocation-proof: S6 receive site' "$PROOF_DIR/$S6_SOURCE" | cut -d: -f1)
 S6_LINE=$((S6_LINE + 1))
-if [ "$RC" -eq 0 ]; then echo "  FAIL: S6 must fault, but exited 0"; fail=1; else echo "  PASS: S6 faulted (exit $RC)"; fi
+expect_exit "S6 ends only the faulting child (the program exits normally)" "$RC" 0
+check  "S6 parent sees the child's DOWN with the fault's kind" "$OUT" "S6 receiver ended reason=runtime_error"
+check  "S6 child's teardown reclaimed the held Blob flight" "$OUT" "S6 blobs live after=0"
+refute "S6 child never continued past the fault" "$OUT" "S6 receiver finished="
 check  "S6 names the wrong kind that arrived" "$OUT" "Process.receive got a moved Blob/Socket FLIGHT"
 check  "S6 names the receive type" "$OUT" '`[i64]` receive'
 check  "S6 says nothing was adopted" "$OUT" "nothing was adopted"
@@ -162,7 +169,10 @@ echo "== S7: an 8-byte Blob at a \`Process.receive_raw(u64)\` (located kind faul
 run_case s7
 S7_LINE=$(grep -n 'relocation-proof: S7 receive site' "$PROOF_DIR/$S7_SOURCE" | cut -d: -f1)
 S7_LINE=$((S7_LINE + 1))
-if [ "$RC" -eq 0 ]; then echo "  FAIL: S7 must fault, but exited 0"; fail=1; else echo "  PASS: S7 faulted (exit $RC)"; fi
+expect_exit "S7 ends only the faulting child (the program exits normally)" "$RC" 0
+check  "S7 parent sees the child's DOWN with the fault's kind" "$OUT" "S7 receiver ended reason=runtime_error"
+check  "S7 child's teardown reclaimed the held Blob flight" "$OUT" "S7 blobs live after=0"
+refute "S7 child never continued past the fault" "$OUT" "S7 receiver finished="
 check  "S7 names the wrong kind that arrived" "$OUT" "Process.receive got a moved Blob/Socket FLIGHT"
 check  "S7 names the receive type" "$OUT" '`u64` receive'
 check  "S7 says nothing was adopted" "$OUT" "nothing was adopted"
