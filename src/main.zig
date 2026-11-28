@@ -9035,7 +9035,13 @@ fn compileProjectFrontend(
     defer names.deinit(alloc);
     try compiler.appendStructCompileOrderNames(alloc, &names, options.struct_order, ctx.struct_programs);
 
-    return try compiler.compileStructByStruct(alloc, &ctx, names.items, options);
+    const result = try compiler.compileStructByStruct(alloc, &ctx, names.items, options);
+    // `compileStructByStruct` renders every struct's errors and keeps going, so
+    // a program can come back with failed structs or functions missing from it.
+    // Those errors are on screen; nothing past the front end may run on such a
+    // program, not the root lookup and not the backend.
+    if (ctx.diag_engine.hasErrors()) return error.FrontendError;
+    return result;
 }
 
 /// Translate the per-build accumulated `zap.discovery.SourceRoot` slice
@@ -23165,4 +23171,48 @@ test "root entry: a single-segment manifest root resolves to the IR function the
         \\
     , false);
     try expectRootEntryResolvesToMainForTest(&program, "App.main/1");
+}
+
+test "gate-triage: a front end that reported an error fails the build instead of handing on the program" {
+    // `compileStructByStruct` reports a struct's semantic errors and keeps
+    // compiling the other structs, so the whole program's errors surface
+    // together, and leaves the decision to stop to its caller. A caller that
+    // carried on resolved the root of a program whose failed `main` had been
+    // dropped (`root ... names no function`, then a Zig error trace), or
+    // handed the program to the backend, whose missing-symbol failure was
+    // then reported as an internal compiler error.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source_units = [_]compiler.SourceUnit{
+        .{
+            .file_path = "broken.zap",
+            .source = "pub struct Broken {\n" ++
+                "  pub fn go() -> i64 {\n" ++
+                "    nonexistent_function(1)\n" ++
+                "  }\n" ++
+                "}\n",
+        },
+        .{
+            .file_path = "clean.zap",
+            .source = "pub struct Clean {\n" ++
+                "  pub fn ok() -> i64 { 1 }\n" ++
+                "}\n",
+        },
+    };
+    var captured: std.ArrayListUnmanaged(u8) = .empty;
+    const previous_capture = zap.diagnostics.installStderrCapture(.{
+        .list = &captured,
+        .allocator = alloc,
+    });
+    defer _ = zap.diagnostics.installStderrCapture(previous_capture);
+    const rendered_before = zap.diagnostics.renderedFlushCount();
+    try std.testing.expectError(
+        error.FrontendError,
+        compileProjectFrontend(alloc, &source_units, .{ .show_progress = false }),
+    );
+    // The error is on screen when the front end fails, so the CLI boundary
+    // exits without reporting it a second time.
+    try std.testing.expect(zap.diagnostics.renderedFlushCount() > rendered_before);
+    try std.testing.expect(std.mem.indexOf(u8, captured.items, "nonexistent_function") != null);
 }
