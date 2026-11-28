@@ -3766,6 +3766,29 @@ test "P0-09 admission: the native host is evaluated, not skipped" {
     return error.NativeHostAdmissionSkipped;
 }
 
+test "P0-09 admission: Memory.GC with concurrency on is admitted only once its collector attests the root-provider contract" {
+    // The runtime publishes every process fiber's stack segment (CP3), but
+    // Memory.GC's collector consumes it only from core ABI 1.2 (CP4). Until
+    // then a process-fiber GC heap would still bound its stack scan by the
+    // OS thread that created it (T1), so the table must keep refusing
+    // Memory.GC with concurrency on. The table's process-fiber entry, the
+    // ABI 1.2 requirement and Memory.GC's own bump land together: admitting
+    // it while it does not attest the contract fails this cell.
+    const gc_section = @import("gc/manager.zig").zap_memory_section;
+    const host_tuple = admissionTargetTuple(admissionCellOptions(null, .process_fibers)).?;
+    const host_provides_every_class = abi.missingTracedRootClasses(host_tuple.arch, host_tuple.os, host_tuple.abi, .process_fibers).count() == 0;
+    const expect_admitted = host_provides_every_class and abi.tracedRootContractAttested(gc_section.meta.abi_minor);
+
+    var diag_buf = gateDiagBuf();
+    var diag: DriverDiagnostic = .{ .buffer = &diag_buf };
+    const outcome = admitManagerSelection("Memory.GC", gc_section.meta.declared_caps, admissionCellOptions(null, .process_fibers), &diag);
+    if (expect_admitted) {
+        try outcome;
+    } else {
+        try std.testing.expectError(ResolveError.ManagerSelectionNotAdmitted, outcome);
+    }
+}
+
 test "assertExportsManagerSymbol rejects ELF object lacking the symbol" {
     // Strip the symbol-table sections from the synthesised ELF by
     // rewriting the manager symbol's strtab entry so the lookup fails.
