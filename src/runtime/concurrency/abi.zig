@@ -10363,6 +10363,57 @@ test "raise state: a recycled PCB starts with an empty record" {
     return error.RaiseRecordNotInProcessState;
 }
 
+// -- the blocking-phase publication (P0-01 CP2 `currentRaiseRecord`) ---------
+
+const BlockingRaiseProbe = struct {
+    ran_off_core: bool = false,
+    pending_inside_blocking: bool = false,
+    taken_inside_blocking: ?*anyopaque = null,
+    rescued_inside_blocking: ?*anyopaque = null,
+    pending_after_blocking: bool = true,
+    finished: bool = false,
+};
+
+/// The blocking operation: runs on a blocking pool thread, where no core is
+/// running the process, yet its raise record must still resolve.
+fn blockingRaiseOperation(argument: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const probe: *BlockingRaiseProbe = @ptrCast(@alignCast(argument.?));
+    probe.ran_off_core = concurrency.Scheduler.currentThreadScheduler() == null;
+    // The raise stashed on the core before the offload is this record's.
+    probe.pending_inside_blocking = zap_proc_raise_pending();
+    probe.taken_inside_blocking = zap_proc_raise_take().data_ptr;
+    // A raise rescued entirely inside the blocking operation uses it too.
+    zap_proc_raise_stash(&raise_cell_box_b_data, &raise_cell_box_b_vtable, null, 0);
+    probe.rescued_inside_blocking = zap_proc_raise_take().data_ptr;
+    return null;
+}
+
+fn blockingRaiseEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *BlockingRaiseProbe = @ptrCast(@alignCast(argument.?));
+    zap_proc_raise_stash(&raise_cell_box_a_data, &raise_cell_box_a_vtable, null, 0);
+    _ = zap_proc_blocking(process, blockingRaiseOperation, probe);
+    probe.pending_after_blocking = zap_proc_raise_pending();
+    probe.finished = true;
+}
+
+test "raise state: a blocking operation resolves its process's record on the pool thread" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = BlockingRaiseProbe{};
+    try testing.expect(zap_proc_spawn(blockingRaiseEntry, &probe) != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expect(probe.finished);
+    try testing.expect(probe.ran_off_core);
+    try testing.expect(probe.pending_inside_blocking);
+    try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_a_data), probe.taken_inside_blocking);
+    try testing.expectEqual(@as(?*anyopaque, &raise_cell_box_b_data), probe.rescued_inside_blocking);
+    // The take on the pool thread emptied the process's own record.
+    try testing.expect(!probe.pending_after_blocking);
+}
+
 // -- R2 (kernel half): the origin trace buffer --------------------------------
 
 const RaiseTraceProbe = struct {
