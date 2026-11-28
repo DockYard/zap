@@ -22,7 +22,9 @@
 #      wrapping binary, and every later Debug build of the project hit the
 #      poisoned entry. Now the session links into its own private directory,
 #      installs zap-out/bin from its identity-keyed cache entry, runs that,
-#      and removes the directory when it stops.
+#      and removes the directory when it stops. The installed binary's
+#      .zap-symbols sidecar travels with it: publish and install carry it,
+#      so it matches the cache entry rather than the foreground build's.
 #
 # The discriminator is emitted code (CD-21): the runtime's integer-overflow
 # policy switches on Zig's `builtin.mode` of the compiled program, so an
@@ -209,6 +211,42 @@ expect_no_watch_link_directory() {
   fi
 }
 
+expect_installed_symbols_match_cache() {
+  # expect_installed_symbols_match_cache <description> <project dir> — the
+  # installed binary has a .zap-symbols sidecar, byte-identical to the
+  # sidecar of the artifact-cache entry it was installed from (the entry
+  # whose binary is byte-identical to it). The program's crash reporter
+  # loads <its own path>.zap-symbols, so a missing sidecar, or one another
+  # build left there, misreports every crash.
+  local description=$1 project_dir=$2 installed cached="" candidate
+  installed="$project_dir/zap-out/bin/$TARGET"
+  if [ ! -f "$installed.zap-symbols" ]; then
+    echo "  FAIL: $description (no $TARGET.zap-symbols next to the installed binary)"
+    fail=1
+    return
+  fi
+  # Private link directories (daemon, watch session) are not cache entries.
+  while IFS= read -r candidate; do
+    if cmp -s "$candidate" "$installed"; then
+      cached=$candidate
+      break
+    fi
+  done < <(find "$project_dir/.zap-cache" -type f -name "$TARGET" \
+    -not -path "$project_dir/.zap-cache/daemon/*" -not -path "$project_dir/.zap-cache/watch/*" 2>/dev/null)
+  if [ -z "$cached" ]; then
+    echo "  FAIL: $description (no artifact-cache entry holds the installed binary)"
+    fail=1
+  elif [ ! -f "$cached.zap-symbols" ]; then
+    echo "  FAIL: $description (the cache entry $cached has no .zap-symbols sidecar)"
+    fail=1
+  elif ! cmp -s "$cached.zap-symbols" "$installed.zap-symbols"; then
+    echo "  FAIL: $description (the installed sidecar differs from the cache entry's)"
+    fail=1
+  else
+    echo "  PASS: $description"
+  fi
+}
+
 echo "== 1) ZAP_NO_MANIFEST_DAEMON opts out of the daemon on every path =="
 opt_out_project=$(new_project opt_out)
 project_dirs+=("$opt_out_project")
@@ -237,6 +275,8 @@ if [ "$code" -ne 0 ]; then
 else
   run_installed_binary "$shared_project"
   expect_trapped "installed binary of a Debug build traps"
+  expect_installed_symbols_match_cache \
+    "a daemon-served Debug build installs its own symbol table sidecar" "$shared_project"
 fi
 
 echo "== 3) stopping the daemons leaves nothing behind =="
@@ -284,6 +324,8 @@ else
     fi
     run_installed_binary "$watch_project"
     expect_trapped "installed binary after the watch rebuild traps"
+    expect_installed_symbols_match_cache \
+      "the watch rebuild installs its own symbol table sidecar" "$watch_project"
   fi
 fi
 kill -TERM "$watch_pid" 2>/dev/null

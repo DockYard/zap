@@ -4274,6 +4274,112 @@ fn publishManifestArtifactToCache(
     }
 }
 
+/// A manifest build configuration that publishes no Darwin debug-symbol
+/// bundle, so publish and install move only the binary and its symbol table
+/// sidecar.
+fn manifestSymbolTableSidecarTestConfig() zap.builder.BuildConfig {
+    return .{
+        .name = "probe",
+        .version = "0.0.0",
+        .kind = .bin,
+        .optimize = .debug,
+        .target = "x86_64-linux-musl",
+    };
+}
+
+/// Absolute paths of the link output, the cache entry and the installed
+/// copy of one artifact inside a test's temporary directory.
+const ManifestSidecarTestPaths = struct {
+    link_artifact: []const u8,
+    cached_artifact: []const u8,
+    installed_artifact: []const u8,
+    link_sidecar: []const u8,
+    cached_sidecar: []const u8,
+    installed_sidecar: []const u8,
+
+    fn init(allocator: std.mem.Allocator, tmp_dir: std.testing.TmpDir) !ManifestSidecarTestPaths {
+        try tmp_dir.dir.createDirPath(global_io, "link");
+        try tmp_dir.dir.createDirPath(global_io, "cache");
+        try tmp_dir.dir.createDirPath(global_io, "zap-out/bin");
+        const tmp_path = try tmp_dir.dir.realPathFileAlloc(global_io, ".", allocator);
+        defer allocator.free(tmp_path);
+        const link_artifact = try std.fs.path.join(allocator, &.{ tmp_path, "link", "app" });
+        const cached_artifact = try std.fs.path.join(allocator, &.{ tmp_path, "cache", "app" });
+        const installed_artifact = try std.fs.path.join(allocator, &.{ tmp_path, "zap-out", "bin", "app" });
+        return .{
+            .link_artifact = link_artifact,
+            .cached_artifact = cached_artifact,
+            .installed_artifact = installed_artifact,
+            .link_sidecar = try symbolTableSidecarPath(allocator, link_artifact),
+            .cached_sidecar = try symbolTableSidecarPath(allocator, cached_artifact),
+            .installed_sidecar = try symbolTableSidecarPath(allocator, installed_artifact),
+        };
+    }
+
+    fn deinit(self: ManifestSidecarTestPaths, allocator: std.mem.Allocator) void {
+        inline for (std.meta.fields(ManifestSidecarTestPaths)) |field| {
+            allocator.free(@field(self, field.name));
+        }
+    }
+};
+
+fn expectFileContents(allocator: std.mem.Allocator, path: []const u8, expected: []const u8) !void {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(global_io, path, allocator, .limited(64));
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings(expected, bytes);
+}
+
+test "manifest artifact publish then install carry the symbol table sidecar" {
+    const allocator = std.testing.allocator;
+    // `main` installs the process Io in `global_io`; until it runs that is
+    // `std.Options.debug_io`, whose failing allocator cannot create the
+    // atomic files `copyFileCwd` publishes through. Install the test Io.
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try ManifestSidecarTestPaths.init(allocator, tmp_dir);
+    defer paths.deinit(allocator);
+
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.link_artifact, .data = "binary" });
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.link_sidecar, .data = "fresh symbols" });
+    // A sidecar another build left at the installed path must not survive.
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.installed_sidecar, .data = "stale symbols" });
+
+    try publishManifestArtifactToCache(allocator, manifestSymbolTableSidecarTestConfig(), paths.link_artifact, paths.cached_artifact);
+    try expectFileContents(allocator, paths.cached_sidecar, "fresh symbols");
+
+    try installCachedManifestArtifact(allocator, paths.cached_artifact, paths.installed_artifact, false);
+    try expectFileContents(allocator, paths.installed_artifact, "binary");
+    try expectFileContents(allocator, paths.installed_sidecar, "fresh symbols");
+}
+
+test "manifest artifact publish and install remove a stale sidecar when the source has none" {
+    const allocator = std.testing.allocator;
+    // `main` installs the process Io in `global_io`; until it runs that is
+    // `std.Options.debug_io`, whose failing allocator cannot create the
+    // atomic files `copyFileCwd` publishes through. Install the test Io.
+    const previous_io = global_io;
+    global_io = std.testing.io;
+    defer global_io = previous_io;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const paths = try ManifestSidecarTestPaths.init(allocator, tmp_dir);
+    defer paths.deinit(allocator);
+
+    // The backend wrote no sidecar: the build recorded no Zap symbols.
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.link_artifact, .data = "binary" });
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.cached_sidecar, .data = "stale cached symbols" });
+    try std.Io.Dir.cwd().writeFile(global_io, .{ .sub_path = paths.installed_sidecar, .data = "stale installed symbols" });
+
+    try publishManifestArtifactToCache(allocator, manifestSymbolTableSidecarTestConfig(), paths.link_artifact, paths.cached_artifact);
+    try std.testing.expectEqual(CachedArtifactAccessResult.missing, try symbolTableSidecarFileAccess(paths.cached_sidecar));
+
+    try installCachedManifestArtifact(allocator, paths.cached_artifact, paths.installed_artifact, false);
+    try std.testing.expectEqual(CachedArtifactAccessResult.missing, try symbolTableSidecarFileAccess(paths.installed_sidecar));
+}
+
 const DarwinDebugSymbolError = error{
     OutOfMemory,
     DsymutilFailed,
@@ -15669,6 +15775,16 @@ fn watchAndRebuild(
     );
     // The session has destroyed its Zig context: nothing links there any more.
     const cleanup_result = std.Io.Dir.cwd().deleteTree(global_io, link_directory);
+    try finishWatchSession(&stop_signal_handlers, session_result, cleanup_result);
+}
+
+/// End the watch session once its body has returned (`session_result`) and
+/// its link directory removal has run (`cleanup_result`).
+fn finishWatchSession(
+    stop_signal_handlers: *const WatchSessionStopSignalHandlers,
+    session_result: anytype,
+    cleanup_result: anytype,
+) !void {
     try session_result;
     try cleanup_result;
 
@@ -18750,6 +18866,77 @@ test "an abandoned watch session link directory is deleted; a live session's is 
     const missing_watch_directory_path = try std.fs.path.join(allocator, &.{ watch_directory_path, "missing" });
     defer allocator.free(missing_watch_directory_path);
     try deleteAbandonedWatchSessionLinkDirectoriesIn(missing_watch_directory_path);
+}
+
+/// Runs `child_body` in a forked child whose stderr is the write end of a
+/// pipe nobody reads (so the child's messages stay out of the test output),
+/// and returns the child's wait status. The child exits with the code
+/// `child_body` returns, unless it ends by a signal first.
+fn forkedWatchSessionChildStatus(comptime child_body: fn () u8) !u32 {
+    var stderr_pipe: [2]std.posix.fd_t = undefined;
+    if (std.posix.errno(std.c.pipe(&stderr_pipe)) != .SUCCESS) return error.SkipZigTest;
+    defer for (stderr_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const pid_result = std.posix.system.fork();
+    switch (std.posix.errno(pid_result)) {
+        .SUCCESS => {},
+        else => return error.SkipZigTest,
+    }
+    const pid: std.posix.pid_t = @intCast(pid_result);
+    if (pid == 0) {
+        if (std.c.dup2(stderr_pipe[1], std.posix.STDERR_FILENO) < 0) std.c._exit(100);
+        std.c._exit(child_body());
+    }
+
+    var status: c_int = 0;
+    while (true) {
+        const wait_result = std.c.waitpid(pid, &status, 0);
+        switch (std.posix.errno(wait_result)) {
+            .SUCCESS => return @bitCast(status),
+            .INTR => continue,
+            else => return error.SkipZigTest,
+        }
+    }
+}
+
+test "the watch session stop-signal handler keeps the interrupted code's errno" {
+    const child_body = struct {
+        fn run() u8 {
+            // A write to the read end of a pipe fails, so the handler's
+            // notice sets errno unless the handler restores it.
+            var notice_pipe: [2]std.posix.fd_t = undefined;
+            if (std.c.pipe(&notice_pipe) != 0) return 2;
+            if (std.c.dup2(notice_pipe[0], std.posix.STDERR_FILENO) < 0) return 3;
+            const interrupted_errno: c_int = @intFromEnum(std.posix.E.NOENT);
+            std.c._errno().* = interrupted_errno;
+            handleWatchSessionStopSignal(.TERM);
+            if (receivedWatchSessionStopSignal() != .TERM) return 4;
+            return if (std.c._errno().* == interrupted_errno) 0 else 1;
+        }
+    }.run;
+
+    const status = try forkedWatchSessionChildStatus(child_body);
+    try testing.expect(std.posix.W.IFEXITED(status));
+    try testing.expectEqual(@as(u8, 0), std.posix.W.EXITSTATUS(status));
+}
+
+test "a watch session that received a stop signal ends by it even when the session failed" {
+    const child_body = struct {
+        fn run() u8 {
+            const stop_signal_handlers = WatchSessionStopSignalHandlers.install();
+            watch_session_stop_signal.store(@intFromEnum(std.posix.SIG.TERM), .seq_cst);
+            const session_result: error{WatchSessionFailedForTest}!void = error.WatchSessionFailedForTest;
+            const cleanup_result: error{LinkDirectoryCleanupFailedForTest}!void = error.LinkDirectoryCleanupFailedForTest;
+            finishWatchSession(&stop_signal_handlers, session_result, cleanup_result) catch return 1;
+            return 0;
+        }
+    }.run;
+
+    const status = try forkedWatchSessionChildStatus(child_body);
+    try testing.expect(std.posix.W.IFSIGNALED(status));
+    try testing.expectEqual(std.posix.SIG.TERM, std.posix.W.TERMSIG(status));
 }
 
 // ---------------------------------------------------------------------------
