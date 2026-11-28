@@ -4102,7 +4102,9 @@ pub fn closeSocketWithTlsState(fd: Fd, tls_state: SocketTlsState) void {
 //
 // SECURITY: the long-lived private key lives ONLY in the shared
 // `TlsServerConfig` and is NEVER copied into a session — a `TlsSession` holds
-// only the ephemeral/derived secrets (scrubbed by `zeroizeSecrets`). The
+// only the ephemeral/derived secrets (scrubbed by `zeroizeSecrets`) — nor into
+// the handshake's `tls.Server.Options`, which holds it by reference
+// (`tlsServerHandshake`). The
 // config is reference counted (`tlsServerConfigRetain`/`Release`, the rustls
 // `Arc<ServerConfig>` shape) and scrubs the private key when its LAST
 // reference drops — never while a listener or a pending connection still
@@ -4520,8 +4522,14 @@ pub fn tlsServerConfigRelease(config_opaque: *anyopaque) void {
 /// salt + signing blinding are drawn from a ChaCha DRBG SEEDED from the OS
 /// CSPRNG (also fail-closed) — a sound, non-failing randomness source for the
 /// in-place CertificateVerify signing — and the DRBG state is scrubbed too. The
-/// long-lived private key is read from the config to sign in place; only the
-/// signature bytes leave, never the key.
+/// long-lived private key is read from the config IN PLACE: the
+/// `tls.Server.Options` value this function builds on its stack — a pooled
+/// fiber stack under the M:N runtime, reused by later processes and never
+/// zeroed — holds a pointer to `config.private_key`, not a copy of it, and
+/// `tls.Server.init` signs through that pointer. Only the signature bytes
+/// leave, never the key. (`std.crypto`'s signing routines below `init` can
+/// still leave transient key-derived values in their own frames; nothing
+/// here scrubs those.)
 pub fn tlsServerHandshake(
     session_opaque: *anyopaque,
     config_opaque: *anyopaque,
@@ -4551,7 +4559,7 @@ pub fn tlsServerHandshake(
     const now = std.Io.Clock.now(.real, io());
     const server = tls.Server.init(session.stream.inputReader(), session.stream.outputWriter(), .{
         .cert_chain = config.cert_chain,
-        .private_key = config.private_key,
+        .private_key = &config.private_key,
         .alpn_protocols = config.alpn_protocols,
         .write_buffer = session.plaintext_out,
         .read_buffer = session.plaintext_in,
@@ -5241,6 +5249,16 @@ test "socket_io/tls: SERVER handshake completes against an in-process insecure c
     defer testing.allocator.free(client_recv.buffer);
     try testing.expectEqual(recv_status_chunk, client_recv.status);
     try testing.expectEqualStrings(message, client_recv.buffer[0..client_recv.bytes_filled]);
+}
+
+test "socket_io/tls: the server handshake hands tls.Server.init the config's private key by reference — the options value on the handshake's stack holds no key bytes" {
+    // `tlsServerHandshake` builds a `tls.Server.Options` on the stack it runs
+    // on — a pooled fiber stack under the M:N runtime, reused by later
+    // processes and never zeroed. Holding the key by value would leave a copy
+    // of the long-lived secret there (and compiler temporaries of it) after the
+    // handshake; by reference, the key stays in the one place that scrubs it,
+    // the shared `TlsServerConfig`.
+    try testing.expect(@FieldType(tls.Server.Options, "private_key") == *const tls.Server.PrivateKey);
 }
 
 test "socket_io/tls: tlsServerHandshake runs under an ABSOLUTE deadline — one already past fails timed_out at once, even with the client's bytes waiting" {
