@@ -4863,10 +4863,19 @@ pub fn compileForCtfe(
     // Functions introduced by macro expansion need scopes before
     // desugar can rewrite their bodies — register them now, then
     // again after desugar in case desugaring synthesised more
-    // helpers (`__for_N`, etc.).
+    // helpers (`__for_N`, etc.). Impl declarations are refreshed at
+    // both points the same way the staged struct pipeline refreshes
+    // them (`expandAndDesugarStagedStruct`): HIR lowers impl methods
+    // from the scope graph's impl entries, so an entry still holding
+    // the collected, pre-expansion impl would hand HIR a raw `for` or
+    // interpolation. The closure structs the desugar synthesized are
+    // registered before the program is type-checked against them.
     try pipeline.runReCollectFunctions(&expanded);
+    try updateImplDeclsInProgram(&ctx.collector, &expanded);
     const desugared = try pipeline.runDesugar(&expanded);
+    try registerSynthesizedClosureTypes(&ctx.collector, &desugared);
     try pipeline.runReCollectFunctions(&desugared);
+    try updateImplDeclsInProgram(&ctx.collector, &desugared);
 
     var type_checker = try pipeline.runTypeCheck(&desugared, null, true);
     defer type_checker.deinit();
@@ -6469,7 +6478,11 @@ fn expandAndDesugarStagedStruct(
     try registerSynthesizedClosureTypes(collector, &desugared);
     try reCollectFunctionsInProgram(diag_engine, collector, &desugared);
     try updateImplDeclsInProgram(collector, &desugared);
-    var graph_impl_closures: SynthesizedClosureItems = .{};
+    // The program first, then the closure structs and `impl Callable`
+    // items each graph impl's desugar synthesized: they belong to this
+    // struct program.
+    var programs: std.ArrayListUnmanaged(ast.Program) = .empty;
+    try programs.append(alloc, desugared);
     try expandGraphImplsForProgram(
         alloc,
         &desugared,
@@ -6480,32 +6493,14 @@ fn expandAndDesugarStagedStruct(
         cache,
         dependency_key_allocator,
         shared_desugar_counters,
-        &graph_impl_closures,
+        &programs,
     );
-    if (graph_impl_closures.structs.items.len == 0 and graph_impl_closures.impls.items.len == 0) return desugared;
-    const with_closures = ast.Program{
-        .structs = try concatSlices(ast.StructDecl, alloc, desugared.structs, graph_impl_closures.structs.items),
-        .top_items = try concatSlices(ast.TopItem, alloc, desugared.top_items, graph_impl_closures.impls.items),
-    };
+    if (programs.items.len == 1) return desugared;
+    const with_closures = try mergePrograms(alloc, programs.items);
     try registerSynthesizedClosureTypes(collector, &with_closures);
     try reCollectFunctionsInProgram(diag_engine, collector, &with_closures);
     try updateImplDeclsInProgram(collector, &with_closures);
     return with_closures;
-}
-
-/// The `__closure_N` structs and their `impl Callable` items a graph impl's
-/// desugar synthesized, which belong to the struct program the impl was
-/// expanded for.
-const SynthesizedClosureItems = struct {
-    structs: std.ArrayListUnmanaged(ast.StructDecl) = .empty,
-    impls: std.ArrayListUnmanaged(ast.TopItem) = .empty,
-};
-
-fn concatSlices(comptime T: type, alloc: std.mem.Allocator, first: []const T, second: []const T) error{OutOfMemory}![]const T {
-    const combined = try alloc.alloc(T, first.len + second.len);
-    @memcpy(combined[0..first.len], first);
-    @memcpy(combined[first.len..], second);
-    return combined;
 }
 
 /// True when `decl` is one of `program`'s own impl items: the struct pass
@@ -6530,7 +6525,9 @@ fn expandGraphImplsForProgram(
     cache: ?*ExpansionCacheWork,
     dependency_key_allocator: std.mem.Allocator,
     shared_desugar_counters: *zap.Desugarer.SharedCounters,
-    synthesized_closures: *SynthesizedClosureItems,
+    /// Receives, per graph impl that synthesized any, a program of the
+    /// `__closure_N` structs and `impl Callable` items its desugar produced.
+    synthesized_closure_programs: *std.ArrayListUnmanaged(ast.Program),
 ) CompileError!void {
     for (collector.graph.impls.items) |*entry| {
         var target_in_program = false;
@@ -6542,8 +6539,12 @@ fn expandGraphImplsForProgram(
         }
         if (!target_in_program) continue;
         // An impl the struct pass carried in its own program was expanded
-        // and desugared with it (and the collector refreshed to it);
-        // desugaring it again would lift its helpers a second time.
+        // and desugared with it, and the collector already holds that
+        // program's declaration. Desugar is idempotent on what it left, so
+        // a second pass would only re-mint its anonymous-function names and
+        // swap the declaration the program carries for a copy. (An impl
+        // that only the graph holds can still be desugared twice when its
+        // declaring program ran first: harmless for the same reason.)
         if (programDeclaresImpl(program, entry.decl)) continue;
 
         const top_item: ast.TopItem = if (entry.is_private)
@@ -6605,8 +6606,13 @@ fn expandGraphImplsForProgram(
             reportCollectorErrorsSince(diag_engine, collector, collector_error_start) catch return error.OutOfMemory;
             return error.CollectFailed;
         }
-        try synthesized_closures.structs.appendSlice(alloc, desugared_impl_program.structs);
-        try synthesized_closures.impls.appendSlice(alloc, desugared_impl_program.top_items[1..]);
+        const closure_program = ast.Program{
+            .structs = desugared_impl_program.structs,
+            .top_items = desugared_impl_program.top_items[1..],
+        };
+        if (closure_program.structs.len > 0 or closure_program.top_items.len > 0) {
+            try synthesized_closure_programs.append(alloc, closure_program);
+        }
     }
     collector.registerImplFunctionsInTargetScopes() catch return error.OutOfMemory;
 }
@@ -7013,6 +7019,9 @@ fn registerSynthesizedClosureTypes(collector: *zap.Collector, program: *const as
     // top-items so both the nominal type and its protocol conformance land
     // in the shared graph. `collectProgramSurface` registers struct types
     // (and scopes) for `program.structs` and impls for `program.top_items`.
+    // Only the impls of the structs registered now: an earlier pass
+    // registered the rest together with their structs, and the collector
+    // does not deduplicate impls.
     var closure_impls: std.ArrayList(ast.TopItem) = .empty;
     for (program.top_items) |item| {
         const impl = switch (item) {
@@ -7020,9 +7029,10 @@ fn registerSynthesizedClosureTypes(collector: *zap.Collector, program: *const as
             .priv_impl_decl => |id| id,
             else => continue,
         };
-        if (impl.target_type.parts.len != 1) continue;
-        const target = collector.interner.get(impl.target_type.parts[0]);
-        if (!std.mem.startsWith(u8, target, "__closure_")) continue;
+        const target_registered_now = for (new_structs.items) |new_struct| {
+            if (structNamesEqual(new_struct.name, impl.target_type)) break true;
+        } else false;
+        if (!target_registered_now) continue;
         closure_impls.append(collector.allocator, item) catch return error.OutOfMemory;
     }
 
@@ -7053,6 +7063,83 @@ fn closureStructAlreadyRegistered(collector: *const zap.Collector, name: ast.Str
         if (all_equal) return true;
     }
     return false;
+}
+
+fn countImplsTargetingForTest(collector: *const zap.Collector, target_name: []const u8) usize {
+    var count: usize = 0;
+    for (collector.graph.impls.items) |entry| {
+        if (entry.target_type.parts.len != 1) continue;
+        if (std.mem.eql(u8, collector.interner.get(entry.target_type.parts[0]), target_name)) count += 1;
+    }
+    return count;
+}
+
+test "silent-nil N1: a later closure registration collects only the impls of the closure structs it registers" {
+    // The staged pipeline registers a struct program's closures, then
+    // registers them again together with the closures its graph impls
+    // synthesized. The collector does not deduplicate impls, so the second
+    // registration must not re-collect the `impl Callable` of a closure the
+    // first one already registered.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try zap.Parser.init(alloc,
+        \\pub struct Maker {
+        \\  pub fn adder(n :: i64) -> fn(i64) -> i64 {
+        \\    fn(x :: i64) -> i64 { x + n }
+        \\  }
+        \\  pub fn scaler(n :: i64) -> fn(i64) -> i64 {
+        \\    fn(x :: i64) -> i64 { x * n }
+        \\  }
+        \\}
+    );
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+    var collector = try zap.Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    var desugarer = zap.Desugarer.init(alloc, parser.interner, &collector.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    var first_closure_structs: std.ArrayListUnmanaged(ast.StructDecl) = .empty;
+    var first_closure_name: ?[]const u8 = null;
+    var closure_struct_count: usize = 0;
+    for (desugared.structs) |struct_decl| {
+        const name = parser.interner.get(struct_decl.name.parts[0]);
+        if (!std.mem.startsWith(u8, name, "__closure_")) continue;
+        closure_struct_count += 1;
+        if (first_closure_name == null) {
+            first_closure_name = name;
+            try first_closure_structs.append(alloc, struct_decl);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), closure_struct_count);
+    var first_closure_impls: std.ArrayListUnmanaged(ast.TopItem) = .empty;
+    for (desugared.top_items) |item| {
+        const impl = switch (item) {
+            .impl_decl, .priv_impl_decl => |decl| decl,
+            else => continue,
+        };
+        if (std.mem.eql(u8, parser.interner.get(impl.target_type.parts[0]), first_closure_name.?)) {
+            try first_closure_impls.append(alloc, item);
+        }
+    }
+
+    // Register into a collector that has not seen the source program: the
+    // closure bodies reuse the source's pattern nodes, which the source
+    // collection already recorded in other scopes.
+    var registering_collector = try zap.Collector.init(alloc, parser.interner, null);
+    const first_program = ast.Program{ .structs = first_closure_structs.items, .top_items = first_closure_impls.items };
+    try registerSynthesizedClosureTypes(&registering_collector, &first_program);
+    try std.testing.expectEqual(@as(usize, 1), countImplsTargetingForTest(&registering_collector, first_closure_name.?));
+
+    try registerSynthesizedClosureTypes(&registering_collector, &desugared);
+    try std.testing.expectEqual(@as(usize, 1), countImplsTargetingForTest(&registering_collector, first_closure_name.?));
+    for (desugared.structs) |struct_decl| {
+        const name = parser.interner.get(struct_decl.name.parts[0]);
+        if (!std.mem.startsWith(u8, name, "__closure_")) continue;
+        try std.testing.expectEqual(@as(usize, 1), countImplsTargetingForTest(&registering_collector, name));
+    }
 }
 
 fn updateImplDeclsInProgram(collector: *zap.Collector, program: *const ast.Program) CompileError!void {

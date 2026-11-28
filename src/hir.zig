@@ -5187,11 +5187,19 @@ pub const HirBuilder = struct {
         return if (has_struct and has_name and has_arity) function_type_id else null;
     }
 
+    /// The struct the functions of the current container are emitted in:
+    /// the struct itself, or, inside an impl, the impl's target struct (the
+    /// impl's function groups are spliced onto it, see `buildProgram`).
+    /// Null outside any container.
     fn currentStructName(self: *HirBuilder) !?ast.StringId {
         const scope_id = self.current_struct_scope orelse return null;
         for (self.graph.structs.items) |entry| {
             if (entry.scope_id != scope_id) continue;
             return try self.internDottedStructName(entry.name);
+        }
+        for (self.graph.impls.items) |impl_entry| {
+            if (impl_entry.scope_id != scope_id) continue;
+            return try self.internDottedStructName(impl_entry.target_type);
         }
         return null;
     }
@@ -5317,11 +5325,7 @@ pub const HirBuilder = struct {
         const struct_type_name = if (fr.struct_name) |struct_name|
             (try self.resolveTypeReferenceName(struct_name)) orelse try self.internDottedStructName(struct_name)
         else
-            (try self.currentStructName()) orelse return try self.create(Expr, .{
-                .kind = .nil_lit,
-                .type_id = self.resolveFirstClassFunctionStructType() orelse types_mod.TypeStore.UNKNOWN,
-                .span = fr.meta.span,
-            });
+            (try self.currentStructName()) orelse return try self.reportUnownedFunctionReference(fr);
 
         const fields = try self.allocator.alloc(StructFieldInit, 3);
         fields[0] = .{
@@ -9055,6 +9059,30 @@ pub const HirBuilder = struct {
             .kind = .nil_lit,
             .type_id = types_mod.TypeStore.ERROR,
             .span = span,
+        });
+    }
+
+    /// Record a located internal-compiler diagnostic for a bare `&f/n`
+    /// whose container names no struct, and return a placeholder of the
+    /// poison type. A bare reference always sits in a struct function or an
+    /// impl method, whose struct `currentStructName` names; one that does
+    /// not is a compiler bug, and it must fail the compile rather than lower
+    /// to a `nil` function value.
+    fn reportUnownedFunctionReference(self: *HirBuilder, fr: ast.FunctionRefExpr) !*const Expr {
+        try self.errors.append(self.allocator, .{
+            .message = try std.fmt.allocPrint(
+                self.allocator,
+                "internal compiler error: the function reference `&{s}/{d}` has no struct to resolve in",
+                .{ self.interner.get(fr.function), fr.arity },
+            ),
+            .span = fr.meta.span,
+            .label = "no enclosing struct",
+            .help = "this is a compiler bug: a bare function reference is lowered in the struct or impl that declares it",
+        });
+        return try self.create(Expr, .{
+            .kind = .nil_lit,
+            .type_id = types_mod.TypeStore.ERROR,
+            .span = fr.meta.span,
         });
     }
 
@@ -13058,6 +13086,84 @@ test "impl-for-silent-nil: an attribute reference left in a body fails closed in
 
     try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
     try std.testing.expect(std.mem.indexOf(u8, builder.errors.items[0].message, "`attr_ref`") != null);
+    try std.testing.expectEqual(span, builder.errors.items[0].span);
+    try std.testing.expectEqual(types_mod.TypeStore.ERROR, lowered.type_id);
+}
+
+test "silent-nil S1: a bare function reference in an impl method names the impl's target struct" {
+    // Impl methods lower with the impl's own scope as the container scope.
+    // That scope is not a struct's, so the reference found no struct and
+    // lowered to a `nil` function value. The impl's groups are spliced onto
+    // its target struct, so the reference names that struct.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = try types_mod.TypeStore.init(alloc, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+    var builder = HirBuilder.init(alloc, &interner, &graph, &store);
+    defer builder.deinit();
+
+    const protocol_parts = [_]ast.StringId{try interner.intern("Doubling")};
+    const target_parts = [_]ast.StringId{try interner.intern("Pair")};
+    const impl_decl = makeHirTestImplDecl(&.{}, &protocol_parts, &target_parts);
+    const impl_scope = try graph.createScope(graph.prelude_scope, .struct_scope);
+    try graph.impls.append(alloc, .{
+        .protocol_name = impl_decl.protocol_name,
+        .target_type = impl_decl.target_type,
+        .scope_id = impl_scope,
+        .decl = &impl_decl,
+        .is_private = false,
+    });
+    builder.current_struct_scope = impl_scope;
+    builder.current_impl = &impl_decl;
+
+    const span = ast.SourceSpan{ .start = 5, .end = 14, .line = 3, .col = 7 };
+    const reference = ast.Expr{ .function_ref = .{
+        .meta = .{ .span = span },
+        .struct_name = null,
+        .function = try interner.intern("double"),
+        .arity = 1,
+    } };
+
+    const lowered = try builder.buildExpr(&reference);
+
+    try std.testing.expectEqual(@as(usize, 0), builder.errors.items.len);
+    try std.testing.expect(lowered.kind == .struct_init);
+    const struct_field = lowered.kind.struct_init.fields[0];
+    try std.testing.expectEqualStrings("struct", interner.get(struct_field.name));
+    const type_value = struct_field.value.kind.struct_init.fields[0].value;
+    try std.testing.expectEqualStrings("Pair", interner.get(type_value.kind.atom_lit));
+}
+
+test "silent-nil S1: a bare function reference with no enclosing struct fails closed in HIR" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var interner = ast.StringInterner.init(alloc);
+    var store = try types_mod.TypeStore.init(alloc, &interner);
+    defer store.deinit();
+    var graph = try scope_mod.ScopeGraph.init(alloc);
+    defer graph.deinit();
+    var builder = HirBuilder.init(alloc, &interner, &graph, &store);
+    defer builder.deinit();
+
+    const span = ast.SourceSpan{ .start = 2, .end = 11, .line = 1, .col = 3 };
+    const reference = ast.Expr{ .function_ref = .{
+        .meta = .{ .span = span },
+        .struct_name = null,
+        .function = try interner.intern("double"),
+        .arity = 1,
+    } };
+
+    const lowered = try builder.buildExpr(&reference);
+
+    try std.testing.expectEqual(@as(usize, 1), builder.errors.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, builder.errors.items[0].message, "`&double/1`") != null);
     try std.testing.expectEqual(span, builder.errors.items[0].span);
     try std.testing.expectEqual(types_mod.TypeStore.ERROR, lowered.type_id);
 }

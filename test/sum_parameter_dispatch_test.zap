@@ -308,6 +308,15 @@ pub struct SumParameterDispatchTest {
         assert(borrowed_arm_last_twig(fork) == 2)
       }
     }
+
+    test("a field bound by the clause head's struct pattern and handed to a borrowed union-dispatched parameter inside an arm") {
+      assert_no_leaks {
+        assert(borrowed_head_last_twig(make_fork()) == 2)
+        fork = make_fork()
+        assert(borrowed_head_last_twig(fork) == 2)
+        assert(borrowed_head_last_twig(fork) == 2)
+      }
+    }
   }
 
   describe("groups of one name at different arities") {
@@ -732,6 +741,21 @@ pub struct SumParameterDispatchTest {
   }
 
   fn borrowed_arm_last_twig(twig :: borrowed SumParameterDispatchTest.Twig) -> i64 {
+    List.length(twig.items)
+  }
+
+  # The head pattern binds `right` through a field read with no `local_set`,
+  # so the field read, the dispatch-union wrap and the self tail call sit in
+  # different streams (the read in the entry, the rest in the `if` arm).
+  fn borrowed_head_last_twig(%SumParameterDispatchTest.Fork{right: right, items: items} :: borrowed SumParameterDispatchTest.Fork) -> i64 {
+    if List.length(items) > 0 {
+      borrowed_head_last_twig(right)
+    } else {
+      0
+    }
+  }
+
+  fn borrowed_head_last_twig(twig :: borrowed SumParameterDispatchTest.Twig) -> i64 {
     List.length(twig.items)
   }
 

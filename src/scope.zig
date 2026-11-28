@@ -1764,6 +1764,36 @@ pub const ScopeGraph = struct {
         return null;
     }
 
+    /// The scope the collector collected the functions of impl `decl` into
+    /// (`collectImpl`): the entry registered for `decl` itself, else the
+    /// entry for the same protocol and target. A later rewrite of the same
+    /// declaration (macro expansion, desugaring) carries a new pointer.
+    /// When several entries share the protocol and target (impls of one
+    /// parametric protocol at different type arguments), the one whose scope
+    /// the collector recorded for `decl`'s span is chosen. Null when nothing
+    /// identifies a single entry.
+    pub fn implScopeForDecl(self: *const ScopeGraph, decl: *const ast.ImplDecl) ?ScopeId {
+        var named_match: ?ScopeId = null;
+        var named_match_count: usize = 0;
+        for (self.impls.items) |entry| {
+            if (entry.decl == decl) return entry.scope_id;
+            if (!structNamesMatch(entry.protocol_name, decl.protocol_name)) continue;
+            if (!structNamesMatch(entry.target_type, decl.target_type)) continue;
+            named_match = entry.scope_id;
+            named_match_count += 1;
+        }
+        if (named_match_count == 1) return named_match;
+        if (named_match_count == 0) return null;
+        const recorded_scope = self.node_scope_map.get(spanKey(decl.meta.span)) orelse return null;
+        for (self.impls.items) |entry| {
+            if (entry.scope_id != recorded_scope) continue;
+            if (!structNamesMatch(entry.protocol_name, decl.protocol_name)) continue;
+            if (!structNamesMatch(entry.target_type, decl.target_type)) continue;
+            return recorded_scope;
+        }
+        return null;
+    }
+
     /// Find ALL impls for a given protocol. Returns matching entries from the impls list.
     pub fn findImplsForProtocol(self: *const ScopeGraph, protocol_name: ast.StructName, allocator: std.mem.Allocator) ![]const *const ImplEntry {
         var results: std.ArrayListUnmanaged(*const ImplEntry) = .empty;

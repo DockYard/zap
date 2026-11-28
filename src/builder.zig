@@ -3776,6 +3776,121 @@ test "ctfe manifest evaluates default Memory.Manager backend when memory omitted
     try testing.expectEqualStrings("build.zap", config.memory_manager.?.adapter_source_path.?);
 }
 
+test "silent-nil S2: the manifest compile lowers pub error overrides that interpolate or use a for comprehension" {
+    // HIR lowers impl methods from the scope graph's impl entries, and
+    // desugaring lowers an Error override's interpolation and `for` only
+    // after macro expansion. The manifest compile (compileForCtfe) refreshes
+    // the impl entries after expansion and after desugaring, as the staged
+    // pipeline does, so a `pub error` in build.zap compiles with its
+    // overrides lowered and the manifest can call them. The build.zap here
+    // carries the few stdlib declarations it uses; the stdlib directory
+    // holds only a stub Kernel.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    try tmp_dir.dir.writeFile(std.Options.debug_io, .{
+        .sub_path = "kernel.zap",
+        .data = "pub struct Kernel {\n}\n",
+    });
+    const lib_dir = try tmp_dir.dir.realPathFileAlloc(std.Options.debug_io, ".", alloc);
+
+    const build_source =
+        \\@native_type = "string"
+        \\
+        \\pub struct String {
+        \\}
+        \\
+        \\@native_type = "list"
+        \\
+        \\pub struct List {
+        \\}
+        \\
+        \\pub union Option(t) {
+        \\  Some :: t
+        \\  None
+        \\}
+        \\
+        \\pub protocol Error {
+        \\  fn message(e) -> String
+        \\  fn kind(e) -> Atom
+        \\  fn source(e) -> Option(Error)
+        \\  fn code(e) -> Option(Atom)
+        \\}
+        \\
+        \\pub protocol Stringable {
+        \\  fn to_string(value) -> String
+        \\}
+        \\
+        \\pub impl Stringable for String {
+        \\  pub fn to_string(value :: String) -> String {
+        \\    value
+        \\  }
+        \\}
+        \\
+        \\pub protocol Enumerable(element) {
+        \\  fn next(state :: unique Enumerable(element)) -> {Atom, element, Enumerable(element)}
+        \\  fn dispose(state :: unique Enumerable(element)) -> Nil
+        \\}
+        \\
+        \\pub impl Enumerable(member) for List(member) {
+        \\  pub fn next(list :: unique List(member)) -> {Atom, member, List(member)} {
+        \\    :zig.List.next(list)
+        \\  }
+        \\
+        \\  pub fn dispose(list :: unique List(member)) -> Nil {
+        \\    :zig.List.release(list)
+        \\    nil
+        \\  }
+        \\}
+        \\
+        \\pub error ManifestLabelError {
+        \\  label :: String
+        \\
+        \\  pub fn message(error_value :: ManifestLabelError) -> String {
+        \\    "bad label #{error_value.label}"
+        \\  }
+        \\}
+        \\
+        \\pub error ManifestListError {
+        \\  label :: String
+        \\
+        \\  pub fn message(error_value :: ManifestListError) -> String {
+        \\    ManifestListError.first_label(for label <- [error_value.label] { label })
+        \\  }
+        \\
+        \\  pub fn first_label([first | _] :: [String]) -> String {
+        \\    first
+        \\  }
+        \\
+        \\  pub fn first_label([] :: [String]) -> String {
+        \\    "no label"
+        \\  }
+        \\}
+        \\
+        \\pub struct Zap.Env {
+        \\}
+        \\
+        \\pub struct Zap.Manifest {
+        \\  name :: String
+        \\  version :: String
+        \\  kind :: Atom
+        \\}
+        \\
+        \\pub struct App.Builder {
+        \\  pub fn manifest(_env :: Zap.Env) -> Zap.Manifest {
+        \\    %Zap.Manifest{name: ManifestLabelError.message(%ManifestLabelError{label: "app"}), version: "0.1.0", kind: :bin}
+        \\  }
+        \\}
+    ;
+
+    var manifest_eval = try ctfeManifestDetailed(alloc, build_source, "default", null, .empty, lib_dir);
+    defer manifest_eval.deinit(alloc);
+    try testing.expectEqualStrings("bad label app", manifest_eval.config.name);
+}
+
 test "memoryManagerSelectionFromManifest preserves underscores in Type names" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

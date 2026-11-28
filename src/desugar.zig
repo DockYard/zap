@@ -120,10 +120,14 @@ pub const Desugarer = struct {
     /// parameter annotations and from typed `name :: T = v` bindings.
     capture_type_env: std.AutoHashMapUnmanaged(ast.StringId, *const ast.TypeExpr) = .empty,
 
-    /// The monotonic counters behind every name desugar synthesizes. Each
-    /// name must be unique program-wide, so one compilation threads ONE
-    /// instance through all of its staged `Desugarer`s
-    /// (`initWithSharedCounters`).
+    /// The monotonic counters behind every name desugar synthesizes. One
+    /// compilation threads ONE instance through all of its staged
+    /// `Desugarer`s (`initWithSharedCounters`), so the names are unique
+    /// within that compilation. They are NOT unique across compilations:
+    /// a daemon or incremental recompile starts again at 0 while cache-hit
+    /// programs keep the names an earlier compilation minted, which only
+    /// container-scoped names (`__for_N`, cached together with their
+    /// struct and its impls) tolerate; a global `__closure_N` can collide.
     pub const SharedCounters = struct {
         /// Synthesized closure structs (`__closure_N`): every generated
         /// `Callable` impl target name must be globally unique regardless
@@ -1097,6 +1101,12 @@ pub const Desugarer = struct {
     fn desugarImplDecl(self: *Desugarer, impl: *const ast.ImplDecl) !*const ast.ImplDecl {
         const enclosing_helpers = self.openHelperContainer();
         defer self.closeHelperContainer(enclosing_helpers);
+        // The impl's own scope is the scope its methods resolve bare names
+        // in (the collector collects them there), so a bare `&f/n` naming a
+        // sibling impl function eta-expands exactly as it does in a struct.
+        const enclosing_struct_scope = self.current_struct_scope;
+        defer self.current_struct_scope = enclosing_struct_scope;
+        self.current_struct_scope = if (self.graph) |graph| graph.implScopeForDecl(impl) else null;
         var functions: std.ArrayList(*const ast.FunctionDecl) = .empty;
         for (impl.functions) |function| {
             try functions.append(self.allocator, try self.desugarFunctionDecl(function));
@@ -4381,6 +4391,50 @@ test "impl-for-silent-nil: a for comprehension in a user impl method is lifted i
     try std.testing.expectEqualStrings("scaled", parser.interner.get(method.name));
     const tail = method.clauses[0].body.?[method.clauses[0].body.?.len - 1];
     try std.testing.expect(tail == .expr and tail.expr.* == .call);
+}
+
+test "silent-nil S1: a bare function reference in a user impl method eta-expands against the impl's own scope" {
+    // The impl's methods are collected into the impl's own scope. With no
+    // scope to resolve in, `desugarImplDecl` left a bare `&double/1` raw,
+    // so it reached HIR with no struct to name and lowered to a silent
+    // `nil`. Resolved in the impl's scope, it eta-expands exactly as the
+    // same reference does in a struct function.
+    const Collector = @import("collector.zig").Collector;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var parser = try Parser.init(alloc,
+        \\pub protocol Doubling {
+        \\  fn doubled(doubling) -> [i64]
+        \\}
+        \\
+        \\pub struct Pair {
+        \\  values :: [i64]
+        \\}
+        \\
+        \\pub impl Doubling for Pair {
+        \\  pub fn doubled(pair :: Pair) -> [i64] { Enum.map(pair.values, &double/1) }
+        \\  fn double(value :: i64) -> i64 { value * 2 }
+        \\}
+    );
+    defer parser.deinit();
+    const program = try parser.parseProgram();
+
+    var collector = try Collector.init(alloc, parser.interner, null);
+    try collector.collectProgram(&program);
+    try std.testing.expectEqual(@as(usize, 0), collector.errors.items.len);
+
+    var desugarer = Desugarer.init(alloc, parser.interner, &collector.graph);
+    const desugared = try desugarer.desugarProgram(&program);
+
+    const impl = try onlyImplForTest(desugared.top_items);
+    const method = impl.functions[0];
+    try std.testing.expectEqualStrings("doubled", parser.interner.get(method.name));
+    const call = method.clauses[0].body.?[0].expr.call;
+    try std.testing.expectEqual(@as(usize, 2), call.args.len);
+    try std.testing.expect(call.args[1].* == .anonymous_function);
+    try std.testing.expect(std.mem.startsWith(u8, parser.interner.get(call.args[1].anonymous_function.decl.name), "__fnref_eta_"));
 }
 
 test "impl-for-silent-nil: two staged desugarers sharing counters never mint the same __for_N helper name" {

@@ -3681,13 +3681,11 @@ pub const Retain = struct {
 };
 
 /// Flavor of release. Each kind selects a different runtime helper
-/// at ZIR-lowering time. Phase 2 Class B introduces this flavoring
-/// so the analysis-driven `releaseAny` / `freeAny` emissions
-/// (`emitDropSpecializationsForCurrentInstr` at zir_builder.zig:3934)
-/// can become first-class IR instructions consumed by the canonical
-/// `.release` handler. Same architectural rationale as `RetainKind`
-/// (Phase 1 Class A): the IR is the single source of truth for
-/// every retain/release the program executes.
+/// at ZIR-lowering time, so every release the analysis decides on is a
+/// first-class IR instruction consumed by the canonical `.release`
+/// handler. Same architectural rationale as `RetainKind` (Phase 1
+/// Class A): the IR is the single source of truth for every
+/// retain/release the program executes.
 pub const ReleaseKind = enum {
     /// Standard ARC release: decrement refcount; if zero, run the
     /// type's destructor (which deep-releases ARC-managed
