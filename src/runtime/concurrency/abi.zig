@@ -110,20 +110,41 @@ const pid_table = @import("pid_table.zig");
 const trace_module = @import("trace.zig");
 const observability = @import("observability.zig");
 
-/// Backing allocator for every runtime-owned structure this bridge
-/// creates (pid table, envelope-pool pages, scheduler records, payload
-/// ledger blocks, spawn closures, bootstrap manager states). The page
+/// Backing allocator for the runtime structures this bridge creates (pid
+/// table, envelope-pool pages, scheduler records, observability stores,
+/// per-process manager bindings, bootstrap manager states). The page
 /// allocator is deliberate: it allocates straight from the OS (mmap),
 /// carries no C-runtime init-order dependency, and keeps kernel memory
 /// visibly separate from whatever allocator user code links. (Since
 /// 7.1a the kernel object always compiles with `link_libc = true` —
 /// matching the final binary, so the `std.c` seams the kernel reads
 /// resolve on every target — but the page allocator remains the right
-/// choice on its own merits, not as a libc workaround.) Page
-/// granularity per small block is acceptable at Phase 2 volumes; the
-/// P2-J5 fragment walker and the plan-2.4 manager binding replace the
-/// two per-message/per-spawn consumers of this allocator.
+/// choice on its own merits, not as a libc workaround.) Payload-ledger
+/// blocks are the one exception: see `payload_block_allocator`.
 const backing_allocator = std.heap.page_allocator;
+
+/// Backing allocator for payload-ledger blocks (`Ledger`): copied-send
+/// payloads, spawn closures, exit/`DOWN` signal payloads, dead-letter
+/// forwards and socket flight cells. These are per-message, variable-size
+/// blocks that one thread allocates and another frees: the receiver's
+/// core, a sender undoing a failed send, or the deinit sweep. That is the
+/// workload a general-purpose allocator exists for. libc's allocator,
+/// linked into the kernel object since 7.1a, serves it from size-classed,
+/// thread-safe heaps with cross-thread free. It hands freed memory back
+/// under its own bounded policy (freed small blocks are reused or
+/// returned under memory pressure, large blocks are unmapped).
+///
+/// The page allocator this replaces mapped a fresh OS region for every
+/// block and unmapped it on free, so every copied `Process.send` paid an
+/// mmap and a munmap (P1-PROG-03a CP5 finding D1: an 8-byte round trip
+/// cost 8-13 us against ~200 ns for the kernel ping-pong). A kernel slab
+/// that amortizes pages for these blocks would re-implement this
+/// allocator, and the walker's serialized message on the same send
+/// already lives in it (`src/runtime.zig`, `serializeMessage`).
+/// Ownership does not change: the ledger stays the message system's
+/// accounting and sweep authority for every block, and no process's
+/// memory manager ever sees one.
+const payload_block_allocator = std.heap.c_allocator;
 
 // ---------------------------------------------------------------------------
 // C-ABI result codes
@@ -198,8 +219,9 @@ pub const ZapProcEntry = *const fn (
 /// can sweep blocks whose consuming event never happened (a payload
 /// dead-lettered by receiver teardown, a spawn closure whose process was
 /// killed before its first quantum). Blocks are the P2-J5 seam described
-/// in the module doc. All ledger mutation happens on the driver thread
-/// (sends and entry trampolines run on it — threading contract above).
+/// in the module doc. The memory comes from the ledger's backing allocator
+/// (`payload_block_allocator` in production); the header and body share
+/// one allocation.
 const LedgerBlock = struct {
     previous: ?*LedgerBlock,
     next: ?*LedgerBlock,
@@ -221,25 +243,36 @@ const LedgerBlock = struct {
 };
 
 /// Intrusive doubly-linked ledger of live `LedgerBlock`s with an exact
-/// count. Driver-thread only.
+/// count. Allocation and free run on any thread (see `lock`).
 const Ledger = struct {
+    /// Where every block's memory comes from and goes back to. Thread-safe
+    /// with cross-thread free (a block allocated on a sender's core is freed
+    /// on its receiver's), and it owns all caching of freed memory: the
+    /// ledger keeps none, so a consumed block's bytes go straight back to
+    /// it. Production passes `payload_block_allocator`.
+    backing_allocator: std.mem.Allocator,
     head: ?*LedgerBlock = null,
     live_block_count: usize = 0,
     /// Guards the intrusive list and the count (P4-J1): under M:N a `send` on
     /// any core allocates a payload block here, and a receiver's teardown on any
     /// core frees one, so both ends run cross-thread. A `std.atomic.Mutex`
     /// spinlock by kernel convention; the critical section is O(1) list surgery.
-    /// The backing-allocator call itself is done OUTSIDE the lock (it is
-    /// page-allocator and thread-safe on its own) so the syscall does not
-    /// serialize senders.
+    /// The backing-allocator call itself is done OUTSIDE the lock (the
+    /// allocator is thread-safe on its own) so it does not serialize senders.
     lock: std.atomic.Mutex = .unlocked,
+
+    /// An empty ledger whose blocks come from `block_allocator`. Allocates
+    /// nothing.
+    fn init(block_allocator: std.mem.Allocator) Ledger {
+        return .{ .backing_allocator = block_allocator };
+    }
 
     fn acquire(ledger: *Ledger) void {
         while (!ledger.lock.tryLock()) std.atomic.spinLoopHint();
     }
 
     fn allocate(ledger: *Ledger, body_byte_length: usize) error{OutOfMemory}!*LedgerBlock {
-        const raw = backing_allocator.alignedAlloc(
+        const raw = ledger.backing_allocator.alignedAlloc(
             u8,
             .of(LedgerBlock),
             @sizeOf(LedgerBlock) + body_byte_length,
@@ -271,7 +304,7 @@ const Ledger = struct {
             std.debug.assert(ledger.live_block_count > 0);
             ledger.live_block_count -= 1;
         }
-        freeBlockMemory(block);
+        ledger.freeBlockMemory(block);
     }
 
     fn sweep(ledger: *Ledger) void {
@@ -279,14 +312,14 @@ const Ledger = struct {
             ledger.head = block.next;
             std.debug.assert(ledger.live_block_count > 0);
             ledger.live_block_count -= 1;
-            freeBlockMemory(block);
+            ledger.freeBlockMemory(block);
         }
         std.debug.assert(ledger.live_block_count == 0);
     }
 
-    fn freeBlockMemory(block: *LedgerBlock) void {
+    fn freeBlockMemory(ledger: *Ledger, block: *LedgerBlock) void {
         const raw: [*]align(@alignOf(LedgerBlock)) u8 = @ptrCast(@alignCast(block));
-        backing_allocator.free(raw[0 .. @sizeOf(LedgerBlock) + block.body_byte_length]);
+        ledger.backing_allocator.free(raw[0 .. @sizeOf(LedgerBlock) + block.body_byte_length]);
     }
 };
 
@@ -1217,7 +1250,7 @@ pub const production_fiber_stack_size: usize = 1024 * 1024;
 export fn zap_proc_runtime_init() callconv(.c) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
 
-    runtime_state.ledger = .{};
+    runtime_state.ledger = .init(payload_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared here —
     // a non-null slot at `createObservabilityStores` means a previous
@@ -1362,7 +1395,7 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
 /// environment. Mirrors the seeded branch of `zap_proc_runtime_init`.
 fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
-    runtime_state.ledger = .{};
+    runtime_state.ledger = .init(payload_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
@@ -1435,7 +1468,7 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
 /// the runtime's own (they are runtime-owned).
 fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
-    runtime_state.ledger = .{};
+    runtime_state.ledger = .init(payload_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
@@ -3571,7 +3604,7 @@ export fn zap_socket_live_count() callconv(.c) i64 {
 /// 8-byte flight cell, CLOSES the domain slot (the in-flight envelope was the
 /// sole owner of the close obligation), closes the fd through the I/O seam, and
 /// frees the cell. Any-thread safe (a teardown drain runs on any core; the
-/// domain close is MED-2 atomic, `closeFd` and the page-allocator free are
+/// domain close is MED-2 atomic, `closeFd` and the ledger free are
 /// self-synchronizing) — the same discipline as `zap_blob_flight_release`.
 fn socketFlightReclaim(payload_pointer: [*]const u8) callconv(.c) void {
     var handle_bits: u64 = 0;
@@ -8057,6 +8090,249 @@ test "abi: payloads dead-lettered by receiver teardown are swept at deinit" {
     // its ledger block awaits the deinit sweep (module doc, payload seam).
     try testing.expectEqual(@as(usize, 1), payloadLedgerLiveBlockCount());
     zap_proc_runtime_deinit();
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+// ---------------------------------------------------------------------------
+// Payload-block allocation (P1-PROG-03a CP5 finding D1).
+//
+// Every ledger block — a copied send's payload, a spawn closure, a signal
+// payload, a dead-letter forward, a socket flight cell — takes its bytes from
+// the ledger's backing allocator. Until D1 that was the page allocator: one OS
+// mapping per copied send and one unmapping per free, which made an 8-byte
+// round trip cost 8-13 us against ~200 ns for the kernel ping-pong. These cells
+// pin the contract of the replacement at the ledger seam: small blocks share
+// pages, the ledger keeps no memory of its own once a block is consumed, an
+// allocation failure is a clean `out_of_memory` with nothing enqueued, and a
+// block allocated on one thread is freed on another.
+// ---------------------------------------------------------------------------
+
+test "abi: payload ledger — small blocks pack densely, never one OS page per block (D1)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+
+    const block_count = 64;
+    var blocks: [block_count]*LedgerBlock = undefined;
+    for (&blocks) |*slot| slot.* = try runtime_state.ledger.allocate(@sizeOf(u64));
+    defer {
+        for (blocks) |block| runtime_state.ledger.free(block);
+    }
+    try testing.expectEqual(@as(usize, block_count), payloadLedgerLiveBlockCount());
+
+    const page_size = std.heap.pageSize();
+    var distinct_pages: [block_count]usize = undefined;
+    var distinct_page_count: usize = 0;
+    for (blocks) |block| {
+        const page_number = @intFromPtr(block) / page_size;
+        if (std.mem.findScalar(usize, distinct_pages[0..distinct_page_count], page_number) == null) {
+            distinct_pages[distinct_page_count] = page_number;
+            distinct_page_count += 1;
+        }
+    }
+    // 64 live 8-byte payloads are about 2 KiB of header and body together, so
+    // they occupy a page or two. A page per block (the D1 shape) spans 64.
+    try testing.expect(distinct_page_count <= block_count / 8);
+}
+
+/// D1 OOM cell probe.
+const PayloadBlockOomProbe = struct {
+    failed_send_status: i32 = std.math.minInt(i32),
+    ledger_blocks_before_failure: usize = std.math.maxInt(usize),
+    ledger_blocks_after_failure: usize = std.math.maxInt(usize),
+    poll_after_failure: i32 = std.math.minInt(i32),
+    recovered_send_status: i32 = std.math.minInt(i32),
+    recovered_payload_matches: bool = false,
+};
+
+const payload_block_oom_message = [_]u8{ 0xD1, 0x0A, 0x11, 0x0C, 0x5E, 0x4D, 0x00, 0x01 };
+
+/// D1 OOM sender: with the ledger's backing allocator unable to allocate,
+/// a copied self-send must fail with `out_of_memory`, take no ledger block and
+/// enqueue nothing; with the allocator restored, the same send delivers.
+fn payloadBlockOomSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadBlockOomProbe = @ptrCast(@alignCast(argument.?));
+    const self_bits = zap_proc_self(process);
+    const ledger = &runtime_state.ledger;
+    probe.ledger_blocks_before_failure = ledger.live_block_count;
+    {
+        const working_backing = ledger.backing_allocator;
+        var exhausted_backing = std.testing.FailingAllocator.init(working_backing, .{ .fail_index = 0 });
+        ledger.backing_allocator = exhausted_backing.allocator();
+        defer ledger.backing_allocator = working_backing;
+        probe.failed_send_status = zap_proc_send(
+            process,
+            self_bits,
+            &payload_block_oom_message,
+            payload_block_oom_message.len,
+        );
+    }
+    probe.ledger_blocks_after_failure = ledger.live_block_count;
+    probe.poll_after_failure = zap_proc_receive_wait_timeout(process, 0);
+
+    probe.recovered_send_status = zap_proc_send(
+        process,
+        self_bits,
+        &payload_block_oom_message,
+        payload_block_oom_message.len,
+    );
+    var received_pointer: ?[*]const u8 = null;
+    var received_length: usize = 0;
+    const envelope = zap_proc_receive_park(process, &received_pointer, &received_length);
+    if (received_pointer) |pointer| {
+        probe.recovered_payload_matches = std.mem.eql(u8, pointer[0..received_length], &payload_block_oom_message);
+    }
+    zap_proc_envelope_free(process, envelope);
+}
+
+test "abi: payload ledger — a copied send whose block cannot be allocated returns out_of_memory and enqueues nothing (D1)" {
+    // Single-core seeded backend: the backing-allocator injection above must
+    // not race another core's ledger traffic.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0xD1_0001, 1));
+    defer zap_proc_runtime_deinit();
+    bindTestManager();
+
+    var probe = PayloadBlockOomProbe{};
+    const sender_bits = zap_proc_spawn(payloadBlockOomSenderEntry, &probe);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(ZapProcStatus.out_of_memory, probe.failed_send_status);
+    try testing.expectEqual(probe.ledger_blocks_before_failure, probe.ledger_blocks_after_failure);
+    try testing.expectEqual(ZapProcWaitOutcome.timed_out, probe.poll_after_failure);
+    try testing.expectEqual(ZapProcStatus.ok, probe.recovered_send_status);
+    try testing.expect(probe.recovered_payload_matches);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+}
+
+/// Payload sizes the retention cell cycles through: sub-word, word, the
+/// common small-message range, page-sized, and multi-page blocks.
+const payload_retention_sizes = [_]usize{ 1, 7, 8, 24, 100, 1000, 4096, 16 * 1024, 64 * 1024, 256 * 1024 };
+const payload_retention_message_count: usize = 4 * payload_retention_sizes.len;
+var payload_retention_source: [256 * 1024]u8 = undefined;
+
+fn payloadRetentionByte(index: usize) u8 {
+    return @truncate(index *% 31 +% 7);
+}
+
+/// D1 retention cell probe.
+const PayloadRetentionProbe = struct {
+    receiver_bits: u64 = 0,
+    sent_count: usize = 0,
+    verified_count: usize = 0,
+};
+
+fn payloadRetentionReceiverEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionProbe = @ptrCast(@alignCast(argument.?));
+    for (0..payload_retention_message_count) |message_index| {
+        var received_pointer: ?[*]const u8 = null;
+        var received_length: usize = 0;
+        const envelope = zap_proc_receive_park(process, &received_pointer, &received_length);
+        const expected_length = payload_retention_sizes[message_index % payload_retention_sizes.len];
+        if (received_pointer) |pointer| {
+            if (received_length == expected_length and
+                std.mem.eql(u8, pointer[0..received_length], payload_retention_source[0..expected_length]))
+            {
+                probe.verified_count += 1;
+            }
+        }
+        zap_proc_envelope_free(process, envelope);
+    }
+}
+
+fn payloadRetentionSenderEntry(process: *anyopaque, argument: ?*anyopaque) callconv(.c) void {
+    const probe: *PayloadRetentionProbe = @ptrCast(@alignCast(argument.?));
+    for (0..payload_retention_message_count) |message_index| {
+        const length = payload_retention_sizes[message_index % payload_retention_sizes.len];
+        if (zap_proc_send(process, probe.receiver_bits, &payload_retention_source, length) == ZapProcStatus.ok) {
+            probe.sent_count += 1;
+        }
+    }
+}
+
+test "abi: payload ledger — every consumed block goes back to the backing allocator; the ledger retains nothing (D1)" {
+    for (&payload_retention_source, 0..) |*byte, index| byte.* = payloadRetentionByte(index);
+
+    // Single-core seeded backend: the counting wrapper is not thread-safe.
+    try testing.expectEqual(ZapProcStatus.ok, runtimeInitSeededForTest(0xD1_0002, 1));
+    defer zap_proc_runtime_deinit();
+    var counting_backing = std.testing.FailingAllocator.init(runtime_state.ledger.backing_allocator, .{});
+    runtime_state.ledger.backing_allocator = counting_backing.allocator();
+    bindTestManager();
+
+    var probe = PayloadRetentionProbe{};
+    probe.receiver_bits = zap_proc_spawn(payloadRetentionReceiverEntry, &probe);
+    try testing.expect(probe.receiver_bits != concurrency.Pid.invalid.toBits());
+    const sender_bits = zap_proc_spawn(payloadRetentionSenderEntry, &probe);
+    try testing.expect(sender_bits != concurrency.Pid.invalid.toBits());
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_run_until_quiescent());
+
+    try testing.expectEqual(payload_retention_message_count, probe.sent_count);
+    try testing.expectEqual(payload_retention_message_count, probe.verified_count);
+    try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
+    // Two spawn closures plus one block per message, each returned the moment
+    // it was consumed: whatever memory stays cached afterwards is the backing
+    // allocator's own bounded policy, never the ledger's.
+    try testing.expectEqual(payload_retention_message_count + 2, counting_backing.allocations);
+    try testing.expectEqual(counting_backing.allocations, counting_backing.deallocations);
+    try testing.expectEqual(counting_backing.allocated_bytes, counting_backing.freed_bytes);
+}
+
+/// Blocks per batch in the cross-thread free cell.
+const cross_thread_block_count: usize = 512;
+
+fn crossThreadBlockLength(index: usize) usize {
+    return 1 + (index * 37) % 2048;
+}
+
+fn crossThreadBlockByte(index: usize) u8 {
+    return @truncate(index *% 13 +% 5);
+}
+
+fn allocateCrossThreadBatch(blocks: []*LedgerBlock) !void {
+    for (blocks, 0..) |*slot, index| {
+        const length = crossThreadBlockLength(index);
+        const block = try runtime_state.ledger.allocate(length);
+        @memset(block.bodyPointer()[0..length], crossThreadBlockByte(index));
+        slot.* = block;
+    }
+}
+
+/// Free a batch another thread allocated, checking every byte it wrote first.
+fn freeCrossThreadBatch(blocks: []const *LedgerBlock, intact_count: *usize) void {
+    for (blocks, 0..) |block, index| {
+        const length = crossThreadBlockLength(index);
+        const body = block.bodyPointer()[0..length];
+        if (block.body_byte_length == length and
+            std.mem.allEqual(u8, body, crossThreadBlockByte(index)))
+        {
+            intact_count.* += 1;
+        }
+        runtime_state.ledger.free(block);
+    }
+}
+
+test "abi: payload ledger — blocks allocated on one thread are freed on another while it keeps allocating (D1)" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+
+    var first_batch: [cross_thread_block_count]*LedgerBlock = undefined;
+    var second_batch: [cross_thread_block_count]*LedgerBlock = undefined;
+    try allocateCrossThreadBatch(&first_batch);
+
+    // The freeing thread returns the first batch while this thread allocates
+    // the second: concurrent allocate and cross-thread free on the ledger.
+    var first_batch_intact: usize = 0;
+    const freeing_thread = try std.Thread.spawn(.{}, freeCrossThreadBatch, .{ @as([]const *LedgerBlock, &first_batch), &first_batch_intact });
+    const second_allocation = allocateCrossThreadBatch(&second_batch);
+    freeing_thread.join();
+    try second_allocation;
+    try testing.expectEqual(cross_thread_block_count, first_batch_intact);
+    try testing.expectEqual(cross_thread_block_count, payloadLedgerLiveBlockCount());
+
+    var second_batch_intact: usize = 0;
+    const second_freeing_thread = try std.Thread.spawn(.{}, freeCrossThreadBatch, .{ @as([]const *LedgerBlock, &second_batch), &second_batch_intact });
+    second_freeing_thread.join();
+    try testing.expectEqual(cross_thread_block_count, second_batch_intact);
     try testing.expectEqual(@as(usize, 0), payloadLedgerLiveBlockCount());
 }
 
