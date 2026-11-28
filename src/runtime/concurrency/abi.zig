@@ -113,39 +113,47 @@ const observability = @import("observability.zig");
 
 /// Backing allocator for the runtime structures this bridge creates (pid
 /// table, envelope-pool pages, scheduler records, observability stores,
-/// per-process manager bindings, bootstrap manager states). The page
-/// allocator is deliberate: it allocates straight from the OS (mmap),
-/// carries no C-runtime init-order dependency, and keeps kernel memory
-/// visibly separate from whatever allocator user code links. (Since
-/// 7.1a the kernel object always compiles with `link_libc = true` —
-/// matching the final binary, so the `std.c` seams the kernel reads
-/// resolve on every target — but the page allocator remains the right
-/// choice on its own merits, not as a libc workaround.) Payload-ledger
-/// blocks are the one exception: see `payload_block_allocator`.
+/// bootstrap manager states). The page allocator is deliberate: it
+/// allocates straight from the OS (mmap), carries no C-runtime init-order
+/// dependency, and keeps kernel memory visibly separate from whatever
+/// allocator user code links. (Since 7.1a the kernel object always
+/// compiles with `link_libc = true` — matching the final binary, so the
+/// `std.c` seams the kernel reads resolve on every target — but the page
+/// allocator remains the right choice on its own merits, not as a libc
+/// workaround.) The small blocks the runtime allocates per message and per
+/// process are the exception: see `message_and_process_block_allocator`.
 const backing_allocator = std.heap.page_allocator;
 
-/// Backing allocator for payload-ledger blocks (`Ledger`): copied-send
-/// payloads, spawn closures, exit/`DOWN` signal payloads, dead-letter
-/// forwards and socket flight cells. These are per-message, variable-size
-/// blocks that one thread allocates and another frees: the receiver's
-/// core, a sender undoing a failed send, or the deinit sweep. That is the
-/// workload a general-purpose allocator exists for. libc's allocator,
-/// linked into the kernel object since 7.1a, serves it from size-classed,
-/// thread-safe heaps with cross-thread free. It hands freed memory back
-/// under its own bounded policy (freed small blocks are reused or
-/// returned under memory pressure, large blocks are unmapped).
+/// Backing allocator for the small blocks whose lifetime is one message or
+/// one process:
+///
+/// * payload-ledger blocks (`Ledger`): copied-send payloads, spawn
+///   closures, exit/`DOWN` signal payloads, dead-letter forwards and socket
+///   flight cells;
+/// * per-process manager bindings (`ProcessManagerBinding`), one per spawn.
+///
+/// These are small, variable-count blocks that one thread allocates and
+/// another may free: a payload on the receiver's core, a sender undoing a
+/// failed send, or a teardown; a binding on whichever core tears its
+/// process down after a steal. That is the workload a general-purpose
+/// allocator exists for. libc's allocator, linked into the kernel object
+/// since 7.1a, serves it from size-classed, thread-safe heaps with
+/// cross-thread free. It hands freed memory back under its own bounded
+/// policy (freed small blocks are reused or returned under memory pressure,
+/// large blocks are unmapped).
 ///
 /// The page allocator this replaces mapped a fresh OS region for every
 /// block and unmapped it on free, so every copied `Process.send` paid an
 /// mmap and a munmap (P1-PROG-03a CP5 finding D1: an 8-byte round trip
-/// cost 8-13 us against ~200 ns for the kernel ping-pong). A kernel slab
-/// that amortizes pages for these blocks would re-implement this
-/// allocator, and the walker's serialized message on the same send
-/// already lives in it (`src/runtime.zig`, `serializeMessage`).
-/// Ownership does not change: the ledger stays the message system's
-/// accounting and sweep authority for every block, and no process's
-/// memory manager ever sees one.
-const payload_block_allocator = std.heap.c_allocator;
+/// cost 8-13 us against ~200 ns for the kernel ping-pong), and so did
+/// every spawn for its binding. A kernel slab that amortizes pages for
+/// these blocks would re-implement this allocator, and the walker's
+/// serialized message on the same send already lives in it
+/// (`src/runtime.zig`, `serializeMessage`). Ownership does not change: the
+/// ledger stays the message system's accounting and sweep authority for
+/// every payload block, no process's memory manager ever sees one, and a
+/// binding still lives exactly as long as its process.
+const message_and_process_block_allocator = std.heap.c_allocator;
 
 // ---------------------------------------------------------------------------
 // C-ABI result codes
@@ -221,9 +229,8 @@ pub const ZapProcEntry = *const fn (
 /// quantum or its teardown before one), and `zap_proc_runtime_deinit`
 /// sweeps whatever the processes still live at deinit had not consumed.
 /// Blocks are the P2-J5 seam described in the module doc. The memory comes
-/// from the ledger's backing allocator
-/// (`payload_block_allocator` in production); the header and body share
-/// one allocation.
+/// from the ledger's backing allocator (`message_and_process_block_allocator`
+/// in production); the header and body share one allocation.
 const LedgerBlock = struct {
     previous: ?*LedgerBlock,
     next: ?*LedgerBlock,
@@ -251,7 +258,7 @@ const Ledger = struct {
     /// with cross-thread free (a block allocated on a sender's core is freed
     /// on its receiver's), and it owns all caching of freed memory: the
     /// ledger keeps none, so a consumed block's bytes go straight back to
-    /// it. Production passes `payload_block_allocator`.
+    /// it. Production passes `message_and_process_block_allocator`.
     backing_allocator: std.mem.Allocator,
     head: ?*LedgerBlock = null,
     live_block_count: usize = 0,
@@ -595,7 +602,8 @@ fn processBinding(manager_state: ?*anyopaque) *ProcessManagerBinding {
 /// manager's `declared_caps` and refuse a model unsound on this target (the
 /// plan item 3.5 capability matrix) before any heap exists; then call the
 /// core vtable's `init` to create this process's private heap, wrap
-/// `{core, context}` in a heap-allocated `ProcessManagerBinding`, and mint the
+/// `{core, context}` in a `ProcessManagerBinding` from
+/// `message_and_process_block_allocator` (no OS mapping per spawn), and mint the
 /// immutable `ManagerAdmission` (model + relocation admission) that rides in
 /// the returned `ManagerContext` into the PCB. The scheduler stamps the pid's
 /// model bits from that admission. Returns null on an unsound model, an `init`
@@ -613,7 +621,7 @@ fn createProcessBinding(core: *const ZapMemoryManagerCoreV1) ?process_module.Man
     // exclusion — so a DIFFERENT manager can still be selected on the target.
     if (!managerModelSoundOnTarget(model)) return null;
     const context = core.init(null) orelse return null;
-    const binding = backing_allocator.create(ProcessManagerBinding) catch {
+    const binding = message_and_process_block_allocator.create(ProcessManagerBinding) catch {
         core.deinit(context);
         return null;
     };
@@ -699,7 +707,7 @@ fn processDeallocateThunk(manager_state: ?*anyopaque, memory: [*]u8, byte_length
 fn processTeardownThunk(manager_state: ?*anyopaque) void {
     const binding = processBinding(manager_state);
     binding.core.deinit(binding.context);
-    backing_allocator.destroy(binding);
+    message_and_process_block_allocator.destroy(binding);
 }
 
 /// Per-process heap bytes (plan item 1.6), resolved through the manager's
@@ -1262,7 +1270,7 @@ pub const production_fiber_stack_size: usize = 1024 * 1024;
 export fn zap_proc_runtime_init() callconv(.c) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
 
-    runtime_state.ledger = .init(payload_block_allocator);
+    runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared here —
     // a non-null slot at `createObservabilityStores` means a previous
@@ -1407,7 +1415,7 @@ export fn zap_proc_runtime_init() callconv(.c) i32 {
 /// environment. Mirrors the seeded branch of `zap_proc_runtime_init`.
 fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
-    runtime_state.ledger = .init(payload_block_allocator);
+    runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
@@ -1480,7 +1488,7 @@ fn runtimeInitSeededForTest(seed: u64, core_count: usize) i32 {
 /// the runtime's own (they are runtime-owned).
 fn runtimeInitProductionForTest(pool_options: concurrency.SchedulerPool.Options) i32 {
     if (runtime_initialized) return ZapProcStatus.already_initialized;
-    runtime_state.ledger = .init(payload_block_allocator);
+    runtime_state.ledger = .init(message_and_process_block_allocator);
     runtime_state.manager_registry = @splat(null);
     // P0-12: the observability store slots are NEVER pre-cleared (see
     // `zap_proc_runtime_init`) — `createObservabilityStores` asserts the
@@ -5956,6 +5964,39 @@ test "abi: per-process binding mints a fresh private context and wholesale-frees
     second.teardown();
     try testing.expectEqual(@as(usize, 2), TestManagerCore.deinit_total.load(.monotonic));
     try testing.expectEqual(@as(usize, 0), TestManagerCore.live_context_count.load(.monotonic));
+}
+
+test "abi: per-process manager bindings pack densely, never one OS page per spawn" {
+    try testing.expectEqual(ZapProcStatus.ok, zap_proc_runtime_init());
+    defer zap_proc_runtime_deinit();
+    TestManagerCore.resetAccounting();
+    bindTestManager();
+
+    // Every spawn mints one binding (`spawnAtWith`); 64 live ones are what 64
+    // live processes hold.
+    const binding_count = 64;
+    var bindings: [binding_count]process_module.ManagerContext = undefined;
+    var created_count: usize = 0;
+    defer {
+        for (bindings[0..created_count]) |binding| binding.teardown();
+    }
+    while (created_count < binding_count) : (created_count += 1) {
+        bindings[created_count] = createProcessBinding(&TestManagerCore.core) orelse return error.TestUnexpectedResult;
+    }
+
+    const page_size = std.heap.pageSize();
+    var distinct_pages: [binding_count]usize = undefined;
+    var distinct_page_count: usize = 0;
+    for (bindings) |binding| {
+        const page_number = @intFromPtr(binding.manager_state.?) / page_size;
+        if (std.mem.findScalar(usize, distinct_pages[0..distinct_page_count], page_number) == null) {
+            distinct_pages[distinct_page_count] = page_number;
+            distinct_page_count += 1;
+        }
+    }
+    // 64 bindings of under 100 bytes each fit in a page or two. A page per
+    // binding (an OS mapping per spawn, the D1 shape) spans 64.
+    try testing.expect(distinct_page_count <= binding_count / 8);
 }
 
 test "abi: zap_proc_bind_manager validates the core ABI and gates spawn (no fallback arena)" {
