@@ -14038,6 +14038,22 @@ const ManifestDaemonEndpoint = struct {
         closeFd(self.read_fd, true);
         closeFd(self.keepalive_write_fd, true);
     }
+
+    /// Whether `endpoint_path` still names this endpoint's FIFO. It stops
+    /// doing so once a successor daemon of the same build identity has
+    /// replaced the FIFO (`spawnManifestDaemon` deletes the endpoint before
+    /// it starts one), or once the cache directory was removed under this
+    /// daemon. The FIFO stays open as long as the endpoint is, so no other
+    /// file can take over its inode in the meantime.
+    fn isNamedBy(self: ManifestDaemonEndpoint, endpoint_path: []const u8) !bool {
+        const fifo: std.Io.File = .{ .handle = self.read_fd, .flags = .{ .nonblocking = true } };
+        const fifo_stat = try fifo.stat(global_io);
+        const path_stat = std.Io.Dir.cwd().statFile(global_io, endpoint_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return false,
+            else => |stat_err| return stat_err,
+        };
+        return path_stat.kind == .named_pipe and path_stat.inode == fifo_stat.inode;
+    }
 };
 
 fn closeFd(fd: std.posix.fd_t, nonblocking: bool) void {
@@ -15413,14 +15429,23 @@ fn runManifestIncrementalDaemon(allocator: std.mem.Allocator, endpoint_path: []c
 }
 
 /// Remove a stopping daemon's endpoint, pid file and, when it served a
-/// session, link directory.
+/// session, link directory. All three are named by build identity alone,
+/// so they are the stopping daemon's only while its own FIFO (`endpoint`)
+/// still holds the endpoint name. Once a successor daemon of the same
+/// identity has replaced the endpoint, they are the successor's, and the
+/// stopping daemon leaves them.
+///
+/// The ownership check and the deletions are separate steps. A successor
+/// can only appear between them if a client starts one in that instant,
+/// which needs this daemon to look dead or unresponsive to that client
+/// while it is still running its own exit.
 fn deleteStoppingManifestDaemonFiles(
     endpoint: ManifestDaemonEndpoint,
     endpoint_path: []const u8,
     pid_path: []const u8,
     link_directory: ?[]const u8,
 ) !void {
-    _ = endpoint;
+    if (!try endpoint.isNamedBy(endpoint_path)) return;
     if (link_directory) |directory| try std.Io.Dir.cwd().deleteTree(global_io, directory);
     try deleteManifestDaemonFileIfPresent(endpoint_path);
     try deleteManifestDaemonFileIfPresent(pid_path);
