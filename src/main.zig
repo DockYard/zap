@@ -8764,8 +8764,9 @@ fn compileAndLink(
 /// `declared_caps` → `memory_elision.reclamationModel` — so the compiler never
 /// hardcodes a manager name. Per-spawn managers pass the same admission as the
 /// manifest manager (P0-09 `admitManagerSelection`, against the build's
-/// execution model): a selection with no root provider is a compile error at
-/// the spawn site. The DISTINCT non-manifest
+/// execution model): a selection with no root provider is a compile error AT
+/// THE SPAWN SITE, carried through `SpawnManagerResolveFailure` so the user
+/// sees one located message. The DISTINCT non-manifest
 /// managers accumulate into `registrations` (registry indices 1..; the manifest
 /// default is index 0 = `zap_active_manager`), which the ZIR backend turns into
 /// the linked `zap_spawn_manager_<index>` sibling modules + the
@@ -8807,14 +8808,27 @@ const SpawnManagerAccumulator = struct {
     fn resolveCallback(
         context: *anyopaque,
         manager_type_name: []const u8,
+        failure: *zap.monomorphize.SpawnManagerResolveFailure,
     ) zap.monomorphize.SpawnManagerResolveError!zap.monomorphize.ResolvedSpawnManager {
         const self: *SpawnManagerAccumulator = @ptrCast(@alignCast(context));
-        return self.resolveManager(manager_type_name);
+        return self.resolveManager(manager_type_name, failure);
+    }
+
+    /// Record the refusal the spawn site reports for `manager_type_name`.
+    fn refuse(
+        self: *SpawnManagerAccumulator,
+        failure: *zap.monomorphize.SpawnManagerResolveFailure,
+        comptime format: []const u8,
+        arguments: anytype,
+    ) zap.monomorphize.SpawnManagerResolveError {
+        failure.message = std.fmt.allocPrint(self.alloc, format, arguments) catch return error.OutOfMemory;
+        return error.ManagerResolutionFailed;
     }
 
     fn resolveManager(
         self: *SpawnManagerAccumulator,
         manager_type_name: []const u8,
+        failure: *zap.monomorphize.SpawnManagerResolveFailure,
     ) zap.monomorphize.SpawnManagerResolveError!zap.monomorphize.ResolvedSpawnManager {
         // Dedup: a manager seen at a prior spawn site is resolved exactly once.
         for (self.resolved.items) |entry| {
@@ -8834,25 +8848,13 @@ const SpawnManagerAccumulator = struct {
             self.target_name,
             self.build_opts,
         ) catch |err| {
-            std.debug.print(
-                "Error: could not resolve adapter for per-spawn memory manager '{s}': {s}\n",
-                .{ manager_type_name, @errorName(err) },
-            );
-            return error.ManagerResolutionFailed;
+            return self.refuse(failure, "could not resolve the adapter for per-spawn memory manager '{s}': {s}", .{ manager_type_name, @errorName(err) });
         };
         const adapter = adapter_eval.manager orelse {
-            std.debug.print(
-                "Error: per-spawn memory manager '{s}' does not implement Memory.Manager\n",
-                .{manager_type_name},
-            );
-            return error.ManagerResolutionFailed;
+            return self.refuse(failure, "per-spawn memory manager '{s}' does not implement Memory.Manager", .{manager_type_name});
         };
         const adapter_source_path = adapter.adapter_source_path orelse {
-            std.debug.print(
-                "Error: per-spawn memory manager '{s}' has no resolvable adapter source path\n",
-                .{manager_type_name},
-            );
-            return error.ManagerResolutionFailed;
+            return self.refuse(failure, "per-spawn memory manager '{s}' has no resolvable adapter source path", .{manager_type_name});
         };
 
         // Package backend + `.zapmem` validation → declared_caps, then the
@@ -8864,11 +8866,8 @@ const SpawnManagerAccumulator = struct {
         options.adapter = .{ .type_name = adapter.type_name, .adapter_source_path = adapter_source_path };
 
         const resolved_manager = zap.memory_driver.resolve(self.alloc, options, &driver_diag) catch |err| {
-            std.debug.print(
-                "Error: per-spawn memory manager '{s}' resolution failed: {s}\n  {s}\n",
-                .{ manager_type_name, @errorName(err), driver_diag.text() },
-            );
-            return error.ManagerResolutionFailed;
+            if (driver_diag.text().len > 0) return self.refuse(failure, "{s}", .{driver_diag.text()});
+            return self.refuse(failure, "per-spawn memory manager '{s}' resolution failed: {s}", .{ manager_type_name, @errorName(err) });
         };
 
         const model = zap.memory_elision.reclamationModel(resolved_manager.declared_caps);
