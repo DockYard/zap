@@ -1,0 +1,123 @@
+SILENT-NIL: VERIFY
+STALE-SYMBOLS: CHANGES REQUESTED
+
+This is a read-only review of 6b567535 and 9b142d3d, the Lane A handoff, and the critic reports from iterations 36, 37 and 43. I made no edits and ran no builds. Every claim below comes from reading the code: where I say a path is reachable, I traced it but did not run it. I left no files behind.
+
+## SILENT-NIL (6b567535)
+
+**Check 1. S1 is closed, and no path now turns a function reference into nil.**
+- `desugarImplDecl` (desugar.zig:1101-1109) resolves names in the impl's own scope, found by `ScopeGraph.implScopeForDecl` (scope.zig:1775). A bare `&f/n` in argument position now eta-expands exactly as it does in a struct.
+- HIR `currentStructName` (hir.zig:5195) now names the impl's target struct.
+- The only place that used to fabricate a value, hir.zig:5329, now calls `reportUnownedFunctionReference` (hir.zig:9072), which records a located error with the poison type.
+- HIR lowers an impl only when its target is in `program.structs`, and splices its groups onto that struct (hir.zig:5621-5660). So "the impl's target" is the right owner for every impl kind:
+  - a protocol impl on a struct;
+  - an impl on a native type (an `@native_type` struct such as `Integer` or `List`);
+  - a closure impl (`__closure_N`).
+- Dotted targets go through `internDottedStructName`, the same call used for struct entries.
+- The desugar test and both HIR tests are genuine reds against the base.
+
+**S2: the regression was not real.**
+- `collectAllFromUnits` already macro-expands, desugars and re-collects into a fresh `final_collector` built from the desugared AST (compiler.zig:4447-4581 and the twin at 4706-4840). It returns `.merged_program = desugared_program` and `.collector = final_collector`.
+- So `compileForCtfe` starts with impl entries that already point at desugared bodies. The iteration-43 critic missed that its input is already desugared, which is why the lane could not reproduce it.
+- The new refresh in `compileForCtfe` (compiler.zig:4870-4876) is harmless:
+  - it keeps the impl entries on the same generation as the struct functions it re-desugars;
+  - `registerSynthesizedClosureTypes` does nothing there, because re-desugaring mints no new closures.
+- The builder test can only ever act as a guard; it can never be a red.
+
+**S3 and N1 are closed.**
+- S3: `mergePrograms` is reused.
+- N1: the new filter, "target is among the structs registered in this call", is strictly tighter than the old one, and its unit test is a real red.
+
+**Non-blocking findings**
+- **a. Two comments still state the false S2 premise.**
+  - Where: compiler.zig:4863-4870 and the builder.zig:3779 test comment.
+  - Fix: say the actual reason, which is keeping impl entries on the same generation as the struct functions `compileForCtfe` re-desugars.
+- **b. The commit duplicates a helper.**
+  - The new impl loop in `currentStructName` (hir.zig:5201-5204) repeats the "struct scope, else impl target" walk already in `functionEmitsErrorUnion` (hir.zig:~9444-9470).
+  - Fix: extract one container-struct-for-scope helper and use it in both places.
+- **c. The multi-entry tie-break in `implScopeForDecl` (scope.zig:1786-1793) is untested and is defeated elsewhere.**
+  - `updateImplDeclsInProgram` (compiler.zig:7150-7157) refreshes every entry with the same protocol and target to the same declaration.
+  - With `impl P(i64) for T` and `impl P(String) for T`, both entries end up holding the second declaration. The identity branch then returns the first entry's scope for the second impl, and HIR lowers one declaration twice.
+  - This predates the commit, and nothing in lib/ or test/ has that shape.
+  - Fix: match `protocol_type_args` in `updateImplDeclsInProgram`, add a red test, and ledger it.
+- **d. Unverified edge case.** A bare `&f/n` in value position inside an escaping closure now names `__closure_N` instead of nil. The type checker probably rejects it first. Ledger it.
+- **e. Desugar behaviour is wider than before.**
+  - `calleeParamTypeAnnotation` now resolves callees local to the impl. A closure literal passed to an impl helper whose parameter is a type variable now boxes, the same as in structs.
+  - No impl in lib/ or test/ does this. `stage_test` and `stream_test` fail with CollectFailed on both base and new, so they cannot catch a regression here.
+
+## STALE-SYMBOLS (9b142d3d)
+
+**Check 2, what is confirmed:**
+- **The encoders.** `ir.qualifiedFunctionSymbol`, `ir.structFunctionSymbol` and `ast.StructName.symbolPrefix` / `ast.structSymbolPrefix` are the only encoders. `mangleSymbolForZig` has no caller besides the packer.
+- **The escape loops.** Only two remain: `ast.escapeUnderscoresForSymbol` and the character map inside `mangleSymbolForZig`.
+- **The macro_eval, types.zig and vtable adapter fixes** are correct.
+- **The `BoxedImplSpec` fix** is correct: `specialized_name` is the IR group's interned name, packed by the same function.
+- **CTFE.** `resolveCalleeName` now folds exact-arity calls in the current or named struct. Calls needing default arguments, `__clause_N` entry points, imported bare calls and specializations still fail closed as "not folded". The interpreter is `pure_only` by default (ctfe.zig:2572), and no attribute in lib/ or test/ has a call value.
+- **Cache identity is unchanged; no version bump is needed.**
+  - `frontendAstFunctionKey` produces exactly the same bytes as before (`{mangled}__{arity}`).
+  - The changes in IR shape are covered because the build and script caches are keyed on the compiler's identity (build_cache.zig:559, main.zig:1673-1681).
+- **The drift test (ir.zig:22196) is meaningful as far as it goes.** It holds the runtime's table equal to the packer's output. It does not check the `Kernel.` linkage format or the signatures in lib/kernel.zap.
+
+**BLOCKING**
+
+**B1. tools/zap_addr2line_test.zig:244 and :274 still look up `Crasher.blow_up__0`, the old encoding.**
+- The packer produces `Crasher.blow__up__0`.
+- `staticAddressOf` (lines 151-172) returns null both when nm fails and when the symbol is absent. Both tests turn that null into `SkipZigTest` with the message "nm unavailable".
+- So once CD-16 lands, two of the three cases will skip instead of passing. That is exactly the "a skip hides a regression" shape this commit removes from `buildCrasherAndGetBinary`.
+- The comment at lines 235-243 ("a null here now means nm is genuinely unavailable") is false.
+- Fix:
+  - Spell the symbol `Crasher.blow__up__0`, citing `ir.qualifiedFunctionSymbol`, or rename the fixture function so it has no underscore.
+  - Make `staticAddressOf` return a skip only when nm cannot run, and fail with the nm output when the symbol is absent.
+- `Crasher.deeper__0` is fine.
+
+**Non-blocking**
+- **N1. One old-format function-name string is still built.**
+  - Where: `impl_function_name`, built at ir.zig:17270, 17478 and 17739 as `{target}__{method}__{arity}` with the method name unmangled.
+  - Its doc (ir.zig:262-268) claims it is the name `call_named` uses; that is false.
+  - Its only consumer is the cache-identity comparison at compiler.zig:7755.
+  - This contradicts the commit's claim that "nothing retypes the packing".
+  - Fix: delete the field and that comparison (the method name, `impl_local_symbol` and arity already carry identity), or pack it through the packer.
+- **N2. `findManifestFunction` (builder.zig:1572) matches by suffix.**
+  - It accepts `__manifest__1`, `__manifest`, `manifest__1` and `manifest`.
+  - That retypes the packing (harmless for `manifest`, which has no underscore) and fails open: the first struct with a `manifest/1` wins, not the root.
+  - Fix: derive the root's symbol through `structFunctionSymbol`. This predates the commit; ledger it.
+- **N3. zir_builder.zig hand-decodes the old packing in two fallbacks.**
+  - Where: the base-name match in `findFunctionByLocalName` (4349-4359) and the strip-at-the-first-`__` fallback (8357-8366).
+  - Neither can match an underscored name under the injective encoding. They are reached only through the bare-name fallback in `resolveBareCall` (ir.zig:~21929).
+  - Fix: delete them if they are unreachable, otherwise compare against the packer's output. Ledger it.
+- **N4. A stale doc comment.** types.zig:5344-5347 still says multi-segment names "join with `_`".
+- **N5. ARC disposal changes for underscored methods.**
+  - The vtable adapter now finds the owned receiver convention for underscored methods (zir_builder.zig:3335-3343, 3570), so it uses `freeAnyConsumedCell` instead of `freeAny`.
+  - That is the correct direction: before, an owned receiver was disposed of twice.
+  - It is not exercised end to end until CD-16 is fixed. Once it is, also assert in the uncaught-raise fixture that no `Kernel.do_raise/1` frame is printed.
+
+**Check 3. The zap_addr2line test fails for the right reason.**
+- At the new commit the crasher fails to build only on the CD-16 header; the abort-symbol link error is gone. Failing rather than skipping is correct.
+- It is acceptable as a committed red only if it is ledgered as a named expected-red cell owned by CD-16, as the ledger cell is. Otherwise a red `zig build test` will hide new reds.
+- Even then, it cannot go green after CD-16 until B1 is fixed.
+
+**Check 4. The escalated items 3 and 4.**
+- **The module-naming part of the escalation is right.**
+  - These are tied to native module naming: `protocolNamePrefix` (ir.zig:17790), zir `moduleNamesMatchIgnoringDots`, ir `namesEqlDotSanitized`, and the backend normalizer in main.zig:6075-6193 (module hashes are keyed by module name).
+  - Making them exact needs an injective module-name form in every place that produces or consumes a module name, and those names are also cache keys. Escalating that is right.
+  - A cheaper design exists: escape `_`→`__`, then `.`→`_`. Segments start uppercase and never end in `_`, so a dot never touches an underscore and the result is injective without dots.
+- **The suspected `Foo_Bar` miss is real by reading. It is worse than described, and it does not need the module redesign.**
+  - The frontend incremental graph keys IR function nodes by the escaped IR prefix (compiler.zig:3562-3568, 3826-3828). The AST fingerprints and struct-surface nodes use the dotted source name (compiler.zig:1973-1988, 2424-2437).
+  - Take a struct with `_` in any segment, such as `Foo_Bar` or `Tool.Entry_Point`, and edit a function body:
+    1. The changed AST body root has no matching IR node, so selection returns `.unmapped_function_body_node` (compiler.zig:7905/7929).
+    2. The fallback seeding (compiler.zig:7797-7812) compares `Foo_Bar` with `Foo__Bar`. The `.`→`_` normalizer cannot bridge them, so nothing is seeded.
+    3. With zero affected functions, the build returns the cached final IR (compiler.zig:7561-7572). The edit is silently not compiled.
+  - It is also a harmless over-invalidation of `Foo.Bar`.
+  - Severity: high, a data-integrity defect. It predates these commits (it dates from P1-02-A) and I did not reproduce it by running.
+  - Fix:
+    - Use one owner encoding on both sides: either carry the dotted source name on `ir.Function` for graph keys, or derive the AST owners through `symbolPrefix`.
+    - Delete `incrementalStructNameByte` (compiler.zig:7944).
+    - Add a red test: an incremental rebuild after a body edit in `pub struct Foo_Bar`.
+    - Route it as its own item, ahead of the module redesign.
+- **Normalizers the lane's list missed** (add them to item 4):
+  - monomorphize.zig:5222-5241, `resolveNamedCallGroup`. Its comment says HIR passes a `_`-joined name, but HIR passes the escaped prefix, so underscored names never match.
+  - monomorphize.zig:2475-2497.
+  - monomorphize.zig:1456.
+  - hir.zig:10551-10563.
+
+**Check 5. Duplication and CLAUDE.md.** These are covered above as SILENT-NIL b and STALE-SYMBOLS N1-N3. Neither commit hardcodes any new Zap name: the Kernel raise-sink names were already in the compiler, and they are now derived through the packer. Test placement and the `@doc` rules in the new Zap test file are fine.

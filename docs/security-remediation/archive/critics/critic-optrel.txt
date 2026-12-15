@@ -1,0 +1,79 @@
+OPTREL: CHANGES REQUESTED
+
+This was a read-only review of 61737cca, 4b499b08 and e1035565. I made no edits and ran no builds. Every finding comes from reading the code, including the B1 failure path; none of it was run.
+
+**BLOCKING**
+
+**B1. B1(a)'s classification depends on which stream it visits first, so a valid program now fails to build with arc_verifier V6.**
+- **Shape.** The field is bound in an outer stream and the union wrap happens inside a nested arm:
+  ```
+  fn last(fork :: borrowed Fork) -> i64 {
+    right = fork.right
+    if List.length(fork.items) > 0 { last(right) } else { last(fork.left) }
+  }
+  fn last(twig :: borrowed Twig) -> i64 { List.length(twig.items) }
+  ```
+- **The chain still resolves.** The links are union %5 ← wrap `local_get` %4 (inner arm, from `wrapUnionDispatchArgument`, ir.zig:8433-8437) ← `field_get` %3 (outer) ← alias %2 ← borrowed param. Each link is read once, so `resolveSelfTailBorrowedProjections` (arc_ownership.zig:270-296) roots it.
+- **Why it breaks:**
+  - `StreamRewriter.rewriteStream` rewrites child streams first (arc_ownership.zig:2364). So the inner `%4 = local_get %3` is classified while %3 is still `.owned`.
+  - In the `local_get` arm, `shouldMoveIntoAggregate` (2428) runs before `shouldBorrowThroughSelfTailArg` (2466). Its conditions all hold (dest owned, source owned, one aggregate use, last use), so it emits `%4 = move_value %3`.
+  - Then the outer `field_get` arm (2573) flips %3 to `.borrowed` and strips its retain.
+  - V6 (arc_verifier.zig:1005-1015) rejects a `move_value` from a borrowed source, giving IrFailed in every optimize mode.
+- **Regression.** Before 4b499b08 this shape compiled and only leaked once per back-edge (the old B1), because the chain never matched a union.
+- **Why the tests miss it.** Every B1(a) unit test is a flat `body[0]`, and the suite test (`borrowed_last_twig`) keeps the projection in the same stream. In the same-stream case the `field_get` flip happens before the wrap read, so it works.
+- **Fix.** Make the resolver's decision independent of visit order. Right after `collectSelfTailBorrowThroughInfo`, set `local_ownership` to `.borrowed` for every chain projection, alias and union, before `rewriteStream`. Alternatively, test `borrowed_chain_aliases.contains(lg.dest)` ahead of every move rule in the `local_get` arm.
+- **Red tests:**
+  - A unit test: the existing field-union test, with the wrap, `union_init` and `tail_call` moved into an `if_expr` arm. Its empty ArcOwnership takes the flat-count fallback of `shouldMoveIntoAggregate`, so it should reproduce the failure.
+  - A sum_parameter_dispatch suite test with the shape above.
+
+**B2. The V3 relaxation is broader than "only borrowed-into-borrowed".**
+- **Where.** arc_verifier.zig:1049 skips `checkAggregateOperand` whenever the `union_init` dest is `.borrowed`. So it accepts a borrowed union with any operand.
+- **Owned value into a borrowed union: admitted.** That is a silent leak:
+  - `union_init` clears the operand's owns bit unconditionally (arc_liveness.zig:2713-2717);
+  - a `.borrowed` dest never gets an owns bit, so no drop releases the union;
+  - no other invariant notices.
+- In B1, V6 only catches this by accident because the operand happened to come from a `move_value`. An owned operand from `copy_value` plus a persistent retain, or from a call result, would pass.
+- **Borrowed value into an owned union: still rejected.** The existing "rejects an owned union holding a borrowed payload" test covers it.
+- **Fix.** When the dest is `.borrowed`, require the operand to be `.borrowed` (reject `.owned`); otherwise keep `checkAggregateOperand`. Add a test, "rejects a borrowed union holding an owned payload (V3)".
+
+**Checked and confirmed**
+
+**1. Perceus deletion (61737cca): correct for every policy and manager.**
+- **Unreachable position.** `optional_dispatch` is emitted only by `lowerGroupDispatch`, as the last instruction of the entry block (ir.zig:10577-10584, 9009). Each branch ends in a terminator: a leaf `ret` or `tail_call`, `match_fail` / `match_error_return`, or `ret_raise`. The ZIR form is `if (non-null) {…} else {…}` with nothing after it (zir_builder.zig:12631-12692). That holds under loopify and musttail too.
+- **So the Perceus release never ran.** Its `.after` position was unreachable, and it was never the only release in any shape:
+  - **early return or raise:** these exits get drops from the drop pass's `live_before_ret` snapshots (arc_drop_insertion.zig:80-90, 1845-1861);
+  - **case / if-let / switch_tag narrowing:** these deconstruction sites are untouched;
+  - **union dispatch:** `union_switch_return` never had a Perceus site.
+- **No effect on the drop pass.** Drop insertion runs before materialization (compiler.zig:7296, then 7303), so the Perceus release never influenced it.
+- **Policies and managers.** Debug never had this release. Non-refcount managers never materialize drop specs (arc_materialize `emit_refcount_ops`).
+- **No reuse lost.** The site had `name=null` and `num_fields=0`, so `areTypesReuseCompatible` is false for every construction (perceus.zig:1205-1213).
+- **ZIR set was write-only.** `destructive_scrutinee_locals` had no reader; the parent's comment at zir_builder.zig:9795-9804 confirms it.
+
+**2. B1(a), apart from B1 and B2:**
+- The borrowed union cannot escape. The resolver requires the union's only use to be the self-tail argument (arc_ownership.zig:275-276).
+- Conventions are final before classification: `inferConventions`, including the gap-#302 retarget, runs at compiler.zig:7276, before `runArcOwnershipAndVerify`.
+- `StreamRewriter` runs before `BorrowedResultPromoter`, so the promoter's skip for borrowed unions takes effect.
+
+**3. Fresh payload (B1(b)): not made worse, still leaks.**
+- A chain cannot root at a `struct_init`, `list_cons` or call dest (arc_ownership.zig:281-291). So the fresh union stays `.owned` and is handed unreleased to the borrowed tail slot: one leak per back-edge under Memory.ARC, exactly as before.
+- I could not check the claim that 28 stdlib functions leak today by reading. It is the parked WIP collector's count and should go into the ledger labelled as that.
+
+**4. N1 registry: correct.**
+- `registerUnionDispatch` skips a group already present in either registry (ir.zig:21766), so nothing is registered twice.
+- Names stay per-arity through `unionDispatchTypeName`.
+- Lookup order (own registry, then the program's) is unchanged.
+- `localIsArcManagedDispatchUnion` (ir.zig:16681-16686) is now two hash lookups; no scan is left on that path.
+- The N3 inline is fine.
+
+**Non-blocking**
+
+- **Dead code left by 61737cca.** It removed the only producer of `.shallow`, so per CLAUDE.md ("remove old code entirely") the following should go in this item:
+  - `FieldDrop.kind` / `Kind` (escape_lattice.zig:1093-1110);
+  - the `.shallow => .free` mapping (arc_materialize.zig:301-304);
+  - `ReleaseKind.free` and its doc (ir.zig:3702-3707), plus the `Release.kind` doc (ir.zig:3724-3728);
+  - the ZIR `.free => "freeAny"` arm and its comment (zir_builder.zig:11645-11657);
+  - the canonical-dispatch doc item 4 and the `"freeAny"` allowlist count (arc_verifier.zig:4226-4227). The vtable adapter's `freeAny` at zir_builder.zig:3571 stays;
+  - the comment at arc_param_convention.zig:4682.
+- **Stale test comment** (arc_ownership.zig:6182-6184). It says arc_param_convention gives a fresh-payload slot an owned-entry variant. That is the parked B1(b): gap-#302 runs only under clone-on-share and only for `share_value` clones (arc_param_convention.zig:245). Reword it to say this is the open B1(b) leak and the test only guards against the borrow-through misfiring.
+- **Overstated test name.** The perceus test "an owned optional payload gets no Perceus release beside its branch-exit drops" never runs drop insertion, so the "branch-exit drops" part is not checked. Rename it, or assert the branch-exit release of %1.
+- **Tail calls are outside V7** (arc_verifier.zig:455-460). A borrowed local reaching an `.owned` tail slot is not checked, and the same was already true for parameter and projection borrow-throughs. Nothing reaches that today. When B1(b)/V12 is picked up, V12 should check both directions.

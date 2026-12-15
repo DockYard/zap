@@ -1,0 +1,77 @@
+P1-02-A-RESIDUALS: VERIFY
+ZAP-RUN: VERIFY
+
+This was a read-only review of 4c688c0f and 227476d0, the handoff and both earlier critic reports. I made no edits and ran no builds or tests. The behaviour notes in the handoff are the lane's own probe results; I did not re-run them.
+
+## P1-02-A residuals (4c688c0f)
+
+**Check 1, the iteration-34 blocker: closed.**
+- `ScopeGraph.typeLevelNameOwner` (src/scope.zig:1134) is now the only owner check for type-level names. `registerType` (:1163) and the new `registerProtocol` (:1183) both call it first. They are the only code that writes `type_name_to_id`, `protocol_name_to_id` or `protocols` outside the test helper at scope.zig:2146/2162.
+- Both orders are covered by tests: union then protocol, protocol then data struct / union / alias / nested opaque. The scope.zig tests cover both orders as well.
+- A dotted protocol is claimed under its full dotted name (`internDotted`, collector.zig:1035). Data structs and dotted unions (`IO.Mode`, interned as one dotted string) use the same key.
+- Both collection passes use a fresh collector (compiler.zig:4360, 4491), and every program in a pass goes through the same graph, so the claim also holds across programs.
+- `registerSynthesizedClosureTypes` (compiler.zig:6974) goes through `collectStruct`, so it is covered too.
+- types.zig `registerUserTypes` builds `name_to_type` only from `graph.types`, so nothing reaches `resolveTypeExpr` without passing the claim.
+- No protocol in lib/, test/ or examples/ shares a name with any struct, union, type, opaque or error (I checked the full name lists).
+
+**Check 2, function-only struct sharing a protocol name: the lane's claim is correct.**
+- `isProtocolCall` (src/monomorphize.zig:989-992) treats any named call whose struct name is a protocol as protocol dispatch. So `Name.fn(...)` can never reach a same-named struct, and rejecting the struct is right.
+- `collectStruct` (collector.zig:644-655) and `collectProtocol` (:1038-1044) reject this in both orders, before any mutation.
+- lib/option.zap still works: a union owns no call namespace, the union-plus-function-only-struct check is unchanged, and the RESIDUAL-07 compose test is kept.
+
+**Check 3: findings 3, 6 and 7 are done.**
+- Finding 3: `desugarFunctionDecl` copies the whole declaration, with a test.
+- Finding 6: both "already defined" errors carry "first defined here" through `addErrorWithFirstDefinition`.
+- Finding 7: a dotted nested struct is rejected with a test. The only indented `struct X.Y` lines in lib/ are inside doc heredocs.
+
+**Finding 5, the scope created before the claim: the reasoning holds and the leftover scope is harmless.**
+- The type entry and the protocol entry each record the declaration's own scope, so that scope has to exist before the claim is made.
+- A refused claim leaves one scope with no node-scope mapping, no registry entry and no bindings.
+- The only code that walks `graph.scopes` either only climbs from a known root (types.zig:9081) or is test-only (dispatch.zig).
+
+**Non-blocking:**
+1. *Duplicated helper (check 7).* The duplicate-struct scan in `collectStruct` (collector.zig:607-630) still compares names part by part and builds the dotted name by hand. `sameStructName` (:541) and `formatStructName` already do both, and `collectProtocol` uses them. This is older than the commit, but the commit edits this block. Fix: use those two helpers.
+2. *Optional cleanup.* The leftover scope could be avoided by calling `typeLevelNameOwner` before `createScope`, as is already done for the protocol check. `registerType` would stay the authority.
+3. *Outside this item.* The vtable naming in `protocolNamePrefix` (src/ir.zig:17763) joins the parts of a dotted protocol name with a bare `_` and does no escaping. So protocols `Socket.Stream` and `Socket_Stream` are now both accepted (they are different names) but would produce the same `Socket_StreamVTable`. Nothing in the tree declares a protocol with `_` in its name. Route this to the P1-02-A / spine queue.
+4. SPINE REQUESTS 1-5 are recorded correctly. Number 5 (qualifying nested names as `Outer.Inner`) matters more now, because a nested `type Response` in lib/server.zap would block any user protocol named `Response`.
+
+## Zap-run follow-up (227476d0)
+
+**Check 4, iteration-36 finding 1: the fix is correct.**
+- Impl methods are collected into the impl's own scope, a child of the prelude, so a bare `__for_N(...)` call inside an override resolves there and not in the struct. Placing the helpers in the impl is the right container.
+- The order of operations is sound: the container is opened after step 3 has used up the struct's helpers, and `impl_fns` copies the helper pointers before the deferred close runs.
+- Extra private functions in an impl are safe:
+  - `validateImplConformance` only checks that required methods exist.
+  - The vtable layout comes from the protocol's signatures (ir.zig:16941).
+  - `registerImplFunctionsInTargetScopes` skips a name the struct already has (collector.zig:1305).
+
+**The same hole is still open for ordinary user-written impl methods. Non-blocking for this landing, but it needs a ledger entry.** The lane's suspicion is right; this is confirmed by reading the code, not by a run:
+- `desugarTopItem` passes `impl_decl` through unchanged (src/desugar.zig:1073).
+- The impl desugar at compiler.zig:6537-6551 calls `desugarProgram`, so impl function bodies are never desugared.
+- `findUndesugaredMacroFormInExpr` (compiler.zig:~6703) does not look for `for_expr`.
+- The fallback branch in HIR `buildExprDispatch` (src/hir.zig:9013) turns any unhandled expression into `nil_lit` of UNKNOWN type.
+
+So a `for` inside a user `impl` method is silently turned into nil (unless type checking happens to catch it), rather than reported. The same applies to a `for` that a macro expands into inside an `Error` override, because `applyErrorDeclDesugar` runs before macro expansion. The handoff lists this as "likely, not probed". It should be ledgered as a confirmed silent-miscompile defect. The fix has the same shape as this commit: desugar impl functions with the impl as the helper container.
+
+**Non-blocking, latent:** the `__for_N` counter (desugar.zig:21) belongs to each `Desugarer` instance.
+- `applyErrorDeclDesugar` (compiler.zig:11662) and the per-struct main desugarers each start at 0.
+- If an error's override yields impl `__for_0`, and a macro-expanded `for` in the same error struct's own methods is later lifted to `__for_0` by the main desugar, both are emitted under the `E` prefix. That is a duplicate symbol: a loud failure, not a miscompile.
+- 0de46aa2 already had this exposure for an error's own methods. Fix: share the counter (as `initWithSharedClosureCounter` does for closures), or reserve a per-desugarer namespace.
+
+**Check 5, iteration-36 finding 2: sound.**
+- For `.bin`, an unresolved root is rendered with the spec, the origin file and the derived symbol, and returns `error.RootEntryUnresolved`. That error is in `isUserDiagnosedCompileError`, so it is not wrapped as an internal compiler error. The watch path maps it to `FrontendError`. Both callers are updated (main.zig:8460, 11315), and there is a test each for an unknown function and an unknown struct.
+- Keeping `.lib`/`.obj` non-fatal is justified: an uncalled generic export has no IR function.
+- Non-blocking duplication: `rootSpecOriginPath` (main.zig:8864) joins `project_root` with `"build.zap"` again. That join is already done at main.zig:2733, 7483, 10753 and 11186, and in manifest layout it is already carried as `inputs.manifest_cache.?.build_file_path`. Fix: use the carried path when it is present.
+
+**Check 6, iteration-36 finding 4: the struct/function boundary is closed.**
+- Struct segments start uppercase and can no longer end in `_`, and segments are joined with `.`. So the struct prefix always ends in a non-underscore character.
+- After the `__` separator, the underscore run is even for escaped `_` and odd for an operator mangle. Operator words start with a letter and none is a prefix of another.
+- The arity is the trailing digits after the last `__`.
+- Every dotted segment is checked, and `pub error Foo_` is caught because it becomes a struct.
+
+Non-blocking, outside this item:
+- (a) The doc comment at src/ast.zig:2009 still says "operator mangles never begin with `_`", which is false. The real argument is underscore-run parity plus the trailing-`_` rule. Fix the comment.
+- (b) `mangleSymbolForZig` maps every unmapped byte to `_x` (ir.zig:22096), so it is many-to-one. Separately, a symbol with no struct prefix (`{mangled}__{arity}`) could spell a prefixed one if a function name could start with an uppercase letter (`A_b` → `A__b__1`, the same as `A.b/1`). I found no check on the character set or case of function names that come from macro data (ast_data / collector). Both only matter if such names can occur. Route them to the P1-02-A owner.
+- (c) For `pub error Foo_` the error message says "struct name segment", although the user wrote `error`. Cosmetic.
+
+**Check 7, duplication:** `ast.anonymous_function_name_prefix` is shared by the files this lane touched. The parser.zig and types.zig spellings are correctly recorded as SPINE REQUEST 4. Iteration-36 finding 3 (the IR symbol-packing encoder) is not done, but it is correctly recorded as a SPINE REQUEST to the Lane A queue, with the exact `qualifiedFunctionSymbol` signature, so under this brief it does not block. Other duplication is covered by non-blocking items 1 above and the `rootSpecOriginPath` note.

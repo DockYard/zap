@@ -1,0 +1,104 @@
+DAEMON-RACE: CHANGES REQUESTED
+
+This was a read-only review: no edits, builds or runs. Line numbers are `src/main.zig` at 3bf2596c unless another file is named. B1, N1 and N4 are correct as far as they go. One regression introduced by abc5609a blocks the verdict.
+
+## Verified
+
+**(1) B1 is closed.**
+- **Nothing in the watch session publishes from `zap-out/`.**
+  - `rebuild` publishes only `self.link_output_path` (:11658), which is now `.zap-cache/watch/<pid>.link/<file>`.
+  - The backend links to that same path (:11277).
+  - The only other callers of `publishManifestArtifactToCache` are the daemon (private directory) and the foreground compile; the foreground compile is covered in N-A below.
+- **Install, then run.**
+  - Both run sites go through `installAndRunWatchArtifact` (:15625). It installs from the cache path the last successful `rebuild` recorded, and runs nothing if the install fails.
+  - A failed rebuild runs nothing.
+  - The pipeline run and `zap build --watch` (run mode `.none`) also run from, or leave, the installed copy.
+- **Keying by pid alone is safe across a `build.zap` identity change, and when a pid is reused for a new session.**
+  - The first `rebuild` after `init` always does a full backend update: `needs_backend_update = !prepared_update` (:11507).
+  - The fork's linker creates the output with `.truncate = true` (fork `src/link/MachO.zig:224-225`, `src/link/Elf.zig:320-321`).
+  - So a stale file left in the directory is always overwritten before anything is published.
+- **Sweeping stale session directories (:15530-15544) is safe when pids are reused.**
+  - A pid now held by an unrelated live process means the directory is kept. That leaks a directory until that process exits; it does no harm.
+  - EPERM and zombie processes also count as alive, so their directories are kept.
+  - The race between the liveness probe and the delete can only make a live session's publish fail with FileNotFound. It can never publish another build's bytes.
+  - Assumption: pid namespaces that share one project directory (a container bind mount, NFS across hosts) defeat the pid key. The daemon's pid files rely on the same assumption, so no action is needed.
+- **Signal handling.**
+  - The session re-raises its stop signal only after cleanup, and restores the previous dispositions first (:15675-15677). With the default action restored, the exit status is 130, 143 or 129.
+  - A signal inherited as ignored is skipped (:15602), so it stays ignored in both zap and the program, which inherits the ignore.
+  - Installed handlers reset to the default action at exec, so the program is unaffected.
+  - The handler makes only async-signal-safe calls: an atomic cmpxchg, `write`, `sigaction`, and libc `raise` (fork `lib/std/posix.zig:350`).
+  - The link directory is deleted on the error path too (:15671).
+
+**(2) N1.**
+- **The inode check is correct.**
+  - The daemon keeps its FIFO's read fd open until after `deleteStoppingManifestDaemonFiles`, so that inode cannot be reused while it is compared.
+  - The path is read with `lstat`, so a symlink planted at the endpoint does not count as the FIFO.
+  - `Io.File.Stat` has no `dev` field, so comparing the inode alone is the best the API allows.
+- **The red/green unit cell is sound.**
+- **The documented residual window is accurate.** While the daemon is exiting it still holds the read end of its FIFO, so `manifestDaemonEndpointIsLive` reports it alive. A successor in that window therefore needs a client that times out, or a lock steal.
+
+**(3) N4 is correct.** `exitRejectingCustomBuildOption` (:1086) is `noreturn`, and the text, prefix and exit code 1 are unchanged. The two former copies are now one-liners.
+
+**(4) Other paths.**
+- The foreground cache hit (:8446) and `tryManifestSnapshotHit` (:5073) pass the same values as before.
+- The daemon path passes its directory unchanged.
+- `processIsAlive` is a rename only.
+- I found no regression to plain `zap run`, `zap build` or daemon builds.
+- The watch session's file polling does not include `.zap-cache` or `zap-out`, so the new writes cannot trigger rebuild loops.
+
+## BLOCKING
+
+**B-S. The watch session now runs a binary whose `.zap-symbols` sidecar is missing or belongs to another build. abc5609a introduced this; 577be09d already caused it on the daemon path.**
+- **Where:**
+  - The incremental backend writes `<options.output_path>.zap-symbols` (zir_backend.zig:900-905), and `options.output_path` is now `link_output_path` (:11277). So the fresh sidecar lands in `.zap-cache/watch/<pid>.link/`, which is deleted on exit.
+  - `publishManifestArtifactToCache` (:4259-4275) and `installCachedManifestArtifact` (:4241-4257) copy only the binary and the dSYM.
+  - The program's crash reporter loads `<self-exe>.zap-symbols` (runtime.zig:17497), and the executable it runs is `zap-out/bin/<file>`.
+- **Before abc5609a**, the watch session linked in place, so `zap-out` always held a fresh sidecar next to the binary.
+- **Now:**
+  - In a project with no prior foreground compile there is no sidecar, so every crash in a `zap run --watch` or `zap test --watch` program reports mangled names.
+  - Otherwise the program loads whatever sidecar the last foreground compile of any build identity left there. zir_backend.zig:1199-1203 treats exactly that state (a side table that cannot be trusted) as an infrastructure failure.
+- **Same gap elsewhere:**
+  - Daemon-served builds have had it since 577be09d.
+  - Foreground cache hits have had it for as long as the manifest cache has existed.
+- **Fix:**
+  1. Red first: a unit cell checking that publish and then install carry `<artifact>.zap-symbols`, and that a missing source sidecar removes the stale one at the destination. Add a harness check that after a watch build `zap-out/bin/optimize_probe.zap-symbols` exists and matches the cache entry.
+  2. Then have `publishManifestArtifactToCache` and `installCachedManifestArtifact` mirror the sidecar the way they mirror the dSYM. Use the existing `symbolTableSidecarPath` (:4146) and `copyFileCwd`. If the source has no sidecar, delete the destination's, which is the backend's own rule ("no symbols ⇒ no table"). This needs no mode parameter.
+- That one change closes the watch, daemon and cache-hit paths.
+
+## Non-blocking
+
+**N-A. The foreground manifest compile still links in place and then publishes the shared path. This is the last caller with root cause 1b. It predates this work and is not a regression.**
+- **Where:** `out_dir` is `zap-out/<kind>` and `output_path` is built from it (:8243-8264). `zir_backend.compile` links at `output_path` (:8622). Then `publishManifestArtifactToCache(output_path → cached_path)` runs (:8723).
+- **How it goes wrong:**
+  - Any other identity's install into `zap-out/bin/<file>` can land between this build's link and its publish. That window includes dsymutil, which takes seconds for a Darwin Debug build.
+  - Writers that can do this: a concurrent foreground build, a daemon client's cache-hit install, or a watch session's install (which now runs on every rebuild, including a `touch`).
+  - The result is the other binary stored under this build's key. That is lasting damage.
+- **This corrects the handoff's N3 claim** of "no lasting cache damage". It holds for install-then-exec, not for this.
+- **Fix:** link into a private staging location and publish by rename, as script mode already does (`publishScriptArtifactToCache`, :4610). Then install from the cache entry, so that foreground, watch and daemon builds share one shape.
+- **Route:** a ledger item next to N3, not this lane.
+
+**N-B. N1 records the client-side race accurately, but the item is incomplete in three ways.**
+- The window opens at `spawnManifestDaemon`'s endpoint deletion (:14696), not at "endpoint creation", because the child daemon creates the FIFO. C2 may also find no pid file at all rather than an old one.
+- `cleanupManifestDaemonEndpointFiles` also deletes pending request files, which may belong to the new daemon's clients.
+- There are five unserialized callers, not one: :14550, :14564, :14573, :14742 and :14800. The ledger fix ("cleanup only under the start lock") has to cover all five.
+
+**N-C. The residual note in N1's doc (:15432-15441) leaves out one case: two daemons can share one FIFO inode.**
+- `createManifestDaemonFifo` reuses an existing named pipe when `mkfifo` fails with EEXIST (:14155-14157).
+- With the lock-steal path in `startManifestDaemon`, two same-identity daemons can both open the same FIFO. Both then pass `isNamedBy`, and the first one to exit deletes the other's files.
+- The handoff names lock-steal removal as the full fix. Add this case to the doc and to the ledger item.
+
+**N-D. SIGTERM sent only to the zap pid while the program runs now waits for that program indefinitely (a documented behaviour change).**
+- A process manager or IDE that sends TERM will escalate to KILL. That orphans the program and leaves the link directory behind for the next sweep.
+- **Fix:** forward the first stop signal to the running child. `compiler.runBinaryWithEnv` (compiler.zig:12166) would need to expose the child, or the session would need its own spawn. Ctrl+C and HUP already reach the program through the terminal's foreground process group.
+
+**N-E. Signal-handler nits (:15560-15574, :15668-15677).**
+- The handler does not save and restore `errno`. A failed `write` to stderr inside the handler can clobber the errno of a syscall it interrupted. The fix is two lines.
+- A session that receives a stop signal and then fails returns its error (exit 1) before the re-raise. Consider re-raising whenever a stop signal was received.
+
+**N2 status: still open (spine).** The B1 behaviour is proven only by the harness, which is not wired into `build.zig`. The new unit cells test the helpers, so reverting `watchAndRebuild` to link into `zap-out` would still pass every unit test.
+
+**For the orchestrator:**
+- B-S is the only thing between this lane and VERIFY. It is a small follow-up commit pair (red, then green) on the campaign branch.
+- N-A, N-B and N-C are ledger items.
+- The handoff's claim that `watchBuildTask` is dead code checks out: :15836 is its only occurrence.
+- No scratch files remain from this review.

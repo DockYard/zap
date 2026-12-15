@@ -61,10 +61,10 @@ The durable checkpoint is repository state, not agent memory:
 - a named commit set containing arrays of Zap, fork, and dependency commits;
 - failing test commit before implementation;
 - coherent implementation commits before context boundaries;
-- ledger and evidence updated with the state they describe;
+- evidence updated with the state it describes (the ledger this wave created was retired on 2026-12-15; see the directory README);
 - interruption recorded with status, branch, exact commits, current failure, next command, and expected observation.
 
-For fork work, the expected order is generic fork primitive/ABI, Zap consumer, then the Zap ledger/evidence checkpoint. A one-sided or multi-commit change remains one explicit commit set; commits are never paired by time or branch position.
+For fork work, the expected order is generic fork primitive/ABI, Zap consumer, then the Zap evidence checkpoint. A one-sided or multi-commit change remains one explicit commit set; commits are never paired by time or branch position.
 
 ## Bounded critic policy
 

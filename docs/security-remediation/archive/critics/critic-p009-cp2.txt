@@ -1,0 +1,79 @@
+P0-09-CP2: VERIFY
+
+I found nothing blocking. This was a read-only review of 916e9131, 3f1d4edc, 6df6fdda and 46d24fee against base 65633b39, the spec, the handoff and the spike evidence. I did not build or run anything. Every pass/fail result quoted below comes from the lane's logs in `tmp/analysis/p0-09-spike/`, not from me.
+
+## SECURITY
+
+Every path that can select a traced manager refuses it when concurrency is on. I traced each one:
+- **Driver.** `admitManagerSelection` (`src/memory/driver.zig:531-562`) runs on all three resolve paths (`:449`, `:471`, `:497`), so it covers the sidecar hit, the keyed object and a fresh compile. The native-host early return is gone (`:574-588`). An unparseable triple is refused.
+- **`execution_model` is required.** `ResolveOptions` has no default for it (`driver.zig:423`). There are only three constructions in `src/main.zig`, at `:8326` (build, script, single-file test and the per-spawn template), `:11024` (watch init) and `:11455` (daemon rebuild template), so a missing path would not compile.
+- **The gate is resolved first.** `applyBuildOverrides` calls `resolveConcurrencyGate` at `main.zig:1347` on every path, including the opt-out default. A gate flip tears the daemon session down (`main.zig:10851`), and the daemon's invocation identity hashes the compiler identity, so an old daemon cannot serve the new CLI.
+- **Per spawn.** The `gate_target_support = false` bypass is deleted. Dedup only short-circuits after a successful resolve (`main.zig:8834-8838`), so every distinct manager passes admission.
+- **Runtime startup.** The refusal at `src/runtime.zig:4108` runs before `core.init` and inside `memoryStartupForEntry`, so before user code. It covers the external-object bind too, and `ensureMemoryStartup` goes through the same function.
+- **Registration.** A refused registration panics at `runtime.zig:5008-5017`, before the root process exists.
+- **Kernel.** `createProcessBinding` is the only `core.init` call in the kernel tree, and `processHeapAdmitted` refuses a traced core there before `init` (`src/runtime/concurrency/abi.zig:635`, `:817`). Registration checks it too (`:1608`). `zap_proc_bind_manager`, which a C embedder could call directly, is covered as well.
+- **Caches.** The script and manifest artifact caches are both keyed on compiler identity (`main.zig:1681`; daemon identity in `build_cache.zig:558`), so no pre-P0-09 binary is served.
+
+The decision is keyed on declared capabilities and root classes, never on a manager name. `elision.reclamationModel`, `reclamationModelForCaps` and `decodeReclamationModel` drive it, and the diagnostic names come from `selected_type_name`. The only stdlib names in the added code are tests, comments and the existing "does not implement Memory.Manager" text, which moved from a print into the out-parameter.
+
+There is one canonical table (`src/memory/abi.zig:795-834`). The driver uses it directly. The kernel leaf (`traced_root_admission.zig`), the runtime's `TracedRootAdmission` and the runtime_os caps are mirrors, which the spec allows in §5.1, and the D4 drift test pins them.
+
+Non-blocking:
+- **S1. Bit-0 priority in the decoders.** The runtime and kernel decoders (`runtime.zig:1110`, `concurrency/abi.zig:796`) let `REFCOUNT_V1` win over Axis A. A native core declaring `0x5` (bit 0 plus Axis A TRACED) bound through the external-object path skips the driver's consistency check (`driver.zig:2208`) and is admitted as refcounted. Native managers are trusted under RM02-05, so this is defence in depth only. When CP4 adds the ABI-1.2 check, it could reject inconsistent caps at startup and registration.
+- **S2. Artifact caches skip admission.** The manifest artifact cache check (`main.zig:8395-8482`) and the script cache come before `memory_driver.resolve`, so a hit never re-runs admission. That is sound only while admission is a pure function of the key's inputs. Record that invariant. The spec's claim that admission runs on every resolve is true only of the manager-object cache. Defect 8 bears on this.
+- **S3. Third-party path covered by units only.** CP2 has no end-to-end cell for a third-party traced manager. The class half of S3 (a project traced manager refused with concurrency on) does not depend on ruling C and could have been a cell now.
+- **S4. Unpinned status mirror.** The runtime copy `manager_root_classes_missing = -8` (`runtime.zig:4533`) has no pin. It still fails closed, because any non-zero status panics.
+
+## CORRECTNESS
+
+- **Concurrency-off GC is unchanged on darwin and linux-gnu/musl.** `manager.zig` production code is untouched. The lane's log (`gc-gate-off-cp2-*`) shows 636 tests with 0 failures with the gate off, and its custom-manager proof log shows the GC cells passing (125250 sum, bounded RSS). Three verdicts did change, all to refusals: libc-less linux (documented, and correct), freestanding (nothing compiles there anyway), and unparseable triples (unreachable, since the compile path already rejects them at `driver.zig:1058`).
+- **The 6df6fdda location claim holds.** The error moves from `call_expr.span`, which is the `lib/process.zap:220` macro body, to `options_arg.span` (`src/monomorphize.zig:5156-5168`). That is the user's `unquote(manager)` expression, and `spawn_process_managed` has a single expansion site. A unit test pins one diagnostic at the option span. The fixture cells match `per_spawn_gc.zap:35` and `gc_daemon_proof.zap:16`. `compiler.zig:5292` renders the errors once.
+- **D4 detects real drift:**
+  - it checks the kernel row and its admission decision for every fork-supported triple, matching fork `isSupportedTriple`;
+  - it checks the posix predicate per tuple, plus the windows and wasi constants;
+  - it checks the runtime startup set on the host; the handoff records a mutation check giving 4 disagreements.
+
+  Non-blocking:
+  - **C1.** D4 was a placeholder at base (`return error.TracedRootMirrorsAbsent`). Its real body arrived with the implementation, so the mutation check is its only red evidence. Record that in the ledger.
+  - **C2.** The posix `supports_*` constants are compared through `rootQueriesAvailable`, not the constants themselves (`traced_root_matrix_test.zig:97-98`). The host-only guard in 46d24fee covers the gap. D4 has not run through the build system, and its name does not match `-Dtest-filter='P0-09'`. That run is owed.
+- **Reds.** The 916e9131 reds fail at base by named error or assertion: D1 (base admits linux-none), D3 (native skipped), K8 and K9, the startup cell, and S cells at 1/13. The 46d24fee reds fail at the CP2 tip (`ExecutionContextNotPublished`, `ThreadStackSegmentParsersAbsent`, and the manager assertions).
+  - **C3.** The kernel suite (K1/K4/K5) and the aggregated `gc/manager.zig` tests (G4/G6/G10/G11) both run under plain `zig build test`, probably along with R2. So landing 46d24fee makes `zig build test` red until CP3 or CP4. The handoff lists only K1/K4/K5. Record the full expected-red list so the owed full run is not misread.
+  - **C4. G9 can pass while I1 is broken.** `tools/gc_sweep_gate_guard_test.zig:69-77` only matches the literal text `CompleteRootCoverage{`, so a result-location construction such as `sweep(gc, .{})` passes it. The `sweep(` count is a substring match. This must be fixed before CP4 is accepted, ideally by making the proof type impossible to construct outside `RootCoverage.complete`, for example with a private token field.
+  - **C5.** The K8 class-half test name differs from the spec's fixed K8 name. CP4's ABI half should take the spec name.
+- **The ruling (C) residual is acceptable and documented** (`abi.zig:777-784` and the handoff's residual section). It must go into the ledger.
+  - **C6.** The new `@doc` in `lib/memory/gc.zap:9-27` says the collector is sound only where every class has a provider, then lists concurrency off as selectable. That implies soundness on the image thread, but SP-2 confirmed T5 (a `d8`-held reference was swept, SEGV, aarch64 ReleaseFast) and T6 is still open. It also says Linux works, while defect 1 shows Memory.GC does not compile for any Linux target. Add a one-sentence caveat now; CP4/CP7 own the rewrite (F3).
+- Other non-blocking items:
+  - **C7.** `test/concurrency/relocation_domain_test.zap`: the ARC→GC case was removed rather than kept as an expected rejection. `run_gc_root_proof.sh` covers the refusal and CP4 must restore the case; record that in the ledger.
+  - **C8.** Stale references to the deleted `enforceManagerTargetSupport` remain in comments at `src/memory/gc/manager.zig:228` and `:651`.
+  - **C9.** Per-spawn admission uses the build's execution model, which the spec allows. A spawned process always runs on a fiber, though. With the gate off, a per-spawn GC site is therefore admitted as `image_thread` and then fails as defect 9's internal compiler error instead of the precise refusal.
+  - **C10.** The native tuple comes from the compiler's own `builtin.target` (`driver.zig:575-579`), not from the fork's native resolution. Today the decision is the same, because gnu and musl are treated alike.
+
+## PERFORMANCE / COMPILE
+
+- On the compile path, admission costs one decode and some `EnumSet` operations per resolve; formatting happens only on a refusal, and the per-spawn resolves are deduplicated.
+- At startup, `manifestRefusal`, `per_spawn_refusal` and `processHeapAdmitted` are folded at compile time. What is left is one caps decode and a branch at startup and at registration. Per spawn it is one model compare, the same shape as `managerModelSoundOnTarget` before it, so spawn latency should not move.
+- `6df6fdda` adds one stack struct and one pointer argument per managed spawn site and allocates only on the error path. The traversal is unchanged, so monomorphize cost does not regress.
+- None of this was measured, which matches spec §10 ("O(1) per resolve").
+
+## Lane defects 1-9
+
+| # | Defect | Class | Owner | Effect on CP2 |
+|---|---|---|---|---|
+| 1 | Memory.GC does not compile for linux-gnu/musl | In scope, fails closed | P0-09 CP4 (+S6) | none; the doc caveat (C6) applies |
+| 2 | No manager compiles for freestanding (`page_size_max`) | Pre-existing, target support | target-matrix item | S2 freestanding cells assert the compile refusal; D1 pins admission |
+| 3 | Macro-expanded intrinsics carry the macro span (other spawn diagnostics still point at `process.zap:220`) | Diagnostics quality | Lane C (`src/macro.zig`) | none |
+| 4 | `tuple_decl not in scope` malformed ZIR for Callable/Enumerable with the shared fork archive | Toolchain/environment drift, campaign-level, high priority | orchestrator: compare the fork archive against the Zap base; possibly the P0-07 ZIR-inspection fork branch | the S5 fixture avoids `Enum.sum`; also blocks the 166-suite regression for every lane |
+| 5 | `recursion_test` returns 4, not 21, in ReleaseFast/ReleaseSmall under ARC | Pre-existing silent optimized miscompile, high | Lane A (codegen); new ledger finding | none |
+| 6 | `Custom.TrackingPool` leaves 1 allocation alive | Pre-existing, low | custom-manager proof / ARC leak campaign | none |
+| 7 | (a) windows-gnu script cross-build internal compiler error Z9100; (b) Process pulls `:network` on wasi | Pre-existing distribution defect / stdlib coupling | target matrix; target-conditional stdlib | S5 ran natively, not on wasi (reviewed omission) |
+| 8 | Script/test cache key may lack the manager backend digest | Possible cache-integrity gap, needs a repro | Lane C (cache) | none (see S2); CP6 cache cells should include it |
+| 9 | Gate-off use of Process surfaces as internal compiler error Z9101 | Diagnostics, fails closed | Lane A/C | interacts with C9 |
+
+## Owed before landing
+
+- `zig build test -Dtest-filter=traced_root_matrix` through the build system.
+- The user-run full `zig build test` (P0-09-TEST-FULL), with the expected-red list from C3.
+- The build.zig requests: G9 wiring and the kernel-test `zap_gc_backend` import.
+- Ledger entries for the ruling (C) residual, the CP4 restore of the relocation case, and the D4 mutation evidence.
+
+The worktree is clean; no lane caches are left in it.

@@ -1,0 +1,90 @@
+CS55-UNION: CHANGES REQUESTED
+
+Read-only review of 98a30d73 and 44290933. I made no edits and ran no builds. The verdict rests on reading the code, so I have not confirmed B1 at runtime.
+
+**BLOCKING**
+
+**B1. A union-dispatch self tail call hands an owned union to a `.borrowed` slot, and nothing ever releases it.** This breaks claims 2 and 4.
+
+The shape is an explicitly `borrowed` dispatch parameter:
+```
+fn last(fork :: borrowed Fork) -> i64 if List.length(fork.items) > 0 { last(fork.right) }
+fn last(fork :: borrowed Fork) -> i64 { last(fork.left) }
+fn last(twig :: borrowed Twig) -> i64 { List.length(twig.items) }
+```
+The fresh-payload form is `sip(%Tally{n: tally.n - 1, items: [steps | tally.items]}, steps + 1)` with `tally :: borrowed Tally`.
+
+How it happens:
+- With `borrowed`, every call argument gets `.borrow` mode (hir.zig:4674-4686).
+- So outside callers pass the union as is, with no `share_value`. `siteConsumesSlot` then returns false (arc_param_convention.zig:4860), and the slot stays `.borrowed`.
+- In the recursive call, `fork.right` is a `field_get` with a persistent extraction retain (ir.zig:18910), so it owns +1.
+- The wrap emits a `local_get` (ir.zig:8390). `shouldMoveIntoAggregate` turns that into a move into `union_init`, so the union is `.owned`.
+- The new arm (ir.zig:9797) makes the call `tail_call(%u)`.
+- Nothing releases %u:
+  - drop insertion skips tail arguments (arc_drop_insertion.zig:2003);
+  - liveness clears their owns bit (arc_liveness.zig:2655);
+  - a `.borrowed` callee never releases its parameter.
+- arc_ownership.zig:116-125 documents this exact pattern as "structurally unbalanceable — one leaked reference per tail-recursion back-edge".
+- The plain-function version of `last(fork.right)` does not leak, because the self-tail borrow-through catches it. That rule only matches when the tail argument is a `field_get` (arc_ownership.zig:252). The wrap makes the argument a `union_init` dest, so the rule never fires.
+- The 2e2d990f base also lost this +1 (its trivial union swallowed it), so this is not a regression. It is the item-2 defect this commit claims to close, still open on the borrowed tail path.
+
+Cost under Memory.ARC:
+- Each back-edge leaks one reference on the payload's ARC children.
+- With a payload that allocates (`[x | items]`), every iteration leaks a list. That is unbounded, so it counts under the security lens too (memory exhaustion).
+
+Why the lane's evidence cannot see it:
+- Under Tracking, `.normal` retains are dropped (zir_builder.zig:11471).
+- Under Tracking, `shareAnyPersistent` returns structs holding only plain lists unchanged (runtime.zig, around 13166-13209), so a re-shared field never allocates anything that could leak.
+- `assert_no_leaks` does nothing under Memory.ARC (lib/zest/case.zap:712-714).
+- So `borrowed_tail_probe_test` and every union test in the suite pass whether or not the leak exists.
+
+Fix:
+- **(a)** Extend `SelfTailBorrowThroughCollector` / `resolveSelfTailBorrowedProjections` to look through a `union_init`:
+  - Applies when the `union_init` dest is a self-tail argument in a `.borrowed` slot and its value chain (`local_get` / `borrow_value` / `field_get`) leads back to a `.borrowed` parameter.
+  - Mark the union dest and that chain `.borrowed`: strip the extraction retain and turn the `local_get` into `borrow_value`.
+  - Exempt that `union_init` from `BorrowedResultPromoter`.
+  - This covers both `last(fork.right)` and passing the borrowed payload itself.
+- **(b)** For a fresh payload going into a `.borrowed` self-tail slot, no classification can balance it.
+  - Split the recursion into an `.owned`-entry variant. This is the gap-#302 split, extended beyond clone-on-share and triggered by "an owned non-parameter tail argument in a `.borrowed` slot".
+  - Add an arc_verifier invariant: a `tail_call` argument going to a `.borrowed` slot must not be an owned local.
+  - The plain-function form of this is older than this commit (see item 5). The union form is what this commit's union tail calls now reach.
+- **Tests:**
+  - An IR unit test: with `borrowed`, the tail argument of `last(fork.right)` is `.borrowed` and the payload chain has no retain.
+  - A suite test that Tracking can see, using an allocating fresh payload (`[steps | tally.items]`) with `borrowed`. By my reading it should fail today.
+
+**Claims checked**
+
+1. **CTFE: verified.**
+   - Every prong, including the catch-all, goes through `execUnionSwitchProngBody` (ctfe.zig:4363), which passes `.broke`, `.returned` and `.jumped` up the same way `guard_block` does (ctfe.zig:3311).
+   - A completed prong writes `else_result` or void, which matches `emitSwitchProngBody` (zir_builder.zig:12805/12820).
+   - `UnionSwitchProngOutcome` and `execUnionSwitchProng` are gone.
+   - The tests use `case_block{pre_instrs=[union_switch]}; ret` and include the guard_block-sibling and nested cases.
+2. **Single wrap point: verified.**
+   - All four callers go through `prepareCallArgument` (ir.zig:8424/8433/20466); no other `wrapUnionDispatchArgument` caller remains.
+   - Share and move modes balance: `union_init` consumes its operand like `struct_init` (arc_liveness.zig:2713), and borrowed operands are promoted (arc_ownership.zig:750).
+   - The exception is B1.
+3. **`arc_managed`: correct.**
+   - No generic union can exist: `unionDispatchVariantName` accepts only `.struct_type`, and applied generics are `.applied`.
+   - Names are unique per arity and per local function.
+   - The flag is computed through the pure `isArcManagedTypeId`, so every build gets the same answer.
+   - When every payload is trivial, the union stays trivial; the unit test covers it.
+4. **`rewriteTailCalls`:** correct for `.owned` slots. Fails for `.borrowed` slots (B1).
+5. **`arc_param_convention` and release-only elision: verified.**
+   - For share and move callers, the `union_init` dest is always a chain root at its last use, so rules 2 and 3 promote the slot and the consume rewriter moves the union.
+   - Debug skips the elision (compiler.zig:10725). In release it elides only share/retain/call/release groups, so it never removes the extra copy that borrow mode now adds.
+   - The "unexplained" note is a real leak under Memory.ARC, not a mis-observation, and it predates this commit for plain functions. `items: tally.items` takes a +1 extraction retain that no one releases. Tracking cannot see it because the retain is skipped and the Tally is a value, so nothing is allocated. Making the payload allocate fresh each step would expose it.
+6. **Security:** I found no alias, double free or use-after-free in the share and move paths:
+   - passing the same value twice gives an independent copy plus a share;
+   - a field payload carries its own extraction +1;
+   - user code cannot name the union, so it cannot be passed back into itself.
+   - The open security issue is the unbounded leak in B1.
+7. **Performance:** two items, both below (N1, N2). The doubled retain/release pairs in Debug are acceptable because they are Debug-only.
+8. **Duplication and dead code:** only nits, below (N3, N4).
+
+**Non-blocking**
+
+- **N1. Linear scan on a hot path.** `localIsArcManagedDispatchUnion` (ir.zig:16638) runs before the O(1) HIR lookup in `isArcManagedLocal`. `computeLocalOwnership` calls it for every local, and each struct-typed local then scans every registered union group (ir.zig:21706). The whole-program build's map holds every group. Fix: add a name-keyed index (`union_type_name` → id), filled in `registerUnionDispatch` and handed over with `program_union_dispatches` as one registry struct. Should land before the next performance measurement.
+- **N2. Extra copy in borrow mode, in every optimize mode.** A `borrowed` union-dispatched callee called with a binding that is used again now gets a copy plus a persistent retain plus a release where the base had none. Under Tracking, that copy deep-clones a list or map payload. This goes away with B1(a)'s borrowed-union classification, which is sound for non-tail calls.
+- **N3.** `stepArgumentIsUnionWrappedForTest` (ir.zig:30289) is now a one-line alias. Inline it at its three call sites.
+- **N4.** `UnionSwitch.else_result` is never set by the builder but is still read by CTFE (ctfe.zig:2277/2358/4412/4431) and ZIR (zir_builder.zig:12822). This predates the commit; it belongs in the ledger.
+- **No action:** resolving the named-call symbol before lowering the arguments has no side effects. It reads only HIR types, and protocol-dispatch symbols map to no function group.

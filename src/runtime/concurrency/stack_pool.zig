@@ -59,6 +59,16 @@
 //!     Linux `MADV_DONTNEED` — see `decommitRange` for the exact
 //!     semantics) and recommit by fault on wake. The process itself
 //!     signals long idleness, so the refault cost is off any hot path.
+//!   * **After a deep call, the process DISCARDS its dead stack.** A
+//!     process that has just returned from a call known to be deep — a TLS
+//!     handshake, whose `tls.Server.init` frame alone is ~544 KiB, every
+//!     page probed — asks its core to drop everything below its frame
+//!     (`Scheduler.ProcessContext.discardDeadStack` →
+//!     `discardBelowStackPointer`). Discard, not decommit: those frames
+//!     hold key-derived values, and Darwin's `MADV_FREE_REUSABLE` keeps a
+//!     page readable and resident until reclaimed, so Darwin re-maps the
+//!     range instead (see `discardRange`). The caller names the deep call,
+//!     so no shallow call pays the syscall.
 //!   * **Release-to-cache decommits CONDITIONALLY, as of P0-14.** This
 //!     reverses the original P6-J4 decision, on the workload that
 //!     decision named in advance — but only for the releases where the
@@ -600,18 +610,112 @@ pub const Stack = struct {
 /// answered conservatively — or when the platform has no decommit
 /// primitive).
 pub fn decommitBelowStackPointer(stack: Stack, stack_pointer: usize) usize {
+    const dead = deadRangeBelowStackPointer(stack, stack_pointer) orelse return 0;
+    decommitRange(dead.start, dead.length);
+    return dead.length;
+}
+
+/// DISCARD the dead stack of `stack` strictly below `stack_pointer`: its
+/// contents are gone for good and its pages leave the task's resident set at
+/// once, recommitting as zero-filled pages on the next deep call. The stack
+/// shrink a process asks for right after a DEEP call returns
+/// (`Scheduler.ProcessContext.discardDeadStack` — a TLS handshake): such a
+/// call commits hundreds of KiB of probed frames that an idle process would
+/// otherwise keep resident for its whole life, and the frames of
+/// `std.crypto`'s signing routines hold key-derived values, so merely
+/// decommitting them is not enough — `decommitBelowStackPointer`'s Darwin
+/// `MADV_FREE_REUSABLE` leaves every byte readable (and resident) until the
+/// kernel happens to reclaim the page.
+///
+/// The same contract as `decommitBelowStackPointer`: no execution may be on
+/// `stack` for the duration of the call, so the caller runs on another stack
+/// against a suspended fiber it exclusively owns (the scheduler's
+/// `.discarding_dead_stack` dispatch). The pages go from the same range — the
+/// SP page and one cushion page below it stay mapped and resident — but no
+/// dead byte survives in those two pages either: everything below the ABI red
+/// zone under `stack_pointer` (`stack_red_zone_bytes`) is zeroed, since a
+/// shallow call (a key parse) leaves all of its frames inside the cushion.
+/// Returns the byte length whose pages were discarded (0 for an empty or
+/// out-of-range request, or when the OS refused — see `discardRange`).
+pub fn discardBelowStackPointer(stack: Stack, stack_pointer: usize) usize {
+    const dead = deadRangeBelowStackPointer(stack, stack_pointer) orelse return 0;
+    if (!discardRange(dead.start, dead.length)) return 0;
+    const live_floor = stack_pointer - stack_red_zone_bytes;
+    const cushion_start = dead.start + dead.length;
+    if (live_floor > cushion_start) {
+        const cushion_pointer: [*]u8 = @ptrFromInt(cushion_start);
+        std.crypto.secureZero(u8, cushion_pointer[0 .. live_floor - cushion_start]);
+    }
+    return dead.length;
+}
+
+/// The bytes directly below a suspended fiber's stack pointer that may still
+/// hold live data: the 128-byte red zone of the tier-1 ABIs (AArch64 Darwin,
+/// SysV x86-64), which a leaf function may use without moving SP. Nothing
+/// further below SP is live once the fiber is suspended.
+const stack_red_zone_bytes: usize = 128;
+
+/// A page-aligned range of a stack's usable bytes that holds no live frame.
+const DeadStackRange = struct {
+    start: usize,
+    length: usize,
+};
+
+/// The dead range of `stack` below `stack_pointer`: from the bottom of the
+/// usable range up to (excluding) the page below the page holding
+/// `stack_pointer` — the red-zone and spill cushion
+/// `decommitBelowStackPointer` documents. Null when that range is empty or
+/// `stack_pointer` lies outside the usable range.
+fn deadRangeBelowStackPointer(stack: Stack, stack_pointer: usize) ?DeadStackRange {
     const usable_bytes = stack.usable();
     const usable_start = @intFromPtr(usable_bytes.ptr);
     const usable_end = usable_start + usable_bytes.len;
-    if (stack_pointer < usable_start or stack_pointer > usable_end) return 0;
+    if (stack_pointer < usable_start or stack_pointer > usable_end) return null;
     const page = std.heap.pageSize();
     const sp_page_floor = std.mem.alignBackward(usize, stack_pointer, page);
-    if (sp_page_floor < usable_start + page) return 0;
+    if (sp_page_floor < usable_start + page) return null;
     const keep_boundary = sp_page_floor - page;
-    if (keep_boundary <= usable_start) return 0;
-    const length = keep_boundary - usable_start;
-    decommitRange(usable_start, length);
-    return length;
+    if (keep_boundary <= usable_start) return null;
+    return .{ .start = usable_start, .length = keep_boundary - usable_start };
+}
+
+/// Per-OS DISCARD of a page-aligned range of a private anonymous mapping:
+/// after it returns true, no byte the range held can be read back (every page
+/// reads as zero) and none of its pages is resident.
+///
+/// * **Darwin — re-map the range** (`mmap` with `MAP_FIXED`, private,
+///   anonymous, read-write, the stack's own protection): the range's old
+///   pages are released immediately and a fresh zero-fill-on-demand mapping
+///   takes their place. Neither madvise form does both: `MADV_FREE_REUSABLE`
+///   only takes the pages off the footprint ledger and leaves their contents
+///   readable and their residency counted until a reclaim, and `MADV_ZERO`
+///   zeroes them but keeps every one resident. On failure xnu restores the
+///   original mapping (`vm_map_enter`'s overwrite path keeps the old entries
+///   until the new one is in place), so a refused re-map leaves the stack
+///   intact and this returns false — the stack is still usable, its dead
+///   bytes simply stay.
+/// * **Linux — `MADV_DONTNEED`**: for a private anonymous mapping it drops the
+///   pages at once and the next touch faults in a zero page, which is exactly
+///   a discard (and why `decommitRange` uses the same call).
+/// * **Other targets — false.** The concurrency kernel runs only on Darwin and
+///   Linux (`concurrency_driver.kernelSupportsOperatingSystem`).
+fn discardRange(address: usize, length: usize) bool {
+    if (comptime builtin.os.tag.isDarwin()) {
+        const range_pointer: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(address);
+        const remapped = posix.mmap(
+            range_pointer,
+            length,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true },
+            -1,
+            0,
+        ) catch return false;
+        return @intFromPtr(remapped.ptr) == address;
+    }
+    if (comptime builtin.os.tag == .linux) {
+        return std.os.linux.madvise(@ptrFromInt(address), length, std.os.linux.MADV.DONTNEED) == 0;
+    }
+    return false;
 }
 
 /// Per-OS decommit of a page-aligned anonymous-mapping range (both `address`
@@ -653,9 +757,8 @@ fn decommitRange(address: usize, length: usize) void {
                 _ = std.c.madvise(range_pointer, length, std.c.MADV.FREE);
             }
         },
-        .linux => {
-            _ = std.os.linux.madvise(@ptrFromInt(address), length, std.os.linux.MADV.DONTNEED);
-        },
+        // On Linux a private anonymous mapping's decommit IS a discard.
+        .linux => _ = discardRange(address, length),
         else => {},
     }
 }
@@ -1696,6 +1799,75 @@ test "decommitBelowStackPointer: bytes at and above the keep boundary survive; r
         usable_bytes[probe_offset] = 0x5C;
         try testing.expectEqual(@as(u8, 0x5C), usable_bytes[probe_offset]);
     }
+}
+
+test "discardBelowStackPointer: nothing below the keep boundary reads back or stays resident; everything above survives" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var pool = StackPool.init(.{});
+    defer pool.deinit();
+    const stack = try pool.acquire();
+    defer pool.release(stack);
+
+    const page_length = std.heap.pageSize();
+    const usable_bytes = stack.usable();
+    const usable_start = @intFromPtr(usable_bytes.ptr);
+
+    // Commit the whole usable range with a position-derived pattern that is
+    // never zero, standing in for the frames a deep call left.
+    for (usable_bytes, 0..) |*byte, index| byte.* = @as(u8, @truncate(index % 251)) + 1;
+
+    const synthetic_sp = usable_start + usable_bytes.len / 2;
+    const keep_boundary = std.mem.alignBackward(usize, synthetic_sp, page_length) - page_length;
+    const dead_length = keep_boundary - usable_start;
+    try testing.expectEqual(dead_length, discardBelowStackPointer(stack, synthetic_sp));
+
+    // None of the discarded pages is resident (asked before anything reads
+    // them, since a read faults a page back in) ...
+    var residency: [1024]u8 = undefined;
+    const dead_pages = dead_length / page_length;
+    try testing.expect(dead_pages <= residency.len);
+    const residency_status = switch (builtin.os.tag) {
+        .linux => std.os.linux.mincore(@ptrCast(@alignCast(usable_bytes.ptr)), dead_length, &residency),
+        else => @as(usize, @bitCast(@as(isize, std.c.mincore(@ptrCast(@alignCast(usable_bytes.ptr)), dead_length, &residency)))),
+    };
+    try testing.expectEqual(@as(usize, 0), residency_status);
+    for (residency[0..dead_pages]) |page_state| try testing.expectEqual(@as(u8, 0), page_state & 1);
+
+    // ... and none of their bytes reads back.
+    for (usable_bytes[0..dead_length]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+
+    // The cushion stays mapped, but its dead bytes — everything below the red
+    // zone under SP — are zeroed too: a shallow call's frames lie entirely
+    // inside it.
+    const live_floor_offset = synthetic_sp - stack_red_zone_bytes - usable_start;
+    for (usable_bytes[dead_length..live_floor_offset]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+
+    // The red zone and every live frame above are intact.
+    var offset = live_floor_offset;
+    while (offset < usable_bytes.len) : (offset += 1) {
+        try testing.expectEqual(@as(u8, @truncate(offset % 251)) + 1, usable_bytes[offset]);
+    }
+
+    // The discarded range is ordinary stack again: writes land and read back.
+    var probe_offset: usize = 0;
+    while (probe_offset < dead_length) : (probe_offset += page_length) {
+        usable_bytes[probe_offset] = 0x5C;
+        try testing.expectEqual(@as(u8, 0x5C), usable_bytes[probe_offset]);
+    }
+}
+
+test "discardBelowStackPointer: the same empty and out-of-range answers as the hibernate decommit" {
+    var pool = StackPool.init(.{});
+    defer pool.deinit();
+    const stack = try pool.acquire();
+    defer pool.release(stack);
+
+    const page_length = std.heap.pageSize();
+    const usable_start = @intFromPtr(stack.usable().ptr);
+    try testing.expectEqual(@as(usize, 0), discardBelowStackPointer(stack, usable_start - 1));
+    try testing.expectEqual(@as(usize, 0), discardBelowStackPointer(stack, stack.top() + 1));
+    try testing.expectEqual(@as(usize, 0), discardBelowStackPointer(stack, usable_start));
+    try testing.expectEqual(@as(usize, 0), discardBelowStackPointer(stack, usable_start + 2 * page_length - 1));
 }
 
 /// Current `phys_footprint` of this task (Darwin) — the ledger the hibernate

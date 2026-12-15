@@ -1,0 +1,80 @@
+MODULE-NAMING: CHANGES REQUESTED
+
+One blocking finding, against 3bf3d5e2 (source names). The encoder, the normalizer removal, and the incremental/daemon naming all check out. I made no edits, ran no builds, and left nothing in `/tmp`.
+
+## BLOCKING
+
+**B1. Cross-struct specializations now print as a function the calling struct does not define.**
+- The monomorphizer puts a cross-struct specialization into the *calling* struct: `src/monomorphize.zig:3119-3123` sets `target_struct_idx = current_scan_struct_idx`, and Phase C at `:392-406` places it there.
+- So the IR function gets the caller's `struct_name` (`src/ir.zig:8694`).
+- 3bf3d5e2 now gives that function the origin's `source_name` (`src/ir.zig:8696`, `:21825`).
+- `recordSymbolMapping` (`src/zir_builder.zig:1252-1259`) decodes the emitting struct for the sidecar row.
+- The lane's own fixture (`src/ir.zig:28132`: `Mapper.pick_first` called from `UseSite`) therefore yields the row `UseSite.pick_first/2`. Before the commit it was `UseSite.Mapper_pick_first__i64/2`: encoded, but it named Mapper.
+- Every stdlib generic called from user code is affected (`Enum.map` → `MyApp.map/2`). If the caller has its own `pick_first/2`, the trace cannot be told apart from it. The DWARF path (origin file) and the sidecar struct also disagree.
+- The test checks only `function.source_name`, never the struct.
+- Fix direction: carry the origin struct's source identity on derived groups (next to `FunctionGroup.source_name`) and print it.
+- Keep the emitting module as a separate field. `adoptFromSidecar` (`src/zap_symbol_table.zig:180-191`) drops baseline rows by `zap_struct` against the selected *modules* (this ties into Lane C's B1). If `zap_struct` simply became the origin struct, a specialization re-emitted into a selected caller would be adopted twice or left stale.
+- Memory-model clones (placed in their origin container, `:4785`), same-struct specializations, and boxed-impl specializations (`:1587`) are correct.
+
+## Non-blocking, by check
+
+**(1) Injectivity**
+- `ast.nativeModuleName` (`src/ast.zig:2096`) is injective. It rewrites one character at a time, and only `_`→`__` changes, so every underscore run in a module name has even length. `structSourceNameFromSymbolPrefix` (`:2137`) is its exact inverse.
+- It matches `structSymbolPrefix` for every legal struct name:
+  - Struct name segments are uppercase-led, never end in `_`, and never contain `.`.
+  - So `____closure__N` and `____ZapScriptMain` cannot collide with user names.
+  - No module name can end in `.zig` (a file import).
+  - Fixed modules (`zap_runtime`, `std`) have odd underscore runs or a lowercase start, so they are outside the image.
+- The struct type and its functions now share one module. That adds no new collision class.
+- Remaining collisions all come from the IR type-name space, not the encoder. Synthesized names share the source alphabet, and all of these predate the lane:
+  - a struct `FooVTable` vs protocol `Foo`'s vtable;
+  - a struct `LabelVTable_for_Foo.Bar` vs that vtable instance;
+  - a struct `Option_i64` vs the specialization `Option(i64)`;
+  - a protocol named `AVTable_for_B` with target `X` vs protocol `A` with target `BVTable_for_X`.
+- These collide silently, not loudly:
+  - `buildTypeDeclIndex` keeps the first entry (`src/zir_builder.zig` ~2185).
+  - Re-injecting a module name overwrites it.
+  - Recommend a duplicate-module check as part of the defect-1 item.
+- Low confidence: a module that is both a function module and a non-parametric union now skips the union declaration (`:4680`), because `emitStructTypeDecls` emits only `struct_def`. This used to affect one-part names only; it now affects dotted ones too. No current lib or test declaration hits it.
+
+**(2) One encoder**
+- Confirmed gone: `moduleNamesMatch*`, `namesEqlDotSanitized`, `incrementalStructNameByte`, `dotSanitize*`, `structToImportName`, `dottedPrefixToImportName`, `structNameEqualsJoined`, every `'.'→'_'` rewrite, and every `joinedWith("_")`.
+- Every vtable name is composed only in `ir.zig:22025` and `:22039`.
+- All HIR `NamedCall` producers stamp `structNameToString`, which gives the packed prefix.
+- Remaining, all pre-existing:
+  - **Order-dependent leaf fallback.** `structNameMatchesCallQualifier` (`src/hir.zig` ~10565) and its mirrors (`src/monomorphize.zig` ~2479, `src/ir.zig` ~6719) accept a bare-leaf match. `ambiguousBareStructReference` (`hir.zig:4012-4020`) returns no diagnostic whenever an exact match also exists. `callQualifierScope` (`:4919-4930`) then returns whichever struct comes first in discovery order. Its doc says discovery order never decides which function runs; that is false here. lib has `Server` and `Socket.Server`, which share `start_link`, `start`, `stop`, `init`, `respond` and `__using__`; and `Map` and `Stage.Map`. An exact match should win over a leaf match. This is a separate item, but probably the most dangerous thing in this list.
+  - **Fuzzy decoders of composed names.** `baseProtocolName` (`ir.zig:20133`, longest `_`-prefix) and the `box_name[len] == '_'` "parametric" test (`:20541`) belong to the defect-1 composition fix.
+  - **Private decoders of the packed function symbol** (not module names):
+    - `receive_reset.zig` `stripAritySuffix`;
+    - the call_builtin synthesis at `zir_builder.zig:8192-8212`, which splits at the first `__` and is effectively reachable only for unresolved names;
+    - `arc_ownership.zig:1640-1670` `calleeConventionsFromOwnedWrapperName`, which misreads method names containing `_` (an ARC fallback path).
+    One follow-up item could cover all three: a shared inverse of `qualifiedFunctionSymbol`.
+  - **receive_reset classification: LOW risk, unchanged by the lane.**
+    - Confirmed it feeds `nameDenotes` and `NameResolver` (`:169-200`, `:233-250`, `:293-298`).
+    - Every resolved `call_named`/`tail_call` name comes from `qualifiedFunctionSymbol` with the same packed prefix as `Function.name`, so the exact relation catches real references. The stripped and last-component forms only add spurious matches, which makes the proof over-reject, the safe direction.
+    - The lane's operator-dispatch qualifier change moves those names toward exact equality.
+    - The module doc's `"A.B.loop" → "loop"` describes the pre-P1-02-A shape. Prefix and function now join with `__`.
+    - Deferring it as its own audited item is correct.
+- `shouldEmitStruct`'s `__closure_` exemption (`zir_builder.zig:4460`) is now dead code. As the lane argues, there is no new exposure. Lane C should delete it.
+
+**(3) Incremental selection and the daemon**
+- These use the same names throughout:
+  - Selection and hashing key on `Function.struct_name` (`main.zig:6613-6623`).
+  - `struct_funcs`, `shouldEmitStruct`, and the Step 3.5/3.6/3.7 gates compare `nativeModuleName` forms.
+  - Any type-definition change, or a module appearing or disappearing, takes the fresh-context path (`main.zig:6146-6157`). So dropping the dotted-name selective bypass and Step 2.5 registration under selection is sound.
+- Selective emission runs only on the persistent-context path (`main.zig:11590`/`11609`).
+- The identity bump 7→8 (`build_cache.zig:512`) follows v6/v7 practice. The compiler identity digest is already hashed (`:564`), so stale artifacts cannot be accepted either way.
+- Doc nit: `zir_builder.zig:4599-4600` still says "Step-2.5 … (`zap test`)". Both parts are stale.
+
+**(4) Source names**
+- Besides B1: the doc at `src/ir.zig:21810-21814` still says the group name is the `source_name` of every function, merged with the new `groupNameText` paragraph.
+- Symbols are unchanged; `groupSymbolName` packs `group.name`.
+
+**(5) The lane's new defects**
+- **Composite type-name collision: HIGH, pre-existing, its own item.** It does not need underscored names. Tuple nesting alone collides with primitive-only closure types: `Callable({{i64,i64},i64}, i64)` and `Callable({{i64,i64,i64}}, i64)` both mangle to `Callable_Tuple_Tuple_i64_i64_i64_i64` (`types.zig` `.tuple` arm; `ir.zig mangledNameForArgZigTypeBudgeted`). The IR then silently reuses the first family's vtable (`ir.zig:17140`, `:17191`). Best case is a Sema error; type-confused dispatch through the `@ptrCast` method slots is not excluded (not verified).
+- **Related: specialization group names collide, a silent miscompile class.** Names are `{last segment}_{fn}__{args joined by '_'}` (`monomorphize.zig:3501-3527`). `A.Cache.get` and `B.Cache.get` at the same type in one calling struct get one local name. `deduplicateFunctions` (`zir_builder.zig:4340`) then silently keeps one, so both call sites run the same body. Lane finding 6 records this but calls it "not module names"; it needs its own high-priority item.
+- **Bare protocol with a parametric target never boxed: MEDIUM.** It is a user-visible compile error, not a miscompile. It also means the lane's 3.7.b `impl_module` change (`ir.zig` ~17080) is never exercised, so that item must check where those methods are emitted.
+- **hir `resolveGenericReturnType` (`hir.zig:4440`): LOW-MEDIUM.** It compares the raw last segment with the packed qualifier, so every dotted or underscored qualifier misses and falls back to the type-variable return type. It is the same defect class as this item; the fix is a one-line switch to `structNameMatchesCallQualifier`. Fold it in or route it.
+- **P4J2 fixed-path test collision: LOW, test hygiene.** `main.zig:13069-13084` writes fixed names under the cwd's `.zap-cache/daemon/`; it should use `std.testing.tmpDir`.
+
+**Coverage note.** N-b (`Stage.Map`) is proven only at the IR unit level. `stage_test` and `stream_test` fail with CollectFailed on both base and tip.

@@ -1,0 +1,103 @@
+DAEMON-RACE: CHANGES REQUESTED
+
+This was a read-only review: no edits, builds or runs. Line numbers are in `src/main.zig` at df360200 unless another file or commit is named. The daemon commits are correct within their own scope. The one blocking item is the same defect (1b) on the one caller the fix left alone, the watch session.
+
+## What checks out
+
+**1. The opt-out covers every daemon path.**
+- `buildTarget` reads `ZAP_NO_MANIFEST_DAEMON` once (:7662). That flag gates the warm after a snapshot hit (:7673), the daemon build query (:7694) and the warm after a compile (:7815).
+- `startManifestDaemon` has two callers, warm (:14950) and the build query (:15009), and both are reached only from `buildTarget`. `sendManifestDaemonRequest` has three callers: those two plus shutdown (:14557), which never spawns a daemon.
+- The other paths are all covered:
+  - Pipeline compile steps (:2398), manifest `zap test` (:2699) and the watch fallback `watchBuildTask` (:15617) all go through `buildTarget`.
+  - Watch's own incremental session spawns no daemon.
+  - Script mode and single-file test compile directly and never touch a daemon.
+
+**2. Identity isolation for daemons holds.**
+- **The directory name is the full build identity, for everything that changes the binary.**
+  - `OverrideIdentity` (:4870) covers optimize, memory, target, cpu, runtime-concurrency, runtime-tracing, debug-info and frame-pointers.
+  - `computeManifestInvocationIdentity` (:4903) adds the build.zap source, project root, target name, every `-D` option, `collect_arc_stats`, the zap and zig lib dirs, and both toolchain digests.
+  - Two flags are left out, `error_format` and `leaks_fatal`. They only choose how diagnostics are rendered (:1379, :1506) and set the child's run environment (:1820-1851), so they do not change the binary.
+- **A daemon can no longer publish another identity's binary.** The link path is only written by that daemon's own context. Publishing and debug symbols read `link_output_path` (:11680). The snapshot and metadata still name the installed path (:11682). Only the foreground installs, after `tryManifestSnapshotHit` checks the identity.
+- **Exit order is right.** The daemon tears its session down, then deletes the link directory, the endpoint and the pid file (:15401-15405). Calling `daemon_state.deinit` twice (once explicitly, once from the `defer`) is safe, because `deinit` resets the state to `.{}` (:12263).
+- **Path and symlink safety.**
+  - The directory name is fixed-length hex, so there is no traversal.
+  - `deleteTree` first tries a file delete on the leaf, so a planted `<hex>.link` symlink is removed rather than followed (zig `lib/std/Io/Dir.zig:2003`). Nested entries are opened without following symlinks.
+  - The parent `.zap-cache` directory sits at the same trust level as the artifact cache, whose entries get installed and executed, so this adds no new boundary.
+
+**4. The single-file custom `-D` rejection is correct.**
+- It uses the same `unknownBuildFlagKeyDiagnostic`, the same `Error:` prefix and exit 1 as script mode, and quotes the offending token verbatim.
+- It is checked before any compile work, and tokens after `--` are never scanned.
+- `first_custom_flag` is a slice of argv, so returning it after `parsed.deinit` is safe.
+- **The lane's claim is verified at b07aa037:**
+  - Custom options reached only `evaluateMemoryManagerAdapterFromSources` (main.zig:8165, plus 8507/8797 through `SpawnManagerAccumulator`), and that function discards them (`_ = build_opts;` at builder.zig:1813).
+  - `interp.build_opts` is set only for manifest CTFE (builder.zig:392). `ctfe.zig:4879` is the only place that reads it.
+  - Script mode already passed `.empty` (main.zig:1773).
+
+**5. `BuildFlagKey` is exhaustive and changes no behaviour.**
+- An empty key still classifies as custom (`stringToEnum` returns null).
+- The bare `-Dleaks-fatal` check now compares the tag.
+- The supported-keys list comes out in the same order.
+- `git grep` finds no `BUILD_FLAG_KEYS`, `isBuildFlagKey` or `isRecognizedBuildFlagError` left. The doc reference in `build_cache.zig:63` is updated.
+
+**6. The two zir-tests now tell the modes apart (not run, per standing rule).**
+- The program is the same as `script_fixtures/optimize_probe_project/lib/optimize_probe.zap`, which the harness already proves.
+- In Debug the overflow goes through `raise_with_kind` and the program exits normally with code 1 (runtime.zig:20481-20500), so no signal makes the `run` helper return `RunFailed`.
+- A dropped override builds release_fast, which wraps and exits 0, so `exit_code != 0` fails. A build failure, or a missing `zap-out/bin/cli`, fails the stderr or exit check.
+
+## BLOCKING
+
+**B1. The watch session still publishes the shared installed path into its identity-keyed cache entry. This is root cause 1b on the remaining caller.**
+- **Where:**
+  - Watch passes `.installed_output` (:15496, :15577), so `link_output_path` is `zap-out/bin/<name>`.
+  - `IncrementalWatchState.rebuild` publishes that path with no condition (:11680) and rewrites the target snapshot under the watch identity (:11682).
+  - A rebuild with no IR change (`needs_backend_update` false, :11529) still reaches the publish.
+- **How it goes wrong:**
+  1. A Debug watch session runs in terminal A.
+  2. `zap build t -Doptimize=ReleaseSmall` in terminal B installs the ReleaseSmall binary at `zap-out/bin/t`.
+  3. The user makes a comment-only edit, which triggers a watch rebuild.
+  4. The watch session copies the ReleaseSmall binary into `.zap-cache/o/<Debug key>/t` and writes the snapshot with the Debug identity.
+  5. A later non-watch `zap run t -Doptimize=Debug` gets a snapshot hit and runs the ReleaseSmall binary.
+
+  The bad entry outlives the watch session. That is exactly the lasting damage 1b described.
+- **It may be worse with a backend update.** Upstream `link.File.makeWritable` reopens the output by path (zig `src/link.zig:650`). Unless the fork keeps the handle open between updates, the incremental linker would patch the foreign file in place.
+- **Why it was missed:** the commit message and the `IncrementalLinkLocation` doc (:10721) justify in-place linking with "runs exactly what it links", which ignores the cache publish. Handoff finding 2 records only "can replace that file under it", not the lasting poisoning.
+- **Fix:**
+  1. Write a failing watch cell first in the daemon harness: start a background watch, run a foreground build of the other mode, make a comment edit, stop the watch, then a Debug `zap run` must trap.
+  2. Give the watch session its own private link directory. It must be per session, for example `.zap-cache/watch/<identity>-<pid>.link/`, because a watch session and a daemon of the same identity can coexist through `watchBuildTask` → `buildTarget`.
+  3. Publish from that directory, then install into `zap-out/` from the cache entry with `installCachedManifestArtifact`, as the foreground path does, and run that.
+  4. `IncrementalLinkLocation` then reduces to a plain link-directory parameter, which also removes its mode switch.
+
+## Non-blocking
+
+**N1. Exit and cleanup do not check ownership (pre-existing for endpoint and pid; now also covers the link directory).**
+- `runManifestIncrementalDaemon` (:15401-15405) and `cleanupManifestDaemonEndpointFiles` (:14480) delete by path.
+- If a daemon's endpoint or pid file was replaced, a newer daemon of the same identity can exist. Two ways that happens:
+  - The lock-steal retry in `startManifestDaemon` (:14737-14745), since `spawnManifestDaemon` deletes the endpoint first (:14675).
+  - `.zap-cache` being deleted under a live daemon, as `tools/cache_correctness_test.zig` does.
+- In either case, an old daemon that served at least one request deletes the newer daemon's link directory, endpoint and pid. The newer daemon's next no-change publish then fails, and the client exits 1 instead of falling back (:15067).
+- Two daemons of the same identity would also share one link path (before the fix they shared `zap-out/`).
+- There is no cross-identity poisoning.
+- The comment's promise that "no successor daemon … can have started linking there yet" holds only while the endpoint is still this daemon's.
+- **Fix, as a separate item:** record the endpoint inode or the pid-file contents at startup, and delete only files the daemon still owns.
+
+**N2. The unit test only covers the helpers.**
+- Changing `.{ .private_directory = link_directory }` (:15096) back to `.installed_output` would still pass every unit test.
+- The behaviour is proven only by `run_manifest_daemon_identity_acceptance.sh`. Like `run_optimize_propagation_acceptance.sh`, it is not wired into any `build.zig` step; `run_custom_manager_proof.sh` is, at build.zig:1054.
+- **Fix:** wire both harnesses in (a `build.zig` edit, which is spine-owned) or record them in the ledger as manual evidence.
+
+**N3. Item 3, concurrent foreground builds sharing `zap-out/bin`, is not P1-02-E.**
+- P1-02-E (ledger.json:13036, "Confine every artifact emission beneath retained trusted directory capabilities") is about where emission may write. Both racing processes write inside `zap-out` with the same legitimate capability, so P1-02-E's fix would not close this.
+- The real defect is install-then-exec of a shared, changeable path instead of the identity-keyed object that was validated: `tryManifestSnapshotHit` returns `snapshot.output_path` (:5088), and that path is what gets executed.
+- That is the Wave 2 exit-gate property ("the object validated is the object compiled and published").
+- **Route it as its own CD item:** execute the identity-keyed cached artifact, or install and exec through a held file descriptor.
+- The effect is a one-off wrong-mode run under concurrent use. It leaves no lasting cache damage.
+- When P1-02-E is written up, it should list the new emission root `.zap-cache/daemon/<id>.link/`.
+
+**N4. A small duplicated block.** The `.custom_build_option` arm in `cmdTestScript` (:2075-2082) copies the `.with_custom_options` arm in `cmdRunScript` (:1484-1491): the out-of-memory handling, print and exit. The diagnostic text itself is shared. **Fix:** one `noreturn` helper used by both.
+
+**N5. Manifest zir-tests leave a daemon running (pre-existing, same class as handoff finding 3).** With the daemon on, each manifest zir-test leaves a warmed daemon in a temp project that is then deleted. It lives until the 5-minute idle timeout. This is worth knowing when the user runs zir-test.
+
+**For the orchestrator:**
+- B1 is the only thing between this lane and VERIFY. It can be fixed as follow-up commits on `lane-c-daemon-race`.
+- The user still needs to run the two zir-tests.
+- No scratch files remain from this review.

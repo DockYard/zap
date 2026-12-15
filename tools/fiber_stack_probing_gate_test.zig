@@ -4838,24 +4838,29 @@ test "P0-14 gate: no function is treated as probed solely by an unreaching acces
     try std.testing.expect(probed_function_count >= 50);
 }
 
-/// The four exported kernel entry points whose verdict the round-4
-/// review rested on the probe recogniser for, and which the round-5
-/// offset termination reclassifies as UNPROBED.
+/// The kernel functions holding the fiber-switch installs of the
+/// offloads whose verdict the round-4 review rested on the probe
+/// recogniser for, and which the round-5 offset termination
+/// reclassifies as UNPROBED: the exported `send`/`recv` entry points
+/// and the TLS server-handshake helper.
 ///
 /// Every one of them is still clean, and the reason is stated rather
 /// than inherited from a green gate run — see the cell below.
 ///
-/// `_zap_socket_tls_server_handshake` holds the TLS server-handshake
-/// offload that `_zap_socket_tls_accept` held until accepting and
-/// handshaking became two steps (`Tls.transport_accept` /
-/// `Tls.handshake`); it has the same shape — one positive-offset zero
-/// store, no access at SP+0, an immediate frame far below the stride,
-/// and the offload's two fiber-switch installs.
+/// `_abi.runPendingServerHandshake` holds the TLS server-handshake
+/// offload that `_zap_socket_tls_server_handshake` and
+/// `_zap_socket_tls_server_upgrade` held while it was inlined into them
+/// (and `_zap_socket_tls_accept` before accepting and handshaking became
+/// two steps). It is the one helper both exports call, and it stopped
+/// being inlined when it gained the dead-stack discard's yield
+/// (`ProcessContext.discardDeadStack`), so the two exports no longer
+/// contain a fiber switch at all. It has the same shape — no probe, an
+/// immediate frame far below the stride, and fiber-switch installs: the
+/// offload's two and the discard's one.
 const reclassified_kernel_entry_points = [_][]const u8{
     "_zap_socket_send",
     "_zap_socket_recv",
-    "_zap_socket_tls_server_handshake",
-    "_zap_socket_tls_server_upgrade",
+    "_abi.runPendingServerHandshake",
 };
 
 test "P0-14 gate: the reclassified kernel entry points are clean for a stated reason" {
