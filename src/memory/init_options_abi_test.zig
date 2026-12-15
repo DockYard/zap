@@ -28,7 +28,9 @@ const arena_manager = @import("arena/manager.zig");
 const tracking_manager = @import("tracking/manager.zig");
 const leak_manager = @import("leak/manager.zig");
 const no_op_manager = @import("no_op/manager.zig");
-const active_manager_stub = @import("../zap_active_manager_stub.zig");
+// The host-test stub is the root of the `zap_active_manager` module
+// (`build.zig`); importing its file by path would put it in two modules.
+const active_manager_stub = @import("zap_active_manager");
 const kernel_root_provider_abi = @import("../runtime/concurrency/root_provider_abi.zig");
 
 /// The options type a manager's `init` takes: the child of its
