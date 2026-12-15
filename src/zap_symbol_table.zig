@@ -89,9 +89,11 @@ pub const Entry = struct {
     /// `<struct_path>.<local_name>` (e.g. `IO.puts__1`,
     /// `Zest_Runtime.run__0`). Always non-empty.
     mangled: []const u8,
-    /// The native module the function is emitted in
-    /// (`ir.Function.struct_name`: the packed symbol prefix
-    /// `Tool.Entry__Point`), or `null` for a top-level function. This is
+    /// The native module the function is emitted in (the packed symbol
+    /// prefix `Tool.Entry__Point` its mangled name is built from), or
+    /// `null` for a function emitted in the root module: a top-level
+    /// function, or the entry function (`App.main`), which keeps a
+    /// declaring struct but is emitted in the root. This is
     /// the name incremental selection keys on, so
     /// `Builder.adoptFromSidecar` decides by it which baseline entries a
     /// selected rebuild re-emitted. It differs from `zap_struct` for a
@@ -290,6 +292,21 @@ pub const Builder = struct {
             zap_module_length: u32,
         };
 
+        // The on-disk entry layout `Reader.entry` and the runtime crash
+        // printer (`ZapSymbolReader.entry`) decode field by field.
+        comptime {
+            std.debug.assert(@sizeOf(PackedEntry) == Reader.packed_entry_size);
+            std.debug.assert(@offsetOf(PackedEntry, "mangled_offset") == 0);
+            std.debug.assert(@offsetOf(PackedEntry, "mangled_length") == 4);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_struct_offset") == 8);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_struct_length") == 12);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_local_offset") == 16);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_local_length") == 20);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_arity") == 24);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_module_offset") == 28);
+            std.debug.assert(@offsetOf(PackedEntry, "zap_module_length") == 32);
+        }
+
         var packed_entries = try gpa.alloc(PackedEntry, self.entries.items.len);
         defer gpa.free(packed_entries);
 
@@ -372,9 +389,12 @@ pub const Reader = struct {
         if (version != format_version) return error.UnsupportedVersion;
         const entry_count = std.mem.readInt(u32, bytes[magic.len + 4 ..][0..4], .little);
         const blob_size = std.mem.readInt(u32, bytes[magic.len + 8 ..][0..4], .little);
-        const entries_offset = header_size + blob_size;
-        const entries_bytes: usize = @as(usize, entry_count) * packed_entry_size;
-        if (bytes.len < entries_offset + entries_bytes) return error.TruncatedBlob;
+        // Checked: on a 32-bit host (`wasm32`) untrusted header counts
+        // could otherwise wrap `usize` past the bounds check.
+        const entries_offset = std.math.add(usize, header_size, blob_size) catch return error.TruncatedBlob;
+        const entries_bytes = std.math.mul(usize, entry_count, packed_entry_size) catch return error.TruncatedBlob;
+        const entries_end = std.math.add(usize, entries_offset, entries_bytes) catch return error.TruncatedBlob;
+        if (bytes.len < entries_end) return error.TruncatedBlob;
         return .{
             .bytes = bytes,
             .entry_count = entry_count,
@@ -854,7 +874,7 @@ test "Builder.adoptFromSidecar drops every entry from selected structs" {
 
 test "Builder.adoptFromSidecar honors include_root flag for entry-point entries" {
     // When the synthetic root was part of the selected rebuild, the
-    // baseline's root entries (those with a null `zap_struct`) must be
+    // baseline's root entries (those with a null `zap_module`) must be
     // dropped — the rebuild speaks authoritatively for them. When the
     // root was NOT in the rebuild, they must be adopted.
     var baseline = Builder.init(std.testing.allocator);

@@ -1015,9 +1015,12 @@ pub const Function = struct {
     /// struct declares (`hir.FunctionGroup.source_struct`). The
     /// monomorphizer places a cross-struct specialization in its calling
     /// struct, so `struct_name` is the module it is emitted in (`UseSite`)
-    /// while this names its declaring struct (`Mapper`). Null: the struct
-    /// it is emitted in declares it. Read through
-    /// `declaringStructSourceName`.
+    /// while this names its declaring struct (`Mapper`). Every derived
+    /// group sets it, so a same-struct specialization or a memory-model
+    /// clone carries its own struct's prefix here too. Null for a function
+    /// lowered from a group named by its source (and for a group derived
+    /// from a top-level function): the struct it is emitted in declares it.
+    /// Owned by the function. Read through `declaringStructSourceName`.
     declaring_struct_name: ?[]const u8 = null,
     scope_id: scope_mod.ScopeId,
     arity: u32,
@@ -1983,6 +1986,7 @@ fn deinitConstructedFunction(allocator: std.mem.Allocator, function: *Function) 
     if (!local_name_aliases_name and function.local_name.len > 0) {
         allocator.free(function.local_name);
     }
+    if (function.declaring_struct_name) |declaring_struct_name| allocator.free(declaring_struct_name);
     deinitConstructedParamSlice(allocator, function.params);
     deinitConstructedZigType(allocator, function.return_type);
     deinitConstructedBlocks(allocator, function.body);
@@ -8711,6 +8715,9 @@ pub const IrBuilder = struct {
         var deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
         errdefer if (deep_release_owned_locals_owner) |*owned_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_deep_release_locals);
 
+        var declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
+        errdefer if (declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
+
         const function = Function{
             .id = func_id,
             .name = name_str,
@@ -8722,7 +8729,7 @@ pub const IrBuilder = struct {
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
             .source_name = self.groupSourceName(group),
-            .declaring_struct_name = try self.groupDeclaringStructPrefix(group),
+            .declaring_struct_name = declaring_struct_name_owner,
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params_typed,
@@ -8756,6 +8763,7 @@ pub const IrBuilder = struct {
         local_ownership_owner = null;
         protocol_box_locals_owner = null;
         deep_release_owned_locals_owner = null;
+        declaring_struct_name_owner = null;
         try self.appendOwnedFunctionRecord(function, true);
     }
 
@@ -9108,6 +9116,9 @@ pub const IrBuilder = struct {
         var deep_release_owned_locals_owner: ?std.AutoHashMapUnmanaged(LocalId, void) = try self.cloneLocalIdSet(self.deep_release_owned_locals);
         errdefer if (deep_release_owned_locals_owner) |*owned_deep_release_locals| deinitConstructedLocalIdSet(self.allocator, owned_deep_release_locals);
 
+        var declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
+        errdefer if (declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
+
         const function = Function{
             .id = func_id,
             .name = name_str,
@@ -9117,7 +9128,7 @@ pub const IrBuilder = struct {
             .struct_name = self.current_struct_prefix,
             .local_name = local_name,
             .source_name = self.groupSourceName(group),
-            .declaring_struct_name = try self.groupDeclaringStructPrefix(group),
+            .declaring_struct_name = declaring_struct_name_owner,
             .scope_id = group.scope_id,
             .arity = group.arity,
             .params = final_params,
@@ -9151,6 +9162,7 @@ pub const IrBuilder = struct {
         local_ownership_owner = null;
         protocol_box_locals_owner = null;
         deep_release_owned_locals_owner = null;
+        declaring_struct_name_owner = null;
         try self.appendOwnedFunctionRecord(function, false);
 
         // Generate a `__try` variant whenever a `~>` step calls this group
@@ -9260,6 +9272,9 @@ pub const IrBuilder = struct {
             var try_defaults_owner: ?[]const DefaultValue = try clonePlainSlice(DefaultValue, self.allocator, function.defaults);
             errdefer if (try_defaults_owner) |owned_try_defaults| self.allocator.free(owned_try_defaults);
 
+            var try_declaring_struct_name_owner: ?[]const u8 = try self.groupDeclaringStructPrefix(group);
+            errdefer if (try_declaring_struct_name_owner) |owned_declaring_struct_name| self.allocator.free(owned_declaring_struct_name);
+
             const try_function = Function{
                 .id = try_func_id,
                 .name = try_name,
@@ -9269,7 +9284,7 @@ pub const IrBuilder = struct {
                 .struct_name = self.current_struct_prefix,
                 .local_name = try_local_name,
                 .source_name = self.groupSourceName(group),
-                .declaring_struct_name = try self.groupDeclaringStructPrefix(group),
+                .declaring_struct_name = try_declaring_struct_name_owner,
                 .scope_id = group.scope_id,
                 .arity = group.arity,
                 // P3-J2: the __try variant of a model specialization must be
@@ -9299,6 +9314,7 @@ pub const IrBuilder = struct {
             try_local_ownership_owner = null;
             try_protocol_box_locals_owner = null;
             try_deep_release_owned_locals_owner = null;
+            try_declaring_struct_name_owner = null;
             try self.appendOwnedFunctionRecord(try_function, false);
         }
     }

@@ -1158,9 +1158,10 @@ pub fn injectPreparedAndUpdate(allocator: std.mem.Allocator, program: ir.Program
 /// the program after the very first selected rebuild.
 ///
 /// To stay correct, this routine reads the prior sidecar (if any),
-/// adopts every entry whose `zap_struct` is NOT in the just-rebuilt
-/// selection (and, for the entry-point case, whose status follows
-/// `include_root`), merges those adopted entries with the rebuild's
+/// adopts every entry whose emitting module (`zap_module`) is NOT in
+/// the just-rebuilt selection and, for an entry emitted in the root
+/// module (null `zap_module`: top-level functions and the entry
+/// function), only when `include_root` is false. It merges those adopted entries with the rebuild's
 /// freshly-recorded entries, and writes the resulting deterministic
 /// blob back to the sidecar path. The result is byte-identical to
 /// what a full rebuild against the same `ir.Program` would have
@@ -1247,9 +1248,9 @@ fn mergeAndWriteSelectedSidecar(
     }
 
     // Adopt unchanged-struct entries from the prior sidecar. The merge
-    // helper drops any entry whose `zap_struct` is in `selected_structs`
-    // (and root entries when `include_root`) — those are owned by the
-    // rebuild.
+    // helper drops any entry whose `zap_module` is in `selected_structs`
+    // (and root-module entries when `include_root`) — those are owned by
+    // the rebuild.
     if (prior_bytes_owned) |bytes| {
         try adoptSymbolTableSidecar(&merged_builder, bytes, selected_structs, include_root);
     }

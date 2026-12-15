@@ -112,3 +112,29 @@ test "stringAt bounds-check hardening is present and identical on both readers (
     try std.testing.expect(std.mem.indexOf(u8, canonical, unchecked_slice) == null);
     try std.testing.expect(std.mem.indexOf(u8, runtime, unchecked_slice) == null);
 }
+
+test "header arithmetic is checked on both readers so a 32-bit host cannot wrap the bounds check" {
+    // The header's `blob_size` and `entry_count` are untrusted u32s. On a
+    // 32-bit `usize` (`wasm32`), `header + blob_size`, `entry_count * entry
+    // size` and their sum could wrap and pass the truncation check, so both
+    // readers compute them with checked `std.math` arithmetic and reject an
+    // overflowing header as truncated.
+    const allocator = std.testing.allocator;
+
+    const canonical = try readRepoFile(allocator, "src/zap_symbol_table.zig");
+    defer allocator.free(canonical);
+    const runtime = try readRepoFile(allocator, "src/runtime.zig");
+    defer allocator.free(runtime);
+
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.add(usize, header_size, blob_size)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.add(usize, ZSYM_HEADER_SIZE, blob_size)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "std.math.mul(usize, entry_count, packed_entry_size)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "std.math.mul(usize, entry_count, ZSYM_PACKED_ENTRY_SIZE)") != null);
+    const checked_end = "std.math.add(usize, entries_offset, entries_bytes)";
+    try std.testing.expect(std.mem.indexOf(u8, canonical, checked_end) != null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, checked_end) != null);
+
+    // Neither reader keeps the unchecked forms.
+    try std.testing.expect(std.mem.indexOf(u8, canonical, "bytes.len < entries_offset + entries_bytes") == null);
+    try std.testing.expect(std.mem.indexOf(u8, runtime, "bytes.len < entries_offset + entries_bytes") == null);
+}

@@ -17586,9 +17586,12 @@ const ZapSymbolReader = struct {
         if (version != ZSYM_FORMAT_VERSION) return null;
         const entry_count = std.mem.readInt(u32, bytes[ZSYM_MAGIC.len + 4 ..][0..4], .little);
         const blob_size = std.mem.readInt(u32, bytes[ZSYM_MAGIC.len + 8 ..][0..4], .little);
-        const entries_offset = ZSYM_HEADER_SIZE + blob_size;
-        const entries_bytes: usize = @as(usize, entry_count) * ZSYM_PACKED_ENTRY_SIZE;
-        if (bytes.len < entries_offset + entries_bytes) return null;
+        // Checked: on a 32-bit target (`wasm32`) untrusted header counts
+        // could otherwise wrap `usize` past the bounds check.
+        const entries_offset = std.math.add(usize, ZSYM_HEADER_SIZE, blob_size) catch return null;
+        const entries_bytes = std.math.mul(usize, entry_count, ZSYM_PACKED_ENTRY_SIZE) catch return null;
+        const entries_end = std.math.add(usize, entries_offset, entries_bytes) catch return null;
+        if (bytes.len < entries_end) return null;
         return .{
             .bytes = bytes,
             .entry_count = entry_count,

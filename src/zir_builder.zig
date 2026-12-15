@@ -1240,8 +1240,12 @@ pub const ZirDriver = struct {
     /// `zap addr2line` print what the source says. A specialization of
     /// `Mapper.pick_first` emitted in `UseSite` prints as
     /// `Mapper.pick_first`. The row also keeps the module the function is
-    /// emitted in (`Function.struct_name`), which a selected rebuild's
-    /// sidecar merge decides by.
+    /// emitted in (`current_emit_struct`, the prefix its mangled name is
+    /// built from), which a selected rebuild's sidecar merge decides by.
+    /// The entry function (`App.main`, `____ZapScriptMain.main`) keeps
+    /// its `struct_name` but is emitted in the root module, so its row
+    /// records no module and belongs to the root, as incremental
+    /// selection treats it.
     fn recordSymbolMapping(
         self: *ZirDriver,
         mangled: []const u8,
@@ -1263,7 +1267,7 @@ pub const ZirDriver = struct {
         };
         try self.symbol_table_builder.?.record(.{
             .mangled = mangled,
-            .zap_module = func.struct_name,
+            .zap_module = self.current_emit_struct,
             .zap_struct = declaring_struct_source_name,
             .zap_local = func.source_name,
             .zap_arity = func.arity,
@@ -12882,6 +12886,9 @@ test "D1: the symbol table records a function's source struct, source name and a
     const Case = struct {
         mangled: []const u8,
         function: ir.Function,
+        /// The module the function is emitted in (`current_emit_struct`):
+        /// its struct's, or null for the root module.
+        emit_module: ?[]const u8,
         zap_struct: ?[]const u8,
         zap_local: []const u8,
         zap_arity: u32,
@@ -12890,6 +12897,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Crasher.blow__up__0",
             .function = .{ .id = 1, .name = "Crasher__blow__up__0", .struct_name = "Crasher", .local_name = "blow__up__0", .source_name = "blow_up", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Crasher",
             .zap_struct = "Crasher",
             .zap_local = "blow_up",
             .zap_arity = 0,
@@ -12897,6 +12905,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Tool.Entry__Point.run__all__2",
             .function = .{ .id = 2, .name = "Tool.Entry__Point__run__all__2", .struct_name = "Tool.Entry__Point", .local_name = "run__all__2", .source_name = "run_all", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Tool.Entry__Point",
             .zap_struct = "Tool.Entry_Point",
             .zap_local = "run_all",
             .zap_arity = 2,
@@ -12904,6 +12913,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Math.Ops._lt_gt__2",
             .function = .{ .id = 3, .name = "Math.Ops___lt_gt__2", .struct_name = "Math.Ops", .local_name = "_lt_gt__2", .source_name = "<>", .scope_id = 0, .arity = 2, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Math.Ops",
             .zap_struct = "Math.Ops",
             .zap_local = "<>",
             .zap_arity = 2,
@@ -12911,6 +12921,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "Crasher.pick__one__1__try",
             .function = .{ .id = 4, .name = "Crasher__pick__one__1__try", .struct_name = "Crasher", .local_name = "pick__one__1__try", .source_name = "pick_one", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = "Crasher",
             .zap_struct = "Crasher",
             .zap_local = "pick_one",
             .zap_arity = 1,
@@ -12918,6 +12929,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "main",
             .function = .{ .id = 5, .name = "____ZapScriptMain__main__1", .struct_name = "____ZapScriptMain", .local_name = "main__1", .source_name = "main", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = null,
             .zap_struct = "__ZapScriptMain",
             .zap_local = "main",
             .zap_arity = 1,
@@ -12925,6 +12937,7 @@ test "D1: the symbol table records a function's source struct, source name and a
         .{
             .mangled = "run__script__0",
             .function = .{ .id = 6, .name = "run__script__0", .local_name = "run__script__0", .source_name = "run_script", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} },
+            .emit_module = null,
             .zap_struct = null,
             .zap_local = "run_script",
             .zap_arity = 0,
@@ -12933,7 +12946,10 @@ test "D1: the symbol table records a function's source struct, source name and a
 
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
-    for (cases) |case| try driver.recordSymbolMapping(case.mangled, case.function);
+    for (cases) |case| {
+        driver.current_emit_struct = case.emit_module;
+        try driver.recordSymbolMapping(case.mangled, case.function);
+    }
     const encoded = (try driver.encodeSymbolTable()) orelse return error.TestUnexpectedResult;
     defer std.testing.allocator.free(encoded);
     const reader = try zap_symbol_table.Reader.init(encoded);
@@ -12944,6 +12960,11 @@ test "D1: the symbol table records a function's source struct, source name and a
             try std.testing.expectEqualStrings(zap_struct, view.zap_struct orelse return error.TestUnexpectedResult);
         } else {
             try std.testing.expect(view.zap_struct == null);
+        }
+        if (case.emit_module) |emit_module| {
+            try std.testing.expectEqualStrings(emit_module, view.zap_module orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(view.zap_module == null);
         }
         try std.testing.expectEqualStrings(case.zap_local, view.zap_local);
         try std.testing.expectEqual(case.zap_arity, view.zap_arity);
@@ -12985,7 +13006,10 @@ test "D1: a cross-struct specialization's symbol row names its declaring struct 
 
     var driver = try ZirDriver.init(std.testing.allocator);
     defer driver.deinit();
-    for (cases) |case| try driver.recordSymbolMapping(case.mangled, case.function);
+    for (cases) |case| {
+        driver.current_emit_struct = case.zap_module;
+        try driver.recordSymbolMapping(case.mangled, case.function);
+    }
     const encoded = (try driver.encodeSymbolTable()) orelse return error.TestUnexpectedResult;
     defer std.testing.allocator.free(encoded);
     const reader = try zap_symbol_table.Reader.init(encoded);
@@ -13001,6 +13025,79 @@ test "D1: a cross-struct specialization's symbol row names its declaring struct 
         } else {
             try std.testing.expect(view.zap_struct == null);
         }
+    }
+}
+
+/// Record `functions` the way `emitFunction` does, each with the module it is
+/// emitted in, and return the encoded symbol table.
+fn encodeSymbolRowsForTest(
+    rows: []const struct { emit_module: ?[]const u8, mangled: []const u8, function: ir.Function },
+) ![]u8 {
+    var driver = try ZirDriver.init(std.testing.allocator);
+    defer driver.deinit();
+    for (rows) |row| {
+        driver.current_emit_struct = row.emit_module;
+        try driver.recordSymbolMapping(row.mangled, row.function);
+    }
+    return (try driver.encodeSymbolTable()) orelse error.TestUnexpectedResult;
+}
+
+test "D1: the entry function is emitted in the root module, so its row records no module and a selected rebuild keeps exactly one" {
+    // `App.main` is emitted in the root module (`root_funcs`, with no
+    // current emit struct) under the linker name `main`, and incremental
+    // selection treats it as the root, never as part of `App`. Its row
+    // recorded module `App`, so a rebuild of the root alone adopted the
+    // baseline `main` row beside the rebuilt one (DuplicateMangledName), and
+    // a rebuild of `App` alone dropped it.
+    const entry_function = ir.Function{ .id = 1, .name = "App__main__1", .struct_name = "App", .local_name = "main__1", .source_name = "main", .scope_id = 0, .arity = 1, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} };
+    const helper_function = ir.Function{ .id = 2, .name = "App__helper__0", .struct_name = "App", .local_name = "helper__0", .source_name = "helper", .scope_id = 0, .arity = 0, .params = &.{}, .return_type = .void, .body = &.{}, .is_closure = false, .captures = &.{} };
+
+    const baseline = try encodeSymbolRowsForTest(&.{
+        .{ .emit_module = "App", .mangled = "App.helper__0", .function = helper_function },
+        .{ .emit_module = null, .mangled = "main", .function = entry_function },
+    });
+    defer std.testing.allocator.free(baseline);
+    {
+        const reader = try zap_symbol_table.Reader.init(baseline);
+        const entry_row = reader.findByMangled("main") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(entry_row.zap_module == null);
+        try std.testing.expectEqualStrings("App", entry_row.zap_struct orelse return error.TestUnexpectedResult);
+    }
+
+    // (a) Only `App.main` changed: the selection is the root alone.
+    {
+        const rebuilt = try encodeSymbolRowsForTest(&.{
+            .{ .emit_module = null, .mangled = "main", .function = entry_function },
+        });
+        defer std.testing.allocator.free(rebuilt);
+        var merged = zap_symbol_table.Builder.init(std.testing.allocator);
+        defer merged.deinit();
+        try merged.adoptFromSidecar(rebuilt, &.{}, false);
+        try merged.adoptFromSidecar(baseline, &.{}, true);
+        const merged_blob = try merged.encode();
+        defer std.testing.allocator.free(merged_blob);
+        const reader = try zap_symbol_table.Reader.init(merged_blob);
+        try std.testing.expectEqual(@as(u32, 2), reader.entry_count);
+        try std.testing.expect(reader.findByMangled("main") != null);
+        try std.testing.expect(reader.findByMangled("App.helper__0") != null);
+    }
+
+    // (b) Only `App.helper` changed: the selection is `App` without the root.
+    {
+        const rebuilt = try encodeSymbolRowsForTest(&.{
+            .{ .emit_module = "App", .mangled = "App.helper__0", .function = helper_function },
+        });
+        defer std.testing.allocator.free(rebuilt);
+        var merged = zap_symbol_table.Builder.init(std.testing.allocator);
+        defer merged.deinit();
+        try merged.adoptFromSidecar(rebuilt, &.{}, false);
+        try merged.adoptFromSidecar(baseline, &.{"App"}, false);
+        const merged_blob = try merged.encode();
+        defer std.testing.allocator.free(merged_blob);
+        const reader = try zap_symbol_table.Reader.init(merged_blob);
+        try std.testing.expectEqual(@as(u32, 2), reader.entry_count);
+        try std.testing.expect(reader.findByMangled("main") != null);
+        try std.testing.expect(reader.findByMangled("App.helper__0") != null);
     }
 }
 
